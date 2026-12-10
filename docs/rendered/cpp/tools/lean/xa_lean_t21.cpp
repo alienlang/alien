@@ -243,8 +243,10 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
   if (!al_truthy(xat21_has_dyn_p(al_list(forms)))) {
     return al_cons(true, forms);
   } else {
-    const auto xf = xal_expand_thread_forms(forms);
-    return xat21_dyn_desugar(xf, pre, xal_t18b_compute_reach(xf, roots));
+    return xal_let_ok(
+      xf(xal_expand_thread_forms(forms))(),
+      xat21_dyn_desugar(xf, pre, xal_t18b_compute_reach(xf, roots))
+    );
   }
 }
 

@@ -1289,7 +1289,7 @@ def xa_dw_abstract_subs(callees, lmap, off, parts, m):
         return cons(xa_dw_join(reverse(parts)), m)
     else:
         nm = head(callees)
-        fl = (lmap.get(nm) if mapp(lmap) else None)
+        fl = (xa_dw_get2(lmap, nm, xa_dw_line_key(nm)) if mapp(lmap) else None)
         file = (head(fl) if pairp(fl) else 1)
         line = (tail(fl) if pairp(fl) else 1)
         die = xa_dw_join([xa_dw_u8(10), xa_dw_cstr(nm), xa_dw_uleb(file), xa_dw_uleb(line), xa_dw_u8(1)])
@@ -1514,7 +1514,7 @@ def xa_dw_cu_info(fs, name, comp_dir, ranges_off, line_off, extra):
     bt = (xa_dw_base_types(off0) if al_truthy(need_bt) else cons("", {}))
     off1 = al_wrap((off0 + al_len(head(bt))))
     callees = (
-        xa_dw_all_inl_callees(map_keys(inlm), inlm, {}, None)
+        xa_dw_all_inl_callees(xa_dwc_isort(map_keys(inlm)), inlm, {}, None)
         if (mapp(inlm) and (al_len(inlm) > 0))
         else None
     )

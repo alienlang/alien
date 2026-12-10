@@ -18,6 +18,7 @@
 (import os_boot_access :as ba)
 (import os_whole_access :as wc)
 (import os_whole_ceilings :as ceil)
+(import os_whole_audit_v2 :as v2)
 (import os_access_profiles :as aprof)
 (import os_access_cert :as acert)
 (import os_net_profiles :as nprof)
@@ -42,10 +43,9 @@
   (ksceil (list (list i64))) (fscap (list (list i64))) (netcap (list NetRow)) (uicap (list (list i64)))
   (devcap (list (list i64))) (kscap (list (list i64))) (flows (list (list i64))))
 
-;; One manifest: header, bind digests (aosp1 aosn1 aosd1 aosh1; nil marks an absent table, so an explicit "" is a
-;; present but malformed digest), principals and apps.
+;; One manifest: header, bind digests (aosp1 aosn1 aosd1 aosh1; nil marks an absent table), principals, apps, and optional AOSW2 V2Spec.
 (struct Man (version i64) (mode i64) (tier i64) (boot i64) (svn i64) (arch i64) (binds (list (? str)))
-  (prins (list Prin)) (apps (list App)))
+  (prins (list Prin)) (apps (list App)) (v2 (? v2/V2Spec)))
 
 ;; One finding: dom, check index (1 ARG .. 10 CERT), row, code, app name and detail.
 (struct Finding (dom i64) (check i64) (row i64) (code str) (app str) (detail str))
@@ -303,8 +303,9 @@
       (if (res/err-p r) (res/Err (res/err-err r)) (parse-apps (cdr xs) (cons (res/ok-val r) acc))))))
 
 ;; The bind digests (aosp1 aosn1 aosd1 aosh1) of an optional (bind ...) entry; nil marks an absent table.
-(def- parse-binds ((m (map str any))) -> (res/Result (list (? str)) str)
-  (let ((bm (if (has m "bind") (entries (get m "bind") (list "aosp1" "aosn1" "aosd1" "aosh1") nil (map)) (res/Ok (map)))))
+(def- parse-binds ((m (map str any)) (is-v2 bool)) -> (res/Result (list (? str)) str)
+  (let* ((ks (if is-v2 (list "aosp1" "aosn1" "aosd1" "aosh1" "aoswl1" "aosvp1") (list "aosp1" "aosn1" "aosd1" "aosh1")))
+         (bm (if (has m "bind") (entries (get m "bind") ks nil (map)) (res/Ok (map)))))
     (if (res/err-p bm) (res/Err (res/err-err bm))
       (bind-values (res/ok-val bm) (list "aosp1" "aosn1" "aosd1" "aosh1") nil))))
 
@@ -314,27 +315,33 @@
     (t (let ((v (kstr m (car ks))))
          (if (res/err-p v) (res/Err (res/err-err v)) (bind-values m (cdr ks) (cons (res/ok-val v) acc)))))))
 
-;; Parse an AOSW1 manifest text.
+;; Parse an AOSW1 or AOSW2 manifest text.
 (def- parse-manifest ((text str)) -> (res/Result Man str) !try (let ((tr (xa-try (lambda () (parse-lisp text)))))
     (if (not (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (pairp (car (at tr 1))) (null (cdr (at tr 1)))
-                  (symbolp (car (car (at tr 1)))) (equal (str (car (car (at tr 1)))) "aosw1")))
-      (res/Err "not one (aosw1 ...) form")
-      (let ((e (entries (cdr (car (at tr 1))) (list "version" "mode" "tier-code" "live" "bind")
-                        (list "principal" "app") (map))))
-        (if (res/err-p e) (res/Err (res/err-err e)) (parse-manifest-map (res/ok-val e)))))))
+                  (symbolp (car (car (at tr 1))))
+                  (or (equal (str (car (car (at tr 1)))) "aosw1") (equal (str (car (car (at tr 1)))) "aosw2"))))
+      (res/Err "not one (aosw1 ...) or (aosw2 ...) form")
+      (let* ((is-v2 (equal (str (car (car (at tr 1)))) "aosw2"))
+             (sing (if is-v2 (list "version" "mode" "tier-code" "live" "bind" "wl-profile" "vault-profile" "vault-space" "vault-ui")
+                     (list "version" "mode" "tier-code" "live" "bind")))
+             (mult (if is-v2 (list "principal" "app" "wl-driver" "wlcap" "vltcap") (list "principal" "app")))
+             (e (entries (cdr (car (at tr 1))) sing mult (map))))
+        (if (res/err-p e) (res/Err (res/err-err e)) (parse-manifest-map (res/ok-val e) is-v2))))))
 
 ;; Build the Man from the top-level keyed map.
-(def- parse-manifest-map ((m (map str any))) -> (res/Result Man str)
+(def- parse-manifest-map ((m (map str any)) (is-v2 bool)) -> (res/Result Man str)
   (let* ((hd (kints m (list "version" "tier-code") nil)) (md (get-or m "mode" nil))
-         (lv (parse-row (get-or m "live" nil) (list "boot" "os-svn" "arch-bit") nil)) (bd (parse-binds m))
-         (ps (parse-prins (get-or m "principal" nil) nil)) (as (parse-apps (get-or m "app" nil) nil))) (cond
+         (lv (parse-row (get-or m "live" nil) (list "boot" "os-svn" "arch-bit") nil)) (bd (parse-binds m is-v2))
+         (ps (parse-prins (get-or m "principal" nil) nil)) (as (parse-apps (get-or m "app" nil) nil))
+         (vs (if is-v2 (v2/v2-parse-spec m) (res/Ok nil)))) (cond
       ((res/err-p hd) (res/Err (res/err-err hd)))
       ((not (and (pairp md) (null (cdr md)) (symbolp (car md)) (equal (str (car md)) "consistency")))
        (res/Err "mode must be the bare symbol consistency")) ((res/err-p lv) (res/Err (res/err-err lv)))
       ((res/err-p bd) (res/Err (res/err-err bd))) ((res/err-p ps) (res/Err (res/err-err ps)))
-      ((res/err-p as) (res/Err (res/err-err as))) (t (let ((h (res/ok-val hd)) (l (car (res/ok-val lv))))
+      ((res/err-p as) (res/Err (res/err-err as))) ((res/err-p vs) (res/Err (res/err-err vs)))
+      (t (let ((h (res/ok-val hd)) (l (car (res/ok-val lv))))
            (res/Ok (make-man (at h 0) 1 (at h 1) (at l 0) (at l 1) (at l 2) (res/ok-val bd) (res/ok-val ps)
-                             (res/ok-val as))))))))
+                             (res/ok-val as) (res/ok-val vs))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Item 1: closed per-field ranges (ERR_WOS_ARG)
@@ -457,7 +464,8 @@
 
 ;; Item 1 over the whole manifest.
 (def- arg-findings ((m Man)) -> (list Finding)
-  (let* ((hdr (and (fx= (man-version m) 1) (in-p (man-tier m) 0 6) (id-p (man-boot m)) (u32-p (man-svn m))
+  (let* ((ver-ok (if (null (man-v2 m)) (fx= (man-version m) 1) (fx= (man-version m) 2)))
+         (hdr (and ver-ok (in-p (man-tier m) 0 6) (id-p (man-boot m)) (u32-p (man-svn m))
                    (member-i (man-arch m) (list 1 2 4 8 16)))) (pf (prin-arg-findings (man-prins m) nil))
          (af (apps-arg-findings m (man-apps m) nil))
          (hf (if hdr nil (list (make-finding 0 1 0 "ERR_WOS_ARG" "-" "header field out of range"))))
@@ -493,10 +501,12 @@
 ;; True for an HW-HAL registry driver or broker domain (33..46, not refused).
 (def- registry-dom-p ((d i64)) -> bool (and (in-p d 33 46) (not (dprof/os-dev-prof-dom-refused-p d))))
 
-;; The domain identity rule of item 3 for one app ("" when it holds).
-(def- dom-problem ((a App)) -> str (let* ((d (app-dom a)) (fsn (aprof/os-prof-dom-name d))) (cond
+;; The domain identity rule of item 3 for one app ("" when it holds); AOSW2 permits dom 18/19/42 by V2 name.
+(def- dom-problem ((a App) (is-v2 bool)) -> str (let* ((d (app-dom a)) (fsn (aprof/os-prof-dom-name d))) (cond
       ((principal-dom-p d) "app entry claims a trusted principal dom")
       ((not (member-i (app-holder a) (list 3 4))) "app claims a trusted UI holder identity (apps hold 3 or 4)")
+      ((and is-v2 (member-i d (list 18 19 42 44 47 48)))
+       (if (equal (ceil/os-whole-dom-name d) (app-name a)) "" "V2 principal name mismatch"))
       ((dprof/os-dev-prof-dom-refused-p d) "refused or retired dom")
       ((not (equal fsn "")) (if (equal fsn (app-name a)) "" (cat "registered dom named " fsn)))
       ((registry-dom-p d) (if (equal (ceil/os-whole-dom-name d) (app-name a)) "" "HW-HAL registry name mismatch"))
@@ -505,7 +515,7 @@
 
 ;; Item 3: duplicate doms, registered names, refused doms and the principal/app split.
 (def- dom-findings ((m Man)) -> (list Finding) (let* ((pf (prin-dom-loop (man-prins m) (map) nil)) (seen (car pf)))
-    (app-dom-loop (man-apps m) seen (cdr pf))))
+    (app-dom-loop (man-apps m) (not (null (man-v2 m))) seen (cdr pf))))
 
 ;; Principals must be trusted doms, each once.
 (def- prin-dom-loop ((ps (list Prin)) (seen (map i64 bool)) (acc (list Finding))) -> (pair (map i64 bool) (list Finding))
@@ -515,9 +525,9 @@
                      (if (equal bad "") acc (cons (make-finding d 3 0 "ERR_WOS_DOM" "principal" bad) acc))))))
 
 ;; Apps: identity rule and uniqueness across principals and apps.
-(def- app-dom-loop ((as (list App)) (seen (map i64 bool)) (acc (list Finding))) -> (list Finding) (if (null as)
-    (reverse acc) (let* ((a (car as)) (bad (if (has seen (app-dom a)) "duplicate dom" (dom-problem a))))
-      (app-dom-loop (cdr as) (put seen (app-dom a) t) (if (equal bad "") acc (cons (fnd a 3 0 "ERR_WOS_DOM" bad) acc))))))
+(def- app-dom-loop ((as (list App)) (is-v2 bool) (seen (map i64 bool)) (acc (list Finding))) -> (list Finding) (if (null as)
+    (reverse acc) (let* ((a (car as)) (bad (if (has seen (app-dom a)) "duplicate dom" (dom-problem a is-v2))))
+      (app-dom-loop (cdr as) is-v2 (put seen (app-dom a) t) (if (equal bad "") acc (cons (fnd a 3 0 "ERR_WOS_DOM" bad) acc))))))
 
 ;; The 19 os-ba-launch-ok arguments of an app (15 declared fields plus os-svn, arch-bit, tier-code, trust-class).
 (def- launch-args ((m Man) (a App)) -> (list i64) (let ((l (app-launch a)))
@@ -1057,7 +1067,7 @@
 (def- canonical-man ((tier i64)) -> Man
   (let* ((fc (canonical-fs-caps tier)) (fscaps (if (res/ok-p fc) (res/ok-val fc) nil)))
     (make-man 1 0 tier 1 1 (tier-arch tier) (canonical-binds tier) (canonical-prins tier)
-              (canonical-apps tier (canonical-doms tier fscaps) fscaps nil))))
+              (canonical-apps tier (canonical-doms tier fscaps) fscaps nil) nil)))
 
 ;; Canonical apps in dom order.
 (def- canonical-apps ((tier i64) (ds (list i64)) (fscaps (list (list i64))) (acc (list App))) -> (list App)
@@ -1164,12 +1174,31 @@
     (let ((a (car as)))
       (app-findings m (cdr as) (append acc (untrusted-findings a) (ceil-findings a) (contain-findings a) (flow-findings m a))))))
 
-;; Run items 1 to 8 over a manifest (bind-extra carries the canonical item 2 findings); an entry failing item 3 is
-;; not an app, so items 4 to 8 skip it.
+;; Collect declared doms, V1 derived held map, FS (dom . space), full FSCAP + FS-CEIL rows, KS (dom . ops), dom18-has-net.
+(def- v2-decl-prins ((ps (list Prin)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null ps) m (v2-decl-prins (cdr ps) (put m (prin-dom (car ps)) t))))
+(def- v2-collect-apps ((as (list App)) (decl (map i64 bool)) (hm (map i64 i64)) (fsr (list (pair i64 i64)))
+                       (fsc (list (list i64))) (fscl (list (list i64))) (ksr (list (pair i64 i64))) (d18n bool)) -> (vec any)
+  (if (null as) (vec decl hm fsr fsc fscl ksr d18n)
+    (let* ((a (car as)) (d (app-dom a)) (hm1 (put hm d (fxor (get-or hm d 0) (held-of a))))
+           (fs1 (append (lmap (lambda ((r (list i64))) -> (pair i64 i64) (cons d (wa-nth r 2))) (app-fscap a))
+                        (append (lmap (lambda ((r (list i64))) -> (pair i64 i64) (cons d (wa-nth r 0))) (app-fsceil a)) fsr)))
+           (fc1 (append (lmap (lambda ((r (list i64))) -> (list i64) (list d (wa-nth r 1) (wa-nth r 2) (wa-nth r 3) (wa-nth r 4) (wa-nth r 5) (wa-nth r 6) (wa-nth r 7))) (app-fscap a)) fsc))
+           (fl1 (append (lmap (lambda ((r (list i64))) -> (list i64) (list d (wa-nth r 0) (wa-nth r 1) (wa-nth r 2) (wa-nth r 3) (wa-nth r 4) (wa-nth r 5) (wa-nth r 6))) (app-fsceil a)) fscl))
+           (ks1 (append (lmap (lambda ((r (list i64))) -> (pair i64 i64) (cons d (wa-nth r 2))) (app-kscap a))
+                        (append (lmap (lambda ((r (list i64))) -> (pair i64 i64) (cons d (wa-nth r 0))) (app-ksceil a)) ksr)))
+           (n18 (or d18n (and (fx= d 18) (or (not (null (app-netcap a))) (not (null (app-netceil a))))))))
+      (v2-collect-apps (cdr as) (put decl d t) hm1 fs1 fc1 fl1 ks1 n18))))
+(def- man-v2-findings ((m Man)) -> (list Finding) (let ((sp (man-v2 m))) (if (null sp) nil
+      (let* ((c (v2-collect-apps (man-apps m) (v2-decl-prins (man-prins m) (map)) (map) nil nil nil nil nil))
+             (vfs (v2/v2-audit-inventory (man-tier m) (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) sp)))
+        (lmap (lambda ((f v2/V2Finding)) -> Finding (make-finding (v2/v2finding-dom f) 9 0 (v2/v2finding-code f) "aosw2" (v2/v2finding-detail f))) vfs)))))
+
+;; Run items 1 to 8 (plus V2 inventory checks on AOSW2) over a manifest (bind-extra carries canonical item 2 findings).
 (def- audit ((m Man) (bind-extra (list Finding))) -> (list Finding) (let ((f1 (arg-findings m))) (if (not (null f1)) f1
       (let* ((fd (dom-findings m)) (as (keep-ok-apps (man-apps m) (finding-doms fd (map)) nil)))
         (append (if (fx= (man-mode m) 1) (bind-findings m) bind-extra) fd (launch-findings m as nil)
-                (prin-ceil-findings (man-prins m) nil) (app-findings m as nil))))))
+                (prin-ceil-findings (man-prins m) nil) (app-findings m as nil) (man-v2-findings m))))))
 
 ;; The doms named by findings.
 (def- finding-doms ((fs (list Finding)) (acc (map i64 bool))) -> (map i64 bool)
@@ -1706,9 +1735,17 @@
 ;; One tier section and its qualified theorem names.
 (def- cert-section ((top str) (m Man) (app str)) -> (pair str (list str))
   (let* ((as (filter-apps (sort-apps (man-apps m) nil) app nil))
-         (m2 (make-man (man-version m) (man-mode m) (man-tier m) (man-boot m) (man-svn m) (man-arch m) (man-binds m) (man-prins m) as))
-         (at (app-thms m2)) (ns (ns-of m)) (names (append (global-thm-names) (cdr at))))
-    (cons (cat "namespace " ns "\n\n" (cert-data m as) (cert-global-thms m) (car at) "end " ns "\n\n")
+         (mv2 (man-v2 m))
+         (m2 (make-man (man-version m) (man-mode m) (man-tier m) (man-boot m) (man-svn m) (man-arch m) (man-binds m) (man-prins m) as mv2))
+         (at (app-thms m2)) (ns (ns-of m))
+         (v2-txt (cond
+                   ((fx= (man-mode m) 0) (v2/v2-canonical-cert-thms (man-tier m)))
+                   ((not (null mv2)) (v2/v2-manifest-cert-thms (man-tier m) mv2))
+                   (t "")))
+         (v2-nms (if (or (fx= (man-mode m) 0) (not (null mv2)))
+                   (list "wos_v2_wl_profile_matrix_ok" "wos_v2_vlt_profile_matrix_ok") nil))
+         (names (append (global-thm-names) (append v2-nms (cdr at)))))
+    (cons (cat "namespace " ns "\n\n" (cert-data m as) (cert-global-thms m) v2-txt (car at) "end " ns "\n\n")
           (qualify (cat top "." ns ".") names nil))))
 
 ;; The apps named app (all apps when app is "").
@@ -1750,7 +1787,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; The arity of a known option (-1 for an unknown one).
-(def- opt-arity ((o str)) -> i64 (cond ((equal o "--canonical") 0)
+(def- opt-arity ((o str)) -> i64 (cond ((or (equal o "--canonical") (equal o "--require-v2")) 0)
     ((member-s o (list "--tier" "--manifest" "--app" "--emit-lean" "--check" "--snapshot" "--hal-trust")) 1)
     ((equal o "--canonical-bind-check") 2) (t -1)))
 
@@ -1784,6 +1821,7 @@
       ((and c mf) "--canonical and --manifest are mutually exclusive")
       ((and (or bc ht) (fx> (len (map-keys m)) 1)) "--canonical-bind-check and --hal-trust take no other option")
       ((and (has m "--tier") (not c)) "--tier needs --canonical")
+      ((and (has m "--require-v2") (not mf)) "--require-v2 needs --manifest")
       ((and (not audit) (or (has m "--app") (has m "--emit-lean") (has m "--check"))) "--app, --emit-lean and --check need --canonical or --manifest")
       ((and (has m "--emit-lean") (has m "--check")) "--emit-lean and --check are mutually exclusive")
       ((not (or audit sn bc ht)) "no mode selected") (t ""))))
@@ -1825,7 +1863,7 @@
 ;; The manifest with only the apps named app (all when app is "").
 (def- filter-man ((m Man) (app str)) -> Man
   (make-man (man-version m) (man-mode m) (man-tier m) (man-boot m) (man-svn m) (man-arch m) (man-binds m) (man-prins m)
-            (filter-apps (sort-apps (man-apps m) nil) app nil)))
+            (filter-apps (sort-apps (man-apps m) nil) app nil) (man-v2 m)))
 
 ;; The identifier stem of a certificate path (basename without .lean; "" unless it is [A-Za-z_][A-Za-z0-9_]* and not "_").
 (def- module-of ((path str)) -> str
@@ -1906,10 +1944,18 @@
     (if (not (eq (at tr 0) 'ok)) (progn (print-err (cat "ERROR: cannot read " path)) 2)
       (let ((pm (parse-manifest (at tr 1)))) (if (res/err-p pm)
           (progn (print (cat "[FAIL] ERR_WOS_ARG app=- dom=0 row=0 " (res/err-err pm))) 1)
-          (let* ((m (res/ok-val pm)) (f1 (arg-findings m)) (ae (if (null f1) (app-error (list m) has-a app) "")))
+          (let* ((m (res/ok-val pm))
+                 (f-req (if (and (has o "--require-v2") (null (man-v2 m)))
+                          (list (make-finding 0 1 0 "ERR_WOS_ARG" "-" "--require-v2 rejects AOSW1 manifest")) nil))
+                 (f1 (append f-req (arg-findings m)))
+                 (ae (if (null f1) (app-error (list m) has-a app) "")))
             (if (not (equal ae "")) (progn (print-err (cat "ERROR: " ae)) 2)
-              (let* ((_ (if (null f1) (print (cat "[INFO] aosw1_digest=" (aosw1-digest m))) nil))
-                     (n (print-findings (sort-findings (audit m nil) nil) app))
+              (let* ((d1 (aosw1-digest m)) (mv2 (man-v2 m))
+                     (_ (if (null f1)
+                          (progn (print (cat "[INFO] aosw1_digest=" d1))
+                                 (if (null mv2) nil (print (cat "[INFO] aosw2_digest=" (v2/v2-spec-digest-hex d1 mv2)))))
+                          nil))
+                     (n (print-findings (sort-findings (if (null f-req) (audit m nil) f-req) nil) app))
                      (sn (if (null f1) (run-snapshot o) 0))) (cond ((fx= sn 2) 2)
                   ((or (fx> n 0) (fx> sn 0)) 1)
                   (t (progn (print (cat "[PASS] consistency report " path " aosw1_digest=" (aosw1-digest m) " apps=" (str (len (man-apps m)))))

@@ -1697,7 +1697,9 @@ def xae_thread_validate_step(step):
     elif (pairp(step) and al_truthy(xae_proper_list_p(step))):
         shd = head(step)
         if (pairp(shd) or
-            (symbolp(shd) and (not al_truthy(xae_thread_bad_head_p(string_downcase(str(shd))))))):
+            (symbolp(shd) and
+                (not (shd is None)) and
+                (not al_truthy(xae_thread_bad_head_p(string_downcase(str(shd))))))):
             return True
         else:
             return xae_raise(("Invalid ->> step: " + xae_format_sexp(step)))

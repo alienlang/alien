@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 71 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
 % effects: pmap=1
 -module(alien_mod).
--export([xa_dwl_param_name/1, xa_dwl_f64_type_p/1, xa_dwl_f64_fn_p/2, xa_dwl_any_f64_p/1, xa_dwl_params/1, xa_dwl_params_loop/2, xa_dwl_call_mask/0, xa_dwl_call_mask_a64/0, xa_dwl_bit/1, xa_dwl_a64_bit/1, xa_dwl_a64_w1/1, xa_dwl_reg/2, xa_dwl_rm/2, xa_dwl_opreg/2, xa_dwl_rm_write/2, xa_dwl_effect/3, xa_dwl_eff_pfx/3, xa_dwl_eff_alu/3, xa_dwl_eff_grp/4, xa_dwl_eff_1b/3, xa_dwl_eff_op/4, xa_dwl_eff_0f/4, xa_dwl_eff_a64_br/1, xa_dwl_eff_a64_imm/1, xa_dwl_eff_a64_reg/1, xa_dwl_eff_a64_ldst/1, xa_dwl_eff_a64_fp/1, xa_dwl_effect_a64/1, xa_dwl_init/4, xa_dwl_low/2, xa_dwl_step/5, xa_dwl_not/2, xa_dwl_step_all/6, xa_dwl_close/3, xa_dwl_call_stub_p/7, xa_dwl_a64_far_trap_p/7, xa_dwl_walk/8, xa_dwl_target_counts/2, xa_dwl_fn_locs/5, xa_dwl_dwreg/2, xa_dwl_expr/2, xa_dwl_loclist/4, xa_dwl_fn_params/7, xa_dwl_cu_params/9, xa_dwl_local_expr/3, xa_dwl_s8/1, xa_dwl_s32/2, xa_dwl_x64_pfx/4, xa_dwl_x64_fp_store_p/4, xa_dwl_x64_rbp_hit_p/7, xa_dwl_a64_fp_store_p/4, xa_dwl_a64_track_x1617/4, xa_dwl_fp_write_mask_x64/3, xa_dwl_fp_write_mask_a64/1, xa_dwl_prev_map/6, xa_dwl_inst_writes_loc_p/5, xa_dwl_jt_addrs/5, xa_dwl_add_jt_targets/4, xa_dwl_nofall_set/5, xa_dwl_local_end_off/10, xa_dwl_find_fn_entry/2, xa_dwl_one_loclist/5, xa_dwl_try_one_var/10, xa_dwl_collect_raw_vars/11, xa_dwl_clip_outer/4, xa_dwl_resolve_shadows/3, xa_dwl_emit_var_locs/6, xa_dwl_fn_vars/13, xa_dwl_param_loc_rels/4, xa_dwl_fn_params_rel/9, xa_dwl_cu_all/15]).
+-export([xa_dwl_param_name/1, xa_dwl_f64_type_p/1, xa_dwl_f64_fn_p/2, xa_dwl_any_f64_p/1, xa_dwl_params/1, xa_dwl_params_loop/2, xa_dwl_call_mask/0, xa_dwl_call_mask_a64/0, xa_dwl_bit/1, xa_dwl_a64_bit/1, xa_dwl_a64_w1/1, xa_dwl_reg/2, xa_dwl_rm/2, xa_dwl_opreg/2, xa_dwl_rm_write/2, xa_dwl_effect/3, xa_dwl_eff_pfx/3, xa_dwl_eff_alu/3, xa_dwl_eff_grp/4, xa_dwl_eff_1b/3, xa_dwl_eff_op/4, xa_dwl_eff_0f/4, xa_dwl_eff_a64_br/1, xa_dwl_eff_a64_imm/1, xa_dwl_eff_a64_reg/1, xa_dwl_eff_a64_ldst/1, xa_dwl_eff_a64_fp/1, xa_dwl_effect_a64/1, xa_dwl_init/4, xa_dwl_low/2, xa_dwl_step/5, xa_dwl_not/2, xa_dwl_step_all/6, xa_dwl_close/3, xa_dwl_call_stub_p/7, xa_dwl_a64_far_trap_p/7, xa_dwl_walk/8, xa_dwl_target_counts/2, xa_dwl_fn_locs/5, xa_dwl_dwreg/2, xa_dwl_expr/2, xa_dwl_loclist/4, xa_dwl_fn_params/7, xa_dwl_cu_params/9, xa_dwl_local_expr/3, xa_dwl_s8/1, xa_dwl_s32/2, xa_dwl_x64_pfx/4, xa_dwl_x64_fp_store_p/5, xa_dwl_x64_rbp_hit_p/8, xa_dwl_a64_fp_store_p/5, xa_dwl_a64_track_x1617/4, xa_dwl_fp_write_mask_x64/3, xa_dwl_fp_write_mask_a64/1, xa_dwl_prev_map/6, xa_dwl_inst_writes_loc_p/5, xa_dwl_jt_addrs/5, xa_dwl_add_jt_targets/4, xa_dwl_nofall_set/5, xa_dwl_frame_teardown_p/2, xa_dwl_local_end_off/10, xa_dwl_a64_prev_x1617/6, xa_dwl_mem_written_p/11, xa_dwl_find_fn_entry/2, xa_dwl_one_loclist/5, xa_dwl_try_one_var/10, xa_dwl_collect_raw_vars/11, xa_dwl_clip_outer/5, xa_dwl_resolve_shadows/3, xa_dwl_emit_var_locs/6, xa_dwl_fn_vars/13, xa_dwl_param_loc_rels/4, xa_dwl_fn_params_rel/9, xa_dwl_cu_all/15]).
 
 %% Name of one parameter spec (a symbol, or `(name type ...)`), or nil for `&`-markers and destructuring patterns.
 xa_dwl_param_name(P) ->
@@ -522,7 +522,7 @@ xa_dwl_eff_a64_fp(W) ->
         ((W band 1595948032) =:= 505421824)) of
         true -> [1, 0];
         false -> case ((W band 520093696) =:= 234881024) of
-            true -> case ((W band 2682317824) =:= 234892288) of
+            true -> case (((W band 3219192832) =:= 234892288) orelse ((W band 3219192832) =:= 234896384)) of
                 true -> xa_dwl_a64_w1((W band 31));
                 false -> [1, 0]
             end;
@@ -991,7 +991,9 @@ xa_dwl_x64_pfx(S, I, End, F2f3) ->
     end.
 
 %% True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`.
-xa_dwl_x64_fp_store_p(S, I, End, Val) ->
+%% When `def-p` is nil (clobber check), unknown/VEX/indexed stores fail closed as t; when `def-p` is t
+%% (defining-store check), only proven overlapping stores to `[rbp + disp]` return t.
+xa_dwl_x64_fp_store_p(S, I, End, Val, DefP) ->
     Pf = xa_dwl_x64_pfx(S, I, End, nil),
     Oi = al_at(Pf, 0),
     Rex = al_at(Pf, 1),
@@ -1001,7 +1003,7 @@ xa_dwl_x64_fp_store_p(S, I, End, Val) ->
         false ->
             Op = al_at(S, Oi),
             case ((Op =:= 196) orelse (Op =:= 197)) of
-                true -> true;
+                true -> (not al_truthy(DefP));
                 false -> case (Op =:= 15) of
                     true -> case (al_wrap((Oi + 2)) >= End) of
                         true -> nil;
@@ -1009,29 +1011,44 @@ xa_dwl_x64_fp_store_p(S, I, End, Val) ->
                             Op2 = al_at(S, al_wrap((Oi + 1))),
                             Mi = al_wrap((Oi + 2)),
                             M = al_at(S, Mi),
-                            IsW = ((Op2 =:= 17) orelse
-                                (Op2 =:= 41) orelse
-                                (Op2 =:= 126) orelse
-                                (Op2 =:= 127) orelse
-                                (Op2 =:= 214) orelse
-                                (Op2 =:= 171) orelse
-                                (Op2 =:= 179) orelse
-                                (Op2 =:= 187) orelse
-                                (Op2 =:= 186) orelse
-                                (Op2 =:= 164) orelse
-                                (Op2 =:= 165) orelse
-                                (Op2 =:= 172) orelse
-                                (Op2 =:= 173) orelse
-                                (Op2 =:= 176) orelse
-                                (Op2 =:= 177) orelse
-                                ((Op2 >= 144) andalso (Op2 =< 159))),
-                            Sz = case (((Op2 =:= 17) orelse (Op2 =:= 41) orelse (Op2 =:= 127)) andalso (not al_truthy(F2f3))) of
-                                true -> 16;
-                                false -> 8
-                            end,
-                            case al_truthy(IsW) of
-                                true -> xa_dwl_x64_rbp_hit_p(S, Mi, End, M, Rex, Val, Sz);
-                                false -> nil
+                            case ((Op2 =:= 56) orelse (Op2 =:= 58)) of
+                                true -> (not al_truthy(DefP));
+                                false ->
+                                    IsW = ((Op2 =:= 17) orelse
+                                        (Op2 =:= 19) orelse
+                                        (Op2 =:= 23) orelse
+                                        (Op2 =:= 41) orelse
+                                        (Op2 =:= 43) orelse
+                                        (Op2 =:= 126) orelse
+                                        (Op2 =:= 127) orelse
+                                        (Op2 =:= 214) orelse
+                                        (Op2 =:= 231) orelse
+                                        (Op2 =:= 171) orelse
+                                        (Op2 =:= 179) orelse
+                                        (Op2 =:= 187) orelse
+                                        (Op2 =:= 186) orelse
+                                        (Op2 =:= 164) orelse
+                                        (Op2 =:= 165) orelse
+                                        (Op2 =:= 172) orelse
+                                        (Op2 =:= 173) orelse
+                                        (Op2 =:= 176) orelse
+                                        (Op2 =:= 177) orelse
+                                        (Op2 =:= 192) orelse
+                                        (Op2 =:= 193) orelse
+                                        (Op2 =:= 199) orelse
+                                        ((Op2 >= 144) andalso (Op2 =< 159))),
+                                    Sz = case ((Op2 =:= 41) orelse
+                                        (Op2 =:= 43) orelse
+                                        (Op2 =:= 127) orelse
+                                        (Op2 =:= 231) orelse
+                                        ((Op2 =:= 17) andalso (not al_truthy(F2f3)))) of
+                                        true -> 16;
+                                        false -> 8
+                                    end,
+                                    case al_truthy(IsW) of
+                                        true -> xa_dwl_x64_rbp_hit_p(S, Mi, End, M, Rex, Val, Sz, DefP);
+                                        false -> nil
+                                    end
                             end
                     end;
                     false -> case (al_wrap((Oi + 1)) >= End) of
@@ -1046,6 +1063,7 @@ xa_dwl_x64_fp_store_p(S, I, End, Val) ->
                                 (Op =:= 135) orelse
                                 (Op =:= 136) orelse
                                 (Op =:= 137) orelse
+                                ((Op =:= 143) andalso (G =:= 0)) orelse
                                 (Op =:= 192) orelse
                                 (Op =:= 193) orelse
                                 (Op =:= 198) orelse
@@ -1054,7 +1072,7 @@ xa_dwl_x64_fp_store_p(S, I, End, Val) ->
                                 (((Op =:= 246) orelse (Op =:= 247)) andalso ((G =:= 2) orelse (G =:= 3))) orelse
                                 (((Op =:= 254) orelse (Op =:= 255)) andalso (G < 2))),
                             case al_truthy(IsW_1) of
-                                true -> xa_dwl_x64_rbp_hit_p(S, Mi_1, End, M_1, Rex, Val, 8);
+                                true -> xa_dwl_x64_rbp_hit_p(S, Mi_1, End, M_1, Rex, Val, 8, DefP);
                                 false -> nil
                             end
                     end
@@ -1063,12 +1081,13 @@ xa_dwl_x64_fp_store_p(S, I, End, Val) ->
     end.
 
 %% True when ModRM `m` at `mi` targets `[rbp + disp]` overlapping `[rbp + val, rbp + val + 8)` with store width `sz`.
-xa_dwl_x64_rbp_hit_p(S, Mi, End, M, Rex, Val, Sz) ->
-    case ((not ((Rex band 1) =:= 0)) orelse (not ((M band 7) =:= 5))) of
+xa_dwl_x64_rbp_hit_p(S, Mi, End, M, Rex, Val, Sz, DefP) ->
+    Md = (M bsr 6),
+    Rm = (M band 7),
+    case (not ((Rex band 1) =:= 0)) of
         true -> nil;
-        false ->
-            Md = (M bsr 6),
-            case ((Md =:= 1) andalso (al_wrap((Mi + 1)) < End)) of
+        false -> case (Rm =:= 5) of
+            true -> case ((Md =:= 1) andalso (al_wrap((Mi + 1)) < End)) of
                 true -> D = xa_dwl_s8(al_at(S, al_wrap((Mi + 1)))),
                 ((D < al_wrap((Val + 8))) andalso (al_wrap((D + Sz)) > Val));
                 false -> case ((Md =:= 2) andalso (al_wrap((Mi + 4)) < End)) of
@@ -1076,12 +1095,32 @@ xa_dwl_x64_rbp_hit_p(S, Mi, End, M, Rex, Val, Sz) ->
                     ((D_1 < al_wrap((Val + 8))) andalso (al_wrap((D_1 + Sz)) > Val));
                     false -> nil
                 end
+            end;
+            false -> case ((Rm =:= 4) andalso ((Md =:= 1) orelse (Md =:= 2)) andalso (al_wrap((Mi + 1)) < End)) of
+                true -> Sib = al_at(S, al_wrap((Mi + 1))),
+                case (not ((Sib band 7) =:= 5)) of
+                    true -> nil;
+                    false -> case (not (((Rex band 2) =:= 0) andalso (((Sib bsr 3) band 7) =:= 4))) of
+                        true -> (not al_truthy(DefP));
+                        false -> case ((Md =:= 1) andalso (al_wrap((Mi + 2)) < End)) of
+                            true -> D_2 = xa_dwl_s8(al_at(S, al_wrap((Mi + 2)))),
+                            ((D_2 < al_wrap((Val + 8))) andalso (al_wrap((D_2 + Sz)) > Val));
+                            false -> case ((Md =:= 2) andalso (al_wrap((Mi + 5)) < End)) of
+                                true -> D_3 = xa_dwl_s32(S, al_wrap((Mi + 2))),
+                                ((D_3 < al_wrap((Val + 8))) andalso (al_wrap((D_3 + Sz)) > Val));
+                                false -> nil
+                            end
+                        end
+                    end
+                end;
+                false -> nil
             end
+        end
     end.
 
 %% True when 32-bit AArch64 instruction `w` may store to frame slot `[x29 + val, x29 + val + 8)`.
-%% Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`, and fails closed on untracked `x16`/`x17` stores.
-xa_dwl_a64_fp_store_p(W, Val, X16o, X17o) ->
+%% Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`; fails closed as `(not def-p)` on untracked base or writeback.
+xa_dwl_a64_fp_store_p(W, Val, X16o, X17o, DefP) ->
     Op0 = ((W bsr 25) band 15),
     case (not ((Op0 band 5) =:= 4)) of
         true -> nil;
@@ -1105,7 +1144,7 @@ xa_dwl_a64_fp_store_p(W, Val, X16o, X17o) ->
                     true -> case (not ((W band 4194304) =:= 0)) of
                         true -> nil;
                         false -> case (Boff =:= nil orelse Boff =:= []) of
-                            true -> true;
+                            true -> (not al_truthy(DefP));
                             false -> Imm7 = ((W bsr 15) band 127),
                             Si7 = case (Imm7 >= 64) of
                                 true -> al_wrap((Imm7 - 128));
@@ -1128,7 +1167,7 @@ xa_dwl_a64_fp_store_p(W, Val, X16o, X17o) ->
                         case (not ((Opc_1 =:= 0) orelse (al_truthy(V) andalso (Opc_1 =:= 2)))) of
                             true -> nil;
                             false -> case ((Boff =:= nil orelse Boff =:= []) orelse (not ((W band 3072) =:= 0))) of
-                                true -> true;
+                                true -> (not al_truthy(DefP));
                                 false -> Imm9 = ((W bsr 12) band 511),
                                 D_1 = al_wrap((Boff + case (Imm9 >= 256) of
     true -> al_wrap((Imm9 - 512));
@@ -1146,7 +1185,7 @@ end)),
                             case (not ((Opc_2 =:= 0) orelse (al_truthy(V) andalso (Opc_2 =:= 2)))) of
                                 true -> nil;
                                 false -> case (Boff =:= nil orelse Boff =:= []) of
-                                    true -> true;
+                                    true -> (not al_truthy(DefP));
                                     false -> Imm12 = ((W bsr 10) band 4095),
                                     Sz_1 = case (al_truthy(V) andalso (Opc_2 =:= 2)) of
                                         true -> 16;
@@ -1227,6 +1266,7 @@ xa_dwl_fp_write_mask_x64(S, I, End) ->
     Pf = xa_dwl_x64_pfx(S, I, End, nil),
     Oi = al_at(Pf, 0),
     Rex = al_at(Pf, 1),
+    F2f3 = al_at(Pf, 2),
     case (Oi >= End) of
         true -> 0;
         false ->
@@ -1248,54 +1288,54 @@ xa_dwl_fp_write_mask_x64(S, I, End) ->
                             ((Op2 >= 81) andalso (Op2 =< 95)) orelse
                             (Op2 =:= 110) orelse
                             (Op2 =:= 111) orelse
+                            ((Op2 =:= 126) andalso al_truthy(F2f3)) orelse
                             (Op2 =:= 194) orelse
                             (Op2 =:= 198) orelse
                             ((Op2 >= 208) andalso (Op2 =< 213)) orelse
                             ((Op2 >= 216) andalso (Op2 =< 255))) of
                             true -> xa_dwl_bit(Reg);
-                            false -> case ((Op2 =:= 17) orelse
-                                (Op2 =:= 41) orelse
-                                (Op2 =:= 126) orelse
-                                (Op2 =:= 127) orelse
-                                (Op2 =:= 214)) of
+                            false -> case ((Op2 =:= 17) orelse (Op2 =:= 41) orelse (Op2 =:= 127) orelse (Op2 =:= 214)) of
                                 true -> case al_truthy(Mod3) of
                                     true -> xa_dwl_bit(xa_dwl_rm(M, Rex));
                                     false -> 0
                                 end;
-                                false -> case ((Op2 =:= 46) orelse
-                                    (Op2 =:= 47) orelse
-                                    (Op2 =:= 44) orelse
-                                    (Op2 =:= 45) orelse
-                                    (Op2 =:= 80) orelse
-                                    (Op2 =:= 197) orelse
-                                    (Op2 =:= 215) orelse
-                                    (Op2 =:= 5) orelse
-                                    (Op2 =:= 11) orelse
-                                    (Op2 =:= 31) orelse
-                                    (Op2 =:= 49) orelse
-                                    (Op2 =:= 162) orelse
-                                    (Op2 =:= 163) orelse
-                                    ((Op2 >= 64) andalso (Op2 =< 79)) orelse
-                                    ((Op2 >= 128) andalso (Op2 =< 159)) orelse
-                                    (Op2 =:= 164) orelse
-                                    (Op2 =:= 165) orelse
-                                    (Op2 =:= 171) orelse
-                                    (Op2 =:= 172) orelse
-                                    (Op2 =:= 173) orelse
-                                    (Op2 =:= 175) orelse
-                                    (Op2 =:= 179) orelse
-                                    (Op2 =:= 182) orelse
-                                    (Op2 =:= 183) orelse
-                                    (Op2 =:= 184) orelse
-                                    (Op2 =:= 186) orelse
-                                    (Op2 =:= 187) orelse
-                                    (Op2 =:= 188) orelse
-                                    (Op2 =:= 189) orelse
-                                    (Op2 =:= 190) orelse
-                                    (Op2 =:= 191) orelse
-                                    ((Op2 >= 200) andalso (Op2 =< 207))) of
+                                false -> case (Op2 =:= 126) of
                                     true -> 0;
-                                    false -> -1
+                                    false -> case ((Op2 =:= 46) orelse
+                                        (Op2 =:= 47) orelse
+                                        (Op2 =:= 44) orelse
+                                        (Op2 =:= 45) orelse
+                                        (Op2 =:= 80) orelse
+                                        (Op2 =:= 197) orelse
+                                        (Op2 =:= 215) orelse
+                                        (Op2 =:= 5) orelse
+                                        (Op2 =:= 11) orelse
+                                        (Op2 =:= 31) orelse
+                                        (Op2 =:= 49) orelse
+                                        (Op2 =:= 162) orelse
+                                        (Op2 =:= 163) orelse
+                                        ((Op2 >= 64) andalso (Op2 =< 79)) orelse
+                                        ((Op2 >= 128) andalso (Op2 =< 159)) orelse
+                                        (Op2 =:= 164) orelse
+                                        (Op2 =:= 165) orelse
+                                        (Op2 =:= 171) orelse
+                                        (Op2 =:= 172) orelse
+                                        (Op2 =:= 173) orelse
+                                        (Op2 =:= 175) orelse
+                                        (Op2 =:= 179) orelse
+                                        (Op2 =:= 182) orelse
+                                        (Op2 =:= 183) orelse
+                                        (Op2 =:= 184) orelse
+                                        (Op2 =:= 186) orelse
+                                        (Op2 =:= 187) orelse
+                                        (Op2 =:= 188) orelse
+                                        (Op2 =:= 189) orelse
+                                        (Op2 =:= 190) orelse
+                                        (Op2 =:= 191) orelse
+                                        ((Op2 >= 200) andalso (Op2 =< 207))) of
+                                        true -> 0;
+                                        false -> -1
+                                    end
                                 end
                             end
                         end
@@ -1484,6 +1524,26 @@ xa_dwl_nofall_set(S, Off, Decs, M, A64) ->
             )
     end.
 
+%% True when decoded instruction `pk` tears down or modifies the frame pointer (`rbp`/`x29`).
+xa_dwl_frame_teardown_p(Pk, A64) ->
+    Kind = xa_dwc_pk_kind(Pk),
+    case al_truthy(A64) of
+        true ->
+            ((Kind =:= 5) orelse
+                (Kind =:= 6) orelse
+                (Kind =:= 14) orelse
+                (Kind =:= 15) orelse
+                (Kind =:= 20));
+        false ->
+            ((Kind =:= 5) orelse
+                (Kind =:= 6) orelse
+                (Kind =:= 7) orelse
+                (Kind =:= 14) orelse
+                (Kind =:= 15) orelse
+                (Kind =:= 17) orelse
+                ((Kind =:= 2) andalso (xa_dwc_pk_arg(Pk) =:= 5)))
+    end.
+
 %% Walk final machine code `[off + i, off + fnlen)` to find the sound end offset of a local variable at `xloc`,
 %% stopping at overwrites (GPR/FPR/frame-slot), calls, frame teardown, unknown ops, terminators, and branch targets.
 xa_dwl_local_end_off(S, Off, Fnlen, I, StartOff, Tcnt, Xloc, X16o, X17o, A64) ->
@@ -1498,7 +1558,6 @@ xa_dwl_local_end_off(S, Off, Fnlen, I, StartOff, Tcnt, Xloc, X16o, X17o, A64) ->
                 true -> I;
                 false ->
                     Nxt = al_wrap((I + xa_dwc_pk_len(Pk))),
-                    Kind = xa_dwc_pk_kind(Pk),
                     Tag = al_car(Xloc),
                     W = case al_truthy(A64) of
                         true -> xa_dwa_word(S, al_wrap((Off + I)));
@@ -1510,17 +1569,14 @@ xa_dwl_local_end_off(S, Off, Fnlen, I, StartOff, Tcnt, Xloc, X16o, X17o, A64) ->
                     end,
                     K = al_car(Eff),
                     case (Tag =:= mem) of
-                        true -> Td = case al_truthy(A64) of
-                            true -> ((Kind =:= 6) orelse (Kind =:= 20));
-                            false -> ((Kind =:= 5) orelse (Kind =:= 6) orelse (Kind =:= 7))
-                        end,
+                        true -> Td = xa_dwl_frame_teardown_p(Pk, A64),
                         case (al_truthy(Td) orelse (K =:= 4)) of
                             true -> I;
                             false -> case (K =:= 0) of
                                 true -> Nxt;
                                 false -> case al_truthy(case al_truthy(A64) of
-                                    true -> xa_dwl_a64_fp_store_p(W, al_cdr(Xloc), X16o, X17o);
-                                    false -> xa_dwl_x64_fp_store_p(S, al_wrap((Off + I)), al_wrap((Off + Nxt)), al_cdr(Xloc))
+                                    true -> xa_dwl_a64_fp_store_p(W, al_cdr(Xloc), X16o, X17o, nil);
+                                    false -> xa_dwl_x64_fp_store_p(S, al_wrap((Off + I)), al_wrap((Off + Nxt)), al_cdr(Xloc), nil)
                                 end) of
                                     true -> I;
                                     false -> Nx = case al_truthy(A64) of
@@ -1589,6 +1645,80 @@ xa_dwl_local_end_off(S, Off, Fnlen, I, StartOff, Tcnt, Xloc, X16o, X17o, A64) ->
             end
     end.
 
+%% Recover `(x16o . x17o)` offsets relative to `x29` from up to two straight-line AArch64 instructions before `rel`.
+xa_dwl_a64_prev_x1617(S, Off, Rel, Tcnt, Nofall, Pmap) ->
+    P1 = case (is_map(Pmap) andalso
+        (not (is_map(Tcnt) andalso maps:is_key(Rel, Tcnt))) andalso
+        (not (is_map(Nofall) andalso maps:is_key(Rel, Nofall)))) of
+        true -> maps:get(Rel, Pmap, nil);
+        false -> nil
+    end,
+    case (not is_number(P1)) of
+        true -> [nil];
+        false ->
+            P2 = case ((not (is_map(Tcnt) andalso maps:is_key(P1, Tcnt))) andalso
+                (not (is_map(Nofall) andalso maps:is_key(P1, Nofall)))) of
+                true -> maps:get(P1, Pmap, nil);
+                false -> nil
+            end,
+            St0 = case is_number(P2) of
+                true ->
+                    W2 = xa_dwa_word(S, al_wrap((Off + P2))),
+                    xa_dwl_a64_track_x1617(W2, xa_dwl_effect_a64(W2), nil, nil);
+                false -> [nil]
+            end,
+            W1 = xa_dwa_word(S, al_wrap((Off + P1))),
+            xa_dwl_a64_track_x1617(W1, xa_dwl_effect_a64(W1), al_car(St0), al_cdr(St0))
+    end.
+
+%% True when a proven straight-line store to frame slot `[fp + val, fp + val + 8)` precedes `cur` within `steps`
+%% instructions without crossing a branch target, call, frame teardown, or unknown instruction.
+xa_dwl_mem_written_p(S, Off, Fnlen, Cur, Soff, Val, Tcnt, Nofall, Pmap, A64, Steps) ->
+    case ((Steps =< 0) orelse
+        ((Cur < Soff) andalso
+            ((is_map(Tcnt) andalso maps:is_key(Cur, Tcnt)) orelse
+                (is_map(Nofall) andalso maps:is_key(Cur, Nofall))))) of
+        true -> nil;
+        false ->
+            Prel = case is_map(Pmap) of
+                true -> maps:get(Cur, Pmap, nil);
+                false -> nil
+            end,
+            case (not is_number(Prel)) of
+                true -> nil;
+                false ->
+                    Pk = case al_truthy(A64) of
+                        true -> xa_dwa_decode(S, al_wrap((Off + Prel)), al_wrap((Off + Fnlen)));
+                        false -> xa_dwc_decode(S, al_wrap((Off + Prel)), al_wrap((Off + Fnlen)))
+                    end,
+                    case ((Pk =:= 0) orelse al_truthy(xa_dwl_frame_teardown_p(Pk, A64))) of
+                        true -> nil;
+                        false ->
+                            W = case al_truthy(A64) of
+                                true -> xa_dwa_word(S, al_wrap((Off + Prel)));
+                                false -> 0
+                            end,
+                            Eff = case al_truthy(A64) of
+                                true -> xa_dwl_effect_a64(W);
+                                false -> xa_dwl_effect(S, al_wrap((Off + Prel)), al_wrap((Off + Cur)))
+                            end,
+                            K = al_car(Eff),
+                            case ((K =:= 0) orelse (K =:= 3) orelse (K =:= 4)) of
+                                true -> nil;
+                                false -> case al_truthy(case al_truthy(A64) of
+                                    true ->
+                                        Xo = xa_dwl_a64_prev_x1617(S, Off, Prel, Tcnt, Nofall, Pmap),
+                                        xa_dwl_a64_fp_store_p(W, Val, al_car(Xo), al_cdr(Xo), true);
+                                    false -> xa_dwl_x64_fp_store_p(S, al_wrap((Off + Prel)), al_wrap((Off + Cur)), Val, true)
+                                end) of
+                                    true -> true;
+                                    false -> xa_dwl_mem_written_p(S, Off, Fnlen, Prel, Soff, Val, Tcnt, Nofall, Pmap, A64, al_wrap((Steps - 1)))
+                                end
+                            end
+                    end
+            end
+    end.
+
 %% Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil.
 xa_dwl_find_fn_entry(Lbls, M) ->
     case ((Lbls =:= nil orelse Lbls =:= []) orelse (not is_map(M))) of
@@ -1609,7 +1739,7 @@ xa_dwl_one_loclist(Saddr, Eaddr, Expr, Pos, Rel1) ->
     al_cons(Bytes, Rels).
 
 %% Validate one local record `rec` at its `xdbg_vs_*` start address, verifying branch-target, no-fall-through, and
-%% preceding-instruction register-write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
+%% preceding-instruction register/frame-slot write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
 xa_dwl_try_one_var(Rec, Fstarts, Flo, Fhi, Img, Vb, Tcnt, Nofall, Pmap, A64) ->
     Idx = al_at(Rec, 0),
     Saddr = case is_map(Fstarts) of
@@ -1626,13 +1756,14 @@ xa_dwl_try_one_var(Rec, Fstarts, Flo, Fhi, Img, Vb, Tcnt, Nofall, Pmap, A64) ->
                 false ->
                     Xloc = al_at(Rec, 5),
                     Off = al_wrap((Flo - Vb)),
+                    Fnlen = al_wrap((Fhi - Flo)),
                     Prel = case is_map(Pmap) of
                         true -> maps:get(Soff, Pmap, nil);
                         false -> nil
                     end,
                     WOk = case (al_car(Xloc) =:= mem) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
+                        true -> xa_dwl_mem_written_p(Img, Off, Fnlen, Soff, Soff, al_cdr(Xloc), Tcnt, Nofall, Pmap, A64, 4);
+                        false ->
                             case is_number(Prel) of
                                 true ->
                                     xa_dwl_inst_writes_loc_p(Img, al_wrap((Off + Prel)), al_wrap((Off + Soff)), Xloc, A64);
@@ -1642,7 +1773,7 @@ xa_dwl_try_one_var(Rec, Fstarts, Flo, Fhi, Img, Vb, Tcnt, Nofall, Pmap, A64) ->
                     case (not al_truthy(WOk)) of
                         true -> nil;
                         false ->
-                            Eoff = xa_dwl_local_end_off(Img, Off, al_wrap((Fhi - Flo)), Soff, Soff, Tcnt, Xloc, nil, nil, A64),
+                            Eoff = xa_dwl_local_end_off(Img, Off, Fnlen, Soff, Soff, Tcnt, Xloc, nil, nil, A64),
                             Eaddr = al_wrap((Flo + Eoff)),
                             Expr = xa_dwl_local_expr(al_at(Rec, 4), Xloc, A64),
                             case ((Eaddr =< Saddr) orelse (Eaddr > Fhi) orelse (al_len(Expr) =:= 0)) of
@@ -1690,21 +1821,21 @@ xa_dwl_collect_raw_vars(Recs, Fstarts, Flo, Fhi, Img, Vb, Tcnt, Nofall, Pmap, A6
             )
     end.
 
-%% Clip any earlier local record in `done` with the same name as `nm` so its range ends at or before `inner-s`.
-xa_dwl_clip_outer(Done, Nm, InnerS, Acc) ->
+%% Clip any earlier local record in `done` with the same name as `nm` that overlaps `[inner-s, inner-e)`.
+xa_dwl_clip_outer(Done, Nm, InnerS, InnerE, Acc) ->
     case (Done =:= nil orelse Done =:= []) of
         true -> lists:reverse(Acc);
         false ->
             It = al_car(Done),
-            case ((al_at(It, 0) =:= Nm) andalso (al_at(It, 5) > InnerS)) of
+            case ((al_at(It, 0) =:= Nm) andalso (al_at(It, 4) < InnerE) andalso (al_at(It, 5) > InnerS)) of
                 true ->
                     xa_dwl_clip_outer(
                         al_cdr(Done),
                         Nm,
                         InnerS,
+                        InnerE,
                         case (al_at(It, 4) < InnerS) of
-                            true ->
-                                al_cons(al_vec([
+                            true -> al_cons(al_vec([
                             al_at(It, 0),
                             al_at(It, 1),
                             al_at(It, 2),
@@ -1714,15 +1845,27 @@ xa_dwl_clip_outer(Done, Nm, InnerS, Acc) ->
                             al_at(It, 6),
                             al_at(It, 7)
                         ]), Acc);
-                            false -> Acc
+                            false -> case (al_at(It, 5) > InnerE) of
+                                true -> al_cons(al_vec([
+                            al_at(It, 0),
+                            al_at(It, 1),
+                            al_at(It, 2),
+                            al_at(It, 3),
+                            InnerE,
+                            al_at(It, 5),
+                            al_at(It, 6),
+                            al_at(It, 7)
+                        ]), Acc);
+                                false -> Acc
+                            end
                         end
                     );
-                false -> xa_dwl_clip_outer(al_cdr(Done), Nm, InnerS, al_cons(It, Acc))
+                false -> xa_dwl_clip_outer(al_cdr(Done), Nm, InnerS, InnerE, al_cons(It, Acc))
             end
     end.
 
 %% Resolve shadowed `let` bindings in `raws`: mark each shadowed inner binding for `DW_TAG_lexical_block` and clip
-%% any earlier outer binding of the same name at the inner binding's start address.
+%% any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 xa_dwl_resolve_shadows(Raws, Seen, Done) ->
     case (Raws =:= nil orelse Raws =:= []) of
         true -> Done;
@@ -1731,7 +1874,7 @@ xa_dwl_resolve_shadows(Raws, Seen, Done) ->
             Nm = al_at(It, 0),
             case maps:is_key(Nm, Seen) of
                 true ->
-                    Done1 = xa_dwl_clip_outer(Done, Nm, al_at(It, 4), nil),
+                    Done1 = xa_dwl_clip_outer(Done, Nm, al_at(It, 4), al_at(It, 5), nil),
                     Nit = al_vec([
                         al_at(It, 0),
                         al_at(It, 1),

@@ -1499,7 +1499,7 @@ pub fn xa_dw_abstract_subs(callees: Val, lmap: Val, off: Val, parts: Val, m: Val
         cons(xa_dw_join(reverse(parts)), m)
     } else {
         let nm = head(callees);
-        let fl = (if mapp(lmap) { lmap.get(nm) } else { None });
+        let fl = (if mapp(lmap) { xa_dw_get2(lmap, nm, xa_dw_line_key(nm)) } else { None });
         let file = (if pairp(fl) { head(fl) } else { 1 });
         let line = (if pairp(fl) { tail(fl) } else { 1 });
         let die = xa_dw_join(vec![xa_dw_u8(10), xa_dw_cstr(nm), xa_dw_uleb(file), xa_dw_uleb(line), xa_dw_u8(1)]);
@@ -1751,7 +1751,7 @@ pub fn xa_dw_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_of
     let bt = (if al_truthy(&(need_bt)) { xa_dw_base_types(off0) } else { cons("", HashMap::new()) });
     let off1 = al_wrap((off0 + head(bt).len()));
     let callees = if (mapp(inlm) && (inlm.len() > 0)) {
-        xa_dw_all_inl_callees(map_keys(inlm), inlm, HashMap::new(), None)
+        xa_dw_all_inl_callees(xa_dwc_isort(map_keys(inlm)), inlm, HashMap::new(), None)
     } else {
         None
     };

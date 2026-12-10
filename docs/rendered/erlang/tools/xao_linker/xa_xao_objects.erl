@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 241 fns, 0 structs | 35 effectful]
+% [Alien pure view (erlang) | 244 fns, 0 structs | 37 effectful]
 % effects: sys-exec=6, spawn=1
 -module(alien_mod).
 -export([xal_min2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_str_cmp_byte_loop/4, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_lstat_or_err/1, xal_stat_quiet/1, xal_lstat_quiet/1, xal_readlink_quiet/1, xal_read_regular/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_sh_me_script/0, xal_chk_pfx_script/0, xal_pgsafe_defs_script/0, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_output_staging/1, xal_rm_empty_stage/1, xal_publish_elf/2, xal_publish_elf_with_stage/3, xal_hex_ch/1, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_parse_cdata_ref/3, xal_pack_exports_loop/5, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_cdata_off_map/2, xal_pack_btbl_field/5, xal_pack_btbl_loop/4, xal_build_obj_full/17, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_btbl_field_end/5, xal_validate_btbl_bin/4, xal_cchk_mask_valid_p/1, xal_validate_cchk_bin/3, xal_decode_xao2/1, xal_decode_xao2_safe/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_btbl_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_btbl_args/3, xal_check_btbl_field_bounds/6, xal_check_exports_bounds/4, xal_check_btbl_bounds/4, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_check_rels_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_macho_arm64_valid_p/1, xal_build_macho_manifest/6]).
@@ -3681,6 +3681,18 @@ xal_macho_file_meta(Src) ->
         false -> [nil]
     end.
 
+%% Return true when `xs` is a proper list containing only strings.
+% local
+% -spec xal_macho_str_list_p(any()) -> boolean().
+xal_macho_str_list_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso is_list(al_car(Xs))) of
+            true -> xal_macho_str_list_p(al_cdr(Xs));
+            false -> nil
+        end
+    end.
+
 %% Read a cached per-module metadata entry `(mod-names . import-names)` from `cache-dir`, or nil on miss/corruption.
 % local
 % !caps: (!fs-ro !try)
@@ -3704,7 +3716,13 @@ xal_macho_read_meta_cache(Path, Mkey) ->
                         al_pairp(al_at(Pr, 1)) andalso
                         al_null(al_cdr(al_at(Pr, 1))) andalso
                         al_pairp(al_car(al_at(Pr, 1)))) of
-                        true -> al_car(al_at(Pr, 1));
+                        true ->
+                            Rec = al_car(al_at(Pr, 1)),
+                            case (al_truthy(xal_macho_str_list_p(al_car(Rec))) andalso
+                                al_truthy(xal_macho_str_list_p(al_cdr(Rec)))) of
+                                true -> Rec;
+                                false -> nil
+                            end;
                         false -> nil
                     end
             end
@@ -4138,15 +4156,124 @@ xal_macho_ensure_obj(TopoIdxs, Fvec, OrderedHashes, SrcMap, Compiler, TcMode, Ca
                                                 false ->
                                                     Dig = xal_sha256_hex(("MACHO-OBJ-V2\n" ++ Okey ++ "\n" ++ Bs)),
                                                     TmpSha = (ShaPath ++ ".tmp." ++ TmpTag),
-                                                    sys_rename(TmpObj, ObjPath),
-                                                    bytes_write_file(Dig, TmpSha, 384),
-                                                    sys_rename(TmpSha, ShaPath),
-                                                    {values, ObjPath, Bs, nil, nil}
+                                                    PubOk = case al_truthy(bytes_write_file(Dig, TmpSha, 384)) of
+                                                        true ->
+                                                            case al_truthy(sys_rename(TmpObj, ObjPath)) of
+                                                                true ->
+                                                                    sys_rename(TmpSha, ShaPath);
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end,
+                                                    case al_truthy(PubOk) of
+                                                        true -> {values, ObjPath, Bs, nil, nil};
+                                                        false ->
+                                                            al_try(fun() -> sys_unlink(TmpObj) end),
+                                                            al_try(fun() -> sys_unlink(TmpSha) end),
+                                                            {values, nil, nil, nil, ("Cannot publish cached Mach-O object: " ++ ObjPath)}
+                                                    end
                                             end
                                     end
                             end
                     end
             end
+    end.
+
+%% Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xal_macho_plan_safe_err(string(), string(), any(), any(), string(), string(), xal_strlist()) -> any().
+xal_macho_plan_safe_err(PlanP, CacheDir, KeyPath, StagingDir, CompilerLabel, ManifestPath, UserPaths) ->
+    case al_truthy(xal_lstat_symlink_p(PlanP)) of
+        true -> ("Refusing symlinked Darwin link plan output: " ++ PlanP);
+        false -> case al_truthy(begin
+            St = xal_lstat_or_err(PlanP),
+            case (is_list(St) andalso St =/= []) of true -> al_nth(3, St); false -> nil end
+        end) of
+            true -> ("Darwin link plan output is a directory: " ++ PlanP);
+            false -> {values, Calias, Cerr} = xal_output_cache_alias(PlanP, CacheDir, KeyPath, nil, StagingDir),
+            case al_truthy(Cerr) of
+                true -> Cerr;
+                false -> case al_truthy(Calias) of
+                    true -> Calias;
+                    false -> {values, Ialias, Ierr} = xal_output_input_alias(PlanP, [CompilerLabel | al_cons(ManifestPath, UserPaths)]),
+                    case al_truthy(Ierr) of
+                        true -> Ierr;
+                        false -> case al_truthy(Ialias) of
+                            true -> ("Darwin link plan output aliases a build input: " ++ Ialias);
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+%% from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
+% local
+% !caps: (!io !fs !exec !try)
+% -spec xal_macho_publish_pair(string(), string(), string(), string(), any()) -> any().
+xal_macho_publish_pair(OutPath, ArBytes, PlanP, PlanJson, StageInfo) ->
+    HaveStage = case al_truthy(StageInfo) of true -> (al_at(StageInfo, 0) =:= stage); false -> nil end,
+    Priv = case al_truthy(StageInfo) of true -> (al_at(StageInfo, 0) =:= priv); false -> nil end,
+    StRes = case al_truthy(HaveStage) of
+        true -> [al_at(StageInfo, 1)];
+        false -> case al_truthy(Priv) of
+            true -> [al_at(StageInfo, 1)];
+            false -> {values, D, E} = xal_output_staging(OutPath),
+            al_cons(D, E)
+        end
+    end,
+    Staging = al_car(StRes),
+    Serr = al_cdr(StRes),
+    case al_truthy(Serr) of
+        true -> Serr;
+        false ->
+            Odir = case al_truthy(Priv) of
+                true -> Staging;
+                false -> xal_path_dirname(Staging)
+            end,
+            Ts = al_str(sys_time_ns()),
+            ArTmp = case al_truthy(Priv) of
+                true -> xal_path_join(Odir, (".tmp_mar_" ++ Ts ++ "_" ++ al_sub(xal_hash16(OutPath), 0, 8)));
+                false -> xal_path_join(Staging, "archive.a")
+            end,
+            PlTmp = case al_truthy(Priv) of
+                true -> xal_path_join(Odir, (".tmp_mpl_" ++ Ts ++ "_" ++ al_sub(xal_hash16(PlanP), 0, 8)));
+                false -> xal_path_join(Staging, "plan.json")
+            end,
+            ArDst = xal_path_join(Odir, xal_path_basename(OutPath)),
+            PlDst = xal_path_join(Odir, xal_path_basename(PlanP)),
+            WAr = al_try(fun() -> bytes_write_file(ArBytes, ArTmp, 420) end),
+            WPl = case ((al_at(WAr, 0) =:= ok) andalso al_truthy(al_at(WAr, 1))) of
+                true -> al_try(fun() -> bytes_write_file(PlanJson, PlTmp, 420) end);
+                false -> al_vec([err, nil])
+            end,
+            Err = case (not ((al_at(WAr, 0) =:= ok) andalso al_truthy(al_at(WAr, 1)))) of
+                true -> ("Cannot write Mach-O archive: " ++ OutPath);
+                false -> case (not ((al_at(WPl, 0) =:= ok) andalso al_truthy(al_at(WPl, 1)))) of
+                    true -> ("Cannot write Darwin link plan: " ++ PlanP);
+                    false -> case (not al_truthy(sys_rename(ArTmp, ArDst))) of
+                        true -> ("Cannot publish Mach-O archive: " ++ OutPath);
+                        false -> case (not al_truthy(sys_rename(PlTmp, PlDst))) of
+                            true -> ("Cannot publish Darwin link plan: " ++ PlanP);
+                            false -> nil
+                        end
+                    end
+                end
+            end,
+            case al_truthy(Err) of
+                true ->
+                    al_try(fun() -> sys_unlink(ArTmp) end),
+                    al_try(fun() -> sys_unlink(PlTmp) end);
+                false -> nil
+            end,
+            case (al_truthy(HaveStage) orelse al_truthy(Priv)) of
+                true -> nil;
+                false -> xal_rm_empty_stage(Staging)
+            end,
+            Err
     end.
 
 %% Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
@@ -4161,6 +4288,8 @@ xal_build_macho_manifest(ManifestPath, OutPath, Compiler, CacheDir, WbPair, TTot
     end,
     CompKey = al_at(Compiler, 1),
     CompilerLabel = al_at(Compiler, 2),
+    KeyPath = al_vec_get_or(Compiler, 5, nil),
+    StagingDir = al_vec_get_or(Compiler, 6, nil),
     StageInfo = al_vec_get_or(Compiler, 8, nil),
     PreUpaths = al_vec_get_or(Compiler, 9, nil),
     TcMode = al_vec_get_or(Compiler, 10, ""),
@@ -4180,65 +4309,68 @@ xal_build_macho_manifest(ManifestPath, OutPath, Compiler, CacheDir, WbPair, TTot
             case al_truthy(Merr) of
                 true -> xal_fail_staged(StageInfo, Merr);
                 false ->
-                    {values, Fstats, SrcMap, Ferr} = xal_hash_all_sources_with_srcs(UserPaths, Nw),
-                    case al_truthy(Ferr) of
-                        true -> xal_fail_staged(StageInfo, Ferr);
+                    IsArOut = ((al_len(OutPath) >= 2) andalso
+                        (al_sub(OutPath, al_wrap((al_len(OutPath) - 2)), al_len(OutPath)) =:= ".a")),
+                    UseDarwinLd = case al_truthy(xal_host_darwin_p()) of true -> (not al_truthy(IsArOut)); false -> nil end,
+                    PlanP = (OutPath ++ ".darwin-link.json"),
+                    PlanErr = case al_truthy(UseDarwinLd) of
+                        true -> nil;
                         false ->
-                            Fvec = al_apply(vec, Fstats),
-                            NUser = al_len(Fvec),
-                            {values, Metas, ModOwner, ParseHits, ParseMisses} = xal_macho_load_metas_loop(0, NUser, Fvec, SrcMap, CompKey, CacheDir, nil, #{}, 0, 0),
-                            ScanNs = al_wrap((sys_time_ns() - TScan0)),
-                            TComp0 = sys_time_ns(),
-                            TopoIdxs = xal_macho_topo_all(0, NUser, Metas, ModOwner, #{}, nil),
-                            OrdHashes = xal_macho_idx_field(TopoIdxs, Fvec, 4, nil),
-                            {values, ObjPath, ObjBytes, ObjHit, Oerr} = xal_macho_ensure_obj(TopoIdxs, Fvec, OrdHashes, SrcMap, Compiler, TcMode, CacheDir),
-                            case al_truthy(Oerr) of
-                                true -> xal_fail_staged(StageInfo, Oerr);
+                            xal_macho_plan_safe_err(
+                                PlanP,
+                                CacheDir,
+                                KeyPath,
+                                StagingDir,
+                                CompilerLabel,
+                                ManifestPath,
+                                UserPaths
+                            )
+                    end,
+                    case al_truthy(PlanErr) of
+                        true -> xal_fail_staged(StageInfo, PlanErr);
+                        false ->
+                            {values, Fstats, SrcMap, Ferr} = xal_hash_all_sources_with_srcs(UserPaths, Nw),
+                            case al_truthy(Ferr) of
+                                true -> xal_fail_staged(StageInfo, Ferr);
                                 false ->
-                                    CompNs = al_wrap((sys_time_ns() - TComp0)),
-                                    TLnk0 = sys_time_ns(),
-                                    IsArOut = ((al_len(OutPath) >= 2) andalso
-                                        (al_sub(OutPath, al_wrap((al_len(OutPath) - 2)), al_len(OutPath)) =:= ".a")),
-                                    UseDarwinLd = case al_truthy(xal_host_darwin_p()) of true -> (not al_truthy(IsArOut)); false -> nil end,
-                                    PlanP = (OutPath ++ ".darwin-link.json"),
-                                    LinkErr = case al_truthy(UseDarwinLd) of
-                                        true ->
-                                            Lx = sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", ObjPath, "-o", OutPath], ""),
-                                            case (al_car(Lx) =:= 0) of
-                                                true -> nil;
-                                                false -> ("clang arm64 link failed: " ++ al_nth(2, Lx))
-                                            end;
+                                    Fvec = al_apply(vec, Fstats),
+                                    NUser = al_len(Fvec),
+                                    {values, Metas, ModOwner, ParseHits, ParseMisses} = xal_macho_load_metas_loop(0, NUser, Fvec, SrcMap, CompKey, CacheDir, nil, #{}, 0, 0),
+                                    ScanNs = al_wrap((sys_time_ns() - TScan0)),
+                                    TComp0 = sys_time_ns(),
+                                    TopoIdxs = xal_macho_topo_all(0, NUser, Metas, ModOwner, #{}, nil),
+                                    OrdHashes = xal_macho_idx_field(TopoIdxs, Fvec, 4, nil),
+                                    {values, ObjPath, ObjBytes, ObjHit, Oerr} = xal_macho_ensure_obj(TopoIdxs, Fvec, OrdHashes, SrcMap, Compiler, TcMode, CacheDir),
+                                    case al_truthy(Oerr) of
+                                        true -> xal_fail_staged(StageInfo, Oerr);
                                         false ->
-                                            ArBytes = xal_bsd_ar_pack("app.o", ObjBytes),
-                                            TmpAr = (OutPath ++ ".tmp." ++ al_str(sys_time_ns())),
-                                            PlanJson = xal_macho_link_plan_json(OutPath, ObjPath, ParseHits, ParseMisses, ObjHit),
-                                            TmpPl = (PlanP ++ ".tmp." ++ al_str(sys_time_ns())),
-                                            case (al_truthy(bytes_write_file(ArBytes, TmpAr, 420)) andalso al_truthy(sys_rename(TmpAr, OutPath))) of
+                                            CompNs = al_wrap((sys_time_ns() - TComp0)),
+                                            TLnk0 = sys_time_ns(),
+                                            LinkErr = case al_truthy(UseDarwinLd) of
                                                 true ->
-                                                    case (al_truthy(bytes_write_file(PlanJson, TmpPl, 420)) andalso al_truthy(sys_rename(TmpPl, PlanP))) of
+                                                    Lx = sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", ObjPath, "-o", OutPath], ""),
+                                                    case (al_car(Lx) =:= 0) of
                                                         true -> nil;
-                                                        false ->
-                                                            sys_unlink(TmpPl),
-                                                            ("Cannot write Darwin link plan: " ++ PlanP)
+                                                        false -> ("clang arm64 link failed: " ++ al_nth(2, Lx))
                                                     end;
                                                 false ->
-                                                    sys_unlink(TmpAr),
-                                                    ("Cannot write Mach-O archive: " ++ OutPath)
-                                            end
-                                    end,
-                                    case al_truthy(LinkErr) of
-                                        true -> xal_fail_staged(StageInfo, LinkErr);
-                                        false ->
-                                            LnkNs = al_wrap((sys_time_ns() - TLnk0)),
-                                            TotNs = al_wrap((sys_time_ns() - TTot0)),
-                                            OutBs = case xal_read_input(OutPath) of
-                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                _ ->
-                                                    ""
+                                                    ArBytes = xal_bsd_ar_pack("app.o", ObjBytes),
+                                                    PlanJson = xal_macho_link_plan_json(OutPath, ObjPath, ParseHits, ParseMisses, ObjHit),
+                                                    xal_macho_publish_pair(OutPath, ArBytes, PlanP, PlanJson, StageInfo)
                                             end,
-                                            OutSz = al_len(OutBs),
-                                            xal_cleanup_stage_info(StageInfo),
-                                            {values, al_vec([
+                                            case al_truthy(LinkErr) of
+                                                true -> xal_fail_staged(StageInfo, LinkErr);
+                                                false ->
+                                                    LnkNs = al_wrap((sys_time_ns() - TLnk0)),
+                                                    TotNs = al_wrap((sys_time_ns() - TTot0)),
+                                                    OutBs = case xal_read_input(OutPath) of
+                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                        _ ->
+                                                            ""
+                                                    end,
+                                                    OutSz = al_len(OutBs),
+                                                    xal_cleanup_stage_info(StageInfo),
+                                                    {values, al_vec([
     OutPath,
     ManifestPath,
     CompilerLabel,
@@ -4270,6 +4402,7 @@ xal_build_macho_manifest(ManifestPath, OutPath, Compiler, CacheDir, WbPair, TTot
         false -> PlanP
     end
 ]), nil}
+                                            end
                                     end
                             end
                     end
