@@ -576,9 +576,10 @@ void run_guest_scenario_h(uint32_t blk_op) {
         serial_puts(" full_fnv="); serial_put_u64(fnv52_full_fb());
         serial_puts("\n");
     } else {
-        const char *ecode = (vrc == DHW_BLK_VFY_ROLLBACK) ? "BLK_ROLLBACK"
-                          : (vrc == DHW_BLK_VFY_TAMPER)   ? "BLK_TAMPER"
-                                                          : "BLK_IO_ERR";
+        const char *ecode = (vrc == DHW_BLK_VFY_ROLLBACK)        ? "BLK_ROLLBACK"
+                          : (vrc == DHW_BLK_VFY_DIGEST_MISMATCH) ? "BLK_DIGEST_MISMATCH"
+                          : (vrc == DHW_BLK_VFY_TAMPER)          ? "BLK_TAMPER"
+                                                                 : "BLK_IO_ERR";
         serial_puts("DESKTOP_HW_BLK_ERR code="); serial_puts(ecode);
         serial_puts(" nv_epoch="); serial_put_u64(nv_ep);
         serial_puts(" tpm_epoch="); serial_put_u64(tpm_ep);
