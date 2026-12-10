@@ -341,8 +341,15 @@ xa_air_rt_w1d_pvec_part_02() ->
                         [
                             'let',
                             [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [i, i64, [sar, wi, 3]]],
-                            ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                            ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
+                            [
+                                'if',
+                                ['u>=', i, n],
+                                [
+                                    progn,
+                                    ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
+                                    ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]]
+                                ]
+                            ],
                             [
                                 'let',
                                 [[wv, i64, ['val->i64', val_v]]],
@@ -351,15 +358,10 @@ xa_air_rt_w1d_pvec_part_02() ->
                                     ['and', ['==', ['and', wv, 7], 0], ['!=', ['tc-load', sandbox], 2]],
                                     [
                                         'let*',
-                                        [
-                                            [totb, i64, ['+', 16, [shl, n, 3]]],
-                                            [cur, i64, ['hp-get']],
-                                            [lim, i64, ['hl-get']],
-                                            [nxt, i64, ['+', cur, totb]]
-                                        ],
+                                        [[totb, i64, ['+', 16, [shl, n, 3]]], [cur, i64, ['hp-get']], [nxt, i64, ['+', cur, totb]]],
                                         [
                                             'if',
-                                            ['and', ['u>=', nxt, cur], ['u<=', nxt, lim]],
+                                            ['and', ['u>=', nxt, cur], ['u<=', nxt, ['hl-get']]],
                                             [
                                                 progn,
                                                 ['hp-set', nxt],
@@ -442,8 +444,15 @@ xa_air_rt_w1d_pvec_part_02() ->
                             [
                                 'let',
                                 [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [i, i64, [sar, wi, 3]]],
-                                ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                                ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
+                                [
+                                    'if',
+                                    ['u>=', i, n],
+                                    [
+                                        progn,
+                                        ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
+                                        ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]]
+                                    ]
+                                ],
                                 [
                                     'let',
                                     [[wv, i64, ['val->i64', val_v]]],
@@ -737,8 +746,15 @@ xa_air_rt_w1d_pvec_part_03() ->
                         [
                             'let',
                             [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [i, i64, [sar, wi, 3]]],
-                            ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                            ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
+                            [
+                                'if',
+                                ['u>=', i, n],
+                                [
+                                    progn,
+                                    ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
+                                    ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]]
+                                ]
+                            ],
                             [
                                 'if',
                                 ['!=', ['tc-load', sandbox], 2],
@@ -858,8 +874,15 @@ xa_air_rt_w1d_pvec_part_04() ->
                             [
                                 'let',
                                 [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [i, i64, [sar, wi, 3]]],
-                                ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                                ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
+                                [
+                                    'if',
+                                    ['u>=', i, n],
+                                    [
+                                        progn,
+                                        ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
+                                        ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]]
+                                    ]
+                                ],
                                 [
                                     'let*',
                                     [[wv, i64, ['val->i64', val_v]], [tg, i64, ['and', wv, 7]]],
@@ -1992,8 +2015,15 @@ xa_air_rt_w1d_pvec_part_10() ->
                         [
                             'let',
                             [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [i, i64, [sar, wi, 3]]],
-                            ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                            ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
+                            [
+                                'if',
+                                ['u>=', i, n],
+                                [
+                                    progn,
+                                    ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
+                                    ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]]
+                                ]
+                            ],
                             [
                                 'let',
                                 [[wv, i64, ['val->i64', val_v]]],
@@ -2099,8 +2129,15 @@ xa_air_rt_w1d_pvec_part_10() ->
                             [
                                 'let',
                                 [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [i, i64, [sar, wi, 3]]],
-                                ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                                ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
+                                [
+                                    'if',
+                                    ['u>=', i, n],
+                                    [
+                                        progn,
+                                        ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
+                                        ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]]
+                                    ]
+                                ],
                                 [
                                     'let',
                                     [[wv, i64, ['val->i64', val_v]]],
@@ -3125,8 +3162,15 @@ xa_air_rt_w1d_pvec_part_15() ->
                         [
                             'let',
                             [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [i, i64, [sar, wi, 3]]],
-                            ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                            ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
+                            [
+                                'if',
+                                ['u>=', i, n],
+                                [
+                                    progn,
+                                    ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
+                                    ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]]
+                                ]
+                            ],
                             [
                                 'let',
                                 [[wv, i64, ['val->i64', val_v]]],
@@ -3143,7 +3187,7 @@ xa_air_rt_w1d_pvec_part_15() ->
                                 [
                                     'let',
                                     [[iv, i64, [sar, wv, 3]]],
-                                    ['if', ['or', ['<', iv, -2147483648], ['>', iv, 2147483647]], [tailcall, "rt_w1d_err_i32_rng_val"]],
+                                    ['if', ['!=', [sext, i64, [trunc, i32, iv]], iv], [tailcall, "rt_w1d_err_i32_rng_val"]],
                                     [
                                         'if',
                                         ['!=', ['tc-load', sandbox], 2],
@@ -3228,8 +3272,15 @@ xa_air_rt_w1d_pvec_part_15() ->
                             [
                                 'let',
                                 [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [i, i64, [sar, wi, 3]]],
-                                ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                                ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
+                                [
+                                    'if',
+                                    ['u>=', i, n],
+                                    [
+                                        progn,
+                                        ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
+                                        ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]]
+                                    ]
+                                ],
                                 [
                                     'let',
                                     [[wv, i64, ['val->i64', val_v]]],
@@ -3246,7 +3297,7 @@ xa_air_rt_w1d_pvec_part_15() ->
                                     [
                                         'let',
                                         [[iv, i64, [sar, wv, 3]]],
-                                        ['if', ['or', ['<', iv, -2147483648], ['>', iv, 2147483647]], [tailcall, "rt_w1d_err_i32_rng_val"]],
+                                        ['if', ['!=', [sext, i64, [trunc, i32, iv]], iv], [tailcall, "rt_w1d_err_i32_rng_val"]],
                                         [storex, i32, ['i64->ptr', ov], i, 4, 16, [trunc, i32, iv]],
                                         [ret, v]
                                     ]
@@ -3953,8 +4004,15 @@ xa_air_rt_w1d_pvec_part_19() ->
                         [
                             'let',
                             [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [i, i64, [sar, wi, 3]]],
-                            ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                            ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
+                            [
+                                'if',
+                                ['u>=', i, n],
+                                [
+                                    progn,
+                                    ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
+                                    ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]]
+                                ]
+                            ],
                             [
                                 'let',
                                 [[wv, i64, ['val->i64', val_v]]],
@@ -4056,8 +4114,15 @@ xa_air_rt_w1d_pvec_part_19() ->
                             [
                                 'let',
                                 [[n, i64, [load, i64, ['i64->ptr', ov], 8]], [i, i64, [sar, wi, 3]]],
-                                ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
-                                ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]],
+                                [
+                                    'if',
+                                    ['u>=', i, n],
+                                    [
+                                        progn,
+                                        ['if', ['<', i, 0], ['set!', i, ['+', i, n]]],
+                                        ['if', ['u>=', i, n], [tailcall, "rt_prim_oob_val"]]
+                                    ]
+                                ],
                                 [
                                     'let',
                                     [[wv, i64, ['val->i64', val_v]]],

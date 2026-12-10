@@ -375,9 +375,6 @@
           (list 'data "rt_d_simd_ws" "raw" (xa-air-rt-w1d-splats32-rev (reverse (list 9 10 13 32)) nil)))
         (simd-hmask
           (list 'data "rt_d_simd_hmask" "raw" (xa-air-rt-w1d-hmask-rev 32 nil)))
-        (simd-delim
-          (list 'data "rt_d_simd_delim" "raw"
-            (xa-air-rt-w1d-splats32-rev (reverse (list 9 10 13 32 34 39 40 41 44 59 96)) nil)))
         (simd-atom-k
           (list 'data "rt_d_simd_atom_k" "raw"
             (xa-air-rt-w1d-splats32-rev (reverse (list 211 59 96)) nil)))
@@ -435,13 +432,12 @@
                 (cons lut-delim
                   (cons simd-ws
                     (cons simd-hmask
-                      (cons simd-delim
-                        (cons simd-atom-k
-                          (cons bit32
-                            (cons hmac-consts
-                              (cons crc32c-s8
-                                (cons mask8-idx
-                                  (xa-append-fast strs (xa-append-fast (xa-air-rt-w1d-html-data) (xa-append-fast (xa-air-rt-w1d-aead-data) (xa-append-fast (xa-air-rt-w1d-blake2b-data) (xa-append-fast (xa-air-rt-w1d-sha1-data) (xa-append-fast (xa-air-rt-w1d-hmac-data) (xa-append-fast (xa-air-rt-w1d-modexp-data) (xa-air-rt-w1d-siv-data)))))))))))))))))))))))))
+                      (cons simd-atom-k
+                        (cons bit32
+                          (cons hmac-consts
+                            (cons crc32c-s8
+                              (cons mask8-idx
+                                (xa-append-fast strs (xa-append-fast (xa-air-rt-w1d-html-data) (xa-append-fast (xa-air-rt-w1d-aead-data) (xa-append-fast (xa-air-rt-w1d-blake2b-data) (xa-append-fast (xa-air-rt-w1d-sha1-data) (xa-append-fast (xa-air-rt-w1d-hmac-data) (xa-append-fast (xa-air-rt-w1d-modexp-data) (xa-air-rt-w1d-siv-data))))))))))))))))))))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Routines Group A: Shared Errors, Nursery Check & Numeric/Index Helpers
@@ -1772,32 +1768,45 @@
             (ret s)))
         (portable (ret 0))))
 
-    ;; SSE2 byte-slice equality (1/0) of n = lb bytes at pa/pb: the final (possibly overlapping) 16-byte block ending at
-    ;; n first, then the 16-byte blocks before it; n < 16 compares two overlapping 8-byte words, or bytes when n < 8.
-    ;; Every read stays inside [0, n).
+    ;; SSE2 byte-range equality returning 1/0: checks pointer equality, 32-byte unrolled loop for n >= 32 (tail first),
+    ;; two 16-byte blocks for 16..31B, and branchless overlapping 8/4/2/1-byte compares below 16B. Reads stay in [0, n).
     (routine "rt_w1x_eq_bytes" ((pa i64) (n i64) (pb i64) (lb i64)) -> (i64)
       (attrs noguard)
       (impl
         (x86-64
           (if (!= n lb) (ret 0))
+          (if (== pa pb) (ret 1))
           (if (>= n 16)
             (let ((a ptr (i64->ptr pa))
-                  (b ptr (i64->ptr pb))
-                  (k i64 (shr (- n 1) 4)))
-              (if (!= (vmask (veq (vload (vec i8 16) a (- n 16)) (vload (vec i8 16) b (- n 16)))) 65535) (ret 0))
-              (while (> k 0)
-                (if (!= (vmask (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0))) 65535) (ret 0))
-                (set! a (ptr+ a 16))
-                (set! b (ptr+ b 16))
-                (set! k (- k 1)))
-              (ret 1)))
-          (if (>= n 8)
-            (ret (if (and (== (load i64 (i64->ptr pa) 0) (load i64 (i64->ptr pb) 0))
-                          (== (load i64 (i64->ptr pa) (- n 8)) (load i64 (i64->ptr pb) (- n 8)))) 1 0)))
-          (let ((i i64 0))
-            (while (< i n)
-              (if (!= (zext i64 (load i8 (i64->ptr pa) i)) (zext i64 (load i8 (i64->ptr pb) i))) (ret 0))
-              (set! i (+ i 1)))
+                  (b ptr (i64->ptr pb)))
+              (if (>= n 32)
+                (let ((k i64 (shr (- n 1) 5)))
+                  (if (!= (and (vmask (veq (vload (vec i8 16) a (- n 32)) (vload (vec i8 16) b (- n 32))))
+                               (vmask (veq (vload (vec i8 16) a (- n 16)) (vload (vec i8 16) b (- n 16))))) 65535)
+                    (ret 0))
+                  (while (> k 0)
+                    (if (!= (and (vmask (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0)))
+                                 (vmask (veq (vload (vec i8 16) a 16) (vload (vec i8 16) b 16)))) 65535)
+                      (ret 0))
+                    (set! a (ptr+ a 32))
+                    (set! b (ptr+ b 32))
+                    (set! k (- k 1)))
+                  (ret 1)))
+              (ret (select (== (and (vmask (veq (vload (vec i8 16) a 0) (vload (vec i8 16) b 0)))
+                                    (vmask (veq (vload (vec i8 16) a (- n 16)) (vload (vec i8 16) b (- n 16))))) 65535)
+                     1 0))))
+          (let ((a ptr (i64->ptr pa)) (b ptr (i64->ptr pb)))
+            (if (>= n 8)
+              (ret (select (== (or (xor (load i64 a 0) (load i64 b 0))
+                                   (xor (load i64 a (- n 8)) (load i64 b (- n 8)))) 0) 1 0)))
+            (if (>= n 4)
+              (ret (select (== (or (xor (zext i64 (load i32 a 0)) (zext i64 (load i32 b 0)))
+                                   (xor (zext i64 (load i32 a (- n 4))) (zext i64 (load i32 b (- n 4))))) 0) 1 0)))
+            (if (>= n 2)
+              (ret (select (== (or (xor (zext i64 (load i16 a 0)) (zext i64 (load i16 b 0)))
+                                   (xor (zext i64 (load i16 a (- n 2))) (zext i64 (load i16 b (- n 2))))) 0) 1 0)))
+            (if (== n 1)
+              (ret (select (== (zext i64 (load i8 a 0)) (zext i64 (load i8 b 0))) 1 0)))
             (ret 1)))
         (portable (ret 0))))
 
@@ -1998,64 +2007,52 @@
 ;; `rt_w1x_scan_atom_avx`, verbatim in template order.
 (def- xa-air-rt-w1d-simd-part-09 ()
   '(
-    ;; AVX2/NEON bytes-scan-atom from pos (slen - pos >= 32 on x86-64, >= 16 on AArch64): 11 delimiter splats on
-    ;; x86-64 AVX2, 3-op range+eq classifier ((v + 211) | v | (v == 59) | (v == 96)) on AArch64 NEON, plus tail block.
+    ;; 32-byte/iter (2x16B SSE2 on x86-64, 16B NEON on AArch64) bytes-scan-atom from pos: 3-constant range+eq
+    ;; classifier ((v + 211) | v | (v == 59) | (v == 96)) verified in rt_d_lut_delim, plus masked overlapping tail.
     (routine "rt_w1x_scan_atom_avx" ((sp ptr) (pos i64) (slen i64)) -> (val)
       (attrs noguard)
       (impl
         (x86-64
-          (let* ((tb ptr (i64->ptr (val->i64 (data "rt_d_simd_delim"))))
-                 (k0 (vec i8 32) (vload (vec i8 32) tb 0))
-                 (k1 (vec i8 32) (vload (vec i8 32) tb 32))
-                 (k2 (vec i8 32) (vload (vec i8 32) tb 64))
-                 (k3 (vec i8 32) (vload (vec i8 32) tb 96))
-                 (k4 (vec i8 32) (vload (vec i8 32) tb 128))
-                 (k5 (vec i8 32) (vload (vec i8 32) tb 160))
-                 (k6 (vec i8 32) (vload (vec i8 32) tb 192))
-                 (k7 (vec i8 32) (vload (vec i8 32) tb 224))
-                 (k8 (vec i8 32) (vload (vec i8 32) tb 256))
-                 (k9 (vec i8 32) (vload (vec i8 32) tb 288))
-                 (k10 (vec i8 32) (vload (vec i8 32) tb 320))
-                 (cur ptr (ptr+ sp pos)))
+          (let* ((ak ptr (i64->ptr (val->i64 (data "rt_d_simd_atom_k"))))
+                 (k211 (vec i8 16) (vload (vec i8 16) ak 0))
+                 (k59 (vec i8 16) (vload (vec i8 16) ak 32))
+                 (k96 (vec i8 16) (vload (vec i8 16) ak 64))
+                 (lut ptr (i64->ptr (val->i64 (data "rt_d_lut_delim")))))
             (while (<= (+ pos 32) slen)
-              (let* ((v (vec i8 32) (vload (vec i8 32) cur 0))
-                     (acc (vec i8 32) (veq v k0)))
-                (set! acc (vor acc (veq v k1)))
-                (set! acc (vor acc (veq v k2)))
-                (set! acc (vor acc (veq v k3)))
-                (set! acc (vor acc (veq v k4)))
-                (set! acc (vor acc (veq v k5)))
-                (set! acc (vor acc (veq v k6)))
-                (set! acc (vor acc (veq v k7)))
-                (set! acc (vor acc (veq v k8)))
-                (set! acc (vor acc (veq v k9)))
-                (set! acc (vor acc (veq v k10)))
-                (let ((m i64 (vmask acc)))
-                  (if (!= m 0) (progn (vzeroupper) (ret (fix-word (shl (+ pos (ctz m)) 3)))))))
-              (set! cur (ptr+ cur 32))
+              (let* ((v0 (vec i8 16) (vload (vec i8 16) sp pos))
+                     (v1 (vec i8 16) (vload (vec i8 16) sp (+ pos 16)))
+                     (m0 i64 (vmask (vor (vor (vadd v0 k211) v0) (vor (veq v0 k59) (veq v0 k96)))))
+                     (m1 i64 (vmask (vor (vor (vadd v1 k211) v1) (vor (veq v1 k59) (veq v1 k96)))))
+                     (m i64 (or m0 (shl m1 16))))
+                (while (!= m 0)
+                  (let ((idx i64 (+ pos (ctz m))))
+                    (if (!= (zext i64 (load i8 lut (zext i64 (load i8 sp idx)))) 0)
+                      (ret (fix-word (shl idx 3))))
+                    (set! m (and m (- m 1))))))
               (set! pos (+ pos 32)))
+            (if (<= (+ pos 16) slen)
+              (let* ((v (vec i8 16) (vload (vec i8 16) sp pos))
+                     (m i64 (vmask (vor (vor (vadd v k211) v) (vor (veq v k59) (veq v k96))))))
+                (while (!= m 0)
+                  (let ((idx i64 (+ pos (ctz m))))
+                    (if (!= (zext i64 (load i8 lut (zext i64 (load i8 sp idx)))) 0)
+                      (ret (fix-word (shl idx 3))))
+                    (set! m (and m (- m 1)))))
+                (set! pos (+ pos 16))))
             (if (< pos slen)
-              (let* ((last i64 (- slen 32))
-                     (v (vec i8 32) (vload (vec i8 32) sp last))
-                     (acc (vec i8 32) (veq v k0)))
-                (set! acc (vor acc (veq v k1)))
-                (set! acc (vor acc (veq v k2)))
-                (set! acc (vor acc (veq v k3)))
-                (set! acc (vor acc (veq v k4)))
-                (set! acc (vor acc (veq v k5)))
-                (set! acc (vor acc (veq v k6)))
-                (set! acc (vor acc (veq v k7)))
-                (set! acc (vor acc (veq v k8)))
-                (set! acc (vor acc (veq v k9)))
-                (set! acc (vor acc (veq v k10)))
-                (let* ((hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
-                       (m i64 (and (vmask acc) (load i64 hm (shl (- pos last) 3)))))
-                  (if (!= m 0) (progn (vzeroupper) (ret (fix-word (shl (+ last (ctz m)) 3))))))))
-            (vzeroupper)
+              (let* ((last i64 (- slen 16))
+                     (v (vec i8 16) (vload (vec i8 16) sp last))
+                     (hm ptr (i64->ptr (val->i64 (data "rt_d_simd_hmask"))))
+                     (m i64 (and (vmask (vor (vor (vadd v k211) v) (vor (veq v k59) (veq v k96))))
+                                 (load i64 hm (shl (- pos last) 3)))))
+                (while (!= m 0)
+                  (let ((idx i64 (+ last (ctz m))))
+                    (if (!= (zext i64 (load i8 lut (zext i64 (load i8 sp idx)))) 0)
+                      (ret (fix-word (shl idx 3))))
+                    (set! m (and m (- m 1)))))))
             (ret (fix-word (shl slen 3)))))
-        ;; Windows x64 allocates only xmm0..xmm5, too few for the eleven 32-byte delimiter splats of the x86-64 arm:
-        ;; the AArch64 range+eq classifier on 16-byte SSE2 blocks (as rt_b_bytes_scan_atom's own 16-byte loop), every
-        ;; candidate byte of the pmovmskb mask confirmed in rt_d_lut_delim, then the masked overlapping tail block.
+        ;; Windows x64 allocates only xmm0..xmm5: run the 3-constant SSE2 range+eq classifier 16 bytes at a time,
+        ;; confirming every pmovmskb candidate in rt_d_lut_delim, followed by the masked overlapping tail block.
         (windows
           (let* ((ak ptr (i64->ptr (val->i64 (data "rt_d_simd_atom_k"))))
                  (k211 (vec i8 16) (vload (vec i8 16) ak 0))
