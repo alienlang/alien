@@ -212,31 +212,16 @@
   ;; foreign content inserts; every other mode ignores NULs, so a run behaves as that many tokens). It loops to end
   ;; itself, so the `<` search of step runs once per text run however many NUL runs or references it holds, and leaves
   ;; to step on an error or a tokenizer state change.
-  (def- data-text ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (pos i64) (end i64) (amp i64)
-                   (nul i64)) -> (res/Result HtmlDoc str)
-    (if (or (fx>= pos end) (not (fx= (d/reg m err) 0)) (not (fx= (d/reg m tstate) 0))) (step s n m strs names pos amp nul)
-      (let* ((amp2 (next-of s pos n amp 38)) (nul2 (next-of s pos n nul 0)))
-        (cond
-          ((and (fx>= amp2 end) (fx>= nul2 end)) (step s n (deliver m s strs -1 pos end) strs names end amp2 nul2))
-          ((fx< nul2 amp2)
-           (let* (((m1 !i64-vec) (if (fx> nul2 pos) (deliver m s strs -1 pos nul2) m)) (re (nul-end s nul2 end)))
-             (data-text s n (nul-run m1 s strs (fx- re nul2)) strs names re end amp2 nul2)))
-          (t (let* ((stop (if (fx< nul2 end) nul2 end))
-                    (v (ent/html-decode-refs s pos stop nil))
-                    (id (pvec-len strs)) (strs1 (pvec-push strs v)))
-               (data-text s n (deliver m s strs1 id 0 (len v)) strs1 names stop end amp2 nul2)))))))
-
-  ;; Emits the CDATA section text s[pos..end) (13.2.5.69): plain runs as source slices and each run of NULs as NUL
-  ;; tokens, since the tree builder decides what U+0000 becomes (U+FFFD in foreign content without clearing
-  ;; frameset-ok, nothing at an integration point); then resumes the main loop at nx. The next-NUL position is cached
-  ;; in nul like data-text, so many CDATA sections never rescan the rest of the input; an error ends the parse at once.
-  (def- cdata-text ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (pos i64) (end i64) (nx i64)
-                    (amp i64) (nul i64)) -> (res/Result HtmlDoc str)
-    (if (not (fx= (d/reg m err) 0)) (res/Err (err-msg (d/reg m err)))
+  ;; Delivers CDATA section text s[pos..end) into m (NUL runs as U+FFFD tokens), storing updated next-NUL cursor in res.
+  (def- cdata-deliver ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (pos i64) (end i64) (nul i64)) -> !i64-vec
+    (if (not (fx= (d/reg m err) 0))
+      (d/set-reg m res nul)
       (let* ((nul2 (next-of s pos n nul 0)) (z (if (fx< nul2 end) nul2 end)))
-        (if (fx>= z end) (step s n (if (fx> end pos) (deliver m s strs -1 pos end) m) strs names nx amp nul2)
-          (let* (((m1 !i64-vec) (if (fx> z pos) (deliver m s strs -1 pos z) m)) (re (nul-end s z end)))
-            (cdata-text s n (nul-run m1 s strs (fx- re z)) strs names re end nx amp nul2))))))
+        (if (fx>= z end)
+          (d/set-reg (if (fx> end pos) (deliver m s strs -1 pos end) m) res nul2)
+          (let* (((m1 !i64-vec) (if (fx> z pos) (deliver m s strs -1 pos z) m))
+                 (re (nul-end s z end)))
+            (cdata-deliver s n (nul-run m1 s strs (fx- re z)) strs re end nul2))))))
 
   ;; Pushes a string to the table unless it is a plain slice, returning (values src a b strs) for s[a..b) after NUL
   ;; repair (and reference decoding when refs? holds).
@@ -250,81 +235,104 @@
   (def- nul-in? ((s str) (i i64) (b i64)) -> bool
     (and (fx< i b) (or (fx= (byte s i) 0) (nul-in? s (fx+ i 1) b))))
 
-  ;; Handles a start tag whose name is s[a..b): collects attributes and dispatches it.
-  (def- start-tag ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (a i64) (b i64) (amp i64)
-                   (nul i64)) -> (res/Result HtmlDoc str)
+  ;; Pure helper: scans a start tag name & attributes without touching the unique arena, returning (values kind nx id attrs strs names).
+  (def- scan-start-tag ((s str) (n i64) (strs (pvec str)) (names (map str i64)) (a i64) (b i64) (lim i64))
+    -> (values i64 i64 i64 (list i64) (pvec str) (map str i64))
     (bind (id strs1 names1) (intern s strs names a b)
-      (let ((lim (d/reg m lim-attrs)))
-        (bind (kind nx attrs strs2) (collect-attrs s n strs1 b nil 0 lim (make-map))
-          (cond
-            ((fx= kind -2) (res/Err (err-msg 4)))
-            ((fx= kind (tok/tk eof)) (step s n m strs2 names1 n amp nul))
-            (t (step s n (deliver-tok m s strs2 (d/tt start) id attrs (if (fx= kind (tok/tk sclose)) 1 0) 0 0)
-                     strs2 names1 nx amp nul)))))))
+      (bind (kind nx attrs strs2) (collect-attrs s n strs1 b nil 0 lim (make-map))
+        (values kind nx id attrs strs2 names1))))
 
-  ;; Handles an end tag whose name is s[a..b).
-  (def- end-tag ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (a i64) (b i64) (amp i64)
-                 (nul i64)) -> (res/Result HtmlDoc str)
+  ;; Pure helper: scans an end tag name & trailing attributes without touching the unique arena.
+  (def- scan-end-tag ((s str) (n i64) (strs (pvec str)) (names (map str i64)) (a i64) (b i64))
+    -> (values i64 i64 i64 (pvec str) (map str i64))
     (bind (id strs1 names1) (intern s strs names a b)
       (bind (kind nx) (skip-attrs s n b)
-        (if (fx= kind (tok/tk eof)) (step s n m strs1 names1 n amp nul)
-          (step s n (deliver-tok m s strs1 (d/tt end) id nil 0 0 0) strs1 names1 nx amp nul)))))
+        (values kind nx id strs1 names1))))
 
-  ;; Handles a DOCTYPE token whose body starts at i.
-  (def- doctype-tok ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (i i64) (amp i64) (nul i64))
-    -> (res/Result HtmlDoc str)
+  ;; Pure helper: scans a DOCTYPE token body starting at i without touching the unique arena.
+  (def- scan-doctype ((s str) (n i64) (strs (pvec str)) (i i64)) -> (values i64 i64 i64 i64 (pvec str))
     (let* ((dt (tok/tok-doctype s i n))
            (q (tok/tok-doctype-quirks dt))
            (nm (tok/doctok-name dt))
            (id (if (null nm) -1 (pvec-len strs)))
            (strs1 (if (null nm) strs (pvec-push strs nm))))
-      (step s n (deliver-tok m s strs1 (d/tt doctype) q nil id 0 (if (null nm) 0 (len nm))) strs1 names (tok/doctok-next dt) amp nul)))
+      (values q id (if (null nm) 0 (len nm)) (tok/doctok-next dt) strs1)))
 
-  ;; Handles markup at a `<` in the data state.
-  (def- markup ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (pos i64) (amp i64) (nul i64))
-    -> (res/Result HtmlDoc str)
-    (let* ((node (adjusted-node m))
-           (cdata? (and (fx> (d/reg m sp) 0) (fx> (d/nd-ns m node) 0))))
-      (bind (kind a b nx) (tok/tok-lt s pos n cdata?)
-        (cond
-          ((fx= kind (tok/tk start)) (start-tag s n m strs names a b amp nul))
-          ((fx= kind (tok/tk end)) (end-tag s n m strs names a b amp nul))
-          ((fx= kind (tok/tk text)) (step s n (deliver m s strs -1 a b) strs names nx amp nul))
-          ((fx= kind (tok/tk comment))
-           (bind (src ca cb strs1) (text-ref s strs a b nil)
-             (step s n (deliver-tok m s strs1 (d/tt comment) 0 nil src ca cb) strs1 names nx amp nul)))
-          ((fx= kind (tok/tk cdata)) (cdata-text s n m strs names a b nx amp nul))
-          ((fx= kind (tok/tk doctype)) (doctype-tok s n m strs names a amp nul))
-          (t (step s n m strs names nx amp nul))))))
+  ;; Pure helper: scans RCDATA/RAWTEXT/script/PLAINTEXT span and optional closing tag boundary.
+  (def- scan-raw-span ((s str) (n i64) (strs (pvec str)) (pos i64) (ts i64) (last i64))
+    -> (values i64 i64 i64 i64 i64 i64 (pvec str))
+    (bind (te as) (cond ((or (fx= ts 4) (fx= last 0)) (values n -1))
+                        ((fx= ts 3) (tok/tok-script-end s pos n))
+                        (t (tok/tok-raw-end s pos n (tg/html-tag-name last))))
+      (bind (src a b strs1) (text-ref s strs pos te (fx= ts 1))
+        (if (fx< as 0)
+          (values te -1 0 src a b strs1)
+          (bind (kind nx) (skip-attrs s n as)
+            (values te kind nx src a b strs1))))))
 
-  ;; Handles RCDATA (ts 1), RAWTEXT (2), script data (3) and PLAINTEXT (4) text starting at pos.
-  (def- raw-step ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (pos i64) (amp i64) (nul i64)
-                  (ts i64)) -> (res/Result HtmlDoc str)
-    (let ((last (d/reg m last)))
-      (bind (te as) (cond ((or (fx= ts 4) (fx= last 0)) (values n -1))
-                          ((fx= ts 3) (tok/tok-script-end s pos n))
-                          (t (tok/tok-raw-end s pos n (tg/html-tag-name last))))
-        (bind (src a b strs1) (text-ref s strs pos te (fx= ts 1))
-          (let (((m1 !i64-vec) (if (fx> te pos) (deliver m s strs1 src a b) m)))
-            (if (fx< as 0) (step s n m1 strs1 names n amp nul)
-              (bind (kind nx) (skip-attrs s n as)
-                (if (fx= kind (tok/tk eof)) (step s n m1 strs1 names n amp nul)
-                  (step s n (deliver-tok (d/set-reg m1 tstate 0) s strs1 (d/tt end) last nil 0 0 0)
-                        strs1 names nx amp nul)))))))))
-
-  ;; One iteration of the tokenizer driver: stops on errors or after end of file, else scans the next token.
-  (def- step ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (pos i64) (amp i64) (nul i64))
-    -> (res/Result HtmlDoc str)
+  ;; Direct self-recursive tokenizer driver (O(1) stack even under --wasm-no-tail-call): stops on errors or EOF.
+  (def- step ((s str) (n i64) (m !i64-vec) (strs (pvec str)) (names (map str i64)) (pos i64) (amp i64) (nul i64)
+              (lt-end i64)) -> (res/Result HtmlDoc str)
     (let ((e (d/reg m err)) (ts (d/reg m tstate)))
       (cond
         ((not (fx= e 0)) (res/Err (err-msg e)))
         ((fx>= pos n)
          (let* (((m1 !i64-vec) (deliver-tok m s strs (d/tt eof) 0 nil 0 0 0)) (e2 (d/reg m1 err)))
            (if (fx= e2 0) (res/Ok (finish s m1 strs names)) (res/Err (err-msg e2)))))
-        ((not (fx= ts 0)) (raw-step s n m strs names pos amp nul ts))
-        ((fx= (byte s pos) 60) (markup s n m strs names pos amp nul))
-        (t (let ((lt (bytes-find-byte s pos 60)))
-             (data-text s n m strs names pos (if (fx< lt 0) n lt) amp nul))))))
+        ((not (fx= ts 0))
+         (let ((last (d/reg m last)))
+           (bind (te kind nx src a b strs1) (scan-raw-span s n strs pos ts last)
+             (let (((m1 !i64-vec) (if (fx> te pos) (deliver m s strs1 src a b) m)))
+               (if (or (fx< kind 0) (fx= kind (tok/tk eof)))
+                 (step s n m1 strs1 names n amp nul -1)
+                 (step s n (deliver-tok (d/set-reg m1 tstate 0) s strs1 (d/tt end) last nil 0 0 0)
+                       strs1 names nx amp nul -1))))))
+        ((fx= (byte s pos) 60)
+         (let* ((node (adjusted-node m))
+                (cdata? (and (fx> (d/reg m sp) 0) (fx> (d/nd-ns m node) 0))))
+           (bind (kind a b nx) (tok/tok-lt s pos n cdata?)
+             (cond
+               ((fx= kind (tok/tk start))
+                (bind (sk snx id attrs strs2 names1) (scan-start-tag s n strs names a b (d/reg m lim-attrs))
+                  (cond
+                    ((fx= sk -2) (res/Err (err-msg 4)))
+                    ((fx= sk (tok/tk eof)) (step s n m strs2 names1 n amp nul -1))
+                    (t (step s n (deliver-tok m s strs2 (d/tt start) id attrs (if (fx= sk (tok/tk sclose)) 1 0) 0 0)
+                             strs2 names1 snx amp nul -1)))))
+               ((fx= kind (tok/tk end))
+                (bind (ek enx id strs1 names1) (scan-end-tag s n strs names a b)
+                  (if (fx= ek (tok/tk eof)) (step s n m strs1 names1 n amp nul -1)
+                    (step s n (deliver-tok m s strs1 (d/tt end) id nil 0 0 0) strs1 names1 enx amp nul -1))))
+               ((fx= kind (tok/tk text)) (step s n (deliver m s strs -1 a b) strs names nx amp nul -1))
+               ((fx= kind (tok/tk comment))
+                (bind (src ca cb strs1) (text-ref s strs a b nil)
+                  (step s n (deliver-tok m s strs1 (d/tt comment) 0 nil src ca cb) strs1 names nx amp nul -1)))
+               ((fx= kind (tok/tk cdata))
+                (let* (((m1 !i64-vec) (cdata-deliver s n m strs a b nul))
+                       (nul1 (d/reg m1 res)))
+                  (step s n m1 strs names nx amp nul1 -1)))
+               ((fx= kind (tok/tk doctype))
+                (bind (q id dlen dnx strs1) (scan-doctype s n strs a)
+                  (step s n (deliver-tok m s strs1 (d/tt doctype) q nil id 0 dlen) strs1 names dnx amp nul -1)))
+               (t (step s n m strs names nx amp nul -1))))))
+        (t
+         (let* ((end (if (fx>= lt-end pos) lt-end
+                       (let ((lt (bytes-find-byte s pos 60))) (if (fx< lt 0) n lt))))
+                (amp2 (next-of s pos n amp 38))
+                (nul2 (next-of s pos n nul 0)))
+           (cond
+             ((and (fx>= amp2 end) (fx>= nul2 end))
+              (step s n (deliver m s strs -1 pos end) strs names end amp2 nul2 -1))
+             ((fx< nul2 amp2)
+              (let* (((m1 !i64-vec) (if (fx> nul2 pos) (deliver m s strs -1 pos nul2) m))
+                     (re (nul-end s nul2 end)))
+                (step s n (nul-run m1 s strs (fx- re nul2)) strs names re amp2 nul2 end)))
+             (t
+              (let* ((stop (if (fx< nul2 end) nul2 end))
+                     (v (ent/html-decode-refs s pos stop nil))
+                     (id (pvec-len strs))
+                     (strs1 (pvec-push strs v)))
+                (step s n (deliver m s strs1 id 0 (len v)) strs1 names stop amp2 nul2 end)))))))))
 
   ;; Stores each node's document-order index and element sibling position, the element child counts and the class
   ;; and id bloom signature, walking the tree iteratively from root; leaves the node and element counts in tmp0 and
@@ -446,11 +454,16 @@
     (if (fx>= acc k) acc
       (let ((j (bytes-find-byte s i 60))) (if (fx< j 0) acc (count-lt s (fx+ j 1) (fx+ acc 1) k)))))
 
-  ;; Arena words to reserve for an n-byte input: about 24 per tag (node record, attributes and text pieces), at
-  ;; least n/8, so markup-dense documents never regrow and text-heavy ones stay small.
-  (def- arena-estimate ((s str)) -> i64
-    (let ((tags (count-lt s 0 0 2000000)))
-      (let ((a (fx* tags 24)) (b (fxshr (len s) 3))) (if (fx> a b) a b))))
+  ;; Arena words to reserve for an n-byte input bounded by max-nodes: about 24 per tag (capped to max-nodes + 64 so
+  ;; hostile tag floods with a small node cap never pre-allocate tens of megabytes), at least n/8 within that cap.
+  (def- arena-estimate ((s str) (max-nodes i64)) -> i64
+    (let* ((cap-tags (if (fx< max-nodes 2000000) (fx+ max-nodes 64) 2000000))
+           (max-w (fx* cap-tags 24))
+           (tags (count-lt s 0 0 cap-tags))
+           (a (fx* tags 24))
+           (b0 (fxshr (len s) 3))
+           (b (if (fx> b0 max-w) max-w b0)))
+      (if (fx> a b) a b)))
 
   ;; Expands to a string literal of 1,024 U+FFFD replacement characters.
   (defmacro make-fffd-chunk ()
@@ -468,10 +481,10 @@
   (def html-parse-opts ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
     (if (fx> (len src) (htmllimits-bytes lim)) (res/Err "html5: input exceeds max-bytes")
       (let* ((s (tok/tok-normalize src)) (n (len s))
-             ((m !i64-vec) (d/mem-new (arena-estimate s) (htmllimits-depth lim) (htmllimits-nodes lim) (htmllimits-attrs lim) (heap-cap)))
+             ((m !i64-vec) (d/mem-new (arena-estimate s (htmllimits-nodes lim)) (htmllimits-depth lim) (htmllimits-nodes lim) (htmllimits-attrs lim) (heap-cap)))
              ((m1 !i64-vec) (d/node-new m 0 0 0))
              (docid (d/reg m1 tmp0)))
-        (step s n (d/set-reg m1 doc docid) (strs0) (make-map) 0 -1 -1))))
+        (step s n (d/set-reg m1 doc docid) (strs0) (make-map) 0 -1 -1 -1))))
 
   ;; Parses a complete document under the default limits.
   (def (html-parse a) ((src a)) -> (res/Result HtmlDoc str)
@@ -494,7 +507,7 @@
              (lc (bytes-ascii-downcase ctx))
              (t0 (tg/html-tag-id lc 0 (len lc)))
              (cns (cond ((fx= t0 (tg/tag svg)) 1) ((fx= t0 (tg/tag math)) 2) (t 0)))
-             ((m !i64-vec) (d/mem-new (arena-estimate s) (htmllimits-depth lim) (htmllimits-nodes lim) (htmllimits-attrs lim) (heap-cap)))
+             ((m !i64-vec) (d/mem-new (arena-estimate s (htmllimits-nodes lim)) (htmllimits-depth lim) (htmllimits-nodes lim) (htmllimits-attrs lim) (heap-cap)))
              ((m1 !i64-vec) (d/node-new m 0 0 0)) (docid (d/reg m1 tmp0))
              ((m2 !i64-vec) (d/create-element (d/set-reg m1 doc docid) "" (pvec-empty) (if (fx> t0 0) t0 (tg/tag body)) cns nil 0))
              (ce (d/reg m2 tmp0))
@@ -504,7 +517,7 @@
              ((m5 !i64-vec) (d/set-reg (d/set-reg (d/set-reg (d/set-reg m4 frag 1) ctx ce) root root) last 0))
              ((m6 !i64-vec) (d/set-reg m5 tstate (if (fx= cns 0) (context-tstate t0) 0)))
              ((m7 !i64-vec) (if (fx= t0 (tg/tag template)) (tr/tms-push m6 (d/md in-template)) m6)))
-        (step s n (d/reset-mode m7) (strs0) (make-map) 0 -1 -1))))
+        (step s n (d/reset-mode m7) (strs0) (make-map) 0 -1 -1 -1))))
 
   ;; Parses a fragment in a body context under the default limits.
   (def (html-parse-fragment a) ((src a)) -> (res/Result HtmlDoc str)
