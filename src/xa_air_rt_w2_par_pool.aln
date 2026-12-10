@@ -1624,6 +1624,11 @@
         (progn (call-void "rt_sb_cap_err") (ret (nil))))
       (if (!= (and (val->i64 fn) 7) 4)
         (progn (call-void "rt_err_notfn") (ret (nil))))
+      (impl
+        (wasm32 (progn))
+        (portable
+          (call-void "rt_ext_bytes_prescan_no_host" (val->i64 fn))
+          (call-void "rt_ext_bytes_prescan_no_host" (val->i64 xs))))
       (if (== (val->i64 xs) 7) (ret (nil)))
       (let ((cur val xs)
             (cnt i64 0))
@@ -1732,6 +1737,11 @@
       (let ((wv i64 (val->i64 v)))
         (if (or (!= (and wv 7) 5) (!= (and (load i64 (i64->ptr (- wv 5)) 0) 248) 104))
           (progn (call-void "rt_err_type") (ret (nil))))
+        (impl
+          (wasm32 (progn))
+          (portable
+            (call-void "rt_ext_bytes_prescan_no_host" (val->i64 fn))
+            (call-void "rt_ext_bytes_prescan_no_host" wv)))
         (let ((n i64 (load i64 (i64->ptr (- wv 5)) 8)))
           (if (== n 0) (ret (call "rt_w2p_alloc_vec_nil" 0)))
           (impl
@@ -2123,6 +2133,13 @@
       '(routine "rt_b_pfold" ((map_fn val) (combine val) (init val) (xs val)) -> (val)
           (if (or (!= (and (val->i64 map_fn) 7) 4) (!= (and (val->i64 combine) 7) 4))
             (progn (call-void "rt_err_notfn") (ret (nil))))
+          (impl
+            (wasm32 (progn))
+            (portable
+              (call-void "rt_ext_bytes_prescan_no_host" (val->i64 map_fn))
+              (call-void "rt_ext_bytes_prescan_no_host" (val->i64 combine))
+              (call-void "rt_ext_bytes_prescan_no_host" (val->i64 init))
+              (call-void "rt_ext_bytes_prescan_no_host" (val->i64 xs))))
           (if (== (val->i64 xs) 7) (ret init))
        )
       (list (xa-air-rt-w2p-concat
@@ -2312,6 +2329,10 @@
           let ((wt i64 (val->i64 thunks)))
             (if (or (!= (and wt 7) 5) (!= (and (load i64 (i64->ptr (- wt 5)) 0) 248) 104))
               (progn (call-void "rt_err_type") (ret (nil))))
+            (impl
+              (wasm32 (progn))
+              (portable
+                (call-void "rt_ext_bytes_prescan_no_host" wt)))
                  )
                 (list (xa-air-rt-w2p-concat
                         (list
@@ -2363,6 +2384,7 @@
             (call-void "rt_rem_slot" (+ fp 8) (val->i64 thunk))
             (ret (i64->val (or fp 5)))))
         (portable
+          (call-void "rt_ext_bytes_prescan_no_host" (val->i64 thunk))
           (if (or (== (tc-load sandbox) 2) (!= (call "rt_w2p_in_jit_call_p") 0))
             (let ((fp i64 (call "rt_alloc" 24)))
               (store i64 (i64->ptr fp) 0 6320)

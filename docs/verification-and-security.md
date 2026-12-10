@@ -483,12 +483,12 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
   - Compiles [`bench/verify/verif_targets.aln`](../bench/verify/verif_targets.aln) through AIR x86-64 at `-O1` and `-O2` (`xa-dump-air-lean-to` / `xa-dump-air-lean-o2-to`), emits `RawEncCheck` obligations, and kernel-checks `AlienLiveIR.live_ir_encoding_valid` (unknown opcodes become `.invalidOp` and fail closed).
   - AIR-H/AIR-L/MIR CFG, SSA, P1, and R1–R4 invariants are machine-checked by [`alien-ir-verify`](../tools/xa_ir_verify.aln) `--file` and the post-RA checker, with differential testing across lowering and instruction selection.
 - **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L980) optimization certificates emitted by `alien-opt --emit-lean-proof`.
-- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L692) (its x86-64 arm in `src/xa_air_rt_w2_sb.aln`) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L3221)** instruction for instruction.
+- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L712) (its x86-64 arm in `src/xa_air_rt_w2_sb.aln`) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L3221)** instruction for instruction.
 - **Live CFG/Encoder gates**: Cross-checks the x86-64 encoder's per-opcode sizing and, when GNU `as`/`objdump` are installed, its encodings against them across opcodes `0..244` (excluding reserved and COFF-only pseudo-opcodes).
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **141** Lean 4 proof files prove **8,815 public / 10,767 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **141** Lean 4 proof files prove **8,817 public / 10,776 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -564,8 +564,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienDB Mobile Safety & Convergence:**
   - **Directory / Files:** [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
   - **Files:** 1
-  - **Public Theorems:** 31
-  - **Total Theorems:** 131
+  - **Public Theorems:** 33
+  - **Total Theorems:** 140
   - **Make Target / Notes:** `make verify-db-mobile` (via `verify-domains`; Init-only executable model proofs for obligations P1-P6: whole-row cell/row-granularity LWW join semilattice, local ops/migrations & schema-validated visibility, multi-table sync-message monotonicity & DB validity, executable bounded Merkle reconciliation pass with `children`/`keys`/`tooMany` fallback/`transfer`/`pause`/`resume`, whole-pass well-founded `passRankLt`, duplicate-free accepted prefix-request cost bound (`<= 17 * d` expanded + `<= 17 * d` `tooMany` = `<= 34 * d` total accepted prefix requests), first-transfer progress & multi-replica set-equality convergence, HLC monotonicity/invalid-stamp rejection/unconditional lenient ceiling/recovery, byte-driven read-tracing decoders matching shipped `ADML`/`ADMS`/`ADMN`/`ADMQ`-`ADMR` (exact depth 1..8)/`ADMC` v1/`ADRS` v2/`ADMF` wire layouts with salted frame, CRC32C oracle bridges, and zero-copy `RowSegView` + `SearchSegView` fail-closed accessor bounds proofs (`p5_row_seg_view_lookup_safe`, `p5_search_seg_view_open_safe`, `p5_search_seg_view_accessors_safe`), and two-slot manifest Invariant-M engine transitions with non-sticky §6.8 read-only/low-storage gating, 12-log operational / 16-log ADMN limits, `activeLogSeq`-preserving checkpoints, `opSyncManifest` durability barrier before S6 deletion, torn-manifest recovery proofs & exact crash-recovery replay before and after stabilization; 31 `#print axioms`-audited)
 - **Mobile Media Geometry & Predictor:**
   - **Directory / Files:** [`bench/verify/media/`](../bench/verify/media/) (`MediaExtracted.lean`, `MediaProofs.lean`)
@@ -668,8 +668,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **141**
-  - **Public Theorems:** **8,815**
-  - **Total Theorems:** **10,767**
+  - **Public Theorems:** **8,817**
+  - **Total Theorems:** **10,776**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
