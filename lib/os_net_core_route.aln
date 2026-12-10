@@ -36,7 +36,9 @@
     os-net-ipv6-on-link-p os-net-ipv6-subnet-anycast-p
     os-net-effective-zone-v6 os-net-route-eff-mtu
     os-net-effective-zone-addr os-net-check-all-addrs-ok-p os-net-route-valid-p
-    os-net-select-native-route-v4 os-net-select-native-route-v6)
+    os-net-select-native-route-v4 os-net-select-native-route-v6
+    ;; Unauthenticated-link (OWE / WWAN) scalar route guards (Root 21 parity, zero os_net_wl* import)
+    route-unauth-link-ok route-is-unauth-link route-inbound-peer-zone route-listen-allowed-p)
 
   (import os_net_abi :as abi)
   (import os_net_access :as acc)
@@ -553,4 +555,32 @@
 
   ;; Find Location header in hs, returning (count . value) (Section 6.4 requires count == 1).
   (def route-find-location ((hs (list (pair str str)))) -> (pair i64 str)
-    (find-location-loop hs 0 "")))
+    (find-location-loop hs 0 ""))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Unauthenticated-Link (OWE / WWAN) Scalar Route Guards (Root 21 Parity)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Enforce exact Root 21 os-wl-route-ifc-ok parity across all in-range and out-of-range inputs:
+  ;; unauthenticated links (is-unauth-link == 1) admit only outbound ZONE-PUBLIC (3) with tls >= 1.
+  (def route-unauth-link-ok ((is-unauth-link i64) (dir-inbound-new i64)
+                             (req-zone i64) (req-tls-mode i64)) -> bool
+    (and (or (fx= is-unauth-link 0) (fx= is-unauth-link 1))
+         (or (fx= dir-inbound-new 0) (fx= dir-inbound-new 1))
+         (fx>= req-zone 0) (fx<= req-zone 3)
+         (fx>= req-tls-mode 0) (fx<= req-tls-mode 3)
+         (or (fx= is-unauth-link 0)
+             (and (fx= dir-inbound-new 0) (fx= req-zone 3) (fx>= req-tls-mode 1)))))
+
+  ;; Map interface OWE/WWAN flags to the scalar unauthenticated-link indicator (1 or 0).
+  (def route-is-unauth-link ((ifc-owe bool) (ifc-wwan bool)) -> i64
+    (if (or ifc-owe ifc-wwan) 1 0))
+
+  ;; Clamp inbound peer zone to DENY (0) on unauthenticated OWE/WWAN or out-of-range links;
+  ;; pass raw-peer-zone through only when is-unauth-link == 0 (fail-closed).
+  (def route-inbound-peer-zone ((is-unauth-link i64) (raw-peer-zone i64)) -> i64
+    (if (fx= is-unauth-link 0) raw-peer-zone 0))
+
+  ;; True iff LISTEN binds are permitted on the interface (refused on unauthenticated links).
+  (def route-listen-allowed-p ((is-unauth-link i64)) -> bool
+    (fx= is-unauth-link 0)))
