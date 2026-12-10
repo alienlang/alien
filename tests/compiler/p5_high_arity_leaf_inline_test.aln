@@ -1,0 +1,287 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p5_high_arity_leaf_inline_test.aln
+;;; Differential, soundness, DWARF, and disassembly verification for high-arity leaf inlining,
+;;; IPA known-fixnum specialization, and direct-TC overflow-argument lowering:
+;;;   1. High-arity (7, 13 wide-const, 16, 35, 45 args) pure leaf & non-leaf (calls, GC alloc,
+;;;      recursion, tail-calls) across -O1, -O2, --gc-size 65536, and -O2 -g (0-byte PT_LOAD drift).
+;;;   2. Dynamic/untyped call safety on public `def` functions with `i64` parameter guards, plus
+;;;      loop-header entry-block back-edge soundness regression (self tail-call passing string).
+;;;   3. Relocatable `--out-obj` (`--lib` Linux + `x86_64-linux-android` tc-r15 with zero `%gs:`).
+;;;   4. Disassembly & DWARF checks: zero uninlined small leaf-bool calls, non-vacuous specialized
+;;;      high-arity leaf worker check (direct `%gs:0x2..` reads, zero `%r11 -> [rbp]` copy loop,
+;;;      zero fixnum traps), and `llvm-dwarfdump --verify` clean.
+
+(import sh)
+
+;; Print PASS/FAIL line and return 0 on pass, 1 on fail.
+(def- chk ((name str) (ok bool) (detail str)) -> i64 (!io)
+  (if ok
+    (progn (print (cat "[PASS] " name)) 0)
+    (progn (print (cat "[FAIL] " (if (fx> (len detail) 0) (cat name (cat ": " detail)) name))) 1)))
+
+;; Run command list and return `(exit-code . combined-output)`.
+(def- run-cmd ((cmd any)) -> any (!exec !try)
+  (let ((r (sys-exec cmd "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Return the first existing executable path in `extras`, or nil.
+(def- find-tool-extras ((extras any)) -> any (!fs-ro !try)
+  (cond
+    ((null extras) nil)
+    ((sh/exec-p (car extras)) (car extras))
+    (t (find-tool-extras (cdr extras)))))
+
+;; Locate an executable on PATH or standard tool directories, returning its path or nil.
+(def- find-tool ((name str) (extras any)) -> any (!fs-ro !exec !try)
+  (let ((w (sh/sys-which name)))
+    (if (not (null w)) w (find-tool-extras extras))))
+
+;; True when substring `needle` occurs inside `hay`.
+(def- has-sub-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Count non-overlapping occurrences of `needle` inside `hay` starting at `pos`.
+(def- count-sub-loop ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0)
+      acc
+      (count-sub-loop hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; Count occurrences of `needle` in `hay`.
+(def- count-sub ((hay str) (needle str)) -> i64
+  (count-sub-loop hay needle 0 0))
+
+;; Compare loaded bytes of two ELF64 executables (skipping e_shoff/e_shnum at bytes 40..64) for 0-byte -g drift.
+(def- elf-loaded-equal-p ((p1 str) (p2 str)) -> bool (!fs-ro !try)
+  (let* ((pb (read-file p1))
+         (db (read-file p2))
+         (pn (len pb)))
+    (and (fx>= pn 64)
+         (fx>= (len db) pn)
+         (equal (sub pb 0 40) (sub db 0 40))
+         (equal (sub pb 64 pn) (sub db 64 pn)))))
+
+;; Source program exercising 7/13-wide/16/35/45-arg pure leaf, non-leaf (call/GC/rec/tailcall), and dynamic guard.
+(def- test-prog-src () -> str
+  (cat
+    "(def- leaf-id-ok ((x i64)) -> bool (and (fx>= x 1) (fx<= x 1000000)))\n"
+    "(def- leaf-flag-ok ((x i64)) -> bool (or (fx= x 0) (fx= x 1)))\n"
+    "(def leaf7 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)) -> i64\n"
+    "  (if (not (leaf-id-ok a0)) -1\n"
+    "    (fx+ a0 (fx+ (fx* 2 a1) (fx+ (fx* 3 a2) (fx+ (fx* 5 a3) (fx+ (fx* 7 a4) (fx+ (fx* 11 a5) (fx* 13 a6)))))))))\n"
+    "(def leaf16 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+    "             (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64)) -> bool\n"
+    "  (and (leaf-id-ok a0) (leaf-flag-ok a1) (fx= a2 a3) (fx= a4 a5) (fx= a6 a7)\n"
+    "       (fx= a8 a9) (fx= a10 a11) (fx= a12 a13) (leaf-id-ok a14) (fx<= a14 a15)))\n"
+    "(def leaf35 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)\n"
+    "             (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64)\n"
+    "             (a14 i64) (a15 i64) (a16 i64) (a17 i64) (a18 i64) (a19 i64) (a20 i64)\n"
+    "             (a21 i64) (a22 i64) (a23 i64) (a24 i64) (a25 i64) (a26 i64) (a27 i64)\n"
+    "             (a28 i64) (a29 i64) (a30 i64) (a31 i64) (a32 i64) (a33 i64) (a34 i64)) -> bool\n"
+    "  (and (fx= a0 1) (leaf-id-ok a1) (fx= a1 a2) (leaf-id-ok a3) (fx= a3 a4)\n"
+    "       (fx= a5 a6) (fx= a7 1) (fx= a8 1) (fx= a9 0) (fx= a10 0) (leaf-flag-ok a11) (fx= a11 0)\n"
+    "       (leaf-id-ok a12) (leaf-id-ok a13) (fx<= a12 a13)\n"
+    "       (fx= a14 a15) (fx= a16 a17) (fx= a18 a19) (leaf-id-ok a20) (fx= a20 a21)\n"
+    "       (fx= a22 a23) (fx= a24 a25) (fx= a26 a27) (fx= a28 a29) (fx= a30 a31)\n"
+    "       (fx= a32 a33) (fx= a34 0)))\n"
+    "(def leaf45 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64)\n"
+    "             (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (a16 i64) (a17 i64)\n"
+    "             (a18 i64) (a19 i64) (a20 i64) (a21 i64) (a22 i64) (a23 i64) (a24 i64) (a25 i64) (a26 i64)\n"
+    "             (a27 i64) (a28 i64) (a29 i64) (a30 i64) (a31 i64) (a32 i64) (a33 i64) (a34 i64) (a35 i64)\n"
+    "             (a36 i64) (a37 i64) (a38 i64) (a39 i64) (a40 i64) (a41 i64) (a42 i64) (a43 i64) (a44 i64)) -> bool\n"
+    "  (and (leaf35 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17\n"
+    "               a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31 a32 a33 a34)\n"
+    "       (fx= a35 1) (fx= a36 1) (fx= a37 1) (fx= a38 1) (fx= a39 1)\n"
+    "       (fx= a40 0) (fx= a41 0) (fx= a42 0) (fx= a43 0) (fx= a44 0)))\n"
+    "(def clobber-ovf ((x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64)\n"
+    "                  (x6 i64) (x7 i64) (x8 i64) (x9 i64) (x10 i64) (x11 i64)) -> i64\n"
+    "  (fx+ (fx+ x0 x1) (fx+ (fx+ x2 x3) (fx+ (fx+ x4 x5) (fx+ (fx+ x6 x7) (fx+ (fx+ x8 x9) (fx+ x10 x11)))))))\n"
+    "(def ovf-wide13 ((x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64) (x6 i64)\n"
+    "                 (x7 i64) (x8 i64) (x9 i64) (x10 i64) (x11 i64) (x12 i64)) -> i64\n"
+    "  (fx+ (fx+ x0 (fx+ x1 (fx+ x2 (fx+ x3 (fx+ x4 x5)))))\n"
+    "       (fx+ (fx+ x6 x7) (fx+ (fx+ x8 x9) (fx+ x10 (fx+ x11 x12))))))\n"
+    "(def- alloc-churn ((n i64) (acc any)) -> i64\n"
+    "  (if (fx<= n 0) (if (pairp acc) (car acc) 0) (alloc-churn (fx- n 1) (cons n acc))))\n"
+    "(def nonleaf16 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+    "                (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64)) -> i64\n"
+    "  (let* ((c1 (clobber-ovf 901 902 903 904 905 906 907 908 909 910 911 912))\n"
+    "         (g1 (alloc-churn 400 nil)))\n"
+    "    (fx+ c1 (fx+ g1 (fx+ a6 (fx+ (fx* 2 a7) (fx+ (fx* 3 a8) (fx+ (fx* 4 a9)\n"
+    "      (fx+ (fx* 5 a10) (fx+ (fx* 6 a11) (fx+ (fx* 7 a12) (fx+ (fx* 8 a13)\n"
+    "        (fx+ (fx* 9 a14) (fx* 10 a15))))))))))))))\n"
+    "(def tailrec10 ((n i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (tailrec10 (fx- n 1) a1 a2 a3 a4 a5 a6 a7 a8 (fx+ acc (fx+ a6 (fx+ a7 a8))))))\n"
+    "(def- b2i ((b bool)) -> i64 (if b 1 0))\n"
+    "(def- run-loop ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((fl (fxand i 1))\n"
+    "           (ep (fx+ 1 (fxand i 7)))\n"
+    "           (eid (fx+ i 1))\n"
+    "           (nm (fx+ 1000 (fxand i 255)))\n"
+    "           (r7 (leaf7 eid 2 3 4 5 6 (fx+ 10 fl)))\n"
+    "           (r16 (b2i (leaf16 eid fl ep ep 3 3 4 4 5 5 6 6 7 7 nm 50000)))\n"
+    "           (r35 (b2i (leaf35 1 1 1 ep ep 3 3 1 1 0 0 fl nm 50000 13 13 5 5 6 6 eid eid 1 1 4 4 5 5 2 2 7 7 1 1 0)))\n"
+    "           (r45 (b2i (leaf45 1 1 1 ep ep 3 3 1 1 0 0 fl nm 50000 13 13 5 5 6 6 eid eid 1 1 4 4 5 5 2 2 7 7 1 1 0\n"
+    "                             1 1 1 1 1 0 0 0 0 (if (fx= (fxand i 3) 3) 1 0)))))\n"
+    "      (run-loop (fx+ i 1) n (fx+ acc (fx+ r7 (fx+ r16 (fx+ r35 r45))))))))\n"
+    "(def xa-cli-main () -> i64 (!io !try)\n"
+    "  (let* ((s1 (run-loop 0 200 0))\n"
+    "         (nl (nonleaf16 1 2 3 4 5 6 10 20 30 40 50 60 70 80 90 100))\n"
+    "         (tr (tailrec10 25 1 2 3 4 5 7 8 9 0))\n"
+    "         (wc (ovf-wide13 1 2 3 4 5 6 1099511627776 -1099511627776 20015998343868 2147483648 -2147483649 2147483647 -2147483648))\n"
+    "         (f-dyn leaf7)\n"
+    "         (er (xa-try (lambda () (funcall f-dyn \"bad\" 1 2 3 4 5 6))))\n"
+    "         (err-ok (if (and (vecp er) (eq (at er 0) 'err)) 1 0)))\n"
+    "    (print (cat (str s1) \" \" (str nl) \" \" (str tr) \" \" (str wc) \" \" (str err-ok)))\n"
+    "    0))\n"))
+
+;; Source program for disassembly checks: non-inlined runtime-varying 35-arg leaf + const caller.
+(def- disasm-prog-src () -> str
+  (cat
+    "(def- leaf-id-ok ((x i64)) -> bool (and (fx>= x 1) (fx<= x 1000000)))\n"
+    "(def- leaf-flag-ok ((x i64)) -> bool (or (fx= x 0) (fx= x 1)))\n"
+    "(def kern35 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)\n"
+    "             (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64)\n"
+    "             (a14 i64) (a15 i64) (a16 i64) (a17 i64) (a18 i64) (a19 i64) (a20 i64)\n"
+    "             (a21 i64) (a22 i64) (a23 i64) (a24 i64) (a25 i64) (a26 i64) (a27 i64)\n"
+    "             (a28 i64) (a29 i64) (a30 i64) (a31 i64) (a32 i64) (a33 i64) (a34 i64)) -> bool\n"
+    "  (and (fx= a0 1) (leaf-id-ok a1) (fx= a1 a2) (leaf-id-ok a3) (fx= a3 a4)\n"
+    "       (fx= a5 a6) (fx= a7 1) (fx= a8 1) (fx= a9 0) (fx= a10 0) (leaf-flag-ok a11) (fx= a11 0)\n"
+    "       (leaf-id-ok a12) (leaf-id-ok a13) (fx<= a12 a13)\n"
+    "       (fx= a14 a15) (fx= a16 a17) (fx= a18 a19) (leaf-id-ok a20) (fx= a20 a21)\n"
+    "       (fx= a22 a23) (fx= a24 a25) (fx= a26 a27) (fx= a28 a29) (fx= a30 a31)\n"
+    "       (fx= a32 a33) (fx= a34 0)))\n"
+    "(def- caller-var ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((v (fx+ i 1)) (w (fx+ i 2)) (x (fx+ i 3))\n"
+    "           (s1 (if (kern35 v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w) 1 0))\n"
+    "           (s2 (if (kern35 w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x) 1 0))\n"
+    "           (s3 (if (kern35 x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v w x v) 1 0))\n"
+    "           (s4 (if (kern35 v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x) 1 0))\n"
+    "           (s5 (if (kern35 w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v) 1 0))\n"
+    "           (s6 (if (kern35 x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w v x w) 1 0)))\n"
+    "      (caller-var (fx+ i 1) n (fx+ acc (fx+ s1 (fx+ s2 (fx+ s3 (fx+ s4 (fx+ s5 s6))))))))))\n"
+    "(def- caller-const ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((v (fx+ i 1)))\n"
+    "      (caller-const (fx+ i 1) n\n"
+    "        (fx+ acc (if (kern35 1 v v 1 1 3 3 1 1 0 0 0 v 5000 13 13 5 5 6 6 v v 1 1 4 4 5 5 2 2 7 7 1 1 0) 1 0))))))\n"
+    "(def xa-cli-main () -> i64 (!io)\n"
+    "  (print (str (fx+ (caller-var 0 5 0) (caller-const 0 5 0)))) 0)\n"))
+
+;; Reproducer A for IPA fixnum specialization soundness: loop-header entry block via self tail-call passing string.
+(def- loop-header-repro1-src () -> str
+  (cat
+    "(def chk2 ((x i64) (y i64)) -> i64 (fx+ x y))\n"
+    "(def h (a b) (if (fx<= (chk2 a b) 0) (list a b) (h (if (fx= a 5) \"boom\" (fx- a 1)) b)))\n"
+    "(def main () (list (h 10 1) (h 20 2) (h 30 3) (h 40 4) (h 50 5) (h 60 6) (h 70 7)))\n"))
+
+;; Reproducer B for IPA fixnum specialization soundness: `(fx+ 1 (h 10 1))` must also raise type error, never return 1.
+(def- loop-header-repro2-src () -> str
+  (cat
+    "(def chk2 ((x i64) (y i64)) -> i64 (fx+ x y))\n"
+    "(def h (a b) (if (fx<= (chk2 a b) 0) 0 (h (if (fx= a 5) \"boom\" (fx- a 1)) b)))\n"
+    "(def main () (fx+ 1 (h 10 1)))\n"))
+
+;; Run loop-header entry-block IPA soundness regressions at both -O1 and -O2.
+(def- run-loop-header-checks ((td str) (alien str)) -> i64 (!io !fs !exec !try)
+  (let* ((s1 (cat td "/p5_lh1.aln"))
+         (s2 (cat td "/p5_lh2.aln"))
+         (_w1 (write-file s1 (loop-header-repro1-src)))
+         (_w2 (write-file s2 (loop-header-repro2-src)))
+         (r1a (run-cmd (list alien "--file" s1 "--run" "main" "-O1")))
+         (r1b (run-cmd (list alien "--file" s1 "--run" "main" "-O2")))
+         (r2a (run-cmd (list alien "--file" s2 "--run" "main" "-O1")))
+         (r2b (run-cmd (list alien "--file" s2 "--run" "main" "-O2")))
+         (needle "Type error: expected i64, got string")
+         (e1 (chk "IPA loop-header entry-block soundness (list repro) raises i64 type error at -O1 and -O2"
+               (and (fx= (car r1a) 1) (fx= (car r1b) 1)
+                    (has-sub-p (cdr r1a) needle) (has-sub-p (cdr r1b) needle))
+               (cat "o1_rc=" (cat (str (car r1a)) (cat " o2_rc=" (cat (str (car r1b)) (cat " o2=" (cdr r1b))))))))
+         (e2 (chk "IPA loop-header entry-block soundness (fx+ repro) raises i64 type error at -O1 and -O2"
+               (and (fx= (car r2a) 1) (fx= (car r2b) 1)
+                    (has-sub-p (cdr r2a) needle) (has-sub-p (cdr r2b) needle))
+               (cat "o1_rc=" (cat (str (car r2a)) (cat " o2_rc=" (cat (str (car r2b)) (cat " o2=" (cdr r2b)))))))))
+    (fx+ e1 e2)))
+
+;; Run disassembly and `llvm-dwarfdump --verify` checks on built artifacts.
+(def- run-disasm-dwarf-checks ((o-and str) (b-o2g str) (b-dis str) (objdump any) (dwarfdump any)) -> i64 (!io !exec !try)
+  (let* ((f-dis
+           (if (null objdump)
+             (progn (print "[SKIP] objdump disassembly checks: llvm-objdump/objdump not found") 0)
+             (let* ((da (run-cmd (list objdump "-d" o-and)))
+                    (dd (run-cmd (list objdump "-d" "--disassemble-symbols=kern35" b-dis)))
+                    (dc (run-cmd (list objdump "-d" "--disassemble-symbols=caller-var" b-dis)))
+                    (df (run-cmd (list objdump "-d" "--disassemble-symbols=toplevel.lambda0" b-dis)))
+                    (f5 (chk "Android x86-64 tc-r15 .o emits zero %gs: accesses"
+                          (and (fx= (car da) 0) (not (has-sub-p (cdr da) "%gs:"))) "found %gs: in tc-r15 obj"))
+                    (f6 (chk "kern35 inlines all small leaf-bool helpers (zero leaf-id-ok / leaf-flag-ok calls)"
+                          (and (fx= (car dd) 0) (has-sub-p (cdr dd) "<kern35>:")
+                               (not (has-sub-p (cdr dd) "leaf-id-ok")) (not (has-sub-p (cdr dd) "leaf-flag-ok")))
+                          "uninlined leaf helper call or missing kern35"))
+                    (f7 (chk "non-vacuous specialized leaf worker emits direct %gs:0x2.. reads, zero %r11->[rbp] spills, zero fixnum traps"
+                          (and (fx= (car dc) 0) (has-sub-p (cdr dc) "toplevel.lambda0")
+                               (fx= (car df) 0) (has-sub-p (cdr df) "<toplevel.lambda0>:")
+                               (fx> (count-sub (cdr df) "%gs:0x2") 0)
+                               (fx= (count-sub (cdr df) "%r11, -0x") 0)
+                               (not (has-sub-p (cdr df) "rt_err_i64_val")))
+                          "missing specialized worker or unexpected spill/trap")))
+               (fx+ f5 (fx+ f6 f7)))))
+         (f-dw
+           (if (null dwarfdump)
+             (progn (print "[SKIP] llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+             (let* ((dv1 (run-cmd (list dwarfdump "--verify" b-o2g)))
+                    (dv2 (run-cmd (list dwarfdump "--verify" b-dis))))
+               (chk "llvm-dwarfdump --verify clean on -O2 -g binaries"
+                 (and (fx= (car dv1) 0) (fx= (car dv2) 0))
+                 (cat (cdr dv1) (cdr dv2)))))))
+    (fx+ f-dis f-dw)))
+
+;; Run differential, DWARF 0-byte drift, obj/tc-r15, loop-header soundness, and disassembly checks inside temp dir `td`.
+(def- run-suite ((td str) (alien str) (objdump any) (dwarfdump any)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((src (cat td "/p5_diff.aln"))
+         (dsrc (cat td "/p5_disasm.aln"))
+         (b-o1 (cat td "/p5_o1"))
+         (b-o2 (cat td "/p5_o2"))
+         (b-o2g (cat td "/p5_o2g"))
+         (b-dis (cat td "/p5_dis_g"))
+         (o-lib (cat td "/p5_lib.o"))
+         (o-and (cat td "/p5_and.o"))
+         (_w1 (write-file src (test-prog-src)))
+         (_w2 (write-file dsrc (disasm-prog-src)))
+         (c1 (run-cmd (list alien "--file" src "--bin" b-o1 "-O1")))
+         (c2 (run-cmd (list alien "--file" src "--bin" b-o2 "-O2")))
+         (c3 (run-cmd (list alien "--file" src "--bin" b-o2g "-O2" "-g")))
+         (r1 (if (fx= (car c1) 0) (run-cmd (list b-o1)) (cons 1 "")))
+         (r2 (if (fx= (car c2) 0) (run-cmd (list b-o2)) (cons 1 "")))
+         (r3 (if (fx= (car c2) 0) (run-cmd (list b-o2 "--gc-size" "65536")) (cons 1 "")))
+         (r4 (if (fx= (car c3) 0) (run-cmd (list b-o2g)) (cons 1 "")))
+         (f0 (chk "build -O1/-O2/-O2 -g" (and (fx= (car c1) 0) (fx= (car c2) 0) (fx= (car c3) 0))
+               (cat (cdr c1) (cat (cdr c2) (cdr c3)))))
+         (f1 (chk "-O1 == -O2 == GC64K == -O2 -g differential parity (leaf 7/13-wide/16/35/45, non-leaf, tailrec, dyn-guard)"
+               (and (fx= (car r1) 0) (fx= (car r2) 0) (fx= (car r3) 0) (fx= (car r4) 0)
+                    (equal (cdr r1) (cdr r2)) (equal (cdr r2) (cdr r3)) (equal (cdr r2) (cdr r4))
+                    (has-sub-p (cdr r2) "74600 14729 600 20015998343887 1"))
+               (cat "o1=" (cat (cdr r1) (cat " o2=" (cat (cdr r2) (cat " gc=" (cdr r3))))))))
+         (f2 (chk "-O2 vs -O2 -g 0-byte PT_LOAD drift" (elf-loaded-equal-p b-o2 b-o2g) "loaded bytes differ"))
+         (cl (run-cmd (list alien "--file" src "--out-obj" o-lib "--lib" "-O2")))
+         (ca (run-cmd (list alien "--file" src "--target" "x86_64-linux-android" "--out-obj" o-and "--lib" "-O2")))
+         (f3 (chk "--out-obj --lib (Linux + Android x86-64 tc-r15) builds"
+               (and (fx= (car cl) 0) (fx= (car ca) 0)) (cat (cdr cl) (cdr ca))))
+         (cd (run-cmd (list alien "--file" dsrc "--bin" b-dis "-O2" "-g")))
+         (f4 (chk "disasm kernel builds at -O2 -g" (fx= (car cd) 0) (cdr cd)))
+         (flh (run-loop-header-checks td alien))
+         (fdd (run-disasm-dwarf-checks o-and b-o2g b-dis objdump dwarfdump)))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ flh fdd))))))))
+
+;; Entry point: locate build/alien, objdump, and dwarfdump, run suite in an isolated temp dir, and exit 0 on pass.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (find-tool "alien" nil)))
+         (objdump (find-tool "llvm-objdump" '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump" "/usr/bin/objdump")))
+         (dwarfdump (find-tool "llvm-dwarfdump" '("/opt/llvm/bin/llvm-dwarfdump" "/usr/bin/llvm-dwarfdump")))
+         (fails (sh/with-temp-dir "p5_arity_inline" (lambda ((td str))
+                  (run-suite td alien objdump dwarfdump)))))
+    (if (fx= fails 0)
+      (progn (print "p5-high-arity-leaf-inline: ALL PASS") 0)
+      (progn (print (cat "p5-high-arity-leaf-inline: FAILED (" (cat (str fails) " checks)"))) 1))))

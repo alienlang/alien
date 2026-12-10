@@ -610,7 +610,7 @@ export function xaBeX64PeepholeSvEx(irList: unknown, fr: unknown, hasJtblP: unkn
     const p3 = xaBeX64PostLvBrClean(p2o, ref0, coldFirst, xaBeX64FrCountedP(fr));
     const p3h = xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut);
     const p4 = xaBeX64DeadMvClear(p3h, fr, svM);
-    const p4x = xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin);
+    const p4x = xaBeX64FwdImmOvfStores(xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin), safeSlotMin);
     return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP);
   }
 }
@@ -1883,22 +1883,24 @@ function xaBeX64RcsPatchHdr(xs: unknown, oldHdr: unknown, newHdr: unknown, acc: 
  * callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
  * and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
  */
-export function xaBeX64RemapCalleeSavedEx(ir: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callArityM: unknown, mvRetP: unknown): unknown {
-  if (((ir === null) ||
+export function xaBeX64RemapCalleeSavedEx(ir0: unknown, fr: unknown, cloSelfVids: unknown, hasFpGetP: unknown, callArityM: unknown, mvRetP: unknown): unknown {
+  if (((ir0 === null) ||
     al_truthy(xaBeX64FrFramelessP(fr)) ||
     al_truthy(xaBeX64FrCountedP(fr)) ||
     (!(xaBeX64FrProfFid(fr) === null)) ||
     al_truthy(xaBeX64FrHasSimd(fr)) ||
     (xaBeX64FrAllocaBase(fr) < 0n) ||
     al_truthy(hasFpGetP))) {
-    return ir;
+    return ir0;
   } else if ((xaBeX64FrSavedRawOffs(fr) === null)) {
+    const ir = xaBeX64TcOvfLeafFwd(ir0);
     if (al_truthy(xaBeX64RcsCanStripFrameP(ir, null))) {
       return xaBeX64RcsStripFrame(ir, null, null);
     } else {
       return ir;
     }
   } else {
+    const ir = xaBeX64TcOvfLeafFwd(ir0);
     const sraw = xaBeX64FrSavedRawOffs(fr);
     const sb = xaBeX64RcsBuildSaved(sraw, null, new Map(), 0n);
     const csList = nth(0n, sb);
