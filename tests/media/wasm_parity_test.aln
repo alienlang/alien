@@ -420,9 +420,69 @@
                "(cat (str wb) \":\" (step (step (step \"soak40m\"))))))))")
           "560297030b6a3eba5a72e3e571a3be2a8909e1b759d70cae490e9d9ea534a28a")))
 
-;; All 26 promoted Wasm32 parity probes (covering 29 promoted modules).
+;; Promoted Wave 11 probes (6 probes covering 11 new W11 pure/decode/VP8-enc modules: 29 -> 40 modules).
+(def- promoted-w11-probes () -> (list (list str))
+  (list
+    (list "w11_decode_splits"
+          (cat "(import result :as res)\n(import image :as img)\n"
+               "(import png_decode :as pd)\n(import gif_decode :as gd)\n(import bmp_decode :as bd)\n"
+               (probe-hex-dec-fn))
+          (cat "(let* ((p0 (phex-dec \"89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082\")) "
+               "(rp (match (pd/png-decode-image p0) ((res/Err e) e) ((res/Ok im) (cat (str (img/image-width im)) \"x\" (str (img/image-height im)))))) "
+               "(rg (match (gd/gif-decode \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e))) "
+               "(rb (match (bd/bmp-decode \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+               "(cat rp \"|\" rg \"|\" rb))")
+          "716b1216830e12c44ebd2fabc192dba7563d805f10e221729f7d10a8f0b9a86e")
+    (list "w11_media_decode_core"
+          (cat "(import result :as res)\n(import media_frame :as mf)\n(import media_decode_core :as mdc)\n"
+               (probe-hex-dec-fn))
+          (cat "(let* ((p0 (phex-dec \"89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082\")) "
+               "(ml (mdc/medialimits-with-max-frames (mdc/wasm32-default-limits) 16)) "
+               "(ok (match (mdc/decode-image-raster-limits-only-opts p0 ml 'all t) ((res/Err e) e) "
+               "((res/Ok dm) (cat (str (mf/frame-width (mdc/decodedmedia-frame dm))) \"x\" (str (mf/frame-height (mdc/decodedmedia-frame dm))) \":\" (str (mdc/decodedmedia-orientation dm)))))) "
+               "(bad (match (mdc/decode-image-raster-limits-only-opts p0 (mdc/medialimits-with-max-frames ml 0) 'all t) ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+               "(cat ok \"|\" bad))")
+          "07e6827126b60afc6d18643e920db3120f9d73c6528ef3b3871c40372731995d")
+    (list "w11_media_exif"
+          (cat "(import result :as res)\n(import media_exif_geom :as eg)\n"
+               "(import media_exif_tiff :as et)\n(import media_exif :as ex)\n"
+               (probe-hex-dec-fn))
+          (cat "(let* ((t6 (phex-dec \"49492a0008000000010012010300010000000600000000000000\")) "
+               "(g0 (cat (str (eg/d4-dst-w 5 3 6)) \"x\" (str (eg/d4-dst-h 5 3 6)) \":\" (str (eg/d4-inv 6)))) "
+               "(o1 (match (et/exif-parse-tiff-orientation-opt t6 0 (len t6)) ((res/Ok o) (str o)) ((res/Err e) e))) "
+               "(o2 (match (ex/exif-parse-tiff-orientation t6 0 (len t6)) ((res/Ok o) (str o)) ((res/Err e) e)))) "
+               "(cat g0 \"|\" o1 \"|\" o2))")
+          "6ea9d400b2abee24deba309c97f1460dcbcae20e4f5854470f65d8c80e2b8e33")
+    (list "w11_webp_lossless_decode"
+          (cat "(import result :as res)\n(import image :as img)\n(import webp_lossless_decode :as wld)\n")
+          (cat "(let* ((fx (cat \"RIFF\" (bytes-u32 26) \"WEBPVP8L\" (bytes-u32 13) "
+               "(bytes-byte 47) (bytes-u32 (fxor 3 (fxor (fxshl 1 14) (fxshl 1 28)))) "
+               "(bytes-u32 1145309881) (bytes-byte 20) (sub (bytes-u32 70033) 0 3) (bytes-byte 0))) "
+               "(r (match (wld/webp-lossless-decode fx) ((res/Err e) e) "
+               "((res/Ok im) (cat (str (img/image-width im)) \"x\" (str (img/image-height im))))))) r)")
+          "496880bd984c74a542036cd484fd526aed47dec78511d16a6fbf7966482a434d")
+    (list "w11_webp_vp8_enc_bool"
+          "(import webp_vp8_enc_geom :as eg)\n(import webp_vp8_enc_bool :as be)\n"
+          (cat "(let* ((q75 (eg/vp8-enc-quality-to-qindex 75)) "
+               "((w0 !u8-vec) (be/vp8-bool-enc-init 64 1024 1024)) "
+               "((w1 !u8-vec) (be/vp8-bool-enc-uint! (be/vp8-bool-enc-flag! w0 1) 5 7)) "
+               "((w2 !u8-vec) (be/vp8-bool-enc-flush! w1)) "
+               "(bs (be/vp8-bool-enc-to-str w2))) "
+               "(cat (str q75) \":\" (str (len bs)) \":\" (psha bs)))")
+          "92efad745714c45508f5a950e70f22a53beef3dbb10dc06068568304cee8dc20")
+    (list "w11_webp_vp8_enc"
+          "(import result :as res)\n(import image :as img)\n(import webp_vp8_enc :as ve)\n"
+          (cat "(let* ((buf (u8-vec-make 48 96)) "
+               "(r (match (img/image-make-cs 4 4 3 8 'rgb buf) ((res/Err e) e) "
+               "((res/Ok im) (match (ve/webp-encode-vp8 im 75) ((res/Err e) e) "
+               "((res/Ok enc) (cat (str (len enc)) \":\" (psha enc)))))))) r)")
+          "875e1bb81be5390bad778b499c4ff5cf7f2eb75d4b465bca9341850742bfb985")))
+
+;; All 32 promoted Wasm32 parity probes (covering 40 promoted modules).
 (def- promoted-probes () -> (list (list str)) !fs-ro
-  (append (promoted-codec-probes) (append (promoted-jpeg-probes) (promoted-media-probes))))
+  (append (promoted-codec-probes)
+          (append (promoted-jpeg-probes)
+                  (append (promoted-media-probes) (promoted-w11-probes)))))
 
 ;; Writes native / wasm32-wasi probe source that prints canonical MEDIA_WASM_PARITY <tag> <64-hex>\n.
 (def- wasi-probe-src ((tag str) (imps str) (expr str)) -> str
@@ -1332,6 +1392,25 @@
               (f (+ (run1 node-st "node") (run1 bun-st "bun"))))
          (if (= f 0) (progn (print "[PASS] wasm32 R4 SIMD128 (7 builtins) vs --wasm-no-simd vs native parity + 0xFD check") 0) f))))))
 
+;; Builds zero-import Wasm32 SDK modules and runs ext/media_mobile/web/test_web_sdk.mjs on Node and Bun.
+(def- run-web-sdk-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dist (sh/path-join tmp "web_sdk_dist"))
+         (_ (sh/mkdir-p dist))
+         (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/media_mobile/web/build_web.aln" dist alien) "")))
+    (cond
+      ((not (= (at b 0) 0))
+       (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) 1))
+      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+       (progn (print "[SKIP] web sdk test_web_sdk.mjs: no node/bun runtime found") 0))
+      (t
+       (let* ((run1 (lambda ((eng (pair str str)) (nm str))
+                      (if (not (equal (car eng) "ok"))
+                        0
+                        (let ((r (sh/exec-cmd (list (cdr eng) "ext/media_mobile/web/test_web_sdk.mjs" dist) "")))
+                          (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (at r 2)))) 1))))))
+              (f (+ (run1 node-st "node") (run1 bun-st "bun"))))
+         (if (= f 0) (progn (print "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 20/22 exports, raw+bridge) on node+bun") 0) f))))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -1359,8 +1438,9 @@
              (f-h4 (if (= eng-fail 0) (run-h4-demo-check alien tmp node-st bun-st) 0))
              (f-cstr (if (= eng-fail 0) (run-ffi-cstr-oob-check alien tmp node-st bun-st) 0))
              (f-r4 (if (= eng-fail 0) (run-r4-simd-parity-check alien tmp node-st bun-st) 0))
+             (f-websdk (if (= eng-fail 0) (run-web-sdk-check alien tmp node-st bun-st) 0))
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
-             (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (+ f-r4 (nth 0 f-neg-l)))))))))))))
+             (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (+ f-r4 (+ f-websdk (nth 0 f-neg-l))))))))))))))
         (if (= tot 0)
-          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=29 cells=4 h4=1 neg=4") 0)
+          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=40 cells=4 h4=1 websdk=1 neg=4") 0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
