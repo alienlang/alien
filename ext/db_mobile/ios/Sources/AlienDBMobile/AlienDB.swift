@@ -278,6 +278,33 @@ public actor AlienDB {
         }
     }
 
+    /// Thread-safe leaf-lock holder enabling nonisolated checkpoint cancellation from any thread
+    /// while maintainCheckpoint() is blocked inside adm_db_maintain_checkpoint, with zero UAF on close.
+    private final class CancelBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var currentHandle: OpaquePointer?
+
+        func setHandle(_ h: OpaquePointer?) {
+            lock.lock()
+            currentHandle = h
+            lock.unlock()
+        }
+
+        func clearHandle() {
+            lock.lock()
+            currentHandle = nil
+            lock.unlock()
+        }
+
+        func requestCancel() {
+            lock.lock()
+            if let h = currentHandle {
+                adm_db_request_ckpt_cancel(h)
+            }
+            lock.unlock()
+        }
+    }
+
     private let executor: AlienDBSerialExecutor
     private let ownsExecutor: Bool
     private let rootPath: String
@@ -287,6 +314,7 @@ public actor AlienDB {
     private var isShutdown = false
     private var shell: OpaquePointer?
     private var handle: OpaquePointer?
+    private let cancelBox = CancelBox()
     private var responseBuffer: [UInt8] = []
     private let durabilityHub = DurabilityHub()
     private var liveObservers: [UUID: (queryTag: String, continuation: AsyncStream<AlienDBLiveHint>.Continuation)] = [:]
@@ -367,6 +395,7 @@ public actor AlienDB {
     }
 
     deinit {
+        cancelBox.clearHandle()
         let leakedHandle = UncheckedOpaquePtr(raw: handle)
         let leakedShell = UncheckedOpaquePtr(raw: shell)
         handle = nil
@@ -484,6 +513,19 @@ public actor AlienDB {
         return Data(responseBuffer[0..<respLen])
     }
 
+    /// Enable or disable POSIX mmap for subsequent opens on this shell (R1 direct mode only).
+    public func setMmapEnabled(_ enabled: Bool) async throws {
+        let s = try ensureShell()
+        let status = adm_shell_set_mmap_enabled(s, enabled)
+        try AlienDBError.throwIfError(status)
+    }
+
+    /// Return whether POSIX mmap is currently enabled on this shell.
+    public var mmapEnabled: Bool {
+        guard !isShutdown, let s = try? ensureShell() else { return false }
+        return adm_shell_mmap_enabled(s)
+    }
+
     /// Open an existing database and attach the durability-lost observation callback.
     public func open(name: String, requireWritable: Bool = true) async throws -> AlienDBOpenResult {
         let s = try ensureShell()
@@ -501,6 +543,63 @@ public actor AlienDB {
             throw AlienDBError.io
         }
         self.handle = opened
+        cancelBox.setHandle(opened)
+        _ = durabilityHub.takeLastLoss()
+
+        let rawHub = Unmanaged.passUnretained(durabilityHub).toOpaque()
+        _ = adm_db_set_durability_lost_cb(opened, { ctx, fromLsn, toLsn in
+            guard let ctx = ctx else { return }
+            let target = Unmanaged<DurabilityHub>.fromOpaque(ctx).takeUnretainedValue()
+            target.deliver(AlienDBDurabilityLossEvent(fromLsn: fromLsn, toLsn: toLsn))
+        }, rawHub)
+
+        var outGen: UInt64 = 0
+        _ = adm_db_manifest_generation(opened, &outGen)
+
+        return AlienDBOpenResult(
+            writable: outWritable != 0,
+            durabilityDegraded: outDegraded != 0,
+            manifestGeneration: outGen
+        )
+    }
+
+    /// Open an existing database with R2 options (mmap override and optional pre-replay OP-OPEN-DEFS SearchDefs).
+    public func open(name: String, options: AlienDBOpenOptions) async throws -> AlienDBOpenResult {
+        let s = try ensureShell()
+        guard handle == nil else { throw AlienDBError.locked }
+        try validateDatabaseName(name)
+
+        let openDefsBytes = try AlienDBSearchDef.encodeOpenDefs(options.searchDefs)
+        var newHandle: OpaquePointer?
+        var outWritable: Int32 = 0
+        var outDegraded: Int32 = 0
+        let status: Int32 = name.withCString { cName in
+            if openDefsBytes.isEmpty {
+                var cOpts = AdmOpenOpts(
+                    require_writable: options.requireWritable ? 1 : 0,
+                    mmap_override: options.mmapOverride.rawValue,
+                    open_defs_mv: nil,
+                    open_defs_mv_len: 0
+                )
+                return adm_db_open_with_opts(s, cName, &cOpts, &newHandle, &outWritable, &outDegraded)
+            }
+            return openDefsBytes.withUnsafeBytes { defsPtr in
+                let base = defsPtr.bindMemory(to: UInt8.self).baseAddress
+                var cOpts = AdmOpenOpts(
+                    require_writable: options.requireWritable ? 1 : 0,
+                    mmap_override: options.mmapOverride.rawValue,
+                    open_defs_mv: base,
+                    open_defs_mv_len: openDefsBytes.count
+                )
+                return adm_db_open_with_opts(s, cName, &cOpts, &newHandle, &outWritable, &outDegraded)
+            }
+        }
+        try AlienDBError.throwIfError(status)
+        guard let opened = newHandle else {
+            throw AlienDBError.io
+        }
+        self.handle = opened
+        cancelBox.setHandle(opened)
         _ = durabilityHub.takeLastLoss()
 
         let rawHub = Unmanaged.passUnretained(durabilityHub).toOpaque()
@@ -595,6 +694,7 @@ public actor AlienDB {
             throw AlienDBError.io
         }
         self.handle = opened
+        cancelBox.setHandle(opened)
         _ = durabilityHub.takeLastLoss()
 
         let rawHub = Unmanaged.passUnretained(durabilityHub).toOpaque()
@@ -1120,6 +1220,64 @@ public actor AlienDB {
         return hits
     }
 
+    /// Request cooperative cancellation of an in-flight or upcoming maintainCheckpoint() from any thread.
+    public nonisolated func requestCheckpointCancel() {
+        cancelBox.requestCancel()
+    }
+
+    /// Return the number of live POSIX-mmap-backed segments currently attached to this open handle.
+    public var mappedSegmentCount: UInt32 {
+        guard !isShutdown, let h = handle else { return 0 }
+        return adm_db_mapped_segment_count(h)
+    }
+
+    /// Encode a registered HNSW vector sidecar into an ADMH v1 / ADMV snapshot (OP-MAINTAIN action 25).
+    public func saveVectorIndex(structId: Int64) async throws -> Data {
+        _ = try AlienDBIntegerLimits.validate(structId)
+        guard structId >= 1 else { throw AlienDBError.badArg }
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.maintain.rawValue,
+            body: .list([.int(25), .int(structId)])
+        )
+        let raw = try await execRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 1, let snap = items[0].asBytes else {
+            throw AlienDBError.badRecord
+        }
+        return snap
+    }
+
+    /// Reopen and register an ADMH v1 / ADMV vector snapshot on a quiescent writable handle (OP-MAINTAIN action 26).
+    @discardableResult
+    public func loadVectorIndex(
+        structId: Int64,
+        bytes: Data,
+        tableId: Int64 = 1,
+        maxBytes: Int64 = 16 * 1024 * 1024
+    ) async throws -> AlienDBVectorLoadResult {
+        _ = try AlienDBIntegerLimits.validate(structId)
+        _ = try AlienDBIntegerLimits.validate(tableId)
+        _ = try AlienDBIntegerLimits.validate(maxBytes)
+        guard structId >= 1, tableId >= 1, maxBytes >= 1, !bytes.isEmpty else {
+            throw AlienDBError.badArg
+        }
+        guard bytes.count <= Self.maxRequestBytes - 128 else {
+            throw AlienDBError.requestTooLarge(bytes.count)
+        }
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.maintain.rawValue,
+            body: .list([.int(26), .int(structId), .int(maxBytes), .bytes(bytes), .int(tableId)])
+        )
+        let raw = try await execRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 2,
+              let liveCount = items[0].asInt,
+              let shardCount = items[1].asInt else {
+            throw AlienDBError.badRecord
+        }
+        return AlienDBVectorLoadResult(liveCount: liveCount, shardCount: shardCount)
+    }
+
     /// Run a complete durable checkpoint via adm_db_maintain_checkpoint.
     public func maintainCheckpoint() async throws -> AlienDBCheckpointResult {
         guard !isShutdown else { throw AlienDBError.poisoned }
@@ -1368,6 +1526,7 @@ public actor AlienDB {
 
     /// Synchronous actor-isolated close helper (no suspension points; safe against actor reentrancy).
     private func closeSync() throws {
+        cancelBox.clearHandle()
         guard let h = handle else {
             finishAllStreams()
             return

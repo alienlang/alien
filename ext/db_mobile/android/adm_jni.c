@@ -57,6 +57,18 @@ extern int32_t adm_db_sync_step_sealed(AdmDbHandle *h, int32_t role, const char 
                                        size_t *out_sealed_len, int32_t *out_kind_or_changed,
                                        int32_t *out_skew)
     __attribute__((weak));
+extern int32_t adm_shell_set_mmap_enabled(AdmShell *shell, bool enabled)
+    __attribute__((weak));
+extern bool adm_shell_mmap_enabled(const AdmShell *shell)
+    __attribute__((weak));
+extern int32_t adm_db_open_with_opts(AdmShell *shell, const char *db_name,
+                                     const AdmOpenOpts *opts, AdmDbHandle **out_handle,
+                                     int32_t *out_writable, int32_t *out_dur_degraded)
+    __attribute__((weak));
+extern void adm_db_request_ckpt_cancel(AdmDbHandle *h)
+    __attribute__((weak));
+extern uint32_t adm_db_mapped_segment_count(const AdmDbHandle *h)
+    __attribute__((weak));
 #endif
 
 #define ADM_JNI_U60_MAX          ((int64_t)((1ULL << 60) - 1ULL))
@@ -2107,4 +2119,248 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepSealed(
     release_db_slot(idx);
     write_int3(env, out_meta, rc, kind_or_changed, skew);
     return res;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeSetMmapEnabled(
+    JNIEnv *env,
+    jclass clazz,
+    jlong shell_handle,
+    jboolean enabled
+) {
+    (void)clazz;
+    if (env != NULL && (*env)->ExceptionCheck(env)) {
+        return ADM_ERR_BAD_ARG;
+    }
+    uint32_t s_idx = 0u;
+    uint32_t s_gen = 0u;
+    AdmShell *shell = acquire_shell(shell_handle, &s_idx, &s_gen);
+    if (shell == NULL) {
+        return ADM_ERR_BAD_ARG;
+    }
+    int32_t rc = ADM_ERR_UNSUPPORTED_PLATFORM;
+    if (adm_shell_set_mmap_enabled != NULL) {
+        rc = adm_shell_set_mmap_enabled(shell, enabled != JNI_FALSE);
+    }
+    release_shell(s_idx, s_gen);
+    return (jint)rc;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeMmapEnabled(
+    JNIEnv *env,
+    jclass clazz,
+    jlong shell_handle
+) {
+    (void)clazz;
+    if (env != NULL && (*env)->ExceptionCheck(env)) {
+        return JNI_FALSE;
+    }
+    uint32_t s_idx = 0u;
+    uint32_t s_gen = 0u;
+    AdmShell *shell = acquire_shell(shell_handle, &s_idx, &s_gen);
+    if (shell == NULL) {
+        return JNI_FALSE;
+    }
+    bool enabled = false;
+    if (adm_shell_mmap_enabled != NULL) {
+        enabled = adm_shell_mmap_enabled(shell);
+    }
+    release_shell(s_idx, s_gen);
+    return enabled ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts(
+    JNIEnv *env,
+    jclass clazz,
+    jlong shell_handle,
+    jstring db_name,
+    jboolean require_writable,
+    jint mmap_override,
+    jbyteArray search_defs_admq,
+    jintArray out_flags
+) {
+    (void)clazz;
+    if (env == NULL || (*env)->ExceptionCheck(env)) {
+        return 0;
+    }
+    if (!validate_jint_array_len(env, out_flags, 3)) {
+        return 0;
+    }
+    if (mmap_override < 0 || mmap_override > 2) {
+        write_open_flags(env, out_flags, ADM_ERR_BAD_ARG, 0, 0);
+        return 0;
+    }
+
+    char name_buf[ADM_JNI_MAX_NAME_BYTES];
+    if (copy_jstring_utf8(env, db_name, name_buf, sizeof(name_buf)) != ADM_OK || name_buf[0] == '\0') {
+        write_open_flags(env, out_flags, ADM_ERR_BAD_ARG, 0, 0);
+        return 0;
+    }
+
+    uint8_t *defs_buf = NULL;
+    size_t defs_n = 0u;
+    if (search_defs_admq != NULL) {
+        jsize defs_len = (*env)->GetArrayLength(env, search_defs_admq);
+        if ((*env)->ExceptionCheck(env) || defs_len < 0 ||
+            (size_t)defs_len > (ADM_JNI_MAX_REQ_BYTES - 20u)) {
+            write_open_flags(env, out_flags, ADM_ERR_BAD_ARG, 0, 0);
+            return 0;
+        }
+        if (defs_len > 0) {
+            defs_buf = (uint8_t *)malloc((size_t)defs_len);
+            if (defs_buf == NULL) {
+                write_open_flags(env, out_flags, ADM_ERR_CAPACITY_EXCEEDED, 0, 0);
+                return 0;
+            }
+            (*env)->GetByteArrayRegion(env, search_defs_admq, 0, defs_len, (jbyte *)defs_buf);
+            if ((*env)->ExceptionCheck(env)) {
+                free(defs_buf);
+                return 0;
+            }
+            defs_n = (size_t)defs_len;
+        }
+    }
+
+    uint32_t s_idx = 0u;
+    uint32_t s_gen = 0u;
+    AdmShell *shell = acquire_shell(shell_handle, &s_idx, &s_gen);
+    if (shell == NULL) {
+        free(defs_buf);
+        write_open_flags(env, out_flags, ADM_ERR_BAD_ARG, 0, 0);
+        return 0;
+    }
+
+    AdmJniDurLossState *dur_state = (AdmJniDurLossState *)calloc(1u, sizeof(AdmJniDurLossState));
+    if (dur_state == NULL) {
+        free(defs_buf);
+        release_shell(s_idx, s_gen);
+        write_open_flags(env, out_flags, ADM_ERR_CAPACITY_EXCEEDED, 0, 0);
+        return 0;
+    }
+
+    AdmOpenOpts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.require_writable = (require_writable != JNI_FALSE) ? 1 : 0;
+    opts.mmap_override = (int32_t)mmap_override;
+    opts.open_defs_mv = defs_buf;
+    opts.open_defs_mv_len = defs_n;
+
+    AdmDbHandle *dbh = NULL;
+    int32_t writable = 0;
+    int32_t degraded = 0;
+    int32_t rc = ADM_ERR_UNSUPPORTED_PLATFORM;
+    if (adm_db_open_with_opts != NULL) {
+        rc = adm_db_open_with_opts(shell, name_buf, &opts, &dbh, &writable, &degraded);
+    }
+    free(defs_buf);
+
+    if (rc != ADM_OK || dbh == NULL) {
+        free(dur_state);
+        release_shell(s_idx, s_gen);
+        write_open_flags(env, out_flags, rc != ADM_OK ? rc : ADM_ERR_IO, writable, degraded);
+        return 0;
+    }
+
+    (void)adm_db_set_durability_lost_cb(dbh, adm_jni_dur_lost_cb, dur_state);
+
+    pthread_mutex_lock(&g_adm_jni_mu);
+    jlong handle = 0;
+    uint32_t slot_idx = 0u;
+    for (uint32_t i = 0u; i < ADM_JNI_MAX_DBS; i++) {
+        if (!g_dbs[i].in_use) {
+            uint32_t gen = next_gen_locked();
+            g_dbs[i].handle = dbh;
+            g_dbs[i].dur_state = dur_state;
+            g_dbs[i].resp_buf = NULL;
+            g_dbs[i].gen = gen;
+            g_dbs[i].shell_idx = s_idx;
+            g_dbs[i].shell_gen = s_gen;
+            g_dbs[i].owner_thread = pthread_self();
+            g_dbs[i].in_use = true;
+            g_dbs[i].busy = false;
+            g_shells[s_idx].open_dbs++;
+            slot_idx = i;
+            handle = pack_handle(i, gen);
+            break;
+        }
+    }
+    if (handle != 0 && g_shells[s_idx].in_flight > 0u) {
+        g_shells[s_idx].in_flight--;
+    }
+    pthread_mutex_unlock(&g_adm_jni_mu);
+
+    if (handle == 0) {
+        (void)adm_db_set_durability_lost_cb(dbh, NULL, NULL);
+        (void)adm_db_close(dbh);
+        free(dur_state);
+        release_shell(s_idx, s_gen);
+        write_open_flags(env, out_flags, ADM_ERR_CAPACITY_EXCEEDED, 0, 0);
+        return 0;
+    }
+
+    write_open_flags(env, out_flags, ADM_OK, writable, degraded);
+    if ((*env)->ExceptionCheck(env)) {
+        pthread_mutex_lock(&g_adm_jni_mu);
+        if (g_dbs[slot_idx].in_use && g_dbs[slot_idx].handle == dbh) {
+            g_dbs[slot_idx].in_use = false;
+            g_dbs[slot_idx].handle = NULL;
+            g_dbs[slot_idx].dur_state = NULL;
+            if (g_shells[s_idx].open_dbs > 0u) {
+                g_shells[s_idx].open_dbs--;
+            }
+        }
+        pthread_mutex_unlock(&g_adm_jni_mu);
+        (void)adm_db_set_durability_lost_cb(dbh, NULL, NULL);
+        (void)adm_db_close(dbh);
+        free(dur_state);
+        return 0;
+    }
+    return handle;
+}
+
+JNIEXPORT void JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeRequestCheckpointCancel(
+    JNIEnv *env,
+    jclass clazz,
+    jlong db_handle
+) {
+    (void)env;
+    (void)clazz;
+    uint32_t idx = 0u;
+    uint32_t gen = 0u;
+    if (!unpack_handle(db_handle, ADM_JNI_MAX_DBS, &idx, &gen)) {
+        return;
+    }
+    pthread_mutex_lock(&g_adm_jni_mu);
+    AdmJniDbSlot *slot = &g_dbs[idx];
+    if (slot->in_use && slot->gen == gen && slot->handle != NULL && adm_db_request_ckpt_cancel != NULL) {
+        adm_db_request_ckpt_cancel(slot->handle);
+    }
+    pthread_mutex_unlock(&g_adm_jni_mu);
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeMappedSegmentCount(
+    JNIEnv *env,
+    jclass clazz,
+    jlong db_handle
+) {
+    (void)clazz;
+    if (env != NULL && (*env)->ExceptionCheck(env)) {
+        return -1;
+    }
+    uint32_t idx = 0u;
+    AdmDbHandle *dbh = NULL;
+    int32_t ast = acquire_db_slot_with_buf(db_handle, &idx, &dbh, NULL);
+    if (ast != ADM_OK) {
+        return -1;
+    }
+    uint32_t cnt = 0u;
+    if (adm_db_mapped_segment_count != NULL) {
+        cnt = adm_db_mapped_segment_count(dbh);
+    }
+    release_db_slot(idx);
+    return (jint)(cnt > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : cnt);
 }
