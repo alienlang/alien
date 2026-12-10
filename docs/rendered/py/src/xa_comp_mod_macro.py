@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 215 fns, 0 structs | 19 effectful]
+# [Alien pure view (python) | 220 fns, 0 structs | 19 effectful]
 # effects: xa-jit-call=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -722,6 +722,93 @@ def xa_umac_add_data_ops(vars, f, hmap):
         h1 = xa_avl_put(vn, f, hmap)
         return xa_umac_add_data_ops(tail(vars), f, h1)
 
+# Record a struct/data generated op name in `harity` as `-1` (idempotent on existing `-1`, nil on helper collision).
+# local
+def xa_umac_fev_put_op(harity, nm):
+    if (harity is None):
+        return None
+    elif (nm in harity):
+        if al_equal(harity.get(nm), -1):
+            return harity
+        else:
+            return None
+    else:
+        return map_put(harity, nm, -1)
+
+# Collect lowercase symbol names of proper list `xs`, returning `(t . names)` or `nil` on non-symbol or dotted input.
+# local
+def xa_umac_fev_sym_list(xs, acc):
+    if (xs is None):
+        return cons(True, reverse(acc))
+    elif (pairp(xs) and symbolp(head(xs)) and (not (head(xs) is None))):
+        return xa_umac_fev_sym_list(tail(xs), cons(string_downcase(str(head(xs))), acc))
+    else:
+        return None
+
+# Record generated `<pfx>-<field>` (and `<pfx>-with-<field>` when `with-p`) op names from field list `fs` as `-1`.
+# local
+def xa_umac_fev_add_fops(pfx, fs, with_p, harity):
+    if ((harity is None) or (fs is None)):
+        return harity
+    elif (not pairp(fs)):
+        return None
+    else:
+        fl = head(fs)
+        fsym = (head(fl) if pairp(fl) else fl)
+        if ((not symbolp(fsym)) or (fsym is None)):
+            return None
+        else:
+            fn = string_downcase(str(fsym))
+            h1 = xa_umac_fev_put_op(harity, (pfx + ("-" + fn)))
+            return xa_umac_fev_add_fops(pfx, tail(fs), with_p, (xa_umac_fev_put_op(h1, (pfx + ("-with-" + fn))) if al_truthy(with_p) else h1))
+
+# Record generated `<variant>`, `<variant>-p`, and `<variant>-<field>` op names for ADT variants `vs` as `-1`.
+# local
+def xa_umac_fev_add_dvars(vs, harity):
+    if ((harity is None) or (vs is None)):
+        return harity
+    elif (not pairp(vs)):
+        return None
+    else:
+        v = head(vs)
+        vsym = (head(v) if pairp(v) else v)
+        if ((not symbolp(vsym)) or (vsym is None)):
+            return None
+        else:
+            vn = string_downcase(str(vsym))
+            h1 = xa_umac_fev_put_op(xa_umac_fev_put_op(harity, vn), (vn + "-p"))
+            return xa_umac_fev_add_dvars(tail(vs), (xa_umac_fev_add_fops(vn, tail(v), None, h1) if pairp(v) else h1))
+
+# Record generated op names of a `struct`/`defstruct`/`data`/`type` helper declaration into `harity` as `-1`,
+# ensuring direct host macro evaluation fails closed to the sandbox whenever a macro calls or shadows them.
+def xa_umac_fev_add_tdecl(hhd, hf, harity):
+    if al_equal(hhd, "type"):
+        return harity
+    elif (not (pairp(tail(hf)) and al_truthy(xa_proper_list_p(hf)))):
+        return None
+    else:
+        hdr = nth(1, hf)
+        tsym = (head(hdr) if pairp(hdr) else hdr)
+        if ((not symbolp(tsym)) or (tsym is None)):
+            return None
+        else:
+            tn = string_downcase(str(tsym))
+            if al_equal(hhd, "data"):
+                if pairp(tail(tail(hf))):
+                    return xa_umac_fev_add_dvars(tail(tail(hf)), xa_umac_fev_put_op(harity, (tn + "-p")))
+                else:
+                    return None
+            else:
+                tps = (xa_umac_fev_sym_list(tail(hdr), None) if pairp(hdr) else cons(True, None))
+                if (tps is None):
+                    return None
+                else:
+                    fs = xa_mac_struct_fields_in_with(hf, None, xa_str_list_to_avl(tail(tps), None))
+                    mp = xa_split_mod_prefix(tn)
+                    mknm = (head(mp) + ("make-" + tail(mp)))
+                    h1 = xa_umac_fev_put_op(xa_umac_fev_put_op(harity, mknm), (tn + "-p"))
+                    return xa_umac_fev_add_fops(tn, fs, True, h1)
+
 # Index pure top-level `def`/`struct`/`data` definitions into value and type maps so macro waves pull only needed helpers.
 def xa_umac_index_helpers_in(forms, vmap, tmap, allow_pre):
     if (forms is None):
@@ -760,7 +847,9 @@ def xa_umac_index_helpers_in(forms, vmap, tmap, allow_pre):
                 else:
                     tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                     fields = xa_mac_struct_fields_in_with(f, None, tpset)
-                    v1 = xa_avl_put(("make-" + sn), f, xa_avl_put((sn + "-p"), f, vmap))
+                    mp = xa_split_mod_prefix(sn)
+                    mknm = (head(mp) + ("make-" + tail(mp)))
+                    v1 = xa_avl_put(mknm, f, xa_avl_put((sn + "-p"), f, vmap))
                     v2 = xa_umac_add_struct_ops(sn, fields, f, v1)
                     t1 = xa_avl_put(sn, f, tmap)
                     return xa_umac_index_helpers_in(tail(forms), v2, t1, allow_pre)

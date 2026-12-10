@@ -3048,6 +3048,34 @@ private func xavA64NegW6CatchCases() -> [Any] {
                 ]
             ),
             "catch record installed outside an active x29 frame"
+        ],
+        [
+            "a64-neg-w6-paired-catch-enter-alias",
+            true,
+            xavA64Dump(
+                "xfn_w6e15",
+                [
+                    ["lbl", "xfn_w6e15"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["ldr-x", 1, 28, 208],
+                    ["add-i", 2, 1, 32],
+                    ["add-i12", 0, 28, 15],
+                    ["add-i", 0, 0, 1952],
+                    ["cmp-r", 2, 0],
+                    ["bcond", "cs", ".Lh"],
+                    ["stp-off", 1, 29, 2, 0],
+                    ["mov-rr", 0, 31],
+                    ["adr-lbl", 0, ".Lh"],
+                    ["stp-off", 0, 0, 2, 2],
+                    ["str-x", 2, 28, 208],
+                    ["lbl", ".Lh"],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
+                ]
+            ),
+            "catch record field store outside the verified catch-enter sequence"
         ]
     ]
 }
@@ -3628,6 +3656,62 @@ private func xavA64W6PosCases() -> [Any] {
                     ["mov-rr", 31, 16],
                     ["ldr-x", 16, 9, 24],
                     ["br", 16]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w6-catch-enter-paired-5",
+            true,
+            xavA64Dump(
+                "xfn_w6p19",
+                [
+                    ["lbl", "xfn_w6p19"],
+                    ["stp-pre", 29, 30, 31, -2],
+                    ["mov-rr", 29, 31],
+                    ["sub-i", 31, 31, 144],
+                    ["stp-off", 20, 19, 29, -3],
+                    ["stp-off", 22, 21, 29, -5],
+                    ["stp-off", 24, 23, 29, -7],
+                    ["stur-x", 25, 29, -72],
+                    ["stp-d-off", 9, 8, 29, -11],
+                    ["stp-d-off", 11, 10, 29, -13],
+                    ["stp-d-off", 13, 12, 29, -15],
+                    ["stp-d-off", 15, 14, 29, -17],
+                    ["ldr-x", 1, 28, 208],
+                    ["cbz", 1, ".Lz"],
+                    ["add-i", 2, 1, 32],
+                    ["add-i12", 0, 28, 15],
+                    ["add-i", 0, 0, 1952],
+                    ["cmp-r", 2, 0],
+                    ["bcond", "cs", "rt_err_catch_depth"],
+                    ["b", ".Lg"],
+                    ["lbl", ".Lz"],
+                    ["add-i12", 2, 28, 2],
+                    ["add-i", 2, 2, 512],
+                    ["lbl", ".Lg"],
+                    ["stp-off", 1, 29, 2, 0],
+                    ["mov-rr", 0, 31],
+                    ["adr-lbl", 16, ".Lh"],
+                    ["stp-off", 0, 16, 2, 2],
+                    ["str-x", 2, 28, 208],
+                    ["bl", "rt_b_car"],
+                    ["ldr-x", 16, 28, 208],
+                    ["ldr-x", 16, 16, 0],
+                    ["str-x", 16, 28, 208],
+                    ["b", ".Ld"],
+                    ["lbl", ".Lh"],
+                    ["ldp-off", 20, 19, 29, -3],
+                    ["ldp-off", 22, 21, 29, -5],
+                    ["ldp-off", 24, 23, 29, -7],
+                    ["ldur-x", 25, 29, -72],
+                    ["ldp-d-off", 9, 8, 29, -11],
+                    ["ldp-d-off", 11, 10, 29, -13],
+                    ["ldp-d-off", 13, 12, 29, -15],
+                    ["ldp-d-off", 15, 14, 29, -17],
+                    ["lbl", ".Ld"],
+                    ["mov-rr", 31, 29],
+                    ["ldp-post", 29, 30, 31, 2],
+                    ["ret"]
                 ]
             )
         ],

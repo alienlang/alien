@@ -2900,6 +2900,12 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 			return xaAirRtInListP("rt_clo_cli_args", uBoth)
 		},
 	)
+	allZeroEff := alAnd(
+		allZeroP,
+		func() any {
+			return (!(alTruthy(xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots))))
+		},
+	)
 	a0 := xaAirRtStandaloneJitAlts()
 	a1 := func() any { if alTruthy(parP) { return a0 }; return alCons(alCons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0) }()
 	a2 := func() any {
@@ -2957,7 +2963,7 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 		uBoth,
 		cmod,
 		cliMainP,
-		allZeroP,
+		allZeroEff,
 		hasReplP,
 		scalarP,
 		cliArgsP,
@@ -2971,7 +2977,7 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 				(!alTruthy(tryP)),
 				func() any {
 					return alAnd(
-						alOr(cliMainP, func() any { return allZeroP }),
+						alOr(cliMainP, func() any { return allZeroEff }),
 						func() any {
 							return ((!(cmod == nil)) && (xaCmodXcmsymord(cmod) == nil) && (!alTruthy(xaAirRtRefsUseSymP(uBoth))))
 						},
@@ -3001,7 +3007,7 @@ func xaAirRtCompactElfAltsExt(uRefs any, uAll any, extraRoots any, daemonP any, 
 			(!alTruthy(parP)) &&
 			(!alTruthy(tryP)) &&
 			alTruthy(scalarP) &&
-			(alTruthy(cliMainP) || alTruthy(allZeroP))) {
+			(alTruthy(cliMainP) || alTruthy(allZeroEff))) {
 			return xaAppendFast(xaAirRtCliMinElfAlts(), a6)
 		} else {
 			return a6

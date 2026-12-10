@@ -2924,6 +2924,11 @@ function xaAirRtCompactElfAltsExt(uRefs, uAll, extraRoots, daemonP, cmod, cliMai
   const cloP = (al_truthy(parP) ? parP : (al_truthy(tryP) ? tryP : xaAirRtRefsUseCloP(uBoth)));
   const arenaP = (al_truthy(parP) ? parP : xaAirRtRefsUseArenaP(uBoth));
   const cliArgsP = al_or(xaAirRtInListP("rt_b_cli_args", uBoth), () => xaAirRtInListP("rt_clo_cli_args", uBoth));
+  const allZeroEff = (
+    al_truthy(allZeroP)
+      ? al_bool((!(al_truthy(xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots)))))
+      : null
+  );
   const a0 = xaAirRtStandaloneJitAlts();
   const a1 = (al_truthy(parP) ? a0 : cons(cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0));
   const a2 = ((al_truthy(parP) ||
@@ -2970,13 +2975,13 @@ function xaAirRtCompactElfAltsExt(uRefs, uAll, extraRoots, daemonP, cmod, cliMai
       )
       : null
   );
-  const a3e = xaAirRtAppendCliZeroAlts(uBoth, cmod, cliMainP, allZeroP, hasReplP, scalarP, cliArgsP, ubits, a3d);
+  const a3e = xaAirRtAppendCliZeroAlts(uBoth, cmod, cliMainP, allZeroEff, hasReplP, scalarP, cliArgsP, ubits, a3d);
   const noSymP = (
     (!al_truthy(parP))
       ? (
         (!al_truthy(tryP))
           ? (
-            al_truthy((al_truthy(cliMainP) ? cliMainP : allZeroP))
+            al_truthy((al_truthy(cliMainP) ? cliMainP : allZeroEff))
               ? (
                 al_bool((!(cmod === null))) &&
                 (al_bool((xaCmodXcmsymord(cmod) === null)) && al_bool((!al_truthy(xaAirRtRefsUseSymP(uBoth)))))
@@ -3011,7 +3016,7 @@ function xaAirRtCompactElfAltsExt(uRefs, uAll, extraRoots, daemonP, cmod, cliMai
       (!al_truthy(parP)) &&
       (!al_truthy(tryP)) &&
       al_truthy(scalarP) &&
-      (al_truthy(cliMainP) || al_truthy(allZeroP)))) {
+      (al_truthy(cliMainP) || al_truthy(allZeroEff)))) {
       return xaAppendFast(xaAirRtCliMinElfAlts(), a6);
     } else {
       return a6;

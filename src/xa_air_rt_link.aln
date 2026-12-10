@@ -1670,6 +1670,7 @@
          (clo-p (or par-p try-p (xa-air-rt-refs-use-clo-p u-both)))
          (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-both)))
          (cli-args-p (or (xa-air-rt-in-list-p "rt_b_cli_args" u-both) (xa-air-rt-in-list-p "rt_clo_cli_args" u-both)))
+         (all-zero-eff (and all-zero-p (not (xa-air-rt-in-list-p "rt_w2s_jit_cli_exec" extra-roots))))
          (a0 (xa-air-rt-standalone-jit-alts))
          (a1 (if par-p a0 (cons '("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar") a0)))
          (a2 (cond
@@ -1687,8 +1688,8 @@
          (scalar-p (and (not par-p) (not try-p) (not clo-p) (not arena-p) no-consts
                         (fx= (fxand ubits 16383) 0) (fx= (fxand ubits 16384) 0)
                         (xa-air-rt-cli-min-u-refs-ok-p u-both)))
-         (a3e (xa-air-rt-append-cli-zero-alts u-both cmod cli-main-p all-zero-p has-repl-p scalar-p cli-args-p ubits a3d))
-         (no-sym-p (and (not par-p) (not try-p) (or cli-main-p all-zero-p)
+         (a3e (xa-air-rt-append-cli-zero-alts u-both cmod cli-main-p all-zero-eff has-repl-p scalar-p cli-args-p ubits a3d))
+         (no-sym-p (and (not par-p) (not try-p) (or cli-main-p all-zero-eff)
                         (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
                         (not (xa-air-rt-refs-use-sym-p u-both))))
          (a3f (if no-sym-p
@@ -1707,7 +1708,7 @@
       (let* ((a4 (if (fx= (fxand bits 1) 0) (xa-append-fast (xa-air-rt-no-flt-elf-alts) a3g) a3g))
              (a5 (if (fx= (fxand bits 2) 0) (xa-append-fast (xa-air-rt-no-fut-elf-alts) a4) a4))
              (a6 (xa-air-rt-append-sub-elf-alts bits a5)))
-        (if (and (not arena-p) (not par-p) (not try-p) scalar-p (or cli-main-p all-zero-p))
+        (if (and (not arena-p) (not par-p) (not try-p) scalar-p (or cli-main-p all-zero-eff))
           (xa-append-fast (xa-air-rt-cli-min-elf-alts) a6)
           a6)))))
 

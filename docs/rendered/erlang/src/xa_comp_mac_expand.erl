@@ -3934,11 +3934,11 @@ xa_fev_type_decl_p(Hhd) ->
         (Hhd =:= "data") orelse
         (Hhd =:= "type")).
 
-%% Collect eligible helper names and exact arities into `harity`, skipping unused type declarations and
-%% returning `nil` on duplicate or malformed def helpers.
+%% Collect eligible helper names and exact arities into `harity`, recording struct/data generated ops as `-1`
+%% (so any call fails closed to sandbox) and returning `nil` on duplicate or malformed helpers.
 % local
 xa_fev_collect_hnames(Helpers, Harity) ->
-    case (Helpers =:= nil orelse Helpers =:= []) of
+    case ((Helpers =:= nil orelse Helpers =:= []) orelse (Harity =:= nil orelse Harity =:= [])) of
         true -> Harity;
         false ->
             Hf = al_car(Helpers),
@@ -3946,7 +3946,7 @@ xa_fev_collect_hnames(Helpers, Harity) ->
                 true ->
                     Hhd = string:lowercase(al_str(al_car(Hf))),
                     case al_truthy(xa_fev_type_decl_p(Hhd)) of
-                        true -> xa_fev_collect_hnames(al_cdr(Helpers), Harity);
+                        true -> xa_fev_collect_hnames(al_cdr(Helpers), xa_umac_fev_add_tdecl(Hhd, Hf, Harity));
                         false -> case ((xa_fev_plen(Hf, 0) >= 4) andalso
                             is_atom(al_nth(1, Hf)) andalso
                             (not al_null(al_nth(1, Hf))) andalso

@@ -60073,6 +60073,7 @@
          (clo-p (or par-p try-p (xa-air-rt-refs-use-clo-p u-both)))
          (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-both)))
          (cli-args-p (or (xa-air-rt-in-list-p "rt_b_cli_args" u-both) (xa-air-rt-in-list-p "rt_clo_cli_args" u-both)))
+         (all-zero-eff (and all-zero-p (not (xa-air-rt-in-list-p "rt_w2s_jit_cli_exec" extra-roots))))
          (a0 (xa-air-rt-standalone-jit-alts))
          (a1 (if par-p a0 (cons '("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar") a0)))
          (a2 (cond
@@ -60090,8 +60091,8 @@
          (scalar-p (and (not par-p) (not try-p) (not clo-p) (not arena-p) no-consts
                         (fx= (fxand ubits 16383) 0) (fx= (fxand ubits 16384) 0)
                         (xa-air-rt-cli-min-u-refs-ok-p u-both)))
-         (a3e (xa-air-rt-append-cli-zero-alts u-both cmod cli-main-p all-zero-p has-repl-p scalar-p cli-args-p ubits a3d))
-         (no-sym-p (and (not par-p) (not try-p) (or cli-main-p all-zero-p)
+         (a3e (xa-air-rt-append-cli-zero-alts u-both cmod cli-main-p all-zero-eff has-repl-p scalar-p cli-args-p ubits a3d))
+         (no-sym-p (and (not par-p) (not try-p) (or cli-main-p all-zero-eff)
                         (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
                         (not (xa-air-rt-refs-use-sym-p u-both))))
          (a3f (if no-sym-p
@@ -60110,7 +60111,7 @@
       (let* ((a4 (if (fx= (fxand bits 1) 0) (xa-append-fast (xa-air-rt-no-flt-elf-alts) a3g) a3g))
              (a5 (if (fx= (fxand bits 2) 0) (xa-append-fast (xa-air-rt-no-fut-elf-alts) a4) a4))
              (a6 (xa-air-rt-append-sub-elf-alts bits a5)))
-        (if (and (not arena-p) (not par-p) (not try-p) scalar-p (or cli-main-p all-zero-p))
+        (if (and (not arena-p) (not par-p) (not try-p) scalar-p (or cli-main-p all-zero-eff))
           (xa-append-fast (xa-air-rt-cli-min-elf-alts) a6)
           a6)))))
 
@@ -276556,16 +276557,16 @@ gG U2 ^ !gG0 xA8w
 (def- xa-fev-type-decl-p (hhd)
   (or (equal hhd "struct") (equal hhd "defstruct") (equal hhd "data") (equal hhd "type")))
 
-;; Collect eligible helper names and exact arities into `harity`, skipping unused type declarations and
-;; returning `nil` on duplicate or malformed def helpers.
+;; Collect eligible helper names and exact arities into `harity`, recording struct/data generated ops as `-1`
+;; (so any call fails closed to sandbox) and returning `nil` on duplicate or malformed helpers.
 (def- xa-fev-collect-hnames (helpers harity)
-  (if (null helpers)
+  (if (or (null helpers) (null harity))
     harity
     (let ((hf (car helpers)))
       (if (and (pairp hf) (symbolp (car hf)))
         (let ((hhd (string-downcase (str (car hf)))))
           (cond
-            ((xa-fev-type-decl-p hhd) (xa-fev-collect-hnames (cdr helpers) harity))
+            ((xa-fev-type-decl-p hhd) (xa-fev-collect-hnames (cdr helpers) (xa-umac-fev-add-tdecl hhd hf harity)))
             ((and (fx>= (xa-fev-plen hf 0) 4) (symbolp (nth 1 hf)) (not (null (nth 1 hf)))
                   (or (equal hhd "def") (equal hhd "defun") (equal hhd "def-") (equal hhd "defun-local")))
              (let ((hnm (string-downcase (str (nth 1 hf))))
@@ -347998,6 +347999,74 @@ gG U2 ^ !gG0 xA8w
            (h1 (xa-avl-put vn f hmap)))
       (xa-umac-add-data-ops (cdr vars) f h1))))
 
+;; Record a struct/data generated op name in `harity` as `-1` (idempotent on existing `-1`, nil on helper collision).
+(def- xa-umac-fev-put-op (harity nm)
+  (cond
+    ((null harity) nil)
+    ((has harity nm) (if (equal (get harity nm) -1) harity nil))
+    (t (put harity nm -1))))
+
+;; Collect lowercase symbol names of proper list `xs`, returning `(t . names)` or `nil` on non-symbol or dotted input.
+(def- xa-umac-fev-sym-list (xs acc)
+  (cond
+    ((null xs) (cons t (reverse acc)))
+    ((and (pairp xs) (symbolp (car xs)) (not (null (car xs))))
+     (xa-umac-fev-sym-list (cdr xs) (cons (string-downcase (str (car xs))) acc)))
+    (t nil)))
+
+;; Record generated `<pfx>-<field>` (and `<pfx>-with-<field>` when `with-p`) op names from field list `fs` as `-1`.
+(def- xa-umac-fev-add-fops (pfx fs with-p harity)
+  (cond
+    ((or (null harity) (null fs)) harity)
+    ((not (pairp fs)) nil)
+    (t
+     (let* ((fl (car fs))
+            (fsym (if (pairp fl) (car fl) fl)))
+       (if (or (not (symbolp fsym)) (null fsym))
+         nil
+         (let* ((fn (string-downcase (str fsym)))
+                (h1 (xa-umac-fev-put-op harity (cat pfx (cat "-" fn)))))
+           (xa-umac-fev-add-fops pfx (cdr fs) with-p (if with-p (xa-umac-fev-put-op h1 (cat pfx (cat "-with-" fn))) h1))))))))
+
+;; Record generated `<variant>`, `<variant>-p`, and `<variant>-<field>` op names for ADT variants `vs` as `-1`.
+(def- xa-umac-fev-add-dvars (vs harity)
+  (cond
+    ((or (null harity) (null vs)) harity)
+    ((not (pairp vs)) nil)
+    (t
+     (let* ((v (car vs))
+            (vsym (if (pairp v) (car v) v)))
+       (if (or (not (symbolp vsym)) (null vsym))
+         nil
+         (let* ((vn (string-downcase (str vsym)))
+                (h1 (xa-umac-fev-put-op (xa-umac-fev-put-op harity vn) (cat vn "-p"))))
+           (xa-umac-fev-add-dvars (cdr vs) (if (pairp v) (xa-umac-fev-add-fops vn (cdr v) nil h1) h1))))))))
+
+;; Record generated op names of a `struct`/`defstruct`/`data`/`type` helper declaration into `harity` as `-1`,
+;; ensuring direct host macro evaluation fails closed to the sandbox whenever a macro calls or shadows them.
+(def xa-umac-fev-add-tdecl (hhd hf harity)
+  (cond
+    ((equal hhd "type") harity)
+    ((not (and (pairp (cdr hf)) (xa-proper-list-p hf))) nil)
+    (t
+     (let* ((hdr (nth 1 hf))
+            (tsym (if (pairp hdr) (car hdr) hdr)))
+       (if (or (not (symbolp tsym)) (null tsym))
+         nil
+         (let ((tn (string-downcase (str tsym))))
+           (if (equal hhd "data")
+             (if (pairp (cdr (cdr hf)))
+               (xa-umac-fev-add-dvars (cdr (cdr hf)) (xa-umac-fev-put-op harity (cat tn "-p")))
+               nil)
+             (let ((tps (if (pairp hdr) (xa-umac-fev-sym-list (cdr hdr) nil) (cons t nil))))
+               (if (null tps)
+                 nil
+                 (let* ((fs (xa-mac-struct-fields-in-with hf nil (xa-str-list-to-avl (cdr tps) nil)))
+                        (mp (xa-split-mod-prefix tn))
+                        (mknm (cat (car mp) (cat "make-" (cdr mp))))
+                        (h1 (xa-umac-fev-put-op (xa-umac-fev-put-op harity mknm) (cat tn "-p"))))
+                   (xa-umac-fev-add-fops tn fs t h1)))))))))))
+
 ;; Index pure top-level `def`/`struct`/`data` definitions into value and type maps so macro waves pull only needed helpers.
 (def xa-umac-index-helpers-in (forms vmap tmap allow-pre)
   (if (null forms)
@@ -348030,7 +348099,9 @@ gG U2 ^ !gG0 xA8w
                  (xa-umac-index-helpers-in (cdr forms) vmap tmap allow-pre)
                  (let* ((tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                         (fields (xa-mac-struct-fields-in-with f nil tpset))
-                        (v1 (xa-avl-put (cat "make-" sn) f (xa-avl-put (cat sn "-p") f vmap)))
+                        (mp (xa-split-mod-prefix sn))
+                        (mknm (cat (car mp) (cat "make-" (cdr mp))))
+                        (v1 (xa-avl-put mknm f (xa-avl-put (cat sn "-p") f vmap)))
                         (v2 (xa-umac-add-struct-ops sn fields f v1))
                         (t1 (xa-avl-put sn f tmap)))
                    (xa-umac-index-helpers-in (cdr forms) v2 t1 allow-pre)))))

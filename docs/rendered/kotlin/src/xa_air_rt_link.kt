@@ -2799,6 +2799,7 @@ fun xaAirRtCompactElfAltsExt(uRefs: Any?, uAll: Any?, extraRoots: Any?, daemonP:
     val arenaP = (parP != null || xaAirRtRefsUseArenaP(uBoth) != null)
     val cliArgsP = (xaAirRtInListP("rt_b_cli_args", uBoth) != null ||
         xaAirRtInListP("rt_clo_cli_args", uBoth) != null)
+    val allZeroEff = (allZeroP != null && !(xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots) != null))
     val a0 = xaAirRtStandaloneJitAlts()
     val a1 = if (parP != null) a0 else Pair(Pair("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0)
     val a2 = run {
@@ -2834,11 +2835,11 @@ fun xaAirRtCompactElfAltsExt(uRefs: Any?, uAll: Any?, extraRoots: Any?, daemonP:
         (ubits and 16384L) == 0L &&
         xaAirRtCliMinURefsOkP(uBoth) != null)
     val a3e = xaAirRtAppendCliZeroAlts(
-        uBoth, cmod, cliMainP, allZeroP, hasReplP, scalarP, cliArgsP, ubits, a3d
+        uBoth, cmod, cliMainP, allZeroEff, hasReplP, scalarP, cliArgsP, ubits, a3d
     )
     val noSymP = (!(parP != null) &&
         !(tryP != null) &&
-        (cliMainP != null || allZeroP != null) &&
+        (cliMainP != null || allZeroEff != null) &&
         cmod != null &&
         xaCmodXcmsymord(cmod) == null &&
         !(xaAirRtRefsUseSymP(uBoth) != null))
@@ -2867,7 +2868,7 @@ fun xaAirRtCompactElfAltsExt(uRefs: Any?, uAll: Any?, extraRoots: Any?, daemonP:
             !(parP != null) &&
             !(tryP != null) &&
             scalarP != null &&
-            (cliMainP != null || allZeroP != null)) {
+            (cliMainP != null || allZeroEff != null)) {
             return xaAppendFast(xaAirRtCliMinElfAlts(), a6)
         } else {
             return a6
