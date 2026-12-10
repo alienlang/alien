@@ -938,10 +938,10 @@
                       (mediasession-expiry-rail-off s))))
             (disable-sensor-sessions (cdr ks) (put sm sid s1) (put qm sid nil) sensor new-st new-pe new-cid))))))
 
-  ;; Out-of-band power-state resync reply (Appendix C, P6, Sections 8.1-8.3): validates reported-state in 0..3,
-  ;; requires outstanding resync (lane_gap or unconfirmed boot-off), exact producer_incarnation & resync_gen,
-  ;; non-regressing coverage, and cmd_frontier >= outstanding_cmd_id. NEVER sets boot-off-observed or
-  ;; off-ack-ms; on SENSOR-OFF or lane gap keeps state unresolved (SENSOR-OFF-REQUESTED), allocates a fresh
+  ;; Out-of-band power-state resync reply (Appendix C, P6, Sections 8.1-8.3): validates reported-state in 0..3
+  ;; and non-negative 52-bit fields, requires outstanding resync (lane_gap or unconfirmed boot-off), exact
+  ;; producer_incarnation & resync_gen, non-regressing coverage/power-epoch, and cmd_frontier >= outstanding_cmd_id.
+  ;; NEVER sets boot-off-observed or off-ack-ms; keeps state unresolved (SENSOR-OFF-REQUESTED), allocates a fresh
   ;; tracked OFF cmd_id, revokes live permit, disables delivery, and scrubs queues until real OFF power-ack.
   (def os-media-on-power-state-resync ((mb UiMediaBroker) (sensor i64) (producer-inc i64) (resync-gen i64)
                                        (covers-lane-seq i64) (cmd-frontier i64) (reported-pe i64)
@@ -949,8 +949,10 @@
       -> (res/Result UiMediaBroker str)
     (cond
       ((not (has (uimediabroker-sensors mb) sensor)) (res/Err "ERR_ARG: unknown sensor"))
-      ((or (fx< reported-state (SENSOR-OFF)) (fx> reported-state (SENSOR-OFF-REQUESTED)))
-       (res/Err "ERR_ARG: invalid reported sensor state"))
+      ((or (fx< reported-state (SENSOR-OFF)) (fx> reported-state (SENSOR-OFF-REQUESTED))
+           (not (ui/os-ui-valid-ts-p covers-lane-seq)) (not (ui/os-ui-valid-ts-p cmd-frontier))
+           (not (ui/os-ui-valid-ts-p reported-pe)) (not (ui/os-ui-valid-ts-p now-ms)))
+       (res/Err "ERR_ARG: invalid resync parameters"))
       (t
        (let ((hw (get (uimediabroker-sensors mb) sensor)))
          (cond
@@ -962,13 +964,15 @@
             (res/Err "ERR_STALE: stale resync_gen dropped"))
            ((fx< covers-lane-seq (sensorhwstate-lane-seq hw))
             (res/Err "ERR_STALE: resync covers_lane_seq regressed"))
+           ((fx< reported-pe (sensorhwstate-power-epoch hw))
+            (res/Err "ERR_STALE: resync reported power_epoch regressed"))
            ((fx< cmd-frontier (sensorhwstate-outstanding-cmd-id hw))
             (res/Err "ERR_STATE: cmd_frontier below outstanding command; sensor power unknown"))
            (t
             (let* ((is-off (fx= reported-state (SENSOR-OFF)))
-                   (need-fresh-off (or is-off (sensorhwstate-lane-gap hw)))
+                   (need-fresh-off (or is-off (sensorhwstate-lane-gap hw) (not (sensorhwstate-boot-off-observed hw))))
                    (new-st (if need-fresh-off (SENSOR-OFF-REQUESTED) reported-state))
-                   (new-pe (max2 (sensorhwstate-power-epoch hw) reported-pe))
+                   (new-pe reported-pe)
                    (cid (if need-fresh-off (uimediabroker-next-cmd-id mb) (sensorhwstate-outstanding-cmd-id hw)))
                    (ncid (if need-fresh-off (fx+ cid 1) (uimediabroker-next-cmd-id mb)))
                    (hw1 (make-sensorhwstate
@@ -1528,6 +1532,7 @@
         ((and require-confined (not (uispeakerstate-confined-qualified spk)))
          (res/Err "ERR_STATE: speaker backend lacks output_confined_qualified"))
         ((or (not (ui/os-ui-valid-id-p dom))
+           (not (ui/os-ui-valid-ts-p now-ms))
            (not (pcm/pcm-valid-p block))
            (not (fx= (pcm/pcm-rate block) (UI-PCM-RATE)))
            (not (fx= (pcm/pcm-bits block) 16))
