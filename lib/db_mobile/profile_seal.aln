@@ -1,0 +1,69 @@
+;;; AlienDB Mobile `core+seal` opt-in profile entry module for wasm32 (--lib --wasm-strip --wasm-no-eh --wasm-compact).
+;;; Links core modules plus ADME v1 authenticated encryption (seal.aln + Option 6A seal_key_wasm.aln, zero SecretSlot
+;;; or lib/crypto bloat) and exports the section 5.4 ABI plus ADME v1 suite and envelope dispatch hooks.
+(import result :as res)
+(import db_mobile.proto :as pr)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_core :as core)
+(import db_mobile.ffi_lib :as fl)
+(import db_mobile.seal :as sl)
+(import db_mobile.seal_key_wasm :as skw)
+
+;; Step callback bridging CoreState to core-step-raw-budget with wasm32 total-cap enforcement.
+(def- core-step-cb ((st core/CoreState) (raw str)) -> (pair core/CoreState (pair str bool))
+  (let* ((bud (pr/admq-wasm-budget (len raw) (pr/ADMP-WASM-TOTAL-CAP)))
+         (out (core/core-step-raw-budget st raw bud)))
+    (cons (core/stepout-state out) (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+
+;; Exercise all four ADME v1 object-class entrypoints on the Wasm32 Option 6A backend (reachable for honest sizing).
+(def- seal-op-dispatch ((op i64) (raw str) (aux str)) -> i64
+  (let ((be (skw/seal-backend-wasm)))
+    (match (sl/seal-keyring-new be (sl/ADME-SUITE-CHACHA20-POLY1305) aux aux 1 raw)
+      ((res/Err e) (sl/seal-err-code e))
+      ((res/Ok kr)
+        (let* ((rc (cond
+                     ((fx= op 1) (match (sl/seal-select-and-open-manifest kr raw aux 0) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
+                     ((fx= op 2) (match (sl/open-segment kr aux raw) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
+                     ((fx= op 3) (match (sl/seal-segment kr 1 aux raw 4096 aux) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
+                     ((fx= op 4) (match (sl/scan-sealed-log kr raw 1 aux 1 0 0 -1 nil 64) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
+                     ((fx= op 5) (match (sl/seal-log-header kr 1 1 aux) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
+                     ((fx= op 6) (match (sl/seal-log-frame kr 1 aux 100 1 1 raw) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
+                     ((fx= op 7) (match (sl/seal-sync-msg kr 1 aux raw) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
+                     ((fx= op 8) (match (sl/open-sync-msg kr 1 raw) ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
+                     (t (if (sl/adme-is-sealed-magic-p raw) 1 0))))
+               (_w (sl/seal-keyring-wipe! kr)))
+          rc)))))
+
+;; Return the compiled profile level (1 = core, with ADME v1 seal enabled).
+(def adm-profile-level () -> i64 (sc/PROFILE-CORE))
+
+;; Return the supported ADME v1 cipher suite ID (1 = ChaCha20-Poly1305 + HKDF-Expand-SHA256).
+(def adm-seal-suite () -> i64 (sl/ADME-SUITE-CHACHA20-POLY1305))
+
+;; Dispatch a sealed envelope check (op 0..8) over raw/aux inputs; returns 0 on Ok or SealErr code.
+(def adm-seal-check ((op i64)) -> i64
+  (seal-op-dispatch op "" ""))
+
+;; Allocate a new database handle in Idle state; returns handle >= 1 or negative ABI error.
+(def adm-open () -> i64 !ffi
+  (fl/wasm-adm-open (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-WASM-TOTAL-CAP))))
+
+;; Execute one ADMQ request on handle h; returns response length >= 21 or negative ABI error.
+(def adm-exec ((h int) (ptr int) (n int)) -> i64 !ffi
+  (fl/wasm-adm-exec h ptr n core-step-cb))
+
+;; Copy pending ADMR response from handle h into dst[0..cap); returns len, -len if cap < len, or -1..-15.
+(def adm-read-response ((h int) (dst int) (cap int)) -> i64 !ffi
+  (fl/wasm-adm-read-response h dst cap))
+
+;; Close and free handle h; returns 0 on success or negative ABI error.
+(def adm-close ((h int)) -> i64 !ffi
+  (fl/wasm-adm-close h))
+
+(export-c "adm_profile_level" adm-profile-level () -> i64)
+(export-c "adm_seal_suite" adm-seal-suite () -> i64)
+(export-c "adm_seal_check" adm-seal-check ((op i64)) -> i64)
+(export-c "adm_open" adm-open () -> i64)
+(export-c "adm_exec" adm-exec ((h i64) (ptr c-ptr) (len i64)) -> i64)
+(export-c "adm_read_response" adm-read-response ((h i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_close" adm-close ((h i64)) -> i64)

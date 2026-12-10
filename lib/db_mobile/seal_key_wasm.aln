@@ -1,0 +1,49 @@
+;;; Wasm32 Option 6A key adapter for AlienDB Mobile ADME v1 (`seal`).
+;;; Pure (--caps none --strict-types). Uses direct bytes-chacha20-poly1305-{seal,open}, hmac-sha256 for
+;;; RFC 5869 HKDF-Expand-SHA256, and constant-time byte comparison with zero SecretSlot or lib/crypto bloat.
+(module db_mobile.seal_key_wasm
+  (export seal-backend-wasm)
+
+  (import db_mobile.seal :as sl)
+
+  ;; Wrap 32 key bytes behind a closure so printing a SealKey never exposes key material.
+  (def- wrap-key ((raw str)) -> sl/SealKey
+    (sl/make-sealkey 1 (lambda () -> str raw)))
+
+  ;; Import a 32-byte key into a closure-wrapped SealKey handle.
+  (def- wasm-from-bytes ((raw str)) -> sl/SealKey
+    (wrap-key raw))
+
+  ;; Compute HMAC-SHA256(prk-bytes, msg) under CT-taint verification (secret PRK, public info || 0x01).
+  ;; ct-check: 0s
+  (def- wasm-hmac-ct ((prk-bytes str) (msg str)) -> str
+    (hmac-sha256 prk-bytes msg))
+
+  ;; Derive a 32-byte subkey from a closure-wrapped PRK handle via RFC 5869 HKDF-Expand-SHA256.
+  (def- wasm-hkdf-expand-32 ((prk sl/SealKey) (info str)) -> sl/SealKey
+    (wrap-key (wasm-hmac-ct (funcall (sl/sealkey-box prk)) (cat info (bytes-byte 1)))))
+
+  ;; ChaCha20-Poly1305 AEAD seal using direct runtime primitive.
+  (def- wasm-aead-seal ((k sl/SealKey) (nonce str) (aad str) (pt str)) -> str
+    (bytes-chacha20-poly1305-seal (funcall (sl/sealkey-box k)) nonce aad pt))
+
+  ;; ChaCha20-Poly1305 AEAD open using direct runtime primitive; returns nil on auth failure.
+  (def- wasm-aead-open ((k sl/SealKey) (nonce str) (aad str) (ct str)) -> (? str)
+    (bytes-chacha20-poly1305-open (funcall (sl/sealkey-box k)) nonce aad ct))
+
+  ;; Constant-time equality comparison between two closure-wrapped keys.
+  (def- wasm-ct-eq ((a sl/SealKey) (b sl/SealKey)) -> bool
+    (sl/ct-bytes-eq (funcall (sl/sealkey-box a)) (funcall (sl/sealkey-box b))))
+
+  ;; Logical wipe marker for immutable wasm32 closure handles (SealKeyRing clears references on wipe).
+  (def- wasm-wipe! ((k sl/SealKey)) -> bool
+    (fx> (sl/sealkey-id k) 0))
+
+  ;; True iff the wasm32 key handle is live.
+  (def- wasm-live-p ((k sl/SealKey)) -> bool
+    (fx> (sl/sealkey-id k) 0))
+
+  ;; Construct the Wasm32 Option 6A SealBackend vtable.
+  (def seal-backend-wasm () -> sl/SealBackend
+    (sl/make-sealbackend wasm-from-bytes wasm-hkdf-expand-32 wasm-aead-seal wasm-aead-open
+                         wasm-ct-eq wasm-wipe! wasm-live-p)))
