@@ -2351,4 +2351,67 @@ await test('Live Wasm32 E2E: full profile search + vector queries survive mainta
   await AlienDBMobile.destroy('FullCkptReopenDb', { host });
 });
 
+await test('Close fences concurrent admissions & errorCodeFromStatus(207) == database-corrupt', async () => {
+  assert.equal(errorCodeFromStatus(207), 'database-corrupt', 'QryBadPayload (207) maps to database-corrupt');
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(953),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+  await AlienDBMobile.create({
+    name: 'CloseFenceDb',
+    profile: 'core',
+    tables: NOTES_SCHEMA,
+    durabilityMode: 'full',
+    host,
+  });
+  const db = await AlienDBMobile.open({ name: 'CloseFenceDb', profile: 'core', host });
+
+  // Pause an in-flight write's appendLog so close() queues behind it while a post-close write arrives!
+  const dbEntry = host._openDbs.get(db._dbId);
+  const origAppend = dbEntry.session.appendLog.bind(dbEntry.session);
+  let releaseAppend;
+  let appendStarted;
+  const appendGate = new Promise((r) => { releaseAppend = r; });
+  const appendEntered = new Promise((r) => { appendStarted = r; });
+  let interceptFirst = true;
+  dbEntry.session.appendLog = async (name, bytes) => {
+    if (interceptFirst) {
+      interceptFirst = false;
+      appendStarted();
+      await appendGate;
+    }
+    return await origAppend(name, bytes);
+  };
+
+  const preWrite = db.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'pre-close', 10n] } }]);
+  await appendEntered;
+
+  // Start two concurrent closes AND a post-close write while preWrite is suspended inside appendLog!
+  const closing1 = db.close();
+  const closing2 = db.close();
+  const postWrite = db.write([{ kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'post-close', 20n] } }]);
+
+  // Post-close write MUST reject immediately while closing, never entering storage!
+  await assert.rejects(postWrite, (err) => err instanceof AlienDBError && err.code === 'handle-poisoned');
+
+  // Release preWrite -> preWrite succeeds cleanly, then both close() promises resolve!
+  releaseAppend();
+  const [preRes, c1Res, c2Res] = await Promise.allSettled([preWrite, closing1, closing2]);
+  assert.equal(preRes.status, 'fulfilled', 'pre-close in-flight write completes before close teardown');
+  assert.equal(c1Res.status, 'fulfilled', 'first close resolves cleanly');
+  assert.equal(c2Res.status, 'fulfilled', 'concurrent shared close resolves cleanly');
+
+  // Reopen and confirm row 1 survived while rejected row 2 never existed!
+  const db2 = await AlienDBMobile.open({ name: 'CloseFenceDb', profile: 'core', host });
+  assert.deepEqual(await db2.get(1n, 1n), { pk: 1n, values: [1n, 'pre-close', 10n] });
+  assert.equal(await db2.get(1n, 2n), null);
+  await db2.close();
+  await AlienDBMobile.destroy('CloseFenceDb', { host });
+});
+
 console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);

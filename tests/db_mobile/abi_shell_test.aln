@@ -314,7 +314,15 @@
 ;; Alien source for Wasm32 M2/M3 (f64 x) safety + Wasm reset busy-handle trap-poisoning regression test.
 (def- wasm-diet-r1-aln-src () -> str
   (cat
-    "(data DTag (DTNum (n i64)))\n"
+    "(data DTag (DTNum (n i64)) (DTText (s str)))\n"
+    "(def- adt-join-ab ((x DTag) (c bool)) -> f64\n"
+    "  (let ((ok (if c (match x ((DTText _) t) (_ nil)) (match x ((DTNum _) t) (_ nil)))))\n"
+    "    (if ok (f64 (match x ((DTText s) s) ((DTNum n) n))) 0.0)))\n"
+    "(def- adt-join-ba ((x DTag) (c bool)) -> f64\n"
+    "  (let ((ok (if c (match x ((DTNum _) t) (_ nil)) (match x ((DTText _) t) (_ nil)))))\n"
+    "    (if ok (f64 (match x ((DTNum n) n) ((DTText s) s))) 0.0)))\n"
+    "(def test-adt-join () -> f64\n"
+    "  (f64+ (adt-join-ab (DTText \"1.5\") t) (adt-join-ba (DTText \"2.5\") nil)))\n"
     "(def- m2-run ((flag bool) (h int) (out int)) -> i64 !ffi\n"
     "  (if flag\n"
     "    (let* ((x (ffi-handle-get h))\n"
@@ -335,6 +343,7 @@
     "    (if (null x) -8 (progn (error \"wasm_boom\") (ffi-handle-put h x)))))\n"
     "(export-c \"test_m2\" test-m2 ((out c-ptr)) -> i64 :on-error -1)\n"
     "(export-c \"test_m3\" test-m3 () -> f64)\n"
+    "(export-c \"test_adt_join\" test-adt-join () -> f64)\n"
     "(export-c \"w_open\" w-open ((v i64)) -> i64 :on-error -99)\n"
     "(export-c \"w_valid\" w-valid ((h i64)) -> i64 :on-error -99)\n"
     "(export-c \"w_trap_busy\" w-trap-busy ((h i64)) -> i64 :on-error -99)\n"))
@@ -348,6 +357,7 @@
     "const e = inst.exports;\n"
     "if (e.alien_lib_init) e.alien_lib_init();\n"
     "if (e.test_m3() !== 2.5) throw new Error(`M3 failed: ${e.test_m3()}`);\n"
+    "if (e.test_adt_join() !== 4.0) throw new Error(`ADT join failed: ${e.test_adt_join()}`);\n"
     "const buf = Number(e.alien_wasm_alloc(16)) >>> 0;\n"
     "new BigInt64Array(e.memory.buffer, buf, 1)[0] = 0n;\n"
     "let trapped = false;\n"
