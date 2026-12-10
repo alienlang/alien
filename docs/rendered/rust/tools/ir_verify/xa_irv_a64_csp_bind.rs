@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2733,19 +2733,10 @@ fn xav_a64_csp_pairs_wrong_sel_p(sl: i64, tok: Val, pairs: Vec<Val>, gcs: HashMa
     }
 }
 
-/// Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is `(csel sl ...)` for a pure-variable
-/// heap-`val` `(sl (sel . specs) . (w . tp))` merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a
-/// definite wrong operand.
+/// Clobber register `sl` in `r0` when `ins` is `(csel sl ...)` for a pure-variable heap-`val` `(sl (sel . specs) . (w . tp))`
+/// merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a definite wrong operand.
 // local
-fn xav_a64_csp_bad_sel_clob(o1: Vec<Val>, r0: Vec<Val>, v: Vec<Val>, cfg: Vec<Val>, p: i64, ch: Vec<Val>, gcs: HashMap<Val, Val>) -> Vec<Val> {
-    let ps = al_at(al_at(cfg, 0), p);
-    let pe = al_at(al_at(cfg, 1), p);
-    let k = if ((pe > ps) && al_truthy(&(xav_a64_csp_br_p(al_at(v, al_wrap((pe - 1))))))) {
-        al_wrap((pe - 2))
-    } else {
-        al_wrap((pe - 1))
-    };
-    let ins = (if (k >= ps) { al_at(v, k) } else { None });
+fn xav_a64_csp_bad_sel_clob_ins(o1: Vec<Val>, r0: Vec<Val>, ins: Val, ch: Vec<Val>, gcs: HashMap<Val, Val>) -> Vec<Val> {
     if (pairp(ins) &&
         al_eq(head(ins), sym("csel")) &&
         al_truthy(&(fixnump(xav_i1(ins)))) &&
@@ -2760,6 +2751,24 @@ fn xav_a64_csp_bad_sel_clob(o1: Vec<Val>, r0: Vec<Val>, v: Vec<Val>, cfg: Vec<Va
         } else {
             r0
         }
+    } else {
+        r0
+    }
+}
+
+/// Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is a wrong-operand `(csel sl ...)` for
+/// a pure-variable heap-`val` merge edge in `ch`.
+// local
+fn xav_a64_csp_bad_sel_clob(o1: Vec<Val>, r0: Vec<Val>, v: Vec<Val>, cfg: Vec<Val>, p: i64, ch: Vec<Val>, gcs: HashMap<Val, Val>) -> Vec<Val> {
+    let ps = al_at(al_at(cfg, 0), p);
+    let pe = al_at(al_at(cfg, 1), p);
+    let k = if ((pe > ps) && al_truthy(&(xav_a64_csp_br_p(al_at(v, al_wrap((pe - 1))))))) {
+        al_wrap((pe - 2))
+    } else {
+        al_wrap((pe - 1))
+    };
+    if (k >= ps) {
+        xav_a64_csp_bad_sel_clob_ins(o1, r0, al_at(v, k), ch, gcs)
     } else {
         r0
     }
