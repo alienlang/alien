@@ -1305,10 +1305,16 @@
          (bad-sinks (bc/bpk-aosa1-store-check (mk-store-manifest (len wasm) wasm-h 32 1 6 nil 0 0 0 0 2 4096000)))
          (bad-surfs (bc/bpk-aosa1-store-check (mk-store-manifest (len wasm) wasm-h 32 1 2 nil 0 0 0 0 3 4096000)))
          (bad-fb (bc/bpk-aosa1-store-check (mk-store-manifest (len wasm) wasm-h 32 1 2 nil 0 0 0 0 2 4096001)))
-         ;; Framing trailing bytes & > 2 MiB size cap
+         ;; Framing trailing bytes, > 2 MiB size cap, pre-alloc bounds (54482 B sig, 65537 B manifest) & entry.size mismatch
          (bad-trail-pkg (bc/bpk-aospkg2-decode (cat pkg "X")))
          (bad-trail-sig (bc/bpk-aossig1-decode (cat (bc/aospkg2-aossig1 dec) "X")))
          (big-pad (string-join (list (s/repeat "A" 1048576) (s/repeat "B" 1048577)) ""))
+         (big-sig (s/repeat "S" 54482))
+         (big-man (s/repeat "M" 65537))
+         (bad-sig1-cap (bc/bpk-aossig1-encode big-sig))
+         (bad-pkg-sig-cap (bc/bpk-aospkg2-encode aosa1-w wasm big-sig))
+         (bad-pkg-man-cap (bc/bpk-aospkg2-encode big-man wasm sigblk))
+         (bad-entry-sz (bc/bpk-aospkg2-encode aosa1-w (cat wasm "X") sigblk))
          (bad-enc-cap (bc/bpk-aospkg2-encode aosa1-w big-pad sigblk))
          (bad-dec-cap (bc/bpk-aospkg2-decode big-pad))
          (ok t)
@@ -1328,8 +1334,10 @@
                        (res/err-p bad-cam) (res/err-p bad-mic) (res/err-p bad-med) (res/err-p bad-con)
                        (res/err-p bad-fs) (res/err-p bad-sinks) (res/err-p bad-surfs) (res/err-p bad-fb)
                        (res/err-p bad-trail-pkg) (res/err-p bad-trail-sig)
+                       (res/err-p bad-sig1-cap) (res/err-p bad-pkg-sig-cap)
+                       (res/err-p bad-pkg-man-cap) (res/err-p bad-entry-sz)
                        (res/err-p bad-enc-cap) (res/err-p bad-dec-cap))
-                  "M6 negative manifests/framing: tier=64, sig_policy, cam/mic/media/consent/fs/sinks/surfs/fb, trailing, >2MiB" ok)))
+                  "M6 negative manifests/framing: tier=64, sig_policy, escalations, trailing, 54482B sig, 65537B manifest, entry.size mismatch, >2MiB" ok)))
     ok))
 
 ;; ---------------------------------------------------------------------------
