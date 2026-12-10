@@ -17,11 +17,6 @@ private fun xaAcrReactorTcpPinnedRoutines(): Any? {
             listOf("val"),
             listOf(
                 "if",
-                listOf("or", listOf("<", "th", 4096L), listOf("u>=", "th", 1152921504606846976L)),
-                listOf("ret", listOf(null))
-            ),
-            listOf(
-                "if",
                 listOf(
                     "==",
                     listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_reactor_inited")), 0L),
@@ -60,9 +55,13 @@ private fun xaAcrReactorTcpPinnedRoutines(): Any? {
                         listOf(
                             "if",
                             listOf(
-                                "==",
-                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_pins")), 0L),
-                                0L
+                                "and",
+                                listOf("!=", "checked_dtok", 0L),
+                                listOf(
+                                    "==",
+                                    listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_pins")), 0L),
+                                    0L
+                                )
                             ),
                             listOf(
                                 "tailcall",
@@ -81,11 +80,8 @@ private fun xaAcrReactorTcpPinnedRoutines(): Any? {
                                     "i64",
                                     listOf("load", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 122896L)), 0L)
                                 ),
-                                listOf(
-                                    "ps",
-                                    "i64",
-                                    listOf("+", "pins", listOf("shl", listOf("load", "i64", listOf("i64->ptr", "cw"), 72L), 6L))
-                                )
+                                listOf("wid_p", "i64", listOf("load", "i64", listOf("i64->ptr", "cw"), 72L)),
+                                listOf("ps", "i64", listOf("+", "pins", listOf("shl", "wid_p", 6L)))
                             ),
                             listOf("store-rel", "i64", listOf("i64->ptr", "ps"), 0L, "th"),
                             listOf(
@@ -96,13 +92,47 @@ private fun xaAcrReactorTcpPinnedRoutines(): Any? {
                                     listOf(
                                         "or",
                                         listOf("==", listOf("and", "st", 131071L), 0L),
-                                        listOf("!=", listOf("and", "st", 393216L), 262144L),
+                                        listOf("!=", listOf("and", "st", 131072L), 0L),
                                         listOf("!=", listOf("load-acq", "i64", listOf("i64->ptr", "tslot"), 0L), "want_gen")
                                     ),
                                     listOf(
                                         "progn",
                                         listOf("store-rel", "i64", listOf("i64->ptr", "ps"), 0L, 0L),
                                         listOf("ret", listOf(null))
+                                    )
+                                ),
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        "or",
+                                        listOf("==", listOf("and", "st", 262144L), 0L),
+                                        listOf("!=", listOf("and", listOf("shr", "st", 55L), 127L), listOf("+", "wid_p", 1L))
+                                    ),
+                                    listOf(
+                                        "progn",
+                                        listOf("store-rel", "i64", listOf("i64->ptr", "ps"), 0L, 0L),
+                                        listOf(
+                                            "let",
+                                            listOf(listOf("rem_ms", "i64", "tmo_ms")),
+                                            listOf(
+                                                "if",
+                                                listOf(">", "deadline", 0L),
+                                                listOf(
+                                                    "let",
+                                                    listOf(listOf("left", "i64", listOf("-", "deadline", listOf("call", "rt_acr_now_ns")))),
+                                                    listOf("if", listOf("<=", "left", 0L), listOf("ret", listOf(null))),
+                                                    listOf("set!", "rem_ms", listOf("sdiv", listOf("+", "left", 999999L), 1000000L))
+                                                )
+                                            ),
+                                            listOf(
+                                                "tailcall",
+                                                "rt_acr_tcp_read_core",
+                                                listOf("fix-word", listOf("shl", "th", 3L)),
+                                                listOf("fix-word", listOf("shl", "max_b", 3L)),
+                                                listOf("fix-word", listOf("shl", "rem_ms", 3L)),
+                                                0L
+                                            )
+                                        )
                                     )
                                 ),
                                 listOf(
@@ -136,18 +166,7 @@ private fun xaAcrReactorTcpPinnedRoutines(): Any? {
                                         listOf("==", "checked_dtok", 0L),
                                         listOf(
                                             "let",
-                                            listOf(
-                                                listOf(
-                                                    "dtok",
-                                                    "i64",
-                                                    listOf(
-                                                        "if",
-                                                        listOf("==", listOf("load", "i64", listOf("i64->ptr", "tslot"), 24L), 1L),
-                                                        listOf("load", "i64", listOf("i64->ptr", "tslot"), 16L),
-                                                        0L
-                                                    )
-                                                )
-                                            ),
+                                            listOf(listOf("dtok", "i64", listOf("load", "i64", listOf("i64->ptr", "tslot"), 16L))),
                                             listOf("set!", "checked_dtok", 1L),
                                             listOf(
                                                 "if",
@@ -180,14 +199,13 @@ private fun xaAcrReactorTcpPinnedRoutines(): Any? {
                                                     "i64",
                                                     listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_rbufs")), 0L)
                                                 ),
-                                                listOf("wid", "i64", listOf("load", "i64", listOf("i64->ptr", "cw"), 72L)),
                                                 listOf(
                                                     "buf",
                                                     "i64",
                                                     listOf(
                                                         "if",
                                                         listOf("!=", "rb_pages", 0L),
-                                                        listOf("+", "rb_pages", listOf("shl", listOf("+", "wid", listOf("shl", "wid", 1L)), 16L)),
+                                                        listOf("+", "rb_pages", listOf("shl", listOf("+", "wid_p", listOf("shl", "wid_p", 1L)), 16L)),
                                                         listOf("call", "rt_acr_tcp_rbuf")
                                                     )
                                                 ),
@@ -219,8 +237,7 @@ private fun xaAcrReactorTcpPinnedRoutines(): Any? {
                                                             listOf(">", "rc", 0L),
                                                             listOf("<", "rc", "max_b"),
                                                             listOf("!=", "epp", 0L),
-                                                            listOf("<", "e0", 2147483648L),
-                                                            listOf("==", listOf("load", "i64", listOf("i64->ptr", "tslot"), 24L), 1L)
+                                                            listOf("<", "e0", 2147483648L)
                                                         ),
                                                         listOf("store", "i64", listOf("i64->ptr", "tslot"), 16L, listOf("+", "e0", 1L))
                                                     ),
@@ -316,14 +333,19 @@ private fun xaAcrReactorTcpPinnedRoutines(): Any? {
                                                     "wr",
                                                     "i64",
                                                     listOf(
-                                                        "call",
-                                                        "rt_acr_reactor_wait_park",
-                                                        "fd",
-                                                        1L,
-                                                        "pdl",
-                                                        listOf("+", "th", 1L),
-                                                        0L,
-                                                        listOf("or", 1L, listOf("shl", "wtok", 1L))
+                                                        "if",
+                                                        listOf("and", listOf("!=", "relp", 0L), listOf(">=", "tmo_ms", 50L), listOf("u<", "fd", 65536L)),
+                                                        listOf("call", "rt_acr_reactor_wait_park_fast", "fd", "th", "tslot", "relp", "cw", "wtok"),
+                                                        listOf(
+                                                            "call",
+                                                            "rt_acr_reactor_wait_park",
+                                                            "fd",
+                                                            1L,
+                                                            "pdl",
+                                                            listOf("+", "th", 1L),
+                                                            0L,
+                                                            listOf("or", 1L, listOf("shl", "wtok", 1L))
+                                                        )
                                                     )
                                                 )
                                             ),
@@ -496,30 +518,44 @@ private fun xaAcrReactorTcpReadCoreRoutines(): Any? {
                                     "tbl_p",
                                     "i64",
                                     listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_tcp_fd_tbl")), 0L)
+                                ),
+                                listOf(
+                                    "cw_p",
+                                    "i64",
+                                    listOf("load", "i64", listOf("i64->ptr", listOf("+", listOf("tc-load", "base"), 122896L)), 0L)
                                 )
                             ),
                             listOf(
                                 "if",
+                                listOf("and", listOf("!=", "pins", 0L), listOf("!=", "tbl_p", 0L), listOf("!=", "cw_p", 0L)),
                                 listOf(
-                                    "and",
-                                    listOf("!=", "pins", 0L),
-                                    listOf("!=", "tbl_p", 0L),
+                                    "let",
                                     listOf(
-                                        "!=",
                                         listOf(
-                                            "and",
+                                            "st0",
+                                            "i64",
                                             listOf(
                                                 "load-acq",
                                                 "i64",
                                                 listOf("i64->ptr", listOf("+", "tbl_p", listOf("shl", listOf("and", "th", 4095L), 6L))),
                                                 8L
-                                            ),
-                                            262144L
+                                            )
+                                        )
+                                    ),
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf("!=", listOf("and", "st0", 262144L), 0L),
+                                            listOf(
+                                                "==",
+                                                listOf("and", listOf("shr", "st0", 55L), 127L),
+                                                listOf("+", listOf("load", "i64", listOf("i64->ptr", "cw_p"), 72L), 1L)
+                                            )
                                         ),
-                                        0L
+                                        listOf("tailcall", "rt_acr_tcp_read_pinned", "th", "max_b", "tmo_ms", "pins")
                                     )
-                                ),
-                                listOf("tailcall", "rt_acr_tcp_read_pinned", "th", "max_b", "tmo_ms", "pins")
+                                )
                             )
                         )
                     ),
