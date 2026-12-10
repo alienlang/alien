@@ -3640,9 +3640,12 @@
     (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
          "lib/os_net_freestanding.aln" "os-net-freestanding")
     (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/OsNetFreestandingBridge.lean" nil nil)
+    (vec "OsVaultExtracted" 'extracted "bench/verify/vault/OsVaultExtracted.lean" "lib/os_vault_access.aln"
+         (rv-os-vault-access-roots))
     (vec "OsWholeSystemExtracted" 'extracted "bench/verify/os/OsWholeSystemExtracted.lean" "lib/os_whole_access.aln"
          (rv-os-whole-access-roots))
     (vec "OsWholeSystemSafety" 'proof "bench/verify/os/OsWholeSystemSafety.lean" nil nil)
+    (vec "OsWholeSystemSafetyV2" 'proof "bench/verify/whole_v2/OsWholeSystemSafetyV2.lean" nil nil)
     (vec "OsWholeSystemObligations" 'proof "bench/verify/os/OsWholeSystemObligations.lean" nil nil)
     (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)))
 
@@ -3719,8 +3722,20 @@
        "os_ui_access/os-ui-media-deliver-ok-core,os_ui_access/os-ui-sensor-power-ok-core,os_ui_access/os-ui-indicator-on-core,"
        "os_ui_access/os-ui-derive-sub-ok-core,os_ui_access/os-ui-sys-decide-ok-core"))
 
-;; alien-lean roots of OsWholeSystemExtracted: the 20 composed Whole-OS roots of lib/os_whole_access.aln, extracted from
-;; the macro-expanded module (the five kernels inlined), so the composed roots and their transitive callees are the code.
+;; alien-lean roots of OsVaultExtracted: all 18 pure functions of the zero-import AlienKey Vault kernel.
+(def rv-os-vault-access-roots ()
+  (cat "os_vault_access/os-vlt-valid-id-p,os_vault_access/os-vlt-valid-ts-p,os_vault_access/os-vlt-flag-p,"
+       "os_vault_access/os-vlt-lease-time-ok,os_vault_access/os-vlt-state-unlocked-ok,"
+       "os_vault_access/os-vlt-unlock-admit-ok,os_vault_access/os-vlt-entry-crud-ok,"
+       "os_vault_access/os-vlt-reveal-ok,os_vault_access/os-vlt-consent-admit-ok,"
+       "os_vault_access/os-vlt-lease-mint-ok,os_vault_access/os-vlt-lease-live-ok,"
+       "os_vault_access/os-vlt-blind-browser-ok,os_vault_access/os-vlt-blind-net-ok,"
+       "os_vault_access/os-vlt-blind-app-ok,os_vault_access/os-vlt-os-cred-use-ok,"
+       "os_vault_access/os-vlt-profile-matrix-ok,os_vault_access/os-vlt-publish-commit-ok,"
+       "os_vault_access/os-vlt-unlock-install-ok"))
+
+;; alien-lean roots of OsWholeSystemExtracted: the 33 composed Whole-OS roots (Roots 1..20 V1 + Roots 21..33 V2
+;; plus os-wc-v2-path-sink) of lib/os_whole_access.aln, extracted from the macro-expanded module.
 (def rv-os-whole-access-roots ()
   (cat "os_whole_access/os-wc-path-sink,os_whole_access/os-wc-flow-transfer-ok,"
        "os_whole_access/os-wc-render-ok,os_whole_access/os-wc-consent-mint-ok,"
@@ -3731,7 +3746,15 @@
        "os_whole_access/os-wc-ks-priv-ok,os_whole_access/os-wc-dma-map-ok,"
        "os_whole_access/os-wc-flash-write-ok,os_whole_access/os-wc-kind-bit,"
        "os_whole_access/os-wc-fs-within-p,os_whole_access/os-wc-net-within-p,"
-       "os_whole_access/os-wc-ui-within-p,os_whole_access/os-wc-dev-within-p"))
+       "os_whole_access/os-wc-ui-within-p,os_whole_access/os-wc-dev-within-p,"
+       "os_whole_access/os-wc-v2-path-sink,os_whole_access/os-wc-wl-driver-containment-ok,"
+       "os_whole_access/os-wc-wl-tx-route-ok,os_whole_access/os-wc-wl-scan-gate-ok,"
+       "os_whole_access/os-wc-wl-wpan-gate-ok,os_whole_access/os-wc-wl-wwan-gate-ok,"
+       "os_whole_access/os-wc-wl-ble-att-gate-ok,os_whole_access/os-wc-vault-space-isolation-ok,"
+       "os_whole_access/os-wc-vault-blind-lease-ok,os_whole_access/os-wc-vault-blind-commit-ok,"
+       "os_whole_access/os-wc-vault-ui-reveal-ok,os_whole_access/os-wc-vault-os-cred-ok,"
+       "os_whole_access/os-wc-v2-ext-coherent-p,os_whole_access/os-wc-v2-ext-epoch-revokes-p,"
+       "os_ui_access/os-ui-lease-ok,os_ui_access/os-ui-layer-allowed-core"))
 
 ;; alien-lean roots of OsUiHwSmExtracted: the 22 pure R1+R2 wrapper state-machine roots of lib/os_ui_hw_sm.aln.
 (def rv-os-ui-hw-sm-roots ()
@@ -8951,7 +8974,12 @@
           "T2.wos_alienpic_upload_bound_photo_only" "T3Wasm.wos_files_system_view_never_leaves"
           "T3Wasm.wos_files_picker_mint" "T3Wasm.wos_alienpic_photos_never_to_ai" "T3Wasm.wos_alienpic_contained"
           "T3Wasm.wos_browser_contained" "T3Wasm.wos_browser_no_boot_fs_grant"
-          "T3Wasm.wos_inspector_no_network_no_devices")))
+          "T3Wasm.wos_inspector_no_network_no_devices"
+          "T1.wos_v2_wl_profile_matrix_ok" "T1.wos_v2_vlt_profile_matrix_ok"
+          "T1Enc.wos_v2_wl_profile_matrix_ok" "T1Enc.wos_v2_vlt_profile_matrix_ok"
+          "T2.wos_v2_wl_profile_matrix_ok" "T2.wos_v2_vlt_profile_matrix_ok"
+          "T3Wasm.wos_v2_wl_profile_matrix_ok" "T3Wasm.wos_v2_vlt_profile_matrix_ok"
+          "T3Hw.wos_v2_wl_profile_matrix_ok" "T3Hw.wos_v2_vlt_profile_matrix_ok")))
 
 ;; Required qualified theorem names for OsUiHwSmSafety.lean (39 public R1+R2 desktop wrapper state-machine theorems).
 (def rv-os-ui-hw-sm-required ()
@@ -9377,11 +9405,15 @@
     ((equal label "ExtractedOsNetFreestanding.lean") (list "Init"))
     ((equal label "OsNetFreestandingBridge.lean")
      (list "Init" "AlienPrelude" "OsNetAccessExtracted" "ExtractedOsNetFreestanding"))
+    ((equal label "OsVaultExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsWholeSystemExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsWholeSystemSafety.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetAccessExtracted" "OsUiAccessExtracted"
            "OsDevAccessExtracted" "OsBootAccessExtracted" "OsAccessSafety" "OsNetAccessSafety" "OsNetAccessBridge"
            "OsUiAccessSafety" "OsDevAccessSafety" "OsBootAccessSafety"))
+    ((equal label "OsWholeSystemSafetyV2.lean")
+     (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetWlExtracted" "OsVaultExtracted"
+           "OsAccessSafety"))
     ((equal label "OsWholeSystemObligations.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetAccessExtracted" "OsUiAccessExtracted"
            "OsDevAccessExtracted" "OsBootAccessExtracted" "OsAccessSafety" "OsNetAccessSafety" "OsNetAccessBridge"
@@ -10508,6 +10540,20 @@
              "F6_os_net_rx_chunk_ok_equiv"
              "F6_short_slice_denied")))
     ((equal label "OsWholeSystemSafety.lean") (rv-prefix-names "OsWholeSystemSafety." (rv-os-whole-safety-stems)))
+    ((equal label "OsWholeSystemSafetyV2.lean")
+     (rv-prefix-names "OsWholeSystemSafetyV2."
+       (list "mask_partition_total" "mask_wl_drv_forbid_eq" "mask_vlt_spc_forbid_eq" "mask_vlt_ui_forbid_eq"
+             "W7a_wl_driver_isolation" "W7b_wl_wired_wasm_zero_tx" "W7b_wl_wired_wasm_zero_scan"
+             "W7b_wl_wired_wasm_zero_wpan" "W7b_wl_wired_wasm_zero_wwan" "W7b_wl_wired_wasm_zero_ble"
+             "W7c_wl_rfkill_quar_latch_blocks_tx" "W7d_wl_owe_wwan_route_confined" "W7e_wl_scan_no_vault"
+             "W8a_vault_space_vaultd_only" "W8b_vault_hwm_narrows_sinks" "W8b_vault_secret_zero_nonlocal_egress"
+             "W8b_root27_implies_zero_nonlocal_egress"
+             "W8c_vault_zero_net_all_profiles" "W8d_blind_commit_unprivileged_and_target_bound"
+             "W8e_vault_ui_reveal_separation" "W8e_vault_os_cred_separation"
+             "W9a_v2_ext_epoch_revokes_coherence" "W9b_immediate_state_denial_wl" "W9b_immediate_state_denial_vlt"
+             "W9a_root27_stale_lifecycle_revokes" "W9a_root30_stale_receipt_revokes"
+             "W9c_root21_wl_driver_witness" "W9c_root22_tx_phases_witness" "W9c_root27_vault_space_witness"
+             "W9c_root28_root29_blind_witness" "W9c_root30_root31_ui_os_witness" "W9c_root32_root33_coherence_witness")))
     ((equal label "OsWholeSystemObligations.lean") (rv-os-whole-obligations-required))
     ((equal label "AlienOsWholeSystemCert.lean") (rv-os-whole-cert-required))
     (t nil)))

@@ -137,27 +137,16 @@ static inline int ampk_is_finite(float f) {
 /* Exact binary16 to binary32 conversion (subnormals, infinities and NaN payloads included). */
 static inline float ampk_f16_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    uint32_t e = (h >> 10) & 0x1Fu;
-    uint32_t m = h & 0x3FFu;
-    uint32_t bits;
-    if (e == 0) {
-        if (m == 0) {
-            bits = sign;
-        } else {
-            /* Normalize the subnormal: shift until the hidden bit (bit 10) is set. */
-            uint32_t s = 0;
-            while ((m & 0x400u) == 0) {
-                m <<= 1;
-                s++;
-            }
-            bits = sign | ((113u - s) << 23) | ((m & 0x3FFu) << 13);
-        }
-    } else if (e == 31) {
-        bits = sign | 0x7F800000u | (m << 13);
-    } else {
-        bits = sign | ((e + 112u) << 23) | (m << 13);
+    uint32_t ax = (uint32_t)(h & 0x7FFFu);
+    if (__builtin_expect((ax - 0x0400u) < 0x7800u, 1)) {
+        return ampk_bits_f32(sign | ((ax + 0x1C000u) << 13));
     }
-    return ampk_bits_f32(bits);
+    if (ax == 0u) return ampk_bits_f32(sign);
+    if (ax >= 0x7C00u) return ampk_bits_f32(sign | 0x7F800000u | ((ax & 0x3FFu) << 13));
+    /* Normalize the subnormal: shift until the hidden bit (bit 10) is set. */
+    uint32_t s = (uint32_t)__builtin_clz(ax) - 21u;
+    uint32_t m = ax << s;
+    return ampk_bits_f32(sign | ((113u - s) << 23) | ((m & 0x3FFu) << 13));
 }
 
 /* The one integer round-to-nearest-even binary32 to binary16 routine of the contract (Section 5.2).

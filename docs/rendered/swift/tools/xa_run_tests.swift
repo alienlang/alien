@@ -2733,6 +2733,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             env,
             wd,
             180
+        ),
+        xrtCmdJob(
+            "lib-bss-gc-cap",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", nil),
+            env,
+            wd,
+            180
         )
     ]
 }
