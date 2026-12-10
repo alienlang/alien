@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 192 fns, 0 structs | 18 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1349,6 +1349,15 @@ def xa_obj_x64_compile_rt_hybrid(tgt_desc, u_refs0, extra_roots, link_mode, bclo
     bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_m4b_merge_bclos(tmpl_bclos, live_bclos))
     return [head(rr), tail(rr), bclo_refs1, kept_m, rt_pos, rt_sdefs, rt_cacc, live_fns]
 
+# Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+# local
+def xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, m):
+    if (bclo_refs is None):
+        return m
+    else:
+        ent = xa_sb_get_val(head(bclo_refs), bclo_tbl)
+        return xa_obj_add_bclo_flbls(tail(bclo_refs), bclo_tbl, (xa_sb_put(head(ent), True, m) if pairp(ent) else m))
+
 # Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves).
 # local
 def xa_obj_x64_tramps_shaken(tc_r15_p, android_p, win64_p, ffi_p, uses_jit_p, gc_rt_p, bmi2_p, ref_m, pswap_ir):
@@ -1442,7 +1451,10 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
                                                 lambda __th_6:
                                                     (
                                                         lambda __th_7:
-                                                            xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7)
+                                                            (
+                                                                lambda __th_8:
+                                                                    xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
+                                                            )(xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7))
                                                     )(xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6))
                                             )(xa_obj_x64_collect_ref_lbls(init_ir, __th_5))
                                     )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
@@ -1617,7 +1629,10 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                                                     lambda __th_6:
                                                         (
                                                             lambda __th_7:
-                                                                xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7)
+                                                                (
+                                                                    lambda __th_8:
+                                                                        xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
+                                                                )(xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7))
                                                         )(xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6))
                                                 )(xa_obj_x64_collect_ref_lbls(init_ir, __th_5))
                                         )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
@@ -1970,7 +1985,10 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
                             lambda __th_3:
                                 (
                                     lambda __th_4:
-                                        xa_obj_a64_collect_ref_lbls(init_ir, __th_4)
+                                        (
+                                            lambda __th_5:
+                                                xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_5)
+                                        )(xa_obj_a64_collect_ref_lbls(init_ir, __th_4))
                                 )(xa_obj_a64_collect_ref_lbls(cb_ir, __th_3))
                         )(xa_obj_a64_collect_ref_lbls(exp_ir, __th_2))
                 )(xa_obj_a64_collect_ref_lbls(entry_ir, __th_1))

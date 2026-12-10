@@ -929,9 +929,7 @@ xa_be_a64_tramp_start_ir_p3_opts(CliMainP, DdP) ->
             [movz, 1, 1, 0],
             [bl, "rt_intern_buf"],
             ['adr-lbl', 16, "rt_val_t"],
-            ['str-x', 0, 16, 0],
-            [bl, "xa_init_program"],
-            [bl, "rt_freeze_const_globals"]
+            ['str-x', 0, 16, 0]
         ],
         xa_append_fast(
             case al_truthy(DdP) of
@@ -976,6 +974,8 @@ xa_be_a64_tramp_start_ir_p3_opts(CliMainP, DdP) ->
                 false -> nil
             end,
             [
+                [bl, "xa_init_program"],
+                [bl, "rt_freeze_const_globals"],
                 ['adr-lbl', 16, "rt_opt_sbworker"],
                 ['ldr-x', 16, 16, 0],
                 ['cmp-i', 16, 0],

@@ -59886,7 +59886,8 @@
          (b6 (if (or (xa-air-rt-diet-has-sub-p nm "u8_vec") (xa-air-rt-diet-has-sub-p nm "u8v")
                      (xa-air-rt-diet-has-sub-p nm "u8_copy") (xa-air-rt-diet-has-sub-p nm "u8_fill")
                      (xa-air-rt-diet-has-sub-p nm "u8_set") (xa-air-rt-diet-has-sub-p nm "beam_")
-                     (xa-air-rt-diet-has-sub-p nm "code_rows") (equal nm "rt_b_f64_vec_mask_filter")
+                     (xa-air-rt-diet-has-sub-p nm "code_rows") (xa-air-rt-diet-has-sub-p nm "pread_u8")
+                     (xa-air-rt-diet-has-sub-p nm "mmap_read_u8") (equal nm "rt_b_f64_vec_mask_filter")
                      (equal nm "rt_b_i32_vec_mask_range") (equal nm "rt_b_i64_vec_count_distinct_sel")
                      (equal nm "rt_b_i64_vec_hash_sum") (equal nm "rt_b_sys_fd_read_bytes")
                      (equal nm "rt_ffi_read_bytes"))
@@ -242749,9 +242750,7 @@ gG U2 ^ !gG0 xA8w
       (list 'adr-lbl 17 "a64_opt_profjson") (list 'str-x 16 17 0)
       (list 'lbl ".La_env_noprof")
       (list 'adr-lbl 0 "a64_str_t_raw") (list 'movz 1 1 0) (list 'bl "rt_intern_buf")
-      (list 'adr-lbl 16 "rt_val_t") (list 'str-x 0 16 0)
-      (list 'bl "xa_init_program")
-      (list 'bl "rt_freeze_const_globals"))
+      (list 'adr-lbl 16 "rt_val_t") (list 'str-x 0 16 0))
     (xa-append-fast
       (if dd-p
         (list
@@ -242775,6 +242774,8 @@ gG U2 ^ !gG0 xA8w
           (list 'lbl ".La_cli_dd_done"))
         nil)
       (list
+        (list 'bl "xa_init_program")
+        (list 'bl "rt_freeze_const_globals")
         (list 'adr-lbl 16 "rt_opt_sbworker") (list 'ldr-x 16 16 0)
         (list 'cmp-i 16 0) (list 'bcond "eq" ".La_cli_sbw_done")
         (list 'bl "rt_sandbox_worker_main") (list 'b ".La_cli_exit0")
@@ -245773,6 +245774,14 @@ gG U2 ^ !gG0 xA8w
     (xa-be-a64-bclo-filter (cdr ks) bclo-tbl
       (if (xa-sb-has-p (car ks) bclo-tbl) (cons (car ks) acc) acc))))
 
+;; Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+(def- xa-be-a64-add-bclo-flbls (bclo-refs bclo-tbl m)
+  (if (null bclo-refs)
+    m
+    (let ((ent (xa-sb-get-val (car bclo-refs) bclo-tbl)))
+      (xa-be-a64-add-bclo-flbls (cdr bclo-refs) bclo-tbl
+        (if (pairp ent) (xa-sb-put (car ent) t m) m)))))
+
 ;; Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 (def xa-be-a64-finish-elf-from-user-opts (u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
@@ -245791,26 +245800,32 @@ gG U2 ^ !gG0 xA8w
          (ipr (xa-be-a64-init-program-ir cmod1 top-fn fn-lbl-map0))
          (modf (car ipr))
          (init-ir (cdr ipr))
+         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-pooled modf) nil))
          (rt-names-m (if (and (not uses-jit-p) raw-p)
                        (xa-air-rt-rform-names-map (nth 1 rt-pr) (map))
                        nil))
          (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0c)))
-         (rt-refs (if uses-jit-p
-                    nil
-                    (xa-be-a64-collect-chunks-rel-lbls rt-chunks
-                      (xa-be-a64-collect-chunks-rel-lbls u-chunks (map)))))
+         (rt-refs0 (if uses-jit-p
+                     nil
+                     (->> (xa-be-a64-collect-chunks-rel-lbls u-chunks (map))
+                       (xa-be-a64-collect-chunks-rel-lbls top-chunks)
+                       (xa-be-a64-collect-chunks-rel-lbls rt-chunks)
+                       (xa-obj-a64-collect-ref-lbls init-ir)
+                       (xa-be-a64-collect-udata-lbls udata))))
          (bclo-refs-f (cond
                         (uses-jit-p (map-keys bclo-tbl))
                         (raw-p
                          (xa-be-a64-merge-bclos bclo-refs0
-                           (xa-be-a64-merge-bclos (xa-be-a64-bclo-filter (map-keys rt-refs) bclo-tbl nil)
+                           (xa-be-a64-merge-bclos (xa-be-a64-bclo-filter (map-keys rt-refs0) bclo-tbl nil)
                              (xa-air-rt-bclo-refs-from-fn-lists nil rt-mod-data modf bclo-tbl))))
                         (t
                          (xa-be-a64-merge-bclos (xa-be-a64-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0c))
                            (xa-air-rt-collect-bclo-refs nil modf)))))
+         (rt-refs (if uses-jit-p nil (xa-be-a64-add-bclo-flbls bclo-refs-f bclo-tbl rt-refs0)))
          (shani-p (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" rt-refs)))
          (crc32c-p (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" rt-refs)))
          (gc-p (or uses-jit-p
+                   (xa-sb-has-p "rt_gc_entry" rt-refs)
                    (if raw-p
                      (xa-sb-has-p "rt_gc_run" rt-names-m)
                      (not (null (xa-air-rt-find-fn (xa-air-mod-funcs rt-mod) "rt_gc_run"))))))
@@ -245830,8 +245845,7 @@ gG U2 ^ !gG0 xA8w
          (tramp-only (xa-be-a64-trampoline-ir-shaken-ext cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p uses-jit-p tguard-p cvec-p shani-p crc32c-p))
          (stub-refs (if uses-jit-p
                       nil
-                      (xa-obj-a64-collect-ref-lbls init-ir
-                        (xa-obj-a64-collect-ref-lbls tramp-only rt-refs))))
+                      (xa-obj-a64-collect-ref-lbls tramp-only rt-refs)))
          (jit-stubs (cond
                       (uses-jit-p nil)
                       (raw-p (xa-be-a64-unused-jit-cli-stubs-live-m rt-names-m stub-refs))
@@ -245850,11 +245864,9 @@ gG U2 ^ !gG0 xA8w
                        (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-fn-lbl-map) def-lbls nil))
                      nil))
          (code-chunks (cons pfx-chunk (xa-append-fast rt-chunks (xa-append-fast u-chunks (cons init-chunk top-chunks)))))
-         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-pooled modf) nil))
          (live-lbls (if uses-jit-p
                       nil
-                      (xa-be-a64-collect-udata-lbls udata
-                        (xa-be-a64-collect-chunks-rel-lbls (cons pfx-chunk (cons init-chunk top-chunks)) rt-refs))))
+                      (xa-be-a64-collect-chunks-rel-lbls (list pfx-chunk init-chunk) rt-refs)))
          (rt-data (xa-be-a64-rt-data-shaken bclo-refs-f jit-syms live-lbls))
          (jit-note-p (and uses-jit-p (xa-str-in-list-p "xa-jit-compile" (xa-export-names-for modf)))))
     (xa-dwarf-a64-link modf code-chunks rt-data udata jit-note-p)))
@@ -362315,6 +362327,14 @@ gG U2 ^ !gG0 xA8w
          (bclo-refs1 (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-m4b-merge-bclos tmpl-bclos live-bclos))))
     (list (car rr) (cdr rr) bclo-refs1 kept-m rt-pos rt-sdefs rt-cacc live-fns)))
 
+;; Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+(def- xa-obj-add-bclo-flbls (bclo-refs bclo-tbl m)
+  (if (null bclo-refs)
+    m
+    (let ((ent (xa-sb-get-val (car bclo-refs) bclo-tbl)))
+      (xa-obj-add-bclo-flbls (cdr bclo-refs) bclo-tbl
+        (if (pairp ent) (xa-sb-put (car ent) t m) m)))))
+
 ;; Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves).
 (def- xa-obj-x64-tramps-shaken (tc-r15-p android-p win64-p ffi-p uses-jit-p gc-rt-p bmi2-p ref-m pswap-ir)
   (let* ((gc-p (or uses-jit-p gc-rt-p (xa-sb-has-p "rt_gc_entry" ref-m)))
@@ -362365,7 +362385,8 @@ gG U2 ^ !gG0 xA8w
                      (xa-obj-x64-collect-ref-lbls cb-ir)
                      (xa-obj-x64-collect-ref-lbls init-ir)
                      (xa-obj-x64-irs-collect-ref-lbls rt-irs)
-                     (xa-obj-x64-irs-collect-ref-lbls u-irs)))
+                     (xa-obj-x64-irs-collect-ref-lbls u-irs)
+                     (xa-obj-add-bclo-flbls bclo-refs bclo-tbl)))
          (tramp-base (xa-obj-x64-tramps-shaken nil nil nil (or lib-p has-ffi) nil
                        (xa-sb-has-p "rt_gc_run" kept-m) (xa-rt-ffi-bmi2-needed-p kept-m) pre-refs nil))
          (pthr-ir (if (not (xa-sb-has-p "rt_thr_pthread_start" pre-refs))
@@ -362468,7 +362489,8 @@ gG U2 ^ !gG0 xA8w
                          (xa-obj-x64-collect-ref-lbls cb-ir)
                          (xa-obj-x64-collect-ref-lbls init-ir)
                          (xa-obj-x64-irs-collect-ref-lbls rt-irs)
-                         (xa-obj-x64-irs-collect-ref-lbls u-irs)))
+                         (xa-obj-x64-irs-collect-ref-lbls u-irs)
+                         (xa-obj-add-bclo-flbls bclo-refs bclo-tbl)))
              (rt-fns (xa-air-mod-funcs rt-mod))
              (tramp-base (xa-obj-x64-tramps-shaken tc-r15-p android-p win64-p (or lib-p has-ffi) uses-jit-p
                            (xa-obj-a64-has-fn-p rt-fns "rt_gc_run") (xa-rt-ffi-bmi2-needed-p-fns rt-fns)
@@ -362703,7 +362725,8 @@ gG U2 ^ !gG0 xA8w
                        (xa-obj-a64-collect-ref-lbls entry-ir)
                        (xa-obj-a64-collect-ref-lbls exp-ir)
                        (xa-obj-a64-collect-ref-lbls cb-ir)
-                       (xa-obj-a64-collect-ref-lbls init-ir))))
+                       (xa-obj-a64-collect-ref-lbls init-ir)
+                       (xa-obj-add-bclo-flbls bclo-refs bclo-tbl))))
          (shani-p (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" pre-refs)))
          (crc32c-p (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" pre-refs)))
          (cpu-det-p (or uses-jit-p (and (not apple-p) (not lib-p) (xa-sb-has-p "a64_detect_cpu_features" pre-refs))))

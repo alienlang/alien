@@ -1442,9 +1442,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
       al_list(al_sym("movz"), int64_t{1}, int64_t{1}, int64_t{0}),
       al_list(al_sym("bl"), "rt_intern_buf"),
       al_list(al_sym("adr-lbl"), int64_t{16}, "rt_val_t"),
-      al_list(al_sym("str-x"), int64_t{0}, int64_t{16}, int64_t{0}),
-      al_list(al_sym("bl"), "xa_init_program"),
-      al_list(al_sym("bl"), "rt_freeze_const_globals")
+      al_list(al_sym("str-x"), int64_t{0}, int64_t{16}, int64_t{0})
     ),
     xa_append_fast(
       [&]() -> AlVal {
@@ -1491,6 +1489,8 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
         }
       }(),
       al_list(
+        al_list(al_sym("bl"), "xa_init_program"),
+        al_list(al_sym("bl"), "rt_freeze_const_globals"),
         al_list(al_sym("adr-lbl"), int64_t{16}, "rt_opt_sbworker"),
         al_list(al_sym("ldr-x"), int64_t{16}, int64_t{16}, int64_t{0}),
         al_list(al_sym("cmp-i"), int64_t{16}, int64_t{0}),
