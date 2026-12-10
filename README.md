@@ -958,9 +958,9 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **391 KiB** (**152 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
   - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/), [Desktop Guide](docs/ALIEN-OS-DESKTOP-GUIDE.md), `examples/alien_os/desktop/`, `examples/alien_os/desktop_hw/`):** zero-import Wasm32 desktop kernel hosting live compiled TC1 app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser` with commit-only `SUB` and lazy V16 HTML5 engine, `Inspector` with live Attack Lab), TCB Launcher/Consent/SAK overlays, and a live `1280x800` bare-metal `/dev/kvm` target running freestanding compiled Alien Ring-0 decision kernels with Ring-3 CR3 isolation, LAPIC preemption, VirtIO-Blk persistence, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement
 - **Formally verified & hardened:**
-  - **2,734 public (3,186 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
+  - **2,734 public (3,189 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
-  - **2,191** public decision-kernel, wrapper, protocol, media, compositor, and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop (**414** public / **517** total), AlienNet & Wireless, and the Whole-OS layer
+  - **2,191** public decision-kernel, wrapper, protocol, media, compositor, and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop (**414** public / **520** total), AlienNet & Wireless, and the Whole-OS layer
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,668** negative MIR exploit tests (`1,055` x86-64 + `613` AArch64)
   - **200k-step** differential fuzzer

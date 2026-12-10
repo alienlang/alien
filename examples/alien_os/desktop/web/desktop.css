@@ -71,14 +71,15 @@ input, textarea, select {
 }
 
 .pass-input {
-  width: 84px;
-  padding: 2px 5px;
+  width: 96px;
+  padding: 2px 4px;
   background: #050d12;
   color: #e8faf6;
   border: 1px solid #1c3e4d;
   border-radius: 6px;
   font: inherit;
   font-size: 16px;
+  letter-spacing: -0.04em;
   line-height: 1.15;
   flex-shrink: 0;
 }
@@ -424,8 +425,10 @@ input, textarea, select {
     flex-shrink: 0;
   }
   .pass-input {
+    width: 112px;
     min-height: 36px;
     font-size: 16px;
+    letter-spacing: 0;
     padding: 5px 8px;
     flex-shrink: 0;
   }

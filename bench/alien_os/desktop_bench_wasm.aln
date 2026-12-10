@@ -3,7 +3,7 @@
 ;;; strip render + self-check, 1280x720 PNG shutter-to-still).
 ;;; Preallocates read-only fixtures once in bench_init() via ffi-state-set (matching desktop_c_ref.c,
 ;;; desktop_js_ref.mjs and native desktop_bench.aln).
-;;; Build: build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --wasm-max-pages 4096
+;;; Build: build/alien --target wasm32-web --lib -O2 --wasm-strip --wasm-no-eh --wasm-max-pages 8192
 ;;;          --lib-dir lib --file bench/alien_os/desktop_bench_wasm.aln --out-obj /tmp/desktop_bench.wasm
 
 (import result :as res)

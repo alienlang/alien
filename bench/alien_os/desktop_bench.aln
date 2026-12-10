@@ -234,7 +234,7 @@
                       (t2-obj (sh/path-join tdir "t2_os_ref.o"))
                       (cc (if has-gcc (sh/exec-cmd (list "gcc" "-O3" "-std=c11" "bench/alien_os/desktop_c_ref.c" "-o" cbin) "") (vec 1 "" "no gcc")))
                       (cr (if (fx= (at cc 0) 0) (sh/exec-cmd (list cbin) "") (vec 1 "" "c_ref skipped")))
-                      (wc (if has-node (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
+                      (wc (if has-node (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
                                                           "--wasm-strip" "--wasm-no-eh" "--gc-size" "134217728" "--wasm-max-pages" "8192" "--lib-dir" "lib"
                                                           "--file" "bench/alien_os/desktop_bench_wasm.aln" "--out-obj" wb) "")
                             (vec 1 "" "no node")))
