@@ -2225,7 +2225,11 @@ fn xa_be_a64_peep_pair_copy16(xs: Val, x17_ok: Val) -> Val {
                 let dlo = (if al_truthy(&(dfwd)) { d0 } else { d1 });
                 let sq = (if (al_mod(slo, 8) == 0) { al_div(slo, 8) } else { 999 });
                 let dq = (if (al_mod(dlo, 8) == 0) { al_div(dlo, 8) } else { 999 });
-                if ((sq >= -64) && (sq <= 63) && (dq >= -64) && (dq <= 63)) {
+                if ((sq >= -64) &&
+                    (sq <= 63) &&
+                    (dq >= -64) &&
+                    (dq <= 63) &&
+                    ((!(nth(3, m1) == 28)) || (dlo >= 232))) {
                     let lr0 = (if al_truthy(&(sfwd)) { 16 } else { 17 });
                     let lr1 = (if al_truthy(&(sfwd)) { 17 } else { 16 });
                     let sr0 = (if al_truthy(&(dfwd)) { 16 } else { 17 });
@@ -2546,7 +2550,7 @@ fn xa_be_a64_peep_fpinit_find(xs: Val, off: Val, fuel: Val, written_m: Val, pref
     }
 }
 
-/// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off != -8`) directly with a subsequent
+/// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off < -8`) directly with a subsequent
 /// `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
 // local
 fn xa_be_a64_peep_fold_dead_fp_init(xs: Val, acc: Val) -> Val {
@@ -2584,14 +2588,14 @@ fn xa_be_a64_peep_fold_dead_fp_init(xs: Val, acc: Val) -> Val {
             let q = nth(4, ins);
             let o1 = al_wrap((q * 8));
             let o2 = al_wrap((o1 + 8));
-            let h1 = if ((rt1 == 16) && (!(o1 == -8))) {
+            let h1 = if ((rt1 == 16) && (o1 < -8)) {
                 xa_be_a64_peep_fpinit_find(r1, o1, 16, HashMap::new(), None)
             } else {
                 None
             };
             let rt1n = (if h1.is_none() { rt1 } else { head(h1) });
             let r1a = (if h1.is_none() { r1 } else { tail(h1) });
-            let h2 = if ((rt2 == 16) && (!(o2 == -8))) {
+            let h2 = if ((rt2 == 16) && (o2 < -8)) {
                 xa_be_a64_peep_fpinit_find(r1a, o2, 16, HashMap::new(), None)
             } else {
                 None

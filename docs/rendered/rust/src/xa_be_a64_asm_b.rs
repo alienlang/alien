@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 102 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1388,6 +1388,34 @@ fn xa_be_a64_peep_trap_nonbr_refs(xs: Val, m: Val) -> Val {
     }
 }
 
+/// True when `lbl` is a verified noreturn trap target safe inside a deduplicated cold `(brk ...)` stub.
+// local
+fn xa_be_a64_peep_trap_bl_ok_p(lbl: Val) -> Val {
+    if stringp(lbl) {
+        al_or(
+            xa_be_a64_peep_noreturn_trap_p(lbl),
+            || al_or(
+                xa_be_a64_str_pfx_p(lbl, "rt_err_"),
+                || (
+                    (lbl == "rt_b_error") ||
+                    (
+                        (lbl == "rt_fatal_str") ||
+                        (
+                            (lbl == "rt_fx_ovf") ||
+                            (
+                                (lbl == "rt_type_err") ||
+                                ((lbl == "rt_bad_ret") || ((lbl == "rt_error") || (lbl == "rt_unwind_return")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    }
+}
+
 /// Extract a short (`1..6` insns) branch-free noreturn trap body ending in `(brk ...)` starting at `xs`; returns `(body . after)` or nil.
 // local
 fn xa_be_a64_peep_trap_take(xs: Val, acc: Val, n: Val) -> Val {
@@ -1412,7 +1440,9 @@ fn xa_be_a64_peep_trap_take(xs: Val, acc: Val, n: Val) -> Val {
             al_eq(op, sym("tbz-far")) ||
             al_eq(op, sym("tbnz-far")) ||
             al_eq(op, sym("ret")) ||
-            al_eq(op, sym("br"))) {
+            al_eq(op, sym("br")) ||
+            al_eq(op, sym("blr")) ||
+            (al_eq(op, sym("bl")) && (!(al_truthy(&(xa_be_a64_peep_trap_bl_ok_p(nth(1, ins)))))))) {
             None
         } else {
             xa_be_a64_peep_trap_take(tail(xs), cons(ins, acc), al_wrap((n + 1)))
@@ -1495,18 +1525,52 @@ fn xa_be_a64_peep_trap_rw(xs: Val, dup_m: Val, acc: Val) -> Val {
     }
 }
 
-/// Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+/// True when store `ins` writes any byte of the TC catch-record top `[x28 + 208, x28 + 216)`.
+// local
+fn xa_be_a64_peep_ctop_store_p(ins: Val) -> Val {
+    let op = head(ins);
+    let w = {
+        let __xar_case_k = op;
+        if __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("str-d") || __xar_case_k == sym("stur-d") {
+            8
+        } else if __xar_case_k == sym("str-w") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("str-s") || __xar_case_k == sym("stur-s") {
+            4
+        } else if __xar_case_k == sym("str-h") || __xar_case_k == sym("stur-h") {
+            2
+        } else if __xar_case_k == sym("str-b") || __xar_case_k == sym("stur-b") {
+            1
+        } else if __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") {
+            16
+        } else if __xar_case_k == sym("stp-q-off") {
+            32
+        } else {
+            0
+        }
+    };
+    let pp = (al_eq(op, sym("stp-off")) || (al_eq(op, sym("stp-d-off")) || al_eq(op, sym("stp-q-off"))));
+    let o = (if (w == 0) { 0 } else { (if (!al_truthy(&(pp))) { nth(3, ins) } else { (if al_eq(op, sym("stp-q-off")) { al_wrap((nth(4, ins) * 16)) } else { al_wrap((nth(4, ins) * 8)) }) }) });
+    (
+        (w > 0) &&
+        (
+            ((if al_truthy(&(pp)) { nth(3, ins) } else { nth(2, ins) }) == 28) &&
+            ((o < 216) && (al_wrap((o + w)) > 208))
+        )
+    )
+}
+
+/// True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
 // local
 fn xa_be_a64_peep_has_catch_top_p(xs: Val) -> Val {
     if xs.is_none() {
         None
-    } else if (al_eq(head(head(xs)), sym("str-x")) && (nth(2, head(xs)) == 28) && (nth(3, head(xs)) == 208)) {
+    } else if al_truthy(&(xa_be_a64_peep_ctop_store_p(head(xs)))) {
         true
     } else {
         xa_be_a64_peep_has_catch_top_p(tail(xs))
     }
 }
 
+/// Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
 pub fn xa_be_a64_peep_dedup_traps(xs: Val) -> Val {
     if ((xa_be_a64_ir_count_op_loop(xs, sym("brk"), 0) < 2) ||
         al_truthy(&(xa_be_a64_peep_has_catch_top_p(xs)))) {

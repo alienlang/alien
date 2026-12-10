@@ -1180,7 +1180,7 @@ func xaBeA64PeepFoldCselOp(_ ins: Any?, _ ins1: Any?) -> Any? {
                 return nil
             }
         }())
-        if (cop == nil || !(nth(2, ins) < 31)) {
+        if (cop == nil || !(nth(1, ins) < 31) || !(nth(2, ins) < 31)) {
             return nil
         } else {
             let d = nth(1, ins)
@@ -1463,6 +1463,17 @@ private func xaBeA64ScalarPeepAdvSelftest() -> Any? {
         [:],
         nil
     )
+    let irC16 = xaBeA64PeepPairLdst(
+        xaBeA64ParseIr("((lbl \"xfn_c16\") (ldur-x 16 29 -24) (str-x 16 28 216) (ldur-x 16 29 -16) (str-x 16 28 224) (ret))"),
+        nil
+    )
+    let irOv = xaBeA64PeepPairLdst(
+        xaBeA64ParseIr("((lbl \"xfn_ov\") (movz 16 7 0) (stp-off 16 16 29 -4) (ldur-x 1 29 -28) (stur-x 0 29 -32) (ret))"),
+        nil
+    )
+    let irBlr = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (blr 2) (brk 0) (lbl 11) (blr 2) (brk 0))"))
+    let irBlx = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0))"))
+    let irCtu = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((stur-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))"))
     return (xaBeA64IrHasExactOpP(irJtb, ["add-i", 16, 0, 16]) != nil &&
         xaBeA64IrHasExactOpP(irX16, ["add-i", 16, 0, 16]) != nil &&
         xaBeA64IrHasExactOpP(irX16, ["ldr-rx", 3, 16, 4, 3]) != nil &&
@@ -1480,7 +1491,15 @@ private func xaBeA64ScalarPeepAdvSelftest() -> Any? {
         xaBeA64IrHasExactOpP(irFpInit3, ["stp-off", 16, 16, 29, -4]) != nil &&
         xaBeA64IrHasExactOpP(irFpInit4, ["stp-off", 16, 16, 29, -4]) != nil &&
         xaBeA64IrHasOpP(irNilRef1, "tbnz") != nil &&
-        xaBeA64IrHasOpP(irNilRef2, "cmp-i") != nil)
+        xaBeA64IrHasOpP(irNilRef2, "cmp-i") != nil &&
+        !(xaBeA64IrHasOpP(irC16, "stp-off") != nil) &&
+        xaBeA64IrHasExactOpP(irOv, ["stp-off", 16, 16, 29, -4]) != nil &&
+        xaBeA64IrHasExactOpP(irBlr, ["lbl", 11]) != nil &&
+        xaBeA64IrHasExactOpP(irBlx, ["lbl", 11]) != nil &&
+        xaBeA64IrHasExactOpP(irCtu, ["lbl", 11]) != nil &&
+        (xaBeA64PeepFoldCselOp(["add-i", 31, 0, 1], ["csel", 1, 31, 2, "eq"])) == nil &&
+        (xaBeA64PeepFoldCselOp(["neg-r", 31, 0], ["csel", 1, 31, 2, "eq"])) == nil &&
+        (xaBeA64PeepFoldCselOp(["mvn-r", 31, 0], ["csel", 1, 2, 31, "eq"])) == nil)
 }
 
 /// Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.

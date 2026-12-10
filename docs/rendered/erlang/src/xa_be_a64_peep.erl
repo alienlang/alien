@@ -1350,7 +1350,9 @@ xa_be_a64_peep_fold_csel_op(Ins, Ins1) ->
                     end
                 end
             end,
-            case ((Cop =:= nil orelse Cop =:= []) orelse (not (al_nth(2, Ins) < 31))) of
+            case ((Cop =:= nil orelse Cop =:= []) orelse
+                (not (al_nth(1, Ins) < 31)) orelse
+                (not (al_nth(2, Ins) < 31))) of
                 true -> nil;
                 false ->
                     D = al_nth(1, Ins),
@@ -1681,6 +1683,17 @@ xa_be_a64_scalar_peep_adv_selftest() ->
         #{},
         nil
     ),
+    IrC16 = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((lbl \"xfn_c16\") (ldur-x 16 29 -24) (str-x 16 28 216) (ldur-x 16 29 -16) (str-x 16 28 224) (ret))"),
+        nil
+    ),
+    IrOv = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((lbl \"xfn_ov\") (movz 16 7 0) (stp-off 16 16 29 -4) (ldur-x 1 29 -28) (stur-x 0 29 -32) (ret))"),
+        nil
+    ),
+    IrBlr = xa_be_a64_peep_dedup_traps(xa_be_a64_parse_ir("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (blr 2) (brk 0) (lbl 11) (blr 2) (brk 0))")),
+    IrBlx = xa_be_a64_peep_dedup_traps(xa_be_a64_parse_ir("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0))")),
+    IrCtu = xa_be_a64_peep_dedup_traps(xa_be_a64_parse_ir("((stur-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))")),
     case al_truthy(xa_be_a64_ir_has_exact_op_p(IrJtb, ['add-i', 16, 0, 16])) of
         true ->
             case al_truthy(xa_be_a64_ir_has_exact_op_p(IrX16, ['add-i', 16, 0, 16])) of
@@ -1715,7 +1728,33 @@ xa_be_a64_scalar_peep_adv_selftest() ->
                                                                                                                                 true ->
                                                                                                                                     case al_truthy(xa_be_a64_ir_has_op_p(IrNilRef1, tbnz)) of
                                                                                                                                         true ->
-                                                                                                                                            xa_be_a64_ir_has_op_p(IrNilRef2, 'cmp-i');
+                                                                                                                                            case al_truthy(xa_be_a64_ir_has_op_p(IrNilRef2, 'cmp-i')) of
+                                                                                                                                                true ->
+                                                                                                                                                    case (not al_truthy(xa_be_a64_ir_has_op_p(IrC16, 'stp-off'))) of
+                                                                                                                                                        true ->
+                                                                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(IrOv, ['stp-off', 16, 16, 29, -4])) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(IrBlr, [lbl, 11])) of
+                                                                                                                                                                        true ->
+                                                                                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(IrBlx, [lbl, 11])) of
+                                                                                                                                                                                true ->
+                                                                                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(IrCtu, [lbl, 11])) of
+                                                                                                                                                                                        true ->
+                                                                                                                                                                                            (al_null(xa_be_a64_peep_fold_csel_op(['add-i', 31, 0, 1], [csel, 1, 31, 2, "eq"])) andalso
+                                                                                                                                                                                                al_null(xa_be_a64_peep_fold_csel_op(['neg-r', 31, 0], [csel, 1, 31, 2, "eq"])) andalso
+                                                                                                                                                                                                al_null(xa_be_a64_peep_fold_csel_op(['mvn-r', 31, 0], [csel, 1, 2, 31, "eq"])));
+                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                    end;
+                                                                                                                                                                                false -> nil
+                                                                                                                                                                            end;
+                                                                                                                                                                        false -> nil
+                                                                                                                                                                    end;
+                                                                                                                                                                false -> nil
+                                                                                                                                                            end;
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end;
+                                                                                                                                                false -> nil
+                                                                                                                                            end;
                                                                                                                                         false -> nil
                                                                                                                                     end;
                                                                                                                                 false -> nil
