@@ -183,7 +183,7 @@ Request R5 ([Design Section 6.2](ALIEN-MOBILE-MEDIA-DESIGN.md#62-requests-r1-to-
 
 ## 3. W6-C: Fast Exact 3D LUT (`lib/media_lut.aln`)
 
-Live profiling shows `lut33` alone takes 56.0 ms on 1080p because [`lut-row4!`](../lib/media_lut.aln#L478) makes 16 cross-module calls to `mg/lut-*` (including `mg/lut-pos`, `mg/lut-idx`, `mg/lut-frac`, `mg/lut-tet-w0..w3`, and `mg/lut-tet-interp`) and 12 `i32-vec-ref` loads per pixel.
+Live profiling shows `lut33` alone takes 56.0 ms on 1080p because [`lut-row4!`](../lib/media_lut.aln#L647) makes 16 cross-module calls to `mg/lut-*` (including `mg/lut-pos`, `mg/lut-idx`, `mg/lut-frac`, `mg/lut-tet-w0..w3`, and `mg/lut-tet-interp`) and 12 `i32-vec-ref` loads per pixel.
 
 - **Precomputed 256-entry axis table (`lut-build-axis-tab`):**
   - Built once per `lut-apply-buf!` (or once per `PipePlan` in `media_pipeline` and shared read-only across all parallel bands in `media_par`): an `i32-vec` of length 256 where each entry `v in 0..255` calls the Lean-proved P8 roots [`lut-pos`](../lib/media_geom.aln#L219), `lut-idx`, and `lut-frac` once (256 entries / work units, 768 root invocations total per frame; `< 2 us` setup latency target) and packs `(idx << 9) | frac` (`idx in 0..63`, `frac in 0..256`).
@@ -192,10 +192,10 @@ Live profiling shows `lut33` alone takes 56.0 ms on 1080p because [`lut-row4!`](
   - Inline the 6-tetrahedra branch tree directly in `lut-row4!` (`ch = 4`, reading/writing 32-bit pixels via `u8-vec-u32-at` / `u8-vec-set-u32`) and `lut-row!` (`ch = 3`), computing the exact `(w0, w1, w2, w3)` weights and `(c0, c1, c2, c3)` corner offsets once per pixel and evaluating `(w0*v0 + w1*v1 + w2*v2 + w3*v3 + 32768) >> 16` inline.
   - Keep all `mg/lut-*` Lean-proved P8 roots in `lib/media_geom.aln` untouched as the canonical executable specification.
 - **Storage layout and exact admission reconciliation:**
-  - Keep [`Lut3D`](../lib/media_lut.aln#L15)'s existing `3 * N^3` `i32-vec` layout (zero API change, zero `B_cube` increase; `3 * 33^3 * 4 = 431,244` bytes fits cleanly in L2 cache).
+  - Keep [`Lut3D`](../lib/media_lut.aln#L17)'s existing `3 * N^3` `i32-vec` layout (zero API change, zero `B_cube` increase; `3 * 33^3 * 4 = 431,244` bytes fits cleanly in L2 cache).
   - Add `B_lut_axis = cap_align(1024) = 1,088` bytes and `W_lut_axis = 256` work units to:
-    - [`lut-apply-frame`](../lib/media_lut.aln#L526) (`wb` and `wk`), and
-    - [`admit-finalize`](../lib/media_pipeline.aln#L185) (`B_shared` and `W_pipe`, whenever `has_lut?` is true).
+    - [`lut-apply-frame`](../lib/media_lut.aln#L795) (`wb` and `wk`), and
+    - [`admit-finalize`](../lib/media_pipeline.aln#L214) (`B_shared` and `W_pipe`, whenever `has_lut?` is true).
 - **Correctness invariant:** an exhaustive differential test (`lut_fast_parity` in `tests/media/media_lut_test.aln`) verifies 100% bit-identity between the fast `lut-apply-buf!` loop and the Lean-proved P8 `mg/lut-*` specification across all `N in {2, 3, 17, 33, 65}`, all 8 cell corners, all 6 tetrahedra, tied fractions, identity/constant tables, and random non-affine tables.
 
 ---
@@ -252,7 +252,7 @@ Every new scratch buffer, lookup table, descriptor vector, and setup loop is acc
   - `B_filt_luts(n_lut) = n_lut * cap_align(256) = 320 * n_lut` bytes (`n_lut` = number of `FilterBrightness` + `FilterContrast` stages).
   - `W_filt_luts(n_lut) = 256 * n_lut` work units (debited during `filter-preflight` and included in `W_filter` / `W_pipe`; e.g., 100 brightness stages on a `1x1` frame charge `32,000` bytes and `25,600` work units).
   - `B_filt_row(w, ch) = 2 * cap_align(ch * w) + cap_align(w) + 320` when any stage uses planar scratch (exact byte-for-byte sum of `in_planes`, `out_planes`, `y_row`, immutable `offs` `cap_align(32) = 128 B`, and `!spec` `cap_align(96) = 192 B`), else `0`. At 1080p `ch = 4`: `2 * 7,744 + 1,984 + 320 = 17,792` bytes.
-  - Charged in [`filter-frame`](../lib/media_filter.aln#L474) (`B_filter_serial` and `W_filter`) and `media_pipeline` (`B_shared += B_filt_luts`, `B_band_work += B_filt_row(grade_w, pipe_ch)`, `W_pipe += W_filt_luts`).
+  - Charged in [`filter-frame`](../lib/media_filter.aln#L544) (`B_filter_serial` and `W_filter`) and `media_pipeline` (`B_shared += B_filt_luts`, `B_band_work += B_filt_row(grade_w, pipe_ch)`, `W_pipe += W_filt_luts`).
 - **3D LUT axis table (`lib/media_lut.aln`, `lib/media_pipeline.aln`):**
   - `B_lut_axis = cap_align(1024) = 1,088` bytes, `W_lut_axis = 256` work units.
   - Charged in `lut-apply-frame` (`wb += B_lut_axis`, `wk += W_lut_axis`) and `media_pipeline` (`B_shared += B_lut_axis`, `W_pipe += W_lut_axis` when `has_lut?`).
