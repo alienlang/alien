@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 91 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 92 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -787,6 +787,35 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto st2 = [&]() -> AlVal {
     if (al_truthy(raw_p)) {
       return st1;
+    } else if (spill_bytes <= int64_t{504}) {
+      [[maybe_unused]] const auto _x_th_1 = st1;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(
+        al_list(al_sym("add-i12"), int64_t{17}, int64_t{28}, int64_t{17}),
+        _x_th_1
+      );
+      [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(
+        al_list(al_sym("ldr-x"), int64_t{16}, int64_t{17}, int64_t{424}),
+        _x_th_2
+      );
+      [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit(
+        al_list(
+          al_sym("stp-off"),
+          int64_t{16},
+          int64_t{29},
+          int64_t{31},
+          al_div(spill_bytes, int64_t{8})
+        ),
+        _x_th_3
+      );
+      [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit_sp_addr(int64_t{16}, spill_bytes, _x_th_4);
+      [[maybe_unused]] const auto _x_th_6 = xa_be_a64_emit(
+        al_list(al_sym("str-x"), int64_t{16}, int64_t{17}, int64_t{424}),
+        _x_th_5
+      );
+      return xa_be_a64_emit(
+        al_list(al_sym("stp-off"), int64_t{27}, int64_t{26}, int64_t{17}, int64_t{48}),
+        _x_th_6
+      );
     } else {
       [[maybe_unused]] const auto _x_th_1 = st1;
       [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit_load_off(
@@ -814,28 +843,16 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         _x_th_3
       );
       [[maybe_unused]] const auto _x_th_5 = xa_be_a64_emit_sp_addr(int64_t{16}, spill_bytes, _x_th_4);
-      [[maybe_unused]] const auto _x_th_6 = xa_be_a64_emit_store_off(
-        al_sym("x"),
-        int64_t{16},
-        int64_t{28},
-        int64_t{70056},
-        int64_t{17},
+      [[maybe_unused]] const auto _x_th_6 = xa_be_a64_emit(
+        al_list(al_sym("add-i12"), int64_t{17}, int64_t{28}, int64_t{17}),
         _x_th_5
       );
-      [[maybe_unused]] const auto _x_th_7 = xa_be_a64_emit_store_off(
-        al_sym("x"),
-        int64_t{27},
-        int64_t{28},
-        int64_t{70016},
-        int64_t{17},
+      [[maybe_unused]] const auto _x_th_7 = xa_be_a64_emit(
+        al_list(al_sym("str-x"), int64_t{16}, int64_t{17}, int64_t{424}),
         _x_th_6
       );
-      return xa_be_a64_emit_store_off(
-        al_sym("x"),
-        int64_t{26},
-        int64_t{28},
-        int64_t{70024},
-        int64_t{17},
+      return xa_be_a64_emit(
+        al_list(al_sym("stp-off"), int64_t{27}, int64_t{26}, int64_t{17}, int64_t{48}),
         _x_th_7
       );
     }
@@ -860,22 +877,29 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto st4 = [&]() -> AlVal {
     if (al_truthy(raw_p)) {
       return st3;
-    } else {
+    } else if (spill_bytes <= int64_t{32760}) {
       [[maybe_unused]] const auto _x_th_1 = st3;
-      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit_load_off(
-        al_sym("x"),
-        int64_t{27},
-        int64_t{28},
-        int64_t{70016},
-        int64_t{17},
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(
+        al_list(al_sym("add-i12"), int64_t{17}, int64_t{28}, int64_t{17}),
         _x_th_1
       );
-      [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit_load_off(
-        al_sym("x"),
-        int64_t{26},
-        int64_t{28},
-        int64_t{70024},
-        int64_t{17},
+      [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(
+        al_list(al_sym("ldp-off"), int64_t{27}, int64_t{26}, int64_t{17}, int64_t{48}),
+        _x_th_2
+      );
+      [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit(al_list(al_sym("ldr-x"), int64_t{16}, int64_t{31}, spill_bytes), _x_th_3);
+      return xa_be_a64_emit(
+        al_list(al_sym("str-x"), int64_t{16}, int64_t{17}, int64_t{424}),
+        _x_th_4
+      );
+    } else {
+      [[maybe_unused]] const auto _x_th_1 = st3;
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(
+        al_list(al_sym("add-i12"), int64_t{17}, int64_t{28}, int64_t{17}),
+        _x_th_1
+      );
+      [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(
+        al_list(al_sym("ldp-off"), int64_t{27}, int64_t{26}, int64_t{17}, int64_t{48}),
         _x_th_2
       );
       [[maybe_unused]] const auto _x_th_4 = xa_be_a64_emit_load_off(
@@ -1045,15 +1069,19 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   [[maybe_unused]] const auto _x_th_12 = xa_be_a64_emit(al_list(al_sym("lbl"), lzer), _x_th_11);
   [[maybe_unused]] const auto _x_th_13 = xa_be_a64_emit_add_off(int64_t{2}, int64_t{28}, int64_t{8704}, int64_t{17}, _x_th_12);
   [[maybe_unused]] const auto _x_th_14 = xa_be_a64_emit(al_list(al_sym("lbl"), lpush), _x_th_13);
-  [[maybe_unused]] const auto _x_th_15 = xa_be_a64_emit(al_list(al_sym("str-x"), int64_t{1}, int64_t{2}, int64_t{0}), _x_th_14);
-  [[maybe_unused]] const auto _x_th_16 = xa_be_a64_emit(al_list(al_sym("str-x"), int64_t{29}, int64_t{2}, int64_t{8}), _x_th_15);
-  [[maybe_unused]] const auto _x_th_17 = xa_be_a64_emit(al_list(al_sym("mov-rr"), int64_t{0}, int64_t{31}), _x_th_16);
-  [[maybe_unused]] const auto _x_th_18 = xa_be_a64_emit(al_list(al_sym("str-x"), int64_t{0}, int64_t{2}, int64_t{16}), _x_th_17);
-  [[maybe_unused]] const auto _x_th_19 = xa_be_a64_emit(al_list(al_sym("adr-lbl"), int64_t{0}, hlbl), _x_th_18);
-  [[maybe_unused]] const auto _x_th_20 = xa_be_a64_emit(al_list(al_sym("str-x"), int64_t{0}, int64_t{2}, int64_t{24}), _x_th_19);
+  [[maybe_unused]] const auto _x_th_15 = xa_be_a64_emit(
+    al_list(al_sym("stp-off"), int64_t{1}, int64_t{29}, int64_t{2}, int64_t{0}),
+    _x_th_14
+  );
+  [[maybe_unused]] const auto _x_th_16 = xa_be_a64_emit(al_list(al_sym("mov-rr"), int64_t{0}, int64_t{31}), _x_th_15);
+  [[maybe_unused]] const auto _x_th_17 = xa_be_a64_emit(al_list(al_sym("adr-lbl"), int64_t{16}, hlbl), _x_th_16);
+  [[maybe_unused]] const auto _x_th_18 = xa_be_a64_emit(
+    al_list(al_sym("stp-off"), int64_t{0}, int64_t{16}, int64_t{2}, int64_t{2}),
+    _x_th_17
+  );
   return xa_be_a64_emit(
     al_list(al_sym("str-x"), int64_t{2}, int64_t{28}, int64_t{208}),
-    _x_th_20
+    _x_th_18
   );
 }
 
@@ -3615,6 +3643,17 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads).
+[[nodiscard]] AlVal xa_be_a64_emit_select_fcsel(auto dx, auto cc, auto op_t, auto op_f, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
+  const auto tx = al_if(al_eq(xa_air_v_op_tag(op_t), al_sym("var")), [&]() { return xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_t), loc_map, vmap, fr)); }, [&]() { return int64_t{-1}; });
+  const auto fx = al_if(al_eq(xa_air_v_op_tag(op_f), al_sym("var")), [&]() { return xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_f), loc_map, vmap, fr)); }, [&]() { return int64_t{-1}; });
+  const auto rt = al_if((tx >= int64_t{0}), [&]() { return tx; }, [&]() { return int64_t{30}; });
+  const auto rf = al_if((fx >= int64_t{0}), [&]() { return fx; }, [&]() { return int64_t{31}; });
+  const auto st1 = al_if((tx >= int64_t{0}), [&]() { return st; }, [&]() { return xa_be_a64_load_op_fpr(op_t, int64_t{30}, loc_map, vmap, fr, data_map, st); });
+  const auto st2 = al_if((fx >= int64_t{0}), [&]() { return st1; }, [&]() { return xa_be_a64_load_op_fpr(op_f, int64_t{31}, loc_map, vmap, fr, data_map, st1); });
+  return xa_be_a64_emit(al_list(al_sym("fcsel-d"), dx, rt, rf, cc), st2);
+}
+
 /// Main per-instruction lowering dispatcher
 /// Classify a `l.select` arm (`gpr`, `zero` for XZR, `dmem`, `mem`, or `imm`) to choose branchless `csel` vs branch.
 [[nodiscard]] AlVal xa_be_a64_sel_arm_kind(auto op, auto loc_map, auto vmap, auto fr) {
@@ -4255,6 +4294,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           const auto op_t = al_nth(int64_t{1}, args);
           const auto op_f = al_nth(int64_t{2}, args);
           const auto dg = xa_be_a64_op_gpr_id(d0_xloc);
+          const auto dx = xa_be_a64_op_fpr_id(d0_xloc);
           const auto kt = al_if((dg >= int64_t{0}), [&]() { return xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr); }, [&]() { return nullptr; });
           const auto kf = al_if((dg >= int64_t{0}), [&]() { return xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr); }, [&]() { return nullptr; });
           if ((dg >= int64_t{0}) &&
@@ -4283,6 +4323,18 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
               data_map,
               st1
             );
+          } else if ((dx >= int64_t{0}) && al_equal(al_str(d0_ty), "f64")) {
+            const auto cg = al_if(al_eq(xa_air_v_op_tag(op_c), al_sym("var")), [&]() { return xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_c), loc_map, vmap, fr)); }, [&]() { return int64_t{-1}; });
+            const auto st1 = [&]() -> AlVal {
+              if (cg >= int64_t{0}) {
+                return xa_be_a64_emit(al_list(al_sym("cmp-i"), cg, int64_t{0}), st);
+              } else {
+                [[maybe_unused]] const auto _x_th_1 = st;
+                [[maybe_unused]] const auto _x_th_2 = xa_be_a64_load_op_gpr(op_c, int64_t{16}, loc_map, vmap, fr, nullptr, data_map, _x_th_1);
+                return xa_be_a64_emit(al_list(al_sym("cmp-i"), int64_t{16}, int64_t{0}), _x_th_2);
+              }
+            }();
+            return xa_be_a64_emit_select_fcsel(dx, "ne", op_t, op_f, loc_map, vmap, fr, data_map, st1);
           } else {
             const auto lf_r = xa_be_a64_new_lbl(".Lself_", st);
             const auto lf = al_head(lf_r);
