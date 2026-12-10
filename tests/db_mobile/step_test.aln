@@ -10,6 +10,9 @@
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
 (import db_mobile.engine :as en)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync :as sy)
+(import db_mobile.sync_persist :as sp)
 (import db_mobile.ffi_slot :as sl)
 (import db_mobile.step_codec :as sc)
 (import db_mobile.step_local :as loc)
@@ -731,7 +734,190 @@
          (chk "loc-srch-rej" (fx= (pr/msg-code (cdr r-sr)) (sc/STATUS-UNSUPPORTED-PROFILE)))
          (chk "loc-vec-rej" (fx= (pr/msg-code (cdr r-vc)) (sc/STATUS-UNSUPPORTED-PROFILE))))))
 
-;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..8.
+;; ---------------------------------------------------------------------------
+;; Group 9: Sync Persistence Hardening (S6 Manifest-Failed ADRG, HLC Restore, ADSM HLC Floor, Neg PT)
+;; ---------------------------------------------------------------------------
+
+;; Drive requester st-a (at pt-a) and responder st-b (at pt-b) until PassDone, persisting every SYNC-MERGE frame.
+(def- sync-loop-pt ((st-a core/CoreState) (log-a str) (st-b core/CoreState) (log-b str)
+                    (kind i64) (wire str) (pt-a i64) (pt-b i64) (rem i64))
+    -> (pair bool (pair (pair core/CoreState str) (pair core/CoreState str)))
+  (cond
+    ((fx= kind 2) (cons t (cons (cons st-a log-a) (cons st-b log-b))))
+    ((or (not (fx= kind 1)) (fx<= rem 0)) (cons nil (cons (cons st-a log-a) (cons st-b log-b))))
+    (t (let* ((rb (c-call st-b (pr/OP-SYNC-STEP)
+                          (pr/MvList (vec (pr/MvInt 0) (pr/MvStr "peer-a") (pr/MvBytes wire)
+                                        (pr/MvInt pt-b) (pr/MvInt 100) (pr/MvInt 67108864)))))
+              (rwire (list-bytes (cdr rb) 0))
+              (pb (persist-sync-stage (car rb) log-b (list-int (cdr rb) 3) (list-bytes (cdr rb) 4))))
+         (if (or (not (fx= (pr/msg-code (cdr rb)) (sc/STATUS-OK))) (equal rwire ""))
+           (cons nil (cons (cons st-a log-a) pb))
+           (let* ((ra (c-call st-a (pr/OP-SYNC-STEP)
+                              (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "peer-b") (pr/MvBytes rwire)
+                                            (pr/MvInt pt-a) (pr/MvInt 100) (pr/MvInt 67108864)))))
+                  (pa (persist-sync-stage (car ra) log-a (list-int (cdr ra) 3) (list-bytes (cdr ra) 4))))
+             (if (not (fx= (pr/msg-code (cdr ra)) (sc/STATUS-OK)))
+               (cons nil (cons pa pb))
+               (sync-loop-pt (car pa) (cdr pa) (car pb) (cdr pb)
+                             (list-int (cdr ra) 0) (list-bytes (cdr ra) 1) pt-a pt-b (fx- rem 1)))))))))
+
+;; Verify S6 manifest-failed does not mark pending ADRG obsolete, ADRG restore preserves exact HLC (empty & counter),
+;; OP-SYNC-STEP rejects negative pt-ms and records the raw ADSM pt-ms, and no duplicate obs on reopen ckpt2.
+(def- test-sync-persist-hardening () -> bool
+  (let* ((cra (c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                      (create-body 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 301 "saltH001" 11)))
+         (ga (c-call (car cra) (pr/OP-SYNC-CREATE-GROUP) (pr/MvList (vec (pr/MvInt 777) (pr/MvInt 67108864)))))
+         (pa (persist-sync-stage (car ga) (list-bytes (cdr cra) 1) (list-int (cdr ga) 1) (list-bytes (cdr ga) 2)))
+         (st-a (car pa))
+         ;; 1. S6: OP-MANIFEST-FAILED during synced checkpoint MUST return empty obsolete list (never delete pending ADRG!)
+         (ck-fail (c-call st-a (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 67108864)))))
+         (ck-w (c-call (car ck-fail) (pr/OP-WRITTEN) (pr/MvNull)))
+         (mfail (c-call (car ck-w) (pr/OP-MANIFEST-FAILED) (pr/MvList (vec (pr/MvInt 2)))))
+         (mfail-obs-n (list-sublen (cdr mfail) 0))
+         ;; 2. ADRG restore preserves exact HLC (ms=5000, counter=7) even when rows list is empty!
+         (rep0 (core/corestate-sync-rep st-a))
+         (h-want (rg/make-hlc 5000 7))
+         (h-pack (match (rg/hlc-pack h-want) ((res/Ok p) p) ((res/Err _) 0)))
+         (rcp-empty (sp/make-regckptpayload 2 777 h-pack nil))
+         (restored-hlc-ok
+           (if (null rep0)
+             nil
+             (let* ((r-empty (match (sy/sync-replica-new 301 (list (sy/synctable-mt (get (sy/syncreplica-tables rep0) 1)))
+                                                         nil nil 300000)
+                               ((res/Ok r) r)
+                               ((res/Err _) rep0))))
+               (match (sp/sync-restore-from-adrg r-empty rcp-empty t)
+                 ((res/Err _) nil)
+                 ((res/Ok r2)
+                  (and (fx= (rg/hlc-ms (sy/syncreplica-hlc r2)) 5000)
+                       (fx= (rg/hlc-counter (sy/syncreplica-hlc r2)) 7)))))))
+         ;; 3. OP-SYNC-STEP must reject negative pt-ms upfront with STATUS-BAD-REQUEST!
+         (neg-pt (c-call st-a (pr/OP-SYNC-STEP)
+                         (pr/MvList (vec (pr/MvInt 0) (pr/MvStr "peer-b") (pr/MvBytes "x")
+                                       (pr/MvInt -1) (pr/MvInt 10) (pr/MvInt 67108864)))))
+         ;; 4. Responder ADSM frame records the responder's own wall-clock pt-ms (replay re-runs the merge at the live pt).
+         (crb (c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                      (create-body 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 302 "saltH002" 12)))
+         (gb (c-call (car crb) (pr/OP-SYNC-JOIN) (pr/MvList (vec (pr/MvInt 777) (pr/MvInt 67108864)))))
+         (pb0 (persist-sync-stage (car gb) (list-bytes (cdr crb) 1) (list-int (cdr gb) 1) (list-bytes (cdr gb) 2)))
+         ;; Peer A writes at high pt=500000, Peer B responds at lower pt=400000 (within 300s skew): B's HLC advances to 500000!
+         (wa (c-call st-a (pr/OP-WRITE)
+                     (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 55 "hi-hlc" 1)))))
+                                   (pr/MvInt 67108864) (pr/MvInt 500000)))))
+         (pa2 (persist-sync-stage (car wa) (cdr pa) (list-int (cdr wa) 0) (list-bytes (cdr wa) 1)))
+         (sp0 (c-call (car pa2) (pr/OP-SYNC-PASS) (pr/MvList (vec (pr/MvStr "peer-b") (pr/MvInt 9100) (pr/MvInt 20)))))
+         (done-h (sync-loop-pt (car sp0) (cdr pa2) (car pb0) (cdr pb0)
+                               (list-int (cdr sp0) 0) (list-bytes (cdr sp0) 1) 500000 400000 20))
+         (raw-log-b (cdr (cdr (cdr done-h))))
+         (adsm-pt-ok
+           (if (not (car done-h))
+             nil
+             (match (lg/adml-scan raw-log-b 1 "saltH002" 1 0 0 -1 nil 16)
+               ((res/Err _) nil)
+               ((res/Ok sc0)
+                (let ((frs (lg/scan-frames sc0)))
+                  (if (fx< (len frs) 2)
+                    nil
+                    (match (sp/adsm-decode (lg/adml-frame-payload raw-log-b (car (reverse frs))))
+                      ((res/Err _) nil)
+                      ((res/Ok mf) (fx= (sp/syncmergeframe-pt-ms mf) 400000)))))))))
+         ;; 5. Second checkpoint after reopen must NOT duplicate active-reg-seg in obsolete-files!
+         (ck1 (c-call (car pa2) (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 67108864)))))
+         (ck1-w (c-call (car ck1) (pr/OP-WRITTEN) (pr/MvNull)))
+         (ck1-p (c-call (car ck1-w) (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt 2)))))
+         (man-ck1 (list-bytes (cdr ck1) 4))
+         (row-nm1 (list-str (cdr ck1) 0)) (row-b1 (list-bytes (cdr ck1) 1))
+         (reg-nm1 (list-str (cdr ck1) 5)) (reg-b1 (list-bytes (cdr ck1) 6))
+         (gen-a (list-bytes (cdr cra) 0))
+         (re0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+         (re1 (car (c-call re0 (pr/OP-OPEN-SELECT) (pr/MvList (vec (pr/MvBytes man-ck1) (pr/MvBytes ""))))))
+         (re2 (car (c-call re1 (pr/OP-OPEN-BEGIN)
+                           (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM))
+                                         (pr/MvInt 67108864) (pr/MvInt 1048576) (pr/MvInt 77))))))
+         (re3 (car (c-call re2 (pr/OP-INSPECT)
+                           (pr/MvList (vec (pr/MvList (vec (pr/MvStr "manifest.0") (pr/MvStr "genesis.adms")
+                                                       (pr/MvStr row-nm1) (pr/MvStr reg-nm1) (pr/MvStr "log-1.adml")))
+                                         (sc/mv-list-0) (pr/MvInt 64))))))
+         (re4 (car (c-call re3 (pr/OP-LOAD)
+                           (pr/MvList (vec (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes gen-a) (pr/MvBool nil))))))
+         (re5 (car (c-call re4 (pr/OP-LOAD)
+                           (pr/MvList (vec (pr/MvInt 0) (pr/MvStr row-nm1) (pr/MvBytes row-b1) (pr/MvBool nil))))))
+         (re6 (car (c-call re5 (pr/OP-LOAD)
+                           (pr/MvList (vec (pr/MvInt 0) (pr/MvStr reg-nm1) (pr/MvBytes reg-b1) (pr/MvBool nil))))))
+         (re7 (car (c-call re6 (pr/OP-LOAD)
+                           (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "log-1.adml") (pr/MvBytes (cdr pa2)) (pr/MvBool t))))))
+         (re8 (car (c-call re7 (pr/OP-OPEN-END) (pr/MvList (vec (pr/MvInt 2) (pr/MvBytes "saltH003"))))))
+         (re9 (car (c-call re8 (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt 3))))))
+         (ck2 (c-call re9 (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 2) (pr/MvInt 67108864)))))
+         (ck2-w (c-call (car ck2) (pr/OP-WRITTEN) (pr/MvNull)))
+         (ck2-p (c-call (car ck2-w) (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt 4)))))
+         (obs2-n (list-sublen (cdr ck2-p) 0)))
+    (and (chk "mfail-no-delete-adrg" (and (fx= (pr/msg-code (cdr mfail)) (sc/STATUS-OK)) (fx= mfail-obs-n 0)))
+         (chk "adrg-restore-exact-hlc" restored-hlc-ok)
+         (chk "sync-step-neg-pt-rej" (fx= (pr/msg-code (cdr neg-pt)) (sc/STATUS-BAD-REQUEST)))
+         (chk "adsm-merge-pt-raw" adsm-pt-ok)
+         (chk "reopen-ckpt2-no-dup-obs" (and (fx= (pr/msg-code (cdr ck2-p)) (sc/STATUS-OK)) (fx= obs2-n 2))))))
+
+;; ---------------------------------------------------------------------------
+;; Group 10: Replay Reproduces Live Quarantine (a quarantined remote stamp never advances the clock after reopen)
+;; ---------------------------------------------------------------------------
+
+;; Reopen a core-profile replica from manifest `man`, genesis `gen` and full log `log` and return its ready state.
+(def- reopen-core ((man str) (gen str) (log str) (salt str)) -> core/CoreState
+  (let* ((r0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+         (r1 (car (c-call r0 (pr/OP-OPEN-SELECT) (pr/MvList (vec (pr/MvBytes man) (pr/MvBytes ""))))))
+         (r2 (car (c-call r1 (pr/OP-OPEN-BEGIN)
+                          (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM))
+                                        (pr/MvInt 67108864) (pr/MvInt 1048576) (pr/MvInt 57))))))
+         (r3 (car (c-call r2 (pr/OP-INSPECT)
+                          (pr/MvList (vec (pr/MvList (vec (pr/MvStr "manifest.0") (pr/MvStr "genesis.adms")
+                                                      (pr/MvStr "log-1.adml")))
+                                        (sc/mv-list-0) (pr/MvInt 64))))))
+         (r4 (car (c-call r3 (pr/OP-LOAD)
+                          (pr/MvList (vec (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes gen) (pr/MvBool nil))))))
+         (r5 (car (c-call r4 (pr/OP-LOAD)
+                          (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "log-1.adml") (pr/MvBytes log) (pr/MvBool t))))))
+         (r6 (car (c-call r5 (pr/OP-OPEN-END) (pr/MvList (vec (pr/MvInt 2) (pr/MvBytes salt)))))))
+    (car (c-call r6 (pr/OP-MANIFEST-PUBLISHED) (pr/MvList (vec (pr/MvInt 2)))))))
+
+;; True when both replicas exist and carry the identical HLC `(ms, counter)`.
+(def- same-hlc-p ((a (? sy/SyncReplica)) (b (? sy/SyncReplica))) -> bool
+  (and (not (null a)) (not (null b))
+       (fx= (rg/hlc-ms (sy/syncreplica-hlc a)) (rg/hlc-ms (sy/syncreplica-hlc b)))
+       (fx= (rg/hlc-counter (sy/syncreplica-hlc a)) (rg/hlc-counter (sy/syncreplica-hlc b)))))
+
+;; B (wall clock 1,000,000,000) adopts A's stamp 1,050,000,000, then merges A's stamp 1,100,000,000, which exceeds
+;; B's pt + 86,400,000 skew and is quarantined: the reopened B must replay to the exact live clock (1,050,000,000, 1).
+(def- test-sync-merge-quarantine-replay () -> bool
+  (let* ((cra (c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                      (create-body 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 401 "saltQ001" 21)))
+         (crb (c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                      (create-body 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 402 "saltQ002" 22)))
+         (ga (c-call (car cra) (pr/OP-SYNC-CREATE-GROUP) (pr/MvList (vec (pr/MvInt 888) (pr/MvInt 67108864)))))
+         (pa0 (persist-sync-stage (car ga) (list-bytes (cdr cra) 1) (list-int (cdr ga) 1) (list-bytes (cdr ga) 2)))
+         (gb (c-call (car crb) (pr/OP-SYNC-JOIN) (pr/MvList (vec (pr/MvInt 888) (pr/MvInt 67108864)))))
+         (pb0 (persist-sync-stage (car gb) (list-bytes (cdr crb) 1) (list-int (cdr gb) 1) (list-bytes (cdr gb) 2)))
+         (w1 (c-call (car pa0) (pr/OP-WRITE)
+                     (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 1 "r1" 1)))))
+                                   (pr/MvInt 67108864) (pr/MvInt 1050000000)))))
+         (pa1 (persist-sync-stage (car w1) (cdr pa0) (list-int (cdr w1) 0) (list-bytes (cdr w1) 1)))
+         (s1 (c-call (car pa1) (pr/OP-SYNC-PASS) (pr/MvList (vec (pr/MvStr "peer-b") (pr/MvInt 9301) (pr/MvInt 20)))))
+         (d1 (sync-loop-pt (car s1) (cdr pa1) (car pb0) (cdr pb0)
+                           (list-int (cdr s1) 0) (list-bytes (cdr s1) 1) 1050000000 1000000000 20))
+         (w2 (c-call (car (car (cdr d1))) (pr/OP-WRITE)
+                     (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 2 "r2" 2)))))
+                                   (pr/MvInt 67108864) (pr/MvInt 1100000000)))))
+         (pa2 (persist-sync-stage (car w2) (cdr (car (cdr d1))) (list-int (cdr w2) 0) (list-bytes (cdr w2) 1)))
+         (s2 (c-call (car pa2) (pr/OP-SYNC-PASS) (pr/MvList (vec (pr/MvStr "peer-b") (pr/MvInt 9302) (pr/MvInt 20)))))
+         (d2 (sync-loop-pt (car s2) (cdr pa2) (car (cdr (cdr d1))) (cdr (cdr (cdr d1)))
+                           (list-int (cdr s2) 0) (list-bytes (cdr s2) 1) 1100000000 1000000000 20))
+         (live (core/corestate-sync-rep (car (cdr (cdr d2)))))
+         (re (reopen-core (list-bytes (cdr crb) 2) (list-bytes (cdr crb) 0) (cdr (cdr (cdr d2))) "saltQ003")))
+    (and (chk "q-passes-done" (and (car d1) (car d2)))
+         (chk "q-live-clock-not-advanced" (and (not (null live)) (fx= (rg/hlc-ms (sy/syncreplica-hlc live)) 1050000000)))
+         (chk "q-replay-equals-live" (same-hlc-p live (core/corestate-sync-rep re))))))
+
+;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..10.
 (def main () -> i64
   (cond
     ((not (test-ffi-slot)) 1)
@@ -742,4 +928,6 @@
     ((not (test-search-profile)) 6)
     ((not (test-full-profile)) 7)
     ((not (test-local-profile)) 8)
+    ((not (test-sync-persist-hardening)) 9)
+    ((not (test-sync-merge-quarantine-replay)) 10)
     (t 0)))
