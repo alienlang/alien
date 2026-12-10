@@ -451,7 +451,11 @@
       (check "Accept charset mismatch" (tc/assert-status (accept-request c "/accept" "text/html;charset=latin1") 406))
       (check "Accept Vary" (tc/assert-header (accept-request c "/accept" "text/*") "Vary" "Accept"))
       (check "JSON route format default" (tc/assert-header (response (tc/test-get c "/accept-json")) "Content-Type" json-type))
-      (check "JSON route still respects explicit refusal" (tc/assert-header (accept-request c "/accept-json" "application/json;q=0,text/html") "Content-Type" html-type)))))
+      (check "JSON route still respects explicit refusal" (tc/assert-header (accept-request c "/accept-json" "application/json;q=0,text/html") "Content-Type" html-type))
+      (check "JSON route respects higher HTML q-value"
+        (tc/assert-header (accept-request c "/accept-json" "text/html;q=1.0, application/json;q=0.1") "Content-Type" html-type))
+      (check "JSON route breaks equal tie toward JSON"
+        (tc/assert-header (accept-request c "/accept-json" "text/html;q=0.8, application/json;q=0.8") "Content-Type" json-type)))))
 
 (def- status ((reply tc/TestReply) (want i64)) -> bool (tc/assert-status (response reply) want))
 (def- signed-token () -> str

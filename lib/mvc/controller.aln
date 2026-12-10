@@ -124,7 +124,10 @@
     (let* ((accept (wt/req-headers-all (mvc/mvcctx-req ctx) "accept"))
            (html-q (if has-html (if (null accept) 1000 (best-lines accept "text/html" "text/*" (cons -1 0))) 0))
            (json-q (if has-json (if (null accept) 1000 (best-lines accept "application/json" "application/*" (cons -1 0))) 0)))
-      (cond ((and (fx> json-q 0) (or (eq (mvc/routepolicy-default-format (mvc/mvcctx-policy ctx)) 'json) (fx> json-q html-q))) 'json)
+      (cond ((and (fx> json-q 0)
+                  (or (fx> json-q html-q)
+                      (and (fx= json-q html-q) (eq (mvc/routepolicy-default-format (mvc/mvcctx-policy ctx)) 'json))))
+             'json)
             ((fx> html-q 0) 'html)
             (t 'unacceptable))))
 

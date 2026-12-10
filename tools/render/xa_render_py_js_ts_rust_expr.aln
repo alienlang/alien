@@ -1208,7 +1208,9 @@
       (equal hn "import") (equal hn "export") (equal hn "setq") (equal hn "defvar")
       (equal hn "while") (equal hn "with-arena") (equal hn "catch-return")
       (equal hn "return-val") (equal hn "values") (equal hn "future")
-      (equal hn "map") (equal hn "->>") (xar-t18-binding-p (sym hn))))
+      (equal hn "map") (equal hn "->>") (equal hn "quasiquote") (equal hn "unquote")
+      (equal hn "unquote-splicing") (equal hn "defmacro") (equal hn "pack-dyn")
+      (xar-t18-binding-p (sym hn))))
 
 ;; Validate that a `->>` step is a callable symbol or proper call list whose head is not a disallowed
 ;; special form.
