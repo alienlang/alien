@@ -121,7 +121,8 @@
       0))
 
   ;; Consent permit active predicate: returns 1 iff permit-state == 1 (ACTIVE), consent-epoch is a
-  ;; valid positive 52-bit identifier matching live-consent-epoch, and now-ms <= lease-exp-ms.
+  ;; valid positive 52-bit identifier matching live-consent-epoch, both timestamps are valid 52-bit
+  ;; values, and either lease-exp-ms == 0 (boot-long lease) or 1 <= now-ms <= lease-exp-ms.
   (def os-media-sm-permit-active-p ((permit-state i64) (consent-epoch i64) (live-consent-epoch i64)
                                     (now-ms i64) (lease-exp-ms i64)) -> i64
     (if (and (fx= permit-state 1)
@@ -129,7 +130,8 @@
              (fx= consent-epoch live-consent-epoch)
              (fx= (os-media-sm-ts-ok now-ms) 1)
              (fx= (os-media-sm-ts-ok lease-exp-ms) 1)
-             (fx<= now-ms lease-exp-ms))
+             (or (fx= lease-exp-ms 0)
+                 (and (fx>= now-ms 1) (fx<= now-ms lease-exp-ms))))
       1
       0))
 
