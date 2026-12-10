@@ -148,7 +148,7 @@
     }
     _writeOpts(o, rawCeil) {
       const dv = this._dv(), base = this._ctl;
-      this._u8().fill(0, base, base + 48);
+      this._u8().fill(0, base, base + 56);
       const ceilNum = rawCeil !== undefined ? rawCeil : this._resolveCeiling(o);
       dv.setUint32(base + 0, 0, true);
       dv.setUint32(base + 4, (o && o.maxCtx) >>> 0, true);
@@ -170,11 +170,19 @@
         this._u8()[fp + fb.length] = 0;
         dv.setUint32(base + 44, fp, true);
       }
+      if (o && o.metalProfilePolicy !== undefined) {
+        if (typeof o.metalProfilePolicy !== 'number' || !Number.isInteger(o.metalProfilePolicy) ||
+            o.metalProfilePolicy < 0 || o.metalProfilePolicy > 0xFFFFFFFF) {
+          throw makeErr(ERR_ARG, 'invalid metalProfilePolicy');
+        }
+        dv.setUint32(base + 48, o.metalProfilePolicy >>> 0, true);
+      }
       return base;
     }
     initialExtent() { return Number(this.e.ampk_wasm_initial_extent()); }
     retainedBytes() { return Number(this.e.ampk_wasm_retained_bytes()); }
     memoryBytes() { return this.e.memory.buffer.byteLength; }
+    metalActiveProfile() { return this.e.ampk_metal_active_profile ? this.e.ampk_metal_active_profile(this._m) : 0; }
 
     budgetPrefix(prefixBytes, fileSize, opts) {
       if (prefixBytes.length !== PREFIX) throw makeErr(ERR_ARG, 'prefix must be 1152 bytes');
