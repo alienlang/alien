@@ -51,7 +51,7 @@
   (def DEFAULT-MAX-SKEW-MS () -> i64 86400000)
 
   ;; One staged transaction record retained per LSN until publication for live/sync/search/vector updates.
-  ;; drop-pks lists (tid . pk) pairs whose row incarnation ended (delete, upsert, sync-merge — NOT column update!).
+  ;; drop-pks lists (tid . pk) pairs whose row incarnation ended (delete, upsert, sync-merge; not column update).
   (struct (StagedWriteInfo r)
     (tids (list i64))
     (ops (list cd/WriteOp))
