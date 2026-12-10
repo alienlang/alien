@@ -8,257 +8,307 @@
 
 # Runtime Request R2: Pinned Read-Only Host Memory Byte Views (`ext-bytes`) and POSIX `mmap` Segment Backing (Design)
 
-- **Status**: draft v1, under design review.
+- **Status**: draft v2, under design review.
 - **Scope**: Runtime Request R2 from [`docs/ALIEN-DB-MOBILE-DESIGN.md`](ALIEN-DB-MOBILE-DESIGN.md) (section 6.13, gate G-R2 in section 15.2). Covers:
-  - the general-purpose `ext-bytes` runtime value and compiler lowering across x86-64, AArch64, and `wasm32` (`src/xa_air*.aln`, `src/xa_comp_*.aln`, `src/xa_be_*.aln`);
-  - the POSIX read-only `mmap` host mapping table in `ext/db_mobile/core/`;
-  - the backward-compatible `ADMS v2` 64 KiB block-CRC32C envelope extension for lazy segment verification in `lib/db_mobile/{segment,row_seg_view,search_seg}.aln`;
+  - the general-purpose `ext-bytes` runtime value and privileged runtime leaf lowering across x86-64, AArch64, and `wasm32` (`src/xa_air*.aln`, `src/xa_comp_*.aln`, `src/xa_be_*.aln`);
+  - the per-thread (TC-owned) host mapping table (`TC.ext_bytes_tab_ptr`) and POSIX read-only `mmap` adapter in `ext/db_mobile/core/`;
+  - zero-copy in-place `ADMS v1` CRC32C verification and `RowSegView` / `SearchSegView` wiring in `lib/db_mobile/{segment,recover,step_open,step_state,ffi_lib,ffi_serve_native,row_seg_view,search_seg}.aln` with **zero changes to `ADMN v1` or `ADMS v1` on-disk formats**;
   - Lean 4 proof obligations in [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean).
 - **Review gate**: follows [`docs/DESIGN-REVIEW.md`](DESIGN-REVIEW.md). No compiler, runtime, C11, or `lib/db_mobile/` implementation starts until unanimous three-way panel approval (or maintainer decision after escalation) lands on `main`.
 
 ## Contents
 
 1. [Summary, Goals, and Non-Goals](#1-summary-goals-and-non-goals)
-2. [Heap Representation, Type System, and Capabilities](#2-heap-representation-type-system-and-capabilities)
-3. [Ownership, Copying-GC Safety, and Revocation Contract](#3-ownership-copying-gc-safety-and-revocation-contract)
-4. [AIR, MIR, Backend Lowering, and GC Invariants](#4-air-mir-backend-lowering-and-gc-invariants)
+2. [Heap Representation, Type System, and Dedicated API](#2-heap-representation-type-system-and-dedicated-api)
+3. [Ownership, Per-Thread Table, GC Inventory, and Revocation Epoch](#3-ownership-per-thread-table-gc-inventory-and-revocation-epoch)
+4. [AIR, MIR, Runtime Leaf Lowering, and Target Parity](#4-air-mir-runtime-leaf-lowering-and-target-parity)
 5. [OS and POSIX `mmap` Safety Contract](#5-os-and-posix-mmap-safety-contract)
-6. [Lazy Per-Block CRC32C Verification (`ADMS v2`)](#6-lazy-per-block-crc32c-verification-adms-v2)
+6. [Zero-Copy `ADMS v1` Recovery and Engine Boundary](#6-zero-copy-adms-v1-recovery-and-engine-boundary)
 7. [Formal Verification Plan (Lean 4) and Safety Argument](#7-formal-verification-plan-lean-4-and-safety-argument)
-8. [Benchmark Methodology, Honest Expected Outcomes, and Wave Plan](#8-benchmark-methodology-honest-expected-outcomes-and-wave-plan)
+8. [Benchmark Methodology, Experimental Hypotheses, and Wave Plan](#8-benchmark-methodology-experimental-hypotheses-and-wave-plan)
 
 ---
 
 ## 1. Summary, Goals, and Non-Goals
 
-### 1.1 Motivation (Measured Live Baselines)
+### 1.1 Motivation and Existing Measurements
 
-AlienDB Mobile already reads immutable `ADRS v2` row segments ([`lib/db_mobile/row_seg_view.aln`](../lib/db_mobile/row_seg_view.aln)) and `ADMF v1` search segments ([`lib/db_mobile/search_seg.aln`](../lib/db_mobile/search_seg.aln)) in place without deserializing rows or posting lists into heap maps. However, because Alien's pure byte readers currently operate only on GC-managed heap `str` values and `ADMS v1` uses a single whole-file trailing CRC32C, opening a segment still copies the entire file into the managed GC heap and scans every byte eagerly.
+AlienDB Mobile reads immutable `ADRS v2` row segments ([`lib/db_mobile/row_seg_view.aln`](../lib/db_mobile/row_seg_view.aln)) and `ADMF v1` search segments ([`lib/db_mobile/search_seg.aln`](../lib/db_mobile/search_seg.aln)) without deserializing rows or posting lists into heap maps. Today, however, `adm_core.c` reads every required segment file into a heap buffer via `pread` and copies it into an Alien `str` across `OP-LOAD`, and `adms-decode` copies the payload again via `(sub raw 80 (- n 4))`. That forces every immutable segment byte into dirty anonymous GC heap memory (and up to 2x transient memory during copying GC).
 
-Live measurements on Linux x86-64 ([`bench/db_mobile/results.json`](../bench/db_mobile/results.json) and [`bench/db_mobile/results_w3w4.json`](../bench/db_mobile/results_w3w4.json)) show the exact cost:
+Existing Linux x86-64 benchmarks ([`bench/db_mobile/results.json`](../bench/db_mobile/results.json) and [`bench/db_mobile/results_w3w4.json`](../bench/db_mobile/results_w3w4.json)) record the current whole-process baselines, whose scopes differ from a pure file-backed reopen:
 
-- **100k-record peak memory (`VmHWM`)**:
-  - AlienDB Mobile: **245.8 MiB** (`251,736 KiB`)
-  - SQLite3 WAL + FTS5: **8.8 MiB** (`9,040 KiB`; reopen **4.0 MiB**, `4,052 KiB`)
-- **100k-record W5 open time (`ADMF` open-view)**:
-  - AlienDB Mobile: **14.50 ms** (full validation **4,085.99 ms**)
-  - SQLite3 WAL + FTS5: **1.39 ms** (`1.386 ms`)
-- **W3 durable OLTP reopen time (10k seed + 1k batch + single commits, `durability=full`)**:
-  - AlienDB Mobile: **24.32 ms** (`24.323 ms`, `VmHWM` **19.6 MiB**)
-  - SQLite3 WAL `full`: **0.39 ms** (`0.386 ms`, `VmHWM` **4.2 MiB**)
+- **100k-record `alien_dbm_bench.aln` whole-process peak (`VmHWM`)**:
+  - AlienDB Mobile: **245.8 MiB** (`251,736 KiB`), measured once at process exit after W1 in-memory bulk load of 100k docs, W2 queries, ADMF encoding, and the W3 in-memory HAMT microbench.
+  - SQLite3 WAL + FTS5: **8.8 MiB** (`9,040 KiB`) for build+query; **4.0 MiB** (`4,052 KiB`) for separate-process `sqlite_reopen` (`1.386 ms`).
+  - Note: Alien's recorded W5 `14.50 ms` times an in-process `search-seg-open-view` of an already-in-memory ADMF `str` plus one `pref12-top200` query, not a separate-process file-backed reopen.
+- **W3 durable OLTP reopen (`bench_w3_durable.c`, 10k seed + 1k batch + single commits, `durability=full`, warm page cache)**:
+  - AlienDB Mobile: **24.323 ms**, `VmHWM` **19.6 MiB** (`read` + `OP-LOAD` copy into GC heap + recovery).
+  - SQLite3 WAL `full` (`PRAGMA mmap_size = 0`): **0.386 ms**, `VmHWM` **4.2 MiB**.
+
+Section 8.1 defines a matched, isolated-process file-backed reopen and query benchmark so R2's actual memory and latency impact is measured apples-to-apples against SQLite3.
 
 ### 1.2 Summary of the Design
 
-Runtime Request R2 introduces `ext-bytes`, a first-class, immutable, read-only byte-view value:
+Runtime Request R2 introduces `ext-bytes`, a first-class, immutable, read-only byte-view value engineered to be **correct by construction**:
 
-- **Unified 48-byte heap descriptor (tag 5, header kind 64)**: holds one GC-traced backing slot (`nil` for native host-mapped views, or an immutable heap `str` for Wasm32, sealed `ADME v1`, and `mmap_enabled = false` fallback), a base address or sub-offset, an exact byte length, a mapping-table slot index, and a 48-bit monotonic generation token.
-- **No GC finalizers**: copying GC (`rt_gc_copy`) moves descriptors freely without ever touching host memory or running `munmap`. Host mappings live in a fixed-capacity, generation-checked, thread-confined runtime table (`rt_ext_bytes_tab`) and are unmapped only at an explicit host-side quiescent fence once `pin_count == 0`.
-- **100% pure reads under `--caps none`**: constructing a host-mapped `ext-bytes` requires `!ffi` (or the C host API); reading bytes, words, lengths, sub-slices, and CRC32C checksums is pure (`caps = 0`) and cannot forge pointers or bypass bounds checks.
-- **Zero-regression `str` fast paths**: `ext-bytes` is a distinct primitive type (`ext-bytes?`), so existing `str`-specialized inline lowering in [`src/xa_comp_word.aln`](../src/xa_comp_word.aln) stays untouched. Dedicated `ext-bytes-*` builtins lower inline on x86-64, AArch64, and `wasm32`, while polymorphic `bytes-*-at`, `len`, and `crc32c-str` also accept `ext-bytes` via their slow-path dispatch.
-- **Lazy 64 KiB block-CRC32C (`ADMS v2`)**: appends a compact per-64 KiB block-CRC table and footer CRC32C to the `ADMS` envelope (keeping `ADMS v1` 100% readable). Open verifies only `< 8 KiB` (80-byte header + block-CRC table + footer CRC), while every 64 KiB block is CRC32C-verified once on first touch before any byte in that block is interpreted.
+- **Unified 48-byte heap descriptor (tag 5, header kind 64)**: holds one GC-traced backing slot (`nil` for native host-mapped views, or an immutable heap `str` for `wasm32`, sealed `ADME v1`, and non-mmap fallback), a base address or sub-offset, an exact byte length, a packed `(expected_gen << 12) | slot_idx` word, and a unique never-reused 64-bit `owner_id`.
+- **Per-thread (TC-owned) mapping table**: each Alien thread context (`TC`) owns its own private mapping table (`TC.ext_bytes_tab_ptr`, `TC.ext_bytes_tab_cap`, up to 4,096 slots) and a unique, never-reused 64-bit `TC.owner_id`. Every host-mapped read checks `desc.owner_id == TC.owner_id` FIRST before touching any table memory. Consequence: zero cross-thread reads of table memory, zero locks or atomics on reads, zero AArch64 acquire/release publication hazards, and zero cross-thread tag collisions.
+- **Revocation Epoch Invariant (`TC.ffi_depth == 0`)**: `alien_ext_bytes_revoke`, `alien_ext_bytes_force_revoke_tag`, and `alien_ext_bytes_force_revoke_thread` run ONLY on the owning thread when `TC.ffi_depth == 0` (zero active Alien frames on `tc`) and invoke `unmap_cb` strictly between `REVOKED` and `FREE` with generation incremented. No Alien read can ever overlap `munmap` or see a mid-frame revocation.
+- **Dedicated non-polymorphic API + audited privileged runtime leaves**: `ext-bytes` has its own dedicated pure (`--caps none`) API (`ext-bytes-p`, `ext-bytes-from-str`, `ext-bytes-len`, `ext-bytes-u8-at`, `ext-bytes-u16-at`, `ext-bytes-u32-at`, `ext-bytes-i64-at`, `ext-bytes-u64-at`, `ext-bytes-slice`, `ext-bytes-to-str`, `ext-bytes-crc32c`, `ext-bytes-eq`, `ext-bytes-eq-str-at`, `ext-bytes-cmp-str-range`). Existing polymorphic builtins (`len`, `byte`, `char-code-at`, `bytes-*-at`, `equal`, `rt_val_hash`) are **not** extended to accept `ext-bytes`. All `ext-bytes-*` ops lower to dedicated `nogc` privileged runtime leaves (`call.rt`), emitting zero privileged ops in user AIR and zero new AIR opcodes, with `0 B` Wasm32 bloat on programs that do not use `ext-bytes`.
+- **Unchanged `ADMN v1` and `ADMS v1` formats**: R2 keeps `ADMN v1` and `ADMS v1` 100% unchanged and preserves 100% of open-time whole-segment CRC32C verification and P5 global PK/offset monotonicity checks. `recover.aln` verifies each `ADMS v1` segment's CRC32C directly in place over the `mmap`'d `ext-bytes` using `ext-bytes-crc32c` (zero heap copy of segment bytes), and `adms-decode-ext` returns a zero-copy `ext-bytes-slice` payload view.
 
 ### 1.3 Goals
 
-- **G1 Memory safety without copying**: let `--caps none --strict-types` Alien code read immutable host-mapped segment files directly with zero heap copy of the backing bytes, zero use-after-unmap, and overflow-safe bounds checking.
-- **G2 Copying-GC soundness**: keep raw host pointers out of GC-scanned roots and out of live registers across safepoints (AIR rules R1-R4, P1 in [`docs/AIR.md`](AIR.md)).
-- **G3 Cross-target code sharing**: run 100% identical `RowSegView` and `SearchSegView` code across x86-64, AArch64 (Linux, Android, iOS, macOS), and `wasm32` (heap-backed fallback), with `-O1 == -O2 == GC64K` parity.
-- **G4 Sub-millisecond open and dramatic RSS reduction**: touch `< 64 KiB` on segment open via `ADMS v2` lazy block CRC32C, keeping cold pages clean and OS-reclaimable instead of dirty anonymous GC heap.
-- **G5 Bounded fd and VA budgets**: close each segment's file descriptor immediately after `mmap` (adding 0 open fds to the 23-fd budget of [`docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md`](ALIEN-DB-MOBILE-STORAGE-DESIGN.md) section 3.3) and bound total mapped virtual address space.
+- **G1 Memory safety without copying**: let `--caps none --strict-types` Alien code read immutable host-mapped `ADMS v1` segment files directly with zero heap copy of backing bytes, zero use-after-unmap, and overflow-safe bounds checking.
+- **G2 Copying-GC and verifier soundness**: keep raw host pointers out of GC-scanned roots and out of live registers across safepoints (AIR rules R1-R4, P1 in [`docs/AIR.md`](AIR.md)), update every GC/arena/remset/freeze/transfer/capture/sandbox/ACR scanner for kind `64`, and pass `xa-air-verify-mod` and `alien-ir-verify` with zero verifier weakenings.
+- **G3 Cross-target code sharing and zero Wasm32 bloat**: run identical `RowSegView` and `SearchSegView` code across x86-64, AArch64 (Linux, Android, iOS, macOS), and `wasm32` (heap-backed fallback), with `-O1 == -O2 == GC64K` parity and `0 B` stripped Wasm32 delta when `ext-bytes` is unused.
+- **G4 Eliminate segment heap copies and dirty anonymous RSS**: keep immutable `ADRS v2` and `ADMF v1` segment bytes in clean, OS-reclaimable file-backed mappings instead of dirty anonymous GC heap.
+- **G5 Bounded fd and VA budgets**: close each segment's file descriptor immediately after `mmap` (0 retained fds against the 23-fd budget of [`docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md`](ALIEN-DB-MOBILE-STORAGE-DESIGN.md) section 3.3) and bound total mapped virtual address space with deterministic fallback to bounded `pread`.
 
 ### 1.4 Non-Goals
 
-- **No writable `mmap`**: `ext-bytes` is strictly read-only (`PROT_READ | MAP_PRIVATE`). Writes stay on explicit `pwrite`/`fdatasync`/`F_FULLFSYNC` per [`docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md`](ALIEN-DB-MOBILE-STORAGE-DESIGN.md).
-- **No arbitrary pointer dereference from pure code**: `--caps none` code can only read an `ext-bytes` value supplied across the `!ffi` / host boundary (or wrapped from an existing immutable `str` via `ext-bytes-from-str`). It can never construct an `ext-bytes` from an integer address.
-- **No in-place reading of sealed `ADME v1` segments**: per [`docs/ALIEN-DB-MOBILE-DESIGN.md`](ALIEN-DB-MOBILE-DESIGN.md) section 10, encrypted segments decrypt 64 KiB chunks into heap buffers and wrap them as heap-backed `ext-bytes` (never mapped plaintext on disk).
-- **No `SIGBUS` catching via `sigsetjmp`/`longjmp`**: POSIX `mmap` cannot safely catch asynchronous `SIGBUS` across arbitrary Alien/C frames; external truncation outside the database's `flock` is an explicit documented OS fault boundary (section 5.3).
-- **No cross-thread sharing of host-mapped `ext-bytes`**: host-mapped views are strictly thread-confined to their registering OS thread (matching R1 `ffi-handle-*` in [`src/xa_air_rt_pal_lib.aln`](../src/xa_air_rt_pal_lib.aln)).
-- **No replacement of `fd-mmap-ro`**: the existing Linux `!fs` handle API in [`src/xa_air_rt_w1_uring.aln`](../src/xa_air_rt_w1_uring.aln) (`rt_mmap_tab`, `rt_b_fd_mmap_ro`) remains unchanged for standalone CLI/system scripts.
+- **No `ADMS v2` or lazy partial-CRC open in R2**: R2 keeps `ADMN v1` and `ADMS v1` unchanged and preserves full open-time segment CRC32C and P5 structural validation. If future >50 MiB workloads require sub-millisecond lazy chunked CRC open, that belongs in a separate future `ADMN v2` / `ADMS v2` format design addendum with its own explicit integrity contract.
+- **No writable `mmap`**: `ext-bytes` is strictly read-only (`PROT_READ | MAP_PRIVATE`). Writes stay on explicit `pwrite`/`fdatasync`/`F_FULLFSYNC`.
+- **No arbitrary pointer dereference from pure code**: `--caps none` code can only read an `ext-bytes` supplied across the `!ffi` / host boundary or wrapped from an immutable `str` via `ext-bytes-from-str`.
+- **No in-place reading of sealed `ADME v1` segments**: encrypted segments stay strictly on the existing chunk-decrypted heap path in [`lib/db_mobile/seal.aln`](../lib/db_mobile/seal.aln) (`ext-bytes-from-str`).
+- **No `SIGBUS` catching via `sigsetjmp`/`longjmp`**: external uncoordinated truncation or in-place file modification bypassing advisory `flock` is an explicit OS fault boundary (section 5.3).
+- **No cross-thread sharing of host-mapped `ext-bytes`**: host-mapped views are strictly confined to their registering OS thread's `TC.owner_id`.
+- **No replacement of `fd-mmap-ro`**: the existing Linux `!fs` handle API in [`src/xa_air_rt_w1_uring.aln`](../src/xa_air_rt_w1_uring.aln) (`rt_mmap_tab`) remains unchanged.
 
 ---
 
-## 2. Heap Representation, Type System, and Capabilities
+## 2. Heap Representation, Type System, and Dedicated API
 
 ### 2.1 Exact Heap Object Layout
 
-In [`src/xa_air.aln`](../src/xa_air.aln) (`xa-air-kind-info-lo` and `xa-air-kind-info-hi`) and [`docs/AIR.md`](AIR.md) Appendix A, heap header kinds are multiples of 8 in `8..248`. Kind **`64`** is currently unused across all compiler, GC, and runtime modules (verified by grep over `src/xa_air*.aln`).
+In [`src/xa_air.aln`](../src/xa_air.aln) (`xa-air-kind-info-lo`, line 643) and [`docs/AIR.md`](AIR.md) Appendix A, heap header kinds are multiples of 8 in `8..248`. Kind **`64`** is unassigned across all compiler, GC, and runtime modules.
 
 An `ext-bytes` value is a **48-byte (6-word), immutable, tag-5 boxed heap object** of header kind **`64`**:
 
 - **Tagged `val` representation**: `obj_addr | 5` (tag 5 = boxed other).
-- **Word +0 (offset `-5` from tagged `val`)**: `header = (48 << 8) | 64` (`0x3040`; total size 48 bytes, kind 64, flags 0; bit 0 reserved for GC forwarding, bit 2 never set).
-- **Word +8 (offset `+3` from tagged `val`, GC-traced)**: `backing_val` (`val`):
-  - `nil` (immediate `7`) for a native host-mapped view (`slot_idx >= 0`);
-  - an immutable heap `str` (tag 2) for a heap-backed view (`slot_idx == -1`), used on `wasm32`, on native `mmap_enabled = false` fallback, for decrypted `ADME v1` chunks, and for pure `--caps none` unit tests.
-- **Word +16 (offset `+11` from tagged `val`, untraced `i64`)**: `base_or_off`:
+- **Word +0 (tagged offset `-5`)**: `header = (48 << 8) | 64` (`0x3040`; total size 48 bytes, kind 64, flags 0; bit 0 reserved for GC forwarding).
+- **Word +8 (tagged offset `+3`, GC-traced `val`)**: `backing_val`:
+  - `nil` (immediate `7`) for a native host-mapped view;
+  - an immutable heap `str` (tag 2) for a heap-backed view (used on `wasm32`, on native `mmap_enabled = false` or VA-cap fallback, for decrypted `ADME v1` segments, and for pure `--caps none` unit tests).
+- **Word +16 (tagged offset `+11`, untraced `i64`)**: `base_or_off`:
   - when `backing_val == nil`: raw host virtual address of byte 0 of this view (`slot.base_ptr + sub_off`);
   - when `backing_val != nil`: byte offset `sub_off >= 0` into `backing_val`'s payload.
-- **Word +24 (offset `+19` from tagged `val`, untraced `i64`)**: `byte_len`:
-  - exact byte length of this view, with invariant `0 <= byte_len <= EXT_BYTES_MAX_LEN` (`2^30 = 1,073,741,824` bytes on 64-bit native; `<= backing_val.len - sub_off` when heap-backed; `<= slot.map_len - sub_off` when host-mapped).
-- **Word +32 (offset `+27` from tagged `val`, untraced `i64`)**: `slot_idx`:
-  - `-1` when heap-backed;
-  - `0 .. EXT_BYTES_MAX_SLOTS - 1` (`EXT_BYTES_MAX_SLOTS = 512`) when host-mapped.
-- **Word +40 (offset `+35` from tagged `val`, untraced `i64`)**: `expected_gen`:
+- **Word +24 (tagged offset `+19`, untraced `i64`)**: `byte_len`:
+  - exact byte length of this view, with invariant `0 <= byte_len <= EXT_BYTES_MAX_LEN` (`2^30 = 1,073,741,824` bytes; `<= backing_val.len - sub_off` when heap-backed; `<= slot.map_len - sub_off` when host-mapped).
+- **Word +32 (tagged offset `+27`, untraced `i64`)**: `slot_and_gen`:
+  - `0` when heap-backed (`backing_val != nil`);
+  - `(expected_gen << 12) | slot_idx` when host-mapped (`backing_val == nil`), where `slot_idx` is in `0 .. 4095` (12 bits) and `expected_gen` is a nonzero 48-bit monotonic generation in `1 .. 2^48 - 1`. Because `12 + 48 = 60` bits, the canonical token `(gen << 12) | slot_idx` is always a positive 61-bit signed Alien fixnum (`1 .. 2^60 - 1`) with zero BigInt promotion.
+- **Word +40 (tagged offset `+35`, untraced `i64`)**: `owner_id`:
   - `0` when heap-backed;
-  - nonzero 48-bit monotonic generation token (`1 .. 2^48 - 1`) copied from `rt_ext_bytes_tab[slot_idx]` at view creation.
+  - nonzero unique 64-bit `TC.owner_id` of the registering thread when host-mapped.
 
-Why this single 48-byte layout works identically across all 10 targets:
+Kind `64` has **exactly one traced `val` slot at `+8`**, identical in shape to `symbol` (24), `cell` (40), `raw-f64-struct` (120), `raw-i64-struct` (152), `future` (176), and `slice` (200). Section 3.4 enumerates every single runtime scanner that must register kind `64`.
 
-- **One GC scan rule**: kind `64` has **exactly one traced `val` field at `+8`**, identical to `symbol` (24), `cell` (40), `raw-f64-struct` (120), `raw-i64-struct` (152), `future` (176), and `slice` (200). Adding kind `64` to [`src/xa_air_rt_core.aln`](../src/xa_air_rt_core.aln) (`rt_gc_scan_obj`) and [`src/xa_air_rt_w1_sys_gc.aln`](../src/xa_air_rt_w1_sys_gc.aln) (`rt_w1s_gc_scan_obj_2gen`, `rt_w1s_gc_scan_obj_minor`) is a 1-bit update to the single-traced-slot bitmask (`38305832 | (1 << 8) = 38306088`). When `backing_val == nil` (native host-mapped), `rt_gc_copy` skips immediate `7` in one branch.
-- **`with-arena` evacuation**: `rt_w1s_arena_evac_copy` copies the 48-byte descriptor and evacuates only `+8` (`backing_val`). For host-mapped views, `backing_val == nil` and `base_or_off` points outside the arena, so evacuation is exact and never dangles.
-- **Zero-copy sub-slicing**: `(ext-bytes-slice v off len)` allocates only a 48-byte descriptor sharing `backing_val`, `slot_idx`, and `expected_gen`, with `base_or_off = v.base_or_off + off` and `byte_len = len` after overflow-safe bounds verification. No backing bytes are copied.
-
-### 2.2 Type System, Predicates, and Value Semantics
+### 2.2 Type System, Generic Runtime Behavior, and `rt_tail_guard`
 
 - **Static type**: `ext-bytes` is a built-in primitive type in [`src/xa_comp_types.aln`](../src/xa_comp_types.aln) (disjoint from `str`, `slice`, and `u8-vec`), accepted by `--strict-types`.
-- **Runtime predicate**: `(ext-bytes? x) -> bool` (pure) returns `t` iff `(tag x == 5) && (kind x == 64)`. `(stringp x)` returns `nil` on `ext-bytes`, so every existing `str` assumption (inline payload at `+14`, trailing NUL byte) is preserved without change.
-- **`type-of` / formatting**: `rt_type_name` returns `"ext-bytes"`. `format-sexp` / `str` formats `#<ext-bytes len=N>` (never dumping raw file bytes).
-- **Equality and hashing**:
-  - `(eq a b)` tests descriptor pointer identity.
-  - `(equal a b)` returns `t` iff both are `ext-bytes` with identical `byte_len` and identical byte contents (after validating both views are live and thread-owned; traps if either is revoked; charges sandbox fuel when `sandbox == 2`). An `ext-bytes` is never `equal` to a `str`.
-  - `rt_val_hash` hashes `ext-bytes` by byte content (matching `equal` -> same hash), with the same liveness/ownership check and sandbox fuel charging.
+- **Runtime predicate**: `(ext-bytes-p x) -> bool` (pure) returns `t` iff `(tag x == 5) && (kind x == 64)`. `(stringp x)` returns `nil` on `ext-bytes`.
+- **No polymorphic extension of existing byte/string builtins**: `len`, `byte`, `char-code-at`, `sub`, `slice`, `bytes-u16-at`, `bytes-u32-at`, `bytes-i64-at`, `bytes-u64-at`, `bytes-f32-at`, `bytes-f64-at`, `bytes-crc32c`, and `crc32c-str` are **not** modified to accept `ext-bytes`. Existing `str` inline fast paths, Wasm32 diet routines, and `-O2` CSE allowlists remain 100% untouched.
+- **Generic runtime routines on kind `64`**:
+  - `(eq a b)`: descriptor pointer identity (zero dereference, never traps).
+  - `(equal a b)`: identity-only for `ext-bytes` (returns `t` iff `(eq a b)`, never dereferences `base_ptr`, never traps on revoked views, and adds zero branches to `rt_equal_slow` / `rt_w1d_eq_self_fast`). Byte-content equality uses dedicated `(ext-bytes-eq a b)`.
+  - **HAMT map keys (`rt_val_hash`)**: `ext-bytes` is **disallowed as a HAMT map key**. `rt_val_hash` traps cleanly with `ext-bytes: not-hashable` on kind `64`, so a revocable view can never be stored as a map key and can never trap during unrelated map lookups or rehashes.
+  - `rt_type_name`: returns `"ext-bytes"`.
+  - `rt_print` / `format-sexp` / `str`: formats `#<ext-bytes len=N>` using only `desc.byte_len` (zero dereference of `base_ptr`, never traps on revoked views).
+  - `rt_tail_guard` ([`src/xa_air_rt_link.aln`](../src/xa_air_rt_link.aln) (`:2045-2267`), [`src/xa_be_a64_prog_a.aln`](../src/xa_be_a64_prog_a.aln) (`:1584-1672`), [`src/xa_be_wasm.aln`](../src/xa_be_wasm.aln) (`:429`)): adds return-guard support for `-> ext-bytes` (tag 5, kind 64) so guarded tail calls returning `ext-bytes` keep O(1) stack across x86-64, AArch64, and `wasm32`.
 
-### 2.3 Public API and Capability Contract
+### 2.3 Dedicated Pure API (`--caps none`) and Exact Check Order
 
-All **read, slice, copy, wrap-from-str, and checksum** operations are **100% pure** (`caps = 0`, valid under `--caps none --strict-types`):
+Every `ext-bytes-*` read, slice, conversion, comparison, and checksum operation is **pure** (`caps = 0`, valid under `--caps none --strict-types`) and enforces the **same deterministic check order**:
 
-- `(ext-bytes? x) -> bool`: runtime type predicate.
-- `(ext-bytes-from-str (s str)) -> ext-bytes`: wraps an immutable heap `str` in a 48-byte heap-backed `ext-bytes` descriptor (`backing_val = s`, `base_or_off = 0`, `byte_len = (len s)`, `slot_idx = -1`, `expected_gen = 0`) in O(1) time with zero byte copy.
-- `(ext-bytes-len (v ext-bytes)) -> i64`: returns `byte_len` (note: does not dereference `base_ptr`; still checks liveness/ownership on host-mapped views so revoked views never silently report lengths).
+1. **Type check**: verify `ext-bytes` operand (tag 5, kind 64) and fixnum offset/length arguments (`rt_err_type` / `rt_err_not_num`).
+2. **Owner and liveness check FIRST** (when `backing_val == nil`):
+   - Check `desc.owner_id == TC.owner_id`. On mismatch: trap `ext-bytes: wrong-thread` **without reading any table memory**.
+   - Unpack `slot_idx = slot_and_gen & 4095`, `expected_gen = slot_and_gen >> 12`. Check `TC.ext_bytes_tab_ptr != 0 && slot_idx < TC.ext_bytes_tab_cap` and `slot.state_gen == ((expected_gen << 8) | 1)`. On mismatch: trap `ext-bytes: revoked`.
+3. **Overflow-safe bounds check SECOND** (section 4.2): negative offsets/lengths are always rejected (`rt_prim_oob`; never rebased like `byte`/`char-code-at`).
+4. **Sandbox fuel charge** (for variable-length operations when `sandbox == 2`): charge proportional to byte length (per 4 KiB chunk) before scanning/copying.
+5. **Memory access / return**.
+
+Exact pure signatures:
+
+- `(ext-bytes-p x) -> bool`: runtime type predicate.
+- `(ext-bytes-from-str (s str)) -> ext-bytes`: O(1) zero-copy heap-backed wrapper (`backing_val = s`, `base_or_off = 0`, `byte_len = (len s)`, `slot_and_gen = 0`, `owner_id = 0`). Traps `ext-bytes: length-exceeds-max` if `(len s) > EXT_BYTES_MAX_LEN` (`2^30`).
+- `(ext-bytes-len (v ext-bytes)) -> i64`: checks owner and liveness first, then returns `byte_len`.
 - `(ext-bytes-u8-at (v ext-bytes) (off i64)) -> i64`: unsigned byte `[0..255]`.
 - `(ext-bytes-u16-at (v ext-bytes) (off i64)) -> i64`: little-endian unsigned 16-bit integer.
 - `(ext-bytes-u32-at (v ext-bytes) (off i64)) -> i64`: little-endian unsigned 32-bit integer.
-- `(ext-bytes-i64-at (v ext-bytes) (off i64)) -> int`: little-endian signed 64-bit integer (fixnum if in signed 61-bit range, else BigInt, matching `bytes-i64-at`).
+- `(ext-bytes-i64-at (v ext-bytes) (off i64)) -> int`: little-endian signed 64-bit integer (fixnum if in signed 61-bit range `[-2^60, 2^60 - 1]`, else BigInt, matching `bytes-i64-at` in [`src/xa_air_rt_w1_data_bytes.aln`](../src/xa_air_rt_w1_data_bytes.aln) (`:129-168`)).
 - `(ext-bytes-u64-at (v ext-bytes) (off i64)) -> int`: little-endian unsigned 64-bit integer (fixnum if `< 2^60`, else BigInt, matching `bytes-u64-at`).
-- `(ext-bytes-f32-at (v ext-bytes) (off i64)) -> f64`, `(ext-bytes-f64-at (v ext-bytes) (off i64)) -> f64`: little-endian IEEE-754 float loads (matching `bytes-f32-at` / `bytes-f64-at`).
-- `(ext-bytes-slice (v ext-bytes) (off i64) (n i64)) -> ext-bytes`: zero-copy sub-view; traps with `bounds` unless `0 <= off`, `0 <= n`, `n <= v.byte_len`, and `off <= v.byte_len - n`. For host-mapped views, checks liveness/ownership first.
-- `(ext-bytes-copy-str (v ext-bytes) (off i64) (n i64)) -> str`: copies `n` bytes into a fresh immutable heap `str` (used only when materializing a returned column value or schema header); bounds-checked and liveness-checked before allocation.
-- `(ext-bytes-crc32c (seed i64) (v ext-bytes) (off i64) (n i64)) -> i64`: hardware-accelerated Castagnoli CRC32C (`rt_crc32c_raw`, SSE4.2 / ARMv8 CRC32 / slicing-by-8 fallback) over `[off, off + n)` without copying bytes.
-- `(ext-bytes-eq-at (v ext-bytes) (off i64) (s str)) -> bool`: compares `v[off .. off + (len s))` against `s` in place without allocation (used for magic/prefix checks in `RowSegView` and `SearchSegView`).
-- `(ext-bytes-cmp-range (v ext-bytes) (off i64) (n i64) (key str)) -> i64`: lexicographic byte comparison returning `-1`, `0`, or `1` without allocation (used for binary-searching front-coded term dictionaries in `SearchSegView`).
-- **Polymorphic compatibility**: existing `len`, `char-code-at`/`byte`, `bytes-u16-at`, `bytes-u32-at`, `bytes-i64-at`, `bytes-u64-at`, `bytes-f32-at`, `bytes-f64-at`, `crc32c-str`, and `bytes-crc32c` ALSO accept `ext-bytes` in their runtime fallback routines (when static/AIR-H facts do not prove `(kind string)`), trapping with the exact same error kinds on out-of-bounds or revoked views.
+- `(ext-bytes-slice (v ext-bytes) (off i64) (n i64)) -> ext-bytes`: zero-copy 48-byte sub-view sharing `backing_val`, `slot_and_gen`, and `owner_id`, with `base_or_off = v.base_or_off + off` and `byte_len = n` (valid for full-length `[0, byte_len)` and empty-at-end `[byte_len, 0)`).
+- `(ext-bytes-to-str (v ext-bytes) (off i64) (n i64)) -> str`: allocates an immutable `str` of length `n` and copies `n` bytes (used only to materialize returned column values or schema headers).
+- `(ext-bytes-crc32c (seed i64) (v ext-bytes) (off i64) (n i64)) -> i64`: Castagnoli CRC32C over `[off, off + n)` calling the existing `rt_crc32c_raw` leaf in [`src/xa_air_rt_w1_fd.aln`](../src/xa_air_rt_w1_fd.aln) (`:355-387`) (SSE4.2 hardware leaf `rt_crc32c_hw` on x86-64 when `rt_has_sse42 == 1`, portable slicing-by-4 `rt_crc32c_sw` fallback on AArch64 and non-SSE4.2 x86-64; charges sandbox fuel per 4 KiB chunk when `sandbox == 2`).
+- `(ext-bytes-eq (a ext-bytes) (b ext-bytes)) -> bool`: checks owner and liveness on **both** `a` and `b` first (even when `(eq a b)`), then compares `byte_len` and byte contents (with sandbox fuel charging when `sandbox == 2`).
+- `(ext-bytes-eq-str-at (v ext-bytes) (off i64) (s str)) -> bool`: zero-allocation equality of `v[off .. off + (len s))` against `s` (returns `nil` if `off < 0` or `(len s) > byte_len - off` after owner/liveness check).
+- `(ext-bytes-cmp-str-range (v ext-bytes) (off i64) (n i64) (key str)) -> i64`: zero-allocation lexicographic byte comparison of `v[off .. off + n)` against `key`, returning `-1`, `0`, or `1` (used by `SearchSegView` term-dictionary binary search).
 
-Host-mapped view construction and lifecycle management require **`!ffi`** (and are rejected in Tier-2 `sandbox == 2`, ACR green actors, and `par-pool` workers, matching R1 `ffi-handle-*`):
+### 2.4 Host `!ffi` Construction and C ABI
 
-- `(ffi-ext-bytes-wrap (slot-tok i64)) -> ext-bytes !ffi`: validates a host-registered mapping token `slot_tok = (gen << 10) | slot_idx` (checked against `rt_ext_bytes_tab[slot_idx]` for `LIVE` state, matching `gen`, and `owner_tid == current_tc`), and allocates a 48-byte host-mapped `ext-bytes` descriptor. Never accepts a raw pointer from Alien code.
-- **Host C ABI** (exported by `--lib` native objects, declared in the generated C header):
-  - `int64_t alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t flags)`: called on the owning DB thread after `mmap`; validates `base != NULL`, `len > 0 && len <= EXT_BYTES_MAX_LEN`, `(uintptr_t)base + len` does not wrap, and `current_tc` is an attached non-worker library thread; allocates a free slot in `rt_ext_bytes_tab`, sets `owner_tid = current_tc`, `owner_tag`, `pin_count = 1`, `state_gen = (gen << 8) | 1`, and returns `slot_tok > 0` (or negative error code).
-  - `int32_t alien_ext_bytes_pin(int64_t slot_tok)`: increments `pin_count` on the owning thread (fails if not `LIVE` or wrong thread).
-  - `int32_t alien_ext_bytes_unpin(int64_t slot_tok)`: decrements `pin_count` on the owning thread (fails if `pin_count == 0` or wrong thread).
-  - `int32_t alien_ext_bytes_revoke(int64_t slot_tok, void **out_base, size_t *out_len)`: called on the owning thread; requires `pin_count == 0` (returns `ADM_EXT_ERR_PINNED` otherwise), atomically transitions `state_gen` to `REVOKED` (`(gen << 8) | 2`) with `store.rel`, returns `base`/`len` so the caller performs `munmap(base, len)`, then increments `gen` (retiring the slot permanently if `gen == 2^48 - 1`) and clears `state` to `FREE` (`0`).
-  - `int32_t alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, void (*unmap_cb)(void *, size_t))`: trap/close cleanup helper called on the owning DB thread strictly **after** the retiring database's R1 handle is freed (`ffi-handle-free`), revoking and unmapping every slot tagged with `owner_tag` regardless of leftover `pin_count` so a trapped database never leaks mappings.
+Host-mapped view construction requires **`!ffi`** (rejected in Tier-2 `sandbox == 2`, `par-pool` workers where `non-main == 2`, and ACR green actors where `TC+122888 != 0`, matching `rt_ffi_handle_new` in [`src/xa_air_rt_pal_lib.aln`](../src/xa_air_rt_pal_lib.aln) (`:1176-1209`)):
+
+- `(ffi-ext-bytes-wrap (slot-tok i64)) -> ext-bytes !ffi`:
+  - Validates `slot_tok > 0`, unpacks `slot_idx = slot_tok & 4095` and `gen = slot_tok >> 12`, verifies `gen in 1 .. 2^48 - 1`, `TC.ext_bytes_tab_ptr != 0`, `slot_idx < TC.ext_bytes_tab_cap`, and `slot.state_gen == ((gen << 8) | 1)` in **the calling thread's own `TC` table**.
+  - Allocates a 48-byte host-mapped `ext-bytes` descriptor with `backing_val = nil`, `base_or_off = slot.base_ptr`, `byte_len = slot.map_len`, `slot_and_gen = slot_tok`, `owner_id = TC.owner_id`.
+  - **Compile-time error on `wasm32`**: `(ffi-ext-bytes-wrap ...)` is rejected during compilation when targeting `wasm32`.
+- **Host C ABI** (exported by `--lib` native objects; all routines are `(attrs noguard no-tc)` and obtain `tc = pthread_getspecific(rt_lib_tc_key)` on host `gs:`/`x28`, matching `rt_lib_thread_detach` in [`src/xa_air_rt_pal_lib.aln`](../src/xa_air_rt_pal_lib.aln) (`:544-575`)):
+  - `int64_t alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, void (*unmap_cb)(void *, size_t), uint32_t flags)`:
+    - Operates ONLY on `tc`'s own table. Rejects `tc == 0`, `non-main == 2`, `TC+122888 != 0`, `base == NULL`, `len == 0`, `len > EXT_BYTES_MAX_LEN`, `(uintptr_t)base + len < (uintptr_t)base` (address-wrap check), or unknown `flags != 0`.
+    - Lazily allocates `tc->ext_bytes_tab_ptr` (initial 64 slots = 4 KiB via `rt_pal_mmap_anon_raw`, doubling up to `EXT_BYTES_THREAD_MAX_SLOTS = 4096` slots = 256 KiB; new slots initialize with `gen = 1, state = FREE`).
+    - Claims a `FREE` slot, sets `base_ptr`, `map_len`, `pin_count = 1`, `owner_tag`, `unmap_cb`, `state_gen = (gen << 8) | 1`, increments `TC.ext_bytes_live_cnt`, and returns canonical `slot_tok = (gen << 12) | slot_idx > 0` (or negative error code `ADM_EXT_ERR_*`).
+  - `int32_t alien_ext_bytes_pin(int64_t slot_tok)` / `int32_t alien_ext_bytes_unpin(int64_t slot_tok)`:
+    - Validate canonical `slot_tok` against `tc`'s own table (`slot_idx < cap`, `state_gen == (gen << 8) | 1`). Checked `pin_count` arithmetic rejects overflow at `UINT64_MAX` and underflow at `0`.
+  - `int32_t alien_ext_bytes_revoke(int64_t slot_tok)`:
+    - **Revocation Epoch check**: rejects with `ADM_EXT_ERR_ACTIVE_FRAME` if `TC.ffi_depth != 0` (`load(TC+70040) != 0`).
+    - Validates canonical `slot_tok` in `tc`'s own table and requires `pin_count == 0` (returns `ADM_EXT_ERR_PINNED` otherwise).
+    - Transitions `state_gen` to `REVOKED` (`(gen << 8) | 2`), invokes `unmap_cb(base_ptr, map_len)` (or `rt_pal_munmap_raw(base_ptr, map_len)` if `unmap_cb == NULL`) strictly between `REVOKED` and `FREE`, increments `gen` (setting `state = RETIRED` (`3`) if `gen == 2^48 - 1`, else `state = FREE` (`0`)), clears `base_ptr`/`map_len`/`unmap_cb`, and decrements `TC.ext_bytes_live_cnt`.
+  - `int32_t alien_ext_bytes_force_revoke_tag(uint64_t owner_tag)`:
+    - Operates ONLY on `tc`'s own table; rejects with `ADM_EXT_ERR_ACTIVE_FRAME` if `TC.ffi_depth != 0`.
+    - Revokes and unmaps every `LIVE` slot in `tc`'s table matching `owner_tag` regardless of leftover `pin_count`, following the exact `LIVE -> REVOKED -> unmap_cb -> gen++ -> FREE/RETIRED` transition.
+  - `int32_t alien_ext_bytes_force_revoke_thread(void)`:
+    - Operates ONLY on `tc`'s own table; rejects with `ADM_EXT_ERR_ACTIVE_FRAME` if `TC.ffi_depth != 0`.
+    - Revokes and unmaps every `LIVE` slot in `tc`'s table regardless of `owner_tag` or `pin_count`.
 
 ---
 
-## 3. Ownership, Copying-GC Safety, and Revocation Contract
+## 3. Ownership, Per-Thread Table, GC Inventory, and Revocation Epoch
 
 ### 3.1 Why GC Finalizers Are Rejected
 
-Alien's garbage collector ([`src/xa_air_rt_core.aln`](../src/xa_air_rt_core.aln), [`src/xa_air_rt_w1_sys_gc.aln`](../src/xa_air_rt_w1_sys_gc.aln)) is a two-generation **copying** collector:
+Alien's garbage collector ([`src/xa_air_rt_core.aln`](../src/xa_air_rt_core.aln), [`src/xa_air_rt_w1_sys_gc.aln`](../src/xa_air_rt_w1_sys_gc.aln), [`src/xa_air_rt_w1_sys_gc_b.aln`](../src/xa_air_rt_w1_sys_gc_b.aln)) is a two-generation **copying** collector. Dead nursery objects are abandoned without visitation, and surviving objects are copied to to-space. Relying on GC timing to `munmap` segment mappings would retain virtual address space unpredictably and race with segment deletion (storage contract S6 in [`docs/ALIEN-DB-MOBILE-DESIGN.md`](ALIEN-DB-MOBILE-DESIGN.md) section 6.10). **GC never owns or unmaps host memory**; it only moves the 48-byte `ext-bytes` descriptor.
 
-- Dead nursery objects are abandoned without visitation; the collector never runs per-object destructors on dead young objects.
-- Surviving objects are copied (`memcpy`) to a new address with a forwarding pointer written over word `+0`.
-- Even major GC sweeps only weak symbols and explicit transfer-leaf tables; relying on GC timing to `munmap` 64 MiB segment mappings would retain dead virtual address space unpredictably and race with segment deletion (storage contract S6 in [`docs/ALIEN-DB-MOBILE-DESIGN.md`](ALIEN-DB-MOBILE-DESIGN.md) section 6.10).
+### 3.2 Per-Thread (TC-Owned) Mapping Table and Unique `TC.owner_id`
 
-Therefore, **GC never owns or unmaps host memory**. Copying GC only moves the 48-byte `ext-bytes` descriptor.
+Instead of a process-global table, each Alien thread context (`TC`, 128 KiB, allocated by `rt_lib_alloc_tc_raw` in [`src/xa_air_rt_pal_lib.aln`](../src/xa_air_rt_pal_lib.aln) (`:279`)) owns four private fields in the free TC region immediately following the R1 handle table (`TC+72704..73712`):
 
-### 3.2 Host-Owned Mapping Table (`rt_ext_bytes_tab`)
+- **`TC+73712` (`ext_bytes_owner_id`, `u64`)**: unique, never-reused 64-bit thread incarnation ID assigned at TC creation via atomic `xadd` on process-global `rt_ext_bytes_next_owner_id` (initialized to `1`). Even if a freed `TC` virtual address is later reused by `mmap`, its `owner_id` is strictly greater and never collides with any prior `TC`.
+- **`TC+73720` (`ext_bytes_tab_ptr`, `u64`)**: pointer to this thread's private slot table (`0` until first `alien_ext_bytes_register` on this thread).
+- **`TC+73728` (`ext_bytes_tab_cap`, `u64`)**: current capacity (`0`, or power of 2 in `64..4096`).
+- **`TC+73736` (`ext_bytes_live_cnt`, `u64`)**: count of `LIVE` slots currently owned by this `TC`.
 
-The runtime maintains a fixed-capacity static `.bss` table `rt_ext_bytes_tab` of **512 slots**, each **64 bytes** (one cache line, 32 KiB total; zero dynamic allocation, zero heap fragmentation):
+Each 64-byte slot in `TC.ext_bytes_tab_ptr` holds:
 
-- **Slot `+0` (`state_gen`, `u64`)**: `(gen << 8) | state`, where `state` is `0` (`FREE`), `1` (`LIVE`), `2` (`REVOKED`), or `3` (`RETIRED`, when 48-bit `gen` reaches `2^48 - 1`).
-- **Slot `+8` (`base_ptr`, `u64`)**: host base address of the mapping.
-- **Slot `+16` (`map_len`, `u64`)**: exact byte length of the mapping.
-- **Slot `+24` (`owner_tid`, `u64`)**: owning thread's `tc` base pointer (`gs:0` on x86-64, `x28` on AArch64).
-- **Slot `+32` (`pin_count`, `u64`)**: explicit host/engine pin count (`>= 1` while registered and active; must reach `0` before `alien_ext_bytes_revoke` succeeds).
-- **Slot `+40` (`owner_tag`, `u64`)**: per-database-handle incarnation tag for trap/close bulk revocation.
-- **Slot `+48..+63`**: reserved / zero padding to 64 bytes.
+- `+0`: `state_gen` (`(gen << 8) | state`, `state in {0=FREE, 1=LIVE, 2=REVOKED, 3=RETIRED}`, initial `gen = 1`).
+- `+8`: `base_ptr` (`u64`).
+- `+16`: `map_len` (`u64`).
+- `+24`: `pin_count` (`u64`).
+- `+32`: `owner_tag` (`u64`, database incarnation tag local to this thread).
+- `+40`: `unmap_cb` (`u64`, saved `void (*)(void *, size_t)` callback or `0`).
+- `+48..+63`: zero padding to 64 bytes.
 
-A global spinlock `rt_ext_bytes_lock` protects **only** slot allocation (`register`) and slot release (`revoke` / `force_revoke_tag`). **Hot reads acquire zero locks and perform zero atomic RMWs.**
+Because only the owning thread ever allocates, reads, updates, or frees `TC.ext_bytes_tab_ptr`:
 
-### 3.3 Why Reads Are Race-Free Without Locks
+- **Zero cross-thread table reads**: if any other thread holds a descriptor with `desc.owner_id != TC.owner_id`, the integer compare traps `ext-bytes: wrong-thread` immediately before any table memory is addressed.
+- **Zero locks and zero atomics on reads and mutations**: no global spinlock, no AArch64 acquire/release publication race between `register` and `read`, and no possibility of thread B revoking thread A's `owner_tag`.
+- **Per-thread capacity scales cleanly**: growing up to 4,096 slots per thread supports up to 9 full 448-segment databases simultaneously on one DB thread without any global table contention.
 
-Four invariants compose to eliminate every use-after-unmap and TOCTOU race by construction:
+### 3.3 Revocation Epoch Invariant and Lifecycle Cleanup (`adm_core.c`)
 
-- **Invariant E1 (No Cross-Thread Escape)**:
-  - `rt_w1s_freeze_val` (used by actor `spawn`/send and cross-thread constant freezing) rejects any `ext-bytes` with `slot_idx >= 0` (trapping with `ext-bytes: cannot freeze host-mapped view`). Heap-backed `ext-bytes` (`slot_idx == -1`) freezes normally by freezing `backing_val`.
-  - `alien_ext_bytes_register` and `ffi-ext-bytes-wrap` reject ACR green actors (`tc->non_main == 2`) and `par-pool` workers, matching R1 `rt_ffi_handle_new`.
-- **Invariant E2 (Same-Thread Ownership Check on Every Read)**:
-  - On every read of a host-mapped `ext-bytes`, the runtime loads `slot.state_gen` and `slot.owner_tid` (both in the same 64-byte cache line) and checks:
-    `slot.state_gen == ((expected_gen << 8) | 1)` AND `slot.owner_tid == current_tc`.
-  - If a parent thread ever passes a host-mapped `ext-bytes` into a `par-let` / `pmap` worker (which shares read-only access to the parent heap without freezing), the worker's `current_tc != owner_tid`, so the check deterministically traps (`ext-bytes: wrong thread`) before dereferencing `base_ptr`.
-- **Invariant E3 (Same-Thread Quiescent Revocation)**:
-  - `alien_ext_bytes_revoke` checks `slot.owner_tid == current_tc` and `slot.pin_count == 0`. Because both `adm_exec` (which executes Alien reads) and `alien_ext_bytes_revoke` (which performs `munmap`) run synchronously on the same DB thread, a read and a `munmap` can **never** execute concurrently on the same slot.
-  - If a stale `ext-bytes` descriptor survives in the Alien heap after `alien_ext_bytes_revoke` returns and a subsequent `adm_exec` tries to read it, `slot.state_gen` either has `state != 1` or a strictly greater `gen`, so the read traps cleanly with `ext-bytes: revoked` without touching the unmapped address.
-  - On thread detach (`alien_lib_thread_detach`), just as with R1 handles ([`docs/ALIEN-DB-MOBILE-DESIGN.md`](ALIEN-DB-MOBILE-DESIGN.md) section 5.3), detach returns `-1` (busy) while any slot owned by `current_tc` remains `LIVE`.
-- **Invariant E4 (Explicit Snapshot & Checkpoint Pinning)**:
-  - In AlienDB Mobile, `adm_core.c` maps each immutable segment file listed in the active manifest (or retained by a pinned checkpoint snapshot) with `pin_count = 1`, passing its `slot_tok` to the engine via `ADMQ` load/attach requests.
-  - A segment's `pin_count` is decremented only when the engine's `ADMR` response explicitly retires that segment after a quiescent layout installation or checkpoint publication (parent design sections 6.3, 6.6 step 4, and 6.10 S6) **and** zero retained snapshots reference it.
-  - `adm_store_posix.c` calls `alien_ext_bytes_revoke` + `munmap` strictly before `unlinkat` of any obsolete segment file.
+Four invariants make every read race-free and leak-free by construction:
+
+- **Invariant E1 (No Cross-Thread Escape, Deterministic `par-let` Rejection)**:
+  - Every cross-thread transfer, freeze, capture, wire-encode, sandbox-iso, and ACR capture path rejects host-mapped `ext-bytes` (`backing_val == nil`), as enumerated in section 3.4.
+  - `rt_b_par_run` ([`src/xa_air_rt_w2_par_pool.aln`](../src/xa_air_rt_w2_par_pool.aln) (`:2307-2349`)), `rt_b_pmap`, `rt_b_pmap_vec`, `rt_b_pfold`, and `rt_b_future` scan captured closure environments and input collections for host-mapped `ext-bytes` **before** selecting serial vs pool-worker execution, trapping deterministically with `ext-bytes: cannot capture host-mapped view in parallel task` on both serial and pool schedules.
+- **Invariant E2 (Owner-First Check)**:
+  - Every host-mapped read checks `desc.owner_id == TC.owner_id` before indexing `TC.ext_bytes_tab_ptr`.
+- **Invariant E3 (Revocation Epoch Invariant: `TC.ffi_depth == 0`)**:
+  - `alien_ext_bytes_revoke`, `alien_ext_bytes_force_revoke_tag`, and `alien_ext_bytes_force_revoke_thread` require `TC.ffi_depth == 0` (`load(TC+70040) == 0`). Therefore no mapping can ever be revoked or unmapped while any Alien frame is active on `tc`.
+  - Consequence 1: a read and `munmap` can never execute concurrently or reentrantly.
+  - Consequence 2: within any single Alien call, a live `ext-bytes` cannot become revoked mid-call, guaranteeing `-O1 == -O2` parity by construction (reinforced by excluding all `ext-bytes-*` from `-O2` AST CSE in section 4.1).
+  - Consequence 3: if a stale descriptor survives in the Alien heap across calls and a later call attempts to read it after revocation, `slot.state_gen` has `state != 1` or a strictly greater `gen`, so the read traps cleanly with `ext-bytes: revoked`.
+- **Invariant E4 (Complete Cleanup Across R1 Direct-Handle, Legacy Serve-Loop, Trap, and Implicit Thread Exit)**:
+  - **R1 direct-handle mode (`adm_open_r1` / `adm_step_r1` / `adm_close_r1` in [`lib/db_mobile/ffi_lib.aln`](../lib/db_mobile/ffi_lib.aln))**: every Alien call returns to C with `TC.ffi_depth == 0`. `adm_core.c` performs `mmap` + `alien_ext_bytes_register` before `adm_load_ext_r1` and performs `alien_ext_bytes_revoke` (which calls `munmap` before `unlinkat`) on the DB thread between calls when `TC.ffi_depth == 0`. On trap or close, `adm_core.c` calls `alien_ext_bytes_force_revoke_tag(db_incarnation_tag)` on the DB thread while `TC.ffi_depth == 0`, strictly before `alien_lib_thread_detach()`.
+  - **Legacy `adm_serve_loop` mode ([`ext/db_mobile/core/adm_core.c`](../ext/db_mobile/core/adm_core.c) (`:486-503`), [`lib/db_mobile/ffi_serve_native.aln`](../lib/db_mobile/ffi_serve_native.aln))**: `mmap` + `alien_ext_bytes_register` runs on `db_thread_main` inside a dedicated `ADM_CMD_LOAD_EXT` dispatch command at the top-level serve-loop boundary (never nested inside a pure query). Because `serve_loop` holds `TC.ffi_depth == 1` until it returns, obsolete segments unpinned during a long-lived serve loop are queued on the host's deferred-revoke list and unmapped when `serve_loop` exits (deployments needing immediate mid-session per-checkpoint unmap use R1 direct-handle mode). On normal shutdown or trap exit of `serve_loop`, `db_thread_main` executes `alien_ext_bytes_force_revoke_thread()` strictly **after** `serve_loop` returns (`TC.ffi_depth == 0`) and **before** calling `alien_lib_thread_detach()`.
+  - **Detach busy check**: `rt_lib_thread_detach` ([`src/xa_air_rt_pal_lib.aln`](../src/xa_air_rt_pal_lib.aln) (`:555-562`)) returns `-1` (busy) if `TC+73736 != 0` (`ext_bytes_live_cnt != 0`), matching R1 handles (`TC+73696` / `TC+73704`).
+  - **Implicit pthread-exit defense in depth**: `rt_lib_tc_free(tc)` ([`src/xa_air_rt_pal_lib.aln`](../src/xa_air_rt_pal_lib.aln) (`:216-264`), called by `rt_lib_tc_destroy` pthread-key destructor) revokes and unmaps any residual `LIVE` slots in `tc->ext_bytes_tab_ptr` via their saved `unmap_cb` (or `rt_pal_munmap_raw`), unmaps `tc->ext_bytes_tab_ptr`, and zeroes the TC fields **before** freeing `tc`'s heaps or unmapping `tc`.
+
+### 3.4 Complete GC, Arena, Remset, Freeze, Transfer, Capture, Sandbox, and ACR Site Inventory
+
+Every single runtime site that enumerates single-slot (`+8`) or pointer-bearing kinds MUST be updated for kind **`64`** (bit `64 / 8 = 8`, mask bit `1 << 8 = 256`):
+
+- **Bitmask sites**:
+  1. `38305832 -> 38306088` (one-slot kinds at `+8`):
+     - [`src/xa_air_rt_core.aln`](../src/xa_air_rt_core.aln) (`:745`) (`rt_gc_scan_obj`)
+     - [`src/xa_air_rt_w1_sys_gc_b.aln`](../src/xa_air_rt_w1_sys_gc_b.aln) (`:1885`) (`rt_w1s_freeze_val_nolock`)
+     - [`src/xa_air_rt_w1_sys_gc_b.aln`](../src/xa_air_rt_w1_sys_gc_b.aln) (`:2087`) (`rt_w1s_fwd_obj`)
+  2. `577282104 -> 577282360` (pointer-bearing kinds in hot 2-gen copying GC loops):
+     - [`src/xa_air_rt_w1_sys_gc.aln`](../src/xa_air_rt_w1_sys_gc.aln) (`:134`) (`rt_w1s_gc_scan_major_loop`)
+     - [`src/xa_air_rt_w1_sys_gc_b.aln`](../src/xa_air_rt_w1_sys_gc_b.aln) (`:123`) (`rt_w1s_gc_scan_minor_loop`)
+     - [`src/xa_air_rt_w1_sys_gc_b.aln`](../src/xa_air_rt_w1_sys_gc_b.aln) (`:1018`) (`rt_w1s_gc_scan_major_loop_sbin`)
+  3. `577282106 -> 577282362` (pointer-bearing kinds in perm-heap freezer):
+     - [`src/xa_air_rt_w1_sys_gc_b.aln`](../src/xa_air_rt_w1_sys_gc_b.aln) (`:1812`) (`rt_w1s_freeze_copy_nolock`)
+- **Explicit kind lists and graph walkers**:
+  4. [`src/xa_air_rt_w1_sys_gc.aln`](../src/xa_air_rt_w1_sys_gc.aln) (`:727`) (`rt_w1s_arena_evac_val`): trace `+8` (`backing_val`).
+  5. [`src/xa_air_rt_w1_sys_gc.aln`](../src/xa_air_rt_w1_sys_gc.aln) (`:807`) (`rt_w1s_evac_slots`): return `[p+8, p+16)` for kind `64`.
+  6. [`src/xa_air_rt_w1_sys_gc.aln`](../src/xa_air_rt_w1_sys_gc.aln) (`:874`) (`rt_w1s_remset_ptr_obj_p`): return `1` for kind `64`.
+  7. [`src/xa_air_rt_w1_sys_gc_b.aln`](../src/xa_air_rt_w1_sys_gc_b.aln) (`:1097`) (`rt_w1s_gc_scan_obj_2gen`): trace `+8`.
+  8. [`src/xa_air_rt_w1_sys_gc_b.aln`](../src/xa_air_rt_w1_sys_gc_b.aln) (`:1239`) (`rt_w1s_gc_scan_obj_minor`): trace `+8`.
+  9. [`src/xa_air_rt_w1_sys_gc_b.aln`](../src/xa_air_rt_w1_sys_gc_b.aln) (`:1752-1935`) (`rt_w1s_freeze_copy_nolock` / `rt_w1s_freeze_val_nolock`): **lock-safe rejection of host-mapped `ext-bytes`**. Before writing any forwarding pointer, if `sub == 64 && backing_val == nil`, `rt_w1s_freeze_copy_nolock` returns error status `3`. `rt_w1s_freeze_val_nolock` handles `u<= root_st 3` / `u<= est 3` by clearing `tc+432` bit 0 and releasing `rt_perm_lock` BEFORE trapping with `ext-bytes: cannot freeze host-mapped view` (zero deadlock, zero partial forwarding state). Host-mapped `ext-bytes` cannot be frozen into global constants; heap-backed `ext-bytes` freezes normally by freezing `+8`.
+  10. [`src/xa_air_rt_w2_par.aln`](../src/xa_air_rt_w2_par.aln) (`:988-1027`) (`rt_w2p_copy_capture`, actor `spawn`): reject host-mapped `ext-bytes`; trace and relocate `+8` for heap-backed `ext-bytes`.
+  11. [`src/xa_air_rt_w2_par_tcp.aln`](../src/xa_air_rt_w2_par_tcp.aln) (`:54-63`) (`rt_w2p_xf_fields`), `:391-405` (`rt_w2p_xf_val` small-object `<= 64 B` fast path routes kind `64` to `rt_w2p_xf_val_slow` alongside kinds `40`, `144`, `176`), `:444-473` & `:923` (`rt_w2p_xf_pack_loop` / unpack): reject host-mapped `ext-bytes` before packing; trace and relocate `+8` for heap-backed `ext-bytes`.
+  12. [`src/xa_air_rt_w2_par_lock.aln`](../src/xa_air_rt_w2_par_lock.aln) (`:1603-1735`) (`rt_w2p_enc_val`, remote wire encode): reject host-mapped `ext-bytes` as unserializable; encode or reject heap-backed `ext-bytes` cleanly.
+  13. [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln) (`:273-377`) (`rt_w2s_iso_enc_val`, isolated sandbox IPC): reject host-mapped `ext-bytes`; handle heap-backed `ext-bytes`.
+  14. [`src/xa_air_rt_w2_sb_iso.aln`](../src/xa_air_rt_w2_sb_iso.aln) (`:1220-1240`) (`rt_w2s_jev_rec` / `rt_jit_evacuate_val`): reject host-mapped `ext-bytes`; evacuate heap-backed `ext-bytes` via `rt_w2s_jev_tagbox1`.
+  15. [`src/xa_acr_runtime_core.aln`](../src/xa_acr_runtime_core.aln) (`:2735-2755`) (ACR green-actor capture copier): reject host-mapped `ext-bytes`; trace `+8` for heap-backed `ext-bytes`.
+- **Phase-0 mechanical lint**: Wave R2-1 adds a Phase-0 check in `tools/xa_run_tests.aln` verifying that every single-slot GC, arena, freeze, transfer, capture, sandbox, and ACR kind list includes kind `64`.
 
 ---
 
-## 4. AIR, MIR, Backend Lowering, and GC Invariants
+## 4. AIR, MIR, Runtime Leaf Lowering, and Target Parity
 
-### 4.1 Minimal IR Surface
+### 4.1 Zero New AIR Opcodes, Zero Privileged Ops in User AIR, Zero `-O2` CSE Hazards
 
-R2 requires **zero new AIR-H opcodes** and **zero new AIR-L opcodes**:
-
-- `xa-air-kind-info-lo` in [`src/xa_air.aln`](../src/xa_air.aln) adds one entry: `(equal name "ext-bytes") '(64 5 -5 35 nil)` (kind 64, tag 5, min-off `-5`, max-off `35`, fixed size 48 bytes).
-- `ext-bytes-*` builtins lower through the existing `xa-comp-word.aln` / `xa-air-h2l` inline lowering path (just like `bytes-u32-at` and `u8-vec-u32-at`) to standard AIR-L ops (`l.load`, `l.loadx`, `l.ult`, `l.sub`, `l.add`, `l.eq`, `l.ne`, `l.tc.load`, `call.rt`).
-- Because zero new AIR opcodes are added, `src/xa_air_verify.aln`, `tools/xa_air_eval.aln`, `tools/xa_ir_verify.aln`, and the x86-64/AArch64/Wasm32 MIR instruction selectors require no opcode table expansion (only kind-64 recognition in `xa-air-kind-info` and `rt_gc_scan_obj`, plus ABI arity entries for the `rt_b_ext_bytes_*` slow-path routines).
+- **Zero new AIR-H or AIR-L opcodes**: `xa-air-kind-info-lo` in [`src/xa_air.aln`](../src/xa_air.aln) (`:643`) adds one entry for `"ext-bytes"` (`'(64 5 -5 35 nil)`).
+- **Dedicated audited privileged runtime leaves (`call.rt`)**: user AIR **never** emits `l.sym.addr`, `l.i64.to.ptr`, or `l.tc.load base`. Every `ext-bytes-*` builtin lowers to a dedicated runtime leaf via standard `call.rt`:
+  - `rt_ext_bytes_from_str`, `rt_ext_bytes_len`, `rt_ext_bytes_u8_at`, `rt_ext_bytes_u16_at`, `rt_ext_bytes_u32_at`, `rt_ext_bytes_i64_at`, `rt_ext_bytes_u64_at`, `rt_ext_bytes_slice`, `rt_ext_bytes_to_str`, `rt_ext_bytes_crc32c`, `rt_ext_bytes_eq`, `rt_ext_bytes_eq_str_at`, `rt_ext_bytes_cmp_str_range`.
+- **Unmodified unprivileged verification**: because user AIR contains only ordinary `call.rt` calls, `--caps none` user modules pass `xa-air-verify-mod` ([`src/xa_air_verify.aln`](../src/xa_air_verify.aln)) and `alien-ir-verify` ([`tools/ir_verify/xa_irv_air.aln`](../tools/ir_verify/xa_irv_air.aln)) with **zero verifier weakenings**. The runtime leaves themselves live in the privileged runtime (`src/xa_air_rt_w1_data_ext_bytes.aln`) and are verified by `xa-air-verify-mod-opts`.
+- **`-O2` AST CSE and AIR GVN safety**:
+  - None of `ext-bytes-*` appear on `xa-o2-cse-bi1-p` or `xa-o2-cse-bi2-p` in [`src/xa_comp_o2.aln`](../src/xa_comp_o2.aln) (`:1876-1907`).
+  - `xa-o2-cse-op-ok-p` ([`src/xa_comp_o2.aln`](../src/xa_comp_o2.aln) (`:1910-1940`)) invalidates CSE of pure user-defined functions across any `!ffi` or `extern-c` call.
+  - Combined with the Revocation Epoch Invariant (`TC.ffi_depth == 0`), `-O1 == -O2` value and error parity holds by construction.
 
 ### 4.2 Overflow-Safe Bounds Arithmetic
 
-Every `ext-bytes` read of width `W` bytes (`W in {1, 2, 4, 8}`) at signed fixnum offset `off` checks:
+Every fixed-width read of width `W in {1, 2, 4, 8}` at signed fixnum offset `off` checks:
 
-1. `off >= 0` (signed check; negative offsets trap `bounds`, never rebased like `char-code-at`).
+1. `off >= 0` (signed compare; negative offsets trap `rt_prim_oob`).
 2. `byte_len >= W` (prevents underflow of `byte_len - W`).
-3. `off <= byte_len - W` (written as unsigned compare after `off >= 0` and `byte_len >= W`, or equivalently `(u< off (l.sub byte_len (- W 1)))` when `byte_len >= W`).
+3. `off <= byte_len - W` (unsigned compare after `off >= 0` and `byte_len >= W`).
 
-Every slice or range operation `[off, off + n)` (including `ext-bytes-slice`, `ext-bytes-copy-str`, `ext-bytes-crc32c`, `ext-bytes-cmp-range`) checks:
+Every range operation `[off, off + n)` (`ext-bytes-slice`, `ext-bytes-to-str`, `ext-bytes-crc32c`, `ext-bytes-cmp-str-range`) checks:
 
 1. `off >= 0` and `n >= 0`.
 2. `n <= byte_len`.
 3. `off <= byte_len - n`.
 
-**No `off + W` or `off + n` addition is ever compared against `byte_len`**, eliminating 64-bit integer wraparound by construction (proved in Lean 4 theorem `ext_bytes_bounds_no_overflow`, section 7).
+No `off + W` or `off + n` sum is ever compared against `byte_len`, eliminating 64-bit integer wraparound by construction (proved over `UInt64` / `BitVec 64` in section 7.2).
 
-### 4.3 Inline Fast Path and GC Rooting (AIR Rules R1-R4, P1)
+### 4.3 GC Rooting and AIR Rule P1 Inside the Runtime Leaves
 
-For a proven `(kind ext-bytes)` operand `v` and width `W in {1, 2, 4, 8}` (the hot path of `RowSegView` and `SearchSegView`), H-to-L lowering emits a compact non-allocating inline sequence:
-
-1. Load `backing = [v + 3]` (`val`), `base_or_off = [v + 11]` (`i64`), `byte_len = [v + 19]` (`i64`).
-2. Check overflow-safe bounds on `off`, `W`, `byte_len` (branch to cold `trap bounds`).
-3. Branch on `backing == nil` (`7`):
-   - **Host-mapped arm (`backing == nil`)**:
-     - Load `slot_idx = [v + 27]` (`i64`), `exp_gen = [v + 35]` (`i64`).
-     - Compute `slot_ptr = &rt_ext_bytes_tab + (slot_idx << 6)`.
-     - Load `state_gen = [slot_ptr + 0]`, `owner_tid = [slot_ptr + 24]`.
-     - Check `state_gen == ((exp_gen << 8) | 1)` and `owner_tid == (l.tc.load base)`; on mismatch, jump to cold `rt_err_ext_bytes_revoked` / `rt_err_ext_bytes_thread`.
-     - Load width-`W` word from `(i64->ptr (base_or_off + off))` and tag as fixnum (or jump to cold BigInt boxer for `i64`/`u64` outside 61-bit fixnum range).
-   - **Heap-backed arm (`backing != nil`)**:
-     - Load width-`W` word from `(l.loadx T backing (base_or_off + off) 1 14)` (standard tag-2 string payload offset `+14`).
-
-**GC Rooting & Rule P1 Compliance**:
-
-- For `u8`, `u16`, `u32`, `f32`, `f64` (unboxed), and in-fixnum `i64`/`u64`: the inline fast path contains **zero allocations and zero safepoints**. Raw `base_or_off` and `slot_ptr` have lifetimes strictly inside a single safepoint-free leaf region, satisfying AIR rule P1.
-- For `i64`/`u64` outside the 61-bit fixnum range (cold BigInt allocation path) and `ext-bytes-copy-str`: the cold path passes the loaded raw `i64` word (not any derived `ptr`) to `rt_w1d_i64_to_val` / `rt_w1d_alloc_big2`, or passes the GC-rooted `val` `v` to `rt_b_ext_bytes_copy_str` (which re-validates `slot_ptr` and reloads `base_or_off` after allocating the destination `str`!).
-- **Rule P1 invariant**: no `ptr` derived from `base_or_off` or `backing` is ever live across an allocation or safepoint, verified automatically by `xa-air-verify-mod` and `alien-ir-verify`.
+- **Non-allocating leaves (`attrs noguard`, zero safepoints)**: `rt_ext_bytes_len`, `rt_ext_bytes_u8_at`, `rt_ext_bytes_u16_at`, `rt_ext_bytes_u32_at`, `rt_ext_bytes_crc32c`, `rt_ext_bytes_eq`, `rt_ext_bytes_eq_str_at`, `rt_ext_bytes_cmp_str_range`, and the in-fixnum fast paths of `rt_ext_bytes_i64_at` / `rt_ext_bytes_u64_at` perform zero allocations and zero safepoints while any raw pointer (`base_or_off` or `TC.ext_bytes_tab_ptr`) is live.
+- **Allocating leaves (`slice`, `to-str`, out-of-fixnum BigInt boxing for `i64`/`u64`)**:
+  - `i64`/`u64` BigInt boxing loads the raw 64-bit integer first, drops all derived pointers, and passes only the raw `i64` word to `rt_w1d_i64_to_val` / `rt_w1d_alloc_big2`.
+  - `rt_ext_bytes_slice` and `rt_ext_bytes_to_str` perform the owner/liveness and bounds checks first, allocate the 48-byte descriptor or destination `str` while keeping only the GC-rooted `val` `v` live across the allocation, and reload `backing_val` / `base_or_off` from `v` after allocation (so if GC moved `v` or `v.backing_val`, the post-allocation copy uses the relocated address).
+  - Satisfies AIR Rule P1 automatically under `xa-air-verify-mod-opts`.
 
 ### 4.4 Per-Target Lowering (x86-64, AArch64, `wasm32`)
 
 - **x86-64**:
-  - `rt_ext_bytes_tab` sits in `.bss` (32 KiB, 64-byte aligned, emitted in `src/xa_comp_mod.aln` alongside `rt_mmap_tab`).
-  - Unaligned little-endian `i16`/`i32`/`i64` loads execute in one instruction on x86-64.
-  - `rt_ext_bytes_*` routines are compiled into the `src/xa_air_rt_x64_tmpl_data.aln` / `src/xa_air_rt_x64_tmpl_pal.aln` template shards via `make templates`.
+  - Only one 8-byte `.bss` global (`rt_ext_bytes_next_owner_id`, initialized to `1` on startup / lazy CAS if `0`) is emitted alongside `rt_mmap_tab` in [`src/xa_comp_mod_mir.aln`](../src/xa_comp_mod_mir.aln) (`:1576`). No static global mapping table is emitted.
+  - Unaligned little-endian `i16`/`i32`/`i64` loads execute in one instruction.
+  - Runtime leaves compile into `src/xa_air_rt_x64_tmpl_data.aln` and `src/xa_air_rt_x64_tmpl_pal.aln` via `make templates`.
 - **AArch64 (Linux, Android, iOS, macOS)**:
-  - `rt_ext_bytes_tab` sits in `.bss` (`src/xa_be_a64_prog_a.aln`).
-  - Unaligned little-endian `ldrh`/`ldr w`/`ldr x` are baseline architectural on ARMv8-A normal memory (`PROT_READ` file mappings).
-  - Tag-folded descriptor loads (`+3`, `+11`, `+19`, `+27`, `+35`) fit within AArch64's signed 9-bit `ldur` range (`-256..+255`), requiring zero extra address arithmetic.
+  - `rt_ext_bytes_next_owner_id` sits in `.bss` ([`src/xa_be_a64_prog_a.aln`](../src/xa_be_a64_prog_a.aln) (`:305`)).
+  - Unaligned little-endian `ldrh`/`ldr w`/`ldr x` are architectural on ARMv8-A normal memory (`PROT_READ` mappings).
+  - Tag-folded descriptor offsets (`+3`, `+11`, `+19`, `+27`, `+35`) fit within AArch64's signed 9-bit `ldur` range (`-256..+255`).
 - **`wasm32` (`wasm32-unknown-unknown`, `wasm32-wasi`)**:
-  - No POSIX `mmap` exists on `wasm32`. `rt_ext_bytes_tab` is **not emitted** on `wasm32` (0 bytes of static `.data`/`.bss` overhead; `ffi-ext-bytes-wrap` is rejected at link/compile time or traps `unsupported-platform` on `wasm32`, and `xa-be-wasm-layout-data-shaken` drops all unreachable host-table code).
-  - On `wasm32`, every `ext-bytes` is heap-backed (`backing_val != nil`, `slot_idx == -1`), created via `ext-bytes-from-str` or `ext-bytes-slice`.
-  - The `wasm32` inline lowering folds the `backing == nil` check directly to the heap-backed arm (or traps if `nil`), so `RowSegView` and `SearchSegView` run 100% identically on `wasm32` with zero dead native-table bloat.
+  - **Zero native bloat**: `ext-bytes` runtime leaves are gated behind `"has-ext-bytes"` in [`src/xa_be_wasm_vec.aln`](../src/xa_be_wasm_vec.aln) (`:653`) and [`src/xa_be_wasm_diet.aln`](../src/xa_be_wasm_diet.aln) (`:582-624,863,966`) (mirroring `"has-slice"`). Programs that do not use `ext-bytes` pay **`0 B`** stripped raw and gzip delta (ratcheted by a Wave R2-1 test).
+  - Host-table code and `rt_ext_bytes_next_owner_id` are never emitted on `wasm32`.
+  - `(ffi-ext-bytes-wrap ...)` is a **compile-time error** on `wasm32`.
+  - All `ext-bytes` values on `wasm32` are heap-backed (`backing_val != nil`), created via `ext-bytes-from-str` or `ext-bytes-slice`.
 
 ---
 
@@ -266,97 +316,80 @@ For a proven `(kind ext-bytes)` operand `v` and width `W in {1, 2, 4, 8}` (the h
 
 ### 5.1 Immutability Precondition
 
-Only **immutable, finalized, directory-locked segment files** (`seg-<c>-<n>.adms` of kind `SEG-KIND-ROWS` or `SEG-KIND-SEARCH`, listed in the active durable `ADMN` manifest) may ever be `mmap`ped by `ext/db_mobile/core/adm_store_posix.c`:
+Only **immutable, finalized, directory-locked `ADMS v1` segment files** (`seg-<c>-<n>.adms` of kind `SEG-KIND-ROWS` or `SEG-KIND-SEARCH`, listed in the active durable `ADMN v1` manifest) may be `mmap`ped by `ext/db_mobile/core/adm_store_posix.c`:
 
-- Active `ADML` logs, `manifest.0`/`manifest.1`, and in-progress checkpoint files are **never** `mmap`ped.
+- Active `ADML` logs, `manifest.0`/`manifest.1`, `genesis.adms`, and in-progress checkpoint files are **never** `mmap`ped.
 - Every segment file lives inside the edition directory protected by the database's exclusive `flock(name_fd, LOCK_EX | LOCK_NB)` and process-wide mutex registry ([`docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md`](ALIEN-DB-MOBILE-STORAGE-DESIGN.md) section 6.3).
-- Sealed `ADME v1` segments are **never** `mmap`ped for direct reading; they are read via bounded `pread` into heap buffers and decrypted per 64 KiB chunk.
+- Sealed `ADME v1` segments are **never** `mmap`ped; they remain on the bounded `pread` + 64 KiB chunk-decryption path in [`lib/db_mobile/seal.aln`](../lib/db_mobile/seal.aln).
 
-### 5.2 Safe Mapping Sequence and Zero-FD-Budget Overhead
+### 5.2 Safe Mapping Sequence, VA Cap, and Automatic Fallback
 
-When `adm_store_posix.c` maps an immutable segment file `name` inside `ed_fd`:
+When `adm_store_posix.c` maps an immutable `ADMS v1` segment file `name` inside `ed_fd`:
 
-1. Open with `openat(ed_fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)`.
-2. Call `fstat(fd, &st)`:
-   - verify `S_ISREG(st.st_mode)` (reject symlinks, directories, FIFOs, devices);
-   - verify `st.st_size >= ADMS_MIN_BYTES` (84) and `st.st_size <= ADMS_MAX_FILE_BYTES` (64 MiB + header + block-CRC footer);
-   - verify `(uint64_t)st.st_size == expected_manifest_length` (the exact byte length recorded in `ADMN` `SegEntry.length`).
-3. Check the process/database virtual-address cap (default: **512 MiB** on 64-bit native; **disabled / heap fallback** on 32-bit platforms or when `mmap_enabled = false`).
-4. Map with `mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0)`.
-5. **Close `fd` immediately** (`close(fd)`) after `mmap` succeeds. Per POSIX, the mapping holds its own kernel vnode/file reference until `munmap`, so **mapped segments consume 0 file descriptors** against the 23-fd budget of [`docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md`](ALIEN-DB-MOBILE-STORAGE-DESIGN.md) section 3.3.
-6. Advise the kernel conservatively:
-   - `madvise(base, min(st.st_size, 65536), MADV_WILLNEED)` for the header/directory page(s) only (never prefault the entire file);
-   - `madvise(base, st.st_size, MADV_RANDOM)` for `ADRS v2` row segments (point lookups) and `MADV_NORMAL` for `ADMF` search segments.
-7. Register `(base, st.st_size, db_incarnation_tag)` via `alien_ext_bytes_register` on the DB thread.
+1. **Compile-time `O_NOFOLLOW` requirement**: on POSIX `mmap` targets, `adm_store_posix.c` requires real `O_NOFOLLOW != 0` (`#if !defined(O_NOFOLLOW) || (O_NOFOLLOW == 0) #error ... #endif`), removing the silent `0` fallback at [`ext/db_mobile/core/adm_store_posix.c`](../ext/db_mobile/core/adm_store_posix.c) (`:48-49`) for mmap builds.
+2. **Non-blocking type-safe open**: open with `openat(ed_fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)` so opening a hostile FIFO never blocks before `fstat`. Account for the 1 transient FD against the 23-fd budget.
+3. **Authoritative `fstat(fd, &st)`**:
+   - verify `S_ISREG(st.st_mode)`;
+   - verify `st.st_size >= 84` (`ADMS_MIN_BYTES`) and `st.st_size <= 84 + 67,108,864` (`ADMS_MAX_FILE_BYTES`);
+   - verify `(uint64_t)st.st_size == expected_manifest_length` (`SegEntry.length`).
+4. **VA cap and per-DB reservation**: reserve page-rounded VA (`round_up(st.st_size, sysconf(_SC_PAGESIZE))`, tested on both 4 KiB and 16 KiB page systems) against the process-wide VA cap (default **512 MiB** on 64-bit native, configurable; disabled on 32-bit targets or when `mmap_enabled = false`), accounting for concurrent live databases and overlapping checkpoint layouts.
+5. **Map and close FD immediately**:
+   - `base = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0)`.
+   - `close(fd)` immediately (regardless of `mmap` success or failure). Mapped segments retain **0 file descriptors** against the 23-fd budget.
+   - `madvise(base, st.st_size, MADV_RANDOM)` for `ADRS v2` row segments and `MADV_NORMAL` for `ADMF v1` search segments.
+6. **Register on the DB thread**: call `alien_ext_bytes_register(base, (size_t)st.st_size, db_incarnation_tag, adm_posix_unmap_cb, 0)` on the owning DB thread.
+7. **Complete cleanup on any partial error**: if `fstat`, VA reservation, `mmap`, or `alien_ext_bytes_register` fails, release the VA reservation, close `fd` (if open), and call `munmap(base, st.st_size)` (if mapped).
+8. **Automatic bounded fallback**: if `mmap_enabled = false`, `mmap` fails with `ENOMEM`/`EINVAL`, the VA cap is saturated, or the thread's 4,096-slot table is full, `adm_core.c` falls back to bounded `pread` + `ext-bytes-from-str` (charging `st.st_size` against `manifest-heap-budget`). If neither VA nor `manifest-heap-budget` can admit the segment, open returns typed `ADM_ERR_CAPACITY_EXCEEDED` without publishing or deleting any files.
 
-### 5.3 `SIGBUS` and External Truncation Honesty
+### 5.3 Honest OS Fault Boundary (`SIGBUS` and External In-Place Writes)
 
-POSIX `mmap` has one fundamental OS property that must be stated plainly:
+POSIX `mmap(PROT_READ, MAP_PRIVATE)` has two fundamental OS fault-boundary properties that apply equally to SQLite (`PRAGMA mmap_size`) and LMDB on Linux, Android, and Apple platforms:
 
-- If a hostile or buggy **external process** (ignoring the database's `flock`) truncates a mapped segment file beneath a live `MAP_PRIVATE` mapping, or if the underlying flash/filesystem suffers an unrecoverable I/O read error while paging in a clean file page, the OS kernel delivers **`SIGBUS`**, which terminates the process.
-- **No `sigsetjmp`/`longjmp` recovery**: catching `SIGBUS` in a signal handler and jumping across arbitrary Alien/C frames is unsound (it can corrupt thread-context state, leak locks, or violate async-signal-safety). This design does **not** install a `SIGBUS` handler.
-- This is the exact documented contract of SQLite (`PRAGMA mmap_size`) and LMDB on Linux, iOS, and Android.
-- **Fail-safe runtime fallback**: apps or platforms that cannot tolerate `SIGBUS` (for example, databases on unreliable external SD cards, 32-bit targets, or tests exercising fault injection) set `mmap_enabled = false` at open (or fall back automatically if `mmap` returns `ENOMEM`/`EINVAL`), in which case `adm_store_posix.c` reads segments via `pread` into heap `str` and wraps them with `ext-bytes-from-str`.
+- **External truncation / media read error (`SIGBUS`)**: if an uncoordinated external process (ignoring advisory `flock`) truncates a mapped segment file beneath a live mapping, or if the storage device suffers an unrecoverable read error while paging in a clean page, the OS kernel delivers `SIGBUS` and terminates the process. R2 does **not** install a `sigsetjmp`/`longjmp` `SIGBUS` handler.
+- **External uncoordinated in-place `pwrite`**: on Linux and Darwin, an uncoordinated external write to the underlying file (bypassing advisory `flock`, including via aliased file descriptors or hard links) can become visible in unmodified `MAP_PRIVATE` pages after open-time CRC32C verification. Therefore, R2's integrity guarantee holds against cooperating processes respecting `flock` and storage media; external uncoordinated writes lie in the same OS fault boundary as truncation.
+- **Memory safety preserved even under external mutation**: every `RowSegView` and `SearchSegView` decode continues to enforce all P5 bounds checks on every access (`ext-bytes` bounds + `ADRS`/`ADMF` structural bounds), so external byte mutation can never cause an out-of-bounds read or memory corruption.
+- **Opt-out**: deployments requiring immunity from `SIGBUS` (for example, unreliable external SD cards) set `mmap_enabled = false` at open to use the `pread` + `ext-bytes-from-str` path.
 
-### 5.4 Memory Accounting: Linux `VmHWM`, Android RSS, and iOS Jetsam (`phys_footprint`)
+### 5.4 Memory Accounting: Linux `VmHWM`, `RssAnon`, `RssFile`, and Apple `phys_footprint`
 
-- **Clean file-backed pages vs dirty anonymous heap**:
-  - Today, reading a 64 MiB segment into a heap `str` allocates **64 MiB of dirty anonymous pages** (plus up to 2x transient copying-GC overhead during major collection = ~128+ MiB `VmHWM`!). Dirty anonymous pages cannot be reclaimed on mobile devices without swap (iOS and most Android configurations have no disk swap).
-  - With `mmap(PROT_READ, MAP_PRIVATE)`, mapped segment pages are **clean file-backed page-cache pages**. Unread pages are never faulted in (0 bytes RSS). Faulted pages are shared with the OS page cache and are **evictable by the kernel under memory pressure** without killing the app.
-  - On **Linux / Android**: clean file-backed pages count toward `RssFile` (and `VmRSS` / `VmHWM` only for pages actually faulted in), **not** `RssAnon` or `PssDirty`. With `ADMS v2` lazy verification, a cold open faults `< 64 KiB` of file pages instead of the whole database.
-  - On **iOS (Jetsam `phys_footprint`)**: Apple's `task_info(TASK_VM_INFO)` `phys_footprint` explicitly excludes clean read-only file-backed pages, so `ext-bytes` removes immutable segment data from Jetsam pressure almost completely! (Note: `VmHWM` on Linux still counts faulted `RssFile`, so benchmarks report `VmHWM`, `RssAnon`, and `RssFile` separately per section 8.1.)
-  - On memory-pressure notifications (iOS `didReceiveMemoryWarning` / Android `onTrimMemory`), the host shell may call `madvise(base, len, MADV_DONTNEED)` on idle `ADRS`/`ADMF` mappings (note: on Linux `MADV_DONTNEED` on file-backed `MAP_PRIVATE` discards page-table entries so clean pages are re-faulted from page cache on next touch without corrupting data; on Apple Darwin, `madvise(..., MADV_FREE_REUSABLE)` is used only for anonymous memory, while clean file-backed pages are already reclaimed automatically by the Mach VM pager, so Darwin does not call `MADV_DONTNEED` on file mappings).
+- Today, reading a segment into a heap `str` allocates dirty anonymous pages (plus up to 2x transient copying-GC overhead during major collection). Dirty anonymous pages cannot be reclaimed on mobile devices without swap.
+- With `mmap(PROT_READ, MAP_PRIVATE)`, mapped segment pages are **clean file-backed page-cache pages**: shared with the OS page cache and evictable by the kernel under memory pressure.
+- On **Linux / Android**: `/proc/self/status` `VmHWM` tracks lifetime peak total RSS (including faulted `RssFile`), whereas `RssAnon` and `RssFile` are point-in-time sampled counters. Benchmarks therefore report both `VmHWM` and named-point sampled `RssAnon` / `RssFile` identically for Alien and SQLite3 (section 8.1).
+- On **Apple iOS / macOS**: `task_info(TASK_VM_INFO)` `phys_footprint` excludes clean read-only file-backed pages; any Apple footprint claim requires matched physical-device runs.
 
 ---
 
-## 6. Lazy Per-Block CRC32C Verification (`ADMS v2`)
+## 6. Zero-Copy `ADMS v1` Recovery and Engine Boundary
 
-### 6.1 Why `ADMS v1` Forces Full-File Reads on Open
+### 6.1 Keeping `ADMN v1` and `ADMS v1` 100% Unchanged
 
-In [`lib/db_mobile/segment.aln`](../lib/db_mobile/segment.aln) (`adms-decode`), `ADMS v1` lays out `[80-byte header][payload][4-byte whole-file CRC32C]`, and [`lib/db_mobile/search_seg.aln`](../lib/db_mobile/search_seg.aln) (`search-seg-open-view`) additionally computes a whole-file CRC32C over the `ADMF v1` payload. Opening a 50 MiB segment therefore reads and checksums all 50 MiB upfront, faulting every OS page into RAM even if the app only runs one point lookup.
+R2 makes **zero changes** to the `ADMN v1` manifest format or the `ADMS v1` segment format ([`lib/db_mobile/segment.aln`](../lib/db_mobile/segment.aln)):
 
-### 6.2 `ADMS v2` Block-CRC32C Envelope Layout (Backward-Compatible)
+- `SegEntry.length` remains exact `ADMS v1` file length (`84 <= len <= 84 + 67,108,864`).
+- `SegEntry.crc32c` remains the Castagnoli CRC32C over bytes `[0 .. len - 4)`.
+- Existing `ADMS v1` readers, writers, sealed `ADME v1` segments (`lib/db_mobile/seal.aln`), and Lean theorem `p5_adms_segment_decoder_safe` ([`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean) (`:3298-3304`)) remain 100% valid with zero downgrade or migration risk.
 
-`ADMS v1` remains 100% readable (eager whole-file CRC32C). New checkpoints of `SEG-KIND-ROWS` and `SEG-KIND-SEARCH` write **`ADMS v2`** (`version = 2` in the existing 80-byte `ADMS` header; zero changes to `ADMN v1` manifest format):
+### 6.2 Exact `!ffi` <-> Pure Engine Attachment Boundary
 
-- **Block size**: `ADMS_BLOCK_BYTES = 65536` (64 KiB, matching `ADME v1`'s chunk size and a multiple of both 4 KiB and 16 KiB OS page sizes).
-- **Layout**:
-  - `header[0 .. 80)`: identical 80-byte `ADMS` header with `version = 2` (offsets `0..79`, storing `payload_len`, `kind`, `schema_fp`, `schema_version`, `owner_id`, `def_version`, `cut_lsn`, `checkpoint_id`).
-  - `payload[80 .. 80 + payload_len)`: unchanged `ADRS v2` or `ADMF v1` payload bytes.
-  - `block_crcs[footer_off .. footer_off + nblocks * 4)`: array of `nblocks` little-endian `u32` Castagnoli CRC32C values, where:
-    - `body_bytes = 80 + payload_len`;
-    - `nblocks = ceil(body_bytes / 65536) = (body_bytes + 65535) >> 16`;
-    - `block_crcs[b]` is `crc32c(0, file[b * 65536 .. min((b + 1) * 65536, body_bytes)))`.
-  - `footer_crc32c[total_len - 4 .. total_len)`: little-endian `u32` Castagnoli CRC32C over `header[0 .. 80)` followed by `block_crcs[0 .. nblocks * 4)`.
-- **Total file length**: `80 + payload_len + nblocks * 4 + 4`.
-  - For a maximum-size 64 MiB payload (`67,108,864` bytes): `body_bytes = 67,108,944`, `nblocks = 1,025`, `block_crcs` = **4,100 bytes** (0.006% storage overhead!).
-- **Manifest binding**: `ADMN v1` `SegEntry.length` stores `total_len` and `SegEntry.crc32c` stores `footer_crc32c`, binding the header, payload length, and every block's CRC32C without bumping `ADMN` version.
+To keep the engine core strictly pure (`--caps none`) while injecting host-mapped `ext-bytes` segments cleanly:
 
-### 6.3 Lazy Open and Verified-Block Bitmap
+- **`CoreState.loaded-segs`** ([`lib/db_mobile/step_state.aln`](../lib/db_mobile/step_state.aln) (`:86`)) changes type from `(map str str)` to `(map str ext-bytes)`.
+- **Existing `OP-LOAD` (heap `str` path, used on `wasm32`, sealed `ADME v1`, and non-mmap fallback)**: `handle-load` in [`lib/db_mobile/step_open.aln`](../lib/db_mobile/step_open.aln) (`:456`) wraps incoming `bs` via `(ext-bytes-from-str bs)` and charges `(len bs)` against `manifest-heap-budget`. For large non-mmap segments (up to 64 MiB), `adm_core.c` transfers the `pread` buffer via a dedicated host-buffer read entrypoint (`adm_load_heap_r1`) rather than hitting the 16 MiB `ADM_ADMQ_MAX_BYTES` message cap.
+- **New native `mmap` attachment path**:
+  - In **R1 direct-handle mode** (`lib/db_mobile/ffi_lib.aln`): export `adm_load_ext_r1(h, name_ptr, name_len, slot_tok, finalize_flag)` (a thin `!ffi` wrapper that reads `name` via `ffi-read-str`, calls `(ffi-ext-bytes-wrap slot-tok)` to construct the `ext-bytes` descriptor, and invokes pure `--caps none` `(step-load-ext state name eb finalize)`).
+  - In **legacy `adm_serve_loop` mode** (`lib/db_mobile/ffi_serve_native.aln`): add command `ADM_CMD_LOAD_EXT` at the top-level serve-loop boundary, performing the exact same `(ffi-ext-bytes-wrap slot-tok)` -> pure `step-load-ext` handoff.
+- **Budget accounting in `step-load-ext`**: host-mapped `ext-bytes` segments charge only their 48-byte descriptor overhead against `manifest-heap-budget` (their backing bytes are bounded by the host VA cap in section 5.2).
 
-Each opened `ADMS v2` view (`RowSegView` or `SearchSegView`) owns a small mutable/thread-confined **verified-block bitmap** (`!u8-vec` of `ceil(nblocks / 8)` bytes):
+### 6.3 In-Place Zero-Copy `ADMS v1` Verification and View Decoding
 
-- **Size**: 1 bit per 64 KiB block:
-  - 64 MiB segment (`ADMS-MAX-PAYLOAD-BYTES`, `1,025` blocks): **129 bytes**;
-  - 100 MiB segment (`1,600` blocks, if cap is raised later): **200 bytes**.
-- **On open (`adms-v2-open-lazy`)**:
-  1. Check `len >= 88` (`80 + 4 + 4`), magic `"ADMS"`, `version == 2`, `payload_len <= ADMS-MAX-PAYLOAD-BYTES`, and exact `total_len == 80 + payload_len + nblocks * 4 + 4`.
-  2. Compute `crc32c` over `header[0 .. 80)` chained with `block_crcs[0 .. nblocks * 4)` via `ext-bytes-crc32c`, and verify equality with `footer_crc32c` and with `SegEntry.crc32c`.
-  3. Verify block `0` (`file[0 .. min(65536, body_bytes))`) and mark bit `0` in the bitmap.
-  4. Total bytes touched on open: **<= 70 KiB** (typically `< 8 KiB` for small headers + footer), completing in **`< 0.4 ms`**!
-- **On every read of payload range `[off, off + len)` (`adms-v2-ensure-verified`)**:
-  1. If `len == 0`, return `Ok`.
-  2. Compute `file_lo = 80 + off`, `file_hi = 80 + off + len - 1`, `b_lo = file_lo >> 16`, `b_hi = file_hi >> 16`.
-  3. For each block `b` from `b_lo` to `b_hi`:
-     - If bit `b` is already set in the bitmap, skip (1-byte bit test, O(1)).
-     - Otherwise compute `ext-bytes-crc32c(0, seg_view, b * 65536, block_len(b))` and compare against `block_crcs[b]`.
-     - On mismatch: **fail closed** with `SegBadCrc` / `CodecBadPayload` before returning any byte from block `b`!
-     - On match: set bit `b` in the bitmap.
-- **RowSegView and SearchSegView lazy open**:
-  - `RowSegView`: `row-seg-open-view-lazy` validates the 24-byte `ADRS v2` header, `ADSC` schema, and `nt * 24`-byte table directory (verifying their covering blocks via `adms-v2-ensure-verified`). Instead of eagerly scanning all `nrows` PKs and offsets on open (`scan-pks-strict-asc` / `scan-offs-mono`), `bsearch-exact` and `row-seg-get` already verify local PK monotonicity and `data-start <= o_i <= o_{i+1} <= data-end` on every accessed row, after calling `adms-v2-ensure-verified` on every touched PK, offset, and row-byte span.
-  - `SearchSegView`: `search-seg-open-view-lazy` validates the 88-byte `ADMF v1` header and section bounds (in block 0) and skips the redundant whole-file `ADMF` CRC scan when opened from a verified `ADMS v2` envelope (every doc-table, block-index, term-block, postings, and pref12 read calls `adms-v2-ensure-verified` on its accessed byte span before decoding).
-- **Full-file scrub**: `OP-MAINTAIN` verify mode (and `row-seg-open-view` / `search-seg-open` strict validation) iterates `b = 0 .. nblocks - 1` to verify every block and structural invariant on demand.
-- **Pure state threading**: because Alien's engine core is pure (`step : (EngineState, Request) -> (EngineState, Response)`), the verified-block bitmap is a compact immutable `u8-vec` (updated via FBIP `!u8-vec` or copy-on-first-touch of a 129-byte vector, at most `nblocks` updates over the lifetime of a segment) stored in `RowSegView` / `SearchSegView` and threaded through `EngineState` (or returned alongside query results).
+- **`recover.aln` (`verify-one-seg`, [`lib/db_mobile/recover.aln`](../lib/db_mobile/recover.aln) (`:368-395`))**:
+  - Verifies `(ext-bytes-len b) == (sg/segentry-length se)` and `(ext-bytes-crc32c 0 b 0 (- n 4)) == (sg/segentry-crc32c se)` **directly in place over the `mmap`'d `ext-bytes`**, allocating **0 bytes** of segment data in the GC heap!
+  - Preserves 100% of [`docs/ALIEN-DB-MOBILE-DESIGN.md`](ALIEN-DB-MOBILE-DESIGN.md) section 6.7's open-time integrity contract: any single-bit corruption anywhere in any required segment fails open with `RecSegmentCorrupt` before replay or publication.
+- **`segment.aln` (`adms-decode-ext`)**:
+  - Decodes the 80-byte `ADMS v1` header via `ext-bytes-*` reads and returns a zero-copy payload view via `(ext-bytes-slice raw 80 (- n 84))` instead of `(sub raw 80 (- n 4))`.
+- **`RowSegView` (`lib/db_mobile/row_seg_view.aln`) and `SearchSegView` (`lib/db_mobile/search_seg.aln`)**:
+  - Store `ext-bytes` instead of `str` and read all headers, PKs, offsets, term blocks, postings, and pref12 tables via `ext-bytes-*` leaves.
+  - Retain **100% of existing P5 global PK monotonicity (`scan-pks-strict-asc`), offset monotonicity (`scan-offs-mono`), and ADMF cross-section consistency checks** on open.
 
 ---
 
@@ -364,59 +397,78 @@ Each opened `ADMS v2` view (`RowSegView` or `SearchSegView`) owns a small mutabl
 
 ### 7.1 Safety Argument Summary
 
-- **Memory safety**: pure code can only obtain an `ext-bytes` via `ext-bytes-from-str` (backed by a GC-traced immutable `str`) or `ffi-ext-bytes-wrap` (backed by a host-validated slot in `rt_ext_bytes_tab`). Every read checks overflow-safe bounds (section 4.2) and same-thread live generation (invariants E1-E3, section 3.3) before touching memory.
-- **GC soundness**: `ext-bytes` has one traced `val` slot (`+8`), zero raw pointers in GC-scanned slots, zero finalizers, and zero derived `ptr` values live across safepoints (AIR rule P1, checked by `xa-air-verify-mod` and `alien-ir-verify`).
-- **Integrity**: every byte read from an `ADMS v2` segment lies in one or more 64 KiB blocks whose Castagnoli CRC32C matched `block_crcs[b]`, which itself matched `footer_crc32c` and the durable `ADMN` manifest's `SegEntry.crc32c`.
+- **Memory safety**: pure `--caps none` code can obtain an `ext-bytes` only via `ext-bytes-from-str` (GC-traced immutable `str`) or `ffi-ext-bytes-wrap` (validated against the calling thread's own `TC.ext_bytes_tab_ptr`). Every read runs inside an audited runtime leaf that checks `desc.owner_id == TC.owner_id`, checks slot liveness/generation, and checks overflow-safe bounds before dereferencing memory.
+- **GC and verifier soundness**: kind `64` has one traced `val` slot (`+8`) registered in all 15 runtime scanner sites (section 3.4), zero finalizers, zero privileged ops in user AIR, and zero derived raw `ptr` values live across safepoints (AIR Rule P1).
+- **Integrity**: every required `ADMS v1` segment passes full whole-file CRC32C verification in place against `ADMN v1` `SegEntry.crc32c` and full P5 structural validation before open succeeds.
 
 ### 7.2 New Lean 4 Proof Obligations
 
 Added to [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean) (Init-only, `0 sorry`, 100% `#print axioms` audited, wired into `make verify-db-mobile` and `make verify`):
 
-- **`ext_bytes_bounds_no_overflow`**: for all 64-bit integers `byte_len`, `off`, `width` (or `n`) with `0 <= byte_len <= EXT_BYTES_MAX_LEN`, the overflow-safe guard `0 <= off && 0 <= width && width <= byte_len && off <= byte_len - width` implies `off + width <= byte_len` in mathematical `Nat` with zero `i64`/`u64` wraparound, and for nested sub-slices `(v.slice(off1, len1)).slice(off2, len2)`, the composed range `[off1 + off2, off1 + off2 + len2)` lies strictly within `[0, v.byte_len)`.
-- **`ext_bytes_pin_liveness`**: in a state-machine model of `rt_ext_bytes_tab` (states `FREE`, `LIVE`, `REVOKED`, `RETIRED`, monotonic 48-bit `gen`, `pin_count`, `owner_tid`), no `revoke`/`munmap` transition is enabled while any active snapshot or query holds a pin (`pin_count > 0`); once `revoke` runs, every descriptor carrying an older `(slot_idx, expected_gen)` fails the `state_gen == (expected_gen << 8) | 1` check on every subsequent read, even after the slot is reallocated with a newer `gen' > expected_gen`.
-- **`lazy_block_crc_complete`**: for any `ADMS v2` segment with `body_bytes = 80 + payload_len`, any valid payload range `[off, off + len)` (`len > 0`, `off + len <= payload_len`), and any byte index `k` with `80 + off <= k < 80 + off + len`, the block index `b = k / 65536` satisfies `b_lo <= b <= b_hi < nblocks`, so after `adms-v2-ensure-verified` succeeds, byte `k` is covered by a verified block CRC32C bound to `footer_crc32c`.
+- **`ext_bytes_bounds_u64_no_overflow`**:
+  - Proved over `UInt64` / `BitVec 64` (matching the exact emitted unsigned compare sequence).
+  - Given registration invariant `base_ptr + sub_off + byte_len <= 2^64` and `byte_len <= EXT_BYTES_MAX_LEN`, proves:
+    - for any fixed-width read `W in {1, 2, 4, 8}`, the guard `off >= 0 && byte_len >= W && off <= byte_len - W` implies `off + W <= byte_len` AND `base_ptr + sub_off + off + W <= 2^64` with zero 64-bit wraparound;
+    - for any slice `[off, off + n)`, the guard `off >= 0 && n >= 0 && n <= byte_len && off <= byte_len - n` admits valid full-length (`off = 0, n = byte_len`) and empty-at-end (`off = byte_len, n = 0`) slices, and nested slice composition stays within `[0, v.byte_len]` with zero wraparound.
+- **`ext_bytes_owner_epoch_safety`**:
+  - Models the per-thread TC mapping table (`owner_id` strictly monotonic and never reused across threads, `ffi_depth : Nat`, slots with `state in {FREE, LIVE, REVOKED, RETIRED}`, monotonic 48-bit `gen >= 1`, `pin_count : Nat`) with transitions:
+    - `register(T, base, len, tag)`
+    - `pin(T, tok)` / `unpin(T, tok)` (checked arithmetic)
+    - `read(T, desc)` (active Alien frame: `ffi_depth(T) >= 1`)
+    - `revoke(T, tok)` (requires `ffi_depth(T) == 0 && pin_count == 0`)
+    - `force_revoke_tag(T, tag)` (requires `ffi_depth(T) == 0`)
+    - `force_revoke_thread(T)` (requires `ffi_depth(T) == 0`)
+  - Proves:
+    - **Zero cross-thread access**: no `read(T', desc)` on any thread `T' != T` ever accesses `T`'s table or dereferences `desc.base_ptr`.
+    - **Zero use-after-unmap**: every `read(T, desc)` that dereferences `base_ptr` occurs strictly between `register(T, s, g)` and the first `revoke` / `force_revoke_*` of `(T, s, g)` on the same thread `T`; once revoked, no stale descriptor `(s, g)` ever passes the `state_gen == (g << 8) | 1` check, even after slot `s` is reused with `g' > g`.
+- **Explicit proof boundary**: Lean 4 proves the 64-bit bounds/address arithmetic and the per-thread owner/epoch state machine. Copying-GC forwarding, `with-arena` evacuation, `-O1 == -O2` parity, and POSIX `mmap`/`munmap` behavior are verified by `xa-air-verify-mod`, `alien-ir-verify`, C11 ASan/UBSan/Valgrind (`make test-sanitizers`), and the Wave R2-1/R2-2/R2-3 runtime tests.
 
 ---
 
-## 8. Benchmark Methodology, Honest Expected Outcomes, and Wave Plan
+## 8. Benchmark Methodology, Experimental Hypotheses, and Wave Plan
 
-### 8.1 Measurement Plan
+### 8.1 Matched Measurement Plan
 
-Every benchmark runs on Linux x86-64 (quiet host, >= 5 runs, medians of per-run percentiles, matched corpus and query log per [`docs/ALIEN-DB-MOBILE-DESIGN.md`](ALIEN-DB-MOBILE-DESIGN.md) section 12.4) and AArch64 (`qemu-aarch64` for functional parity; physical Apple Silicon / Android 15 when attached, labeled accordingly):
+Wave R2-3 adds a dedicated **isolated-process file-backed reopen + first-query benchmark** on Linux x86-64 (quiet host, >= 5 runs, medians of per-run percentiles, matched corpus and query log per [`docs/ALIEN-DB-MOBILE-DESIGN.md`](ALIEN-DB-MOBILE-DESIGN.md) section 12.4) and functional parity on AArch64 (`qemu-aarch64` / physical hardware when attached, labeled explicitly):
 
-- **Memory breakdown (W6)**: report **all three** counters from `/proc/self/status` for each isolated process:
-  - `VmHWM` (peak total RSS including faulted file pages);
-  - `RssAnon` (peak dirty anonymous heap memory);
-  - `RssFile` (clean reclaimable file-backed page-cache pages).
-  - On Apple platforms, report lifetime peak `phys_footprint` via `task_info(TASK_VM_INFO)` (which excludes clean read-only file-backed mappings; explicitly labeled alongside Linux counters and never conflated).
-- **Cold/warm open latency (W5 & W3 reopen)**:
-  - 100k-record W5 open (`ADRS v2` + `ADMF v1` inside `ADMS v2` with `ext-bytes` + `mmap`) vs SQLite3 WAL + FTS5 (`1.39 ms` baseline).
-  - W3 durable OLTP reopen vs SQLite3 WAL `full` (`0.39 ms` baseline).
-- **Hot-path search & OLTP regression check (W2 & W3)**:
-  - Verify `ext-bytes` inline reads cause zero regression (target `<= 5%` variance, exact bit-identical `match_hash`, `srank_hash`, `point_hash`, `range_hash`) on W2 search-as-you-type (`p50`/`p99`) and W3 point/range reads vs heap `str`.
-- **Fallback parity**: run the same correctness and differential suite with `mmap_enabled = false` and on `wasm32-wasi` (Node/Bun).
+- **Matched reopen + first-query workload (100k docs, `ADRS v2` + `ADMF v1` in `ADMS v1` vs SQLite3 WAL + FTS5)**:
+  - Each run spawns a fresh isolated process for AlienDB Mobile and a fresh isolated process for SQLite3 opening the same pre-built 100k-record database on disk, executing the matched first query (point lookup + `pref12-top200`), and exiting.
+  - **Page-cache control**: separately measure and label:
+    - **Warm page-cache reopen** (files recently read/written, matching existing `bench_w3_durable.c`);
+    - **Cold page-cache reopen** (issuing `posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)` on both engines' database files before spawning the fresh process).
+  - **SQLite3 `PRAGMA mmap_size` disclosure and matching**: run SQLite3 in **both** configurations: default `PRAGMA mmap_size = 0` AND matched `PRAGMA mmap_size = 536870912` (512 MiB).
+- **Matched memory counters** (reported identically for BOTH Alien and SQLite3 from `/proc/self/status`):
+  - `VmHWM` (lifetime peak total RSS including faulted file pages);
+  - Named-point sampled `RssAnon` and `RssFile` at three fixed points: (1) immediately after `open`, (2) after first query, (3) after 100 queries.
+  - Never compare sampled `RssAnon` of one engine against `VmHWM` of the other. On Apple hardware, report `phys_footprint` separately and only from physical-device runs.
+- **Hot-path regression check (W2 & W3)**:
+  - Measure W2 search-as-you-type (`p50`/`p99`) and W3 OLTP point/range latency with `ext-bytes` runtime leaves vs heap `str`, verifying bit-identical `match_hash`, `srank_hash`, `point_hash`, and `range_hash`.
+- **Fallback and Wasm32 parity**:
+  - Run the full correctness and differential suite with `mmap_enabled = false` and on `wasm32-wasi` (Node/Bun), plus ratchet stripped `wasm32` raw and gzip binary size delta (`0 B` on programs not using `ext-bytes`).
 
-### 8.2 Honest Expected Outcomes
+### 8.2 Experimental Hypotheses (No Pre-Measurement Claims)
 
-- **100k `VmHWM` / `RssAnon`**: expected to drop from **245.8 MiB** toward **10-30 MiB** `RssAnon` (exact value measured in Wave R2-3 after wiring `RowSegView` + `SearchSegView`, since only active deltas, small bitmaps, and query transients remain in the GC heap).
-- **100k W5 open and W3 reopen**: expected to drop from **14.50 ms** and **24.32 ms** to **`< 1.0 ms`** (touching `< 64 KiB` on open instead of copying and CRC-scanning tens of MiB).
-- **Wasm32**: `wasm32` has no POSIX `mmap`, so Wasm32 keeps heap-backed `ext-bytes` via `ext-bytes-from-str`; Wasm32 still benefits from `ADMS v2` lazy block CRC on open when chunks are paged, and pays zero binary-size bloat for native `mmap` code.
-- **Sealed `ADME v1`**: encrypted segments continue decrypting 64 KiB chunks into heap buffers; `ext-bytes` does not change encrypted-segment RSS.
-- **No pre-measurement headline claims**: all numbers above are projections; published docs and charts will report only measured Wave R2-3 results.
+All performance and footprint figures will be measured and reported honestly in Wave R2-3. The architectural hypotheses being tested are:
+
+- **Anonymous heap (`RssAnon`)**: eliminating the `pread` -> `str` -> `sub` copies of immutable `ADRS v2` and `ADMF v1` segments is expected to remove segment-size scaling from Alien's `RssAnon` during reopen and query, moving segment pages into evictable `RssFile`.
+- **Reopen latency**: replacing `pread` + GC heap allocation + `sub` copy with `mmap` + in-place hardware CRC32C is expected to reduce reopen latency on `ADMS v1` segments while preserving 100% open-time integrity. (Note: because `ADMS v1` still CRCs the whole segment on open, open latency scales linearly with segment bytes at CRC32C bandwidth; sub-millisecond lazy open on >50 MiB segments is explicitly out of scope for R2 and deferred to any future `ADMS v2` addendum.)
+- **Hot-path overhead**: `call.rt` `nogc` leaf overhead vs inline `str` loads will be measured directly on W2/W3; if any hot loop shows measurable call overhead, a future follow-up can evaluate a verified typed AIR-L op without changing the public API or safety contract.
 
 ### 8.3 Delivery Wave Plan
 
-- **Wave R2-1: Compiler & Runtime `ext-bytes` Core + Lean Bounds/Pin Proofs**:
-  - Add kind `64` (`ext-bytes`) to `src/xa_air.aln`, `src/xa_comp_types.aln`, `src/xa_air_rt_core.aln`, `src/xa_air_rt_w1_sys_gc.aln`, and `src/xa_comp_word.aln` (inline fast paths + polymorphic slow-path support).
-  - Implement `rt_ext_bytes_tab` and host C ABI (`alien_ext_bytes_register`, `_pin`, `_unpin`, `_revoke`, `_force_revoke_tag`) + `ffi-ext-bytes-wrap` on x86-64 and AArch64; heap-backed-only lowering on `wasm32`.
-  - Regenerate x86-64 template shards (`make templates`) and verify Stage-2 == Stage-3 fixed point, `-O1 == -O2 == GC64K` parity, `alien-ir-verify`, `qemu-aarch64`, and `wasm32` under Node/Bun.
-  - Land Lean 4 theorems `ext_bytes_bounds_no_overflow` and `ext_bytes_pin_liveness` in `bench/verify/db_mobile/DbMobileProofs.lean`.
-  - Tests: GC stress across forced minor/major collections and `with-arena` evacuation, wrong-thread and `par-let` trap rejection, freeze rejection, stale/revoked generation rejection, overflow boundary offsets (`INT64_MAX`, negative, `len - W + 1`), and `alien_lib_thread_detach` busy check.
-- **Wave R2-2: POSIX `mmap` Host Adapter + `ADMS v2` Lazy 64 KiB Block CRC32C**:
-  - Add `mmap` segment mapping (with immediate `close(fd)`, `fstat` regular-file + exact-length check, VA cap, `mmap_enabled = false` fallback, and trap-drain `force_revoke_tag`) to `ext/db_mobile/core/adm_store_posix.c` and `adm_core.c` under `-Wall -Wextra -Werror` and `make test-sanitizers` (ASan, UBSan, Valgrind).
-  - Implement `ADMS v2` block-CRC32C encoder, lazy opener, verified-block bitmap, and `adms-v2-ensure-verified` in `lib/db_mobile/segment.aln` (preserving 100% `ADMS v1` read compatibility).
-  - Land Lean 4 theorem `lazy_block_crc_complete` in `bench/verify/db_mobile/DbMobileProofs.lean`.
-  - Tests: single-bit corruption in header, footer, block 0, middle block, and final partial block (all caught fail-closed before interpretation), 23-fd budget verification with 448 mapped segments, `mmap_enabled = false` fallback parity, and trap-drain zero-leak test under ASan/UBSan.
-- **Wave R2-3: `RowSegView` / `SearchSegView` Wiring, Benchmarks, and Doc Sync**:
-  - Migrate `RowSegView` (`lib/db_mobile/row_seg_view.aln`) and `SearchSegView` (`lib/db_mobile/search_seg.aln`) to `ext-bytes` + `ADMS v2` lazy block verification (with `ext-bytes-from-str` on Wasm32, sealed `ADME v1`, and pure unit tests).
-  - Run `make check`, `make test-db-mobile`, `make verify-db-mobile`, `make test-sanitizers`, and W2/W3/W5/W6 benchmarks (`bench/db_mobile/run_bench.aln`, `bench/db_mobile/run_w3w4_bench.aln`); update `bench/db_mobile/results*.json`, charts, and user docs per `AGENTS.md` Rule 13.
+- **Wave R2-1: Compiler, Per-Thread Runtime `ext-bytes` Core, All 15 GC/Transfer Sites, and Lean Proofs**:
+  - Add kind `64` (`ext-bytes`) to `src/xa_air.aln`, `src/xa_comp_types.aln`, `rt_tail_guard` (x86-64, AArch64, `wasm32`), and all 15 GC/arena/remset/freeze/transfer/capture/sandbox/ACR sites listed in section 3.4, plus the Phase-0 kind-64 lint check.
+  - Implement per-thread TC fields (`TC+73712..73744`), `rt_ext_bytes_next_owner_id`, `(attrs noguard no-tc)` C-ABI routines (`alien_ext_bytes_register`, `_pin`, `_unpin`, `_revoke`, `_force_revoke_tag`, `_force_revoke_thread`), `rt_lib_thread_detach` busy check, `rt_lib_tc_free` cleanup, `ffi-ext-bytes-wrap` (compile-time error on `wasm32`), and dedicated `nogc` runtime leaves in `src/xa_air_rt_w1_data_ext_bytes.aln`.
+  - Gate `wasm32` behind `"has-ext-bytes"` in `src/xa_be_wasm_vec.aln` and `src/xa_be_wasm_diet.aln`; enforce `-O2` AST CSE invalidation across `!ffi` / `extern-c` calls in `src/xa_comp_o2.aln`; enforce deterministic pre-schedule `par-let`/`pmap`/`pfold`/`future` rejection.
+  - Regenerate x86-64 template shards (`make templates`) and verify Stage-2 == Stage-3 fixed point, `-O1 == -O2 == GC64K` parity, `xa-air-verify-mod`, `alien-ir-verify`, `qemu-aarch64`, and `wasm32` (`0 B` stripped raw/gzip delta on non-`ext-bytes` programs).
+  - Land Lean 4 theorems `ext_bytes_bounds_u64_no_overflow` and `ext_bytes_owner_epoch_safety` in `bench/verify/db_mobile/DbMobileProofs.lean`.
+  - Named tests: minor/major GC & `with-arena` evacuation with `ext-bytes` (and nested sub-slices) as sole reference to a movable `str`; lock-safe global freeze rejection followed by a second valid freeze; actor `send`/`spawn`/ACR/sandbox-iso rejection of host-mapped views and safe relocation of heap-backed views; forced serial vs pool `par-let` deterministic rejection; wrong-thread trap (zero table read), `TC.ffi_depth != 0` revoke rejection, stale generation trap after slot reuse, checked pin overflow/underflow, `rt_val_hash` map-key rejection, `rt_tail_guard` `-> ext-bytes` test, `-O1 == -O2` read/revoke/read differential test across calls, and `alien_lib_thread_detach` busy check.
+- **Wave R2-2: POSIX `mmap` Host Adapter, Safe Open/Fallback, and `!ffi` <-> Pure `step-load-ext`**:
+  - Implement `mmap` segment mapping (compile-time `O_NOFOLLOW != 0`, `O_NONBLOCK` + authoritative `fstat`, immediate `close(fd)`, VA cap + per-DB reservation, automatic bounded `pread` fallback, full partial-error cleanup) in `ext/db_mobile/core/adm_store_posix.c` and `adm_core.c` under `-Wall -Wextra -Werror` and `make test-sanitizers` (ASan, UBSan, Valgrind).
+  - Wire both R1 direct-handle mode (`adm_load_ext_r1` + immediate `ffi_depth == 0` revoke) and legacy `adm_serve_loop` mode (`ADM_CMD_LOAD_EXT` + `force_revoke_thread` after loop exit before `thread_detach`).
+  - Wire `CoreState.loaded-segs` (`(map str ext-bytes)`), pure `step-load-ext`, in-place `ext-bytes-crc32c` in `recover.aln`, and zero-copy `adms-decode-ext` in `segment.aln`.
+  - Named tests: named FIFO rejection (non-blocking), symlink rejection (`O_NOFOLLOW`), partial-failure cleanup (`mmap` succeeds, `register` fails), 4 KiB and 16 KiB VA-cap exhaustion and two-database 448-segment fallback tests (settle exact page-rounding cap tuning in Wave R2-2), 23-fd budget verification with 448 mapped segments, `mmap_enabled = false` fallback parity (including >16 MiB segments), and trap-drain + implicit pthread-exit zero-leak tests under ASan/UBSan/Valgrind.
+- **Wave R2-3: `RowSegView` / `SearchSegView` Wiring, Matched Benchmarks, and Doc Sync**:
+  - Migrate `RowSegView` (`lib/db_mobile/row_seg_view.aln`) and `SearchSegView` (`lib/db_mobile/search_seg.aln`) to `ext-bytes` while keeping 100% of P5 global monotonicity and ADMF consistency checks.
+  - Run `make check`, `make test-db-mobile`, `make verify-db-mobile`, `make test-sanitizers`, and the new matched isolated-process reopen + W2/W3/W5/W6 benchmarks (`mmap_size = 0` and `512 MiB` on SQLite3, warm and `POSIX_FADV_DONTNEED` cold).
+  - Update `bench/db_mobile/results*.json`, charts, and user docs per `AGENTS.md` Rule 13.
