@@ -1247,6 +1247,32 @@
        (progn (print "[FAIL] wasm32 decode-only isolation check: media_decode wasm leaked jpeg_enc/jpeg_fdct symbols") 1))
       (t (progn (print "[PASS] wasm32 unstripped decode-only symbol isolation: 0 jpeg_enc/jpeg_fdct symbols in jpeg_decode & media_decode") 0)))))
 
+;; Edge-case R4 SIMD128 probe helpers covering exact-fit macc hw_done drops, 64-bit sdiv/sy0, INT32_MIN/MAX, 0-taps, and str/overlap byte-op.
+(def- r4-simd-edge-probe-src () -> str
+  (cat "(def- f-i32e ((v !i32-vec) (i i64) (n i64)) -> i32-vec\n"
+       "  (if (fx>= i n) v (f-i32e (i32-vec-set v i (cond ((fx= (mod i 5) 0) -2147483648) ((fx= (mod i 5) 1) 2147483647) ((fx= (mod i 5) 2) -1) ((fx= (mod i 5) 3) 0) (t (fx- (fx* i 999983) 40000000)))) (fx+ i 1) n)))\n"
+       "(def- t-edge () -> str\n"
+       "  (let* ((a (mk-u8 80 11)) (b (mk-u8 80 41)) (sa (bytes-from-tvec a 0 80)) (sb (bytes-from-tvec b 0 80))\n"
+       "         (b1 (u8-vec-byte-op 2 (mk-u8 80 1) 3 sa 5 sb 7 49))\n"
+       "         (v3 (mk-u8 80 31)) (b2 (u8-vec-byte-op 3 v3 1 v3 2 b 0 64))\n"
+       "         (offs0 (mk-i64 '(0 0 0 0) 0 (i64-vec-make 4 0))) (s1 (mk-u8 160 22))\n"
+       "         (m1 (u8-vec-macc-u8 (mk-u8 32 0) 0 (mk-u8 125 91) s1 s1 s1 offs0 (mk-i64 '(1 32 65535 0 0 0 4 0 0 0 536870912 0) 0 (i64-vec-make 12 0))))\n"
+       "         (m2 (u8-vec-macc-u8 (mk-u8 16 0) 0 (mk-u8 15 92) s1 s1 s1 offs0 (mk-i64 '(1 16 -65535 0 0 0 -4 0 0 0 -536870912 31) 0 (i64-vec-make 12 0))))\n"
+       "         (m3 (u8-vec-macc-u8 (mk-u8 32 0) 0 (mk-u8 31 93) s1 s1 s1 offs0 (mk-i64 '(1 32 500 0 0 0 -4 0 0 0 0 7) 0 (i64-vec-make 12 0))))\n"
+       "         (m4 (u8-vec-macc-u8 (mk-u8 16 0) 0 (mk-u8 8 94) s1 s1 s1 offs0 (mk-i64 '(1 16 500 0 0 0 -2 0 0 0 0 7) 0 (i64-vec-make 12 0))))\n"
+       "         (m5 (u8-vec-macc-u8 (mk-u8 32 0) 0 (mk-u8 94 95) s1 s1 s1 offs0 (mk-i64 '(1 32 300 0 0 0 3 0 0 0 64 8) 0 (i64-vec-make 12 0))))\n"
+       "         (ti (mk-i64 '(0 1 2 3 4 5) 0 (i64-vec-make 6 0))) (to (mk-i64 '(0 4 4 6) 0 (i64-vec-make 4 0)))\n"
+       "         (tw (mk-i64 '(1048576 1048576 1048576 1048576 -1048576 -1048576) 0 (i64-vec-make 6 0)))\n"
+       "         (twp (mk-i64 '(1048576 1048576 1048576 1048576 1048576 1048576) 0 (i64-vec-make 6 0)))\n"
+       "         (h1 (u8-vec-resample-h (i32-vec-make 16 0) 2 (mk-u8 128 55) 4 ti tw to (mk-i64 '(3 4 0 -536870912 0) 0 (i64-vec-make 5 0))))\n"
+       "         (h2 (u8-vec-resample-h (i32-vec-make 16 0) 1 (mk-u8 128 55) 3 ti twp to (mk-i64 '(3 4 1 536870912 5000000000) 0 (i64-vec-make 5 0))))\n"
+       "         (hb (f-i32e (i32-vec-make 100 0) 0 100)) (vti (mk-i64 '(5000000000 5000000001 5000000002 5000000003) 0 (i64-vec-make 4 0)))\n"
+       "         (vtw (mk-i64 '(-1048576 1048576 -500000 500000) 0 (i64-vec-make 4 0))) (vto (mk-i64 '(0 0 2 2 4) 0 (i64-vec-make 5 0)))\n"
+       "         (v1 (u8-vec-resample-v16 (u8-vec-make 64 9) 5 hb 15 vti vtw vto (mk-i64 '(3 3 3 5000000000 1 13 0 -100000 30) 0 (i64-vec-make 9 0))))\n"
+       "         (v2 (u8-vec-resample-v16 (u8-vec-make 64 9) 5 hb 15 vti vtw vto (mk-i64 '(3 3 3 5000000000 1 13 1 -536870912 10000000000000) 0 (i64-vec-make 9 0)))))\n"
+       "    (psha (cat (su8 b1) (su8 b2) (su8 m1) (su8 m2) (su8 m3) (su8 m4) (su8 m5)\n"
+       "               (su8 (i32b h1 0 16 (u8-vec-make 64 0))) (su8 (i32b h2 0 16 (u8-vec-make 64 0))) (su8 v1) (su8 v2)))))\n"))
+
 ;; Self-contained Alien probe exercising all 7 R4 media builtins across edge lengths and modes.
 (def- r4-simd-probe-src () -> str
   (cat (probe-hex-prelude)
@@ -1292,10 +1318,11 @@
        "               (mk-i64 (if (fx= m 0) '(-1024 9216 9216 -1024) '(4096 4096 4096 4096)) 0 (i64-vec-make 4 0))\n"
        "               (mk-i64 '(0 4) 0 (i64-vec-make 2 0)) (mk-i64 (list oc 1 4 0 0 hs m 8192 (if (fx= m 0) 14 16384)) 0 (i64-vec-make 9 0)))))\n"
        "    (psha (cat (su8 (i32b hb 0 (i32-vec-len hb) (u8-vec-make (fxshl (i32-vec-len hb) 2) 0))) (su8 vd)))))\n"
+       (r4-simd-edge-probe-src)
        "(def main () -> i64 (!io)\n"
        "  (print (psha (cat (t-bo 0 '(0 1 15 16 17 31 32 64) \"bo\") (t-sw '(1546 2691 2628 2560) '(0 1 3 4 5 15 16 17 32 64) \"sw\")\n"
        "                    (t-il 2 '(0 1 15 16 17 31 32 64) \"il\") (t-mc '(0 1 15 16 17 31 32 64) \"mc\")\n"
-       "                    (t-rs 16 0) (t-rs 17 1) (t-rs 64 0)))) 0)\n"))
+       "                    (t-rs 16 0) (t-rs 17 1) (t-rs 64 0) (t-edge)))) 0)\n"))
 
 ;; JS checker verifying decoded SIMD128 0xFD instruction counts (0 in --wasm-no-simd), all 7 R4 leaf dispatches
 ;; (proven via per-leaf unreachable trap injection), and exact output parity vs native.
