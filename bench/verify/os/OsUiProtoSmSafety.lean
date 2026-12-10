@@ -309,18 +309,51 @@ theorem xfer_detach_ok_iff (tok exp_len act_len : Int)
   simp only [Bool.and_eq_true, decide_eq_true_eq]
   constructor <;> intro hc <;> omega
 
+theorem xfer_next_token_detach_iff (e a r : Int)
+    (he : inFix61 e) (ha : inFix61 a) (hr : inFix61 r) :
+    os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a r = 2 <->
+    (r = 0 /\ os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1) := by
+  have hd_in : inFix61 (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a) := by
+    unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed; split <;> unfold inFix61 <;> omega
+  unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed
+  rw [aFxWrap_of_inFix61 hr, aFxWrap_of_inFix61 hd_in, w0, w1]
+  constructor
+  . intro h2
+    by_cases hr1 : r = 1
+    . subst hr1
+      have hy : (decide ((1 : Int) = 1) && decide ((1 : Int) = 1)) = true := by decide
+      rw [dite_eq_left hy] at h2; omega
+    . have hn1 : Not ((decide ((1 : Int) = 1) && decide (r = 1)) = true) := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+      rw [dite_eq_right hn1] at h2
+      by_cases hr0 : r = 0
+      . rw [dite_eq_left hr0] at h2
+        by_cases hd1 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1
+        . exact And.intro hr0 hd1
+        . have hdf : Not (decide (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1) = true) := by
+            simp only [decide_eq_true_eq]; exact hd1
+          rw [dite_eq_right hdf] at h2; omega
+      . rw [dite_eq_right hr0] at h2
+        have hf : Not (false = true) := by decide
+        rw [dite_eq_right hf] at h2; omega
+  . intro hpre
+    have hr0 := hpre.1
+    have hd1 := hpre.2
+    have hn1 : Not ((decide ((1 : Int) = 1) && decide (r = 1)) = true) := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+    rw [dite_eq_right hn1, dite_eq_left hr0]
+    have hdt : decide (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1) = true := by
+      simp only [decide_eq_true_eq]; exact hd1
+    rw [dite_eq_left hdt]
+
 theorem xfer_next_token_single_detach (exp_len act_len exp2 act2 : Int)
     (h1 : inFix61 exp_len) (h2 : inFix61 act_len) (h3 : inFix61 exp2) (h4 : inFix61 act2)
     (hok : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 exp_len act_len = 1) :
     let next_tok := os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 exp_len act_len 0
     next_tok = 2 /\ os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed next_tok exp2 act2 = 0 := by
   dsimp only
-  have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 exp_len act_len 0 = 2 := by
-    unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed
-    rw [hok, w0, w1]
-    have hne : Not ((decide ((1 : Int) = 1) && decide ((0 : Int) = 1)) = true) := by decide
-    have h1eq1 : (1 : Int) = 1 := rfl
-    rw [dite_eq_right hne, dite_eq_left h1eq1]
+  have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 exp_len act_len 0 = 2 :=
+    (xfer_next_token_detach_iff exp_len act_len 0 h1 h2 (by unfold inFix61; omega)).mpr (And.intro rfl hok)
   rw [hnt]
   refine And.intro rfl ?_
   unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed
@@ -571,10 +604,10 @@ theorem dag_rank_bounds (lid : Int) :
   unfold os_ui_proto_sm_os_ui_psm_dag_rank_typed
   repeat (split <;> try omega)
 
-theorem dag_acquire_ok_iff (held_rank next_lock : Int)
-    (h1 : inFix61 held_rank) (h2 : inFix61 next_lock) :
-    os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed held_rank next_lock = 1 <->
-    (0 <= held_rank /\ held_rank <= 7 /\
+theorem dag_acquire_ok_iff (held_rank hal_held next_lock : Int)
+    (h1 : inFix61 held_rank) (hhal : inFix61 hal_held) (h2 : inFix61 next_lock) :
+    os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed held_rank hal_held next_lock = 1 <->
+    (hal_held = 0 /\ 0 <= held_rank /\ held_rank <= 7 /\
      1 <= next_lock /\ next_lock <= 7 /\
      held_rank < next_lock) := by
   have hrb := dag_rank_bounds next_lock
@@ -583,25 +616,41 @@ theorem dag_acquire_ok_iff (held_rank next_lock : Int)
   have hr := dag_rank_iff next_lock h2
   unfold os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed
   dsimp only
-  rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 hri, w0, w7, dite_10_eq_1]
+  rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 hhal, aFxWrap_of_inFix61 hri, w0, w7, dite_10_eq_1]
   simp only [Bool.and_eq_true, decide_eq_true_eq]
   by_cases hrg : 1 <= next_lock /\ next_lock <= 7
   . rw [hr.1 hrg]; constructor <;> intro hc <;> omega
   . rw [hr.2 (by omega)]; constructor <;> intro hc <;> omega
 
-theorem dag_acquire_strict_order (held_rank next_lock : Int)
-    (h1 : inFix61 held_rank) (h2 : inFix61 next_lock)
-    (hok : os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed held_rank next_lock = 1) :
+theorem dag_acquire_blocks_when_hal_held (held_rank hal_held next_lock : Int)
+    (h1 : inFix61 held_rank) (hhal : inFix61 hal_held) (h2 : inFix61 next_lock)
+    (hheld : Ne hal_held 0) :
+    os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed held_rank hal_held next_lock = 0 := by
+  have hrb := dag_rank_bounds next_lock
+  have hri : inFix61 (os_ui_proto_sm_os_ui_psm_dag_rank_typed next_lock) := by
+    unfold inFix61; omega
+  unfold os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed
+  dsimp only
+  rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 hhal, aFxWrap_of_inFix61 hri, w0, w7, dite_10_eq_0]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  intro hc
+  exact absurd hc.1.1.1.1 hheld
+
+theorem dag_acquire_strict_order (held_rank hal_held next_lock : Int)
+    (h1 : inFix61 held_rank) (hhal : inFix61 hal_held) (h2 : inFix61 next_lock)
+    (hok : os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed held_rank hal_held next_lock = 1) :
+    hal_held = 0 /\
     held_rank < os_ui_proto_sm_os_ui_psm_dag_rank_typed next_lock /\
     os_ui_proto_sm_os_ui_psm_dag_rank_typed next_lock <= 7 := by
-  have hpre := (dag_acquire_ok_iff held_rank next_lock h1 h2).mp hok
-  have hr := (dag_rank_iff next_lock h2).1 (And.intro (hpre.2.2.1) (hpre.2.2.2.1))
+  have hpre := (dag_acquire_ok_iff held_rank hal_held next_lock h1 hhal h2).mp hok
+  have hr := (dag_rank_iff next_lock h2).1 (And.intro (hpre.2.2.2.1) (hpre.2.2.2.2.1))
   rw [hr]
   omega
 
-theorem dag_permit_is_innermost_leaf (next_lock : Int) (h2 : inFix61 next_lock) :
-    os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed 7 next_lock = 0 := by
-  have hiff := dag_acquire_ok_iff 7 next_lock (by unfold inFix61; omega) h2
+theorem dag_permit_is_innermost_leaf (hal_held next_lock : Int)
+    (hhal : inFix61 hal_held) (h2 : inFix61 next_lock) :
+    os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed 7 hal_held next_lock = 0 := by
+  have hiff := dag_acquire_ok_iff 7 hal_held next_lock (by unfold inFix61; omega) hhal h2
   unfold os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed at hiff |-
   dsimp only at hiff |-
   rw [dite_10_eq_0]; intro ht
@@ -772,7 +821,7 @@ theorem burn_allowed_iff (unused tgt cgen lcgen dep ldep now dl lok fro qs vb va
      1 <= dep /\ dep <= PSM_MAX_ID /\ dep = ldep /\
      0 <= now /\ now <= PSM_MAX_ID /\
      0 <= dl /\ dl <= PSM_MAX_ID /\
-     now <= dl /\ lok = 1 /\ fro = 0 /\ qs = 1 /\
+     now <= dl /\ lok = 1 /\ fro = 0 /\ qs = 0 /\
      0 <= vb /\ vb <= PSM_MAX_ID /\ vb % 2 = 0 /\ vb = va) := by
   have hsn := ver_snapshot_ok_iff vb va h12 h13
   have hsn_in := ver_snapshot_inFix61 vb va
@@ -800,7 +849,7 @@ theorem burn_blocked_by_fence_or_stale_or_updating
     (h9 : inFix61 lok) (h10 : inFix61 fro) (h11 : inFix61 qs)
     (h12 : inFix61 vb) (h13 : inFix61 va)
     (hbad : Ne unused 1 \/ Ne tgt 1 \/ Ne cgen lcgen \/ Ne dep ldep \/
-            now > dl \/ Ne lok 1 \/ Ne fro 0 \/ Ne qs 1 \/ vb % 2 = 1 \/ Ne vb va) :
+            now > dl \/ Ne lok 1 \/ Ne fro 0 \/ Ne qs 0 \/ vb % 2 = 1 \/ Ne vb va) :
     os_ui_proto_sm_os_ui_psm_burn_allowed_typed unused tgt cgen lcgen dep ldep now dl lok fro qs vb va = 0 := by
   have hiff := burn_allowed_iff unused tgt cgen lcgen dep ldep now dl lok fro qs vb va
                  h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13
@@ -808,6 +857,23 @@ theorem burn_blocked_by_fence_or_stale_or_updating
   rw [dite_10_eq_0]; intro ht
   have hpre := hiff.mp ((dite_10_eq_1).mpr ht)
   rcases hbad with hb | hb | hb | hb | hb | hb | hb | hb | hb | hb <;> omega
+
+-- Explicitly proves that every non-RUNNING quarantine state (PENDING=1, QUARANTINED=2,
+-- RECOVERING=3) blocks receipt-burn directly over the extracted kernel.
+theorem burn_blocked_by_non_running_qstates
+    (unused tgt cgen lcgen dep ldep now dl lok fro qs vb va : Int)
+    (h1 : inFix61 unused) (h2 : inFix61 tgt) (h3 : inFix61 cgen) (h4 : inFix61 lcgen)
+    (h5 : inFix61 dep) (h6 : inFix61 ldep) (h7 : inFix61 now) (h8 : inFix61 dl)
+    (h9 : inFix61 lok) (h10 : inFix61 fro) (h11 : inFix61 qs)
+    (h12 : inFix61 vb) (h13 : inFix61 va)
+    (hqs : qs = 1 \/ qs = 2 \/ qs = 3) :
+    os_ui_proto_sm_os_ui_psm_burn_allowed_typed unused tgt cgen lcgen dep ldep now dl lok fro qs vb va = 0 := by
+  unfold os_ui_proto_sm_os_ui_psm_burn_allowed_typed
+  rw [aFxWrap_of_inFix61 h11, w0, dite_10_eq_0]
+  simp only [dite_bool_true_iff, decide_eq_true_eq]
+  intro hc
+  let And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro _ (And.intro hq _))))))))))))))) := hc
+  rcases hqs with rfl | rfl | rfl <;> omega
 
 theorem burn_next_spent_permanent (bok tgt cgen lcgen dep ldep now dl lok fro qs vb va : Int)
     (h2 : inFix61 tgt) (h3 : inFix61 cgen) (h4 : inFix61 lcgen)
@@ -907,8 +973,14 @@ private theorem countDetaches_dead (tok : Int) (ht : inFix61 tok) (hne : Ne tok 
         rw [hd0, aFxWrap_of_inFix61 ht, aFxWrap_of_inFix61 h3, w0, w1]
         have hn1 : Not ((decide (tok = 1) && decide (r = 1)) = true) := by
           simp only [Bool.and_eq_true, decide_eq_true_eq]; intro hc; exact absurd hc.1 hne
-        have hn2 : Not ((0 : Int) = 1) := by omega
-        rw [dite_eq_right hn1, dite_eq_right hn2]
+        rw [dite_eq_right hn1]
+        by_cases hr0 : r = 0
+        . rw [dite_eq_left hr0]
+          have hn2 : Not (decide ((0 : Int) = 1) = true) := by decide
+          rw [dite_eq_right hn2]
+        . rw [dite_eq_right hr0]
+          have hf : Not (false = true) := by decide
+          rw [dite_eq_right hf]
       rw [hd0, hnt]
       have hne01 : Not ((decide (r = 0) && decide ((0 : Int) = 1)) = true) := by
         simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
@@ -917,6 +989,7 @@ private theorem countDetaches_dead (tok : Int) (ht : inFix61 tok) (hne : Ne tok 
 
 -- Multi-step trace theorem 2: across ANY arbitrary List TokStep starting from READY(1),
 -- at most ONE detach succeeds across the entire trace (strict 1-send token linearity).
+-- With tightened os-ui-psm-xfer-next-token, countDetaches counts a step iff next_token == 2.
 theorem xfer_trace_no_double_detach (trace : List TokStep) :
     countDetaches 1 trace <= 1 := by
   induction trace with
@@ -935,31 +1008,39 @@ theorem xfer_trace_no_double_detach (trace : List TokStep) :
           simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
         rw [ite_eq_right hf]
         omega
-      . by_cases hd1 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1
-        . have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a r = 2 := by
+      . by_cases hr0 : r = 0
+        . subst hr0
+          by_cases hd1 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1
+          . have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a 0 = 2 :=
+              (xfer_next_token_detach_iff e a 0 h1 h2 (by unfold inFix61; omega)).mpr (And.intro rfl hd1)
+            rw [hd1, hnt, countDetaches_dead 2 (by unfold inFix61; omega) (by omega) rest]
+            split <;> omega
+          . have hd0 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 0 := by
+              unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed at hd1 |-
+              rw [dite_10_eq_0]; intro ht
+              exact hd1 ((dite_10_eq_1).mpr ht)
+            have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a 0 = 1 := by
+              unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed
+              rw [hd0, w0, w1]
+              have hn1 : Not ((decide ((1 : Int) = 1) && decide ((0 : Int) = 1)) = true) := by decide
+              have h00 : (0 : Int) = 0 := rfl
+              have hn2 : Not (decide ((0 : Int) = 1) = true) := by decide
+              rw [dite_eq_right hn1, dite_eq_left h00, dite_eq_right hn2]
+            rw [hd0, hnt]
+            have hne01 : Not ((decide ((0 : Int) = 0) && decide ((0 : Int) = 1)) = true) := by decide
+            rw [ite_eq_right hne01, Nat.zero_add]
+            exact ih
+        . have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a r = 1 := by
             unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed
-            rw [hd1, aFxWrap_of_inFix61 h3, w1]
+            rw [aFxWrap_of_inFix61 h3, w0, w1]
             have hn1 : Not ((decide ((1 : Int) = 1) && decide (r = 1)) = true) := by
-              simp only [Bool.and_eq_true, decide_eq_true_eq]; intro hc; exact absurd hc.2 hr1
-            have h1eq1 : (1 : Int) = 1 := rfl
-            rw [dite_eq_right hn1, dite_eq_left h1eq1]
-          rw [hd1, hnt, countDetaches_dead 2 (by unfold inFix61; omega) (by omega) rest]
-          split <;> omega
-        . have hd0 : os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 0 := by
-            unfold os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed at hd1 |-
-            rw [dite_10_eq_0]; intro ht
-            exact hd1 ((dite_10_eq_1).mpr ht)
-          have hnt : os_ui_proto_sm_os_ui_psm_xfer_next_token_typed 1 e a r = 1 := by
-            unfold os_ui_proto_sm_os_ui_psm_xfer_next_token_typed
-            rw [hd0, aFxWrap_of_inFix61 h3, w0, w1]
-            have hn1 : Not ((decide ((1 : Int) = 1) && decide (r = 1)) = true) := by
-              simp only [Bool.and_eq_true, decide_eq_true_eq]; intro hc; exact absurd hc.2 hr1
-            have hn2 : Not ((0 : Int) = 1) := by omega
-            rw [dite_eq_right hn1, dite_eq_right hn2]
-          rw [hd0, hnt]
-          have hne01 : Not ((decide (r = 0) && decide ((0 : Int) = 1)) = true) := by
-            simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
-          rw [ite_eq_right hne01, Nat.zero_add]
+              simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+            have hf : Not (false = true) := by decide
+            rw [dite_eq_right hn1, dite_eq_right hr0, dite_eq_right hf]
+          rw [hnt]
+          have hne0 : Not ((decide (r = 0) && decide (os_ui_proto_sm_os_ui_psm_xfer_detach_ok_typed 1 e a = 1)) = true) := by
+            simp only [Bool.and_eq_true, decide_eq_true_eq]; intro hc; exact hr0 hc.1
+          rw [ite_eq_right hne0, Nat.zero_add]
           exact ih
 
 -- ---- D2. Seqlock Slot-Reuse Safety ----
@@ -1122,66 +1203,221 @@ theorem seqlock_no_torn_or_stale_accept (st : SeqSlotState) (trace : List SeqSte
   . exact seq_reader_rejects_unpublished_or_stale_tag _ g2 _ _ req_sid _ req_ep hgin hg2 hpub htsid hrsid htep hrep (Or.inr (Or.inr hne))
   . exact seq_reader_rejects_torn_or_odd _ g2 _ _ req_sid _ req_ep hgin hg2 hpub htsid hrsid htep hrep (Or.inl hng)
 
--- ---- D3. Lock-DAG Deadlock Freedom ----
+-- Predicate: trace contains at least one active write/reassign step that strictly advances gen.
+def traceAdvancesGen (st : SeqSlotState) : List SeqStep -> Prop
+  | [] => False
+  | s :: rest =>
+    st.gen < (stepSeq st s).gen \/ traceAdvancesGen (stepSeq st s) rest
 
-def validDagChain (cur_rank : Int) : List Int -> Prop
+private theorem seqlock_trace_advances_gen_strict (st : SeqSlotState) (trace : List SeqStep)
+    (hinv : seqInv st) (hadv : traceAdvancesGen st trace) :
+    st.gen < (execSeqTrace st trace).gen := by
+  induction trace generalizing st with
+  | nil => exact False.elim hadv
+  | cons s rest ih =>
+    unfold execSeqTrace
+    have hs := stepSeq_preserves st s hinv
+    rcases hadv with hlt | hrest
+    . have hr := (seqlock_trace_monotone_gen (stepSeq st s) rest hs.1).2
+      omega
+    . have hlt := ih (stepSeq st s) hs.1 hrest
+      omega
+
+-- Proves that every enabled BeginWrite, CommitWrite, AbortWrite, or Reassign step strictly
+-- advances gen and therefore satisfies traceAdvancesGen on any continuation trace.
+theorem seqlock_trace_write_step_advances_gen (st : SeqSlotState) (rest : List SeqStep)
+    (nsid nep : Int) (hinv : seqInv st) :
+    ((st.writing = false /\ st.gen < PSM_MAX_ID) ->
+      traceAdvancesGen st (.BeginWrite :: rest)) /\
+    ((st.writing = true /\ st.gen < PSM_MAX_ID) ->
+      traceAdvancesGen st (.CommitWrite :: rest) /\
+      traceAdvancesGen st (.AbortWrite :: rest)) /\
+    ((st.writing = false /\ st.gen + 1 < PSM_MAX_ID) ->
+      traceAdvancesGen st (.Reassign nsid nep :: rest)) := by
+  refine And.intro ?_ (And.intro ?_ ?_)
+  . intro hpair
+    have hwf := hpair.1
+    have hhi := hpair.2
+    apply Or.inl
+    unfold stepSeq; dsimp only
+    simp only [hwf, Bool.false_eq_true, ite_false]
+    have hrg : (decide (0 <= st.gen) && decide (st.gen < PSM_MAX_ID)) = true := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]; exact And.intro hinv.1 hhi
+    rw [ite_eq_left hrg]; dsimp only
+    have hb := (seq_begin_write_even_to_odd st.gen hinv.1 hhi).1 (hinv.2.2.2 hwf)
+    rw [hb.1]; omega
+  . intro hpair
+    have hwt := hpair.1
+    have hhi := hpair.2
+    constructor
+    . apply Or.inl
+      unfold stepSeq; dsimp only
+      simp only [hwt, Bool.not_true, Bool.false_eq_true, ite_false]
+      have hrg : (decide (0 <= st.gen) && decide (st.gen < PSM_MAX_ID)) = true := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq]; exact And.intro hinv.1 hhi
+      rw [ite_eq_left hrg]; dsimp only
+      have he := (seq_end_write_odd_to_even st.gen 1 hinv.1 hhi (Or.inr rfl)).1 (hinv.2.2.1 hwt).1
+      rw [he.1]; omega
+    . apply Or.inl
+      unfold stepSeq; dsimp only
+      simp only [hwt, Bool.not_true, Bool.false_eq_true, ite_false]
+      have hrg : (decide (0 <= st.gen) && decide (st.gen < PSM_MAX_ID)) = true := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq]; exact And.intro hinv.1 hhi
+      rw [ite_eq_left hrg]; dsimp only
+      have he := (seq_end_write_odd_to_even st.gen 0 hinv.1 hhi (Or.inl rfl)).1 (hinv.2.2.1 hwt).1
+      rw [he.1]; omega
+  . intro hpair
+    have hwf := hpair.1
+    have hhi := hpair.2
+    apply Or.inl
+    unfold stepSeq; dsimp only
+    simp only [hwf, Bool.false_eq_true, ite_false]
+    have hrg : (decide (0 <= st.gen) && decide (st.gen + 1 < PSM_MAX_ID)) = true := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]; exact And.intro hinv.1 hhi
+    rw [ite_eq_left hrg]; dsimp only
+    have hrt := seq_write_roundtrip_advances_by_two st.gen 0 hinv.1 hhi (hinv.2.2.2 hwf) (Or.inl rfl)
+    rw [hrt]; omega
+
+-- Multi-step trace theorem: models a real reader that snapshots gen1 := st.gen BEFORE executing
+-- an arbitrary trace containing at least one advancing write/reassign step (BeginWrite,
+-- CommitWrite, AbortWrite, or Reassign) and snapshots gen2 := (execSeqTrace st trace).gen AFTER
+-- the trace, proving gen2 > gen1 (no ABA/slot-reuse wrap) and reader_accept gen1 gen2 ... = 0.
+theorem seqlock_trace_pre_post_snapshot_rejects_write (st : SeqSlotState) (trace : List SeqStep)
+    (pub tsid rsid tep rep : Int)
+    (hinv : seqInv st) (hadv : traceAdvancesGen st trace)
+    (hpub : inFix61 pub) (htsid : inFix61 tsid) (hrsid : inFix61 rsid)
+    (htep : inFix61 tep) (hrep : inFix61 rep) :
+    let gen1 := st.gen
+    let gen2 := (execSeqTrace st trace).gen
+    gen1 < gen2 /\
+    os_ui_proto_sm_os_ui_psm_seq_reader_accept_typed gen1 gen2 pub tsid rsid tep rep = 0 := by
+  dsimp only
+  have hlt := seqlock_trace_advances_gen_strict st trace hinv hadv
+  have htr := (seqlock_trace_monotone_gen st trace hinv).1
+  have hg1 : inFix61 st.gen := by unfold seqInv PSM_MAX_ID at hinv; unfold inFix61; omega
+  have hg2 : inFix61 (execSeqTrace st trace).gen := by unfold seqInv PSM_MAX_ID at htr; unfold inFix61; omega
+  exact And.intro hlt
+    (seq_reader_rejects_torn_or_odd st.gen (execSeqTrace st trace).gen pub tsid rsid tep rep
+      hg1 hg2 hpub htsid hrsid htep hrep (Or.inl (by omega)))
+
+-- ---- D3. Combined (HAL + 7-Lock) DAG Deadlock Freedom ----
+
+structure DagState where
+  cur_rank : Int
+  hal_held : Int
+
+inductive DagStep where
+  | AcquireHal
+  | AcquireDesktop (lk : Int) (hlk : inFix61 lk)
+  | AcquireHalLeaf (lk : Int) (hlk : inFix61 lk)
+
+def dagStateValid (st : DagState) : Prop :=
+  0 <= st.cur_rank /\ st.cur_rank <= 7 /\ (st.hal_held = 0 \/ st.hal_held = 1)
+
+def dagStepOk (st : DagState) : DagStep -> Prop
+  | .AcquireHal => st.hal_held = 0 /\ 0 <= st.cur_rank /\ st.cur_rank <= 6
+  | .AcquireDesktop lk _ =>
+    os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed st.cur_rank st.hal_held lk = 1
+  | .AcquireHalLeaf lk _ =>
+    os_ui_proto_sm_os_ui_psm_dag_hal_exception_ok_typed st.hal_held st.cur_rank lk = 1
+
+def dagStepNext (st : DagState) : DagStep -> DagState
+  | .AcquireHal => { cur_rank := st.cur_rank, hal_held := 1 }
+  | .AcquireDesktop lk _ =>
+    { cur_rank := os_ui_proto_sm_os_ui_psm_dag_rank_typed lk, hal_held := st.hal_held }
+  | .AcquireHalLeaf lk _ =>
+    { cur_rank := os_ui_proto_sm_os_ui_psm_dag_rank_typed lk, hal_held := st.hal_held }
+
+def dagStateRank (st : DagState) : Int :=
+  st.cur_rank + (if st.hal_held = 0 then 0 else 1)
+
+def validDagChain (st : DagState) : List DagStep -> Prop
   | [] => True
-  | lk :: rest =>
-    inFix61 lk /\
-    os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed cur_rank lk = 1 /\
-    validDagChain (os_ui_proto_sm_os_ui_psm_dag_rank_typed lk) rest
+  | s :: rest => dagStepOk st s /\ validDagChain (dagStepNext st s) rest
 
-def dagChainEndRank (cur_rank : Int) : List Int -> Int
-  | [] => cur_rank
-  | lk :: rest => dagChainEndRank (os_ui_proto_sm_os_ui_psm_dag_rank_typed lk) rest
+def dagChainEnd (st : DagState) : List DagStep -> DagState
+  | [] => st
+  | s :: rest => dagChainEnd (dagStepNext st s) rest
 
-private theorem dagChain_monotone (r : Int) (chain : List Int)
-    (hr : inFix61 r) (hval : validDagChain r chain) :
-    r <= dagChainEndRank r chain /\
-    (Ne chain [] -> r < dagChainEndRank r chain) := by
-  induction chain generalizing r with
+private theorem dagStep_strict (st : DagState) (s : DagStep)
+    (hvs : dagStateValid st) (hok : dagStepOk st s) :
+    dagStateValid (dagStepNext st s) /\ dagStateRank st < dagStateRank (dagStepNext st s) := by
+  have hr_in : inFix61 st.cur_rank := by unfold dagStateValid at hvs; unfold inFix61; omega
+  have hh_in : inFix61 st.hal_held := by unfold dagStateValid at hvs; unfold inFix61; omega
+  cases s with
+  | AcquireHal =>
+    unfold dagStepOk at hok
+    unfold dagStepNext dagStateValid dagStateRank; dsimp only
+    rw [ite_eq_left hok.1]
+    have h1ne0 : Not ((1 : Int) = 0) := by omega
+    rw [ite_eq_right h1ne0]
+    exact And.intro (And.intro (by omega) (And.intro (by omega) (Or.inr rfl))) (by omega)
+  | AcquireDesktop lk hlk =>
+    unfold dagStepOk at hok
+    have hso := dag_acquire_strict_order st.cur_rank st.hal_held lk hr_in hh_in hlk hok
+    have hrb := dag_rank_bounds lk
+    unfold dagStepNext dagStateValid dagStateRank; dsimp only
+    rw [ite_eq_left hso.1]
+    exact And.intro (And.intro hrb.1 (And.intro hrb.2 (Or.inl hso.1))) (by omega)
+  | AcquireHalLeaf lk hlk =>
+    unfold dagStepOk at hok
+    have hex := (dag_hal_exception_ok_iff st.hal_held st.cur_rank lk hh_in hr_in hlk).mp hok
+    have hrk : os_ui_proto_sm_os_ui_psm_dag_rank_typed lk = 7 := by
+      rw [hex.2.2]; exact (dag_rank_iff 7 (by unfold inFix61; omega)).1 (by omega)
+    unfold dagStepNext dagStateValid dagStateRank; dsimp only
+    rw [hrk, hex.1, hex.2.1]
+    have h1ne0 : Not ((1 : Int) = 0) := by omega
+    rw [ite_eq_right h1ne0]
+    exact And.intro (And.intro (by omega) (And.intro (by omega) (Or.inr rfl))) (by omega)
+
+private theorem dagChain_monotone (st : DagState) (chain : List DagStep)
+    (hvs : dagStateValid st) (hval : validDagChain st chain) :
+    dagStateRank st <= dagStateRank (dagChainEnd st chain) /\
+    (Ne chain [] -> dagStateRank st < dagStateRank (dagChainEnd st chain)) := by
+  induction chain generalizing st with
   | nil =>
-    unfold dagChainEndRank
-    exact And.intro (Int.le_refl r) (fun h => absurd rfl h)
-  | cons lk rest ih =>
-    unfold dagChainEndRank
-    have hstep := dag_acquire_strict_order r lk hr hval.1 hval.2.1
-    have hrk_b := dag_rank_bounds lk
-    have hrk_in : inFix61 (os_ui_proto_sm_os_ui_psm_dag_rank_typed lk) := by
-      unfold inFix61; omega
-    have hrec := ih (os_ui_proto_sm_os_ui_psm_dag_rank_typed lk) hrk_in hval.2.2
+    unfold dagChainEnd
+    exact And.intro (Int.le_refl _) (fun h => absurd rfl h)
+  | cons s rest ih =>
+    unfold dagChainEnd
+    have hs := dagStep_strict st s hvs hval.1
+    have hrec := ih (dagStepNext st s) hs.1 hval.2
     exact And.intro (by omega) (fun _ => by omega)
 
--- Multi-step trace theorem 5: strict deadlock freedom in the 7-lock acquisition graph.
--- Every non-empty valid lock acquisition chain strictly increases rank, so NO cycle
--- of any length >= 1 can ever return to the starting lock's rank (irreflexivity + transitivity).
-theorem dag_no_cycle (start_lock : Int) (chain : List Int)
-    (hs : inFix61 start_lock) (hne : Ne chain [])
-    (hval : validDagChain (os_ui_proto_sm_os_ui_psm_dag_rank_typed start_lock) chain) :
-    let r0 := os_ui_proto_sm_os_ui_psm_dag_rank_typed start_lock
-    r0 < dagChainEndRank r0 chain /\ Ne (dagChainEndRank r0 chain) r0 := by
-  dsimp only
-  have hrb := dag_rank_bounds start_lock
-  have hri : inFix61 (os_ui_proto_sm_os_ui_psm_dag_rank_typed start_lock) := by
-    unfold inFix61; omega
-  have hm := (dagChain_monotone _ chain hri hval).2 hne
-  exact And.intro hm (by omega)
+-- Multi-step trace theorem 5: strict deadlock freedom over the COMBINED (HAL + 7-lock) graph.
+-- Every non-empty valid lock acquisition chain (mixing AcquireHal, AcquireDesktop, and
+-- AcquireHalLeaf) strictly increases dagStateRank, so NO cycle of any length >= 1 (including
+-- HAL -> DisplayCoordinator or DisplayCoordinator -> HAL -> DisplayCoordinator) can ever form.
+theorem dag_no_cycle (st : DagState) (chain : List DagStep)
+    (hvs : dagStateValid st) (hne : Ne chain [])
+    (hval : validDagChain st chain) :
+    dagStateRank st < dagStateRank (dagChainEnd st chain) /\
+    Ne (dagChainEnd st chain) st := by
+  have hm := (dagChain_monotone st chain hvs hval).2 hne
+  refine And.intro hm ?_
+  intro heq
+  rw [heq] at hm
+  omega
 
 -- Multi-step trace theorem 6: after the P8 HAL-guard -> PermitLock(7) leaf exception,
--- NO subsequent desktop lock acquisition (regular or HAL-exception) can EVER succeed.
+-- NO subsequent desktop lock acquisition (regular with hal_held=1 or hal_held=0, or HAL-exception)
+-- can EVER succeed.
 theorem dag_hal_trace_no_followup (first_lock next_lock : Int)
     (h1 : inFix61 first_lock) (h2 : inFix61 next_lock)
     (hex : os_ui_proto_sm_os_ui_psm_dag_hal_exception_ok_typed 1 0 first_lock = 1) :
     let r1 := os_ui_proto_sm_os_ui_psm_dag_rank_typed first_lock
     r1 = 7 /\
-    os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed r1 next_lock = 0 /\
+    os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed r1 1 next_lock = 0 /\
+    os_ui_proto_sm_os_ui_psm_dag_acquire_ok_typed r1 0 next_lock = 0 /\
     os_ui_proto_sm_os_ui_psm_dag_hal_exception_ok_typed 1 r1 next_lock = 0 := by
   dsimp only
   have hfl := (dag_hal_exception_ok_iff 1 0 first_lock (by unfold inFix61; omega) (by unfold inFix61; omega) h1).mp hex
   have hr1 : os_ui_proto_sm_os_ui_psm_dag_rank_typed first_lock = 7 := by
     rw [hfl.2.2]; exact (dag_rank_iff 7 (by unfold inFix61; omega)).1 (by omega)
   rw [hr1]
-  refine And.intro rfl (And.intro (dag_permit_is_innermost_leaf next_lock h2) ?_)
+  refine And.intro rfl
+    (And.intro (dag_permit_is_innermost_leaf 1 next_lock (by unfold inFix61; omega) h2)
+      (And.intro (dag_permit_is_innermost_leaf 0 next_lock (by unfold inFix61; omega) h2) ?_))
   exact dag_hal_exception_blocks_non_permit_and_post_acquire 1 7 next_lock
     (by unfold inFix61; omega) (by unfold inFix61; omega) h2 (Or.inr (Or.inl (by omega)))
 
@@ -1312,7 +1548,7 @@ def allBurnsSafe (unused : Int) : List BurnStep -> Prop
   | s :: rest =>
     let ok := burnStepOk unused s
     let n_unused := os_ui_proto_sm_os_ui_psm_burn_next_spent_typed unused ok
-    (ok = 1 -> s.lok = 1 /\ s.fro = 0 /\ s.qs = 1 /\ s.vb % 2 = 0 /\ s.vb = s.va) /\
+    (ok = 1 -> s.lok = 1 /\ s.fro = 0 /\ s.qs = 0 /\ s.vb % 2 = 0 /\ s.vb = s.va) /\
     allBurnsSafe n_unused rest
 
 private theorem burn_trace_from_spent (trace : List BurnStep) :
@@ -1334,7 +1570,7 @@ private theorem burn_trace_from_spent (trace : List BurnStep) :
 
 -- Multi-step trace theorem 8: across ANY arbitrary List BurnStep starting from unused = 1,
 -- a receipt burns AT MOST ONCE across all epochs, and EVERY successful burn occurs strictly
--- with lock_ok = 1 (UNLOCKED), framed_ro = 0, qstate = 1 (RUNNING), and a STABLE matched version.
+-- with lock_ok = 1 (UNLOCKED), framed_ro = 0, qstate = 0 (RUNNING), and a STABLE matched version.
 theorem burn_trace_single_use_and_unlocked (trace : List BurnStep) :
     countBurns 1 trace <= 1 /\ allBurnsSafe 1 trace := by
   induction trace with
@@ -1379,7 +1615,7 @@ theorem burn_trace_spent_never_reburns (trace : List BurnStep) :
 end OsUiProtoSmSafety
 
 -- ===========================================================================
--- Mandatory #print axioms audit for every public theorem (48 theorems)
+-- Mandatory #print axioms audit for every public theorem (53 theorems)
 -- ===========================================================================
 #print axioms OsUiProtoSmSafety.xfer_resv_cap_formula
 #print axioms OsUiProtoSmSafety.xfer_reserve_ok_frame_iff
@@ -1388,6 +1624,7 @@ end OsUiProtoSmSafety
 #print axioms OsUiProtoSmSafety.xfer_reserve_audio_rejects_oversize_or_staging_overflow
 #print axioms OsUiProtoSmSafety.xfer_reserve_frame_requires_surface_credit
 #print axioms OsUiProtoSmSafety.xfer_detach_ok_iff
+#print axioms OsUiProtoSmSafety.xfer_next_token_detach_iff
 #print axioms OsUiProtoSmSafety.xfer_next_token_single_detach
 #print axioms OsUiProtoSmSafety.xfer_next_token_retired_never_detaches
 #print axioms OsUiProtoSmSafety.xfer_next_state_fail_always_scrubs
@@ -1407,6 +1644,7 @@ end OsUiProtoSmSafety
 #print axioms OsUiProtoSmSafety.dag_rank_iff
 #print axioms OsUiProtoSmSafety.dag_rank_bounds
 #print axioms OsUiProtoSmSafety.dag_acquire_ok_iff
+#print axioms OsUiProtoSmSafety.dag_acquire_blocks_when_hal_held
 #print axioms OsUiProtoSmSafety.dag_acquire_strict_order
 #print axioms OsUiProtoSmSafety.dag_permit_is_innermost_leaf
 #print axioms OsUiProtoSmSafety.dag_hal_exception_ok_iff
@@ -1419,11 +1657,14 @@ end OsUiProtoSmSafety
 #print axioms OsUiProtoSmSafety.ver_next_monotone
 #print axioms OsUiProtoSmSafety.burn_allowed_iff
 #print axioms OsUiProtoSmSafety.burn_blocked_by_fence_or_stale_or_updating
+#print axioms OsUiProtoSmSafety.burn_blocked_by_non_running_qstates
 #print axioms OsUiProtoSmSafety.burn_next_spent_permanent
 #print axioms OsUiProtoSmSafety.xfer_trace_scrub_terminal
 #print axioms OsUiProtoSmSafety.xfer_trace_no_double_detach
 #print axioms OsUiProtoSmSafety.seqlock_trace_monotone_gen
 #print axioms OsUiProtoSmSafety.seqlock_no_torn_or_stale_accept
+#print axioms OsUiProtoSmSafety.seqlock_trace_write_step_advances_gen
+#print axioms OsUiProtoSmSafety.seqlock_trace_pre_post_snapshot_rejects_write
 #print axioms OsUiProtoSmSafety.dag_no_cycle
 #print axioms OsUiProtoSmSafety.dag_hal_trace_no_followup
 #print axioms OsUiProtoSmSafety.ver_trace_updating_blocks_burn
