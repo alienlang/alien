@@ -20,6 +20,7 @@ import {
   ensureCertifiedWorkerViaBridge, refreshViaWorkerViaBridge,
 } from './desktop_media_bridge.mjs';
 import { DesktopFsBridge } from './desktop_fs_bridge.mjs';
+import { AlienVaultBridge, mountAlienKeyPanel } from './desktop_vault_bridge.mjs';
 import {
   qualifyView, WasmDesktopKernel, PresentationGate, computeStageDims, measureLiveView, mountRecoveryControls,
 } from './desktop_core.mjs';
@@ -82,6 +83,7 @@ export class DesktopHostShim {
     this.opfs = new OpfsPhotoStore({ readOnly: this.framedRo });
     this.manifest = opts.manifest || null; this.workers = new Map(); this.workerMeta = new Map();
     this.browserV16 = new AlienBrowserV16Bridge({ manifest: this.manifest });
+    this.alienVault = new AlienVaultBridge({ manifest: this.manifest });
     this._pendingBoots = new Map(); this._workerIncSeq = 1; this._workerScriptVerified = false;
     this._workerScriptBytes = null; this._workerScriptSha256 = '';
     this._workletScriptBytes = null; this._workletScriptSha256 = '';
@@ -198,10 +200,10 @@ export class DesktopHostShim {
   async initBrowserExtras(preloadedManifest = null) {
     if (this.framedRo) this.opfs.setReadOnly(true);
     else await this.opfs.init();
-    if (preloadedManifest && typeof preloadedManifest === 'object') { this.manifest = preloadedManifest; this.browserV16.setManifest(preloadedManifest); return; }
-    if (this.manifest && typeof this.manifest === 'object') { this.browserV16.setManifest(this.manifest); return; }
+    if (preloadedManifest && typeof preloadedManifest === 'object') { this.manifest = preloadedManifest; this.browserV16.setManifest(preloadedManifest); this.alienVault.setManifest(preloadedManifest); return; }
+    if (this.manifest && typeof this.manifest === 'object') { this.browserV16.setManifest(this.manifest); this.alienVault.setManifest(this.manifest); return; }
     if (typeof fetch === 'function' && typeof window !== 'undefined') {
-      try { const resp = await fetch('./desktop_manifest.json'); if (resp.ok) { this.manifest = await resp.json(); this.browserV16.setManifest(this.manifest); } } catch (_) {}
+      try { const resp = await fetch('./desktop_manifest.json'); if (resp.ok) { this.manifest = await resp.json(); this.browserV16.setManifest(this.manifest); this.alienVault.setManifest(this.manifest); } } catch (_) {}
     }
   }
 
@@ -521,6 +523,7 @@ export class DesktopHostShim {
     if (this.halted || this.framedRo) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => {
       this._hideDrawers();
+      if (this.alienVault) this.alienVault.onLockFence();
       this.dragState = null; this.resizeState = null; this.overlayPress = null; this._overlayOpenSubId = 0; this._stopMediaAndAudio();
       const r = this.kernel.execHostOp('ui_host_sak', [1, viewEpoch], this._nextHostNowMs());
       if (r.status === 'OK') {
@@ -849,13 +852,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     const btnCamera = byId('btn-camera'), btnStats = byId('btn-stats-hud'), hudEl = byId('telemetry-hud');
     if (!canvas) return;
     const framedRo = detectFramedRo(window);
-    const attackPanel = byId('attack-lab-panel'), v16Panel = byId('browser-v16-panel');
+    const attackPanel = byId('attack-lab-panel'), v16Panel = byId('browser-v16-panel'), vaultPanel = byId('alien-key-panel');
     const syncPanelBtn = (id, open) => { const b = byId(id); if (b) b.setAttribute('aria-expanded', open ? 'true' : 'false'); };
     const getDims = () => computeStageDims(window, stage);
     const getView = () => measureLiveView(window, document, canvas, stage);
     let hideDrawersImpl = () => {
       if (attackPanel) attackPanel.hidden = true;
       if (v16Panel) v16Panel.hidden = true;
+      if (vaultPanel) vaultPanel.hidden = true;
       syncPanelBtn('btn-attack-lab', false);
       syncPanelBtn('btn-browser-v16', false);
     };
@@ -908,6 +912,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           getWorkerFrames: () => shim.workerFrames, getLastSnap: () => shim.lastSnap ? { ...shim.lastSnap, pngBytes: undefined } : null,
           getTelemetry: () => shim.getTelemetrySnapshot(), getAudioState: () => ({ chimes: shim.chimeCount, workletVerified: shim.audioWorkletVerified }),
           getBrowserV16State: () => shim.browserV16.getState(),
+          getAlienVault: () => shim.alienVault,
         };
         if (params.get('test_harness') === '1') {
           handle.unlockFixture = (pass) => shim.unlockWithFixture(pass);
@@ -922,7 +927,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       bindTrusted('btn-unlock', () => { if (!passInput) return; const pass = passInput.value; passInput.value = ''; const r = shim.unlockWithFixture(pass); if (r?.ok) { try { passInput.blur(); } catch (_) {} } else if (statusEl) statusEl.textContent = `Unlock failed (${r ? r.code : 'ERR'})`; });
       bindTrusted('btn-launcher', () => shim.toggleLauncher());
       for (const [id, ep] of [['btn-launch-files', 'alien-files'], ['btn-launch-pic', 'alien-pic'], ['btn-launch-inspector', 'sec-inspector'], ['btn-launch-browser', 'alien-browser']]) bindTrusted(id, () => shim.launchApp(ep));
-      let attackMounted = false, v16Mounted = false;
+      let attackMounted = false, v16Mounted = false, vaultMounted = false;
       const syncDockedLayout = (recompose = true) => {
         const d = getDims();
         if (recompose && !shim.halted && (d.cw !== shim.curW || d.ch !== shim.curH)) {
@@ -931,11 +936,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         shim.input.measureView(getView());
       };
       hideDrawersImpl = () => {
-        const wasOpen = Boolean((attackPanel && !attackPanel.hidden) || (v16Panel && !v16Panel.hidden));
+        const wasOpen = Boolean((attackPanel && !attackPanel.hidden) || (v16Panel && !v16Panel.hidden) || (vaultPanel && !vaultPanel.hidden));
         if (attackPanel) attackPanel.hidden = true;
         if (v16Panel) v16Panel.hidden = true;
+        if (vaultPanel) vaultPanel.hidden = true;
         syncPanelBtn('btn-attack-lab', false);
         syncPanelBtn('btn-browser-v16', false);
+        syncPanelBtn('btn-alien-key', false);
         if (wasOpen && shim._scheduleViewportSync) shim._scheduleViewportSync();
       };
       bindTrusted('btn-attack-lab', () => {
@@ -948,6 +955,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
         const open = attackPanel.hidden;
         if (v16Panel && open) { v16Panel.hidden = true; syncPanelBtn('btn-browser-v16', false); }
+        if (vaultPanel && open) { vaultPanel.hidden = true; syncPanelBtn('btn-alien-key', false); }
         attackPanel.hidden = !open; syncPanelBtn('btn-attack-lab', open);
         syncDockedLayout(true);
       });
@@ -961,7 +969,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
         const open = v16Panel.hidden;
         if (attackPanel && open) { attackPanel.hidden = true; syncPanelBtn('btn-attack-lab', false); }
+        if (vaultPanel && open) { vaultPanel.hidden = true; syncPanelBtn('btn-alien-key', false); }
         v16Panel.hidden = !open; syncPanelBtn('btn-browser-v16', open);
+        syncDockedLayout(true);
+      });
+      bindTrusted('btn-alien-key', () => {
+        if (!vaultPanel) return;
+        if (shim.locked || shim.halted || shim.framedRo) { hideDrawersImpl(); return; }
+        if (!vaultMounted) {
+          mountAlienKeyPanel(vaultPanel, shim, shim.alienVault, { onClose: () => { syncPanelBtn('btn-alien-key', false); syncDockedLayout(true); } });
+          vaultMounted = true;
+        }
+        const open = vaultPanel.hidden;
+        if (attackPanel && open) { attackPanel.hidden = true; syncPanelBtn('btn-attack-lab', false); }
+        if (v16Panel && open) { v16Panel.hidden = true; syncPanelBtn('btn-browser-v16', false); }
+        vaultPanel.hidden = !open; syncPanelBtn('btn-alien-key', open);
         syncDockedLayout(true);
       });
       bindTrusted('btn-photo-picker', () => { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_photo', 0); });

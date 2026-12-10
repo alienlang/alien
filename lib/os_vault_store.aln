@@ -73,7 +73,9 @@
     vlt-compute-totp-code
     vlt-b64url-encode
     vlt-passkey-create
+    vlt-passkey-create-ed25519
     vlt-passkey-assert
+    vlt-passkey-assert-ed25519
     vlt-ssh-sign)
 
   ;; ---------------------------------------------------------------------------
@@ -1397,6 +1399,109 @@
                         ((res/Ok sig)
                          (let ((ares (make-vaultwebauthnassertresult eid new-sc ad cdj cdh sig)))
                            (res/Ok (cons (cons ares (car p)) (cdr p))))))))))))))))))
+
+  ;; Slim Ed25519-only WebAuthn Passkey enrollment (COSE -8; avoids pulling P-256 comb table into T3-Wasm).
+  (def vlt-passkey-create-ed25519 ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                                   (label str) (username str) (origin-str str) (rp-id str)
+                                   (user-handle str) (delegable bool) (now-ms i64)
+                                   (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair (pair VaultWebAuthnCreateResult VaultSlotBackend) VaultUnlockedSession) str)
+    (let ((dev-lb (policy-dev-loopback-p sess)))
+      (match (abi/vlt-origin-parse origin-str dev-lb)
+        ((res/Err e) (res/Err e))
+        ((res/Ok org)
+         (if (not (and (or (abi/vlt-host-dns-valid-p rp-id) (and dev-lb (equal rp-id "127.0.0.1")))
+                       (rp-id-matches-host-p rp-id (abi/vaultorigin-host org))))
+           (res/Err "ERR_ARG: invalid or mismatched rp_id")
+           (match (rng-exact rng 32 (cat "pk-cred:" rp-id ":" label ":" (u64-le now-ms)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok cred-id)
+              (match (rng-exact rng 32 (cat "ed25519:" cred-id))
+                ((res/Err e) (res/Err e))
+                ((res/Ok seed)
+                 (match (cs/ed25519-sign-key seed)
+                   ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+                   ((res/Ok sk)
+                    (let* ((pub (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of sk)))
+                           (cose (cose-pub-key-ed25519 pub))
+                           (ent (abi/make-vaultplainentry
+                                  (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSKEY) 3 (if delegable 1 0)
+                                  0 0 now-ms 0 0 0 (abi/VLT-PK-ED25519) 0 0 0 0 0
+                                  label username (abi/vlt-origin-display org) "" rp-id
+                                  cred-id user-handle seed)))
+                      (match (vlt-store-create-entry be sess ent rng)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok created)
+                         (let* ((eid (car (car created))) (be1 (cdr (car created))) (s1 (cdr created))
+                                (attested (cat (zero-bytes-loop 16 nil) (u16-be (len cred-id)) cred-id cose))
+                                (auth-data (cat (cr/sha256 rp-id) (bytes-byte 65) (u32-be 0) attested))
+                                (cres (make-vaultwebauthncreateresult
+                                        eid cred-id pub cose attested (build-attestation-object auth-data))))
+                           (res/Ok (cons (cons cres be1) s1)))))))))))))))))
+
+  ;; Slim Ed25519-only WebAuthn Passkey assertion (COSE -8; durable sign_count+1 CAS before signing).
+  (def vlt-passkey-assert-ed25519 ((be VaultSlotBackend) (sess VaultUnlockedSession) (eid i64)
+                                   (rp-id str) (origin-str str) (rp-challenge str)
+                                   (expected-cred-id str) (uv-required bool)
+                                   (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair (pair VaultWebAuthnAssertResult VaultSlotBackend) VaultUnlockedSession) str)
+    (cond
+      (uv-required (res/Err "ERR_NOSYS: userVerification=required unsupported (v1 emits UP=1 UV=0)"))
+      ((or (fx< (len rp-challenge) 16) (fx> (len rp-challenge) 128))
+       (res/Err "ERR_ARG: rp_challenge length must be 16..128 B"))
+      (t
+       (match (check-live-session be sess)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _l)
+          (match (abi/vlt-origin-parse origin-str (policy-dev-loopback-p sess))
+            ((res/Err e) (res/Err e))
+            ((res/Ok org)
+             (match (vlt-store-open-entry sess eid)
+               ((res/Err e) (res/Err e))
+               ((res/Ok re)
+                (let* ((rec (car re)) (ent (cdr re))
+                       (disp-org (abi/vlt-origin-display org))
+                       (sc (abi/vaultwirerecord-sign-count rec))
+                       (pv (abi/vaultwirerecord-policy-ver rec))
+                       (img (vaultunlockedsession-img sess))
+                       (hdr (abi/vaultwireimage-hdr img)))
+                  (cond
+                    ((not (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-SITE-PASSKEY)))
+                     (res/Err "ERR_ARG: entry is not CRED-SITE-PASSKEY"))
+                    ((not (fx= (abi/vaultplainentry-passkey-alg ent) (abi/VLT-PK-ED25519)))
+                     (res/Err "ERR_ARG: entry is not Ed25519 Passkey"))
+                    ((not (equal (abi/vaultplainentry-rp-id ent) rp-id)) (res/Err "ERR_PERM: rp_id mismatch"))
+                    ((not (equal (abi/vaultplainentry-target ent) disp-org)) (res/Err "ERR_PERM: origin mismatch"))
+                    ((not (cr/ct-eq (abi/vaultplainentry-webauthn-cred-id ent) expected-cred-id))
+                     (res/Err "ERR_PERM: webauthn_cred_id mismatch"))
+                    ((fx>= sc (MAX-SIGN-COUNT)) (res/Err "ERR_LIMIT: sign_count exhausted"))
+                    (t
+                     (let ((new-sc (fx+ sc 1)))
+                       (match (rng-exact rng 12 (cat "pk-n12:" (u64-le eid) ":" (u32-le new-sc)))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok n12)
+                          (match (seal-entry-record (vaultunlockedsession-vmk-slot sess)
+                                                    (abi/vaultheader-vault-uuid hdr) eid pv new-sc n12 ent)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok nrec)
+                             (match (commit-ab-cas be sess (abi/vaultheader-next-entry-id hdr)
+                                                   (replace-record (abi/vaultwireimage-records img) eid nrec nil)
+                                                   (vaultunlockedsession-dir sess)
+                                                   (cat "PKASSERT:" (u64-le eid) ":" (u32-le new-sc)) rng)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok p)
+                                (let* ((cdj (cat "{\"type\":\"webauthn.get\",\"challenge\":\""
+                                                 (vlt-b64url-encode rp-challenge)
+                                                 "\",\"origin\":\"" disp-org "\"}"))
+                                       (cdh (cr/sha256 cdj))
+                                       (ad (cat (cr/sha256 rp-id) (bytes-byte 1) (u32-be new-sc)))
+                                       (sbase (cat ad cdh)))
+                                  (match (cs/ed25519-sign-key (abi/vaultplainentry-secret ent))
+                                    ((res/Err e) (res/Err (cat "ERR_CRYPTO: ed25519: " e)))
+                                    ((res/Ok sk)
+                                     (res/Ok (cons (cons (make-vaultwebauthnassertresult eid new-sc ad cdj cdh
+                                                           (cs/sign-ed25519 sk sbase)) (car p))
+                                                   (cdr p)))))))))))))))))))))))))
 
   ;; CS-V5: Sign message with CRED-OS-SSH-KEY (Ed25519 or ML-DSA-65); never reveals privkey.
   (def vlt-ssh-sign ((sess VaultUnlockedSession) (eid i64) (msg str)

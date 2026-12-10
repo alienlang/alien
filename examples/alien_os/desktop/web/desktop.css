@@ -433,3 +433,48 @@ input, textarea, select {
     flex-shrink: 0;
   }
 }
+
+/* AlienKey Sovereign Violet Theme (Obsidian Bioluminescence; WCAG AA/AAA) */
+.ctrl-btn-violet { background: #5b21b6; border-color: #8b5cf6; color: #f5f3ff; }
+.ctrl-btn-violet:hover { background: #6d28d9; }
+.alien-key-panel { background: #071219; border-left: 1px solid #3b1f6e; color: #e8faf6; padding: 10px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; position: relative; }
+.alien-key-panel[hidden] { display: none; }
+.ak-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #3b1f6e; color: #f5f3ff; padding: 8px 10px; border-radius: 8px; }
+.ak-brand { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+.ak-hdr-btns { display: flex; gap: 6px; }
+.ak-pill { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; }
+.ak-pill-locked { background: #3d141c; color: #fda4af; }
+.ak-pill-unlocked { background: #0b332b; color: #5eead4; }
+.ak-notice { font-size: 11px; background: #1a1333; border: 1px solid #5b21b6; color: #c4b5fd; padding: 6px 8px; border-radius: 6px; }
+.ak-card, .ak-entry { background: #0d1e27; border: 1px solid #1c3e4d; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+.ak-entry-sel { background: #1a1333; border-color: #8b5cf6; }
+.ak-card-title, .ak-entry-lbl { font-weight: 700; color: #f5f3ff; font-size: 13px; }
+.ak-entry-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.ak-cat { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; }
+.ak-cat-os { background: #11313d; color: #5eead4; }
+.ak-cat-app { background: #0c324f; color: #7dd3fc; }
+.ak-cat-site { background: #26164a; color: #d8b4fe; }
+.ak-kind { font-size: 11px; color: #a78bfa; margin-left: auto; }
+.ak-muted { font-size: 11px; color: #8ab8b2; word-break: break-all; }
+.ak-secret { font-family: monospace; font-size: 13px; background: #132b36; color: #e8faf6; padding: 6px 8px; border-radius: 6px; }
+.ak-input { min-height: 44px; padding: 8px 10px; border-radius: 6px; border: 1px solid #8b5cf6; background: #132b36; color: #f5f3ff; font-size: 14px; }
+.ak-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+.ak-tab { min-height: 44px; flex: 1 1 auto; padding: 6px 8px; border-radius: 6px; border: 1px solid #1c3e4d; background: #132b36; color: #e8faf6; font-size: 12px; font-weight: 600; cursor: pointer; }
+.ak-tab-active { background: #3b1f6e; border-color: #a78bfa; color: #f5f3ff; }
+.ak-list { display: flex; flex-direction: column; gap: 8px; }
+.ak-btn-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.ak-btn { min-height: 44px; padding: 8px 12px; border-radius: 6px; border: 1px solid #1c3e4d; font-size: 12px; font-weight: 600; cursor: pointer; }
+.ak-btn-violet { background: #5b21b6; border-color: #8b5cf6; color: #f5f3ff; }
+.ak-btn-teal { background: #0f766e; border-color: #2dd4bf; color: #f5f3ff; }
+.ak-btn-danger { background: #9f1239; border-color: #fda4af; color: #f5f3ff; }
+.ak-btn-ghost { background: #132b36; border-color: #1c3e4d; color: #e8faf6; }
+.ak-btn-unarmed { background: #182630; border-color: #1c3e4d; color: #86a3a1; cursor: not-allowed; }
+.ak-full { width: 100%; }
+.ak-status { font-size: 11px; color: #c4b5fd; background: #0d1e27; border: 1px solid #3b1f6e; padding: 6px 8px; border-radius: 6px; }
+.ak-audit { background: #0d1e27; border: 1px solid #1c3e4d; border-radius: 8px; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+.ak-audit-row { font-family: monospace; font-size: 11px; color: #8ab8b2; word-break: break-word; }
+.ak-consent-overlay { position: fixed; inset: 0; background: rgba(4, 10, 16, 0.72); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 90; }
+.ak-consent-box { width: 100%; max-width: 440px; background: #0d1e27; border: 2px solid #a78bfa; border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+.ak-consent-hdr { background: #3b1f6e; color: #f5f3ff; font-weight: 700; font-size: 12px; padding: 8px 10px; border-radius: 6px; }
+.ak-consent-row { font-size: 12px; color: #e8faf6; word-break: break-all; }
+.ak-consent-arm { font-size: 12px; font-weight: 700; background: #0b2e2e; border: 1px solid #2dd4bf; color: #5eead4; padding: 8px 10px; border-radius: 6px; }
