@@ -755,6 +755,7 @@
          (equal name "rt_b_bytes_chacha20_poly1305_open") (equal name "rt_b_bytes_aes256_gcm_siv_open")) "aead-open")
     ((or (equal name "rt_b_secret_slot_aead_seal_into") (equal name "rt_fbip_secret_slot_aead_seal_into")) "sslot-seal-into")
     ((or (equal name "rt_b_secret_slot_aead_open_into") (equal name "rt_fbip_secret_slot_aead_open_into")) "sslot-open-into")
+    ((or (equal name "rt_b_i32_vec_argon2_fill_block") (equal name "rt_fbip_i32_vec_argon2_fill_block")) "argon2-fill")
     ((equal name "rt_b_bytes_modexp_ct") "modexp")
     ((equal name "rt_b_strbuf_new") "sbnew")
     ((equal name "rt_alloc") "alloc")
@@ -820,6 +821,8 @@
        (xct-rt-aead c kind name args site where))
       ((or (equal kind "sslot-seal-into") (equal kind "sslot-open-into"))
        (xct-rt-sslot-aead-into c (equal kind "sslot-open-into") name args site where))
+      ((equal kind "argon2-fill")
+       (xct-rt-argon2-fill c name args site where))
       ((equal kind "modexp") (xct-rt-modexp c name args site where))
       ((equal kind "strcopy") (xct-rt-strcopy c name args site where))
       ((equal kind "vmake")
@@ -1069,12 +1072,43 @@
                      (xct-with-ln (xct-ptr-av site "str") ln))))
           (values c3 ret))))))
 
+;; True when v is statically known to be the exact tagged `nil` sentinel (word 7, non-pointer).
+(def xct-exact-nil-p (v) -> bool
+  (and (xct-known-p v) (fx= (xct-ko v) 7) (null (xct-rs v))))
+
+;; CT summary of `i32-vec-argon2-fill-block`: vector pointers, offsets, and xor flag must be public; joins input
+;; content taints (skipping exact `nil` zero-block sentinels) and returns an `i64vec`-kinded result with public length.
+(def xct-rt-argon2-fill ((c xai-cfg-map) (name str) (args list) (site str) (where str))
+  (let* ((a0 (xct-arg args 0)) (a1 (xct-arg args 1)) (a2 (xct-arg args 2))
+         (a3 (xct-arg args 3)) (a4 (xct-arg args 4)) (a5 (xct-arg args 5))
+         (a6 (if (fx< (len args) 7) (xct-top) (xct-arg args 6)))
+         (c1 (xct-need-pub (xct-need-pub (xct-need-pub c a0 (cat "dst pointer passed to " name) where)
+                                         a1 (cat "dst offset passed to " name) where)
+                           a2 (cat "prev pointer passed to " name) where))
+         (c2 (xct-need-pub (xct-need-pub (xct-need-pub (xct-need-pub c1 a3 (cat "prev offset passed to " name) where)
+                                                       a4 (cat "ref pointer passed to " name) where)
+                                         a5 (cat "ref offset passed to " name) where)
+                           a6 (cat "xor flag passed to " name) where))
+         (dids (xct-base-ids a0))
+         (pids (if (xct-exact-nil-p a2) nil (xct-base-ids a2)))
+         (rids (if (xct-exact-nil-p a4) nil (xct-base-ids a4)))
+         (ids (append dids (append pids rids)))
+         (fb (xav-str-starts-with-p name "rt_fbip_")))
+    (bind (ms mfx) (xct-rg-read-meta c2 ids)
+      (bind (s fx) (xct-rg-read-loop c2 ids 16 nil t)
+        (let* ((c3 (if ms (xct-viol c2 (cat where ": secret length passed to " name)) c2))
+               (c4 (if fb (xct-rg-write-loop c3 dids 16 s nil) c3))
+               (c5 (xct-rg-put c4 site nil s nil "i64vec"))
+               (rs (if fb (xct-rs-union (put (map) site t) (xct-mem-rs a0)) (put (map) site t))))
+          (values c5 (xct-with-rs (xct-ptr-av site "i64vec") rs nil)))))))
+
 ;; CT summary of `secret-slot-aead-{seal,open}-into` (`rt_b_` copy, `rt_fbip_` in place): dst/src/nonce/aad pointers,
 ;; alg, handle, lengths and src-len must all be public; secret SecretSlot key + src/aad/nonce content taint dst bytes
 ;; (with `open-into` returning a declassified `u8-vec | nil` verdict while keeping plaintext bytes secret-tainted).
 (def xct-rt-sslot-aead-into ((c xai-cfg-map) (opn bool) (name str) (args list) (site str) (where str))
   (let* ((a0 (xct-arg args 0)) (a1 (xct-arg args 1)) (a2 (xct-arg args 2))
-         (a3 (xct-arg args 3)) (a4 (xct-arg args 4)) (a5 (xct-arg args 5)) (a6 (xct-arg args 6))
+         (a3 (xct-arg args 3)) (a4 (xct-arg args 4)) (a5 (xct-arg args 5))
+         (a6 (if (fx< (len args) 7) (xct-top) (xct-arg args 6)))
          (c1 (xct-need-pub (xct-need-pub (xct-need-pub c a0 (cat "dst pointer passed to " name) where)
                                          a1 (cat "alg passed to " name) where)
                            a2 (cat "secret-slot handle passed to " name) where))

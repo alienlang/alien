@@ -1,0 +1,157 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net/net_t3_hw_ble.aln -- T3-HW BLE (WL-PROF-T3-HW-BLE = 8) profile root.
+;;;
+;;; Links ONLY BLE wireless modules + core wireless/HAL types (ZERO wlan/wpa3/wpan/wwan/virtio/host).
+;;; Validates AOSWL1 T3-HW BLE policy, fail-closed ERR_NOSYS boot gate, REQUAL-INIT -> ACTIVE ->
+;;; LESC Numeric Comparison -> 0x59 promotion -> 6-step Robust Caching -> AttSealedOp -> ble_drv
+;;; one-use take_sdu -> terminal RFKILL.
+
+(import result :as res)
+(import os_hal_types :as ht)
+(import os_hal_core :as hc)
+(import os_net_entropy_hal :as ent)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_access :as wla)
+(import os_net_wl_profiles :as wlp)
+(import os_net_wl_crypto_port :as wlc)
+(import os_net_ble_hci :as hci)
+(import os_net_ble_lesc :as lesc)
+(import os_net_ble_gatt :as gatt)
+(import os_net_ble_drv :as bdrv)
+(import os_net_bled :as bled)
+
+;; Build an n-byte deterministic non-zero fixture string filled with byte b.
+(def- mk-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Build a 5-byte HCI_Encryption_Change [v2] (0x59) event payload with status=0, enabled=1, key_size=16.
+(def- mk-enc-v2-evt ((handle i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 5))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand handle 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr handle 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb 1))
+         ((sb !strbuf) (strbuf-push-byte! sb 16)))
+    (strbuf-to-str sb)))
+
+;; Build a valid WlConsentReservation bound to (boot-id, radio-id) expiring at exp-ms.
+(def- mk-consent ((boot-id i64) (radio-id i64) (exp-ms i64)) -> wlabi/WlConsentReservation
+  (wlabi/make-wlconsentreservation
+    boot-id (wlabi/DOM-BLED) 1 1 radio-id 1 1 2 exp-ms (mk-bytes 32 199 (strbuf-new 32))))
+
+;; Drive broker-owned BLE 5.x LESC Numeric Comparison pairing from phase 0 to phase 7 (ltk-ready = t).
+(def- run-broker-lesc ((r bled/BledRadioState)) -> (res/Result bled/BledRadioState str)
+  (let* ((sl (lesc/make-blelescslots
+               (wlabi/make-keyslotid 1 1) (wlabi/make-keyslotid 2 2) (wlabi/make-keyslotid 3 3)
+               (wlabi/make-keyslotid 4 4) (wlabi/make-keyslotid 5 5)))
+         (own-a (mk-bytes 6 17 (strbuf-new 6)))
+         (peer-a (mk-bytes 6 34 (strbuf-new 6)))
+         (rsp-pdu (cat (bytes-byte 2) (bytes-byte 1) (bytes-byte 0) (bytes-byte 12)
+                       (bytes-byte 16) (bytes-byte 0) (bytes-byte 0)))
+         (own-x (mk-bytes 32 51 (strbuf-new 32)))
+         (own-y (mk-bytes 32 68 (strbuf-new 32)))
+         (peer-pk (cat (bytes-byte 12) (mk-bytes 32 85 (strbuf-new 32))
+                       (mk-bytes 32 102 (strbuf-new 32))))
+         (cb (mk-bytes 16 119 (strbuf-new 16)))
+         (eb (mk-bytes 16 136 (strbuf-new 16)))
+         (r1 (car (res/ok-val (bled/bled-lesc-start r 1 own-a 1 peer-a sl 1))))
+         (r2 (res/ok-val (bled/bled-lesc-on-pairing-rsp r1 rsp-pdu 1)))
+         (r3 (car (res/ok-val (bled/bled-lesc-on-public-key r2 own-x own-y peer-pk))))
+         (r4 (res/ok-val (bled/bled-lesc-on-confirm r3 (cat (bytes-byte 3) cb))))
+         (r5 (car (res/ok-val (bled/bled-lesc-on-random r4 (mk-bytes 16 153 (strbuf-new 16))
+                                (cat (bytes-byte 4) (mk-bytes 16 170 (strbuf-new 16)))))))
+         (r6 (res/ok-val (bled/bled-lesc-bind-crypto-f4-g2 r5 cb 123456)))
+         (r7 (car (res/ok-val (bled/bled-lesc-verify-confirm-and-consent
+                                r6 (mk-consent 1 2 60000) 1000))))
+         (r8 (res/ok-val (bled/bled-lesc-bind-crypto-f6 r7 eb))))
+    (bled/bled-lesc-on-dhkey-check r8 (cat (bytes-byte 13) eb))))
+
+;; Drive all 6 broker-owned Robust-Caching bootstrap steps to db-verified = t on r.
+(def- run-broker-rc ((r bled/BledRadioState)) -> (res/Result bled/BledRadioState str)
+  (let* ((h16 (mk-bytes 16 187 (strbuf-new 16)))
+         (r1 (res/ok-val (bled/bled-gatt-rc-step1 r h16)))
+         (r2 (car (res/ok-val (bled/bled-gatt-rc-step2 r1 10 20 11 12 15))))
+         (r3 (res/ok-val (bled/bled-gatt-rc-step3 r2)))
+         (r4 (res/ok-val (bled/bled-gatt-rc-step4 r3 h16 1 2)))
+         (r5 (res/ok-val (bled/bled-gatt-rc-step5 r4
+                           (list (gatt/make-gattdiscoveredsvc 21 30 6157 ""))
+                           (list (gatt/make-gattdiscoveredchar 22 23 24 2 10807 ""))))))
+    (bled/bled-gatt-rc-step6 r5 h16)))
+
+;; Exercise bled REQUAL-INIT -> ACTIVE -> LESC -> 0x59 -> RC -> AttSealedOp -> ble_drv -> RFKILL.
+(def- verify-ble-control-plane () -> bool !io
+  (let* ((r0 (bled/bled-radio-new 1 2 1 145 4 nil))
+         (scan-denied (res/err-p (bled/bled-requal-init-cmd r0 (hci/HCI-OP-LE-SCAN-ENABLE) 1)))
+         (r1 (res/ok-val (bled/bled-requal-init-cmd r0 (hci/HCI-OP-RESET) 1)))
+         (r2 (res/ok-val (bled/bled-finish-requal-open r1)))
+         (r3 (res/ok-val (bled/bled-open-connection r2 64 12 15 247 1048576)))
+         (r4 (car (res/ok-val (bled/bled-submit-lane-a-smp
+                                r3 (cat (bytes-byte 1) (mk-bytes 6 1 (strbuf-new 6)))))))
+         (r5 (res/ok-val (run-broker-lesc r4)))
+         (r5-arm (res/ok-val (bled/bled-submit-enable-encryption r5)))
+         (drv0 (bdrv/ble-drv-grant-rx-slice (res/ok-val (bdrv/ble-drv-new 1 2 1))))
+         (tx-denied (res/err-p (bdrv/ble-drv-reject-tx drv0 (hci/HCI-OP-RESET) "")))
+         (drain-pr (bdrv/ble-drv-pause-and-drain-bulk-in (bdrv/ble-drv-record-pre-enc-urb drv0)))
+         (drv1 (car drain-pr))
+         (dproof (cdr drain-pr))
+         (prom-pr (bled/bled-promote-encryption
+                    r5-arm (mk-enc-v2-evt 64)
+                    (bdrv/blebulkdrainproof-drain-epoch dproof)
+                    (bdrv/blebulkdrainproof-paused dproof)
+                    (bdrv/blebulkdrainproof-pending-urbs dproof)))
+         (prom-ok (res/ok-p (cdr prom-pr)))
+         (r6 (car prom-pr))
+         (drv2 (bdrv/ble-drv-resume-bulk-in drv1))
+         (r7 (res/ok-val (run-broker-rc r6)))
+         (r8 (res/ok-val (bled/bled-register-cap-slot r7 1 1)))
+         (att-pdu (cat (bytes-byte (hci/ATT-OP-READ-REQ)) (bytes-byte 23) (bytes-byte 0)))
+         (seal-res (res/ok-val (bled/bled-seal-att-op r8 1 1 60000 1000 5 1 att-pdu 27)))
+         (post-pr (bled/bled-post-att-fragment (car seal-res) (car (cdr (cdr seal-res))) nil))
+         (post-ok (res/ok-p (cdr post-pr)))
+         (r9 (car post-pr))
+         (r10 (res/ok-val (bled/bled-arm-att-request r9 (hci/ATT-OP-READ-REQ))))
+         (live-sec (wlabi/wl-ble-live-sec-gen (hci/blehcistate-hw (bled/bledradiostate-hci r10))))
+         (comp (wlabi/make-wlrxcompletion 1 2 1 2 0 0 0 0 0 1 live-sec 4 0 1 0 0 0
+                 (cat (bytes-byte (hci/ATT-OP-READ-RSP)) "OK")))
+         (minted (res/ok-val (bdrv/ble-drv-mint-sdu-handle drv2 comp)))
+         (taken (res/ok-val (bdrv/ble-drv-take-sdu (car minted) (cdr minted) 1 4 0)))
+         (replay-denied (res/err-p (bdrv/ble-drv-take-sdu (car taken) (cdr minted) 1 4 0)))
+         (cons-pr (bled/bled-consume-sdu r10 (cdr taken)))
+         (r-term (bled/bled-rfkill-terminal (car cons-pr)))
+         (term-pend (fx= (bled/bledradiostate-term-commit-word r-term) (bled/BLED-TERM-PENDING)))
+         (r-dead (bled/bled-finalize-terminal r-term t))
+         (uart-ok (res/ok-p (bdrv/ble-drv-probe-uart drv2))))
+    (and scan-denied tx-denied prom-ok post-ok replay-denied uart-ok term-pend
+         (fx= (bdrv/bledrvstate-pending-pre-enc-urbs drv1) 0)
+         (fx> live-sec 0)
+         (res/ok-p (cdr cons-pr))
+         (equal (res/ok-val (cdr cons-pr)) "OK")
+         (fx= (bled/bledradiostate-term-commit-word r-dead) (bled/BLED-TERM-CONFIRMED-RETIRED))
+         (fx= (bled/bled-radio-state r-dead) (wlabi/WL-RADIO-DEAD)))))
+
+;; Run the T3-HW BLE profile root smoke check.
+(def- run-t3-hw-ble-demo () -> bool (!io !ffi !fs-ro)
+  (let* ((wpol (wlp/os-wl-demo-policy-t3-ble))
+         (wl-ok (match (wlp/os-wl-policy-encode wpol)
+                  ((res/Err _) nil)
+                  ((res/Ok w)
+                   (res/ok-p (wlp/os-wl-policy-decode-and-validate
+                               w (wlp/os-wl-demo-net-empty) (wlp/os-wl-demo-aosh1-t3-ble)
+                               (wlp/WL-PROF-T3-HW-BLE) t)))))
+         (br (bled/bled-broker-new 1 8))
+         (nosys-ok (match (bled/bled-boot-production br wpol)
+                     ((res/Err code) (equal code "ERR_NOSYS"))
+                     ((res/Ok _) nil)))
+         (ent-ok (bled/bled-entropy-ready-p
+                   (ent/hal-entropy-v2-test-new 1 2 1 (cat "0123456789abcdef" "fedcba9876543210"))))
+         (cp-ok (verify-ble-control-plane)))
+    (if (and wl-ok nosys-ok ent-ok cp-ok (bled/bled-hal-outcome-ok-p)
+             (wla/os-wl-profile-matrix-ok (wlp/WL-PROF-T3-HW-BLE) (wlp/WL-FLAG-BLE))
+             (fx= (wlc/wl-crypto-slot-count (bled/bledbroker-crypto-port br)) 0))
+      (progn (print "[PASS] net_t3_hw_ble: T3-HW BLE AOSWL1 + bled/ble_drv/LESC/GATT OK") t)
+      (progn (print-err (cat "[FAIL] net_t3_hw_ble: wl=" (str wl-ok) " nosys=" (str nosys-ok)
+                             " ent=" (str ent-ok) " cp=" (str cp-ok))) nil))))
+
+;; CLI entry point for the T3-HW BLE profile root.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (if (run-t3-hw-ble-demo) 0 1))

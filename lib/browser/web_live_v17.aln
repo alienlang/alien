@@ -1,0 +1,414 @@
+;;; lib/browser/web_live_v17.aln -- Cold-safe authoritative PresentedFrame snapshot, live V16+V17
+;;; 2D Grid / inner scrollport / checked affine transform / isolated filter / object-fit & canvas blit
+;;; engine wiring (ZERO imports of js_vm, js_dom_v16, web_canvas2d, legacy_html, or css_parse).
+;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean. Specification: §12.2.
+
+(module browser.web_live_v17
+  (export PresentedBoxV17 make-presentedboxv17 presentedboxv17-p
+          presentedboxv17-uid presentedboxv17-dom-id presentedboxv17-x presentedboxv17-y
+          presentedboxv17-w presentedboxv17-h presentedboxv17-href presentedboxv17-click
+          presentedboxv17-ctl-id presentedboxv17-scroll-uid presentedboxv17-mat
+          presentedboxv17-clip-x0 presentedboxv17-clip-y0 presentedboxv17-clip-x1 presentedboxv17-clip-y1
+          presentedboxv17-filtered presentedboxv17-interactive
+          PresentedScrollV17 make-presentedscrollv17 presentedscrollv17-uid
+          presentedscrollv17-x presentedscrollv17-y presentedscrollv17-cw presentedscrollv17-ch
+          presentedscrollv17-ctw presentedscrollv17-cth presentedscrollv17-sx presentedscrollv17-sy
+          PresentedFrame make-presentedframe presentedframe-p
+          presentedframe-frame-id presentedframe-content-rev presentedframe-vp
+          presentedframe-dark-flags presentedframe-complete presentedframe-root-sy
+          presentedframe-max-root-sy presentedframe-scroll-offsets presentedframe-scrollers
+          presentedframe-boxes presentedframe-sel-doc
+          empty-presented-frame pf-interactive? pf-hit-dev-box
+          ScrollOutcome make-scrolloutcome scrolloutcome-ok scrolloutcome-root-sy scrolloutcome-offsets
+          pf-scroll-at-dev pf-scroll-root
+          v17-blit-object-fit-rgba! v17-blit-canvas-rgba!
+          v17-paint-transformed-box! v17-paint-filtered-box!
+          TreeNodeRec make-treenoderec treenoderec-kind treenoderec-uid treenoderec-tag
+          treenoderec-parent-uid treenoderec-text treenoderec-attrs
+          v17-rebuild-doc-from-nodes)
+
+  (import browser.verify_sec :as vs)
+  (import browser.legacy_parse :as lp)
+  (import browser.web_v16_sel :as wsel)
+  (import browser.web_v16_fx :as w16fx)
+  (import browser.web_v17 :as w17)
+
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  (def- iclamp ((v i64) (lo i64) (hi i64)) -> i64 (imax lo (imin hi v)))
+
+  ;; One admitted paint-committed box in PresentedFrame with composed CSS-space affine matrix and clip rect.
+  (struct PresentedBoxV17
+    (uid i64) (dom-id i64) (x i64) (y i64) (w i64) (h i64)
+    (href str) (click str) (ctl-id str) (scroll-uid i64)
+    (mat w16fx/Mat2D)
+    (clip-x0 i64) (clip-y0 i64) (clip-x1 i64) (clip-y1 i64)
+    (filtered bool) (interactive bool))
+
+  ;; One admitted bounded inner scroll container in PresentedFrame (`#67`).
+  (struct PresentedScrollV17
+    (uid i64) (x i64) (y i64) (cw i64) (ch i64) (ctw i64) (cth i64) (sx i64) (sy i64))
+
+  ;; Single authoritative paint-committed snapshot consumed by ALL interaction, scroll & Find paths (§12.2.1).
+  (struct PresentedFrame
+    (frame-id i64)
+    (content-rev i64)
+    (vp w17/ViewportDesc)
+    (dark-flags i64)
+    (complete bool)
+    (root-sy i64)
+    (max-root-sy i64)
+    (scroll-offsets (map i64 (pair i64 i64)))
+    (scrollers (vec PresentedScrollV17))
+    (boxes (vec PresentedBoxV17))
+    (sel-doc (? wsel/SelDoc)))
+
+  (def empty-presented-frame () -> PresentedFrame
+    (make-presentedframe 0 0 (w17/make-viewportdesc nil 0 0 0 0 0) 0 nil 0 0 (map) (vec) (vec) nil))
+
+  ;; True iff pf is complete, has a valid viewport descriptor, and satisfies combined V16+V17 budget `#80`
+  ;; using RAW (unclamped!) scroller/box counts so budget exhaustion fails closed cleanly.
+  (def pf-interactive? ((pf PresentedFrame)) -> bool
+    (let* ((vp (presentedframe-vp pf))
+           (sc-n (len (presentedframe-scrollers pf)))
+           (bx-n (len (presentedframe-boxes pf)))
+           (rbud (imax 16777216 (fx* 16 (fx* (w17/viewportdesc-backing-w vp) (w17/viewportdesc-backing-h vp))))))
+      (and (presentedframe-complete pf)
+           (w17/viewportdesc-ok vp)
+           (fx> (presentedframe-frame-id pf) 0)
+           (fx<= sc-n 64)
+           (fx<= bx-n 65536)
+           (w17/v17-live-fx-budget-ok?
+             64 256 sc-n
+             (count-xform-boxes (presentedframe-boxes pf) 0 bx-n 0)
+             (count-filt-boxes (presentedframe-boxes pf) 0 bx-n 0)
+             0 0 (imin rbud 141557760)
+             (fx* (w17/viewportdesc-backing-w vp) (w17/viewportdesc-backing-h vp))
+             bx-n t t))))
+
+  (def- count-xform-boxes ((bs (vec PresentedBoxV17)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((m (presentedboxv17-mat (at bs i))))
+        (count-xform-boxes bs (fx+ i 1) n
+          (if (or (not (fx= (w16fx/mat2d-a m) 65536)) (not (fx= (w16fx/mat2d-b m) 0))
+                  (not (fx= (w16fx/mat2d-c m) 0)) (not (fx= (w16fx/mat2d-d m) 65536)))
+            (fx+ acc 1) acc)))))
+
+  (def- count-filt-boxes ((bs (vec PresentedBoxV17)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (count-filt-boxes bs (fx+ i 1) n (if (presentedboxv17-filtered (at bs i)) (fx+ acc 1) acc))))
+
+  ;; Check whether device pixel (ix, iy) lies inside PresentedBoxV17 via exact M_inv_exact + clip rect.
+  (def- box-hit-dev? ((b PresentedBoxV17) (vp w17/ViewportDesc) (ix i64) (iy i64)) -> bool
+    (let* ((dq (w17/viewportdesc-eff-dpr-q4 vp))
+           (sp (w16fx/v16-dev-sample-q16 ix iy dq))
+           (vx-q16 (car sp)) (vy-q16 (cdr sp))
+           (cx (fx/ vx-q16 65536)) (cy (fx/ vy-q16 65536)))
+      (if (or (fx< cx (presentedboxv17-clip-x0 b)) (fx>= cx (presentedboxv17-clip-x1 b))
+              (fx< cy (presentedboxv17-clip-y0 b)) (fx>= cy (presentedboxv17-clip-y1 b)))
+        nil
+        (let* ((m (presentedboxv17-mat b))
+               (det (fx- (fx* (w16fx/mat2d-a m) (w16fx/mat2d-d m)) (fx* (w16fx/mat2d-b m) (w16fx/mat2d-c m)))))
+          (if (and (fx< det 16777216) (fx> det -16777216))
+            nil
+            (let* ((lp (w16fx/v16-mat-inv-exact m vx-q16 vy-q16))
+                   (lx (car lp)) (ly (cdr lp)))
+              (and (fx>= lx 0) (fx< lx (presentedboxv17-w b))
+                   (fx>= ly 0) (fx< ly (presentedboxv17-h b)))))))))
+
+  ;; Back-to-front hit test over PresentedFrame boxes: filtered/non-interactive overlays occlude targets behind them!
+  (def- pf-hit-scan ((bs (vec PresentedBoxV17)) (i i64) (vp w17/ViewportDesc) (ix i64) (iy i64)) -> (? PresentedBoxV17)
+    (if (fx< i 0)
+      nil
+      (let ((b (at bs i)))
+        (if (box-hit-dev? b vp ix iy)
+          (cond
+            ((presentedboxv17-filtered b) nil)
+            ((presentedboxv17-interactive b) b)
+            (t (pf-hit-scan bs (fx- i 1) vp ix iy)))
+          (pf-hit-scan bs (fx- i 1) vp ix iy)))))
+
+  ;; Authoritative device-pixel hit test over PresentedFrame (rejects incomplete frames & trailing partial edge pixels).
+  (def pf-hit-dev-box ((pf PresentedFrame) (ix i64) (iy i64)) -> (? PresentedBoxV17)
+    (let ((vp (presentedframe-vp pf)))
+      (if (or (not (pf-interactive? pf)) (not (w17/v17-dev-px-in-viewport? vp ix iy)))
+        nil
+        (let ((bs (presentedframe-boxes pf)))
+          (pf-hit-scan bs (fx- (len bs) 1) vp ix iy)))))
+
+  (struct ScrollOutcome (ok bool) (root-sy i64) (offsets (map i64 (pair i64 i64))))
+
+  ;; Find topmost inner scroll container covering CSS point (cx, cy) unless blocked by a foreign overlay.
+  (def- find-scroller-at ((sc (vec PresentedScrollV17)) (i i64) (cx i64) (cy i64)) -> (? PresentedScrollV17)
+    (if (fx< i 0)
+      nil
+      (let ((s (at sc i)))
+        (if (and (fx>= cx (presentedscrollv17-x s)) (fx< cx (fx+ (presentedscrollv17-x s) (presentedscrollv17-cw s)))
+                 (fx>= cy (presentedscrollv17-y s)) (fx< cy (fx+ (presentedscrollv17-y s) (presentedscrollv17-ch s))))
+          s
+          (find-scroller-at sc (fx- i 1) cx cy)))))
+
+  ;; Check whether a foreign/filtered overlay box sits above scroll container target-uid at device pixel (ix, iy).
+  (def- foreign-overlay-blocks-scroll? ((bs (vec PresentedBoxV17)) (i i64) (vp w17/ViewportDesc)
+                                        (ix i64) (iy i64) (target-uid i64)) -> bool
+    (if (fx< i 0)
+      nil
+      (let ((b (at bs i)))
+        (if (box-hit-dev? b vp ix iy)
+          (cond
+            ((presentedboxv17-filtered b) t)
+            ((fx= (presentedboxv17-scroll-uid b) target-uid) nil)
+            ((fx= (presentedboxv17-uid b) target-uid) nil)
+            ((presentedboxv17-interactive b) t)
+            (t (foreign-overlay-blocks-scroll? bs (fx- i 1) vp ix iy target-uid)))
+          (foreign-overlay-blocks-scroll? bs (fx- i 1) vp ix iy target-uid)))))
+
+  ;; Frame-bound device-pixel inner-scroll routing with foreign-overlay occlusion, 128-bit aggregate non-overshoot + root chaining (§12.2.3).
+  (def pf-scroll-at-dev ((pf PresentedFrame) (ix i64) (iy i64) (dx-css i64) (dy-css i64)) -> ScrollOutcome
+    (let ((vp (presentedframe-vp pf)))
+      (if (or (not (pf-interactive? pf))
+              (not (w17/v17-dev-px-in-viewport? vp ix iy))
+              (fx< dx-css -65536) (fx> dx-css 65536) (fx< dy-css -65536) (fx> dy-css 65536))
+        (make-scrolloutcome nil (presentedframe-root-sy pf) (presentedframe-scroll-offsets pf))
+        (let* ((dq (w17/viewportdesc-eff-dpr-q4 vp))
+               (cx (fx/ (fx* (fx+ (fx* ix 2) 1) 8) dq))
+               (cy (fx/ (fx* (fx+ (fx* iy 2) 1) 8) dq))
+               (sc (presentedframe-scrollers pf))
+               (hit0 (find-scroller-at sc (fx- (len sc) 1) cx cy))
+               (bs (presentedframe-boxes pf))
+               (blocked? (and (not (null hit0))
+                              (foreign-overlay-blocks-scroll? bs (fx- (len bs) 1) vp ix iy (presentedscrollv17-uid hit0))))
+               (offs (presentedframe-scroll-offsets pf)))
+          (cond
+            (blocked? (make-scrolloutcome nil (presentedframe-root-sy pf) offs))
+            ((null hit0)
+             (let* ((max-ry (imax 0 (presentedframe-max-root-sy pf)))
+                    (nry (iclamp (fx+ (presentedframe-root-sy pf) dy-css) 0 max-ry)))
+               (make-scrolloutcome t nry offs)))
+            (t
+             (let* ((uid (presentedscrollv17-uid hit0))
+                    (cur (get-or offs uid (cons (presentedscrollv17-sx hit0) (presentedscrollv17-sy hit0))))
+                    (msx (imax 0 (fx- (presentedscrollv17-ctw hit0) (presentedscrollv17-cw hit0))))
+                    (msy (imax 0 (fx- (presentedscrollv17-cth hit0) (presentedscrollv17-ch hit0))))
+                    (dx-q16 (fxshl dx-css 16)) (dy-q16 (fxshl dy-css 16))
+                    (step (wsel/v16-scroll-step-admit (car cur) (cdr cur) msx msy
+                                                      65536 0 0 65536 4294967296
+                                                      dx-q16 dy-q16 0 0 dx-q16 dy-q16)))
+               (if (not (wsel/scrollstepres-ok step))
+                 (make-scrolloutcome nil (presentedframe-root-sy pf) offs)
+                 (let* ((noffs (put offs uid (cons (wsel/scrollstepres-sx step) (wsel/scrollstepres-sy step))))
+                        (rem-y (fx/ (wsel/scrollstepres-rem-y step) 65536))
+                        (max-ry (imax 0 (presentedframe-max-root-sy pf)))
+                        (nry (iclamp (fx+ (presentedframe-root-sy pf) rem-y) 0 max-ry)))
+                   (make-scrolloutcome t nry noffs))))))))))
+
+  ;; Frame-bound root-only scrollbar thumb scroll (never hit-tests or mutates inner scrollports, §12.2.3).
+  (def pf-scroll-root ((pf PresentedFrame) (dy-css i64)) -> ScrollOutcome
+    (if (or (not (pf-interactive? pf)) (fx< dy-css -65536) (fx> dy-css 65536))
+      (make-scrolloutcome nil (presentedframe-root-sy pf) (presentedframe-scroll-offsets pf))
+      (let* ((max-ry (imax 0 (presentedframe-max-root-sy pf)))
+             (nry (iclamp (fx+ (presentedframe-root-sy pf) dy-css) 0 max-ry)))
+        (make-scrolloutcome t nry (presentedframe-scroll-offsets pf)))))
+
+  ;; --- Fast In-Place RGBA Blitters (Object-Fit `#75`, Canvas `#73`, Transformed `#68`, Filtered `#69`) ---
+
+  (def- pack-u32 ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))
+
+  (def- blend-px! ((buf !u8-vec) (off i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
+    (cond
+      ((fx<= sa 0) buf)
+      ((fx>= sa 255) (u8-vec-set-u32 buf off (pack-u32 sr sg sb 255)))
+      (t
+       (let* ((dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1))) (db (u8-vec-ref buf (fx+ off 2)))
+              (ia (fx- 255 sa))
+              (nr (fx/ (fx+ (fx* sr sa) (fx* dr ia)) 255))
+              (ng (fx/ (fx+ (fx* sg sa) (fx* dg ia)) 255))
+              (nb (fx/ (fx+ (fx* sb sa) (fx* db ia)) 255)))
+         (u8-vec-set-u32 buf off (pack-u32 nr ng nb 255))))))
+
+  (def- blit-row! ((buf !u8-vec) (blen i64) (bw i64) (src u8-vec) (slen i64) (sw0 i64) (sx i64) (sw i64)
+                   (sy-src i64) (dx i64) (dw i64) (dy-dst i64) (c0 i64) (c1 i64) (x i64)) -> !u8-vec
+    (if (fx>= x c1)
+      buf
+      (let* ((src-x (fx+ sx (fx/ (fx* (fx- x dx) sw) dw)))
+             (soff (fx* (fx+ (fx* sy-src sw0) src-x) 4))
+             (doff (fx* (fx+ (fx* dy-dst bw) x) 4)))
+        (if (and (fx>= soff 0) (fx<= (fx+ soff 4) slen)
+                 (fx>= doff 0) (fx<= (fx+ doff 4) blen))
+          (let (((b1 !u8-vec) (blend-px! buf doff (u8-vec-ref src soff) (u8-vec-ref src (fx+ soff 1))
+                                        (u8-vec-ref src (fx+ soff 2)) (u8-vec-ref src (fx+ soff 3)))))
+            (blit-row! b1 blen bw src slen sw0 sx sw sy-src dx dw dy-dst c0 c1 (fx+ x 1)))
+          (blit-row! buf blen bw src slen sw0 sx sw sy-src dx dw dy-dst c0 c1 (fx+ x 1))))))
+
+  (def- blit-rect-loop! ((buf !u8-vec) (blen i64) (bw i64) (src u8-vec) (slen i64) (sw0 i64) (sx i64) (sy i64) (sw i64) (sh i64)
+                         (dx i64) (dy i64) (dw i64) (dh i64) (cx0 i64) (cx1 i64) (cy1 i64) (y i64)) -> !u8-vec
+    (if (fx>= y cy1)
+      buf
+      (let* ((src-y (fx+ sy (fx/ (fx* (fx- y dy) sh) dh)))
+             ((b1 !u8-vec) (blit-row! buf blen bw src slen sw0 sx sw src-y dx dw y cx0 cx1 cx0)))
+        (blit-rect-loop! b1 blen bw src slen sw0 sx sy sw sh dx dy dw dh cx0 cx1 cy1 (fx+ y 1)))))
+
+  ;; Blit RGBA image with canonical CSS object-fit (`#75`) clipped strictly to [clip-x0, clip-x1) x [clip-y0, clip-y1).
+  (def v17-blit-object-fit-rgba! ((buf !u8-vec) (bw i64) (bh i64) (src u8-vec) (sw0 i64) (sh0 i64)
+                                  (bx i64) (by i64) (dw0 i64) (dh0 i64) (fit-mode i64)
+                                  (clip-x0 i64) (clip-y0 i64) (clip-x1 i64) (clip-y1 i64)) -> !u8-vec
+    (let* ((fr (w17/v17-object-fit-rect fit-mode sw0 sh0 dw0 dh0))
+           (slen (u8-vec-len src))
+           (blen (imin (u8-vec-len buf) (fx* (fx* (imax 0 bw) (imax 0 bh)) 4))))
+      (if (or (not (w17/objfitrect-ok fr)) (fx<= bw 0) (fx<= bh 0) (fx< slen (fx* (fx* sw0 sh0) 4)))
+        buf
+        (let* ((dx (fx+ bx (w17/objfitrect-dx fr))) (dy (fx+ by (w17/objfitrect-dy fr)))
+               (dw (w17/objfitrect-dw fr)) (dh (w17/objfitrect-dh fr))
+               (cx0 (imax (imax 0 clip-x0) dx)) (cy0 (imax (imax 0 clip-y0) dy))
+               (cx1 (imin (imin bw clip-x1) (fx+ dx dw))) (cy1 (imin (imin bh clip-y1) (fx+ dy dh))))
+          (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
+            buf
+            (blit-rect-loop! buf blen bw src slen sw0 (w17/objfitrect-sx fr) (w17/objfitrect-sy fr)
+                             (w17/objfitrect-sw fr) (w17/objfitrect-sh fr)
+                             dx dy dw dh cx0 cx1 cy1 cy0))))))
+
+  ;; Blit an accepted <canvas> 2D RGBA buffer strictly inside its clipped content box (`#73` / `#76`).
+  (def v17-blit-canvas-rgba! ((buf !u8-vec) (bw i64) (bh i64) (src u8-vec) (cw i64) (ch i64)
+                              (bx i64) (by i64) (dw i64) (dh i64)
+                              (clip-x0 i64) (clip-y0 i64) (clip-x1 i64) (clip-y1 i64)) -> !u8-vec
+    (if (or (fx< cw 1) (fx> cw 1024) (fx< ch 1) (fx> ch 1024) (fx> (fx* cw ch) 262144)
+            (not (fx= (u8-vec-len src) (fx* (fx* cw ch) 4))))
+      buf
+      (v17-blit-object-fit-rgba! buf bw bh src cw ch bx by dw dh 0 clip-x0 clip-y0 clip-x1 clip-y1)))
+
+  ;; Rasterize a solid RGBA box through a checked Q16 2D affine matrix (`#68`) via M_inv_exact sampling.
+  (def- trf-row! ((buf !u8-vec) (blen i64) (bw i64) (m w16fx/Mat2D) (box-w i64) (box-h i64) (dq i64)
+                  (sr i64) (sg i64) (sb i64) (sa i64) (iy i64) (vy-q16 i64) (ix i64) (x1 i64)) -> !u8-vec
+    (if (fx>= ix x1)
+      buf
+      (let* ((vx-q16 (car (w16fx/v16-dev-sample-q16 ix iy dq)))
+             (lp (w16fx/v16-mat-inv-exact m vx-q16 vy-q16))
+             (lx (car lp)) (ly (cdr lp))
+             (doff (fx* (fx+ (fx* iy bw) ix) 4))
+             ((b1 !u8-vec)
+              (if (and (fx>= lx 0) (fx< lx box-w) (fx>= ly 0) (fx< ly box-h)
+                       (fx>= doff 0) (fx<= (fx+ doff 4) blen))
+                (blend-px! buf doff sr sg sb sa)
+                buf)))
+        (trf-row! b1 blen bw m box-w box-h dq sr sg sb sa iy vy-q16 (fx+ ix 1) x1))))
+
+  (def- trf-rows! ((buf !u8-vec) (blen i64) (bw i64) (m w16fx/Mat2D) (box-w i64) (box-h i64) (dq i64)
+                   (sr i64) (sg i64) (sb i64) (sa i64) (x0 i64) (x1 i64) (iy i64) (y1 i64)) -> !u8-vec
+    (if (fx>= iy y1)
+      buf
+      (let* ((vy-q16 (fx/ (fx* (fx+ (fx* iy 2) 1) 524288) dq))
+             ((b1 !u8-vec) (trf-row! buf blen bw m box-w box-h dq sr sg sb sa iy vy-q16 x0 x1)))
+        (trf-rows! b1 blen bw m box-w box-h dq sr sg sb sa x0 x1 (fx+ iy 1) y1))))
+
+  ;; Paint a 2D-transformed solid box clipped to [clip-x0, clip-x1) x [clip-y0, clip-y1); singular matrices suppressed fail-closed.
+  (def v17-paint-transformed-box! ((buf !u8-vec) (bw i64) (bh i64) (box-w i64) (box-h i64) (m w16fx/Mat2D)
+                                   (dq i64) (rgba i64) (clip-x0 i64) (clip-y0 i64) (clip-x1 i64) (clip-y1 i64)) -> !u8-vec
+    (let* ((sa (fxand (fxshr rgba 24) 255))
+           (blen (imin (u8-vec-len buf) (fx* (fx* (imax 0 bw) (imax 0 bh)) 4)))
+           (det (fx- (fx* (w16fx/mat2d-a m) (w16fx/mat2d-d m)) (fx* (w16fx/mat2d-b m) (w16fx/mat2d-c m)))))
+      (if (or (and (fx< det 16777216) (fx> det -16777216)) (fx<= sa 0) (fx<= bw 0) (fx<= bh 0) (fx<= box-w 0) (fx<= box-h 0) (fx< dq 8))
+        buf
+        (let* ((bb (w16fx/v16-box-raster-aabb m box-w box-h dq bw bh))
+               (x0 (imax (imax 0 clip-x0) (w16fx/aabbv16-x0 bb)))
+               (y0 (imax (imax 0 clip-y0) (w16fx/aabbv16-y0 bb)))
+               (x1 (imin (imin bw clip-x1) (w16fx/aabbv16-x1 bb)))
+               (y1 (imin (imin bh clip-y1) (w16fx/aabbv16-y1 bb))))
+          (if (or (fx>= x0 x1) (fx>= y0 y1))
+            buf
+            (trf-rows! buf blen bw m box-w box-h dq (fxand rgba 255) (fxand (fxshr rgba 8) 255)
+                       (fxand (fxshr rgba 16) 255) sa x0 x1 y0 y1))))))
+
+  ;; Composite an isolated offscreen CSS filter box (`#69`) onto clipped framebuffer preserving backdrop isolation.
+  (def v17-paint-filtered-box! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64)
+                                (rgba i64) (filter-css str)
+                                (clip-x0 i64) (clip-y0 i64) (clip-x1 i64) (clip-y1 i64)) -> !u8-vec
+    (let* ((fl (w16fx/v16-parse-filter filter-css))
+           (sa (fxand (fxshr rgba 24) 255)))
+      (if (or (not (w16fx/filterspecv16-active fl)) (fx<= sa 0) (fx<= w 0) (fx<= h 0))
+        buf
+        (let* ((pad (w16fx/filterspecv16-blur-r fl))
+               (lw (fx+ w (fx* pad 2))) (lh (fx+ h (fx* pad 2))))
+          (if (fx> (fx* lw lh) 524288)
+            buf
+            (let* ((lay0 (w16fx/v16-filter-layer-new (fx- x pad) (fx- y pad) lw lh fl 0)))
+              (if (not (w16fx/filterlayerv16-valid lay0))
+                buf
+                (let* ((lay1 (w16fx/v16-filter-layer-paint-rect lay0 pad pad (fx+ pad w) (fx+ pad h) rgba))
+                       (lay2 (w16fx/v16-filter-layer-run-ops lay1 fl 16))
+                       (src (w16fx/filterlayerv16-rgba lay2)))
+                  (v17-blit-object-fit-rgba! buf bw bh src lw lh (fx- x pad) (fx- y pad) lw lh 0
+                                             clip-x0 clip-y0 clip-x1 clip-y1)))))))))
+
+  ;; --- Authoritative Ordered `tree_nodes` -> (LegacyDoc . SelDoc) Atomic Rebuilder (§12.2.5) ---
+
+  ;; One pre-order record from the worker's root_uid-reachable snapshot (kind: 0=el, 1=text, 2=inert).
+  (struct TreeNodeRec (kind i64) (uid i64) (tag str) (parent-uid i64) (text str) (attrs (map str str)))
+
+  ;; Validate unique positive UIDs and forbid self-parenting before indexing children (defeats cyclic 2^64 blowup).
+  (def- validate-index-recs ((recs (list TreeNodeRec)) (seen (map i64 i64))
+                             (by-par (map i64 (list TreeNodeRec)))) -> (pair bool (map i64 (list TreeNodeRec)))
+    (if (null recs)
+      (cons t by-par)
+      (let* ((r (car recs)) (u (treenoderec-uid r)) (p (treenoderec-parent-uid r)))
+        (if (or (fx<= u 0) (fx= u p) (has seen u))
+          (cons nil by-par)
+          (validate-index-recs (cdr recs) (put seen u 1) (put by-par p (cons r (get-or by-par p nil))))))))
+
+  (struct BuildTreeRes (ok bool) (node lp/LegacyNode) (vis (map i64 i64)) (cnt i64))
+  (struct BuildKidsRes (ok bool) (kids (list lp/LegacyNode)) (vis (map i64 i64)) (cnt i64))
+
+  (def- build-node-from-rec ((r TreeNodeRec) (by-par (map i64 (list TreeNodeRec)))
+                             (vis (map i64 i64)) (cnt i64) (depth i64)) -> BuildTreeRes
+    (let ((uid (treenoderec-uid r)))
+      (if (or (fx>= depth 64) (fx>= cnt 4096) (has vis uid))
+        (make-buildtreeres nil (lp/make-legacynode "" (map) "" nil 0) vis cnt)
+        (let* ((vis1 (put vis uid 1))
+               (kr (build-kids-from-recs (reverse (get-or by-par uid nil)) by-par vis1 (fx+ cnt 1) (fx+ depth 1) nil)))
+          (if (not (buildkidsres-ok kr))
+            (make-buildtreeres nil (lp/make-legacynode "" (map) "" nil 0) (buildkidsres-vis kr) (buildkidsres-cnt kr))
+            (let* ((kd (treenoderec-kind r))
+                   (tg (cond ((fx= kd 1) "#text")
+                             ((fx= kd 2) (cat "#inert:" (treenoderec-tag r)))
+                             (t (treenoderec-tag r)))))
+              (make-buildtreeres t (lp/make-legacynode tg (treenoderec-attrs r) (treenoderec-text r)
+                                                       (buildkidsres-kids kr) uid)
+                                 (buildkidsres-vis kr) (buildkidsres-cnt kr))))))))
+
+  (def- build-kids-from-recs ((rs (list TreeNodeRec)) (by-par (map i64 (list TreeNodeRec)))
+                              (vis (map i64 i64)) (cnt i64) (depth i64)
+                              (acc (list lp/LegacyNode))) -> BuildKidsRes
+    (if (null rs)
+      (make-buildkidsres t (reverse acc) vis cnt)
+      (let ((r1 (build-node-from-rec (car rs) by-par vis cnt depth)))
+        (if (not (buildtreeres-ok r1))
+          (make-buildkidsres nil nil (buildtreeres-vis r1) (buildtreeres-cnt r1))
+          (build-kids-from-recs (cdr rs) by-par (buildtreeres-vis r1) (buildtreeres-cnt r1) depth
+                                (cons (buildtreeres-node r1) acc))))))
+
+  (def- find-root-rec ((rs (list TreeNodeRec)) (root-uid i64)) -> (? TreeNodeRec)
+    (cond ((null rs) nil) ((fx= (treenoderec-uid (car rs)) root-uid) (car rs)) (t (find-root-rec (cdr rs) root-uid))))
+
+  ;; Atomically rebuild BOTH normalized LegacyDoc (unique positive dom-id >= 1) AND matching SelDoc from root_uid-reachable tree_nodes.
+  ;; Rejects duplicate UIDs, cycles, depth >= 64, or > 4096 nodes fail-closed (preserving normalized orig).
+  (def v17-rebuild-doc-from-nodes ((root-uid i64) (recs (list TreeNodeRec)) (orig lp/LegacyDoc))
+      -> (pair lp/LegacyDoc wsel/SelDoc)
+    (let ((rr (find-root-rec recs root-uid)))
+      (if (or (fx<= root-uid 0) (null rr) (fx> (len recs) 4096))
+        (let ((nd (lp/legacydoc-with-normalized-ids orig)))
+          (cons nd (wsel/seldoc-from-legacy nd)))
+        (let ((vi (validate-index-recs recs (map) (map))))
+          (if (not (car vi))
+            (let ((nd (lp/legacydoc-with-normalized-ids orig)))
+              (cons nd (wsel/seldoc-from-legacy nd)))
+            (let ((br (build-node-from-rec rr (cdr vi) (map) 0 0)))
+              (if (not (buildtreeres-ok br))
+                (let ((nd (lp/legacydoc-with-normalized-ids orig)))
+                  (cons nd (wsel/seldoc-from-legacy nd)))
+                (let* ((raw-doc (lp/make-legacydoc (lp/legacydoc-title orig) (buildtreeres-node br)
+                                                   (lp/legacydoc-styles orig) (lp/legacydoc-scripts orig)
+                                                   (lp/legacydoc-blocked-sinks orig) (lp/legacydoc-external-urls orig)
+                                                   (lp/legacydoc-raw-doc orig)))
+                       (nd (lp/legacydoc-with-normalized-ids raw-doc))
+                       (sd (wsel/seldoc-from-legacy nd)))
+                  (cons nd sd))))))))))

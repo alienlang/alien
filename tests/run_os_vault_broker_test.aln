@@ -13,6 +13,7 @@
 (import os_consent :as oc)
 (import os_vault_ui_abi :as ui)
 (import os_vault_abi :as abi)
+(import os_vault_profiles :as vp)
 (import os_vault_store :as vs)
 (import os_vault_lease :as vl)
 (import os_vault_broker :as vb)
@@ -303,20 +304,24 @@
                   "CAT-OS agent delegation unconditionally blocked")))
     (run-lease-saturation-test t5 b0 tdig)))
 
-;; Mint 4 leases for agent 13 (5th fails), then 4 each for agents 8, 9, 10 (16 global -> 17th fails)!
+;; Mint 4 15m leases for agent 13 (5th fails while live; succeeds after expiry!), then 4 each for agents 8, 9, 10!
 (def- mint-n-leases ((b vb/VaultBroker) (dom i64) (n i64) (req i64) (now i64) (tdig str)) -> vb/VaultBroker
   (if (fx<= n 0) b
     (let ((r (res/ok-val (grant-lease b dom req (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD)
                                       (ui/VLT-AUTH-BROWSER-FORM) 1 1 tdig 26 2 0 (cr/sha256 "") ""
-                                      1 900000 (ui/VLT-SCOPE-ONCE) now))))
+                                      1 900000 (ui/VLT-SCOPE-15M) now))))
       (mint-n-leases (car r) dom (fx- n 1) (fx+ req 1) (fx+ now 65000) tdig))))
 
 (def- run-lease-saturation-test ((t0 (pair i64 i64)) (b0 vb/VaultBroker) (tdig str)) -> (pair i64 i64) !io
   (let* ((b-ag4 (mint-n-leases b0 13 4 300 100000 tdig))
-         (t1 (chk t0 (res/err-p (grant-lease b-ag4 13 310 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD)
-                                             (ui/VLT-AUTH-BROWSER-FORM) 1 1 tdig 26 2 0 (cr/sha256 "") ""
-                                             1 900000 (ui/VLT-SCOPE-ONCE) 500000))
-                  "test-vault-lease-table-saturation (per-agent cap=4 blocks 5th)"))
+         (t1 (chk t0 (and (res/err-p (grant-lease b-ag4 13 310 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD)
+                                                  (ui/VLT-AUTH-BROWSER-FORM) 1 1 tdig 26 2 0 (cr/sha256 "") ""
+                                                  1 900000 (ui/VLT-SCOPE-15M) 400000))
+                          ;; RT-19: once the 4 leases expire (> 1,200,000 ms), expired leases do NOT permanently consume cap!
+                          (res/ok-p (grant-lease b-ag4 13 311 (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD)
+                                                 (ui/VLT-AUTH-BROWSER-FORM) 1 1 tdig 26 2 0 (cr/sha256 "") ""
+                                                 1 900000 (ui/VLT-SCOPE-15M) 1300000)))
+                  "test-vault-lease-table-saturation (per-agent cap=4 blocks 5th while live; expired leases pruned)"))
          (b-g8 (mint-n-leases b-ag4 8 4 320 600000 tdig))
          (b-g12 (mint-n-leases b-g8 9 4 330 900000 tdig))
          (b-g16 (mint-n-leases b-g12 10 4 340 1200000 tdig))
@@ -357,11 +362,15 @@
                  "https://github.com" "github.com" "https://github.com" "/session"
                  t t t t nil 0 "" "" nil nil 0))
          (br-ok (vbr/vlt-browser-blind-auth b2 lid-pw 13 bctx bctx 12000 12000 12000 id-b rng))
+         (br-rcpt (if (res/ok-p br-ok) (vbr/vaultbrowserblindout-submitted-sha256 (cdr (res/ok-val br-ok))) ""))
          (t1 (chk t0 (and (res/ok-p br-ok)
                           (equal (vbr/vaultbrowserblindout-status (cdr (res/ok-val br-ok))) "INJECTED_BLIND")
-                          (fx= (vbr/vaultbrowserblindout-remaining-uses (cdr (res/ok-val br-ok))) 2))
-                  "Path 1 Browser blind password auth succeeds (INJECTED_BLIND, 2 uses left)"))
-         ;; Browser hijacks blocked: iframe, wrong ctl_kind, wrong action_path, http://, live-v17 ERR_NOSYS
+                          (fx= (vbr/vaultbrowserblindout-remaining-uses (cdr (res/ok-val br-ok))) 2)
+                          ;; RT-01: agent-visible receipt NEVER equals sha256(secret) or sha256("BLIND:" || secret)!
+                          (not (cr/ct-eq br-rcpt (cr/sha256 "super-secret-gh-99")))
+                          (not (cr/ct-eq br-rcpt (cr/sha256 "BLIND:super-secret-gh-99"))))
+                  "Path 1 Browser blind password auth succeeds (INJECTED_BLIND, 2 uses left, zero secret-hash oracle)"))
+         ;; Browser hijacks blocked: iframe, wrong ctl_kind, wrong action_path, live-target swap with same sink_ep, live-v17 ERR_NOSYS
          (bctx-if (vbr/make-vaultbrowserctx 10 1 1 1 1 1 (ui/VLT-CTL-PASSWORD)
                     "https://github.com" "github.com" "https://github.com" "/session"
                     t nil t t nil 0 "" "" nil nil 0))
@@ -375,9 +384,11 @@
          (t2 (chk t1 (and (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx-if bctx-if 12500 12500 12500 id-b rng))
                           (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx-ctl bctx-ctl 12500 12500 12500 id-b rng))
                           (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx-act bctx-act 12500 12500 12500 id-b rng))
+                          ;; RT-10: mutating action_path in live-ctx while preserving sink_ep/nav/doc_gen MUST fail Phase 3!
+                          (res/err-p (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx-act 12500 12500 12500 id-b rng))
                           (res/err-p (vbr/vlt-browser-live-v17-auth lid-pw)))
-                  "Path 1 Browser hijacks (iframe, ctl_kind, action_path) + live-v17 ERR_NOSYS blocked"))
-         ;; Paused Phase-2 cancellations: policy_ep++, respawn, staged-payload substitution!
+                  "Path 1 Browser hijacks (iframe, ctl_kind, action_path, live-target swap) + live-v17 ERR_NOSYS blocked"))
+         ;; Paused Phase-2 cancellations: policy_ep++, respawn, SAME-TAG staged-payload substitution (RT-08)!
          (br-mid-pol (vbr/vlt-browser-blind-auth b3 lid-pw 13 bctx bctx 13000 13000 13000
                        (lambda ((bb vb/VaultBroker)) -> vb/VaultBroker
                          (vb/make-vaultbroker (vl/vlt-k-update-policy (vb/vaultbroker-kernel bb) (mk-test-policy))
@@ -386,15 +397,20 @@
                         (lambda ((bb vb/VaultBroker)) -> vb/VaultBroker
                           (vb/make-vaultbroker (vl/vlt-k-respawn-dom (vb/vaultbroker-kernel bb) 13)
                                                (vb/vaultbroker-backend bb) (vb/vaultbroker-session bb) nil t)) rng))
-         ;; Staged-payload byte+digest substitution rejected at Phase 3!
+         ;; RT-08: SAME-TAG byte+digest substitution (exact same pub_id, entry_id=1, pver=1, mode=1, valid sha256!)
+         ;; MUST be rejected at Root 17 because kernel TCB custody digest != sha256("forged")!
          (kp-sub (res/ok-val (vl/vlt-k-phase1-reserve-browser (vb/vaultbroker-kernel b3) lid-pw 13 1 1 1 13500
                                                               10 0 1 1 1 1 1 1 1 1 0 1 1 1 1 1 0 0 0 0)))
-         (bad-staged (vl/make-vaultstagedpayload (vl/vaultpublishtoken-pub-id (cdr kp-sub))
-                                                 999 1 1 (cr/sha256 "forged") "forged"))
+         (k-sub-cust (res/ok-val (vl/vlt-k-register-custody (car kp-sub) (vl/vaultpublishtoken-pub-id (cdr kp-sub))
+                                                            (cr/sha256 "super-secret-gh-99"))))
+         (same-tag-forged (vl/make-vaultstagedpayload (vl/vaultpublishtoken-pub-id (cdr kp-sub))
+                                                      1 1 1 (cr/sha256 "forged") "forged"))
          (t4 (chk t2 (and (res/err-p br-mid-pol) (res/err-p br-mid-resp)
-                          (res/err-p (vl/vlt-k-phase3-publish-commit (car kp-sub) (vl/vaultpublishtoken-pub-id (cdr kp-sub))
-                                                                     bad-staged 13500 1 1 5 1 10 0 1)))
-                  "Phase-2 policy_ep++, agent respawn & VaultStagedPayload substitution all rejected at Root 17"))
+                          (res/err-p (vl/vlt-k-phase3-publish-commit k-sub-cust (vl/vaultpublishtoken-pub-id (cdr kp-sub)) 13
+                                                                     same-tag-forged 13500 1 1 5 1 10 0 1))
+                          (vl/vlt-k-audit-chain-valid-p (vb/vaultbroker-kernel b3))
+                          (fx= (len (vl/vlt-k-audit-head-hex (vb/vaultbroker-kernel b3))) 64))
+                  "Phase-2 policy_ep++, respawn, SAME-TAG custody substitution rejected & RAM audit SHA-256 chain valid"))
          ;; === PATH 2: AlienNet Blind HTTP/API Injection (os_vault_net + os_vault_net_host) ===
          (t5 (run-net-host-tests t4 b3 rng))
          ;; === PATH 3: Certified Native App Handoff (os_vault_app_sink) ===
@@ -422,7 +438,8 @@
          (lid (vl/vaultauthlease-lease-id (cdr gl2)))
          (req-ok (vn/make-vaultnetreq "POST" "https://api.example.com" "/v1/jobs/run" ""
                    (list (cons "Accept" "application/json")) "{\"job\":1}" 0))
-         (ncap-ok (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 0 0 63 24 7 1 1 0 3 443 0 131072))
+         (ncap-ok (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 0 0 63 24 7 1 1 0 3 443 0 131072
+                                            1 3 0 1 443 443 0 1))
          (tls-ok (vnh/make-vaultnettlsstate 13 1 1 0 1 0 77 77 1 1))
          ;; Capture finalized HTTP/1.1 wire bytes inside simulated TLS sink!
          (wire-cap-r
@@ -452,23 +469,31 @@
                  (and (fx= (at r 0) 0) (s/contains (at r 1) "HTTP1_OK"))))))
          (t2 (chk t1 py-ok "independent Python HTTP/1.1 parser validates finalized wire request"))
          ;; Negative checks: T3-Wasm BACKEND-BROWSER-LIVE ERR_NOSYS, %2e path, /v1/jobs2 prefix spoof,
-         ;; shadowed Authorization/Host/Transfer-Encoding, tainted NetCap, tls_mode=3, Phase-3 tx-chunk revoke, indeterminate ERR_NET_RESET!
+         ;; shadowed Authorization/Host/Transfer-Encoding, tainted NetCap, tls_mode=3, port-pin mismatch,
+         ;; exact finalized-wire quota overrun (RT-04), Phase-3 revocation callback, indeterminate ERR_NET_RESET!
          (req-pct (vn/make-vaultnetreq "POST" "https://api.example.com" "/v1/jobs/%2e%2e/admin" "" nil "" 0))
          (req-pfx (vn/make-vaultnetreq "POST" "https://api.example.com" "/v1/jobs2" "" nil "" 0))
          (req-shd (vn/make-vaultnetreq "POST" "https://api.example.com" "/v1/jobs" "" (list (cons "aUtHoRiZaTiOn" "Basic x")) "" 0))
          (req-te (vn/make-vaultnetreq "POST" "https://api.example.com" "/v1/jobs" "" (list (cons "tRaNsFeR-eNcOdInG" "chunked")) "" 0))
-         (ncap-taint (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 3 3 3 24 7 1 1 0 3 443 0 131072))
-         (ncap-tls3 (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 0 0 63 24 7 3 1 0 3 443 0 131072))
-         (ncap-quota (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 0 0 63 24 7 1 1 0 3 443 131000 131072))
+         (ncap-taint (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 3 3 3 24 7 1 1 0 3 443 0 131072 1 3 0 1 443 443 0 1))
+         (ncap-tls3 (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 0 0 63 24 7 3 1 0 3 443 0 131072 1 3 0 1 443 443 0 1))
+         (ncap-quota (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 0 0 63 24 7 1 1 0 3 443 131000 131072 1 3 0 1 443 443 0 1))
+         (ncap-badport (vnh/make-vaultnethostcap 1 1 13 1 1 1 1 900000 0 0 0 0 63 24 7 1 1 0 3 443 0 131072 1 3 0 1 8443 8443 0 1))
+         (tls-closed (vnh/make-vaultnettlsstate 13 1 1 0 1 0 77 77 0 1))
          (noop-send (lambda ((_w str)) -> (res/Result (pair i64 str) abi/VaultCommittedErr) (res/Ok (cons 200 ""))))
+         (ok-tx-fn (lambda ((_bb vb/VaultBroker) (_wl i64)) -> bool t))
          (indet-send (lambda ((_w str)) -> (res/Result (pair i64 str) abi/VaultCommittedErr)
                        (res/Err (abi/make-vaultcommittederr "ERR_NET_RESET" "peer reset during write" t))))
          (r-indet (vnh/vlt-net-host-blind-send b1 lid 13 req-ok ncap-ok tls-ok 105500 1 1 1 id-b indet-send rng))
          (ind-ce (get-err-cerr r-indet))
+         (r-mid-close
+           (vnh/vlt-net-host-blind-send-live b1 lid 13 req-ok ncap-ok tls-ok 105600 1 1 1 id-b
+             (lambda ((_bb vb/VaultBroker)) -> (pair vnh/VaultNetHostCap vnh/VaultNetTlsState)
+               (cons ncap-ok tls-closed)) noop-send rng))
          (t3
            (chk t2
              (and
-               (res/err-p (vn/vlt-net-blind-request b1 lid 13 req-ok (vn/BACKEND-BROWSER-LIVE) 1 1 1 1 0 77 77 105000 t id-b noop-send rng))
+               (res/err-p (vn/vlt-net-blind-request b1 lid 13 req-ok (vn/BACKEND-BROWSER-LIVE) 1 1 1 1 0 77 77 105000 ok-tx-fn id-b noop-send rng))
                (res/err-p (vnh/vlt-net-host-blind-send b1 lid 13 req-pct ncap-ok tls-ok 105000 1 1 1 id-b noop-send rng))
                (res/err-p (vnh/vlt-net-host-blind-send b1 lid 13 req-pfx ncap-ok tls-ok 105000 1 1 1 id-b noop-send rng))
                (res/err-p (vnh/vlt-net-host-blind-send b1 lid 13 req-shd ncap-ok tls-ok 105000 1 1 1 id-b noop-send rng))
@@ -476,13 +501,15 @@
                (res/err-p (vnh/vlt-net-host-blind-send b1 lid 13 req-ok ncap-taint tls-ok 105000 1 1 1 id-b noop-send rng))
                (res/err-p (vnh/vlt-net-host-blind-send b1 lid 13 req-ok ncap-tls3 tls-ok 105000 1 1 1 id-b noop-send rng))
                (res/err-p (vnh/vlt-net-host-blind-send b1 lid 13 req-ok ncap-quota tls-ok 105000 1 1 1 id-b noop-send rng))
+               (res/err-p (vnh/vlt-net-host-blind-send b1 lid 13 req-ok ncap-badport tls-ok 105000 1 1 1 id-b noop-send rng))
+               (res/err-p r-mid-close)
                (not (null ind-ce))
                (equal (abi/vaultcommittederr-code ind-ce) "ERR_NET_RESET")
                (abi/vaultcommittederr-indeterminate ind-ce))
-             "Path 2 blocks Wasm ERR_NOSYS, %2e, prefix spoof, mixed-case headers, taint, tls3, quota & maps indeterminate ERR_NET_RESET")))
+             "Path 2 blocks Wasm ERR_NOSYS, %2e, prefix, headers, taint, tls3, exact quota, bad port, Phase-3 close & maps ERR_NET_RESET")))
     t3))
 
-;; Path 3 tests: certified app sink dom=6, single-use challenge replay, forwarded session_ref, lock retirement!
+;; Path 3 tests: certified app sink dom=6, op_mask scoping (RT-10), nonce32, replay, policy_ep & lock retirement!
 (def- run-app-sink-tests ((t0 (pair i64 i64)) (b0 vb/VaultBroker)
                           (rng (fn (i64 str) (res/Result str str)))) -> (pair i64 i64) !io
   (let* ((td-app (abi/vlt-target-digest 2 "app://alien-pic" ""))
@@ -493,21 +520,29 @@
          (st0 (vas/vlt-app-sink-new 6 "alien-pic" (cr/sha256 "alien-pic-cid-v1")))
          (st-bad-cid (vas/vlt-app-sink-new 6 "alien-pic" (cr/sha256 "tampered-cid")))
          (ic (res/ok-val (vas/vlt-app-sink-issue-challenge st0 (vb/vaultbroker-kernel b1) 13 rng)))
-         (st1 (car ic)) (ch1 (cdr ic)) (sep1 (vas/vaultappchallenge-sink-ep ch1))
+         (st1 (car ic)) (ch1 (cdr ic))
+         (sep1 (vas/vaultappchallenge-sink-ep ch1))
+         (n1 (vas/vaultappchallenge-nonce32 ch1))
          (ic-bad (res/ok-val (vas/vlt-app-sink-issue-challenge st-bad-cid (vb/vaultbroker-kernel b1) 13 rng)))
-         ;; Tampered module_cid REJECTED!
-         (t1 (chk t0 (res/err-p (vas/vlt-app-blind-handoff b1 (car ic-bad) lid 13
-                                                           (vas/vaultappchallenge-sink-ep (cdr ic-bad)) 1 205000 id-b rng))
-                  "Path 3 rejects uncertified / tampered module_cid app sink"))
-         ;; Certified handoff SUCCEEDS and returns scoped session_ref!
-         (ho (res/ok-val (vas/vlt-app-blind-handoff b1 st1 lid 13 sep1 1 205000 id-b rng)))
+         ;; Tampered module_cid or wrong nonce32 or disallowed op-mask=2 REJECTED!
+         (t1 (chk t0 (and (res/err-p (vas/vlt-app-blind-handoff b1 (car ic-bad) lid 13
+                                       (vas/vaultappchallenge-sink-ep (cdr ic-bad))
+                                       (vas/vaultappchallenge-nonce32 (cdr ic-bad)) 1 205000 id-b rng))
+                          (res/err-p (vas/vlt-app-blind-handoff b1 st1 lid 13 sep1 (cr/sha256 "wrong-nonce") 1 205000 id-b rng))
+                          (res/err-p (vas/vlt-app-blind-handoff b1 st1 lid 13 sep1 n1 2 205000 id-b rng)))
+                  "Path 3 rejects tampered module_cid, wrong nonce32 & escalated op_mask=2"))
+         ;; Certified handoff requesting op-mask=3 gets narrowed to lease.method_mask=1!
+         (ho (res/ok-val (vas/vlt-app-blind-handoff b1 st1 lid 13 sep1 n1 3 205000 id-b rng)))
          (b2 (car (car ho))) (st2 (cdr (car ho))) (sref (cdr ho))
-         (t2 (chk t1 (and (vas/vlt-app-session-check (vb/vaultbroker-kernel b2) sref 13 1 206000)
+         (k-pol-bump (vl/vlt-k-update-policy (vb/vaultbroker-kernel b2) (mk-test-policy)))
+         (t2 (chk t1 (and (vas/vlt-app-session-check-in-sink (vb/vaultbroker-kernel b2) st2 (vas/vaultappsessionref-ref-id sref) 13 1 206000)
                           (not (vas/vlt-app-session-check (vb/vaultbroker-kernel b2) sref 7 1 206000))
-                          (not (vas/vlt-app-session-check (vb/vaultbroker-kernel b2) sref 13 2 206000)))
-                  "Path 3 certified app handoff succeeds; session_ref blocks forwarded dom=7 & out-of-scope op"))
+                          (not (vas/vlt-app-session-check (vb/vaultbroker-kernel b2) sref 13 2 206000))
+                          (not (vas/vlt-app-session-check (vb/vaultbroker-kernel b2) sref 13 3 206000))
+                          (not (vas/vlt-app-session-check k-pol-bump sref 13 1 206000)))
+                  "Path 3 certified app handoff narrows op_mask=1, checks registry, blocks req-op=3 & policy_ep++"))
          ;; Challenge replay REJECTED!
-         (t3 (chk t2 (res/err-p (vas/vlt-app-blind-handoff b2 st2 lid 13 sep1 1 207000 id-b rng))
+         (t3 (chk t2 (res/err-p (vas/vlt-app-blind-handoff b2 st2 lid 13 sep1 n1 1 207000 id-b rng))
                   "Path 3 single-use app_challenge replay blocked"))
          ;; Lease revoke IMMEDIATELY invalidates session_ref!
          (k-rev (vl/vlt-k-revoke-lease (vb/vaultbroker-kernel b2) lid 208000))
@@ -515,13 +550,86 @@
                   "Path 3 lease revoke immediately invalidates session_ref")))
     t4))
 
+;; Red-team maturation regressions (RT-05, RT-06, RT-07, RT-11, RT-14, RT-15).
+(def- run-redteam-regressions ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av-rt-reg"))
+         (k0 (res/ok-val (vl/vlt-k-new 1 1 (mk-test-policy) (mk-live-gens))))
+         (b0 (res/ok-val (vb/vlt-b-init-new (vb/vlt-b-new k0 (vs/vlt-backend-empty))
+                                            "RtPass#2026" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         ;; RT-05: STORE-UNCERTAIN (pre-anchor & post-anchor) preserved on VaultBroker and blocks further mutations!
+         (e-site (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 1000
+                   0 0 0 0 0 0 0 0 0 "Mail" "u" "https://mail.example" "/login" "" "" "" "pw-rt-1"))
+         (b-u1 (vb/make-vaultbroker (vb/vaultbroker-kernel b0)
+                                    (vs/vlt-backend-set-cas-mode (vb/vaultbroker-backend b0) (vs/CAS-MODE-UNCERTAIN-BEFORE))
+                                    (vb/vaultbroker-session b0) nil t))
+         (r-u1 (vb/vlt-b-ui-create b-u1 19 1 e-site 0 rng))
+         (b-u1-after (match r-u1 ((res/Err p) (car p)) ((res/Ok p) (car p))))
+         (ce-u1 (match r-u1 ((res/Err p) (cdr p)) ((res/Ok _p) nil)))
+         (b-u2 (vb/make-vaultbroker (vb/vaultbroker-kernel b0)
+                                    (vs/vlt-backend-set-cas-mode (vb/vaultbroker-backend b0) (vs/CAS-MODE-UNCERTAIN-AFTER))
+                                    (vb/vaultbroker-session b0) nil t))
+         (r-u2 (vb/vlt-b-ui-create b-u2 19 1 e-site 0 rng))
+         (b-u2-after (match r-u2 ((res/Err p) (car p)) ((res/Ok p) (car p))))
+         (t1 (chk t0 (and (res/err-p r-u1) (not (null ce-u1)) (abi/vaultcommittederr-indeterminate ce-u1)
+                          (fx= (vs/vaultslotbackend-status (vb/vaultbroker-backend b-u1-after)) (vs/STORE-UNCERTAIN))
+                          (res/err-p (vb/vlt-b-ui-create b-u1-after 19 1 e-site 0 rng))
+                          (res/err-p r-u2)
+                          (fx= (vs/vaultslotbackend-status (vb/vaultbroker-backend b-u2-after)) (vs/STORE-UNCERTAIN)))
+                  "RT-05: STORE-UNCERTAIN (pre/post-anchor) preserved on broker and fails closed until reconcile"))
+         ;; RT-11: single-flight unlock attempt rejects concurrent OPEN + ATTEMPT-OPEN fails Root 18 + dom=13 action consent blocked!
+         (b-lk (vb/vlt-b-lock-fence! b0 2000 nil))
+         (k-lk (vb/vaultbroker-kernel b-lk))
+         (anc0 (vs/vaultslotbackend-anchor (vb/vaultbroker-backend b-lk)))
+         (anc (if (null anc0) (vs/make-vaultstoreanchor 0 0 "") anc0))
+         (oa1 (res/ok-val (vl/vlt-k-open-unlock-attempt k-lk 3000 10 (vs/vaultstoreanchor-vault-gen anc) (vs/vaultstoreanchor-img-sha256 anc))))
+         (k-open (car oa1)) (att1 (cdr oa1))
+         (t2 (chk t1 (and (res/err-p (vl/vlt-k-open-unlock-attempt k-open 3010 10 (vs/vaultstoreanchor-vault-gen anc) (vs/vaultstoreanchor-img-sha256 anc)))
+                          (res/err-p (vl/vlt-k-verify-and-install-unlock k-open (vl/vaultunlockattempt-attempt-id att1)
+                                       (vl/vaultkernel-broker-gen k-open) (vs/vaultstoreanchor-vault-gen anc) (vs/vaultstoreanchor-img-sha256 anc)))
+                          (res/err-p (vl/vlt-k-admit-action-consent (vb/vaultbroker-kernel b0) 13 999 19 1 1 1 (ui/VLT-OP-REVEAL)
+                                       (cr/sha256 "") (cr/sha256 "") t 3500)))
+                  "RT-11: single-flight unlock rejects concurrent OPEN, unverified ATTEMPT-OPEN fails Root 18, dom=13 action consent blocked"))
+         ;; RT-07: failed passphrase rotation wipes VMK SecretSlot cleanly!
+         (b-io (vb/make-vaultbroker (vb/vaultbroker-kernel b0)
+                                    (vs/vlt-backend-set-cas-mode (vb/vaultbroker-backend b0) (vs/CAS-MODE-IO-ERR))
+                                    (vb/vaultbroker-session b0) nil t))
+         (r-rot (vs/vlt-store-rotate-passphrase-ex! (vb/vaultbroker-backend b-io) (req-sess b-io)
+                                                    "NewPass#99" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng))
+         (rot-wiped (match r-rot
+                      ((res/Err ce) (let ((ss (vs/vaultstorecommiterr-session ce)))
+                                      (and (not (null ss)) (vs/vaultunlockedsession-wiped ss))))
+                      ((res/Ok _p) nil)))
+         (t3 (chk t2 rot-wiped "RT-07: failed passphrase rotation unconditionally wipes VMK SecretSlot"))
+         ;; RT-14 & RT-15 & Opus H1/M1/M4: 257-B path rejected, embedded '=' Base32 rejected, TLD rp_id="com" rejected, dom=3 rejected in VV7!
+         (p257 (cat "/" (bytes-concat (list "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))))
+         (e-bad-p (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 1000
+                    0 0 0 0 0 0 0 0 0 "BadPath" "u" "https://mail.example" p257 "" "" "" "pw-rt-2"))
+         (pol-dom3 (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 3) nil 0))
+         (b0-fresh (res/ok-val (vb/vlt-b-init-new (vb/vlt-b-new k0 (vs/vlt-backend-empty))
+                                                  "RtPass2#2026" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (c-ok (res/ok-val (vs/vlt-store-create-entry (vb/vaultbroker-backend b0-fresh) (req-sess b0-fresh) e-site rng)))
+         (e-meta-sneak (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 1001
+                         0 0 0 0 0 0 0 0 0 "Mail" "u" "https://evil.example" "/login" "" "" "" "pw-rt-1"))
+         (t4 (chk t3 (and (res/err-p (abi/vlt-encode-entry-tlv e-bad-p))
+                          (res/err-p (abi/vlt-base32-normalize "JBSWY3DP=EHPK3PXPJBSWY3DP"))
+                          (res/err-p (vs/vlt-passkey-create (cdr (car c-ok)) (cdr c-ok) "PK" "u"
+                                       "https://bank.com" "com" "uh" (abi/VLT-PK-ED25519) nil 1000 rng))
+                          (res/err-p (vs/vlt-store-update-entry (cdr (car c-ok)) (cdr c-ok) 1 1 t e-meta-sneak rng))
+                          (res/err-p (vp/vlt-policy-validate pol-dom3)))
+                  "RT-14/15/M1/M4: 257-B path, embedded '=', TLD rp_id='com', sneaky meta-only target & dom=3 VV7 all blocked")))
+    t4))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t0 (cons 0 0))
          (t1 (run-confinement-and-fences t0))
          (t2 (run-consent-quota-and-cooldown t1))
          (t3 (run-blind-sinks-tests t2))
-         (pass (car t3))
-         (fail (cdr t3)))
+         (t4 (run-redteam-regressions t3))
+         (pass (car t4))
+         (fail (cdr t4)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_broker_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))

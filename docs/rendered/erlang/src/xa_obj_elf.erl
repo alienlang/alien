@@ -1136,7 +1136,7 @@ xa_obj_elf_size_funcs(Defs, Nxt, Acc) ->
 xa_obj_bss_sec_p(Sec) ->
     ((Sec =:= bss) orelse (Sec =:= "bss")).
 
-%% True when `nm` is one of the standalone 16-byte-aligned runtime `.bss` buffers moved by `xa-rt-bss-split`.
+%% True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
 % local
 xa_obj_rt_bss_prunable_p(Nm) ->
     (is_list(Nm) andalso
@@ -1153,7 +1153,8 @@ xa_obj_rt_bss_prunable_p(Nm) ->
             (Nm =:= "rt_uring_tab") orelse
             (Nm =:= "rt_pal_futex_table") orelse
             (Nm =:= "rt_lib_init_errbuf") orelse
-            (Nm =:= "rt_lib_pool_thr"))).
+            (Nm =:= "rt_lib_pool_thr") orelse
+            (Nm =:= "xa_qs_cells"))).
 
 %% Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.
 % local
