@@ -18,6 +18,7 @@
 (import db_mobile.search_norm :as sn)
 (import db_mobile.search :as sr)
 (import db_mobile.search_seg :as sseg)
+(import db_mobile.search_view :as sv)
 
 ;; Fail-closed assertion helper.
 (def- chk ((_name str) (ok bool)) -> bool ok)
@@ -1137,6 +1138,150 @@
                            ((res/Ok q2) (equal (sr/searchqueryresult-hits q1) (sr/searchqueryresult-hits q2)))))))))))))
     (and nf3-ok tf-ok dup-ok)))
 
+;; Sum encoded byte lengths across all 6 ADMF payload sections of CompactSeg cs.
+(def- cseg-encoded-bytes ((cs sv/CompactSeg)) -> i64
+  (bind (s0 s1 s2 s3 s4 s5) (sv/cseg-encode-sections cs)
+    (fx+ (len s0) (fx+ (len s1) (fx+ (len s2) (fx+ (len s3) (fx+ (len s4) (len s5))))))))
+
+;; Delete ordinals [i..end) from CompactSeg cs (100% tail-recursive).
+(def- cseg-del-range ((cs sv/CompactSeg) (i i64) (end i64)) -> sv/CompactSeg
+  (if (fx>= i end) cs (cseg-del-range (sv/cseg-with-delete cs i) (fx+ i 1) end)))
+
+;; Group 11: CompactSeg delete/doc bounds, ADMF upper-bound after deletes, and BM25 k<=0 parity.
+(def- g-compactseg-bounds-and-upper-bound () -> bool
+  (let* ((mk2 (lambda ((t0 str) (b0 str) (r0 i64)) -> (vec dbt/DbVal)
+                (vec (dbt/DbText t0) (dbt/DbText b0) (dbt/DbInt r0))))
+         (mk3 (lambda ((a0 str) (b0 str) (c0 str) (r0 i64)) -> (vec dbt/DbVal)
+                (vec (dbt/DbText a0) (dbt/DbText b0) (dbt/DbText c0) (dbt/DbInt r0))))
+         (cidx2 (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 0) 1 1))
+         (cidx3 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 0) 1 1) 2 2))
+         (r2 (list (cons 10 (mk2 "Mars Red Canyon" "crimson volcanic" 920))
+                   (cons 20 (mk2 "Mars Polar Ice" "frozen ridge" 780))
+                   (cons 30 (mk2 "Europa Ice Ocean" "glacial crystal" 850))))
+         (r3 (list (cons 10 (mk3 "alpha" "beta" "gamma" 100))))
+         (r3b (list (cons 10 (mk3 "alpha" "beta" "gamma" 100)) (cons 20 (mk3 "delta" "eps" "zeta" 200))))
+         (fws (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 2.0) 1 1.0))
+         (avgs (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 3.0) 1 2.0))
+         (fast2-ok
+           (match (sv/cseg-build-from-rows 1 2 cidx2 t 2 t r2)
+             ((res/Err _) nil)
+             ((res/Ok pr)
+              (let* ((cs0 (car pr))
+                     (cs-oob (sv/cseg-with-delete (sv/cseg-with-delete cs0 -1) 3))
+                     (cs-del (sv/cseg-with-delete (sv/cseg-with-delete cs0 0) 0)))
+                (and (fx= (sv/compactseg-live-n cs-oob) 3)
+                     (null (map-keys (sv/compactseg-deleted cs-oob)))
+                     (null (sv/cseg-doc-terms-list cs0 -1))
+                     (null (sv/cseg-doc-terms-list cs0 3))
+                     (not (sv/cseg-doc-has-prefix-p cs0 -1 "m"))
+                     (not (sv/cseg-doc-has-prefix-p cs0 3 "m"))
+                     (fx= (vec-len (sv/cseg-doc-norms-vec cs0 -1)) 0)
+                     (fx= (vec-len (sv/cseg-doc-norms-vec cs0 -2)) 0)
+                     (fx= (vec-len (sv/cseg-doc-norms-vec cs0 3)) 0)
+                     (let ((nv0 (sv/cseg-doc-norms-vec cs0 0)))
+                       (and (fx= (vec-len nv0) 2) (fx= (vec-ref nv0 0) 3) (fx= (vec-ref nv0 1) 2)))
+                     (fx= (sv/compactseg-live-n cs-del) 2)
+                     (null (sv/cseg-bm25-exact-single cs0 3 "ice" fws avgs t t 0))
+                     (null (sv/cseg-bm25-exact-single cs0 3 "ice" fws avgs t t -1))
+                     (null (car (sv/cseg-bm25-single-prefix cs0 3 "volc" 0 (sv/compactseg-nt cs0) fws avgs t t 0)))
+                     (null (car (sv/cseg-bm25-single-prefix cs0 3 "volc" 0 (sv/compactseg-nt cs0) fws avgs t t -1)))
+                     (null (sv/cseg-bm25-two-tok-p12 cs0 3 "mars" "re" fws avgs t t 0))
+                     (null (sv/cseg-bm25-two-tok-p12 cs0 3 "mars" "re" fws avgs t t -1))
+                     (null (car (sv/cseg-bm25-two-tok-p3 cs0 3 "mars" "volc" 0 (sv/compactseg-nt cs0) fws avgs t t 0)))
+                     (null (car (sv/cseg-bm25-two-tok-p3 cs0 3 "mars" "volc" 0 (sv/compactseg-nt cs0) fws avgs t t -1)))
+                     (fx= (len (sv/cseg-bm25-exact-single cs0 3 "ice" fws avgs t t 5)) 2)
+                     (fx= (len (sv/cseg-doc-terms-list cs0 0)) 5)
+                     (sv/cseg-doc-has-prefix-p cs0 0 "m")
+                     (fx= (len (sv/cseg-bm25-exact-single cs0 3 "ice" fws avgs t t 1)) 1)
+                     (fx= (len (car (sv/cseg-bm25-single-prefix cs0 3 "volc" 0 (sv/compactseg-nt cs0) fws avgs t t 1)))
+                          1)
+                     (fx= (len (sv/cseg-bm25-two-tok-p12 cs0 3 "mars" "re" fws avgs t t 1)) 1)
+                     (fx= (len (car (sv/cseg-bm25-two-tok-p3 cs0 3 "mars" "volc" 0 (sv/compactseg-nt cs0) fws avgs t t 1)))
+                          1))))))
+         (gen3-ok
+           (match (sv/cseg-build-from-rows 2 3 cidx3 t 3 t r3)
+             ((res/Err _) nil)
+             ((res/Ok pr)
+              (let* ((cs3 (car pr))
+                     (cs3-oob (sv/cseg-with-delete (sv/cseg-with-delete cs3 -1) 1)))
+                (and (fx= (sv/compactseg-live-n cs3-oob) 1)
+                     (null (map-keys (sv/compactseg-deleted cs3-oob)))
+                     (null (sv/cseg-doc-terms-list cs3 -1))
+                     (null (sv/cseg-doc-terms-list cs3 1))
+                     (not (sv/cseg-doc-has-prefix-p cs3 -1 "a"))
+                     (not (sv/cseg-doc-has-prefix-p cs3 1 "a")))))))
+         ;; Negative ordinals past -1 wrap to the last doc's CSR slice on i32-vec-ref; they must still read as absent.
+         (gen3b-ok
+           (match (sv/cseg-build-from-rows 5 3 cidx3 t 3 t r3b)
+             ((res/Err _) nil)
+             ((res/Ok pr)
+              (let* ((cs (car pr)) (cs-neg (sv/cseg-with-delete cs -2)))
+                (and (fx= (sv/compactseg-live-n cs-neg) 2)
+                     (null (map-keys (sv/compactseg-deleted cs-neg)))
+                     (null (sv/cseg-doc-terms-list cs -2))
+                     (not (sv/cseg-doc-has-prefix-p cs -2 "d"))
+                     (fx= (vec-len (sv/cseg-doc-norms-vec cs -1)) 0)
+                     (fx= (vec-len (sv/cseg-doc-norms-vec cs -2)) 0)
+                     (fx= (vec-len (sv/cseg-doc-norms-vec cs 2)) 0)
+                     (fx= (vec-len (sv/cseg-doc-norms-vec cs 0)) 3)
+                     (fx= (vec-len (sv/cseg-doc-norms-vec cs 1)) 3)
+                     (fx= (len (sv/cseg-doc-terms-list cs 0)) 3)
+                     (sv/cseg-doc-has-prefix-p cs 1 "d"))))))
+         (ub-empty-ok
+           (match (sv/cseg-build-from-rows 3 2 cidx2 t 2 t
+                    (list (cons 1 (mk2 "" "" 1)) (cons 2 (mk2 "" "" 2)) (cons 3 (mk2 "" "" 3))))
+             ((res/Err _) nil)
+             ((res/Ok pr)
+              (let ((cs-all-del (cseg-del-range (car pr) 0 3)))
+                (and (fx= (sv/compactseg-live-n cs-all-del) 0)
+                     (fx<= (cseg-encoded-bytes cs-all-del) (sv/cseg-admf-payload-upper cs-all-del)))))))
+         (ub-sparse-ok
+           (match (sv/cseg-build-from-rows 4 2 cidx2 t 2 t
+                    (list (cons 1 (mk2 "a" "" 1)) (cons 2 (mk2 "a" "" 2)) (cons 3 (mk2 "a" "" 3))
+                          (cons 4 (mk2 "a" "" 4)) (cons 5 (mk2 "a" "" 5)) (cons 6 (mk2 "a" "" 6))
+                          (cons 7 (mk2 "a" "" 7)) (cons 8 (mk2 "a" "" 8)) (cons 9 (mk2 "a" "" 9))
+                          (cons 10 (mk2 "a" "" 10))))
+             ((res/Err _) nil)
+             ((res/Ok pr)
+              (let ((cs-9del (cseg-del-range (car pr) 0 9)))
+                (and (fx= (sv/compactseg-live-n cs-9del) 1)
+                     (fx<= (cseg-encoded-bytes cs-9del) (sv/cseg-admf-payload-upper cs-9del))))))))
+    (and fast2-ok gen3-ok gen3b-ok ub-empty-ok ub-sparse-ok)))
+
+;; Unique ~1 MiB token for doc i: `base` followed by the base-24 letters of i (lowercase ASCII, one token).
+(def- big-tok ((i i64) (sb !strbuf)) -> str
+  (let (((s1 !strbuf) (strbuf-push-byte! sb (fx+ 98 (fxmod i 24)))))
+    (if (fx< i 24) (strbuf-to-str s1) (big-tok (fx/ i 24) s1))))
+
+;; Rows `(i+1 . [big-tok i])` for i in [i..n) (100% tail-recursive).
+(def- big-tok-rows ((base str) (i i64) (n i64) (acc (list (pair i64 (vec dbt/DbVal)))))
+    -> (list (pair i64 (vec dbt/DbVal)))
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((tok (big-tok i (strbuf-push-str! (strbuf-new (fx+ (len base) 8)) base))))
+      (big-tok-rows base (fx+ i 1) n (cons (cons (fx+ i 1) (vec (dbt/DbText tok))) acc)))))
+
+;; Delete PKs [i..n] from idx (100% tail-recursive).
+(def- del-pks ((idx sr/SearchIndex) (i i64) (n i64)) -> sr/SearchIndex
+  (if (fx> i n) idx (del-pks (sr/search-delete idx i) (fx+ i 1) n)))
+
+;; Group 12: search-merge-budgeted budgets live docs only, so a bulk-loaded CompactSeg whose as-is ADMF bound sits
+;; 244 B over the 64 MiB pick cap (64 unique ~1 MiB tokens) is still compacted once 8 deletes free 256 B.
+(def- g-merge-budgeted-live-bound () -> bool
+  (let ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) (sr/make-staticrankspec nil 0 nil))))
+    (match (sr/search-bulk-load sd (big-tok-rows (mk-repeat-a 1048490 (strbuf-new 1048490)) 0 64 nil))
+      ((res/Err _) nil)
+      ((res/Ok idx0)
+       (let* ((cs0 (sr/searchseg-compact (car (sr/search-index-segs idx0))))
+              (idx1 (del-pks idx0 1 8))
+              (idx2 (sr/search-merge-budgeted idx1 2000000)))
+         (if (null cs0)
+           nil
+           (and (fx> (sv/cseg-admf-payload-upper cs0) 67108772)
+                (fx= (sr/search-index-live-n idx2) 56)
+                (fx= (sr/search-index-seg-count idx2) 1)
+                (fx= (sr/search-index-gen idx2) (fx+ (sr/search-index-gen idx1) 1)))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1150,4 +1295,6 @@
     ((not (g-h1-10k-put-and-merge)) 8)
     ((not (g-stream-bulk-and-lazy-dttids)) 9)
     ((not (g-stream-parity-edge-cases)) 10)
+    ((not (g-compactseg-bounds-and-upper-bound)) 11)
+    ((not (g-merge-budgeted-live-bound)) 12)
     (t 0)))

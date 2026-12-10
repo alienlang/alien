@@ -112,10 +112,12 @@
       out
       (copy-doc-norms norms base (fx+ i 1) nf (vec-set out i (u8-vec-ref norms (fx+ base i))))))
 
-  ;; Return `(vec i64)` norm bytes for document ordinal `ord`.
+  ;; Return `(vec i64)` norm bytes for document ordinal `ord`, or an empty vector when `ord` is out of range.
   (def cseg-doc-norms-vec ((cs CompactSeg) (ord i64)) -> (vec i64)
-    (let ((nf (compactseg-nf cs)))
-      (copy-doc-norms (compactseg-doc-norms cs) (fx* ord nf) 0 nf (vec-make nf 0))))
+    (if (or (fx< ord 0) (fx>= ord (compactseg-nd cs)))
+      (vec-make 0 0)
+      (let ((nf (compactseg-nf cs)))
+        (copy-doc-norms (compactseg-doc-norms cs) (fx* ord nf) 0 nf (vec-make nf 0)))))
 
   ;; Binary search ascending `pords[lo..hi)` for exact ordinal `ord` (100% tail-recursive).
   (def- bsearch-ord-p ((pords i32-vec) (lo i64) (hi i64) (ord i64)) -> bool
@@ -147,13 +149,15 @@
   ;; Return distinct terms list for ordinal `ord` (O(doc_terms) via CSR when present; O(nt log df) posting-scan
   ;; fallback on lazy `fast2` segments that omit `doc-term-tids`).
   (def cseg-doc-terms-list ((cs CompactSeg) (ord i64)) -> (list str)
-    (let ((dttids (compactseg-doc-term-tids cs)))
-      (if (fx= (i32-vec-len dttids) 0)
-        (scan-doc-terms (compactseg-terms cs) (compactseg-post-off cs) (compactseg-post-ords cs)
-                        0 (compactseg-nt cs) ord nil)
-        (let ((dto (compactseg-doc-term-offs cs)))
-          (collect-doc-csr-terms (compactseg-terms cs) dttids
-                                 (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1)) nil)))))
+    (if (or (fx< ord 0) (fx>= ord (compactseg-nd cs)))
+      nil
+      (let ((dttids (compactseg-doc-term-tids cs)))
+        (if (fx= (i32-vec-len dttids) 0)
+          (scan-doc-terms (compactseg-terms cs) (compactseg-post-off cs) (compactseg-post-ords cs)
+                          0 (compactseg-nt cs) ord nil)
+          (let ((dto (compactseg-doc-term-offs cs)))
+            (collect-doc-csr-terms (compactseg-terms cs) dttids
+                                   (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1)) nil))))))
 
   ;; Check whether any term in `ts` starts with `pref` (100% tail-recursive).
   (def- list-has-prefix-p ((ts (list str)) (pref str)) -> bool
@@ -171,12 +175,14 @@
 
   ;; True iff document ordinal `ord` in `cs` contains any term starting with `pref`.
   (def cseg-doc-has-prefix-p ((cs CompactSeg) (ord i64) (pref str)) -> bool
-    (let ((dttids (compactseg-doc-term-tids cs)))
-      (if (fx= (i32-vec-len dttids) 0)
-        (list-has-prefix-p (cseg-doc-terms-list cs ord) pref)
-        (let ((dto (compactseg-doc-term-offs cs)))
-          (doc-csr-has-prefix-loop (compactseg-terms cs) dttids
-                                   (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1)) pref)))))
+    (if (or (fx< ord 0) (fx>= ord (compactseg-nd cs)))
+      nil
+      (let ((dttids (compactseg-doc-term-tids cs)))
+        (if (fx= (i32-vec-len dttids) 0)
+          (list-has-prefix-p (cseg-doc-terms-list cs ord) pref)
+          (let ((dto (compactseg-doc-term-offs cs)))
+            (doc-csr-has-prefix-loop (compactseg-terms cs) dttids
+                                     (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1)) pref))))))
 
   ;; Return field bitmask for posting index `pi` in `cs`.
   (def cseg-posting-fmask-at ((cs CompactSeg) (pi i64)) -> i64
@@ -222,9 +228,9 @@
              (c (if (has adj tm) (get adj tm) 0)))
         (bump-adj-csr terms dttids (fx+ k 1) hi (put adj tm (fx+ c 1))))))
 
-  ;; Return updated `CompactSeg` with ordinal `ord` marked deleted and `live-n` decremented in O(1).
+  ;; Return updated `CompactSeg` with valid ordinal `ord` in `[0, nd)` marked deleted and `live-n` decremented.
   (def cseg-with-delete ((cs CompactSeg) (ord i64)) -> CompactSeg
-    (if (has (compactseg-deleted cs) ord)
+    (if (or (fx< ord 0) (fx>= ord (compactseg-nd cs)) (has (compactseg-deleted cs) ord))
       cs
       (let* ((dto (compactseg-doc-term-offs cs))
              (dttids (compactseg-doc-term-tids cs))
@@ -1505,7 +1511,7 @@
   ;; Fast single exact-term BM25 top-k directly on `CompactSeg` (zero HAMTs, zero Result boxing!).
   (def cseg-bm25-exact-single ((cs CompactSeg) (live-n i64) (tm str) (fws f64-vec) (avgs f64-vec)
                                (rk-has bool) (rk-desc bool) (k i64)) -> (list (pair i64 f64))
-    (let ((ti (su/find-exact-term (compactseg-terms cs) tm)))
+    (let ((ti (if (fx<= k 0) -1 (su/find-exact-term (compactseg-terms cs) tm))))
       (if (fx< ti 0)
         nil
         (let ((df (cseg-term-live-df cs ti)))
@@ -1536,7 +1542,7 @@
            (avg0 (f64-vec-ref avgs 0)) (avg1 (if (fx> nf 1) (f64-vec-ref avgs 1) 0.0))
            (pks (compactseg-doc-pks cs)))
       (cond
-        ((fx>= tlo thi) (cons nil rng))
+        ((or (fx<= k 0) (fx>= tlo thi)) (cons nil rng))
         ((fx= (fx- thi tlo) 1)
          (let ((df (cseg-term-live-df cs tlo)))
            (if (fx<= df 0)
@@ -1591,7 +1597,7 @@
                               (rk-has bool) (rk-desc bool) (k i64)) -> (list (pair i64 f64))
     (let ((ti1 (su/find-exact-term (compactseg-terms cs) w1))
           (pi2 (cseg-find-p12 cs p12)))
-      (if (or (fx< ti1 0) (fx< pi2 0))
+      (if (or (fx<= k 0) (fx< ti1 0) (fx< pi2 0))
         nil
         (let ((df1 (cseg-term-live-df cs ti1)))
           (if (fx<= df1 0)
@@ -1669,7 +1675,7 @@
            (ti1 (su/find-exact-term ts w1))
            (rng (su/find-prefix-range ts lpref init-lo init-hi))
            (tlo (car rng)) (thi (cdr rng)))
-      (if (or (fx< ti1 0) (fx>= tlo thi))
+      (if (or (fx<= k 0) (fx< ti1 0) (fx>= tlo thi))
         (cons nil (cons rng 0))
         (let ((df1 (cseg-term-live-df cs ti1)))
           (if (fx<= df1 0)
@@ -1947,10 +1953,10 @@
 
   ;; Conservative ADMF v1 payload upper bound for `CompactSeg` in O(nt + np12) with zero materialization.
   (def cseg-admf-payload-upper ((cs CompactSeg)) -> i64
-    (let* ((nf (compactseg-nf cs)) (nt (compactseg-nt cs)) (np12 (compactseg-np12 cs))
+    (let* ((nf (compactseg-nf cs)) (nd (compactseg-nd cs)) (nt (compactseg-nt cs)) (np12 (compactseg-np12 cs))
            (stride (fx+ 24 (fxand (fx+ nf 7) -8)))
            (nb (if (fx= nt 0) 0 (fx/ (fx+ nt 15) 16)))
-           (doc-ub (fx* (compactseg-live-n cs) stride))
+           (doc-ub (fx* nd stride))
            (tb-po-ub (cseg-terms-bytes-ub (compactseg-terms cs) (compactseg-post-off cs) 0 nt nf 0))
            (p12-ub (cseg-p12-bytes-ub (compactseg-p12-post-off cs) (compactseg-p12-top-off cs) 0 np12 0)))
       (fx+ doc-ub (fx+ (fx* nb 12) (fx+ 8 (fx+ tb-po-ub p12-ub))))))
