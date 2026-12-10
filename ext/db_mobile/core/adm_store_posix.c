@@ -1150,7 +1150,22 @@ AdmStatus adm_store_classify_edition(AdmStore *store, int name_fd, const char *e
             if (!S_ISREG(lst.st_mode)) {
                 ev_unreadable = true;
             } else if ((uint64_t)lst.st_size > ADM_ADML_HEADER_BYTES) {
-                out->evidence_of_use = true;
+                bool sealed_hdr_only = false;
+                if ((uint64_t)lst.st_size == ADM_ADME_LOG_HEADER_BYTES) {
+                    uint8_t head6[6];
+                    size_t hlen = 0u;
+                    ReadState rs_lh = read_file_bounded(store, ed_fd, "log-1.adml", head6, sizeof(head6), &hlen);
+                    if (rs_lh == READ_UNREADABLE) {
+                        ev_unreadable = true;
+                    } else if (rs_lh == READ_OK && hlen == sizeof(head6) &&
+                               memcmp(head6, "ADME", 4u) == 0 && head6[4] == 1u &&
+                               head6[5] == ADM_ADME_ROLE_LOG) {
+                        sealed_hdr_only = true;
+                    }
+                }
+                if (!sealed_hdr_only) {
+                    out->evidence_of_use = true;
+                }
             }
         } else if (errno != ENOENT) {
             ev_unreadable = true;
