@@ -226,6 +226,28 @@
              (if check-eos (eq eos-s t) t)
              (if check-diff-fixed (and (not (equal (at sp 0) (at dl 0))) (equal (at ap 0) want-app0)) t))))))
 
+;; Verify ampk_bench_driver cleans up its Linux sampler thread on prefill failure and never hangs on a FIFO.
+(def- check-timing-err-cleanup ((dir str) (drv str) (model-path str) (is-mac bool)) -> bool (!io !fs-ro !exec)
+  (let* ((r-oob (sh/exec-cmd (list drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4") ""))
+         (ok-oob (fx= (at r-oob 0) 1))
+         (vg (if is-mac nil (sh/sys-which "valgrind")))
+         (ok-vg (if (null vg)
+                  t
+                  (let ((rv (sh/exec-cmd (list vg "-q" "--leak-check=full"
+                                               "--errors-for-leak-kinds=definite,indirect,possible"
+                                               "--error-exitcode=99"
+                                               drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4") "")))
+                    (fx= (at rv 0) 1))))
+         (mkf (sh/sys-which "mkfifo"))
+         (tmo (sh/sys-which "timeout"))
+         (fp (cat dir "/bad_model.fifo"))
+         (ok-fifo (if (or (null mkf) (null tmo))
+                    t
+                    (let* ((_ (sh/exec-cmd (list mkf fp) ""))
+                           (rf (sh/exec-cmd (list tmo "3" drv "--model" fp "--mode" "cold" "--gen" "4") "")))
+                      (fx= (at rf 0) 1)))))
+    (and ok-oob ok-vg ok-fifo)))
+
 ;; Build and run bench/ml_mobile/ampk_bench_driver.c (including true engine-free -DAMPK_ADAPTER_ONLY,
 ;; cold, warm free-running with EOS non-stop, UBSan fixed-continuation pinned != greedy, and GCC run).
 (def- check-timing-adapter ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -291,8 +313,9 @@
                 (ok-c (and (fx= (at rc 0) 0) (check-bench-json (at rc 1) "cold" "free" 6 0 2 t nil -1)))
                 (ok-f (and (fx= (at rf 0) 0) (check-bench-json (at rf 1) "warm" "fixed" 6 1 2 nil t alt0)))
                 (ok-bad (not (fx= (at rbad 0) 0)))
+                (ok-err (and (fx= (at c1 0) 0) (check-timing-err-cleanup dir drv model-path is-mac)))
                 (sk (if (and (null gc) (not is-mac)) (progn (print "[SKIP] mobile timing adapter gcc: gcc not found") 1) 0)))
-           (if (and ok-a ok-w ok-g ok-c ok-f ok-bad)
+           (if (and ok-a ok-w ok-g ok-c ok-f ok-bad ok-err)
              (progn (print (cat "[PASS] mobile timing adapter: engine-free adapter-only, 2-chunk prefill+10ms sampler, cold (EOS="
                                 (cat (str g0) (cat " non-stop, prefill_tok_s=null), warm reset-parity, UBSan fixed (pinned "
                                      (cat (str alt0) (cat " != greedy " (cat (str g0) "), bad-arg refused")))))))
