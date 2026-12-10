@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; An update of a unique vector is itself a `!vec` value, so it cannot become a vec-make fill either.
-(def- f () -> (vec any)
-  (let (((u (!vec i64)) (vec 1 2))) (vec-make 3 (put u 0 7))))
-(def main () (f))

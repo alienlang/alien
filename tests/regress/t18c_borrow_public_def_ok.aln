@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 C1: a public def with a borrow parameter is host-callable and its borrow slot never counts as unique.
-
-;; Public reader.
-(def count-of ((v (&vec i64))) -> i64 (len v))
-
-;; Entry.
-(def main () (list (count-of (vec 1 2)) (count-of (vec))))

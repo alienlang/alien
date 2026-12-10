@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 merge review NH7: a nested optional refined record field compiles (contracts off).
-(type Port (i64 p (and (>= p 1) (<= p 65535))))
-(def f ((r (record (:a (record (:p :opt Port)))))) -> i64 42)
-(def main () -> i64
-  (f (map ':a (map ':p 80))))

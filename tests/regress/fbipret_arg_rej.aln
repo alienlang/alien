@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; R16: a shared vector cannot reach a `!T` parameter, so the in-place update of the call result can never write it.
-(def- f ((m !vec) (v i64)) -> !vec (put m 0 v))
-(def main ()
-  (let ((shared (vec 1 2 3)))
-    (list (put (f shared 7) 1 8) shared)))

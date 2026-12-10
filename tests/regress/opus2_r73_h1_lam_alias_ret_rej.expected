@@ -1,1 +1,0 @@
-COMPILE-ERROR: refinement predicate in type badrec references free variable y

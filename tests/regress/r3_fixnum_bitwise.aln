@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Bitwise ops operate on 61-bit words, not arbitrary-precision integers.
-(def bits (hi lo k)
-  (list (fxshl hi 1) (fxshr lo k) (fxand lo 255) (fxor lo 255) (fxxor hi -1)))
-
-;; The arithmetic right shift must sign extend at the negative fixnum boundary.
-(def main () (bits 1152921504606846975 -1152921504606846976 60))

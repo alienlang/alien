@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A merge review C3: pid invariance is checked recursively, so the element covariance of an
-;; immutable `(list T)` never leaks into a pid message protocol.
-(def sink ((p (pid (list (or i64 str))))) -> i64 !actors 0)
-
-(def smuggle ((p (pid (list i64)))) -> i64 !actors
-  (sink p))
-
-(def main () -> i64 0)

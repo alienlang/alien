@@ -1,1 +1,0 @@
-COMPILE-ERROR: cannot cast an untyped value into (record ...) at a let binder

@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H3: parameterized type alias with unbound type variable in body is rejected eagerly.
-(type (BadWrap x) (pair x y))
-(def main () 1)

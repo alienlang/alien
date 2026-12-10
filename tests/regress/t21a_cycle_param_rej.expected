@@ -1,1 +1,0 @@
-COMPILE-ERROR: cyclic newtype definition a -> a

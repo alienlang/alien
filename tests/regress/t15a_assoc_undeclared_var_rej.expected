@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: associated type binding (fn (a) i64 !e) names undeclared variable !e

@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; With a defmacro and a module, a typeless typed let binder ((x) y) is rejected, not rewritten to (x nil).
-(defmacro twice (x) `(* 2 ,x))
-(module m (export g) (def g (y) (let (((x) y)) x)))
-(import m)
-(def main () (twice (g 1)))

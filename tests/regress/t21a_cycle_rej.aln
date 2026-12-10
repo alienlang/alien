@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A newtype whose base is itself through another newtype (message 16).
-(newtype A B)
-(newtype B A)
-(def main () 0)

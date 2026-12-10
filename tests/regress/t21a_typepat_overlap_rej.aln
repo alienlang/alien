@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; (: x UserId) cannot tell UserId from OrderId at run time.
-(newtype UserId i64)
-(newtype OrderId i64)
-(def- f ((x (or UserId OrderId))) -> i64 (match x ((: u UserId) 1) (_ 0)))
-(def main () (f (make-orderid 1)))

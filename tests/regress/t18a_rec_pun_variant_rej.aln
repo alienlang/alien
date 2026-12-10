@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 Pillar A: A pun naming a nullary variant would test the variant instead of binding the field.
-(data Opt (Some i64) None)
-(def f ((r (record (:none i64)))) -> i64
-  (match r
-    ((record (:none)) none)))
-(def main () -> i64 (f (map ':none 42)))

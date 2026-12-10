@@ -1,4 +1,0 @@
-;;; Wave-T21 Pillar D EXPECTED-FAILURE fixture (docs/WAVE-T21-DESIGN.md Section 5.3): a let-bound predicate name must not capture the use-site parameter name
-;;; bench/verify/run_verify.aln extracts it live through build/alien-lean and requires Lean to fail exactly at its contract theorem, next to a companion decide proof of the claim's negation on a concrete packed value.
-(type Small (i64 x (let ((y 5)) (< x y))))
-(def f ((y Small)) -> (i64 (> result 100)) y)

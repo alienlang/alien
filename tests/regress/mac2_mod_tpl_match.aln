@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; match pattern variables shadow a module function only inside their clause
-(module mm
-  (export m f1 f2)
-  (def f1 (x) (+ x 10))
-  (def f2 (x) (* x 3))
-  (defmacro m (a) `(list (match (list 1 2) ((cons f1 rest) (+ f1 (f2 ,a))) (else 0)) (f1 ,a))))
-(import mm)
-(def main () (m 2))

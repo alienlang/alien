@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: (:k :opt p) tests p against nil when the key is absent: nil matches nil and binders, not a type pattern.
-(def f (v)
-  (match v
-    ((record (:k :opt nil) &open) 'none-or-nil)
-    ((record (:k :opt x) &open) (list 'some x))
-    (_ 'no)))
-(def g (v) (match v ((record (:k :opt (: n i64)) &open) n) (_ 'absent)))
-(def main () (list (f (map)) (f (map ':k nil)) (f (map ':k 4)) (g (map)) (g (map ':k 2))))

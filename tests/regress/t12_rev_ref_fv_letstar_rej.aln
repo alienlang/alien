@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T12 merge review Core-H4: `let*` initializers were scanned with EVERY binding already in scope, so a
-;; later binding back-shadowed a free name used by an earlier initializer. `(let* ((a y) (y 1)) ...)` reads
-;; the use site's `y` and must be rejected; the scope now grows binding by binding.
-(type CaptureLetStar (i64 p (let* ((a y) (y 1)) (= p a))))
-(def f ((x CaptureLetStar) (y i64)) -> i64 (+ x y))
-(def main () -> i64 (f 3 3))

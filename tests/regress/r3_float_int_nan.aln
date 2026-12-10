@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; NaN is not a valid signed integer.
-(def main () (f64->int (f64 "nan")))

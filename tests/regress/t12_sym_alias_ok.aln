@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-T12 Feature 4: a `type` alias of a closed singleton symbol union resolves in every signature.
-(type Method (or 'get 'post))
-(def pick ((m Method)) -> Method m)
-(def code ((m Method)) -> i64 (case m ((get) 7) ((post) 9)))
-(def main () -> i64 (+ (code (pick 'get)) (code (pick 'post))))

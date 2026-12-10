@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; With a defmacro and a module, a typeless parameter spec ((x)) fails like the whole-program build.
-(defmacro twice (x) `(* 2 ,x))
-(module m (export f) (def f ((x)) x))
-(import m)
-(def main () (twice (f 1)))

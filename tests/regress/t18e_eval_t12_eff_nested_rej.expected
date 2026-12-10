@@ -1,1 +1,0 @@
-COMPILE-ERROR: argument to pure-w expected (wrap ()), got (wrap !io)

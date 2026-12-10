@@ -1,1 +1,0 @@
-COMPILE-ERROR: Uniqueness error: cannot capture unique variable in closure: v

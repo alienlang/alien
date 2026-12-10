@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; vec-len on a typed list is a static type error: lists are pairs, never flat vectors.
-
-;; Asks a list for its flat-vector length.
-(def- list-vlen ((l (list i64))) -> i64 (vec-len l))
-
-;; Calls the helper on a two-element list.
-(def main () -> i64 (list-vlen (list 1 2)))

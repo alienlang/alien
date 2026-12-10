@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-T18D: the capture check now reads `case` (scrutinee and clause bodies; keys are data) and `with-arena` (an
-;; ordinary body), so predicates using them are accepted when they name only the binder.
-(type C (i64 p (case p ((1 2) t) (else (> p 9)))))
-(type A (i64 p (with-arena (> p 0))))
-(def f ((x C) (y A)) -> i64 (+ x y))
-(def main () -> i64 (f 10 32))

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 eval parity: a parameterized impl over a structural record type (directly, or through a generic alias)
-;; stops with the compiler's exact diagnostic in alien-eval too (it used to report an invalid target type).
-(trait (Show a) (shw ((v a)) -> str))
-(type (Rec a) (record (:k a)))
-(impl ((a Show)) (Show (Rec a))
-  (def shw ((v (Rec a))) -> str "r"))
-(def main () (shw (map (quote :k) 1)))

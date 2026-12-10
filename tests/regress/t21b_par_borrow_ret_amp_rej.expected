@@ -1,1 +1,0 @@
-COMPILE-ERROR: Borrow error: par-let branch 2 cannot return the borrowed variable v

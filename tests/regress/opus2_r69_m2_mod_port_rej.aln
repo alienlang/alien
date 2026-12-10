@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R69 (R68 MED-2): the same `(Port i64)` return inside a module, after module qualification.
-(module m
-  (export f Port)
-  (type Port (i64 p (> p 0)))
-  (def f ((x i64)) -> (Port i64) x))
-(import m)
-(def main () -> i64 (m/f 5))

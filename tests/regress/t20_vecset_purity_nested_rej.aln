@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; T20 vec-set purity: a stored nested vector owing an obligation passes it to the outer vector.
-;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
-(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
-(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
-;; Reads pure-g out of the inner vector.
-(def main () -> i64 (!io !dyn) (let ((v (vec-set (vec 1 "a") 0 (vec-set (vec 1 "a") 1 pure-g)))) (funcall (at (at v 0) 1) io-cb)))

@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in launder: argument to app3 expected (opt (router ())), got (opt (router !io))

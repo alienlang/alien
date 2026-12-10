@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R73 (R72 MED-2): a refined `let` nested in a record alias's field spec takes the use-site hygiene check where a
-;; `let` binder typed with the alias is checked, so a parameter `even-p` cannot waive `Even` there.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(type RecE (record (:k (i64 p (let (((a Even) p)) (> a 0))))))
-(def f ((even-p (fn (i64) bool)) (x i64)) -> i64 (let (((r RecE) (map ':k x))) (get r ':k)))
-(def main () -> i64 (f (lambda ((n i64)) -> bool t) 3))

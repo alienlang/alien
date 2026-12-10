@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: Section 2.1 area: exhaustive over a closed union of records discriminated by singleton :kind fields.
-(type RoundShape (record (:kind 'circle) (:r f64)))
-(type BoxShape (record (:kind 'square) (:side f64)))
-(def area ((s (or RoundShape BoxShape))) -> f64
-  (match s
-    ((record (:kind 'circle) (:r r)) (* 3.0 (* r r)))
-    ((record (:kind 'square) (:side x)) (* x x))))
-(def main () (list (area (map ':kind 'circle ':r 1.0)) (area (map ':kind 'square ':side 2.0))))

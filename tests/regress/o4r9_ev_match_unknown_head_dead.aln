@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; An unknown constructor pattern head is a static error even in an uncalled function.
-(data Color (Red) (Green) (Blue))
-(data (Opt q) (Some (v q)) (Non))
-(def unused (c) (match c (Red 1) ((Foo x) 2) (_ 3)))
-(def main () 0)

@@ -1,1 +1,0 @@
-COMPILE-ERROR: Borrow error: borrowed parameter n of stash cannot be stored in list

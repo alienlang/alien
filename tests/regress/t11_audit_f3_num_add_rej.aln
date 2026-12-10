@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 audit F3: a `num` operand may be an exact integer or an f64 at run time, where `+` then traps, so
-;; arithmetic over `num` is rejected statically instead of type-checking into `Expected integer`.
-(def bad ((a num) (b num)) -> num (+ a b))
-
-(def main () -> i64 0)

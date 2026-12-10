@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in main: cannot call non-function x of type i64

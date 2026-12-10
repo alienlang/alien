@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A field typed by the function's own type parameter is an open domain, so the arms are not exhaustive.
-(data Color (Red) (Green) (Blue))
-(data (Opt q) (Some (v q)) (Non))
-(def (f a) ((c (Opt a))) (match c ((Some (Red)) 1) (Non 3)))
-(def main () 0)

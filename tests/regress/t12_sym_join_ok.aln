@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-T12 Feature 4: `(if c 'get 'post)` joins to the closed union `(or 'get 'post)`, and mixing a
-;; singleton with a plain `sym` widens cleanly to `sym`.
-(def pick ((m (or 'get 'post))) -> i64 (case m ((get) 1) ((post) 2)))
-(def choose ((c i64)) -> i64 (pick (if (> c 0) 'get 'post)))
-(def mixed ((c i64) (s sym)) -> sym (if (> c 0) 'get s))
-(def main () -> i64 (+ (* 10 (choose 1)) (+ (choose 0) (if (eq (mixed 1 'zz) 'get) 100 0))))

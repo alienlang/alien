@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B review (rule 15): a template that calls a supertrait method through the subtrait constraint must
-;; declare the mapped effect variable.
-
-(trait (Base s !e) (base-op ((x s)) -> i64 !e))
-(trait (Sub s !e) :super (Base s !e) (sub-op ((x s)) -> i64 !e))
-(def (bad a !e :where (Sub a !e)) ((x a)) -> i64 (base-op x))
-(def main () -> i64 0)

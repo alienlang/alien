@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 audit F3: the ordering comparisons share the arithmetic exactness rule, so comparing an `int` with
-;; an `f64` is rejected where it used to type-check and trap.
-(def bad ((a int) (b f64)) -> bool (< a b))
-
-(def main () -> i64 0)

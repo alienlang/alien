@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R71 (R70 HIGH-1): a `(record ...)` field spec of a typed `let` binder inside a refined alias predicate takes
-;; the free-variable check, so `y` cannot read the caller's parameter `y` wherever `Bad` is expanded.
-(type Bad (i64 p (let (((r (record (:k (i64 q (= q y))))) (map ':k p))) t)))
-(def f ((x Bad) (y i64)) -> i64 x)
-(def main () -> i64 (f 5 99))

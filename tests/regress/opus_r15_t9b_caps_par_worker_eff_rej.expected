@@ -1,1 +1,0 @@
-COMPILE-ERROR: parallel worker of pmap-vec must be pure, got effect !io

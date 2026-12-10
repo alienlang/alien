@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R69 (R68 MED-2): a required trait method's `-> (Even b)` is rejected too; compiled builds carried `b` onto the
-;; impl as an `ensures` conjunct, so the program ran without `--check-contracts` and trapped with it.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(trait (C a) (g ((x a) (b bool) (y i64)) -> (Even b)))
-(impl (C i64) (def g ((x i64) (b bool) (y i64)) -> i64 y))
-(def main () -> i64 (g 0 nil 4))

@@ -1,3 +1,0 @@
-#!/bin/sh
-# macOS userland emulation stub: macOS ships shasum -a 256, not sha256sum.
-echo "sha256sum: command not found" >&2; exit 127

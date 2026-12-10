@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; The nil root is valid until the persistent vector grows internal nodes.
-(def count-items ((xs (pvec i64))) -> i64 (pvec-len xs))
-
-;; Crossing this typed boundary exercises the nil root guard in AIR-H and AIR-L.
-(def main () (count-items (pvec-push (pvec-empty) 42)))

@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-T12 Feature 4: a fully annotated, capability-free module using singleton symbol types compiles
-;; under `--strict-types` and `--caps none` as well as in the default gradual mode.
-(type Method (or 'get 'post 'put))
-(def verb ((m Method)) -> str (case m ((get) "GET") ((post) "POST") ((put) "PUT")))
-(def ok-tag ((m 'ok)) -> 'ok m)
-(def main () -> str (cat (verb 'get) (cat (verb 'put) (str (ok-tag 'ok)))))

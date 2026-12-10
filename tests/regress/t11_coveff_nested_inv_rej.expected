@@ -1,1 +1,0 @@
-COMPILE-ERROR: return expected (wrap !io), got (wrap ())

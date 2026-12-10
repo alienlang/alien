@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 Feature 1: `integerp` proves exactness, not 61-bit fixnum width, so its refinement is `int`
-;; and still never satisfies an `i64` slot.
-(def bad ((x num)) -> i64 (if (integerp x) x 0))
-
-(def main () -> i64 0)

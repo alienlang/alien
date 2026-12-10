@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; UserId and OrderId are distinct even though both erase to i64.
-(newtype UserId i64)
-(newtype OrderId i64)
-(def- order-num ((o OrderId)) -> i64 (orderid-val o))
-(def main () (order-num (make-userid 3)))

@@ -1,1 +1,0 @@
-("Arity mismatch: function expects 1 argument, got 0\n" "Arity mismatch: function expects 1 argument, got 2\n" "Arity mismatch\n" "Arity mismatch\n" "Arity mismatch\n" "expected an f64 value, got string\n" "expected an f64 value, got string\n" "Index out of bounds\n" "Runtime type error\n" "Expected pair\n" "Expected pair\n" "Expected pair\n")

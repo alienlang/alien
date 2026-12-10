@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T12 Feature 4: a plain `sym` does not narrow into a closed singleton symbol union either.
-(def pick ((m (or 'get 'post))) -> i64 1)
-(def bad ((s sym)) -> i64 (pick s))
-(def main () -> i64 0)

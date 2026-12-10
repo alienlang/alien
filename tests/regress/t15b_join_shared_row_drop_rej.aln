@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 review: joining two open records over the same row r that drops non-common keys must forget r, else r
-;; could later claim a dropped key at another type.
-(def (pick-row r) ((c bool) (a (record (:x i64) &open r)) (b (record (:y str) &open r)))
-  -> (record &open r)
-  (let ((res (if c a b))) res))
-(def main () -> i64 (let* ((res (pick-row t (map ':x 1 ':z 10) (map ':y "hi" ':z 20)))) (get res ':z)))

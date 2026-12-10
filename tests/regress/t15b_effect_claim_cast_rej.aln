@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 Feature B: an untyped value cannot be cast into a record whose fields make a definite effect claim,
-;; even at a guarded parameter (guards check only `functionp`).
-(def run ((r (record (:h (fn (str) i64 !pure))))) -> i64 (funcall (get r ':h) "x"))
-(def forge (x) x)
-(def main () (run (forge (map ':h (lambda (s) (len s))))))

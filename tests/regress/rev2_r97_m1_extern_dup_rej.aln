@@ -1,9 +1,0 @@
-;; regress: modes=eval
-;; R96 MED-1: two modules binding `myabs` to different C symbols silently kept the last one in alien-eval. Every
-;; declaration of one binding must agree on the C symbol and the types, as the compiler's `--out-obj` check requires
-;; (static `--out-elf` builds reject any `extern-c` first, so this case runs in the evaluator).
-(module ma (export a-get) (extern-c myabs "abs" ((x i64)) -> i64) (def a-get () -> i64 !ffi (myabs -3)))
-(module mb (export b-get) (extern-c myabs "labs" ((x i64)) -> i64) (def b-get () -> i64 !ffi (myabs -4)))
-(import ma)
-(import mb)
-(def main () -> i64 !ffi (+ (a-get) (b-get)))

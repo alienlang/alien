@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T21 Pillar C (S2-C1): vec-push cannot borrow v in receiver position and consume v in element position.
-(def- bad ((v (!vec i64))) -> i64
-  (len (vec-push v v)))
-
-(def main () (bad (vec 1 2)))

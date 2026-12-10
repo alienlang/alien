@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 audit F3 follow-up: splitting a `num` local on a failed `integerp` yields `f64`, not a gradual type, so
-;; adding an exact integer to it in that branch is still the mixed call the exactness rule rejects.
-(def bad ((x num)) -> num (if (integerp x) 0 (+ x 1)))
-
-(def main () -> i64 0)

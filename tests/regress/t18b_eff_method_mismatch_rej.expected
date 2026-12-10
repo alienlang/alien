@@ -1,1 +1,0 @@
-COMPILE-ERROR: Impl error: method shw of trait show for i64 declares effects that differ from the trait

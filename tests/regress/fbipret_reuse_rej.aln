@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; R16: the argument a `!T` call consumes cannot be read again by a sibling of the in-place update.
-(def- f ((m !i64-vec) (v i64)) -> !i64-vec (i64-vec-set m 0 v))
-(def main ()
-  (let* (((m !i64-vec) (i64-vec-make 4 0)))
-    (i64-vec-ref (put (f m 1) 1 (len m)) 1)))

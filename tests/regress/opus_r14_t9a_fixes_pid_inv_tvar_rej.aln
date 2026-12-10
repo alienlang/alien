@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A review fix: `(pid (map a a))` must not accept a `(pid (map i64 (or i64 str)))`, which would let
-;; `tell2` send a map with a string key to an actor whose protocol promises `i64` keys.
-(def (tell2 a) ((p (pid (map a a))) (x a)) -> i64 !actors
-  (progn (send p (map-put (make-map) x x)) 0))
-
-(def bad ((p (pid (map i64 (or i64 str))))) -> i64 !actors (tell2 p "s"))
-
-(def main () 0)

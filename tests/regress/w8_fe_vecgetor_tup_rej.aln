@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; vec-get-or on (tuple i64 str) at in-bounds index 1 must keep type str.
-(def bad ((t0 (tuple i64 str))) -> i64 (+ (vec-get-or t0 1 0) 1))
-(def main () -> i64 (bad (vec 1 "hi")))

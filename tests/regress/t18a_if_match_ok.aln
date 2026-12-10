@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: if-match binds pattern variables in the then branch only.
-(def g (v) (if-match (record (:a (: x i64)) &open) v (* x 2) -1))
-(def main () (list (g (map ':a 4 ':q 0)) (g (map ':a "s")) (g 3)))

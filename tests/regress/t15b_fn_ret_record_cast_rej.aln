@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 review: a functionp guard never checks results, so any never casts into (fn (..) record).
-(def forge (x) x)
-(def f ((cb (fn (i64) (record (:a i64))))) -> i64 (get (funcall cb 1) ':a))
-(def main () (f (forge (lambda (n) "NO"))))

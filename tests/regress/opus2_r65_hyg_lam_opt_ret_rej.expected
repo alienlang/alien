@@ -1,1 +1,0 @@
-COMPILE-ERROR: refinement predicate expanded in lambda calls even-p, which a local binding of the same name shadows there

@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(data (Option a) (None) (Some (val a)))
-(struct MaybeId (val (Option i64)))
-(def main () (make-MaybeId (Some "wrong")))

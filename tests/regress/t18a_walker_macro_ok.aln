@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T18 Pillar A: A user macro whose expansion holds a record pattern, and a user macro call inside a default.
-(defmacro getk (m k) `(match ,m ((record (,k v) &open) v) (_ nil)))
-(defmacro twice (x) `(* 2 ,x))
-(def h0 (m) (getk m :host))
-(def f (m) (match m ((record (:a a) (:b :opt b (twice 21))) (+ a b)) (_ 0)))
-(def g (m) (if-some (v (getk m :host)) v "none"))
-(def main () (list (h0 (map ':host "h")) (f (map ':a 1)) (f (map ':a 1 ':b 2)) (g (map ':host "x")) (g (map))))

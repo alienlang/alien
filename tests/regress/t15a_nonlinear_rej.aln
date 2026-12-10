@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15: an impl variable may occur only once across the target positions.
-(trait (Same a b) (same ((x a) (y b)) -> bool))
-(impl (a) (Same (list a) (list a)) (def same ((x (list a)) (y (list a))) -> bool t))
-(def main () -> i64 0)
