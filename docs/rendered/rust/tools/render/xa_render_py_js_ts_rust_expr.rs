@@ -1602,7 +1602,27 @@ pub fn xar_thread_bad_head_p(hn: Val) -> Val {
                                                                                                                                                 if (hn == "map") {
                                                                                                                                                     true
                                                                                                                                                 } else {
-                                                                                                                                                    (if (hn == "->>") { true } else { xar_t18_binding_p(string_to_symbol(hn)) })
+                                                                                                                                                    if (hn == "->>") {
+                                                                                                                                                        true
+                                                                                                                                                    } else {
+                                                                                                                                                        if (hn == "quasiquote") {
+                                                                                                                                                            true
+                                                                                                                                                        } else {
+                                                                                                                                                            if (hn == "unquote") {
+                                                                                                                                                                true
+                                                                                                                                                            } else {
+                                                                                                                                                                if (hn == "unquote-splicing") {
+                                                                                                                                                                    true
+                                                                                                                                                                } else {
+                                                                                                                                                                    if (hn == "defmacro") {
+                                                                                                                                                                        true
+                                                                                                                                                                    } else {
+                                                                                                                                                                        (if (hn == "pack-dyn") { true } else { xar_t18_binding_p(string_to_symbol(hn)) })
+                                                                                                                                                                    }
+                                                                                                                                                                }
+                                                                                                                                                            }
+                                                                                                                                                        }
+                                                                                                                                                    }
                                                                                                                                                 }
                                                                                                                                             }
                                                                                                                                         }

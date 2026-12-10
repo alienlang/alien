@@ -1487,7 +1487,27 @@ def xar_thread_bad_head_p(hn):
                                                                                                                                                 else (
                                                                                                                                                     True
                                                                                                                                                     if al_equal(hn, "map")
-                                                                                                                                                    else (True if al_equal(hn, "->>") else xar_t18_binding_p(string_to_symbol(hn)))
+                                                                                                                                                    else (
+                                                                                                                                                        True
+                                                                                                                                                        if al_equal(hn, "->>")
+                                                                                                                                                        else (
+                                                                                                                                                            True
+                                                                                                                                                            if al_equal(hn, "quasiquote")
+                                                                                                                                                            else (
+                                                                                                                                                                True
+                                                                                                                                                                if al_equal(hn, "unquote")
+                                                                                                                                                                else (
+                                                                                                                                                                    True
+                                                                                                                                                                    if al_equal(hn, "unquote-splicing")
+                                                                                                                                                                    else (
+                                                                                                                                                                        True
+                                                                                                                                                                        if al_equal(hn, "defmacro")
+                                                                                                                                                                        else (True if al_equal(hn, "pack-dyn") else xar_t18_binding_p(string_to_symbol(hn)))
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
                                                                                                                                                 )
                                                                                                                                             )
                                                                                                                                         )

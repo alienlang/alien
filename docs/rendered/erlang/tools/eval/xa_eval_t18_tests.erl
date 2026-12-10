@@ -301,12 +301,21 @@ xae_test_t18_binding_forms() ->
                                                                 xae_make_env()
                                                             )) of
                                                                 true ->
-                                                                    xae_assert_err_msg(
+                                                                    case al_truthy(xae_assert_err_msg(
                                                                         "t18-thread-bad-when-match",
                                                                         "(->> 1 (when-match _ 2))",
                                                                         "Invalid ->> step:",
                                                                         xae_make_env()
-                                                                    );
+                                                                    )) of
+                                                                        true ->
+                                                                            xae_assert_err_msg(
+                                                                                "t18-thread-bad-nil-head",
+                                                                                "(->> 1 (nil 2))",
+                                                                                "Invalid ->> step:",
+                                                                                xae_make_env()
+                                                                            );
+                                                                        false -> nil
+                                                                    end;
                                                                 false -> nil
                                                             end;
                                                         false -> nil
