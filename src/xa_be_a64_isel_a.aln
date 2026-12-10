@@ -473,13 +473,57 @@
      (xa-be-a64-emit (list 'and-bm reg reg 0 0) st))
     (t st)))
 
+;; Return `k` in `1..59` when fixnum `v` equals `2^k`, else `-1`.
+(def- xa-be-a64-pow2-shift-loop ((v i64) (k i64)) -> i64
+  (cond
+    ((fx= v 1) k)
+    ((fx>= k 59) -1)
+    (t (xa-be-a64-pow2-shift-loop (fxshr v 1) (fx+ k 1)))))
+
+;; Return exact shift count `k` in `1..59` when integer `c` is an exact power of two `2^k`, else `-1`.
+(def xa-be-a64-imm-pow2-k (c) -> i64
+  (if (and (numberp c) (not (f64p c)) (>= c 2) (<= c 576460752303423488) (fx= (fxand c (fx- c 1)) 0))
+    (xa-be-a64-pow2-shift-loop c 0)
+    -1))
+
+;; Emit a single-instruction ARMv8 strength-reduced multiply by `imm` (`0`, `±1`, `2^k`, `2^k+1`, `1-2^k`), or return nil.
+(def- xa-be-a64-try-mul-imm (r-d ra imm st)
+  (cond
+    ((equal imm 0) (xa-be-a64-emit (list 'movz r-d 0 0) st))
+    ((equal imm 1) (if (fx= r-d ra) st (xa-be-a64-emit (list 'mov-rr r-d ra) st)))
+    ((equal imm -1) (xa-be-a64-emit (list 'neg-r r-d ra) st))
+    (t
+     (let ((k0 (xa-be-a64-imm-pow2-k imm)))
+       (if (fx> k0 0)
+         (xa-be-a64-emit (list 'ubfm r-d ra (fx- 64 k0) (fx- 63 k0)) st)
+         (let ((k1 (if (> imm 2) (xa-be-a64-imm-pow2-k (- imm 1)) -1)))
+           (if (fx> k1 0)
+             (xa-be-a64-emit (list 'add-r-lsl r-d ra ra k1) st)
+             (let ((k2 (if (< imm -1) (xa-be-a64-imm-pow2-k (- 1 imm)) -1)))
+               (if (fx> k2 0)
+                 (xa-be-a64-emit (list 'sub-r-lsl r-d ra ra k2) st)
+                 nil)))))))))
+
+;; Emit 2-instruction 24-bit `add-i12 + add-i` / `sub-i12 + sub-i` when `|imm|` in `(65535, 16777215]` avoids 3-insn `movz+movk+add`.
+(def- xa-be-a64-try-addsub24 (kind r-d ra imm st)
+  (let* ((neg-p (< imm 0))
+         (mag (if neg-p (- 0 imm) imm)))
+    (if (and (> mag 65535) (<= mag 16777215) (not (fx= (mod mag 4096) 0)))
+      (let* ((sub-p (if (eq kind 'add) neg-p (not neg-p)))
+             (hi (/ mag 4096))
+             (lo (mod mag 4096)))
+        (->> st
+          (xa-be-a64-emit (list (if sub-p 'sub-i12 'add-i12) r-d ra hi))
+          (xa-be-a64-emit (list (if sub-p 'sub-i 'add-i) r-d r-d lo))))
+      nil)))
+
 ;; Helper for 3-address GPR ALU
 ;; Lower 3-address GPR ALU ops (`l.add/sub/mul/and/or/xor`), exploiting commuted immediates,
-;; 12-bit/shifted ADD/SUB immediates, and ARMv8 logical bitmask encodings before falling back to register ops.
+;; 12-bit/shifted/24-bit ADD/SUB immediates, 1-insn MUL strength reduction, and ARMv8 bitmask encodings.
 (def xa-be-a64-emit-alu-gpr (rr-op kind dst-xloc op-a op-b dty loc-map vmap fr data-map st)
   (let* ((swap-p (and (eq (xa-air-v-op-tag op-a) 'imm-i)
                       (not (eq (xa-air-v-op-tag op-b) 'imm-i))
-                      (or (eq kind 'add) (eq kind 'and) (eq kind 'or) (eq kind 'xor))))
+                      (or (eq kind 'add) (eq kind 'mul) (eq kind 'and) (eq kind 'or) (eq kind 'xor))))
          (lhs (if swap-p op-b op-a))
          (rhs (if swap-p op-a op-b))
          (l-var-p (eq (xa-air-v-op-tag lhs) 'var))
@@ -527,6 +571,31 @@
        (let ((ra (if (fx>= lg 0) lg 16)))
          (->> (if (fx>= lg 0) st (xa-be-a64-load-op-gpr lhs ra loc-map vmap fr nil data-map st))
            (xa-be-a64-emit (list (car as-imm) r-d ra (cdr as-imm)))
+           (xa-be-a64-wrap-reg-width r-d dty t)
+           (xa-be-a64-store-gpr dst-xloc r-d))))
+      ((and is-addsub r-imm-p
+            (let ((mag (if (< r-imm 0) (- 0 r-imm) r-imm)))
+              (and (>= mag 65536) (<= mag 16777215) (not (fx= (mod mag 4096) 0)))))
+       (let* ((ra (if (fx>= lg 0) lg 16))
+              (s0 (if (fx>= lg 0) st (xa-be-a64-load-op-gpr lhs ra loc-map vmap fr nil data-map st))))
+         (->> (xa-be-a64-try-addsub24 kind r-d ra r-imm s0)
+           (xa-be-a64-wrap-reg-width r-d dty t)
+           (xa-be-a64-store-gpr dst-xloc r-d))))
+      ((and (eq kind 'mul) r-imm-p (equal r-imm 0))
+       (->> st
+         (xa-be-a64-emit (list 'movz r-d 0 0))
+         (xa-be-a64-wrap-reg-width r-d dty t)
+         (xa-be-a64-store-gpr dst-xloc r-d)))
+      ((and (eq kind 'mul)
+         r-imm-p
+         (let ((ra (if (fx>= lg 0) lg 16)))
+           (->> (if (fx>= lg 0) st (xa-be-a64-load-op-gpr lhs ra loc-map vmap fr nil data-map st))
+             (xa-be-a64-try-mul-imm r-d ra r-imm)
+             null
+             not)))
+       (let* ((ra (if (fx>= lg 0) lg 16))
+              (s0 (if (fx>= lg 0) st (xa-be-a64-load-op-gpr lhs ra loc-map vmap fr nil data-map st))))
+         (->> (xa-be-a64-try-mul-imm r-d ra r-imm s0)
            (xa-be-a64-wrap-reg-width r-d dty t)
            (xa-be-a64-store-gpr dst-xloc r-d))))
       ((not (null bm))
@@ -1843,13 +1912,16 @@
       (xa-be-a64-stage-argv-loop (cdr args) (fx+ j 1) argc fr loc-map vmap data-map
         (xa-be-a64-move-op-to-xloc (cons 'mem off) (car args) loc-map vmap fr nil data-map st)))))
 
-;; Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`).
+;; Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`), pairing adjacent slots into `stp-off` when in range.
 (def xa-be-a64-scrub-stage-slots-loop (idx cnt fr st)
   (if (fx>= idx cnt)
     st
     (let ((off (xa-be-a64-stage-slot-off fr idx)))
-      (xa-be-a64-scrub-stage-slots-loop (fx+ idx 1) cnt fr
-        (xa-be-a64-emit-store-off 'x 16 29 off 17 st)))))
+      (if (and (fx< (fx+ idx 1) cnt) (fx>= (fx- off 8) -512) (fx<= (fx- off 8) 504) (fx= (mod off 8) 0))
+        (xa-be-a64-scrub-stage-slots-loop (fx+ idx 2) cnt fr
+          (xa-be-a64-emit (list 'stp-off 16 16 29 (/ (fx- off 8) 8)) st))
+        (xa-be-a64-scrub-stage-slots-loop (fx+ idx 1) cnt fr
+          (xa-be-a64-emit-store-off 'x 16 29 off 17 st))))))
 
 ;; Scrub used GC staging slots back to tagged nil after a call so dead pointers are not retained.
 (def xa-be-a64-scrub-stage-slots (cnt fr st)
