@@ -116,7 +116,9 @@
                     (ple/make-mmoeplekspec (pk/mmoe-gate-combine-bwd-gate-packed-name dt)
                                            (pk/mmoe-gate-combine-bwd-gate-packed-ptx-for arch dt) 256)
                     (ple/make-mmoeplekspec (pk/mmoe-gate-combine-bwd-fused-name dt)
-                                           (pk/mmoe-gate-combine-bwd-fused-ptx-for arch dt) 256))
+                                           (pk/mmoe-gate-combine-bwd-fused-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-splitk-sum-name dt)
+                                           (pk/mmoe-splitk-sum-ptx-for arch dt) 256))
               (packed-specs-dts (cdr dts) arch)))))
 
 ;; Verifies every kernel in ks has 0 bra.uni instructions.
@@ -172,6 +174,10 @@
     (check "bwd-exp-relu-grid neg*neg -> 0" (fx= (car (pk/mmoe-gate-combine-bwd-exp-relu-grid -8 -1)) 0))
     (check "bwd-gate-packed-grid neg*neg -> 0" (fx= (car (pk/mmoe-gate-combine-bwd-gate-packed-grid -8 -1)) 0))
     (check "bwd-fused-grid non-pos -> 0" (fx= (car (pk/mmoe-gate-combine-bwd-fused-grid 0)) 0))
+    (check "splitk-sum-grid non-pos -> 0" (fx= (car (pk/mmoe-splitk-sum-grid 'f32 0 4)) 0))
+    (check "dwt0-splits f32 B=4096 -> 16" (fx= (pk/mmoe-dwt0-splits 'f32 4096 256 512) 16))
+    (check "dwt0-splits bf16 B=4096 -> 1" (fx= (pk/mmoe-dwt0-splits 'bf16 4096 256 512) 1))
+    (check "tower1-bwd-splits B=4096 -> 54" (fx= (pk/mmoe-tower1-bwd-splits 4096) 54))
     (print "[PASS] Gate 1b: fail-closed packed config / dtype / arch / compile! / grid-math checks")
     t))
 
@@ -182,7 +188,8 @@
     (let* ((k (car ks))
            (nm (ple/mmoeplekspec-name k))
            (ptx (ple/mmoeplekspec-ptx k))
-           (dim-reg (if (or (s/contains nm "tower1_fwd") (s/contains nm "tower1_bwd")) "%r82" "%r81"))
+           (dim-reg (if (or (s/contains nm "tower1_fwd") (s/contains nm "tower1_bwd") (s/contains nm "splitk_sum"))
+                      "%r82" "%r81"))
            (needle1 (cat "  setp.gt.u32 %p29, " dim-reg ", 4294967039;\n  or.pred %p28, %p28, %p29;"))
            (needle2 (cat "  setp.gt.u32 %p29, " dim-reg ", 2147483647;\n  or.pred %p28, %p28, %p29;"))
            (gpos1 (string-find ptx needle1 0))
@@ -951,8 +958,24 @@
                 (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0"))
                 (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0")))
     ;; 6. mmoe-gate-combine-bwd-fused: gx, gy, T>4, Es=0, Es=33, D=0, short slices
-    (gate2c-bwd-fused-traps! launcher))
-  (print "[PASS] Gate 2c: live 719 trap guards across all 6 packed kernel families (gx/gy/gz/huge/bdim/short/cfg)")
+    (gate2c-bwd-fused-traps! launcher)
+    ;; 7. mmoe-splitk-sum: bad grid.x, bad grid.y, S=0, short slice
+    (trap-case! launcher "sk-gx" (pk/mmoe-splitk-sum-name 'f32) (pk/mmoe-splitk-sum-ptx 'f32) 2
+                (lambda ((s rt/RtSession))
+                  (list (ok "p" (rt/rt-fill s 'f32 64 0.5)) (ok "o" (rt/rt-fill s 'f32 16 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:8"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 2 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:8")))
+    (trap-case! launcher "sk-gy" (pk/mmoe-splitk-sum-name 'f32) (pk/mmoe-splitk-sum-ptx 'f32) 2
+                (lambda ((s rt/RtSession))
+                  (list (ok "p" (rt/rt-fill s 'f32 64 0.5)) (ok "o" (rt/rt-fill s 'f32 16 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:8"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 3 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:8")))
+    (trap-case! launcher "sk-short" (pk/mmoe-splitk-sum-name 'f32) (pk/mmoe-splitk-sum-ptx 'f32) 2
+                (lambda ((s rt/RtSession))
+                  (list (ok "p" (rt/rt-fill s 'f32 63 0.5)) (ok "o" (rt/rt-fill s 'f32 16 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:7"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:8"))))
+  (print "[PASS] Gate 2c: live 719 trap guards across all 7 packed kernel families (gx/gy/gz/huge/bdim/short/cfg)")
   t)
 
 ;; ---------------------------------------------------------------------------
