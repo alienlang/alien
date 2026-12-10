@@ -1030,7 +1030,7 @@ def xa_obj_elf_size_funcs(defs, nxt, acc):
 def xa_obj_bss_sec_p(sec):
     return (al_eq(sec, sym("bss")) or al_equal(sec, "bss"))
 
-# True when `nm` is one of the standalone 16-byte-aligned runtime `.bss` buffers moved by `xa-rt-bss-split`.
+# True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
 # local
 def xa_obj_rt_bss_prunable_p(nm):
     return (
@@ -1059,7 +1059,10 @@ def xa_obj_rt_bss_prunable_p(nm):
                                                     al_equal(nm, "rt_uring_tab") or
                                                     (
                                                         al_equal(nm, "rt_pal_futex_table") or
-                                                        (al_equal(nm, "rt_lib_init_errbuf") or al_equal(nm, "rt_lib_pool_thr"))
+                                                        (
+                                                            al_equal(nm, "rt_lib_init_errbuf") or
+                                                            (al_equal(nm, "rt_lib_pool_thr") or al_equal(nm, "xa_qs_cells"))
+                                                        )
                                                     )
                                                 )
                                             )

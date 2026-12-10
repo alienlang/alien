@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 47 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 48 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -586,12 +586,12 @@ function xaObjCoffRelocTblSz(nrels) {
 }
 
 /**
- * Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle and optional DWARF 4 section list `dsecs`.
- * Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether `dsecs` is nil or not.
+ * Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
+ * list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
+ * `dsecs` is nil or not.
  */
 // local
-function xaObjCoffEmitWithDsecs(bundle0, dsecs) {
-  const bundle = xaObjPruneBssBundle(bundle0);
+function xaObjCoffEmitWithDsecs(bundle, dsecs) {
   const textPayload = xaObjBText(bundle);
   const textSz = xaObjCoffPayloadLen(textPayload);
   const dataPayload = xaObjBData(bundle);
@@ -701,7 +701,7 @@ function xaObjCoffEmitWithDsecs(bundle0, dsecs) {
 
 /** Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field). */
 function xaObjCoffEmit(bundle0) {
-  return xaObjCoffEmitWithDsecs(bundle0, null);
+  return xaObjCoffEmitWithDsecs(xaObjPruneBssBundle(bundle0), null);
 }
 
 /**
@@ -837,9 +837,12 @@ function xaObjCoffDwTargetSym(k) {
   }
 }
 
-/** Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11). */
+/**
+ * Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11),
+ * failing closed if a relocation type is unknown or its patched bytes fall outside `[0, sec-sz]`.
+ */
 // local
-function xaObjCoffProcDwRels(rels, patchM, acc) {
+function xaObjCoffProcDwRels(rels, secSz, patchM, acc) {
   if ((rels === null)) {
     return cons(reverse(acc), patchM);
   } else {
@@ -848,10 +851,21 @@ function xaObjCoffProcDwRels(rels, patchM, acc) {
     const ty = nth(1n, r);
     const sidx = xaObjCoffDwTargetSym(nth(2n, r));
     const add = nth(3n, r);
+    const w = ((ty === 1n) ? 8n : ((ty === 10n) ? 4n : (() => { throw new Error(("xa-obj-coff-emit-dbg: unsupported DWARF reloc type: " + al_str(ty))); })()));
+    const _bchk = (
+      (numberp(off) && (off >= 0n) && (off <= al_wrap((secSz - w))))
+        ? true
+        : (() => { throw new Error(("xa-obj-coff-emit-dbg: DWARF reloc offset out of bounds: " + al_str(off))); })()
+    );
     const rtype = ((ty === 1n) ? 1n : 11n);
     const pm1 = ((ty === 1n) ? xaObjCoffPatchU64(patchM, off, add) : xaObjCoffPatchU32(patchM, off, add));
-    return xaObjCoffProcDwRels(tail(rels), pm1, cons([off, sidx, rtype], acc));
+    return xaObjCoffProcDwRels(tail(rels), secSz, pm1, cons([off, sidx, rtype], acc));
   }
+}
+
+/** Public entry point for validating and lowering DWARF relocations `(off ty tgt addend)` against section size `sec-sz`. */
+function xaObjCoffDwRelsCheck(rels, secSz) {
+  return xaObjCoffProcDwRels(rels, secSz, new Map(), null);
 }
 
 /**
@@ -889,6 +903,7 @@ function xaObjCoffBuildDwarf(textS, dataS, locals, globals, dbg, funs, ftypes) {
   const l1 = xaDwoLine(ufs, al_at(disp, 1n), null, 0n);
   const l1b = xaDwoBytes(l1);
   const l2 = xaDwoLine(rfs, append(al_at(disp, 3n), ["<alien-runtime>"]), null, al_len(l1b));
+  const lineS = (l1b + xaDwoBytes(l2));
   const rg1 = xaDwRanges(xaDwoRelRuns(ufs), null);
   const rgS = (rg1 + xaDwRanges(xaDwoRelRuns(rfs), null));
   const i1 = xaDwoCuInfoPm(
@@ -902,23 +917,26 @@ function xaObjCoffBuildDwarf(textS, dataS, locals, globals, dbg, funs, ftypes) {
   );
   const i1b = xaDwoBytes(i1);
   const i2 = xaDwoCuInfoPm(rfs, "<alien-runtime>", al_at(disp, 2n), al_len(rg1), al_len(l1b), al_len(i1b), null);
+  const infoS = (i1b + xaDwoBytes(i2));
   const a1 = xaDwoAranges(xaDwRuns(ufs, 0n, null, null), 0n, 0n);
   const a1b = xaDwoBytes(a1);
   const a2 = xaDwoAranges(xaDwRuns(rfs, 0n, null, null), al_len(i1b), al_len(a1b));
+  const arS = (a1b + xaDwoBytes(a2));
   const fr = xaDwcDebugFrame(textS, 0n, xaDwCfiFuncs(fs, 0n, null), null);
-  const ir = xaObjCoffProcDwRels(append(tail(i1), tail(i2)), new Map(), null);
-  const lr = xaObjCoffProcDwRels(append(tail(l1), tail(l2)), new Map(), null);
-  const ar = xaObjCoffProcDwRels(append(tail(a1), tail(a2)), new Map(), null);
-  const frr = xaObjCoffProcDwRels(xaDwoFrameRel(al_at(fr, 3n), null), new Map(), null);
+  const frS = al_at(fr, 0n);
+  const ir = xaObjCoffProcDwRels(append(tail(i1), tail(i2)), al_len(infoS), new Map(), null);
+  const lr = xaObjCoffProcDwRels(append(tail(l1), tail(l2)), al_len(lineS), new Map(), null);
+  const ar = xaObjCoffProcDwRels(append(tail(a1), tail(a2)), al_len(arS), new Map(), null);
+  const frr = xaObjCoffProcDwRels(xaDwoFrameRel(al_at(fr, 3n), null), al_len(frS), new Map(), null);
   const c1 = 1108344896n;
   const c8 = 1111490624n;
   return [
     [".debug_abbrev", xaDwAbbrev(), new Map(), null, c1],
-    [".debug_info", (i1b + xaDwoBytes(i2)), tail(ir), head(ir), c1],
-    [".debug_line", (l1b + xaDwoBytes(l2)), tail(lr), head(lr), c1],
+    [".debug_info", infoS, tail(ir), head(ir), c1],
+    [".debug_line", lineS, tail(lr), head(lr), c1],
     [".debug_ranges", rgS, new Map(), null, c1],
-    [".debug_aranges", (a1b + xaDwoBytes(a2)), tail(ar), head(ar), c1],
-    [".debug_frame", al_at(fr, 0n), tail(frr), head(frr), c8],
+    [".debug_aranges", arS, tail(ar), head(ar), c1],
+    [".debug_frame", frS, tail(frr), head(frr), c8],
     [".debug_loc", locS, new Map(), null, c1]
   ];
 }
@@ -937,6 +955,11 @@ function xaObjCoffPushDwSyms(dsecs, secn, strRev, strOff, acc, namesRev) {
     const sz = al_len(nth(1n, ds));
     const nr = xaListLen(nth(3n, ds));
     const shname = ((al_len(nm) <= 8n) ? nm : ("/" + al_str(strOff)));
+    const _nchk = (
+      (al_len(shname) <= 8n)
+        ? true
+        : (() => { throw new Error(("xa-obj-coff-emit-dbg: COFF /offset section name exceeds 8 bytes: " + shname)); })()
+    );
     const sr = xaObjCoffPushSym(nm, 0n, secn, 0n, 3n, 1n, strRev, strOff, acc);
     const sa = xaObjCoffPushAuxSec(sz, nr, secn, nth(0n, sr));
     return xaObjCoffPushDwSyms(tail(dsecs), al_wrap((secn + 1n)), nth(1n, sr), nth(2n, sr), sa, cons(shname, namesRev));

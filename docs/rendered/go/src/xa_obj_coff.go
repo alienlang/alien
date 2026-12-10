@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 47 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 48 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -714,11 +714,11 @@ func xaObjCoffRelocTblSz(nrels any) any {
 	}
 }
 
-// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle and optional DWARF 4 section list `dsecs`.
-// Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether `dsecs` is nil or not.
+// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
+// list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
+// `dsecs` is nil or not.
 // local
-func xaObjCoffEmitWithDsecs(bundle0 any, dsecs any) any {
-	bundle := xaObjPruneBssBundle(bundle0)
+func xaObjCoffEmitWithDsecs(bundle any, dsecs any) any {
 	textPayload := xaObjBText(bundle)
 	textSz := xaObjCoffPayloadLen(textPayload)
 	dataPayload := xaObjBData(bundle)
@@ -835,7 +835,7 @@ func xaObjCoffEmitWithDsecs(bundle0 any, dsecs any) any {
 
 // Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 func xaObjCoffEmit(bundle0 any) any {
-	return xaObjCoffEmitWithDsecs(bundle0, nil)
+	return xaObjCoffEmitWithDsecs(xaObjPruneBssBundle(bundle0), nil)
 }
 
 // Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
@@ -967,9 +967,10 @@ func xaObjCoffDwTargetSym(k any) any {
 	}
 }
 
-// Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11).
+// Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11),
+// failing closed if a relocation type is unknown or its patched bytes fall outside `[0, sec-sz]`.
 // local
-func xaObjCoffProcDwRels(rels any, patchM any, acc any) any {
+func xaObjCoffProcDwRels(rels any, secSz any, patchM any, acc any) any {
 	if (rels == nil) {
 		return alCons(reverse(acc), patchM)
 	} else {
@@ -978,10 +979,25 @@ func xaObjCoffProcDwRels(rels any, patchM any, acc any) any {
 		ty := nth(1, r)
 		sidx := xaObjCoffDwTargetSym(nth(2, r))
 		add := nth(3, r)
+		w := func() any {
+			if (ty == 1) {
+				return 8
+			} else if (ty == 10) {
+				return 4
+			} else {
+				panic(alCat("xa-obj-coff-emit-dbg: unsupported DWARF reloc type: ", alStr(ty)))
+			}
+		}()
+		_bchk := func() any { if (numberp(off) && (off >= 0) && (off <= alWrap((secSz - w)))) { return true }; return func() any { panic(alCat("xa-obj-coff-emit-dbg: DWARF reloc offset out of bounds: ", alStr(off))) }() }()
 		rtype := func() any { if (ty == 1) { return 1 }; return 11 }()
 		pm1 := func() any { if (ty == 1) { return xaObjCoffPatchU64(patchM, off, add) }; return xaObjCoffPatchU32(patchM, off, add) }()
-		return xaObjCoffProcDwRels(alTail(rels), pm1, alCons([]any{off, sidx, rtype}, acc))
+		return xaObjCoffProcDwRels(alTail(rels), secSz, pm1, alCons([]any{off, sidx, rtype}, acc))
 	}
+}
+
+// Public entry point for validating and lowering DWARF relocations `(off ty tgt addend)` against section size `sec-sz`.
+func xaObjCoffDwRelsCheck(rels any, secSz any) any {
+	return xaObjCoffProcDwRels(rels, secSz, map[any]any{}, nil)
 }
 
 // Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
@@ -1013,6 +1029,7 @@ func xaObjCoffBuildDwarf(textS any, dataS any, locals any, globals any, dbg any,
 	l1 := xaDwoLine(ufs, alAt(disp, 1), nil, 0)
 	l1b := xaDwoBytes(l1)
 	l2 := xaDwoLine(rfs, append(alAt(disp, 3), []any{"<alien-runtime>"}), nil, alLen(l1b))
+	lineS := alCat(l1b, xaDwoBytes(l2))
 	rg1 := xaDwRanges(xaDwoRelRuns(ufs), nil)
 	rgS := alCat(rg1, xaDwRanges(xaDwoRelRuns(rfs), nil))
 	i1 := xaDwoCuInfoPm(
@@ -1026,23 +1043,26 @@ func xaObjCoffBuildDwarf(textS any, dataS any, locals any, globals any, dbg any,
 	)
 	i1b := xaDwoBytes(i1)
 	i2 := xaDwoCuInfoPm(rfs, "<alien-runtime>", alAt(disp, 2), alLen(rg1), alLen(l1b), alLen(i1b), nil)
+	infoS := alCat(i1b, xaDwoBytes(i2))
 	a1 := xaDwoAranges(xaDwRuns(ufs, 0, nil, nil), 0, 0)
 	a1b := xaDwoBytes(a1)
 	a2 := xaDwoAranges(xaDwRuns(rfs, 0, nil, nil), alLen(i1b), alLen(a1b))
+	arS := alCat(a1b, xaDwoBytes(a2))
 	fr := xaDwcDebugFrame(textS, 0, xaDwCfiFuncs(fs, 0, nil), nil)
-	ir := xaObjCoffProcDwRels(append(alTail(i1), alTail(i2)), map[any]any{}, nil)
-	lr := xaObjCoffProcDwRels(append(alTail(l1), alTail(l2)), map[any]any{}, nil)
-	ar := xaObjCoffProcDwRels(append(alTail(a1), alTail(a2)), map[any]any{}, nil)
-	frr := xaObjCoffProcDwRels(xaDwoFrameRel(alAt(fr, 3), nil), map[any]any{}, nil)
+	frS := alAt(fr, 0)
+	ir := xaObjCoffProcDwRels(append(alTail(i1), alTail(i2)), alLen(infoS), map[any]any{}, nil)
+	lr := xaObjCoffProcDwRels(append(alTail(l1), alTail(l2)), alLen(lineS), map[any]any{}, nil)
+	ar := xaObjCoffProcDwRels(append(alTail(a1), alTail(a2)), alLen(arS), map[any]any{}, nil)
+	frr := xaObjCoffProcDwRels(xaDwoFrameRel(alAt(fr, 3), nil), alLen(frS), map[any]any{}, nil)
 	c1 := 1108344896
 	c8 := 1111490624
 	return []any{
 		[]any{".debug_abbrev", xaDwAbbrev(), map[any]any{}, nil, c1},
-		[]any{".debug_info", alCat(i1b, xaDwoBytes(i2)), alTail(ir), alHead(ir), c1},
-		[]any{".debug_line", alCat(l1b, xaDwoBytes(l2)), alTail(lr), alHead(lr), c1},
+		[]any{".debug_info", infoS, alTail(ir), alHead(ir), c1},
+		[]any{".debug_line", lineS, alTail(lr), alHead(lr), c1},
 		[]any{".debug_ranges", rgS, map[any]any{}, nil, c1},
-		[]any{".debug_aranges", alCat(a1b, xaDwoBytes(a2)), alTail(ar), alHead(ar), c1},
-		[]any{".debug_frame", alAt(fr, 0), alTail(frr), alHead(frr), c8},
+		[]any{".debug_aranges", arS, alTail(ar), alHead(ar), c1},
+		[]any{".debug_frame", frS, alTail(frr), alHead(frr), c8},
 		[]any{".debug_loc", locS, map[any]any{}, nil, c1},
 	}
 }
@@ -1059,6 +1079,7 @@ func xaObjCoffPushDwSyms(dsecs any, secn any, strRev any, strOff any, acc any, n
 		sz := alLen(nth(1, ds))
 		nr := xaListLen(nth(3, ds))
 		shname := func() any { if (alLen(nm) <= 8) { return nm }; return alCat("/", alStr(strOff)) }()
+		_nchk := func() any { if (alLen(shname) <= 8) { return true }; return func() any { panic(alCat("xa-obj-coff-emit-dbg: COFF /offset section name exceeds 8 bytes: ", shname)) }() }()
 		sr := xaObjCoffPushSym(nm, 0, secn, 0, 3, 1, strRev, strOff, acc)
 		sa := xaObjCoffPushAuxSec(sz, nr, secn, nth(0, sr))
 		return xaObjCoffPushDwSyms(

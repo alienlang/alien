@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 47 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 48 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -541,11 +541,11 @@ pub fn xa_obj_coff_reloc_tbl_sz(nrels: Val) -> Val {
     }
 }
 
-/// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle and optional DWARF 4 section list `dsecs`.
-/// Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether `dsecs` is nil or not.
+/// Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned x86-64 ObjBundle and optional DWARF 4 section
+/// list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether
+/// `dsecs` is nil or not.
 // local
-fn xa_obj_coff_emit_with_dsecs(bundle0: Val, dsecs: Val) -> Val {
-    let bundle = xa_obj_prune_bss_bundle(bundle0);
+fn xa_obj_coff_emit_with_dsecs(bundle: Val, dsecs: Val) -> Val {
     let text_payload = xa_obj_b_text(bundle);
     let text_sz = xa_obj_coff_payload_len(text_payload);
     let data_payload = xa_obj_b_data(bundle);
@@ -655,7 +655,7 @@ fn xa_obj_coff_emit_with_dsecs(bundle0: Val, dsecs: Val) -> Val {
 
 /// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
 pub fn xa_obj_coff_emit(bundle0: Val) -> Val {
-    xa_obj_coff_emit_with_dsecs(bundle0, None)
+    xa_obj_coff_emit_with_dsecs(xa_obj_prune_bss_bundle(bundle0), None)
 }
 
 /// Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
@@ -803,9 +803,10 @@ fn xa_obj_coff_dw_target_sym(k: Val) -> Val {
     }
 }
 
-/// Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11).
+/// Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11),
+/// failing closed if a relocation type is unknown or its patched bytes fall outside `[0, sec-sz]`.
 // local
-fn xa_obj_coff_proc_dw_rels(rels: Val, patch_m: Val, acc: Val) -> Val {
+fn xa_obj_coff_proc_dw_rels(rels: Val, sec_sz: Val, patch_m: Val, acc: Val) -> Val {
     if rels.is_none() {
         cons(reverse(acc), patch_m)
     } else {
@@ -814,14 +815,25 @@ fn xa_obj_coff_proc_dw_rels(rels: Val, patch_m: Val, acc: Val) -> Val {
         let ty = nth(1, r);
         let sidx = xa_obj_coff_dw_target_sym(nth(2, r));
         let add = nth(3, r);
+        let w = (if (ty == 1) { 8 } else { (if (ty == 10) { 4 } else { panic!("{}", concat("xa-obj-coff-emit-dbg: unsupported DWARF reloc type: ", ty.to_string())) }) });
+        let _bchk = if (numberp(off) && (off >= 0) && (off <= al_wrap((sec_sz - w)))) {
+            true
+        } else {
+            panic!("{}", concat("xa-obj-coff-emit-dbg: DWARF reloc offset out of bounds: ", off.to_string()))
+        };
         let rtype = (if (ty == 1) { 1 } else { 11 });
         let pm1 = if (ty == 1) {
             xa_obj_coff_patch_u64(patch_m, off, add)
         } else {
             xa_obj_coff_patch_u32(patch_m, off, add)
         };
-        xa_obj_coff_proc_dw_rels(tail(rels), pm1, cons(vec![off, sidx, rtype], acc))
+        xa_obj_coff_proc_dw_rels(tail(rels), sec_sz, pm1, cons(vec![off, sidx, rtype], acc))
     }
+}
+
+/// Public entry point for validating and lowering DWARF relocations `(off ty tgt addend)` against section size `sec-sz`.
+pub fn xa_obj_coff_dw_rels_check(rels: Val, sec_sz: Val) -> Val {
+    xa_obj_coff_proc_dw_rels(rels, sec_sz, HashMap::new(), None)
 }
 
 /// Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
@@ -860,6 +872,7 @@ fn xa_obj_coff_build_dwarf(text_s: Val, data_s: Val, locals: Val, globals: Val, 
     let l1 = xa_dwo_line(ufs, al_at(disp, 1), None, 0);
     let l1b = xa_dwo_bytes(l1);
     let l2 = xa_dwo_line(rfs, append(al_at(disp, 3), vec!["<alien-runtime>"]), None, l1b.len());
+    let line_s = concat(l1b, xa_dwo_bytes(l2));
     let rg1 = xa_dw_ranges(xa_dwo_rel_runs(ufs), None);
     let rg_s = concat(rg1, xa_dw_ranges(xa_dwo_rel_runs(rfs), None));
     let i1 = xa_dwo_cu_info_pm(
@@ -873,23 +886,26 @@ fn xa_obj_coff_build_dwarf(text_s: Val, data_s: Val, locals: Val, globals: Val, 
     );
     let i1b = xa_dwo_bytes(i1);
     let i2 = xa_dwo_cu_info_pm(rfs, "<alien-runtime>", al_at(disp, 2), rg1.len(), l1b.len(), i1b.len(), None);
+    let info_s = concat(i1b, xa_dwo_bytes(i2));
     let a1 = xa_dwo_aranges(xa_dw_runs(ufs, 0, None, None), 0, 0);
     let a1b = xa_dwo_bytes(a1);
     let a2 = xa_dwo_aranges(xa_dw_runs(rfs, 0, None, None), i1b.len(), a1b.len());
+    let ar_s = concat(a1b, xa_dwo_bytes(a2));
     let fr = xa_dwc_debug_frame(text_s, 0, xa_dw_cfi_funcs(fs, 0, None), None);
-    let ir = xa_obj_coff_proc_dw_rels(append(tail(i1), tail(i2)), HashMap::new(), None);
-    let lr = xa_obj_coff_proc_dw_rels(append(tail(l1), tail(l2)), HashMap::new(), None);
-    let ar = xa_obj_coff_proc_dw_rels(append(tail(a1), tail(a2)), HashMap::new(), None);
-    let frr = xa_obj_coff_proc_dw_rels(xa_dwo_frame_rel(al_at(fr, 3), None), HashMap::new(), None);
+    let fr_s = al_at(fr, 0);
+    let ir = xa_obj_coff_proc_dw_rels(append(tail(i1), tail(i2)), info_s.len(), HashMap::new(), None);
+    let lr = xa_obj_coff_proc_dw_rels(append(tail(l1), tail(l2)), line_s.len(), HashMap::new(), None);
+    let ar = xa_obj_coff_proc_dw_rels(append(tail(a1), tail(a2)), ar_s.len(), HashMap::new(), None);
+    let frr = xa_obj_coff_proc_dw_rels(xa_dwo_frame_rel(al_at(fr, 3), None), fr_s.len(), HashMap::new(), None);
     let c1 = 1108344896;
     let c8 = 1111490624;
     vec![
         vec![".debug_abbrev", xa_dw_abbrev(), HashMap::new(), None, c1],
-        vec![".debug_info", concat(i1b, xa_dwo_bytes(i2)), tail(ir), head(ir), c1],
-        vec![".debug_line", concat(l1b, xa_dwo_bytes(l2)), tail(lr), head(lr), c1],
+        vec![".debug_info", info_s, tail(ir), head(ir), c1],
+        vec![".debug_line", line_s, tail(lr), head(lr), c1],
         vec![".debug_ranges", rg_s, HashMap::new(), None, c1],
-        vec![".debug_aranges", concat(a1b, xa_dwo_bytes(a2)), tail(ar), head(ar), c1],
-        vec![".debug_frame", al_at(fr, 0), tail(frr), head(frr), c8],
+        vec![".debug_aranges", ar_s, tail(ar), head(ar), c1],
+        vec![".debug_frame", fr_s, tail(frr), head(frr), c8],
         vec![".debug_loc", loc_s, HashMap::new(), None, c1]
     ]
 }
@@ -906,6 +922,11 @@ fn xa_obj_coff_push_dw_syms(dsecs: Val, secn: Val, str_rev: Val, str_off: Val, a
         let sz = (nth(1, ds)).len();
         let nr = xa_list_len(nth(3, ds));
         let shname = (if (nm.len() <= 8) { nm } else { concat("/", str_off.to_string()) });
+        let _nchk = if (shname.len() <= 8) {
+            true
+        } else {
+            panic!("{}", concat("xa-obj-coff-emit-dbg: COFF /offset section name exceeds 8 bytes: ", shname))
+        };
         let sr = xa_obj_coff_push_sym(nm, 0, secn, 0, 3, 1, str_rev, str_off, acc);
         let sa = xa_obj_coff_push_aux_sec(sz, nr, secn, nth(0, sr));
         xa_obj_coff_push_dw_syms(tail(dsecs), al_wrap((secn + 1)), nth(1, sr), nth(2, sr), sa, cons(shname, names_rev))
