@@ -49,32 +49,29 @@
     ((equal w "mldsa65_verify") 300)
     (t (error (cat "unknown workload: " w)))))
 
-;; AES-128-GCM chain: each round seals the previous ciphertext and opens it back, returning the last ct||tag.
-(def- aes-loop ((i i64) (n i64) (key str) (nonce str) (aad str) (pt str) (last str)) -> str
+;; Zero-allocation FBIP AEAD chain (alg 1=AES-128-GCM, 2=AES-256-GCM, 3=ChaCha20-Poly1305): each round seals the
+;; previous ciphertext into `!u8-vec` ct, opens it into `!u8-vec` back, copies ct[0..pt-len) into pt, and returns the
+;; final ct||tag bytes (identical work to OpenSSL's EVP_EncryptInit_ex2 + memcpy and Go's cipher.NewGCM).
+(def- aead-into-loop ((i i64) (n i64) (alg i64) (h i64) (nonce str) (aad str)
+                      (pt !u8-vec) (ct !u8-vec) (back !u8-vec) (pt-len i64)) -> str
   (if (fx>= i n)
-    last
-    (let* ((ct (bytes-aes128-gcm-seal key nonce aad pt))
-           (back (bytes-aes128-gcm-open key nonce aad ct)))
-      (must (and (stringp back) (fx= (len back) (len pt))) "aes128gcm open")
-      (aes-loop (fx+ i 1) n key nonce aad (sub ct 0 (len pt)) ct))))
+    (bytes-from-tvec ct 0 (fx+ pt-len 16))
+    (let* (((ct1 !u8-vec) (secret-slot-aead-seal-into ct alg h nonce aad pt pt-len))
+           ((res (? !u8-vec)) (secret-slot-aead-open-into back alg h nonce aad ct1 (fx+ pt-len 16))))
+      (if (u8-vecp res)
+        (aead-into-loop (fx+ i 1) n alg h nonce aad (u8-vec-copy pt 0 ct1 0 pt-len) ct1 res pt-len)
+        (error "alien_arm: aead open")))))
 
-;; AES-256-GCM chain with the same structure as aes-loop.
-(def- aes256-loop ((i i64) (n i64) (key str) (nonce str) (aad str) (pt str) (last str)) -> str
-  (if (fx>= i n)
-    last
-    (let* ((ct (bytes-aes256-gcm-seal key nonce aad pt))
-           (back (bytes-aes256-gcm-open key nonce aad ct)))
-      (must (and (stringp back) (fx= (len back) (len pt))) "aes256gcm open")
-      (aes256-loop (fx+ i 1) n key nonce aad (sub ct 0 (len pt)) ct))))
-
-;; ChaCha20-Poly1305 chain with the same structure as aes-loop.
-(def- chacha-loop ((i i64) (n i64) (key str) (nonce str) (aad str) (pt str) (last str)) -> str
-  (if (fx>= i n)
-    last
-    (let* ((ct (bytes-chacha20-poly1305-seal key nonce aad pt))
-           (back (bytes-chacha20-poly1305-open key nonce aad ct)))
-      (must (and (stringp back) (fx= (len back) (len pt))) "chacha20poly1305 open")
-      (chacha-loop (fx+ i 1) n key nonce aad (sub ct 0 (len pt)) ct))))
+;; Run an AEAD chain with a key expanded once in a SecretSlot and pre-allocated `!u8-vec` buffers, wiping the slot on exit.
+(def- run-aead-chain ((alg i64) (n i64) (key str) (nonce str) (aad str) (pt-str str)) -> str
+  (let* ((pt-len (len pt-str))
+         (h (secret-slot-from-bytes key))
+         ((pt !u8-vec) (u8-vec-copy-str (u8-vec-make pt-len 0) 0 pt-str))
+         ((ct !u8-vec) (u8-vec-make (fx+ pt-len 16) 0))
+         ((back !u8-vec) (u8-vec-make pt-len 0))
+         (out (aead-into-loop 0 n alg h nonce aad pt ct back pt-len))
+         (_w (secret-slot-wipe! h)))
+    out))
 
 ;; Hash the fixed buffer n times with the SHA-NI `sha256` builtin, returning the last digest.
 (def- sha256-loop ((i i64) (n i64) (buf str) (last str)) -> str
@@ -167,9 +164,9 @@
   (let ((pt (gen 16384 131 17))
         (aad (gen 16 37 3)))
     (cond
-      ((equal w "aes128gcm_16k") (aes-loop 0 n (gen 16 37 1) (gen 12 37 2) aad pt ""))
-      ((equal w "aes256gcm_16k") (aes256-loop 0 n (gen 32 37 13) (gen 12 37 14) aad pt ""))
-      ((equal w "chacha20poly1305_16k") (chacha-loop 0 n (gen 32 37 4) (gen 12 37 5) aad pt ""))
+      ((equal w "aes128gcm_16k") (run-aead-chain 1 n (gen 16 37 1) (gen 12 37 2) aad pt))
+      ((equal w "aes256gcm_16k") (run-aead-chain 2 n (gen 32 37 13) (gen 12 37 14) aad pt))
+      ((equal w "chacha20poly1305_16k") (run-aead-chain 3 n (gen 32 37 4) (gen 12 37 5) aad pt))
       ((equal w "sha256_64k") (sha256-loop 0 n (gen 65536 131 17) ""))
       ((equal w "sha512_64k") (sha512-loop 0 n (gen 65536 131 17) ""))
       (t (sha3-loop 0 n pt "")))))

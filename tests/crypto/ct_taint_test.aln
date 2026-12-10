@@ -615,14 +615,23 @@
        "           (print (aes/aes128-ct-block key key)) (print (x4-probe key)) (print (f4-probe key))\n"
        "           (print (x4-len-probe key)) (print (pqmul-probe key)) (print (pqmul-spec-probe key)) 0)))\n"))
 
+;; P-256 digits probe reaching vm-load-digits/odd-digit/limb-at (kept compiled after comb switched to VM op 16).
+(def- p256-digits-probe () -> str
+  (cat "  (def p256-digits-probe ((k32 str)) -> i64\n"
+       "    (bind ((k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)) (comb-odd k32)\n"
+       "      (at (vm-load-digits (i64-vec-make 352 0) 0 k0 k1 k2 k3 k4) 220)))\n"))
+
 ;; P-256 audit fixture: x509_crypto with its import closure (including crypto_p256) and a driver reaching
 ;; the CT field/scalar code.
 (def- x509-fixture ((repo str)) -> str (!fs-ro)
   (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
-                          "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"
-                          "lib/crypto_p256.aln" "lib/x509_crypto.aln"))
-       "(import x509_crypto :as xc)\n"
-       "(def xa-cli-main () !io (progn (print (xc/p256-public-key \"01234567890123456789012345678901\")) 0))\n"))
+                          "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"))
+       (inject (read-file (cat repo "/lib/crypto_p256.aln")) "p256-digits-probe" (p256-digits-probe)) "\n"
+       (bundle repo (list "lib/x509_crypto.aln"))
+       "(import crypto_p256 :as p256)\n(import x509_crypto :as xc)\n"
+       "(def xa-cli-main () !io\n"
+       "  (let ((k \"01234567890123456789012345678901\"))\n"
+       "    (progn (print (xc/p256-public-key k)) (print (xc/p256-sign k \"msg\")) (print (p256/p256-digits-probe k)) 0)))\n"))
 
 ;; ML-KEM / ML-DSA / SHA-3 / AES hot functions that must PASS both levels on both targets.
 (def- pq-pass-specs () -> (list str)
@@ -661,7 +670,7 @@
         "crypto_p256/fe-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "crypto_p256/fe-sqr:0x,1x,2x,3x,4x"
         "crypto_p256/fe-add:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "crypto_p256/fe-sub:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
         "crypto_p256/fe-inv:0x,1x,2x,3x,4x" "crypto_p256/sn-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x"
-        "crypto_p256/sn-inv-std:0x,1x,2x,3x,4x" "crypto_p256/comb-mul-vm:0s"))
+        "crypto_p256/sn-inv-std:0x,1x,2x,3x,4x" "crypto_p256/comb-mul-vm:0s" "crypto_p256/combx-mul-vm:0s"))
 
 ;; Classical and post-quantum audit fixture: the crypto / crypto_hpke / crypto_mldsa stacks with test-only probes
 ;; injected into module scope (so private kernels stay compiled and reachable on every target) and a driver.
@@ -751,7 +760,7 @@
 ;; Mutation fixture: renamed copies of audited library modules, each with one deliberate leak introduced into an
 ;; audited function, plus a driver reaching them.
 (def- mut-fixture ((repo str)) -> str (!fs-ro)
-  (let ((p256 (read-file (cat repo "/lib/crypto_p256.aln")))
+  (let ((p256 (inject (read-file (cat repo "/lib/crypto_p256.aln")) "p256-digits-probe" (p256-digits-probe)))
         (aes (read-file (cat repo "/lib/crypto_aes_ct.aln")))
         (dsa (read-file (cat repo "/lib/crypto_mldsa_ntt.aln"))))
     (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
@@ -775,7 +784,7 @@
          "(def- mut-dec ((r i64)) -> i64 (bind ((h i64) (l i64)) (mn/decompose-ct r 261888) (fxxor h l)))\n"
          "(def xa-cli-main () !io\n"
          "  (let ((k \"01234567890123456789012345678901\"))\n"
-         "    (progn (print (m1/p256-public-key k)) (print (m2/p256-public-key k)) (print (ma/aes128-ct-block (sub k 0 16) k))\n"
+         "    (progn (print (m1/p256-public-key k)) (print (m1/p256-digits-probe k)) (print (m2/p256-public-key k)) (print (m2/p256-digits-probe k)) (print (ma/aes128-ct-block (sub k 0 16) k))\n"
          "           (print (mut-dec 12345)) 0)))\n")))
 
 ;; Replace the first occurrence of anchor in src with new (the mutation fixture fails loudly when an anchor moved).

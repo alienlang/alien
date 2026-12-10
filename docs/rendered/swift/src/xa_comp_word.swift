@@ -84,6 +84,10 @@ func xaWordBuiltinInfo(_ name: Any?) -> Any? {
         return [5, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"]
     } else if name == "secret-slot-aead-open" {
         return [5, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"]
+    } else if name == "secret-slot-aead-seal-into" {
+        return [7, "rt_b_secret_slot_aead_seal_into", "rt_clo_secret_slot_aead_seal_into"]
+    } else if name == "secret-slot-aead-open-into" {
+        return [7, "rt_b_secret_slot_aead_open_into", "rt_clo_secret_slot_aead_open_into"]
     } else if name == "secret-slot-hmac-into" {
         return [3, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"]
     } else if name == "secret-slot-hkdf-expand" {
@@ -310,6 +314,10 @@ func xaWordRetType(_ hn: Any?, _ argc: Any?) -> Any? {
         return 1
     } else if (argc == 5 && hn == "secret-slot-aead-seal") {
         return "str"
+    } else if (argc == 7 && hn == "secret-slot-aead-seal-into") {
+        return "u8-vec"
+    } else if (argc == 7 && hn == "secret-slot-aead-open-into") {
+        return "opt:u8-vec"
     } else if (argc == 3 && hn == "secret-slot-hmac-into") {
         return 1
     } else if (argc == 4 && hn == "secret-slot-hkdf-expand") {
@@ -388,6 +396,14 @@ func xaWordArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
             return 1
         } else {
             return "str"
+        }
+    } else if (argc == 7 && xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into") != nil) {
+        if (idx == 0 || idx == 5) {
+            return "u8-vec"
+        } else if (idx == 3 || idx == 4) {
+            return "str"
+        } else {
+            return 1
         }
     } else if (argc == 3 && xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12") != nil) {
         if idx < 2 {
@@ -573,7 +589,9 @@ func xaWordRtKind(_ rtn: Any?) -> Any? {
         "rt_b_u8_vec_copy",
         "rt_fbip_u8_vec_copy",
         "rt_b_u8_vec_fill",
-        "rt_fbip_u8_vec_fill"
+        "rt_fbip_u8_vec_fill",
+        "rt_b_secret_slot_aead_seal_into",
+        "rt_fbip_secret_slot_aead_seal_into"
     ) != nil {
         return "u8-vec"
     } else if xaWordStrbufRtP(rtn) != nil {
@@ -669,7 +687,8 @@ func xaWordRtArity2P(_ rtn: Any?) -> Any? {
             "rt_b_secret_slot_ct_eq"
         ) != nil ||
         rtn == "rt_keccak4x_hw" ||
-        rtn == "rt_keccak1x_hw")
+        rtn == "rt_keccak1x_hw" ||
+        rtn == "rt_keccak1x_avx512")
 }
 
 /// Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
@@ -755,7 +774,8 @@ func xaWordRtArity5P(_ rtn: Any?) -> Any? {
         "rt_b_secret_slot_aead_open",
         "rt_b_u8_vec_copy",
         "rt_fbip_u8_vec_copy",
-        "rt_b_u8_vec_eq_range"
+        "rt_b_u8_vec_eq_range",
+        "rt_keccak1x_absorb_avx512"
     )
 }
 

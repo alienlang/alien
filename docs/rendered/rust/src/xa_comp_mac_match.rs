@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2497,6 +2497,23 @@ pub fn xa_mac_rw_clauses(cls: Val, kstk: Val, stbl: Val, gid: Val) -> Val {
 
 /// Validates a typed `let`/`let*` binder `((x T) init)` and returns `(unique-base . raw-type)` so macro
 /// expansion preserves the declared type for `xa-gtyp-*` checking.
+/// Strips a leading `!` from a unique container type symbol or parameterized form (for `(? !T)` binders).
+// local
+fn xa_strip_uniq_type(typ: Val) -> Val {
+    if symbolp(typ) {
+        string_to_symbol((&typ.to_string()[1..typ.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (pairp(typ) && symbolp(head(typ))) {
+        cons(
+            string_to_symbol((&head(typ).to_string()[1..head(typ).to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+            tail(typ)
+        )
+    } else {
+        typ
+    }
+}
+
+/// Validates a typed `let`/`let*` binder `((x T) init)` and returns `(cons utyp stripped-type)` (`utyp` is the
+/// base container name for `!T` and `(? !T)`, else nil).
 pub fn xa_mac_rw_bnd_type_in(b: Val, stbl: Val) -> Val {
     if (pairp(b) && pairp(head(b))) {
         let lhs = head(b);
@@ -2517,10 +2534,28 @@ pub fn xa_mac_rw_bnd_type_in(b: Val, stbl: Val) -> Val {
                     }
                 }
             };
-            let _chk = xa_norm_type_val_in(rawt, stbl, None, fntp, true);
+            let opt_u = if pairp(rawt) {
+                if symbolp(head(rawt)) {
+                    if (head(rawt).to_string() == "?") {
+                        if pairp(tail(rawt)) {
+                            (if tail(tail(rawt)).is_none() { xa_type_is_unique_p(nth(1, rawt)) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let chk_t = (if al_truthy(&(opt_u)) { vec![sym("?"), xa_strip_uniq_type(nth(1, rawt))] } else { rawt });
+            let _chk = xa_norm_type_val_in(chk_t, stbl, None, fntp, true);
             let _bchk = xa_bor_chk_not_here(rawt);
-            let utyp = (if al_truthy(&(xa_type_is_unique_p(rawt))) { xa_type_unique_base(rawt) } else { None });
-            cons(utyp, rawt)
+            let utyp = (if al_truthy(&(opt_u)) { xa_type_unique_base(nth(1, rawt)) } else { (if al_truthy(&(xa_type_is_unique_p(rawt))) { xa_type_unique_base(rawt) } else { None }) });
+            cons(utyp, chk_t)
         }
     } else {
         None

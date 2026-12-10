@@ -142,6 +142,10 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{5, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"}
 	} else if alEqual(name, "secret-slot-aead-open") {
 		return []any{5, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"}
+	} else if alEqual(name, "secret-slot-aead-seal-into") {
+		return []any{7, "rt_b_secret_slot_aead_seal_into", "rt_clo_secret_slot_aead_seal_into"}
+	} else if alEqual(name, "secret-slot-aead-open-into") {
+		return []any{7, "rt_b_secret_slot_aead_open_into", "rt_clo_secret_slot_aead_open_into"}
 	} else if alEqual(name, "secret-slot-hmac-into") {
 		return []any{3, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"}
 	} else if alEqual(name, "secret-slot-hkdf-expand") {
@@ -368,6 +372,10 @@ func xaWordRetType(hn any, argc any) any {
 		return 1
 	} else if (alEqual(argc, 5) && alEqual(hn, "secret-slot-aead-seal")) {
 		return "str"
+	} else if (alEqual(argc, 7) && alEqual(hn, "secret-slot-aead-seal-into")) {
+		return "u8-vec"
+	} else if (alEqual(argc, 7) && alEqual(hn, "secret-slot-aead-open-into")) {
+		return "opt:u8-vec"
 	} else if (alEqual(argc, 3) && alEqual(hn, "secret-slot-hmac-into")) {
 		return 1
 	} else if (alEqual(argc, 4) && alEqual(hn, "secret-slot-hkdf-expand")) {
@@ -448,6 +456,15 @@ func xaWordArgType(hn any, argc any, idx any) any {
 			return 1
 		} else {
 			return "str"
+		}
+	} else if (alEqual(argc, 7) &&
+		alTruthy(xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into"))) {
+		if (alEqual(idx, 0) || alEqual(idx, 5)) {
+			return "u8-vec"
+		} else if (alEqual(idx, 3) || alEqual(idx, 4)) {
+			return "str"
+		} else {
+			return 1
 		}
 	} else if (alEqual(argc, 3) && alTruthy(xaStrIn(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12"))) {
 		if (idx < 2) {
@@ -634,6 +651,8 @@ func xaWordRtKind(rtn any) any {
 		"rt_fbip_u8_vec_copy",
 		"rt_b_u8_vec_fill",
 		"rt_fbip_u8_vec_fill",
+		"rt_b_secret_slot_aead_seal_into",
+		"rt_fbip_secret_slot_aead_seal_into",
 	)) {
 		return "u8-vec"
 	} else if alTruthy(xaWordStrbufRtP(rtn)) {
@@ -762,7 +781,9 @@ func xaWordRtArity2P(rtn any) any {
 											"rt_b_secret_slot_ct_eq",
 										),
 										func() any {
-											return (alEqual(rtn, "rt_keccak4x_hw") || alEqual(rtn, "rt_keccak1x_hw"))
+											return (alEqual(rtn, "rt_keccak4x_hw") ||
+												alEqual(rtn, "rt_keccak1x_hw") ||
+												alEqual(rtn, "rt_keccak1x_avx512"))
 										},
 									)
 								},
@@ -871,6 +892,7 @@ func xaWordRtArity5P(rtn any) any {
 		"rt_b_u8_vec_copy",
 		"rt_fbip_u8_vec_copy",
 		"rt_b_u8_vec_eq_range",
+		"rt_keccak1x_absorb_avx512",
 	)
 }
 

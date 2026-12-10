@@ -844,6 +844,9 @@ function xaAirLRoUpdIdx(bn, argc) {
     return 0n;
   } else if (((argc === 5n) && al_equal(bn, "u8-vec-copy"))) {
     return 0n;
+  } else if (((argc === 7n) &&
+    (al_equal(bn, "secret-slot-aead-seal-into") || al_equal(bn, "secret-slot-aead-open-into")))) {
+    return 0n;
   } else if (((argc === 7n) && al_equal(bn, "f32-vec-dot-rows"))) {
     return 6n;
   } else if (((argc === 6n) && (al_equal(bn, "u8-vec-hamming-rows") || al_equal(bn, "u8-vec-adc-rows")))) {
@@ -870,7 +873,10 @@ function xaAirLRoUpdIdx(bn, argc) {
 function xaAirLRoUpdBase(bn) {
   if (al_equal(bn, "f32-vec-rng-select")) {
     return "i32-vec";
-  } else if ((al_equal(bn, "u8-vec-blit-2d") || al_equal(bn, "u8-vec-copy"))) {
+  } else if ((al_equal(bn, "u8-vec-blit-2d") ||
+    al_equal(bn, "u8-vec-copy") ||
+    al_equal(bn, "secret-slot-aead-seal-into") ||
+    al_equal(bn, "secret-slot-aead-open-into"))) {
     return "u8-vec";
   } else if ((al_equal(bn, "i64-vec-ntt") || al_equal(bn, "i64-vec-pqmul") || al_equal(bn, "i64-vec-ecc"))) {
     return "i64-vec";

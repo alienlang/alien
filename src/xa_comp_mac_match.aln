@@ -1702,6 +1702,16 @@
 
 ;; Validates a typed `let`/`let*` binder `((x T) init)` and returns `(unique-base . raw-type)` so macro
 ;; expansion preserves the declared type for `xa-gtyp-*` checking.
+;; Strips a leading `!` from a unique container type symbol or parameterized form (for `(? !T)` binders).
+(def- xa-strip-uniq-type (typ)
+  (cond
+    ((symbolp typ) (sym (sub (str typ) 1 (len (str typ)))))
+    ((and (pairp typ) (symbolp (car typ)))
+     (cons (sym (sub (str (car typ)) 1 (len (str (car typ))))) (cdr typ)))
+    (t typ)))
+
+;; Validates a typed `let`/`let*` binder `((x T) init)` and returns `(cons utyp stripped-type)` (`utyp` is the
+;; base container name for `!T` and `(? !T)`, else nil).
 (def xa-mac-rw-bnd-type-in (b stbl)
   (if (and (pairp b) (pairp (car b)))
     (let ((lhs (car b)))
@@ -1712,10 +1722,16 @@
         (let* ((rawt (nth 1 lhs))
                (_vchk (xa-chk-not-values-type rawt))
                (fntp (if (null stbl) nil (let ((h (xa-avl-get "__fn_tparams" stbl))) (if (null h) nil (cdr h)))))
-               (_chk (xa-norm-type-val-in rawt stbl nil fntp t))
+               (opt-u (and (pairp rawt) (symbolp (car rawt)) (equal (str (car rawt)) "?")
+                           (pairp (cdr rawt)) (null (cdr (cdr rawt))) (xa-type-is-unique-p (nth 1 rawt))))
+               (chk-t (if opt-u (list '? (xa-strip-uniq-type (nth 1 rawt))) rawt))
+               (_chk (xa-norm-type-val-in chk-t stbl nil fntp t))
                (_bchk (xa-bor-chk-not-here rawt))
-               (utyp (if (xa-type-is-unique-p rawt) (xa-type-unique-base rawt) nil)))
-          (cons utyp rawt))))
+               (utyp (cond
+                       (opt-u (xa-type-unique-base (nth 1 rawt)))
+                       ((xa-type-is-unique-p rawt) (xa-type-unique-base rawt))
+                       (t nil))))
+          (cons utyp chk-t))))
     nil))
 
 ;; Validates a typed `let`/`let*` binder `((x T) init)` and returns the base container name when `T` is `!T`.
