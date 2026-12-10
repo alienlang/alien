@@ -144,7 +144,7 @@
          (rbadu (dfs/os-fs-desktop-mount-image raw-img 10 nonce2 "0123456789abcdef" nil nil))
          (ok (chk (res/err-p rbadu) "mismatched expected_uuid rejected" ok))
          ;; Media-level FS-ROW-REPAIR (block 1 torn slot above sb_seq=1 -> Step-C repair):
-         (sm0 (make-simmedia raw-img (map) nil nil (map) nil "" -1 0 0 0 0 nil 1 ""))
+         (sm0 (os-fs-sim-media-from-bytes raw-img))
          (sm-rep (os-fs-sim-mark-maybe-torn sm0 (fx+ 4096 112) (fx+ 4096 224)))
          (rm-rep (dfs/os-fs-desktop-mount-media sm-rep 10 nonce2 uuid0 nil nil))
          (ok (chk (and (res/ok-p rm-rep) (equal (dfs/desktopfsstate-mount-phase (res/ok-val rm-rep)) "mounted_pending_persist")
@@ -265,7 +265,7 @@
   (let* ((be (os-fs-make-ram-backend 4096 16 524288))
          (doms (put (put (map) 1 (acc/make-domainstate 1 "kernel" 1 nil 0 0 63 0)) 9 (acc/make-domainstate 9 "rx-journal" 1 nil 0 0 63 0))))
     (if (fx> (len prev) 0)
-      (let* ((sm (make-simmedia prev (map) nil nil (map) nil "" -1 0 0 0 0 nil 1 ""))
+      (let* ((sm (os-fs-sim-media-from-bytes prev))
              (st (res/ok-val (os-fs-mount be sm (FS-TIER-T1) nil 0 "jboot-inc" doms nil nil nil 0)))
              (sid (car (map-keys (fsstore-spaces st))))
              (rm (res/ok-val (os-fs-mint-root-cap st sid))))
