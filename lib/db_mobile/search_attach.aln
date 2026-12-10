@@ -1338,40 +1338,8 @@
            (bind (ok2 total-dc) (sum-del-all-blocks-zeroalloc v 0 (searchsegview-block-count v) del-m 0)
              (and ok2 (fx= total-dc adj-sum))))))))
 
-  ;; Verify every term in block b of v has bitmap-deleted count == adj-m[tm] (0 if absent; tail-rec).
-  (def- check-del-blk-entries ((v SearchSegView) (dr SearchDelRec) (pos i64) (end i64) (j i64) (ecnt i64)
-                               (base-ord i64) (prev str) (adj-m (map str i64)) (seen i64)) -> (values bool i64)
-    (if (fx>= j ecnt)
-      (values t seen)
-      (let ((raw (searchsegview-raw v)) (nf (searchsegview-nfields v)))
-        (bind (ok tm ti nxt) (decode-blk-entry raw (searchsegview-crc v) pos end j (fx+ base-ord j) prev)
-          (if (or (not ok) (not (terminfo-bounds-ok-p v ti)))
-            (values nil seen)
-            (let* ((start (fx+ (searchsegview-postings-off v) (terminfo-post-off ti)))
-                   (pend (fx+ start (terminfo-post-len ti)))
-                   (exact (count-del-in-raw-postings raw start pend 0 (terminfo-df ti) nf dr nil 0 0))
-                   (has-a (has adj-m tm))
-                   (exp-a (if has-a (get adj-m tm) 0)))
-              (if (not (fx= exact exp-a))
-                (values nil seen)
-                (check-del-blk-entries v dr nxt end (fx+ j 1) ecnt base-ord tm adj-m
-                                       (if has-a (fx+ seen 1) seen)))))))))
-
-  ;; Verify all blocks b..nb-1 of v against dr's bitmap & term-del-adj (zero omitted/wrong/phantom adjs).
-  (def- check-del-all-blocks ((v SearchSegView) (dr SearchDelRec) (b i64) (nb i64) (adj-m (map str i64))
-                              (seen i64)) -> bool
-    (if (fx>= b nb)
-      (fx= seen (len (map-keys adj-m)))
-      (bind (bok bpos ecnt) (blk-scan-span v b)
-        (if (not bok)
-          nil
-          (bind (ok seen1)
-                (check-del-blk-entries v dr bpos (searchsegview-block-index-off v) 0 ecnt
-                                       (fx* b (ADMF-BLOCK-SIZE)) "" adj-m seen)
-            (if (not ok) nil (check-del-all-blocks v dr (fx+ b 1) nb adj-m seen1)))))))
-
   ;; Attach a verified ADMD deletion record to a zero-copy SearchSegView, verifying tid, def-version, seg-id,
-  ;; doc-count, and exact bitmap-vs-postings completeness across every term in v (O(1) when 0 dels).
+  ;; doc-count, and exact bitmap-vs-postings completeness using the R15-1 zero-alloc checker (O(1) when 0 dels).
   (def search-seg-attach-del ((v SearchSegView) (dr SearchDelRec)) -> (res/Result SearchSegAttached SearchSegErr)
     (let ((adj-m (searchdelrec-term-del-adj dr)) (dcnt (searchdelrec-deleted-count dr)))
       (if (or (not (fx= (searchsegview-tid v) (searchdelrec-tid dr)))
@@ -1380,7 +1348,8 @@
               (not (fx= (searchsegview-doc-count v) (searchdelrec-doc-count dr)))
               (if (fx= dcnt 0)
                 (not (fx= (len (map-keys adj-m)) 0))
-                (not (check-del-all-blocks v dr 0 (searchsegview-block-count v) adj-m 0))))
+                (let ((del-m (mseg-del-loop dr 0 (searchdelrec-doc-count dr) (map))))
+                  (not (search-seg-view-check-del-complete v del-m adj-m dcnt (map-keys adj-m))))))
         (res/Err (SsegBadDel))
         (res/Ok (make-searchsegattached v dr)))))
 
@@ -1559,11 +1528,42 @@
     (let ((ords (search-seg-view-pref12-postings (searchsegattached-view att) pref)))
       (if (null ords) nil (mseg-take-k-ords att ov-del ords k nil))))
 
-  ;; Collect up to k live ascending PKs for exact term tm from SegMapped.
+  ;; Stream at most k live ascending PKs directly from a posting list without materializing all df ordinals (tail-rec).
+  (def- scan-posting-take-k ((att SearchSegAttached) (ov-del (map i64 bool)) (raw ext-bytes) (pos i64) (end i64)
+                             (i i64) (df i64) (nd i64) (nf i64) (max-mask i64) (has-prev bool) (prev i64)
+                             (k i64) (acc (list i64))) -> (list i64)
+    (if (or (fx>= i df) (fx<= k 0))
+      (reverse acc)
+      (bind (d p1 ok1) (read-uvarint raw pos end)
+        (if (not ok1)
+          (reverse acc)
+          (let ((ord (if has-prev (fx+ (fx+ prev 1) d) d)))
+            (if (or (fx< ord 0) (fx>= ord nd))
+              (reverse acc)
+              (bind (fm p2 ok2) (read-uvarint raw p1 end)
+                (if (or (not ok2) (fx< fm 1) (fx> fm max-mask))
+                  (reverse acc)
+                  (bind (ok3 p3) (skip-posting-tfs raw p2 end fm 0 nf)
+                    (cond
+                      ((not ok3) (reverse acc))
+                      ((mseg-is-deleted-p att ov-del ord)
+                       (scan-posting-take-k att ov-del raw p3 end (fx+ i 1) df nd nf max-mask t ord k acc))
+                      (t
+                       (scan-posting-take-k att ov-del raw p3 end (fx+ i 1) df nd nf max-mask t ord (fx- k 1)
+                                            (cons (search-seg-view-doc-pk (searchsegattached-view att) ord)
+                                                  acc)))))))))))))
+
+  ;; Collect up to k live ascending PKs for exact term tm from SegMapped (stops early after k live matches).
   (def mseg-take-k-exact ((att SearchSegAttached) (ov-del (map i64 bool)) (tm str) (k i64)) -> (list i64)
     (let* ((v (searchsegattached-view att))
            (ti (search-seg-view-find-term-inplace v tm)))
-      (if (null ti) nil (mseg-take-k-ords att ov-del (search-seg-view-posting-ords v ti) k nil))))
+      (if (or (null ti) (fx<= k 0) (not (terminfo-bounds-ok-p v ti)))
+        nil
+        (let* ((nf (searchsegview-nfields v))
+               (start (fx+ (searchsegview-postings-off v) (terminfo-post-off ti)))
+               (end (fx+ start (terminfo-post-len ti))))
+          (scan-posting-take-k att ov-del (searchsegview-raw v) start end 0 (terminfo-df ti)
+                               (searchsegview-doc-count v) nf (fx- (fxshl 1 nf) 1) nil 0 k nil)))))
 
   ;; Collect up to k live ascending PKs for >=3-cp prefix pref from SegMapped.
   (def mseg-take-k-prefix ((att SearchSegAttached) (ov-del (map i64 bool)) (pref str) (k i64)) -> (list i64)
@@ -1600,22 +1600,35 @@
           (ks (map-keys ov-adj)))
       (if (null ks) base (merge-adj-loop ks ov-adj base))))
 
-  ;; Record term tm's live postings into ord-tfs map (100% tail-recursive).
-  (def- mseg-tfs-ords-loop ((att SearchSegAttached) (ov-del (map i64 bool)) (ti TermInfo) (tm str)
-                            (ords (list i64)) (ord-tfs (map i64 (map str (vec i64)))))
-      -> (map i64 (map str (vec i64)))
-    (if (null ords)
+  ;; Single-pass O(df) forward scan of term tm's posting stream into ord-tfs (zero quadratic rescan; tail-rec).
+  (def- scan-posting-tfs-into ((att SearchSegAttached) (ov-del (map i64 bool)) (raw ext-bytes) (pos i64) (end i64)
+                                (i i64) (df i64) (nd i64) (nf i64) (max-mask i64) (has-prev bool) (prev i64)
+                                (tm str) (ord-tfs (map i64 (map str (vec i64))))) -> (map i64 (map str (vec i64)))
+    (if (fx>= i df)
       ord-tfs
-      (let ((ord (car ords)))
-        (if (mseg-is-deleted-p att ov-del ord)
-          (mseg-tfs-ords-loop att ov-del ti tm (cdr ords) ord-tfs)
-          (let ((tfs (search-seg-view-posting-tfs (searchsegattached-view att) ti ord)))
-            (if (null tfs)
-              (mseg-tfs-ords-loop att ov-del ti tm (cdr ords) ord-tfs)
-              (let ((cur (if (has ord-tfs ord) (get ord-tfs ord) (map))))
-                (mseg-tfs-ords-loop att ov-del ti tm (cdr ords) (put ord-tfs ord (put cur tm tfs))))))))))
+      (bind (d p1 ok1) (read-uvarint raw pos end)
+        (if (not ok1)
+          ord-tfs
+          (let ((ord (if has-prev (fx+ (fx+ prev 1) d) d)))
+            (if (or (fx< ord 0) (fx>= ord nd))
+              ord-tfs
+              (bind (fm p2 ok2) (read-uvarint raw p1 end)
+                (cond
+                  ((or (not ok2) (fx< fm 1) (fx> fm max-mask)) ord-tfs)
+                  ((mseg-is-deleted-p att ov-del ord)
+                   (bind (ok3 p3) (skip-posting-tfs raw p2 end fm 0 nf)
+                     (if (not ok3)
+                       ord-tfs
+                       (scan-posting-tfs-into att ov-del raw p3 end (fx+ i 1) df nd nf max-mask t ord tm ord-tfs))))
+                  (t
+                   (bind (ok3 tfs p3) (read-posting-tfs-vec raw p2 end fm 0 nf (vec-make nf 0))
+                     (if (not ok3)
+                       ord-tfs
+                       (let ((cur (if (has ord-tfs ord) (get ord-tfs ord) (map))))
+                         (scan-posting-tfs-into att ov-del raw p3 end (fx+ i 1) df nd nf max-mask t ord tm
+                                                (put ord-tfs ord (put cur tm tfs)))))))))))))))
 
-  ;; Collect per-ordinal term TF maps across terms [ti..nt) of a SegMapped entry (100% tail-recursive).
+  ;; Collect per-ordinal term TF maps across terms [ti..nt) of a SegMapped entry in O(total postings) (tail-rec).
   (def- mseg-tfs-loop ((att SearchSegAttached) (ov-del (map i64 bool)) (ti i64) (nt i64)
                        (ord-tfs (map i64 (map str (vec i64))))) -> (map i64 (map str (vec i64)))
     (if (fx>= ti nt)
@@ -1624,9 +1637,16 @@
              (pr (search-seg-view-term-at v ti)))
         (if (null pr)
           ord-tfs
-          (mseg-tfs-loop att ov-del (fx+ ti 1) nt
-                         (mseg-tfs-ords-loop att ov-del (cdr pr) (car pr)
-                                             (search-seg-view-posting-ords v (cdr pr)) ord-tfs))))))
+          (let ((info (cdr pr)))
+            (if (not (terminfo-bounds-ok-p v info))
+              ord-tfs
+              (let* ((nf (searchsegview-nfields v))
+                     (start (fx+ (searchsegview-postings-off v) (terminfo-post-off info)))
+                     (end (fx+ start (terminfo-post-len info))))
+                (mseg-tfs-loop att ov-del (fx+ ti 1) nt
+                               (scan-posting-tfs-into att ov-del (searchsegview-raw v) start end 0
+                                                      (terminfo-df info) (searchsegview-doc-count v) nf
+                                                      (fx- (fxshl 1 nf) 1) nil 0 (car pr) ord-tfs)))))))))
 
   ;; Collect per-ordinal term TF maps for all live docs of a SegMapped entry (for merge/compaction).
   (def mseg-collect-all-tfs ((att SearchSegAttached) (ov-del (map i64 bool))

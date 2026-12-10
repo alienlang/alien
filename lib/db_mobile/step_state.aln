@@ -7,9 +7,10 @@
     PHASE-READY PHASE-POISONED PHASE-OPEN-FINISHING DEFAULT-MAX-SKEW-MS
     StagedWriteInfo make-stagedwriteinfo stagedwriteinfo-tids stagedwriteinfo-ops
     stagedwriteinfo-drop-pks stagedwriteinfo-sync-rep
-    R2ExtState make-r2extstate r2-ext-empty r2extstate-loaded-mapped r2extstate-chunk-bufs
+    R2ExtState make-r2extstate r2-ext-empty r2extstate-loaded-mapped
+    r2extstate-chunk-name r2extstate-chunk-parts r2extstate-chunk-bytes
     r2extstate-open-search-defs r2extstate-ckpt-active r2extstate-ckpt-out-segs
-    r2extstate-ckpt-attached-ext r2extstate-ckpt-attached-mapped
+    r2extstate-ckpt-attached-ext r2extstate-ckpt-attached-mapped r2extstate-ckpt-rebased-snap
     CoreState make-corestate corestate-profile corestate-handle-id corestate-phase corestate-eng
     corestate-live corestate-sync-rep corestate-staged-sync-rep corestate-sync-mgr
     corestate-pending-group-lsn corestate-pending-flush-lsn corestate-sel-slot corestate-sel-manifest
@@ -65,19 +66,22 @@
     (group-id i64)
     (is-group bool))
 
-  ;; R2 extension state: host-mapped segment flags, chunked load buffers, pre-replay SearchDefs, and active checkpoint.
+  ;; R2 extension state: host-mapped flags, single in-flight chunked load parts, pre-replay SearchDefs, and active ckpt.
   (struct R2ExtState
     (loaded-mapped (map str bool))
-    (chunk-bufs (map str str))
+    (chunk-name str)
+    (chunk-parts (list str))
+    (chunk-bytes i64)
     (open-search-defs (list pr/Mv))
     (ckpt-active bool)
     (ckpt-out-segs (map str str))
     (ckpt-attached-ext (map str ext-bytes))
-    (ckpt-attached-mapped (map str bool)))
+    (ckpt-attached-mapped (map str bool))
+    (ckpt-rebased-snap (? en/DbSnap)))
 
   ;; Empty R2 extension state.
   (def r2-ext-empty () -> R2ExtState
-    (make-r2extstate (map) (map) nil nil (map) (map) (map)))
+    (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil))
 
   ;; Complete pure state held behind one database handle (polymorphic over sync replica r and sync manager m).
   (struct (CoreState r m)
