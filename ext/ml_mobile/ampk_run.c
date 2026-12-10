@@ -341,7 +341,7 @@ int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, 
     return AMPK_OK;
 }
 
-/* Cache role buffer pointers and STEP program slice from validated PLAN and MEMPLAN. */
+/* Cache role buffer pointers and STEP/AUDIO_ENCODE/VAD_STEP program slices from validated PLAN and MEMPLAN. */
 int ampk_init_roles(ampk_model *m, ampk_err *e) {
     AMPK_MEMSET(m->role_ptr, 0, sizeof(m->role_ptr));
     AMPK_MEMSET(m->role_size, 0, sizeof(m->role_size));
@@ -362,20 +362,105 @@ int ampk_init_roles(ampk_model *m, ampk_err *e) {
     const uint8_t *pgs = m->plan_sec + AMPK_PLAN_HEADER;
     m->step_first_op = 0u;
     m->step_op_count = 0u;
+    m->audio_first_op = 0u;
+    m->audio_op_count = 0u;
+    m->vad_first_op = 0u;
+    m->vad_op_count = 0u;
+    m->enc_state = AMPK_ENC_NONE;
     for (uint32_t i = 0; i < np; i++) {
-        if (ampk_le32(pgs + 16ull * i + AMPK_PG_KIND) == AMPK_PROG_STEP) {
-            m->step_first_op = ampk_le32(pgs + 16ull * i + AMPK_PG_FIRST);
-            m->step_op_count = ampk_le32(pgs + 16ull * i + AMPK_PG_COUNT);
-            break;
-        }
+        uint32_t pk = ampk_le32(pgs + 16ull * i + AMPK_PG_KIND);
+        uint32_t pf = ampk_le32(pgs + 16ull * i + AMPK_PG_FIRST);
+        uint32_t pc = ampk_le32(pgs + 16ull * i + AMPK_PG_COUNT);
+        if (pk == AMPK_PROG_STEP) { m->step_first_op = pf; m->step_op_count = pc; }
+        else if (pk == AMPK_PROG_AUDIO_ENCODE) { m->audio_first_op = pf; m->audio_op_count = pc; }
+        else if (pk == AMPK_PROG_VAD_STEP) { m->vad_first_op = pf; m->vad_op_count = pc; }
     }
-    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_TEXT && m->step_op_count == 0u) {
-        return ampk_set_err(e, AMPK_ERR_FORMAT, "text model lacks STEP program");
+    uint32_t kind = ampk_meta32(&m->pi, AMPK_M_MODEL_KIND);
+    if ((kind == AMPK_KIND_TEXT || kind == AMPK_KIND_WHISPER) && m->step_op_count == 0u) {
+        return ampk_set_err(e, AMPK_ERR_FORMAT, "model lacks STEP program");
+    }
+    if (kind == AMPK_KIND_WHISPER && m->audio_op_count == 0u) {
+        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper model lacks AUDIO_ENCODE program");
+    }
+    if (kind == AMPK_KIND_VAD && m->vad_op_count == 0u) {
+        return ampk_set_err(e, AMPK_ERR_FORMAT, "VAD model lacks VAD_STEP program");
     }
     return AMPK_OK;
 }
 
-/* ---- Text state machine (Section 7.2), wrapped in ampk_fenv_call ---- */
+/* Weak fallbacks for text-only builds that do not link ampk_ops_speech.c / ampk_whisper.c.
+ * Builds linking speech/whisper into a static archive define AMPK_SPEECH_STRONG=1 so archive
+ * extraction unconditionally pulls strong definitions from ampk_ops_speech.o / ampk_whisper.o. */
+#if !defined(AMPK_SPEECH_STRONG)
+__attribute__((weak, noinline))
+int ampk_whisper_parse_meta(ampk_model *m, const uint8_t *tail, uint64_t tail_len, ampk_err *e) {
+    (void)m; (void)tail; (void)tail_len;
+    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "Whisper runtime not linked");
+}
+
+__attribute__((weak, noinline))
+uint32_t ampk_whisper_grammar_step(const ampk_whisper_meta *wm, uint32_t st, int32_t tok,
+                                   uint32_t idx, uint32_t *io_hdr_len, int *io_has_nots) {
+    (void)wm; (void)st; (void)tok; (void)idx; (void)io_hdr_len; (void)io_has_nots;
+    return UINT32_MAX;
+}
+
+__attribute__((weak, noinline))
+uint32_t ampk_whisper_grammar_state(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t len,
+                                    uint32_t *out_hdr_len, int *out_has_nots) {
+    (void)wm; (void)hist; (void)len;
+    if (out_hdr_len) *out_hdr_len = 0u;
+    if (out_has_nots) *out_has_nots = 0;
+    return UINT32_MAX;
+}
+
+__attribute__((weak, noinline))
+int ampk_whisper_grammar_accept(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t cur_len,
+                                const int32_t *add, uint32_t n_add) {
+    (void)wm; (void)hist; (void)cur_len; (void)add; (void)n_add;
+    return 0;
+}
+
+__attribute__((weak, noinline))
+int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len) {
+    (void)m; (void)total_len;
+    return AMPK_ERR_UNSUPPORTED;
+}
+
+__attribute__((weak, noinline))
+int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n) {
+    (void)m; (void)v; (void)layer; (void)scale; (void)n;
+    return AMPK_ERR_UNSUPPORTED;
+}
+
+__attribute__((weak, noinline))
+int ampk_exec_audio_encode(ampk_model *m) {
+    (void)m;
+    return AMPK_ERR_UNSUPPORTED;
+}
+
+__attribute__((weak, noinline))
+int ampk_exec_vad_step(ampk_model *m) {
+    (void)m;
+    return AMPK_ERR_UNSUPPORTED;
+}
+#endif
+
+/* ---- Text & Whisper decoder state machine (Section 7.2), wrapped in ampk_fenv_call ---- */
+
+static void reset_decoder_empty(ampk_model *m) {
+    static const uint32_t text_roles[] = {
+        AMPK_ROLE_TOKENS_IN, AMPK_ROLE_LOGITS_OUT, AMPK_ROLE_TOKEN_HISTORY,
+        AMPK_ROLE_SAMPLER_SCRATCH, AMPK_ROLE_TOKENIZER_SCRATCH, AMPK_ROLE_LOGIT_MASK
+    };
+    for (size_t i = 0; i < sizeof(text_roles) / sizeof(text_roles[0]); i++) {
+        uint32_t r = text_roles[i];
+        if (m->role_ptr[r] && m->role_size[r] > 0u) AMPK_MEMSET(m->role_ptr[r], 0, (size_t)m->role_size[r]);
+    }
+    if (m->r3_kv && m->lay.r3_size > 0u) AMPK_MEMSET(m->r3_kv, 0, (size_t)m->lay.r3_size);
+    m->committed_pos = 0u;
+    m->state = AMPK_STATE_EMPTY;
+}
 
 typedef struct {
     ampk_model *m;
@@ -423,7 +508,8 @@ static int prefill_fenv_body(void *p) {
 
 static int check_text_model(const ampk_model *m, ampk_err *e) {
     if (!m) return ampk_set_err(e, AMPK_ERR_ARG, "null model");
-    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_TEXT || m->step_op_count == 0u) {
+    uint32_t kind = ampk_meta32(&m->pi, AMPK_M_MODEL_KIND);
+    if ((kind != AMPK_KIND_TEXT && kind != AMPK_KIND_WHISPER) || m->step_op_count == 0u) {
         return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "model lacks text STEP program");
     }
     return AMPK_OK;
@@ -432,6 +518,10 @@ static int check_text_model(const ampk_model *m, ampk_err *e) {
 int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn iter, const void *ctx, ampk_err *e) {
     int rc = check_text_model(m, e);
     if (rc != AMPK_OK) return rc;
+    int is_whisper = (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER);
+    if (is_whisper && (m->enc_state != AMPK_ENC_VALID || !m->wm.valid)) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "Whisper encoder state not valid");
+    }
     if (m->state == AMPK_STATE_POISONED || !iter || n <= 0 || (uint32_t)n > m->eff_ctx - m->committed_pos) {
         return ampk_set_err(e, AMPK_ERR_ARG, "invalid prefill state or token count");
     }
@@ -440,6 +530,19 @@ int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn iter, const voi
         int32_t t = 0;
         if (!iter(ctx, i, &t) || t < 0 || (uint32_t)t >= vocab) {
             return ampk_set_err(e, AMPK_ERR_ARG, "token id out of vocab range");
+        }
+    }
+    if (is_whisper) {
+        const int32_t *hist = (const int32_t *)(const void *)m->role_ptr[AMPK_ROLE_TOKEN_HISTORY];
+        uint32_t hdr_len = 0u;
+        int has_nots = 0;
+        uint32_t gst = ampk_whisper_grammar_state(&m->wm, hist, m->committed_pos, &hdr_len, &has_nots);
+        if (gst == UINT32_MAX) return ampk_set_err(e, AMPK_ERR_ARG, "invalid Whisper history");
+        for (uint32_t i = 0; i < (uint32_t)n; i++) {
+            int32_t t = 0;
+            if (!iter(ctx, i, &t)) return ampk_set_err(e, AMPK_ERR_ARG, "token iterator failed");
+            gst = ampk_whisper_grammar_step(&m->wm, gst, t, m->committed_pos + i, &hdr_len, &has_nots);
+            if (gst == UINT32_MAX) return ampk_set_err(e, AMPK_ERR_ARG, "token violates Whisper prompt grammar");
         }
     }
     prefill_fenv_ctx pctx = {m, iter, ctx, (uint32_t)n};
@@ -500,8 +603,19 @@ static int sample_fenv_body(void *p) {
 int ampk_sample(ampk_model *m, const ampk_sampling *s, int32_t *out_token, ampk_err *e) {
     int rc = check_text_model(m, e);
     if (rc != AMPK_OK) return rc;
+    int is_whisper = (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER);
+    if (is_whisper && m->enc_state != AMPK_ENC_VALID) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "Whisper encoder state not valid");
+    }
     if (m->state != AMPK_STATE_READY || !s || !out_token) {
         return ampk_set_err(e, AMPK_ERR_ARG, "model not in READY state or null output");
+    }
+    if (is_whisper) {
+        const int32_t *hist = (const int32_t *)(const void *)m->role_ptr[AMPK_ROLE_TOKEN_HISTORY];
+        uint32_t gst = ampk_whisper_grammar_state(&m->wm, hist, m->committed_pos, NULL, NULL);
+        if (gst == UINT32_MAX || gst < AMPK_WPG_HDR_DONE) {
+            return ampk_set_err(e, AMPK_ERR_ARG, "Whisper header incomplete");
+        }
     }
     sample_fenv_ctx ctx = {m, s, out_token, e};
     return ampk_fenv_call(sample_fenv_body, &ctx);
@@ -510,8 +624,19 @@ int ampk_sample(ampk_model *m, const ampk_sampling *s, int32_t *out_token, ampk_
 int ampk_decode(ampk_model *m, const ampk_sampling *s, int32_t *out_token, ampk_err *e) {
     int rc = check_text_model(m, e);
     if (rc != AMPK_OK) return rc;
+    int is_whisper = (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER);
+    if (is_whisper && m->enc_state != AMPK_ENC_VALID) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "Whisper encoder state not valid");
+    }
     if (m->state != AMPK_STATE_READY || !s || !out_token || m->committed_pos >= m->eff_ctx) {
         return ampk_set_err(e, AMPK_ERR_ARG, "invalid decode state or context full");
+    }
+    if (is_whisper) {
+        const int32_t *hist = (const int32_t *)(const void *)m->role_ptr[AMPK_ROLE_TOKEN_HISTORY];
+        uint32_t gst = ampk_whisper_grammar_state(&m->wm, hist, m->committed_pos, NULL, NULL);
+        if (gst == UINT32_MAX || gst < AMPK_WPG_HDR_DONE || gst == AMPK_WPG_AFTER_EOT) {
+            return ampk_set_err(e, AMPK_ERR_ARG, "Whisper header incomplete or already at end of text");
+        }
     }
     int32_t tok = -1;
     rc = ampk_sample(m, s, &tok, e);
@@ -525,22 +650,16 @@ int ampk_decode(ampk_model *m, const ampk_sampling *s, int32_t *out_token, ampk_
 int ampk_reset(ampk_model *m, int32_t keep_pos, ampk_err *e) {
     int rc = check_text_model(m, e);
     if (rc != AMPK_OK) return rc;
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER && m->enc_state != AMPK_ENC_VALID) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "Whisper encoder state not valid");
+    }
     if (keep_pos < 0 || (uint32_t)keep_pos > m->committed_pos) {
         return ampk_set_err(e, AMPK_ERR_ARG, "keep_pos out of range");
     }
-    m->committed_pos = (uint32_t)keep_pos;
     if (keep_pos == 0) {
-        static const uint32_t text_roles[] = {
-            AMPK_ROLE_TOKENS_IN, AMPK_ROLE_LOGITS_OUT, AMPK_ROLE_TOKEN_HISTORY,
-            AMPK_ROLE_SAMPLER_SCRATCH, AMPK_ROLE_TOKENIZER_SCRATCH, AMPK_ROLE_LOGIT_MASK
-        };
-        for (size_t i = 0; i < sizeof(text_roles) / sizeof(text_roles[0]); i++) {
-            uint32_t r = text_roles[i];
-            if (m->role_ptr[r] && m->role_size[r] > 0u) AMPK_MEMSET(m->role_ptr[r], 0, (size_t)m->role_size[r]);
-        }
-        if (m->r3_kv && m->lay.r3_size > 0u) AMPK_MEMSET(m->r3_kv, 0, (size_t)m->lay.r3_size);
-        m->state = AMPK_STATE_EMPTY;
+        reset_decoder_empty(m);
     } else {
+        m->committed_pos = (uint32_t)keep_pos;
         m->state = AMPK_STATE_NO_LOGITS;
     }
     return AMPK_OK;
@@ -573,23 +692,105 @@ uint64_t ampk_test_model_kv_hash(const ampk_model *m) {
     return ampk_xxh64_final(&st);
 }
 
-/* Wave 5+ stubs returning AMPK_ERR_UNSUPPORTED cleanly without aborting. */
+/* ---- Speech (Whisper AUDIO_ENCODE) and Silero VAD v5 state machines (Section 7.2) ---- */
+
+static int audio_encode_fenv_body(void *p) {
+    return ampk_exec_audio_encode((ampk_model *)p);
+}
+
+static int vad_step_fenv_body(void *p) {
+    return ampk_exec_vad_step((ampk_model *)p);
+}
+
+static void fail_audio_encode_reset(ampk_model *m) {
+    if (m->role_ptr[AMPK_ROLE_ENCODER_KV] && m->role_size[AMPK_ROLE_ENCODER_KV] > 0u) {
+        AMPK_MEMSET(m->role_ptr[AMPK_ROLE_ENCODER_KV], 0, (size_t)m->role_size[AMPK_ROLE_ENCODER_KV]);
+    }
+    m->enc_state = AMPK_ENC_NONE;
+    reset_decoder_empty(m);
+}
 
 int ampk_audio_encode(ampk_model *m, const float *pcm_16k, int32_t n_samples, ampk_err *e) {
-    (void)pcm_16k; (void)n_samples;
     if (!m) return ampk_set_err(e, AMPK_ERR_ARG, "null model");
-    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "speech encoder lands in Wave 5");
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_WHISPER || m->audio_op_count == 0u) {
+        return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "model lacks Whisper AUDIO_ENCODE program");
+    }
+    uint32_t win = ampk_meta32(&m->pi, AMPK_M_AUDIO_WINDOW);
+    if (!pcm_16k || n_samples <= 0 || (uint32_t)n_samples > win) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "invalid PCM input or sample count");
+    }
+    for (uint32_t i = 0u; i < (uint32_t)n_samples; i++) {
+        if (!ampk_is_finite(pcm_16k[i])) {
+            fail_audio_encode_reset(m);
+            return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite PCM sample in audio_encode");
+        }
+    }
+    float *pcm_dst = (float *)(void *)m->role_ptr[AMPK_ROLE_PCM_IN];
+    if (!pcm_dst) {
+        fail_audio_encode_reset(m);
+        return ampk_set_err(e, AMPK_ERR_BACKEND, "PCM_IN role unavailable");
+    }
+    if (pcm_dst != pcm_16k) AMPK_MEMCPY(pcm_dst, pcm_16k, (size_t)(uint32_t)n_samples * sizeof(float));
+    if ((uint32_t)n_samples < win) {
+        AMPK_MEMSET(pcm_dst + (uint32_t)n_samples, 0, (size_t)(win - (uint32_t)n_samples) * sizeof(float));
+    }
+    int rc = ampk_fenv_call(audio_encode_fenv_body, m);
+    if (rc != AMPK_OK) {
+        fail_audio_encode_reset(m);
+        return ampk_set_err(e, rc, "AUDIO_ENCODE execution failed");
+    }
+    m->enc_state = AMPK_ENC_VALID;
+    reset_decoder_empty(m);
+    return AMPK_OK;
 }
 
 int ampk_vad_step(ampk_model *m, const float *pcm_512, float *out_prob, ampk_err *e) {
-    (void)pcm_512; (void)out_prob;
     if (!m) return ampk_set_err(e, AMPK_ERR_ARG, "null model");
-    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "VAD lands in Wave 5");
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_VAD || m->vad_op_count == 0u) {
+        return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "model lacks VAD_STEP program");
+    }
+    if (!pcm_512 || !out_prob) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "null pcm_512 or out_prob");
+    }
+    for (uint32_t i = 0u; i < 512u; i++) {
+        if (!ampk_is_finite(pcm_512[i])) {
+            return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite PCM sample in vad_step");
+        }
+    }
+    if (!m->role_ptr[AMPK_ROLE_PCM_IN] || !m->role_ptr[AMPK_ROLE_VAD_PROB_OUT] ||
+        !m->role_ptr[AMPK_ROLE_VAD_STATE] || !m->role_ptr[AMPK_ROLE_VAD_STAGE]) {
+        return ampk_set_err(e, AMPK_ERR_BACKEND, "VAD roles unavailable");
+    }
+    AMPK_MEMCPY(m->role_ptr[AMPK_ROLE_PCM_IN], pcm_512, 512u * sizeof(float));
+    int rc = ampk_fenv_call(vad_step_fenv_body, m);
+    if (rc != AMPK_OK) return ampk_set_err(e, rc, "VAD_STEP execution failed");
+    float prob = 0.0f;
+    AMPK_MEMCPY(&prob, m->role_ptr[AMPK_ROLE_VAD_PROB_OUT], sizeof(float));
+    if (!ampk_is_finite(prob)) return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite VAD probability");
+    const float *stage = (const float *)(const void *)m->role_ptr[AMPK_ROLE_VAD_STAGE];
+    uint64_t n_st = m->role_size[AMPK_ROLE_VAD_STAGE] / sizeof(float);
+    for (uint64_t i = 0u; i < n_st; i++) {
+        if (!ampk_is_finite(stage[i])) return ampk_set_err(e, AMPK_ERR_NONFINITE, "non-finite VAD stage state");
+    }
+    AMPK_MEMCPY(m->role_ptr[AMPK_ROLE_VAD_STATE], m->role_ptr[AMPK_ROLE_VAD_STAGE],
+                (size_t)m->role_size[AMPK_ROLE_VAD_STATE]);
+    *out_prob = prob;
+    return AMPK_OK;
 }
 
 int ampk_vad_reset(ampk_model *m, ampk_err *e) {
     if (!m) return ampk_set_err(e, AMPK_ERR_ARG, "null model");
-    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "VAD lands in Wave 5");
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_VAD) {
+        return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "model is not a VAD model");
+    }
+    static const uint32_t vad_roles[] = {
+        AMPK_ROLE_VAD_STATE, AMPK_ROLE_VAD_STAGE, AMPK_ROLE_VAD_PROB_OUT, AMPK_ROLE_PCM_IN
+    };
+    for (size_t i = 0; i < sizeof(vad_roles) / sizeof(vad_roles[0]); i++) {
+        uint32_t r = vad_roles[i];
+        if (m->role_ptr[r] && m->role_size[r] > 0u) AMPK_MEMSET(m->role_ptr[r], 0, (size_t)m->role_size[r]);
+    }
+    return AMPK_OK;
 }
 
 int ampk_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, int32_t h,
