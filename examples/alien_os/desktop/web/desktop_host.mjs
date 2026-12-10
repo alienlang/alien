@@ -7,7 +7,7 @@
 import { WorkletCreditController, UI_PCM_WORKLET_CREDITS } from './desktop_worklet.mjs';
 import { buildAppCompactFrame, buildBrowserSubFrame } from './desktop_worker.mjs';
 import {
-  isSafeInt, detectFramedRo, qualifyView, InputNormalizer,
+  isSafeInt, detectFramedRo, InputNormalizer,
   clampWindowBounds, computeMaximizeGeom, computeSnapGeom, defaultWinGeom,
   ALLOWED_BROWSER_PAGES, validateBrowserUrl, navigateBrowserForShim, stepBrowserHistoryForShim,
   maximizeWindowForShim, restoreWindowForShim, snapWindowForShim,
@@ -21,7 +21,7 @@ import {
 } from './desktop_media_bridge.mjs';
 import { DesktopFsBridge } from './desktop_fs_bridge.mjs';
 import {
-  WasmDesktopKernel, PresentationGate, computeStageDims, measureLiveView, mountRecoveryControls,
+  qualifyView, WasmDesktopKernel, PresentationGate, computeStageDims, measureLiveView, mountRecoveryControls,
 } from './desktop_core.mjs';
 import { ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel } from './desktop_attack_lab.mjs';
 import { V16_LAB_URL, V16_PRESETS, validateV16LabUrl, AlienBrowserV16Bridge, mountBrowserV16Panel } from './desktop_browser_v16_bridge.mjs';
@@ -91,6 +91,7 @@ export class DesktopHostShim {
     this.onStatusChange = typeof opts.onStatusChange === 'function' ? opts.onStatusChange : null;
     this.onCameraChange = typeof opts.onCameraChange === 'function' ? opts.onCameraChange : null;
     this.onTelemetryChange = typeof opts.onTelemetryChange === 'function' ? opts.onTelemetryChange : null;
+    this.onHideDrawers = typeof opts.onHideDrawers === 'function' ? opts.onHideDrawers : null;
     this.canvas = opts.canvas || null;
     this.ctx = this.canvas ? this.canvas.getContext('2d') : null;
     this.measureViewFn = typeof opts.measureView === 'function' ? opts.measureView : () => {
@@ -130,6 +131,7 @@ export class DesktopHostShim {
     if (this.canvas.style) { this.canvas.style.width = `${w / dpr}px`; this.canvas.style.height = `${h / dpr}px`; }
   }
   _notifyStatus(text) { if (this.onStatusChange) { try { this.onStatusChange(text); } catch (_) {} } }
+  _hideDrawers() { if (this.onHideDrawers) { try { this.onHideDrawers(); } catch (_) {} } }
   _notifyCamera(live) { this.camLive = Boolean(live); if (live) this.mediaRecentlyActive = true; if (this.onCameraChange) { try { this.onCameraChange(this.camLive); } catch (_) {} } }
   _recordFrameTick() {
     const now = typeof performance?.now === 'function' ? performance.now() : 0;
@@ -451,6 +453,7 @@ export class DesktopHostShim {
   triggerSak(viewEpoch = 1) {
     if (this.halted || this.framedRo) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => {
+      this._hideDrawers();
       this.dragState = null; this.resizeState = null; this.overlayPress = null; this._overlayOpenSubId = 0; this._stopMediaAndAudio();
       const r = this.kernel.execHostOp('ui_host_sak', [1, viewEpoch], this._nextHostNowMs());
       if (r.status === 'OK') {
@@ -701,6 +704,7 @@ export class DesktopHostShim {
   }
 
   latchLateFramedRo(camInd = false, micInd = false) {
+    this._hideDrawers();
     this.framedRo = true; this.locked = true; this.deferredRender = null;
     this.opfs.setReadOnly(true); this.teardownMediaAndWorkers();
     return this._guardKernel(() => {
@@ -715,6 +719,7 @@ export class DesktopHostShim {
     });
   }
   haltTrap(reason = 'kernel trap') {
+    this._hideDrawers();
     this.halted = true; this.stopTickTimer(); this.deferredRender = null;
     this.gate.installAuthority(this.gate.authorityGen + 100, 'emergency', []);
     this.teardownMediaAndWorkers(); this._notifyStatus('Halted');
@@ -774,8 +779,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     const btnCamera = byId('btn-camera'), btnStats = byId('btn-stats-hud'), hudEl = byId('telemetry-hud');
     if (!canvas) return;
     const framedRo = detectFramedRo(window);
+    const attackPanel = byId('attack-lab-panel'), v16Panel = byId('browser-v16-panel');
+    const syncPanelBtn = (id, open) => { const b = byId(id); if (b) b.setAttribute('aria-expanded', open ? 'true' : 'false'); };
     const getDims = () => computeStageDims(window, stage);
     const getView = () => measureLiveView(window, document, canvas, stage);
+    let hideDrawersImpl = () => {
+      if (attackPanel) attackPanel.hidden = true;
+      if (v16Panel) v16Panel.hidden = true;
+      syncPanelBtn('btn-attack-lab', false);
+      syncPanelBtn('btn-browser-v16', false);
+    };
     try {
       const d0 = getDims();
       const params = new URLSearchParams(window.location.search);
@@ -786,6 +799,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         shimOpts: {
           framedRo, canvas, measureView: getView,
           fsMode: params.get('fs') === 'fixture' ? 'demo_fixture' : 'live',
+          onHideDrawers: () => hideDrawersImpl(),
           onStatusChange: (txt) => { if (statusEl) statusEl.textContent = txt; },
           onCameraChange: (live) => { if (btnCamera) { btnCamera.textContent = live ? 'Stop Cam' : 'Camera'; btnCamera.classList.toggle('ctrl-btn-live', Boolean(live)); } },
           onTelemetryChange: (snap) => {
@@ -823,12 +837,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           getBrowserUrl: () => shim.browserUrl, getBrowserState: () => shim.getBrowserState(),
           getWorkerFrames: () => shim.workerFrames, getLastSnap: () => shim.lastSnap ? { ...shim.lastSnap, pngBytes: undefined } : null,
           getTelemetry: () => shim.getTelemetrySnapshot(), getAudioState: () => ({ chimes: shim.chimeCount, workletVerified: shim.audioWorkletVerified }),
-          getBrowserV16State: () => shim.browserV16.getState(), runAttackLabAll: () => runAllAttackScenarios(shim),
+          getBrowserV16State: () => shim.browserV16.getState(),
         };
         if (params.get('test_harness') === '1') {
           handle.unlockFixture = (pass) => shim.unlockWithFixture(pass);
           handle.recompose = (w, h, opts) => shim.recomposeViewport(w, h, opts);
           handle.haltTrap = (reason) => shim.haltTrap(reason);
+          handle.runAttackLabAll = () => runAllAttackScenarios(shim);
         }
         window.__ALIEN_DESKTOP_HOST__ = Object.freeze(handle);
       }
@@ -837,24 +852,49 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       bindTrusted('btn-unlock', () => { if (!passInput) return; const pass = passInput.value; passInput.value = ''; const r = shim.unlockWithFixture(pass); if (!r?.ok && statusEl) statusEl.textContent = `Unlock failed (${r ? r.code : 'ERR'})`; });
       bindTrusted('btn-launcher', () => shim.toggleLauncher());
       for (const [id, ep] of [['btn-launch-files', 'alien-files'], ['btn-launch-pic', 'alien-pic'], ['btn-launch-inspector', 'sec-inspector'], ['btn-launch-browser', 'alien-browser']]) bindTrusted(id, () => shim.launchApp(ep));
-      const attackPanel = byId('attack-lab-panel'), v16Panel = byId('browser-v16-panel');
       let attackMounted = false, v16Mounted = false;
-      const syncPanelBtn = (id, open) => { const b = byId(id); if (b) b.setAttribute('aria-expanded', open ? 'true' : 'false'); };
+      const syncDockedLayout = (recompose = true) => {
+        const d = getDims();
+        if (recompose && !shim.halted && (d.cw !== shim.curW || d.ch !== shim.curH)) {
+          shim.recomposeViewport(d.cw, d.ch);
+        } else if (!recompose) {
+          shim.curW = d.cw; shim.curH = d.ch;
+        }
+        shim.input.measureView(getView());
+      };
+      hideDrawersImpl = () => {
+        const wasOpen = Boolean((attackPanel && !attackPanel.hidden) || (v16Panel && !v16Panel.hidden));
+        if (attackPanel) attackPanel.hidden = true;
+        if (v16Panel) v16Panel.hidden = true;
+        syncPanelBtn('btn-attack-lab', false);
+        syncPanelBtn('btn-browser-v16', false);
+        if (wasOpen) syncDockedLayout(false);
+      };
       bindTrusted('btn-attack-lab', () => {
         if (!attackPanel) return;
-        if (!shim.locked && !shim.appWindows.has('sec-inspector')) shim.launchApp('sec-inspector');
-        if (!attackMounted) { mountAttackLabPanel(attackPanel, shim, { onClose: () => syncPanelBtn('btn-attack-lab', false) }); attackMounted = true; }
+        if (shim.locked || shim.halted || shim.framedRo) { hideDrawersImpl(); return; }
+        if (!shim.appWindows.has('sec-inspector')) shim.launchApp('sec-inspector');
+        if (!attackMounted) {
+          mountAttackLabPanel(attackPanel, shim, { onClose: () => { syncPanelBtn('btn-attack-lab', false); syncDockedLayout(true); } });
+          attackMounted = true;
+        }
         const open = attackPanel.hidden;
         if (v16Panel && open) { v16Panel.hidden = true; syncPanelBtn('btn-browser-v16', false); }
         attackPanel.hidden = !open; syncPanelBtn('btn-attack-lab', open);
+        syncDockedLayout(true);
       });
       bindTrusted('btn-browser-v16', () => {
         if (!v16Panel) return;
-        if (!shim.locked && !shim.appWindows.has('alien-browser')) shim.launchApp('alien-browser');
-        if (!v16Mounted) { mountBrowserV16Panel(v16Panel, shim, shim.browserV16, { onClose: () => syncPanelBtn('btn-browser-v16', false) }); v16Mounted = true; }
+        if (shim.locked || shim.halted || shim.framedRo) { hideDrawersImpl(); return; }
+        if (!shim.appWindows.has('alien-browser')) shim.launchApp('alien-browser');
+        if (!v16Mounted) {
+          mountBrowserV16Panel(v16Panel, shim, shim.browserV16, { onClose: () => { syncPanelBtn('btn-browser-v16', false); syncDockedLayout(true); } });
+          v16Mounted = true;
+        }
         const open = v16Panel.hidden;
         if (attackPanel && open) { attackPanel.hidden = true; syncPanelBtn('btn-attack-lab', false); }
         v16Panel.hidden = !open; syncPanelBtn('btn-browser-v16', open);
+        syncDockedLayout(true);
       });
       bindTrusted('btn-photo-picker', () => { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_photo', 0); });
       bindTrusted('btn-camera', () => { if (shim.camLive) shim.stopCamera(); else { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_cam', 0); } });

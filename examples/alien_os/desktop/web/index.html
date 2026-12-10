@@ -33,11 +33,13 @@
       <span id="shell-status" class="shell-status" aria-live="polite">Locked</span>
       <span id="telemetry-hud" class="telemetry-hud" hidden aria-live="off"></span>
     </header>
-    <div id="canvas-stage" class="canvas-stage">
-      <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="AlienOS Shell Display"></canvas>
+    <div id="workspace-body" class="workspace-body">
+      <div id="canvas-stage" class="canvas-stage">
+        <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="AlienOS Shell Display"></canvas>
+      </div>
+      <section id="attack-lab-panel" class="lab-panel" aria-label="SecInspector Security Attack Lab" hidden></section>
+      <section id="browser-v16-panel" class="lab-panel" aria-label="AlienBrowser V16 Sandboxed HTML5 Engine" hidden></section>
     </div>
-    <section id="attack-lab-panel" class="lab-panel" aria-label="SecInspector Security Attack Lab" hidden></section>
-    <section id="browser-v16-panel" class="lab-panel" aria-label="AlienBrowser V16 Sandboxed HTML5 Engine" hidden></section>
     <input id="ime-proxy" class="ime-proxy" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true" tabindex="-1" />
   </main>
   <script type="module" src="./desktop_host.mjs"></script>
