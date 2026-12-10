@@ -740,6 +740,8 @@ function xaGtypPredKindMustP(bn, k) {
     return al_equal(k, "slice");
   } else if (al_equal(bn, "strbufp")) {
     return al_equal(k, "strbuf");
+  } else if (al_equal(bn, "ext-bytes-p")) {
+    return al_equal(k, "ext-bytes");
   } else if (al_equal(bn, "pidp")) {
     return al_equal(k, "pid");
   } else if (al_equal(bn, "pairp")) {
@@ -1140,6 +1142,7 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
         (al_equal(bn, "symbolp") && al_equal(inner, "sym")) ||
         (al_equal(bn, "slicep") && al_equal(inner, "slice")) ||
         (al_equal(bn, "strbufp") && al_equal(inner, "strbuf")) ||
+        (al_equal(bn, "ext-bytes-p") && al_equal(inner, "ext-bytes")) ||
         (al_equal(bn, "pidp") &&
           (al_equal(inner, "pid") ||
             (pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "pid")))) ||
@@ -1235,6 +1238,12 @@ function xaGtypNarrowPredType(bn, cur, truth, st0) {
   } else if (al_equal(bn, "strbufp")) {
     if (al_truthy(xaGtypNarrowScalarOkP(inner, "strbuf"))) {
       return cons(true, "strbuf");
+    } else {
+      return cons(true, "__err__");
+    }
+  } else if (al_equal(bn, "ext-bytes-p")) {
+    if (al_truthy(xaGtypNarrowScalarOkP(inner, "ext-bytes"))) {
+      return cons(true, "ext-bytes");
     } else {
       return cons(true, "__err__");
     }
@@ -2702,7 +2711,21 @@ function xaGtypScalarStrP(t0) {
     stringp(t0)
       ? al_or(
         xaSymLitP(t0),
-        () => xaStrIn(t0, "i64", "f64", "bool", "str", "sym", "slice", "strbuf", "pid", "fn", "future", "nil")
+        () => xaStrIn(
+          t0,
+          "i64",
+          "f64",
+          "bool",
+          "str",
+          "sym",
+          "slice",
+          "strbuf",
+          "ext-bytes",
+          "pid",
+          "fn",
+          "future",
+          "nil"
+        )
       )
       : null
   );
@@ -2831,7 +2854,7 @@ function xaGtypNolenKnownP(t0) {
   if ((pairp(t0) && al_equal(head(t0), "?"))) {
     return xaGtypNolenKnownP(nth(1n, t0));
   } else if (stringp(t0)) {
-    return xaStrIn(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future");
+    return xaStrIn(t0, "i64", "f64", "bool", "sym", "strbuf", "ext-bytes", "pid", "fn", "future");
   } else if ((pairp(t0) && al_equal(head(t0), "fn"))) {
     return true;
   } else if ((pairp(t0) && (al_equal(head(t0), "g") || al_equal(head(t0), "m")))) {
@@ -2850,7 +2873,7 @@ function xaGtypNolenKnownP(t0) {
  */
 function xaGtypNoidxKnownP(t0) {
   if (stringp(t0)) {
-    return xaStrIn(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future", "map");
+    return xaStrIn(t0, "i64", "f64", "bool", "sym", "strbuf", "ext-bytes", "pid", "fn", "future", "map");
   } else if ((pairp(t0) && al_equal(head(t0), "fn"))) {
     return true;
   } else if ((pairp(t0) && (al_equal(head(t0), "g") || al_equal(head(t0), "m")))) {

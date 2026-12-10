@@ -2489,6 +2489,7 @@ private func xaAirRtW2sJevPart06() -> Any? {
                                     ["==", "sub", 232],
                                     ["==", "sub", 168],
                                     ["==", "sub", 40],
+                                    ["==", "sub", 64],
                                     ["==", "sub", 120],
                                     ["==", "sub", 152],
                                     ["==", "sub", 176],
@@ -2520,6 +2521,11 @@ private func xaAirRtW2sJevPart06() -> Any? {
             [["v", "val"], ["lo", "i64"], ["hi", "i64"]],
             "->",
             ["val"],
+            [
+                "if",
+                ["!=", ["call", "rt_ext_bytes_prescan_no_host_chk", ["val->i64", "v"]], 0],
+                ["ret", [nil]]
+            ],
             [
                 "let*",
                 [["w", "i64", ["val->i64", "v"]], ["tg", "i64", ["and", "w", 7]]],

@@ -7900,6 +7900,16 @@ def xa_air_rt_w1d_poly_part_18():
                         [sym("if"), [sym("=="), sym("sub"), 176], [sym("ret"), [sym("data"), "rt_d_fmt_fut"]]],
                         [
                             sym("if"),
+                            [sym("=="), sym("sub"), 64],
+                            [
+                                sym("tailcall"),
+                                "rt_w1d_fmt_tag_len",
+                                [sym("data"), "rt_d_fmt_eb_pfx"],
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 24]
+                            ]
+                        ],
+                        [
+                            sym("if"),
                             [sym("=="), sym("sub"), 72],
                             [
                                 sym("let*"),

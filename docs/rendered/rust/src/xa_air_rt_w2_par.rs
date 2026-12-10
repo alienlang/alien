@@ -154,6 +154,12 @@ pub fn xa_air_rt_w2p_data() -> Val {
                     "Task value holds a mutable cell and cannot be transferred between threads\n"
                 ],
                 vec![sym("data"), "rt_d_w2p_msg_xfer_bad", "string", "Task value has a corrupt object header\n"],
+                vec![
+                    sym("data"),
+                    "rt_d_w2p_eb_escape",
+                    "string",
+                    "ext-bytes: cannot escape thread-local host-mapped view\n"
+                ],
                 vec![sym("data"), "rt_d_w2p_msg_intern_heap", "string", "rt_intern_buf: on-heap buffer > 512 bytes"],
                 vec![sym("data"), "rt_d_w2p_sym_ok", "string", "ok"],
                 vec![sym("data"), "rt_d_w2p_sym_err", "string", "err"],
@@ -2916,6 +2922,7 @@ fn xa_air_rt_w2p_actor_part_03() -> Val {
                                                 vec![
                                                     sym("or"),
                                                     vec![sym("=="), sym("sub"), 24],
+                                                    vec![sym("=="), sym("sub"), 64],
                                                     vec![sym("=="), sym("sub"), 120],
                                                     vec![sym("=="), sym("sub"), 152],
                                                     vec![sym("=="), sym("sub"), 176],
@@ -4070,6 +4077,8 @@ fn xa_air_rt_w2p_spawn_form() -> Val {
                     ]
                 ]
             ],
+            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("fn")]],
+            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("args")]],
             vec![
                 sym("impl"),
                 vec![sym("static"), vec![sym("progn")]],

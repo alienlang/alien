@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 110 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 118 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2907,6 +2907,20 @@ def xa_be_wasm_diet_fmt_inner_routine(caps, rt_set):
         if al_truthy(caps.get("has-pid"))
         else noop
     )
+    eb_arm = (
+        [
+            sym("if"),
+            [sym("=="), sym("sub"), 64],
+            [
+                sym("tailcall"),
+                "rt_w1d_fmt_tag_len",
+                [sym("data"), "rt_d_fmt_eb_pfx"],
+                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 24]
+            ]
+        ]
+        if al_truthy(caps.get("has-ext-bytes"))
+        else noop
+    )
     vec_arm = (
         [
             sym("if"),
@@ -3104,6 +3118,7 @@ def xa_be_wasm_diet_fmt_inner_routine(caps, rt_set):
                     i32v_arm,
                     u8v_arm,
                     [sym("if"), [sym("=="), sym("sub"), 176], [sym("ret"), [sym("data"), "rt_d_fmt_fut"]]],
+                    eb_arm,
                     pid_arm,
                     vec_arm,
                     raws_arm
@@ -5972,17 +5987,146 @@ def xa_be_wasm_rt_iter_roots(roots, caps, vis):
     else:
         return w4
 
+# True when S-expr `x` is a kind-64 / code-22 test `(== sub 64)`, `(== kind 64)`, or `(== code 22)`.
+# local
+def xa_be_wasm_eb_test_p(x):
+    return (
+        pairp(x) and
+        (
+            al_eq(head(x), sym("==")) and
+            (
+                pairp(tail(x)) and
+                (
+                    pairp(tail(tail(x))) and
+                    (
+                        al_bool((tail(tail(tail(x))) is None)) and
+                        (
+                            ((al_eq(nth(1, x), sym("sub")) or al_eq(nth(1, x), sym("kind"))) and al_equal(nth(2, x), 64)) or
+                            (al_eq(nth(1, x), sym("code")) and al_equal(nth(2, x), 22))
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Strip kind-64 / code-22 arms and revert GC bitmasks in one Alien-S expression when `has-ext-bytes` is false.
+# Uses explicit continuation stack so Stage-0 compliance holds (zero non-tail direct self-recursion).
+# local
+def xa_be_wasm_strip_eb_expr(expr):
+    return xa_be_wasm_strip_eb_step(expr, None)
+
+# Continuation trampoline for `xa-be-wasm-strip-eb-expr`.
+# local
+def xa_be_wasm_strip_eb_step(x, k):
+    if al_equal(x, 38306088):
+        return xa_be_wasm_strip_eb_cont(38305832, k)
+    elif al_equal(x, 577282360):
+        return xa_be_wasm_strip_eb_cont(577282104, k)
+    elif al_equal(x, 577282362):
+        return xa_be_wasm_strip_eb_cont(577282106, k)
+    elif (not pairp(x)):
+        return xa_be_wasm_strip_eb_cont(x, k)
+    elif (al_eq(head(x), sym("if")) and
+        pairp(tail(x)) and
+        al_truthy(xa_be_wasm_eb_test_p(nth(1, x))) and
+        (tail(tail(tail(x))) is None)):
+        return xa_be_wasm_strip_eb_cont([sym("progn")], k)
+    else:
+        return xa_be_wasm_strip_eb_list(x, None, al_eq(head(x), sym("or")), k)
+
+# Strip elements of list `xs`, dropping `(== sub 64)` from `(or ...)` forms.
+# local
+def xa_be_wasm_strip_eb_list(xs, acc, or_p, k):
+    if (xs is None):
+        return xa_be_wasm_strip_eb_cont(reverse(acc), k)
+    elif (al_truthy(or_p) and al_truthy(xa_be_wasm_eb_test_p(head(xs)))):
+        return xa_be_wasm_strip_eb_list(tail(xs), acc, or_p, k)
+    else:
+        return xa_be_wasm_strip_eb_step(head(xs), cons([acc, tail(xs), or_p], k))
+
+# Apply one continuation frame of `xa-be-wasm-strip-eb-step`.
+# local
+def xa_be_wasm_strip_eb_cont(v, k):
+    if (k is None):
+        return v
+    else:
+        fr = head(k)
+        return xa_be_wasm_strip_eb_list(nth(1, fr), cons(v, nth(0, fr)), nth(2, fr), tail(k))
+
+# Collect routine forms matching `nms` from `forms` into a name -> form map for zero-bloat Wasm32 pruning.
+# local
+def xa_be_wasm_eb_collect_forms(forms, acc):
+    if (forms is None):
+        return acc
+    else:
+        f = head(forms)
+        return xa_be_wasm_eb_collect_forms(tail(forms), (
+            map_put(acc, nth(1, f), f)
+            if (pairp(f) and
+                al_equal(xa_air_rt_kw_str(head(f)), "routine") and
+                pairp(tail(f)) and
+                stringp(nth(1, f)) and
+                al_truthy(xa_be_wasm_has_str_p([
+                    "rt_type_name",
+                    "rt_w1d_hash_d",
+                    "rt_wasm_retguard",
+                    "rt_gc_scan_obj",
+                    "rt_w1s_gc_scan_major_loop",
+                    "rt_w1s_gc_scan_minor_loop",
+                    "rt_w1s_arena_evac_val",
+                    "rt_w1s_evac_slots",
+                    "rt_w1s_remset_ptr_obj_p",
+                    "rt_w1s_gc_scan_obj_2gen",
+                    "rt_w1s_gc_scan_obj_minor"
+                ], nth(1, f))))
+            else acc
+        ))
+
+# Produce stripped Wasm32 overrides for shared routines containing kind-64 / code-22 arms when `has-ext-bytes` is nil.
+# local
+def xa_be_wasm_eb_zero_bloat_overrides(caps, eb_fmap, st_base):
+    if al_truthy(caps.get("has-ext-bytes")):
+        return None
+    else:
+        return xa_be_wasm_eb_zb_loop([
+            "rt_type_name",
+            "rt_w1d_hash_d",
+            "rt_wasm_retguard",
+            "rt_gc_scan_obj",
+            "rt_w1s_gc_scan_major_loop",
+            "rt_w1s_gc_scan_minor_loop",
+            "rt_w1s_arena_evac_val",
+            "rt_w1s_evac_slots",
+            "rt_w1s_remset_ptr_obj_p",
+            "rt_w1s_gc_scan_obj_2gen",
+            "rt_w1s_gc_scan_obj_minor"
+        ], eb_fmap, nth(4, st_base), None)
+
+# Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`.
+# local
+def xa_be_wasm_eb_zb_loop(nms, base_fmap, ovrmap, acc):
+    if (nms is None):
+        return acc
+    else:
+        nm = head(nms)
+        f0 = ovrmap.get(nm)
+        f = (base_fmap.get(nm) if (f0 is None) else f0)
+        return xa_be_wasm_eb_zb_loop(tail(nms), base_fmap, ovrmap, (acc if (f is None) else cons(xa_be_wasm_strip_eb_expr(f), acc)))
+
 # Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 # local
-def xa_be_wasm_rt_fixpoint(rem, caps, vis, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p):
-    ovrs = xa_append_fast(
+def xa_be_wasm_rt_fixpoint(rem, caps, vis, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap):
+    ovrs0 = xa_append_fast(
         own_base,
         xa_append_fast(
             xa_be_wasm_rt_override_routines(),
             xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p)
         )
     )
-    st = xa_be_wasm_overlay_forms(ovrs, st0, True)
+    st_pre = xa_be_wasm_overlay_forms(ovrs0, st0, True)
+    zb = xa_be_wasm_eb_zero_bloat_overrides(caps, eb_fmap, st_pre)
+    st = (st_pre if (zb is None) else xa_be_wasm_overlay_forms(zb, st_pre, True))
     w = xa_be_wasm_rt_iter_roots(base_roots, caps, vis)
     vis_next = xa_air_rt_raw_worklist_indexed(w, {}, nth(1, st), nth(0, st), td, bclo_tbl, None)
     caps_next = xa_be_wasm_refine_caps_raw(caps, vis_next, nth(0, st), td, bclo_tbl)
@@ -5993,7 +6137,7 @@ def xa_be_wasm_rt_fixpoint(rem, caps, vis, st0, rt_full_set, own_base, base_root
     elif (rem <= 1):
         raise RuntimeError("xa-be-wasm: runtime capability/shaking fixpoint did not converge")
     else:
-        return xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p)
+        return xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap)
 
 # True when string `s` appears in string list `xs` (Stage-0 tail-recursive).
 # local
@@ -6163,7 +6307,8 @@ def xa_be_wasm_build_rt_general(td, cmod, roots, own_base, bclo_refs0, bclo_tbl,
         "rt_wasm_mulh"
     ]
     base_roots = xa_append_fast(sys_roots, roots)
-    fp = xa_be_wasm_rt_fixpoint(16, caps0, None, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p)
+    eb_fmap = xa_be_wasm_eb_collect_forms(forms, {})
+    fp = xa_be_wasm_rt_fixpoint(16, caps0, None, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p, eb_fmap)
     caps = nth(0, fp)
     vis = nth(1, fp)
     st = nth(2, fp)

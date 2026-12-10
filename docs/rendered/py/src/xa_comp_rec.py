@@ -576,6 +576,7 @@ def xa_rec_nonnil_code_p(fc):
                 "map",
                 "slice",
                 "strbuf",
+                "ext-bytes",
                 "pid",
                 "future",
                 "i64-vec",

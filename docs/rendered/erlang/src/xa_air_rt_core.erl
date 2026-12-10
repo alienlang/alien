@@ -61,6 +61,7 @@ xa_air_rt_core_data() ->
         [data, "rt_d_type_i32v", "string", "i32-vec"],
         [data, "rt_d_type_slice", "string", "slice"],
         [data, "rt_d_type_strbuf", "string", "strbuf"],
+        [data, "rt_d_type_eb", "string", "ext-bytes"],
         [data, "rt_d_type_f64", "string", "f64"],
         [data, "rt_d_type_u8v", "string", "u8-vec"],
         [data, "rt_d_type_f64v", "string", "f64-vec"],
@@ -570,6 +571,7 @@ xa_air_rt_core_io_err_part_2() ->
                             ['if', ['==', kind, 184], [ret, [data, "rt_d_type_i32v"]]],
                             ['if', ['==', kind, 200], [ret, [data, "rt_d_type_slice"]]],
                             ['if', ['==', kind, 208], [ret, [data, "rt_d_type_strbuf"]]],
+                            ['if', ['==', kind, 64], [ret, [data, "rt_d_type_eb"]]],
                             ['if', ['==', kind, 216], [ret, [data, "rt_d_type_f64"]]],
                             ['if', ['==', kind, 248], [ret, [data, "rt_d_type_u8v"]]],
                             ['if', ['==', kind, 56], [ret, [data, "rt_d_type_f64v"]]],
@@ -1360,7 +1362,7 @@ xa_air_rt_core_gc_part_1() ->
                     ],
                     [
                         'if',
-                        ['!=', ['and', [shr, 38305832, [shr, sub, 3]], 1], 0],
+                        ['!=', ['and', [shr, 38306088, [shr, sub, 3]], 1], 0],
                         ['call-void', "rt_gc_scan_range", ['+', p, 8], ['+', p, 16], from_s, from_e, to_ptr_slot],
                         [
                             'if',

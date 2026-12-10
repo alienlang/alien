@@ -223,7 +223,7 @@ xa_air_rt_w1s_gc_major_fast_generic() ->
                 progn,
                 [
                     'if',
-                    ['==', ['and', [shr, 577282104, [shr, sub, 3]], 1], 0],
+                    ['==', ['and', [shr, 577282360, [shr, sub, 3]], 1], 0],
                     [progn, ['set!', scan, ['+', scan, [shr, hdr, 8]]], [continue]]
                 ],
                 [
@@ -606,7 +606,7 @@ xa_air_rt_w1s_gc_major_sbin_generic() ->
                 progn,
                 [
                     'if',
-                    ['==', ['and', [shr, 577282104, [shr, sub, 3]], 1], 0],
+                    ['==', ['and', [shr, 577282360, [shr, sub, 3]], 1], 0],
                     [progn, ['set!', scan, ['+', scan, [shr, hdr, 8]]], [continue]]
                 ],
                 [
@@ -1764,7 +1764,7 @@ xa_air_rt_w1s_gc_arena_routines_part_05() ->
                                 progn,
                                 [
                                     'if',
-                                    ['==', ['and', [shr, 577282104, [shr, sub, 3]], 1], 0],
+                                    ['==', ['and', [shr, 577282360, [shr, sub, 3]], 1], 0],
                                     [progn, ['set!', scan, ['+', scan, totb]], [continue]]
                                 ],
                                 [
@@ -1971,6 +1971,7 @@ xa_air_rt_w1s_gc_arena_routines_part_05() ->
                         'or',
                         ['==', sub, 24],
                         ['==', sub, 40],
+                        ['==', sub, 64],
                         ['==', sub, 120],
                         ['==', sub, 152],
                         ['==', sub, 176],
@@ -2110,6 +2111,7 @@ xa_air_rt_w1s_gc_arena_routines_part_06() ->
                                             ['==', sub, 24],
                                             ['==', sub, 32],
                                             ['==', sub, 40],
+                                            ['==', sub, 64],
                                             ['==', sub, 104],
                                             ['==', sub, 120],
                                             ['==', sub, 152],

@@ -522,6 +522,7 @@ pub fn xa_typ_never_nil_p(tp: Val) -> Val {
             "sym",
             "slice",
             "strbuf",
+            "ext-bytes",
             "pid",
             "vec",
             "pvec",
@@ -1738,8 +1739,63 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         0
     } else {
         match al_at(hn, 0) {
+            101 => {
+                if ((argc == 1) && (hn == "ext-bytes-from-str")) {
+                    "str"
+                } else if ((argc == 1) && (hn == "ext-bytes-len")) {
+                    "ext-bytes"
+                } else if ((argc == 2) &&
+                    al_truthy(&(xa_str_in(
+                        hn,
+                        "ext-bytes-u8-at",
+                        "ext-bytes-u16-at",
+                        "ext-bytes-u32-at",
+                        "ext-bytes-i64-at",
+                        "ext-bytes-u64-at"
+                    )))) {
+                    if (idx == 0) {
+                        "ext-bytes"
+                    } else {
+                        1
+                    }
+                } else if ((argc == 2) && (hn == "ext-bytes-eq")) {
+                    "ext-bytes"
+                } else if ((argc == 3) && al_truthy(&(xa_str_in(hn, "ext-bytes-slice", "ext-bytes-to-str")))) {
+                    if (idx == 0) {
+                        "ext-bytes"
+                    } else {
+                        1
+                    }
+                } else if ((argc == 3) && (hn == "ext-bytes-eq-str-at")) {
+                    if (idx == 0) {
+                        "ext-bytes"
+                    } else if (idx == 1) {
+                        1
+                    } else {
+                        "str"
+                    }
+                } else if ((argc == 4) && (hn == "ext-bytes-crc32c")) {
+                    if (idx == 1) {
+                        "ext-bytes"
+                    } else {
+                        1
+                    }
+                } else if ((argc == 4) && (hn == "ext-bytes-cmp-str-range")) {
+                    if (idx == 0) {
+                        "ext-bytes"
+                    } else if (idx == 3) {
+                        "str"
+                    } else {
+                        1
+                    }
+                } else {
+                    0
+                }
+            }
             102 => {
-                if (((hn == "fx-") && ((argc == 1) || (argc == 2))) ||
+                if ((argc == 1) && (hn == "ffi-ext-bytes-wrap")) {
+                    1
+                } else if (((hn == "fx-") && ((argc == 1) || (argc == 2))) ||
                     ((argc == 2) &&
                         al_truthy(&(xa_str_in(
                             hn,

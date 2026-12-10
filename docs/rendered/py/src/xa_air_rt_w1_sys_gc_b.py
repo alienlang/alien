@@ -606,7 +606,7 @@ def xa_air_rt_w1s_rt_w1s_gc_scan_minor_loop_generic_scan():
                 sym("progn"),
                 [
                     sym("if"),
-                    [sym("=="), [sym("and"), [sym("shr"), 577282104, [sym("shr"), sym("sub"), 3]], 1], 0],
+                    [sym("=="), [sym("and"), [sym("shr"), 577282360, [sym("shr"), sym("sub"), 3]], 1], 0],
                     [sym("progn"), [sym("set!"), sym("scan"), [sym("+"), sym("scan"), sym("totb")]], [sym("continue")]]
                 ],
                 [
@@ -2919,6 +2919,7 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_01():
                                 sym("or"),
                                 [sym("=="), sym("sub"), 24],
                                 [sym("=="), sym("sub"), 40],
+                                [sym("=="), sym("sub"), 64],
                                 [sym("=="), sym("sub"), 120],
                                 [sym("=="), sym("sub"), 152],
                                 [sym("=="), sym("sub"), 176],
@@ -3976,6 +3977,7 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_04():
                             sym("or"),
                             [sym("=="), sym("sub"), 24],
                             [sym("=="), sym("sub"), 40],
+                            [sym("=="), sym("sub"), 64],
                             [sym("=="), sym("sub"), 120],
                             [sym("=="), sym("sub"), 152],
                             [sym("=="), sym("sub"), 176],
@@ -6130,7 +6132,7 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_11():
                             ],
                             [
                                 sym("if"),
-                                [sym("!="), [sym("and"), [sym("shr"), 577282106, [sym("shr"), sym("sub"), 3]], 1], 0],
+                                [sym("!="), [sym("and"), [sym("shr"), 577282362, [sym("shr"), sym("sub"), 3]], 1], 0],
                                 [sym("ret"), [sym("or"), sym("dst"), sym("tg")], sym("dst")]
                             ],
                             [sym("ret"), [sym("or"), sym("dst"), sym("tg")], 0]
@@ -6291,7 +6293,7 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_12():
                                                 ],
                                                 [
                                                     sym("if"),
-                                                    [sym("!="), [sym("and"), [sym("shr"), 38305832, [sym("shr"), sym("sub"), 3]], 1], 0],
+                                                    [sym("!="), [sym("and"), [sym("shr"), 38306088, [sym("shr"), sym("sub"), 3]], 1], 0],
                                                     [
                                                         sym("progn"),
                                                         [sym("set!"), sym("sb"), [sym("+"), sym("cur"), 8]],
@@ -6437,6 +6439,11 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_13():
                     sym("if"),
                     [sym("or"), [sym("=="), sym("tg"), 0], [sym("=="), sym("v"), 7]],
                     [sym("ret"), sym("v")]
+                ],
+                [
+                    sym("impl"),
+                    [sym("wasm32"), [sym("progn")]],
+                    [sym("portable"), [sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("v")]]
                 ],
                 [
                     sym("let*"),
@@ -6928,7 +6935,7 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_14():
                     [sym("call-void"), "rt_w1s_fwd_range", [sym("+"), sym("p"), 8], [sym("+"), sym("p"), 24]],
                     [
                         sym("if"),
-                        [sym("!="), [sym("and"), [sym("shr"), 38305832, [sym("shr"), sym("sub"), 3]], 1], 0],
+                        [sym("!="), [sym("and"), [sym("shr"), 38306088, [sym("shr"), sym("sub"), 3]], 1], 0],
                         [sym("call-void"), "rt_w1s_fwd_range", [sym("+"), sym("p"), 8], [sym("+"), sym("p"), 16]],
                         [
                             sym("if"),

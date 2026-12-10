@@ -1734,7 +1734,7 @@ func xaAcrRtCoreTcPoolGet() any {
 						[]any{
 							alSym("call-void"),
 							"rt_acr_madvise_pages",
-							[]any{alSym("+"), alSym("tc"), 73728},
+							[]any{alSym("+"), alSym("tc"), 73760},
 							[]any{alSym("+"), alSym("tc"), 122880},
 							alSym("pg"),
 						},
@@ -3622,6 +3622,7 @@ func xaAcrRtCoreMsgPool() any {
 			alSym("->"),
 			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", []any{alSym("val->i64"), alSym("v")}},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("msg"), alSym("i64"), []any{alSym("call"), "rt_acr_msg_alloc"}}},
@@ -9564,6 +9565,7 @@ func xaAcrRtCoreCapCopy() any {
 												[]any{
 													alSym("or"),
 													[]any{alSym("=="), alSym("sub"), 24},
+													[]any{alSym("=="), alSym("sub"), 64},
 													[]any{alSym("=="), alSym("sub"), 120},
 													[]any{alSym("=="), alSym("sub"), 152},
 													[]any{alSym("=="), alSym("sub"), 176},

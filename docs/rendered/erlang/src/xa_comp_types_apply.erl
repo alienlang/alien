@@ -1901,6 +1901,7 @@ xa_gtyp_never_nil_p(Tp) ->
                             "sym",
                             "slice",
                             "strbuf",
+                            "ext-bytes",
                             "pid",
                             "vec",
                             "pvec",

@@ -107,6 +107,7 @@ xa_air_rt_w2p_xfer_part_01() ->
                             'or',
                             ['==', sub, 24],
                             ['==', sub, 40],
+                            ['==', sub, 64],
                             ['==', sub, 120],
                             ['==', sub, 152],
                             ['==', sub, 176],
@@ -658,6 +659,11 @@ xa_air_rt_w2p_xfer_part_03() ->
                     ['if', ['==', sub, 40], [progn, [store, i64, ['i64->ptr', st], 48, 1], [ret, 0]]],
                     [
                         'if',
+                        ['and', ['==', sub, 64], ['==', [load, i64, ['i64->ptr', obj], 8], 7]],
+                        [progn, [store, i64, ['i64->ptr', st], 48, 1], [ret, 0]]
+                    ],
+                    [
+                        'if',
                         ['and', ['not', is_sbin], ['!=', ['and', hdr, 1799], 0]],
                         [progn, [store, i64, ['i64->ptr', st], 48, 4], [ret, 0]]
                     ],
@@ -794,7 +800,14 @@ xa_air_rt_w2p_xfer_fast_value() ->
                 ],
                 [
                     'if',
-                    ['or', ['==', sub, 40], ['==', sub, 144], ['==', sub, 176], ['!=', ['and', hdr, 1799], 0]],
+                    [
+                        'or',
+                        ['==', sub, 40],
+                        ['==', sub, 64],
+                        ['==', sub, 144],
+                        ['==', sub, 176],
+                        ['!=', ['and', hdr, 1799], 0]
+                    ],
                     [tailcall, "rt_w2p_xf_val_slow", st, w]
                 ],
                 [
@@ -938,6 +951,7 @@ xa_air_rt_w2p_xfer_part_04() ->
                                                         'or',
                                                         ['==', sub, 24],
                                                         ['==', sub, 40],
+                                                        ['==', sub, 64],
                                                         ['==', sub, 120],
                                                         ['==', sub, 152],
                                                         ['==', sub, 176],
@@ -974,7 +988,14 @@ xa_air_rt_w2p_xfer_part_04() ->
                                             ],
                                             [
                                                 'if',
-                                                ['or', ['==', csub, 40], ['==', csub, 144], ['==', csub, 176], ['!=', ['and', chdr, 1799], 0]],
+                                                [
+                                                    'or',
+                                                    ['==', csub, 40],
+                                                    ['==', csub, 64],
+                                                    ['==', csub, 144],
+                                                    ['==', csub, 176],
+                                                    ['!=', ['and', chdr, 1799], 0]
+                                                ],
                                                 [progn, [store, i64, stp, 16, used], [store, i64, stp, 40, cnt], [ret, scan, f]]
                                             ],
                                             [
@@ -1328,6 +1349,7 @@ xa_air_rt_w2p_xfer_pack_opt_piece_1() ->
         '->',
         [i64, i64],
         [attrs, noguard],
+        ['if', ['!=', [call, "rt_ext_bytes_prescan_no_host_chk", ['val->i64', v]], 0], [ret, 0, 4]],
         [
             'let*',
             [
@@ -1749,6 +1771,7 @@ xa_air_rt_w2p_xfer_part_06() ->
             '->',
             [val],
             [attrs, noguard],
+            ['if', ['==', status, 4], [ret, [data, "rt_d_w2p_eb_escape"]]],
             ['if', ['==', status, 3], [ret, [data, "rt_d_w2p_msg_xfer_big"]]],
             ['if', ['==', status, 1], [ret, [data, "rt_d_w2p_msg_xfer_cell"]]],
             [ret, [data, "rt_d_w2p_msg_xfer_bad"]]
@@ -1870,6 +1893,7 @@ xa_air_rt_w2p_xfer_part_06() ->
                                                         'or',
                                                         ['==', sub, 24],
                                                         ['==', sub, 40],
+                                                        ['==', sub, 64],
                                                         ['==', sub, 120],
                                                         ['==', sub, 152],
                                                         ['==', sub, 176],
@@ -3111,7 +3135,7 @@ xa_air_rt_w2p_tcp_part_05() ->
                 ],
                 [
                     'if',
-                    ['==', op, 3],
+                    ['or', ['==', op, 3], ['==', op, 22]],
                     [
                         progn,
                         ['if', ['u>', ['+', cur, 4], 'end'], [ret, 0]],

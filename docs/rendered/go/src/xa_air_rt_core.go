@@ -106,6 +106,7 @@ func xaAirRtCoreData() any {
 		[]any{alSym("data"), "rt_d_type_i32v", "string", "i32-vec"},
 		[]any{alSym("data"), "rt_d_type_slice", "string", "slice"},
 		[]any{alSym("data"), "rt_d_type_strbuf", "string", "strbuf"},
+		[]any{alSym("data"), "rt_d_type_eb", "string", "ext-bytes"},
 		[]any{alSym("data"), "rt_d_type_f64", "string", "f64"},
 		[]any{alSym("data"), "rt_d_type_u8v", "string", "u8-vec"},
 		[]any{alSym("data"), "rt_d_type_f64v", "string", "f64-vec"},
@@ -1113,6 +1114,11 @@ func xaAirRtCoreIoErrPart2() any {
 								alSym("if"),
 								[]any{alSym("=="), alSym("kind"), 208},
 								[]any{alSym("ret"), []any{alSym("data"), "rt_d_type_strbuf"}},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("=="), alSym("kind"), 64},
+								[]any{alSym("ret"), []any{alSym("data"), "rt_d_type_eb"}},
 							},
 							[]any{
 								alSym("if"),
@@ -2471,7 +2477,7 @@ func xaAirRtCoreGcPart1() any {
 						alSym("if"),
 						[]any{
 							alSym("!="),
-							[]any{alSym("and"), []any{alSym("shr"), 38305832, []any{alSym("shr"), alSym("sub"), 3}}, 1},
+							[]any{alSym("and"), []any{alSym("shr"), 38306088, []any{alSym("shr"), alSym("sub"), 3}}, 1},
 							0,
 						},
 						[]any{

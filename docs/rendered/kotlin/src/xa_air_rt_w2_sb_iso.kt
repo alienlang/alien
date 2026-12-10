@@ -3071,6 +3071,7 @@ private fun xaAirRtW2sJevPart06(): Any? {
                                     listOf("==", "sub", 232L),
                                     listOf("==", "sub", 168L),
                                     listOf("==", "sub", 40L),
+                                    listOf("==", "sub", 64L),
                                     listOf("==", "sub", 120L),
                                     listOf("==", "sub", 152L),
                                     listOf("==", "sub", 176L),
@@ -3102,6 +3103,11 @@ private fun xaAirRtW2sJevPart06(): Any? {
             listOf(listOf("v", "val"), listOf("lo", "i64"), listOf("hi", "i64")),
             "->",
             listOf("val"),
+            listOf(
+                "if",
+                listOf("!=", listOf("call", "rt_ext_bytes_prescan_no_host_chk", listOf("val->i64", "v")), 0L),
+                listOf("ret", listOf(null))
+            ),
             listOf(
                 "let*",
                 listOf(listOf("w", "i64", listOf("val->i64", "v")), listOf("tg", "i64", listOf("and", "w", 7L))),

@@ -1218,7 +1218,7 @@ def xa_acr_rt_core_tc_pool_get():
                         [
                             sym("call-void"),
                             "rt_acr_madvise_pages",
-                            [sym("+"), sym("tc"), 73728],
+                            [sym("+"), sym("tc"), 73760],
                             [sym("+"), sym("tc"), 122880],
                             sym("pg")
                         ]
@@ -2566,6 +2566,7 @@ def xa_acr_rt_core_msg_pool():
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("v")]],
             [
                 sym("let"),
                 [[sym("msg"), sym("i64"), [sym("call"), "rt_acr_msg_alloc"]]],
@@ -6735,6 +6736,7 @@ def xa_acr_rt_core_cap_copy():
                                                 [
                                                     sym("or"),
                                                     [sym("=="), sym("sub"), 24],
+                                                    [sym("=="), sym("sub"), 64],
                                                     [sym("=="), sym("sub"), 120],
                                                     [sym("=="), sym("sub"), 152],
                                                     [sym("=="), sym("sub"), 176],

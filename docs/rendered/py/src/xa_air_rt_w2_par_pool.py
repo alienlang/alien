@@ -4526,6 +4526,15 @@ def xa_air_rt_w2p_pool_part_15():
                 [sym("!="), [sym("and"), [sym("val->i64"), sym("fn")], 7], 4],
                 [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [None]]]
             ],
+            [
+                sym("impl"),
+                [sym("wasm32"), [sym("progn")]],
+                [
+                    sym("portable"),
+                    [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn")]],
+                    [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("xs")]]
+                ]
+            ],
             [sym("if"), [sym("=="), [sym("val->i64"), sym("xs")], 7], [sym("ret"), [None]]],
             [
                 sym("let"),
@@ -4854,6 +4863,15 @@ def xa_air_rt_w2p_pool_part_16():
                         ]
                     ],
                     [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), [None]]]
+                ],
+                [
+                    sym("impl"),
+                    [sym("wasm32"), [sym("progn")]],
+                    [
+                        sym("portable"),
+                        [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn")]],
+                        [sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("wv")]
+                    ]
                 ],
                 [
                     sym("let"),
@@ -6072,6 +6090,17 @@ def xa_air_rt_w2p_pfold_form():
                     ],
                     [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [None]]]
                 ],
+                [
+                    sym("impl"),
+                    [sym("wasm32"), [sym("progn")]],
+                    [
+                        sym("portable"),
+                        [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("map_fn")]],
+                        [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("combine")]],
+                        [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("init")]],
+                        [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("xs")]]
+                    ]
+                ],
                 [sym("if"), [sym("=="), [sym("val->i64"), sym("xs")], 7], [sym("ret"), sym("init")]]
             ],
             [
@@ -6623,6 +6652,11 @@ def xa_air_rt_w2p_par_run_form():
                                     ]
                                 ],
                                 [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), [None]]]
+                            ],
+                            [
+                                sym("impl"),
+                                [sym("wasm32"), [sym("progn")]],
+                                [sym("portable"), [sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("wt")]]
                             ]
                         ],
                         [
@@ -6765,6 +6799,7 @@ def xa_air_rt_w2p_pool_part_17():
                 ],
                 [
                     sym("portable"),
+                    [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("thunk")]],
                     [
                         sym("if"),
                         [

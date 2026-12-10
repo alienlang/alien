@@ -1655,7 +1655,7 @@ function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raT
   const rtSplit = xaRtBssSplit(xaAppendFast(rtBase, rtPal), 0n, 49n);
   const rtBssLabels = tail(tail(rtSplit));
   const ndata = xaNormInsts(xaAppendFast(head(rtSplit), udata));
-  const watch = xaObjStrSetLoop((al_truthy(libP) ? xaFfiLifecycleNames(libPfx) : ["main"]), xaObjStrSetLoop(xaObjExportCSyms(exps, null), new Map()));
+  const watch = xaObjStrSetLoop((al_truthy(libP) ? xaFfiLifecycleNamesForTgt(libPfx, tgtDesc) : ["main"]), xaObjStrSetLoop(xaObjExportCSyms(exps, null), new Map()));
   const _dup = xaObjX64SdefsCheckDup(rtSdefs, watch, xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, new Map())));
   const defM = (() => {
     const __th_1 = mapPut(new Map(), "xa_bss_base", true);
@@ -1672,7 +1672,11 @@ function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raT
   );
   const _xchk = xaObjCheckExts(extSyms, xaObjAllowedExtsTd(exts, tgtDesc));
   const expCsyms = xaObjExportCSyms(exps, null);
-  const gdefs = (al_truthy(libP) ? xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) : cons("main", expCsyms));
+  const gdefs = (
+    al_truthy(libP)
+      ? xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms)
+      : cons("main", expCsyms)
+  );
   const bopts = [
     cons(sym("lib-p"), libP),
     cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : "")),
@@ -1816,7 +1820,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
     const rtSplit = xaRtBssSplit(xaAppendFast(xaAppendFast(rtBase, rtPal), udata), 0n, 49n);
     const rtBssLabels = tail(tail(rtSplit));
     const ndata = xaNormInsts(head(rtSplit));
-    const watch = xaObjStrSetLoop((al_truthy(libP) ? xaFfiLifecycleNames(libPfx) : ["main"]), xaObjStrSetLoop(xaObjExportCSyms(exps, null), new Map()));
+    const watch = xaObjStrSetLoop((al_truthy(libP) ? xaFfiLifecycleNamesForTgt(libPfx, tgtDesc) : ["main"]), xaObjStrSetLoop(xaObjExportCSyms(exps, null), new Map()));
     const _dup = xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, new Map()));
     const defM = (() => {
       const __th_1 = mapPut(new Map(), "xa_bss_base", true);
@@ -1828,7 +1832,11 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
     const extSyms = xaObjX64CollectExts(ncode, defM, new Map(), null);
     const _xchk = xaObjCheckExts(extSyms, xaObjAllowedExtsTd(exts, tgtDesc));
     const expCsyms = xaObjExportCSyms(exps, null);
-    const gdefs = (al_truthy(libP) ? xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) : cons("main", expCsyms));
+    const gdefs = (
+      al_truthy(libP)
+        ? xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms)
+        : cons("main", expCsyms)
+    );
     const bopts = [
       cons(sym("lib-p"), libP),
       cons(sym("lib-pfx"), (stringp(libPfx) ? libPfx : "")),
@@ -2162,7 +2170,11 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
   const rtSplit = xaRtBssSplit(rtRaw, sym("lbl"), sym("zeros"));
   const dataAll = xaAppendFast(head(rtSplit), udata);
   const expCsyms = xaObjExportCSyms(exps, null);
-  const gdefs = (al_truthy(libP) ? xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) : cons("main", expCsyms));
+  const gdefs = (
+    al_truthy(libP)
+      ? xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms)
+      : cons("main", expCsyms)
+  );
   const watch = xaObjStrSetLoop(gdefs, new Map());
   const _dup = xaObjA64CheckDupLabels(dataAll, watch, xaObjA64CheckDupLabels(codeAll, watch, new Map()));
   const _xcol = xaObjCheckExternCollisions(exts, xaObjA64LabelSet(dataAll, xaObjA64LabelSet(codeAll, xaObjPairKeySet(tail(tail(rtSplit)), new Map()))));
@@ -2746,7 +2758,7 @@ function xaCompileAirObjOptsIrFpc(forms, tgtDesc, outObjPath, libP, libPfx, hdrP
   const _verify = (al_truthy(checkP) ? xaAirM4bVerifyUser(nth(1n, prep)) : true);
   const objBytes = xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, shk);
   if (al_truthy(hasHdr)) {
-    writeFile(hdrPath, xaFfiEmitHeaderExt(head(ffi), tail(ffi), pfx));
+    writeFile(hdrPath, xaFfiEmitHeaderForTgt(head(ffi), tail(ffi), pfx, td));
   }
   if (al_truthy(hasMm)) {
     writeFile(

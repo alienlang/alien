@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 162 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4827,6 +4827,132 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// Collect RHS expressions of binding list `bnds` (each `(var rhs)` or `((var : T) rhs)`), prepending onto `acc`.
+// local
+[[nodiscard]] AlVal xa_o2_cse_bnd_rhses(auto bnds, auto acc) {
+  if (al_is_null(bnds)) {
+    return acc;
+  } else {
+    const auto b = al_head(bnds);
+    return xa_o2_cse_bnd_rhses(
+      al_tail(bnds),
+      al_if((al_is_pair(b) && al_is_pair(al_tail(b))), [&]() { return al_cons(al_nth(int64_t{1}, b), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Collect RHS expressions of parallel-`let` sibling bindings evaluated strictly after index `idx`.
+// local
+[[nodiscard]] AlVal xa_o2_cse_later_rhses(auto allb, auto idx, auto cur, auto acc) {
+  if (al_is_null(allb)) {
+    return al_reverse(acc);
+  } else {
+    const auto b = al_head(allb);
+    return xa_o2_cse_later_rhses(
+      al_tail(allb),
+      idx,
+      al_fx_add(cur, int64_t{1}),
+      al_if(((cur > idx) && al_is_pair(b) && al_is_pair(al_tail(b))), [&]() { return al_cons(al_nth(int64_t{1}, b), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Collect expression lists from `cond` clauses onto `acc` without treating clause heads as call symbols.
+// local
+[[nodiscard]] AlVal xa_o2_cse_cond_exprs(auto clauses, auto acc) {
+  if (al_is_null(clauses)) {
+    return acc;
+  } else {
+    const auto cl = al_head(clauses);
+    return xa_o2_cse_cond_exprs(
+      al_tail(clauses),
+      al_if(al_is_pair(cl), [&]() { return xa_rev_prepend(cl, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Collect body expressions from `case` clauses onto `acc` without treating datum lists as calls.
+// local
+[[nodiscard]] AlVal xa_o2_cse_case_exprs(auto clauses, auto acc) {
+  if (al_is_null(clauses)) {
+    return acc;
+  } else {
+    const auto cl = al_head(clauses);
+    return xa_o2_cse_case_exprs(
+      al_tail(clauses),
+      al_if((al_is_pair(cl) && al_is_pair(al_tail(cl))), [&]() { return xa_rev_prepend(al_tail(cl), acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
+/// could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
+// local
+[[nodiscard]] AlVal xa_o2_cse_scope_has_ffi_p(auto stk, auto funs, auto ctxinfo) {
+  if (al_is_null(stk)) {
+    return nullptr;
+  } else {
+    const auto x = al_head(stk);
+    const auto rem = al_tail(stk);
+    if (al_is_null(al_is_pair(x))) {
+      return xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo);
+    } else if (al_is_sym(al_head(x)) &&
+      (al_equal(al_str(al_head(x)), "quote") || al_equal(al_str(al_head(x)), "__xa_vec_lit"))) {
+      return xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo);
+    } else if (al_is_sym(al_head(x))) {
+      const auto hn = al_str(al_head(x));
+      const auto cap = xa_op_required_cap(hn);
+      const auto frec = xa_sb_get_val(hn, funs);
+      if (al_equal(hn, "let") || al_equal(hn, "let*")) {
+        const auto bnds = al_if(al_is_pair(al_tail(x)), [&]() { return al_nth(int64_t{1}, x); }, [&]() { return nullptr; });
+        const auto body = al_if(al_is_pair(al_tail(x)), [&]() { return al_tail(al_tail(x)); }, [&]() { return nullptr; });
+        return xa_o2_cse_scope_has_ffi_p(
+          xa_o2_cse_bnd_rhses(bnds, xa_rev_prepend(body, rem)),
+          funs,
+          ctxinfo
+        );
+      } else if (al_equal(hn, "mv-let")) {
+        const auto rhs = al_if((al_is_pair(al_tail(x)) && al_is_pair(al_tail(al_tail(x)))), [&]() { return al_nth(int64_t{2}, x); }, [&]() { return nullptr; });
+        const auto body = al_if((al_is_pair(al_tail(x)) && al_is_pair(al_tail(al_tail(x)))), [&]() { return al_tail(al_tail(al_tail(x))); }, [&]() { return nullptr; });
+        return xa_o2_cse_scope_has_ffi_p(al_cons(rhs, xa_rev_prepend(body, rem)), funs, ctxinfo);
+      } else if (al_equal(hn, "cond")) {
+        return xa_o2_cse_scope_has_ffi_p(xa_o2_cse_cond_exprs(al_tail(x), rem), funs, ctxinfo);
+      } else if (al_equal(hn, "case")) {
+        const auto scr = al_if(al_is_pair(al_tail(x)), [&]() { return al_nth(int64_t{1}, x); }, [&]() { return nullptr; });
+        const auto cls = al_if(al_is_pair(al_tail(x)), [&]() { return al_tail(al_tail(x)); }, [&]() { return nullptr; });
+        return xa_o2_cse_scope_has_ffi_p(al_cons(scr, xa_o2_cse_case_exprs(cls, rem)), funs, ctxinfo);
+      } else if (al_equal(hn, "lambda") || al_equal(hn, "fn")) {
+        return xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo);
+      } else if (al_equal(hn, "set!")) {
+        const auto val = al_if((al_is_pair(al_tail(x)) && al_is_pair(al_tail(al_tail(x)))), [&]() { return al_nth(int64_t{2}, x); }, [&]() { return nullptr; });
+        return xa_o2_cse_scope_has_ffi_p(al_cons(val, rem), funs, ctxinfo);
+      } else if (al_equal(hn, "funcall") || al_equal(hn, "apply")) {
+        return true;
+      } else if (al_equal(cap, "ffi") || al_equal(cap, "io+ffi")) {
+        return true;
+      } else if ((!al_is_null(frec)) &&
+        al_is_null(xa_o2_funs_pure_raw_p(
+          hn,
+          funs,
+          xa_nth_safe(int64_t{6}, ctxinfo),
+          xa_nth_safe(int64_t{7}, ctxinfo),
+          al_nth(int64_t{2}, ctxinfo)
+        ))) {
+        return true;
+      } else if (al_is_null(frec) &&
+        al_is_null(xa_o2_special_head_p(hn)) &&
+        al_is_null(xa_o2_noncall_head_p(hn)) &&
+        al_is_null(xa_builtin_info(hn))) {
+        return true;
+      } else {
+        return xa_o2_cse_scope_has_ffi_p(xa_rev_prepend(al_tail(x), rem), funs, ctxinfo);
+      }
+    } else {
+      return xa_o2_cse_scope_has_ffi_p(xa_rev_prepend(x, rem), funs, ctxinfo);
+    }
+  }
+}
+
 /// Attempts dominating CSE for one `let`/`let*` binding: checks eligibility, verifies recurrence, and
 /// rewrites the scope.
 [[nodiscard]] AlVal xa_o2_try_cse_in(auto vname, auto rhs, auto scope, auto allb, auto idx, auto isstar, auto oshad, auto rtenv, auto mset, auto globs, auto ctxinfo) {
@@ -4851,6 +4977,13 @@ inline std::string al_string_downcase(std::string s) {
       } else {
         const auto watched = al_tail(ai);
         if (al_is_null(isstar) && al_truthy(xa_o2_cse_other_binds_p(watched, allb, idx, int64_t{0}))) {
+          return nullptr;
+        } else if ((!al_is_null(ctxinfo)) &&
+          (!(al_is_null(xa_sb_get_val(opname, al_nth(int64_t{1}, ctxinfo))))) &&
+          al_truthy([&]() -> AlVal {
+            const auto chk = al_if(al_is_null(isstar), [&]() { return xa_append_fast(xa_o2_cse_later_rhses(allb, idx, int64_t{0}, nullptr), scope); }, [&]() { return scope; });
+            return xa_o2_cse_scope_has_ffi_p(chk, al_nth(int64_t{1}, ctxinfo), ctxinfo);
+          }())) {
           return nullptr;
         } else if (al_truthy(xa_o2_cse_occurs_loop(xa_push_exprs_with(nullptr, nullptr, scope), rhs, watched))) {
           return xa_o2_cse_rw_list(scope, nullptr, nullptr, rhs, al_sym(vname), watched);

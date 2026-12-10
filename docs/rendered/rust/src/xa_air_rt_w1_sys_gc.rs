@@ -438,7 +438,7 @@ fn xa_air_rt_w1s_gc_major_fast_generic() -> Val {
                     sym("if"),
                     vec![
                         sym("=="),
-                        vec![sym("and"), vec![sym("shr"), 577282104, vec![sym("shr"), sym("sub"), 3]], 1],
+                        vec![sym("and"), vec![sym("shr"), 577282360, vec![sym("shr"), sym("sub"), 3]], 1],
                         0
                     ],
                     vec![
@@ -1188,7 +1188,7 @@ pub fn xa_air_rt_w1s_gc_major_sbin_generic() -> Val {
                     sym("if"),
                     vec![
                         sym("=="),
-                        vec![sym("and"), vec![sym("shr"), 577282104, vec![sym("shr"), sym("sub"), 3]], 1],
+                        vec![sym("and"), vec![sym("shr"), 577282360, vec![sym("shr"), sym("sub"), 3]], 1],
                         0
                     ],
                     vec![
@@ -3180,7 +3180,7 @@ fn xa_air_rt_w1s_gc_arena_routines_part_05() -> Val {
                                     sym("if"),
                                     vec![
                                         sym("=="),
-                                        vec![sym("and"), vec![sym("shr"), 577282104, vec![sym("shr"), sym("sub"), 3]], 1],
+                                        vec![sym("and"), vec![sym("shr"), 577282360, vec![sym("shr"), sym("sub"), 3]], 1],
                                         0
                                     ],
                                     vec![
@@ -3563,6 +3563,7 @@ fn xa_air_rt_w1s_gc_arena_routines_part_05() -> Val {
                         sym("or"),
                         vec![sym("=="), sym("sub"), 24],
                         vec![sym("=="), sym("sub"), 40],
+                        vec![sym("=="), sym("sub"), 64],
                         vec![sym("=="), sym("sub"), 120],
                         vec![sym("=="), sym("sub"), 152],
                         vec![sym("=="), sym("sub"), 176],
@@ -3765,6 +3766,7 @@ fn xa_air_rt_w1s_gc_arena_routines_part_06() -> Val {
                                             vec![sym("=="), sym("sub"), 24],
                                             vec![sym("=="), sym("sub"), 32],
                                             vec![sym("=="), sym("sub"), 40],
+                                            vec![sym("=="), sym("sub"), 64],
                                             vec![sym("=="), sym("sub"), 104],
                                             vec![sym("=="), sym("sub"), 120],
                                             vec![sym("=="), sym("sub"), 152],

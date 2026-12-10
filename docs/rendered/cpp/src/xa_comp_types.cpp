@@ -1047,6 +1047,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       "sym",
       "slice",
       "strbuf",
+      "ext-bytes",
       "pid",
       "vec",
       "pvec",
@@ -2533,9 +2534,66 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto xar_case_k = al_at_c<0>(hn);
     if (al_is_int(xar_case_k)) {
       switch (al_int(xar_case_k)) {
+        case int64_t{101}:
+        {
+          if (al_equal(argc, int64_t{1}) && al_equal(hn, "ext-bytes-from-str")) {
+            return "str";
+          } else if (al_equal(argc, int64_t{1}) && al_equal(hn, "ext-bytes-len")) {
+            return "ext-bytes";
+          } else if (al_equal(argc, int64_t{2}) &&
+            al_truthy(xa_str_in(
+              hn,
+              "ext-bytes-u8-at",
+              "ext-bytes-u16-at",
+              "ext-bytes-u32-at",
+              "ext-bytes-i64-at",
+              "ext-bytes-u64-at"
+            ))) {
+            if (al_equal(idx, int64_t{0})) {
+              return "ext-bytes";
+            } else {
+              return int64_t{1};
+            }
+          } else if (al_equal(argc, int64_t{2}) && al_equal(hn, "ext-bytes-eq")) {
+            return "ext-bytes";
+          } else if (al_equal(argc, int64_t{3}) &&
+            al_truthy(xa_str_in(hn, "ext-bytes-slice", "ext-bytes-to-str"))) {
+            if (al_equal(idx, int64_t{0})) {
+              return "ext-bytes";
+            } else {
+              return int64_t{1};
+            }
+          } else if (al_equal(argc, int64_t{3}) && al_equal(hn, "ext-bytes-eq-str-at")) {
+            if (al_equal(idx, int64_t{0})) {
+              return "ext-bytes";
+            } else if (al_equal(idx, int64_t{1})) {
+              return int64_t{1};
+            } else {
+              return "str";
+            }
+          } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "ext-bytes-crc32c")) {
+            if (al_equal(idx, int64_t{1})) {
+              return "ext-bytes";
+            } else {
+              return int64_t{1};
+            }
+          } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "ext-bytes-cmp-str-range")) {
+            if (al_equal(idx, int64_t{0})) {
+              return "ext-bytes";
+            } else if (al_equal(idx, int64_t{3})) {
+              return "str";
+            } else {
+              return int64_t{1};
+            }
+          } else {
+            return int64_t{0};
+          }
+        }
         case int64_t{102}:
         {
-          if ((al_equal(hn, "fx-") && (al_equal(argc, int64_t{1}) || al_equal(argc, int64_t{2}))) ||
+          if (al_equal(argc, int64_t{1}) && al_equal(hn, "ffi-ext-bytes-wrap")) {
+            return int64_t{1};
+          } else if ((al_equal(hn, "fx-") && (al_equal(argc, int64_t{1}) || al_equal(argc, int64_t{2}))) ||
             (al_equal(argc, int64_t{2}) &&
               al_truthy(xa_str_in(
                 hn,

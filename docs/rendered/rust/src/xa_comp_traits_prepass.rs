@@ -2103,6 +2103,7 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-handle-poison") ||
                     (nm == "ffi-handle-free") ||
                     (nm == "ffi-handle-valid-p") ||
+                    (nm == "ffi-ext-bytes-wrap") ||
                     (nm == "ffi-secret-alloc") ||
                     (nm == "ffi-zeroize!") ||
                     (nm == "ffi-write-u8") ||

@@ -2089,18 +2089,21 @@ fun xaBeX64EmitLibLifecycleWrappersTd(libPfx: Any?, td: Any?): Any? {
         }
         tcR15P != null -> {
             return xaAppendFast(
-                listOf(
-                    listOf(0L, pfx + "alien_abi_version"),
-                    listOf(4L, 0L, 1L),
-                    listOf(21L),
-                    listOf(0L, pfx + "alien_lib_init"),
-                    listOf(7L, "rt_lib_init"),
-                    listOf(0L, pfx + "alien_lib_thread_detach"),
-                    listOf(7L, "rt_lib_thread_detach"),
-                    listOf(0L, pfx + "alien_lib_shutdown"),
-                    listOf(7L, "rt_lib_shutdown"),
-                    listOf(0L, pfx + "alien_last_error"),
-                    listOf(7L, "rt_lib_last_error")
+                xaAppendFast(
+                    xaBeX64EmitEbLifecycleWrappers(pfx),
+                    listOf(
+                        listOf(0L, pfx + "alien_abi_version"),
+                        listOf(4L, 0L, 1L),
+                        listOf(21L),
+                        listOf(0L, pfx + "alien_lib_init"),
+                        listOf(7L, "rt_lib_init"),
+                        listOf(0L, pfx + "alien_lib_thread_detach"),
+                        listOf(7L, "rt_lib_thread_detach"),
+                        listOf(0L, pfx + "alien_lib_shutdown"),
+                        listOf(7L, "rt_lib_shutdown"),
+                        listOf(0L, pfx + "alien_last_error"),
+                        listOf(7L, "rt_lib_last_error")
+                    )
                 ),
                 xaBeX64EmitTcR15LibHelpers()
             )
