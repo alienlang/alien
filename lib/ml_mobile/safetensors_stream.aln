@@ -21,7 +21,7 @@
           StWriteTensor make-stwritetensor stwritetensor-name stwritetensor-dtype stwritetensor-shape
           stwritetensor-raw
           st-dtype-size st-numel st-buf-reader st-stream-header st-parse-header st-find-tensor
-          st-read-f32 st-write st-write-header-only
+          st-widen-f32 st-read-f32 st-write st-write-header-only
           f32-bytes-to-f16 q8-0-quantize-row q8-0-quantize q8-0-scales-finite-p)
 
   ;; One tensor of a parsed header: name, dtype string, shape, absolute file offset and byte length.
@@ -401,6 +401,14 @@
   (def- bf16-to-f32 ((s str) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n) (bytes-concat (reverse acc)) (bf16-to-f32 s (fx+ i 2) n (cons (cat (ad/zeros 2) (sub s i (fx+ i 2))) acc))))
 
+  ;; Widen raw bytes of dtype dt ("F32", "F16" or "BF16") to little-endian F32 bytes, failing naming `name`.
+  (def st-widen-f32 ((name str) (dt str) (raw str)) -> (pair bool (pair str str))
+    (cond
+      ((equal dt "F32") (cons t (cons "" raw)))
+      ((equal dt "F16") (cons t (cons "" (f16-to-f32 raw 0 (len raw) nil))))
+      ((equal dt "BF16") (cons t (cons "" (bf16-to-f32 raw 0 (len raw) nil))))
+      (t (cons nil (cons (cat "unsupported safetensors dtype " (cat dt (cat " for tensor: " name))) "")))))
+
   ;; Read tensor t as little-endian F32 bytes through fetch: (ok . (err . bytes)); F16 and BF16 widen exactly and
   ;; every other dtype fails naming the tensor.
   (def (st-read-f32 !e) ((fetch (fn (i64 i64) str !e)) (t0 StTensor)) -> (pair bool (pair str str)) !e
@@ -408,11 +416,9 @@
       (if (not (or (equal dt "F32") (equal dt "F16") (equal dt "BF16")))
         (cons nil (cons (cat "unsupported safetensors dtype " (cat dt (cat " for tensor: " nm))) ""))
         (let ((raw (funcall fetch (sttensor-offset t0) (sttensor-nbytes t0))))
-          (cond
-            ((not (fx= (len raw) (sttensor-nbytes t0))) (cons nil (cons (cat "short read of safetensors tensor: " nm) "")))
-            ((equal dt "F32") (cons t (cons "" raw)))
-            ((equal dt "F16") (cons t (cons "" (f16-to-f32 raw 0 (len raw) nil))))
-            (t (cons t (cons "" (bf16-to-f32 raw 0 (len raw) nil)))))))))
+          (if (not (fx= (len raw) (sttensor-nbytes t0)))
+            (cons nil (cons (cat "short read of safetensors tensor: " nm) ""))
+            (st-widen-f32 nm dt raw))))))
 
   ;; ---- Writer ----
 

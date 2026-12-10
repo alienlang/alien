@@ -6,10 +6,11 @@
 ;;; tensors (such as 147 MiB Llama 3.2 1B token_embd.weight) in bounded <= 16 MiB chunks / R=4 row
 ;;; tiles so Alien's 64 MiB string limit is never approached. Writes to an exclusive sibling temp file,
 ;;; verifies exact byte lengths and final file size, patches XXH64 at offset 56, and publishes via
-;;; atomic `sys-rename` (unlinking the temp file on any error). Also hosts the file-backed vision entry point
-;;; `pack-safetensors-vision-file`: a SigLIP or CLIP `.safetensors` checkpoint (the official SigLIP base file is
-;;; 812,672,320 bytes, far above the 64 MiB `read-file` limit) is streamed through an `!fs-ro` positional reader,
-;;; header first, then one tensor at a time, into ml_mobile.packer_vision.
+;;; atomic `sys-rename` (unlinking the temp file on any error). Also hosts the streaming file-backed vision
+;;; entry point `pack-safetensors-vision-file`: a SigLIP or CLIP `.safetensors` checkpoint (the official SigLIP
+;;; base file is 812,672,320 bytes and its packed AMPK output is 100-186 MiB, both above the 64 MiB string limit)
+;;; is streamed through `!fs-ro` positional reads and `!fs` positional writes with streaming XXH64 and atomic
+;;; sibling `sys-rename`, never materializing the full input or output into one Alien string.
 ;;; Compiles cleanly with `--lib-dir lib --strict-types --caps fs,fs-ro`.
 
 (module ml_mobile.gguf_pack_io
@@ -464,7 +465,7 @@
                      (progn (sys-unlink tmp) (cons nil "atomic rename failed publishing AMPK")))
                     (t (cons t "")))))))))))
 
-  ;; ---- File-backed `.safetensors` vision packing ----
+  ;; ---- Streaming file-backed `.safetensors` vision packing ----
 
   ;; Exactly cnt bytes of open fd (fsize bytes) at off in <= 4 MiB positional reads, or "" when the range leaves
   ;; [0, fsize), exceeds 64 MiB or the file ends early: the `!fs-ro` fetch of pack-safetensors-vision-file.
@@ -473,23 +474,256 @@
       ""
       (let ((r (pread-exact fd off cnt))) (if (car r) (cdr r) ""))))
 
-  ;; Pack an on-disk SigLIP (arch 7) or CLIP (arch 8) `.safetensors` file into a validated AMPK v1 package through
-  ;; bounded positional reads (header, then each tensor once), never reading the whole file: (ok . package bytes)
-  ;; or (nil . message). Each tensor must stay below the 64 MiB string limit (every vision tensor does).
-  (def pack-safetensors-vision-file ((arch i64) (path str) (heads i64) (wfmt i64) (layout i64) (max-threads i64))
+  ;; Stream one plain F32 vision segment (widening F16/BF16 and verifying finiteness) in <= 8 MiB F32 chunks.
+  (def- stream-vis-f32-seg ((in-fd i64) (out-fd i64) (name str) (sdt str) (src-off i64) (rem i64)
+                            (dst-off i64) (written i64) (st XxhState))
+    -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+    (if (fx<= rem 0)
+      (cons t (cons "" (cons written st)))
+      (let* ((cap (if (fx= (st/st-dtype-size sdt) 2) 4194304 8388608))
+             (step (if (fx> rem cap) cap rem))
+             (rr (pread-exact in-fd src-off step)))
+        (if (not (car rr))
+          (cons nil (cons (cdr rr) (cons written st)))
+          (let ((dec (pv/vision-decode-f32 name sdt (cdr rr))))
+            (if (not (car dec))
+              (cons nil (cons (car (cdr dec)) (cons written st)))
+              (let ((chunk (cdr (cdr dec))))
+                (if (not (fx= (pwrite-exact out-fd dst-off chunk) 0))
+                  (cons nil (cons "fd-pwrite failed streaming vision F32 chunk" (cons written st)))
+                  (stream-vis-f32-seg in-fd out-fd name sdt (fx+ src-off step) (fx- rem step)
+                                      (fx+ dst-off (len chunk)) (fx+ written (len chunk)) (xxh-update st chunk))))))))))
+
+  ;; Stream one row-tiled conversion pass of a projection VisTask (`want-scale=nil` for quant, `t` for scale).
+  (def- stream-vis-proj-pass ((in-fd i64) (out-fd i64) (t0 pv/VisTask) (r i64) (rows i64) (tile-rows i64)
+                              (k i64) (src-row-b i64) (dst-off i64) (want-scale bool) (written i64) (st XxhState))
+    -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+    (if (fx>= r rows)
+      (cons t (cons "" (cons written st)))
+      (let* ((rem (fx- rows r))
+             (rc (if (fx> rem tile-rows) tile-rows rem))
+             (rr (pread-exact in-fd (fx+ (pv/vistask-src-off t0) (fx* r src-row-b)) (fx* rc src-row-b))))
+        (if (not (car rr))
+          (cons nil (cons (cdr rr) (cons written st)))
+          (let ((cv (pv/vision-convert-proj (pv/vistask-name t0) (pv/vistask-src-dtype t0) (cdr rr) k rc
+                                            (pv/vistask-dst-dtype t0) (pv/vistask-layout t0))))
+            (if (not (car cv))
+              (cons nil (cons (car (cdr cv)) (cons written st)))
+              (let ((piece (if want-scale (cdr (cdr (cdr cv))) (car (cdr (cdr cv))))))
+                (if (not (fx= (pwrite-exact out-fd dst-off piece) 0))
+                  (cons nil (cons "fd-pwrite failed streaming vision projection tile" (cons written st)))
+                  (stream-vis-proj-pass in-fd out-fd t0 (fx+ r rc) rows tile-rows k src-row-b
+                                        (fx+ dst-off (len piece)) want-scale (fx+ written (len piece))
+                                        (xxh-update st piece))))))))))
+
+  ;; Stream one projection VisTask (fast single-pass <= 16 MiB F32, or bounded <= 4 MiB row-tiled pass).
+  (def- stream-vis-proj-task ((in-fd i64) (out-fd i64) (woff i64) (t0 pv/VisTask) (st0 XxhState))
+    -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+    (let* ((ddt (pv/vistask-dst-dtype t0)) (lay (pv/vistask-layout t0))
+           (ds (pv/vistask-dims t0)) (k (car ds)) (rows (cadr ds))
+           (qo (pv/vistask-qoff t0)) (ql (pv/vistask-qlen t0))
+           (so (pv/vistask-soff t0)) (sl (pv/vistask-slen t0)))
+      (cond
+        ((fx= ddt 0)
+         (let ((r (stream-vis-f32-seg in-fd out-fd (pv/vistask-name t0) (pv/vistask-src-dtype t0)
+                                      (pv/vistask-src-off t0) (pv/vistask-src-nbytes t0) (fx+ woff qo) 0 st0)))
+           (cond
+             ((not (car r)) r)
+             ((or (not (fx= (car (cdr (cdr r))) ql)) (not (fx= sl 0)))
+              (cons nil (cons (cat "vision F32 byte count mismatch on " (pv/vistask-name t0)) (cons qo st0))))
+             (t (cons t (cons "" (cons (fx+ qo ql) (cdr (cdr (cdr r))))))))))
+        ((fx<= (fx* rows (fx* k 4)) 16777216)
+         (let ((rr (pread-exact in-fd (pv/vistask-src-off t0) (pv/vistask-src-nbytes t0))))
+           (if (not (car rr))
+             (cons nil (cons (cdr rr) (cons qo st0)))
+             (let ((cv (pv/vision-convert-proj (pv/vistask-name t0) (pv/vistask-src-dtype t0) (cdr rr) k rows ddt lay)))
+               (if (not (car cv))
+                 (cons nil (cons (car (cdr cv)) (cons qo st0)))
+                 (let ((qb (car (cdr (cdr cv)))) (sb (cdr (cdr (cdr cv)))))
+                   (cond
+                     ((or (not (fx= (len qb) ql)) (not (fx= (len sb) sl)))
+                      (cons nil (cons (cat "vision projection byte count mismatch on " (pv/vistask-name t0)) (cons qo st0))))
+                     ((not (fx= (pwrite-exact out-fd (fx+ woff qo) qb) 0))
+                      (cons nil (cons "fd-pwrite failed on vision projection quant" (cons qo st0))))
+                     ((fx= sl 0) (cons t (cons "" (cons (fx+ qo ql) (xxh-update st0 qb)))))
+                     (t (let* ((st1 (xxh-update st0 qb)) (c1 (fx+ qo ql))
+                               (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
+                          (cond
+                            ((not (car z2)) (cons nil (cons "vision scale pad write failed or negative gap" (cons c1 st1))))
+                            ((not (fx= (pwrite-exact out-fd (fx+ woff so) sb) 0))
+                             (cons nil (cons "fd-pwrite failed on vision projection scale" (cons c1 (cdr z2)))))
+                            (t (cons t (cons "" (cons (fx+ so sl) (xxh-update (cdr z2) sb)))))))))))))))
+        (t
+         (let* ((rf (cond ((fx= lay 1) 4) ((fx= lay 2) 8) (t 1)))
+                (src-row-b (fx* k (st/st-dtype-size (pv/vistask-src-dtype t0))))
+                (raw-tr (fx/ 4194304 (fx* 4 k)))
+                (tr-al (fx- raw-tr (fxand raw-tr (fx- rf 1))))
+                (tile-rows (if (fx< tr-al rf) rf tr-al))
+                (qp (stream-vis-proj-pass in-fd out-fd t0 0 rows tile-rows k src-row-b (fx+ woff qo) nil 0 st0)))
+           (cond
+             ((not (car qp)) (cons nil (cons (car (cdr qp)) (cons qo st0))))
+             ((not (fx= (car (cdr (cdr qp))) ql))
+              (cons nil (cons (cat "tiled vision quant count mismatch on " (pv/vistask-name t0)) (cons qo st0))))
+             ((fx= sl 0) (cons t (cons "" (cons (fx+ qo ql) (cdr (cdr (cdr qp)))))))
+             (t (let* ((st1 (cdr (cdr (cdr qp)))) (c1 (fx+ qo ql))
+                       (z2 (pwrite-zeros-xxh out-fd (fx+ woff c1) (fx- so c1) st1)))
+                  (if (not (car z2))
+                    (cons nil (cons "tiled vision scale pad write failed or negative gap" (cons c1 st1)))
+                    (let ((sp (stream-vis-proj-pass in-fd out-fd t0 0 rows tile-rows k src-row-b (fx+ woff so) t 0 (cdr z2))))
+                      (cond
+                        ((not (car sp)) (cons nil (cons (car (cdr sp)) (cons c1 (cdr z2)))))
+                        ((not (fx= (car (cdr (cdr sp))) sl))
+                         (cons nil (cons (cat "tiled vision scale count mismatch on " (pv/vistask-name t0)) (cons c1 (cdr z2)))))
+                        (t (cons t (cons "" (cons (fx+ so sl) (cdr (cdr (cdr sp))))))))))))))))))
+
+  ;; Row-tiled streaming loop for SigLIP's precomputed probe query q = probe Wq^T + bq.
+  (def- stream-vis-probe-loop ((in-fd i64) (out-fd i64) (sl pv/VisStreamLayout) (pr-f32 str) (bq-f32 str)
+                               (e i64) (r i64) (tile-rows i64) (src-row-b i64) (dst-off i64) (written i64) (st XxhState))
+    -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+    (if (fx>= r e)
+      (cons t (cons "" (cons written st)))
+      (let* ((rem (fx- e r))
+             (rc (if (fx> rem tile-rows) tile-rows rem))
+             (rr (pread-exact in-fd (fx+ (pv/visstreamlayout-inproj-w-off sl) (fx* r src-row-b)) (fx* rc src-row-b))))
+        (if (not (car rr))
+          (cons nil (cons (cdr rr) (cons written st)))
+          (let ((dw (pv/vision-decode-f32 "vision_model.head.attention.in_proj_weight"
+                                          (pv/visstreamlayout-inproj-w-dtype sl) (cdr rr))))
+            (if (not (car dw))
+              (cons nil (cons (car (cdr dw)) (cons written st)))
+              (let ((qt (pv/vision-probe-query-tile pr-f32 (cdr (cdr dw)) bq-f32 e r rc)))
+                (if (not (car qt))
+                  (cons nil (cons (car (cdr qt)) (cons written st)))
+                  (let ((chunk (cdr (cdr qt))))
+                    (if (not (fx= (pwrite-exact out-fd dst-off chunk) 0))
+                      (cons nil (cons "fd-pwrite failed on SigLIP probe query" (cons written st)))
+                      (stream-vis-probe-loop in-fd out-fd sl pr-f32 bq-f32 e (fx+ r rc) tile-rows src-row-b
+                                             (fx+ dst-off (len chunk)) (fx+ written (len chunk))
+                                             (xxh-update st chunk))))))))))))
+
+  ;; Stream SigLIP's precomputed probe query tensor in bounded <= 4 MiB weight tiles.
+  (def- stream-vis-probe ((in-fd i64) (out-fd i64) (sl pv/VisStreamLayout) (dst-off i64) (qlen i64) (st0 XxhState))
+    -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+    (let* ((e (pv/viscfg-emb (pv/visstreamlayout-cfg sl)))
+           (bdt (pv/visstreamlayout-inproj-b-dtype sl))
+           (rp (pread-exact in-fd (pv/visstreamlayout-probe-off sl) (pv/visstreamlayout-probe-nbytes sl)))
+           (rb (pread-exact in-fd (pv/visstreamlayout-inproj-b-off sl) (fx* e (st/st-dtype-size bdt)))))
+      (cond
+        ((not (car rp)) (cons nil (cons (cdr rp) (cons 0 st0))))
+        ((not (car rb)) (cons nil (cons (cdr rb) (cons 0 st0))))
+        (t (let ((dp (pv/vision-decode-f32 "vision_model.head.probe" (pv/visstreamlayout-probe-dtype sl) (cdr rp)))
+                 (db (pv/vision-decode-f32 "vision_model.head.attention.in_proj_bias" bdt (cdr rb))))
+             (cond
+               ((not (car dp)) (cons nil (cons (car (cdr dp)) (cons 0 st0))))
+               ((not (car db)) (cons nil (cons (car (cdr db)) (cons 0 st0))))
+               (t (let* ((wdt (pv/visstreamlayout-inproj-w-dtype sl))
+                         (src-row-b (fx* e (st/st-dtype-size wdt)))
+                         (raw-tr (fx/ 4194304 (fx* 4 e)))
+                         (tile-rows (if (fx< raw-tr 1) 1 raw-tr))
+                         (r (stream-vis-probe-loop in-fd out-fd sl (cdr (cdr dp)) (cdr (cdr db)) e 0 tile-rows src-row-b dst-off 0 st0)))
+                    (cond
+                      ((not (car r)) r)
+                      ((not (fx= (car (cdr (cdr r))) qlen))
+                       (cons nil (cons "SigLIP probe query byte count mismatch" (cons 0 st0))))
+                      (t r))))))))))
+
+  ;; Stream one VisTask into WEIGHTS (zero-padding any alignment gap before qoff).
+  (def- stream-vis-one-task ((in-fd i64) (out-fd i64) (sl pv/VisStreamLayout) (cur i64) (t0 pv/VisTask) (st XxhState))
+    -> (pair bool (pair str (pair i64 XxhState))) (!fs !fs-ro)
+    (let* ((woff (pv/visstreamlayout-weights-off sl))
+           (k (pv/vistask-kind t0)) (qo (pv/vistask-qoff t0)) (ql (pv/vistask-qlen t0))
+           (z1 (pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- qo cur) st)))
+      (if (not (car z1))
+        (cons nil (cons "vision tensor pad write failed or negative gap" (cons cur st)))
+        (let ((st0 (cdr z1)))
+          (cond
+            ((fx= k 0)
+             (let ((r (stream-vis-f32-seg in-fd out-fd (pv/vistask-name t0) (pv/vistask-src-dtype t0)
+                                          (pv/vistask-src-off t0) (pv/vistask-src-nbytes t0) (fx+ woff qo) 0 st0)))
+               (cond
+                 ((not (car r)) (cons nil (cons (car (cdr r)) (cons cur st0))))
+                 ((or (not (fx= (car (cdr (cdr r))) ql)) (not (fx= (pv/vistask-slen t0) 0)))
+                  (cons nil (cons (cat "vision F32 byte count mismatch on " (pv/vistask-name t0)) (cons cur st0))))
+                 (t (cons t (cons "" (cons (fx+ qo ql) (cdr (cdr (cdr r))))))))))
+            ((fx= k 1) (stream-vis-proj-task in-fd out-fd woff t0 st0))
+            (t (let ((r (stream-vis-probe in-fd out-fd sl (fx+ woff qo) ql st0)))
+                 (if (not (car r))
+                   (cons nil (cons (car (cdr r)) (cons cur st0)))
+                   (cons t (cons "" (cons (fx+ qo ql) (cdr (cdr (cdr r))))))))))))))
+
+  ;; Stream all vision tasks sequentially from `in-fd` to `out-fd` + XXH64, ending with trailing WEIGHTS pad.
+  (def- stream-vis-weights-loop ((in-fd i64) (out-fd i64) (sl pv/VisStreamLayout) (cur i64)
+                                 (ts (list pv/VisTask)) (st XxhState))
+    -> (pair bool (pair str XxhState)) (!fs !fs-ro)
+    (if (null ts)
+      (let* ((woff (pv/visstreamlayout-weights-off sl)) (wsize (pv/visstreamlayout-weights-size sl))
+             (zr (pwrite-zeros-xxh out-fd (fx+ woff cur) (fx- wsize cur) st)))
+        (if (car zr) (cons t (cons "" (cdr zr))) (cons nil (cons "fd-pwrite failed on vision trailing pad" st))))
+      (let ((r (stream-vis-one-task in-fd out-fd sl cur (car ts) st)))
+        (if (not (car r))
+          (cons nil (cons (car (cdr r)) (cdr (cdr (cdr r)))))
+          (stream-vis-weights-loop in-fd out-fd sl (car (cdr (cdr r))) (cdr ts) (cdr (cdr (cdr r))))))))
+
+  ;; Write validated vision prefix + streamed weight tensors to an exclusive sibling temp file, patch XXH64 at
+  ;; offset 56, verify exact file size, close, and atomically rename to `out-path`.
+  (def- write-stream-vision-ampk ((in-fd i64) (out-path str) (sl pv/VisStreamLayout)) -> (pair bool str) (!fs !fs-ro)
+    (let* ((op (open-sibling-tmp out-path 0)) (out-fd (car op)) (tmp (cdr op)))
+      (if (fx< out-fd 0)
+        (cons nil (cat "failed to create sibling temp file for: " out-path))
+        (let* ((pref (pv/visstreamlayout-prefix sl))
+               (w0 (pwrite-exact out-fd 0 pref)))
+          (if (not (fx= w0 0))
+            (abort-tmp out-fd tmp "fd-pwrite failed on vision AMPK prefix")
+            (let* ((st0 (xxh-update (xxh-init) pref))
+                   (wr (stream-vis-weights-loop in-fd out-fd sl 0 (pv/visstreamlayout-tasks sl) st0)))
+              (if (not (car wr))
+                (abort-tmp out-fd tmp (car (cdr wr)))
+                (let* ((dig (xxh-final (cdr (cdr wr))))
+                       (wp (pwrite-exact out-fd 56 dig))
+                       (fsz (fd-size out-fd)))
+                  (cond
+                    ((not (fx= wp 0)) (abort-tmp out-fd tmp "fd-pwrite failed patching vision XXH64"))
+                    ((not (fx= fsz (pv/visstreamlayout-file-size sl)))
+                     (abort-tmp out-fd tmp "output vision AMPK file size mismatch before publish"))
+                    ((not (fx= (fd-close out-fd) 0))
+                     (progn (sys-unlink tmp) (cons nil "fd-close failed on output vision AMPK")))
+                    ((not (sys-rename tmp out-path))
+                     (progn (sys-unlink tmp) (cons nil "atomic rename failed publishing vision AMPK")))
+                    (t (cons t "")))))))))))
+
+  ;; Inner streaming vision driver with open `in-fd`.
+  (def- pack-vision-from-fd ((arch i64) (in-fd i64) (out-path str) (heads i64) (wfmt i64) (layout i64) (max-threads i64))
     -> (pair bool str) (!fs !fs-ro)
-    (if (not (regular-stat-p (sys-stat path)))
-      (cons nil (cat "input safetensors is not a regular file: " path))
-      (let ((fd (fd-open path 64 0)))
-        (if (fx< fd 0)
-          (cons nil (cat "failed to open input safetensors: " path))
-          (let* ((fsize (fd-size fd))
-                 (hr (if (fx< fsize 0)
-                       (cons nil (cons "failed to stat input safetensors" nil))
-                       (st/st-stream-header (lambda ((off i64) (cnt i64)) -> str (fd-range-read fd fsize off cnt)) fsize)))
-                 (h (cdr (cdr hr)))
-                 (res (if (null h)
-                        (cons nil (car (cdr hr)))
-                        (pv/pack-safetensors-vision arch h (lambda ((off i64) (cnt i64)) -> str (fd-range-read fd fsize off cnt))
-                                                    heads wfmt layout max-threads))))
-            (progn (fd-close fd) res)))))))
+    (let ((fsize (fd-size in-fd)))
+      (if (fx< fsize 0)
+        (cons nil "failed to stat input safetensors")
+        (let* ((hr (st/st-stream-header (lambda ((off i64) (cnt i64)) -> str (fd-range-read in-fd fsize off cnt)) fsize))
+               (h (cdr (cdr hr))))
+          (if (or (not (car hr)) (null h))
+            (cons nil (car (cdr hr)))
+            (let* ((pr (pv/vision-plan-stream arch h heads wfmt layout max-threads))
+                   (sl (cdr (cdr pr))))
+              (if (or (not (car pr)) (null sl))
+                (cons nil (car (cdr pr)))
+                (write-stream-vision-ampk in-fd out-path sl))))))))
+
+  ;; Stream-pack an on-disk SigLIP (arch 7) or CLIP (arch 8) `.safetensors` file directly to `out-path` as a
+  ;; validated AMPK v1 package via bounded `fd-pread`/`fd-pwrite`, streaming XXH64 and atomic sibling `sys-rename`.
+  ;; Never materializes the full input or output into a single Alien string (supports 812 MiB inputs and > 64 MiB
+  ;; outputs such as real SigLIP/CLIP towers). Returns `(t . "")` on success or `(nil . message)` on failure.
+  (def pack-safetensors-vision-file ((arch i64) (in-path str) (out-path str) (heads i64)
+                                     (wfmt i64) (layout i64) (max-threads i64))
+    -> (pair bool str) (!fs !fs-ro)
+    (let ((in-st (sys-stat in-path)) (out-st (sys-stat out-path)))
+      (cond
+        ((not (regular-stat-p in-st))
+         (cons nil (cat "input safetensors is not a regular file: " in-path)))
+        ((dir-stat-p out-st)
+         (cons nil (cat "output AMPK path is a directory: " out-path)))
+        ((or (equal in-path out-path) (same-inode-p in-st out-st))
+         (cons nil "input and output paths refer to the same file"))
+        (t (let ((in-fd (fd-open in-path 64 0)))
+             (if (fx< in-fd 0)
+               (cons nil (cat "failed to open input safetensors: " in-path))
+               (let ((res (pack-vision-from-fd arch in-fd out-path heads wfmt layout max-threads)))
+                 (progn (fd-close in-fd) res)))))))))
