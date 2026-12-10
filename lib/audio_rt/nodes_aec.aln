@@ -1,0 +1,318 @@
+;;; audio_rt.nodes_aec -- W9 Partitioned-Block Frequency-Domain Adaptive Filter (PFDAF) Acoustic Echo
+;;; Canceller with capture-validity discontinuity freeze, double-talk detection, and spectral residual
+;;; echo suppression (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 8.5, 9, 10.1, and 10.4). Pure.
+;;;
+;;; Full-duplex voice bus layout (section 8.5):
+;;;   Inputs:  0 = capture (microphone), 1 = far_end (render reference), 2 = capture_validity (0.0 or 1.0)
+;;;   Outputs: 0 = speaker (render pass-through), 1 = send (echo-cancelled microphone signal)
+;;; Algorithm:
+;;;   - Block size B = 128 frames, FFT size N = 256 (2-in-1 stereo SIMD128 FFT via `audio_rt.nodes_fft`
+;;;     transforms both far_end and capture in a single 256-pt complex FFT; overlap-save linear filtering).
+;;;   - P = 12 partitions (96 ms tail at 16 kHz; FDL ring of 16 slots, transposed `[j][slot]` SIMD128 layout).
+;;;   - Sub-band normalized NLMS weight update with gradient constraint (zero-padded time-domain projection
+;;;     every block or unconstrained damped PFDAF with smooth power normalization), capture-validity gate
+;;;     (any invalid sample `val < 0.5` freezes weight adaptation), coherence-based double-talk detector
+;;;     (reduces step size when near-end energy exceeds echo), and Wiener residual echo suppressor.
+(module audio_rt.nodes_aec
+  (export
+    w9-aec-program)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_fft :as nfft)
+
+  ;; Exact f32 constant expression.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Exact TF32x4 splat constant expression.
+  (def- kv4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
+
+  ;; Signed 32-bit integer constant expression.
+  (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
+
+  ;; Guarded + denormal-flushed scalar or vector expression for §5.3 state stores.
+  (def- safe-t ((ty ir/Ty) (u ir/Expr)) -> ir/Expr
+    (ir/XFUn (ir/FFlush) ty (ir/XGuard ty u (if (equal ty (ir/TF32x4)) (kv4 0.0) (kf32 0.0)))))
+
+  ;; Complex FMA helper: `a * b + c` or `c - a * b` when `sub-p`.
+  (def- fmac ((fused bool) (ty ir/Ty) (sub-p bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused
+      (ir/XFma ty (if sub-p (ir/XFUn (ir/FNeg) ty a) a) b c)
+      (ir/XFBin (if sub-p (ir/FSub) (ir/FAdd)) ty c (ir/XFBin (ir/FMul) ty a b))))
+
+  ;; Emit W9 PFDAF echo estimation (`Y_hat = sum_{p=0..11} X_{pos-p} * W_p`) + FDL push + per-bin power `pwr_x`.
+  (def- emit-aec-predict ((fused bool)) -> (list ir/Stmt)
+    (let* ((i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (fdl-wr (ir/IAdd (ir/IMulc 64 (ir/IVar "j")) (ir/IMulc 4 (ir/IClamp 0 15 (ir/IVar "pos")))))
+           (fdl-rd (ir/IAdd (ir/IMulc 64 (ir/IVar "j")) (ir/IMulc 4 (ir/IClamp 0 15 (ir/IVar "slot")))))
+           (w-ix (ir/IAdd (ir/IMulc 48 (ir/IVar "j")) (ir/IMulc 4 (ir/IVar "p"))))
+           (bin-ix (ir/IMulc 4 (ir/IVar "j"))))
+      (list
+        (ir/SFor "j" 33
+          (list
+            (ir/SStore v4 "aec_fdl_r" fdl-wr (safe-t v4 (ir/XLoad v4 "aec_xr" bin-ix)))
+            (ir/SStore v4 "aec_fdl_m" fdl-wr (safe-t v4 (ir/XLoad v4 "aec_xm" bin-ix)))
+            (ir/SLet "yr" v4 (kv4 0.0))
+            (ir/SLet "ym" v4 (kv4 0.0))
+            (ir/SLet "px" v4 (kv4 1.0e-5))
+            (ir/SFor "p" 12
+              (list
+                (ir/SLet "slot" i32 (ir/XIBin (ir/IAnd) i32
+                                              (ir/XIBin (ir/ISubW) i32 (ir/XVar "pos") (ir/XIdx (ir/IVar "p")))
+                                              (ki32 15)))
+                (ir/SLet "xr" v4 (ir/XLoad v4 "aec_fdl_r" fdl-rd))
+                (ir/SLet "xm" v4 (ir/XLoad v4 "aec_fdl_m" fdl-rd))
+                (ir/SLet "wr" v4 (ir/XLoad v4 "aec_wr" w-ix))
+                (ir/SLet "wm" v4 (ir/XLoad v4 "aec_wm" w-ix))
+                (ir/SSet "yr" (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "wr") (ir/XVar "yr")))
+                (ir/SSet "yr" (fmac fused v4 t (ir/XVar "xm") (ir/XVar "wm") (ir/XVar "yr")))
+                (ir/SSet "ym" (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "wm") (ir/XVar "ym")))
+                (ir/SSet "ym" (fmac fused v4 nil (ir/XVar "xm") (ir/XVar "wr") (ir/XVar "ym")))
+                (ir/SSet "px" (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "xr") (ir/XVar "px")))
+                (ir/SSet "px" (fmac fused v4 nil (ir/XVar "xm") (ir/XVar "xm") (ir/XVar "px")))))
+            (ir/SStore v4 "aec_yr" bin-ix (safe-t v4 (ir/XVar "yr")))
+            (ir/SStore v4 "aec_ym" bin-ix (safe-t v4 (ir/XVar "ym")))
+            (ir/SStore v4 "aec_px" bin-ix (safe-t v4 (ir/XVar "px"))))))))
+
+  ;; Emit time-domain error `e[0..127] = mic[0..127] - y_hat[128..255]`, double-talk ratio, and error FFT prep.
+  (def- emit-aec-error-and-dtd ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)))
+      (list
+        (ir/SLet "e_mic" f32 (kf32 0.0))
+        (ir/SLet "e_err" f32 (kf32 0.0))
+        (ir/SLet "e_far" f32 (kf32 0.0))
+        (ir/SLet "e_yh" f32 (kf32 0.0))
+        (ir/SLet "dot_my" f32 (kf32 0.0))
+        ;; Total FDL reference energy across all 12 partitions (detects delayed sparse bursts anywhere in the 96 ms tail!).
+        (ir/SLet "e_fdl" f32 (kf32 0.0))
+        (ir/SFor "j" 33
+          (list (ir/SSet "e_fdl" (ir/XFBin (ir/FAdd) f32 (ir/XVar "e_fdl")
+                                           (ir/XHadd (ir/TF32x4) (ir/XLoad (ir/TF32x4) "aec_px" (ir/IMulc 4 (ir/IVar "j"))))))))
+        (ir/SFor "i" 128
+          (list
+            (ir/SStore f32 "aec_err_t" (ir/IVar "i") (kf32 0.0))
+            (ir/SLet "mc" f32 (ir/XLoad f32 "aec_mic" (ir/IAdd (ir/IConst 128) (ir/IVar "i"))))
+            (ir/SLet "fr" f32 (ir/XLoad f32 "aec_far" (ir/IAdd (ir/IConst 128) (ir/IVar "i"))))
+            (ir/SLet "yh" f32 (ir/XLoad f32 "aec_re" (ir/IAdd (ir/IConst 128) (ir/IVar "i"))))
+            (ir/SLet "er" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "mc") (ir/XVar "yh")))
+            (ir/SStore f32 "aec_err_t" (ir/IAdd (ir/IConst 128) (ir/IVar "i")) (safe-t f32 (ir/XVar "er")))
+            (ir/SSet "e_mic" (fmac fused f32 nil (ir/XVar "mc") (ir/XVar "mc") (ir/XVar "e_mic")))
+            (ir/SSet "e_err" (fmac fused f32 nil (ir/XVar "er") (ir/XVar "er") (ir/XVar "e_err")))
+            (ir/SSet "e_far" (fmac fused f32 nil (ir/XVar "fr") (ir/XVar "fr") (ir/XVar "e_far")))
+            (ir/SSet "e_yh" (fmac fused f32 nil (ir/XVar "yh") (ir/XVar "yh") (ir/XVar "e_yh")))
+            (ir/SSet "dot_my" (fmac fused f32 nil (ir/XVar "mc") (ir/XVar "yh") (ir/XVar "dot_my")))))
+        ;; Benesty NCC double-talk detector: never freezes cold-start (handles arbitrary echo gain > 1x); once
+        ;; `y_hat` is active (`e_yh > 0.15 * e_far_eff` and `e_yh > 1e-5`), squared correlation `rho < 0.72` freezes `mu = 0`!
+        (ir/SLet "far_act" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 0.02) (ir/XVar "e_fdl")))
+        (ir/SLet "e_ref" f32 (ir/XFBin (ir/FPmax) f32 (ir/XVar "e_far") (ir/XFBin (ir/FMul) f32 (kf32 0.0003) (ir/XVar "e_fdl"))))
+        (ir/SLet "act_p" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 1.0e-5) (ir/XVar "e_yh"))
+                             (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FMul) f32 (kf32 0.15) (ir/XVar "e_ref")) (ir/XVar "e_yh"))
+                             (ir/XICmp (ir/IEqI) (ir/TI32) (ki32 0) (ki32 1))))
+        (ir/SLet "rho_n" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "dot_my") (ir/XVar "dot_my")))
+        (ir/SLet "rho_d" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "e_mic") (ir/XVar "e_yh")))
+        (ir/SLet "dt_p" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "act_p")
+                             (ir/XFCmp (ir/FLt) f32 (ir/XVar "rho_n") (ir/XFBin (ir/FMul) f32 (kf32 0.72) (ir/XVar "rho_d")))
+                             (ir/XICmp (ir/IEqI) (ir/TI32) (ki32 0) (ki32 1))))
+        (ir/SLet "mu_dt" f32
+                 (ir/XSelect f32 (ir/XVar "far_act")
+                             (ir/XSelect f32 (ir/XVar "dt_p") (kf32 0.0) (kf32 0.55))
+                             (kf32 0.0)))
+        (ir/SLet "mu" f32 (ir/XSelect f32 (ir/XICmp (ir/ILtS) (ir/TI32) (ki32 0) (ir/XVar "cap_ok"))
+                                      (ir/XVar "mu_dt") (kf32 0.0))))))
+
+  ;; Emit NLMS weight update (`W_p += mu * conj(X_{pos-p}) * E / pwr_x`) + spectral Residual Echo Suppressor (RES)
+  ;; packing suppressed `E_res` into `aec_pk_r`/`aec_pk_m` for final IFFT.
+  (def- emit-aec-update-and-res ((fused bool)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (fdl-rd (ir/IAdd (ir/IMulc 64 (ir/IVar "j")) (ir/IMulc 4 (ir/IClamp 0 15 (ir/IVar "slot")))))
+           (w-ix (ir/IAdd (ir/IMulc 48 (ir/IVar "j")) (ir/IMulc 4 (ir/IVar "p"))))
+           (bin-ix (ir/IMulc 4 (ir/IVar "j"))))
+      (list
+        ;; Update adaptive weights when `mu > 0`, followed by causal time-domain projection of partition 0
+        ;; (zeroes noncausal taps [128..255] so circular NLMS gradient can never synthesize pre-echo!).
+        (ir/SIf (ir/XFCmp (ir/FLt) f32 (kf32 0.0) (ir/XVar "mu"))
+          (append
+            (list
+              (ir/SLet "vmu" v4 (ir/XSplat v4 (ir/XVar "mu")))
+              (ir/SFor "j" 33
+                (list
+                  (ir/SLet "er" v4 (ir/XLoad v4 "aec_er" bin-ix))
+                  (ir/SLet "em" v4 (ir/XLoad v4 "aec_em" bin-ix))
+                  (ir/SLet "invp" v4 (ir/XFBin (ir/FDiv) v4 (ir/XVar "vmu") (ir/XLoad v4 "aec_px" bin-ix)))
+                  (ir/SLet "ser" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "er") (ir/XVar "invp")))
+                  (ir/SLet "sem" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "invp")))
+                  (ir/SFor "p" 12
+                    (list
+                      (ir/SLet "slot" i32 (ir/XIBin (ir/IAnd) i32
+                                                    (ir/XIBin (ir/ISubW) i32 (ir/XVar "pos") (ir/XIdx (ir/IVar "p")))
+                                                    (ki32 15)))
+                      (ir/SLet "xr" v4 (ir/XLoad v4 "aec_fdl_r" fdl-rd))
+                      (ir/SLet "xm" v4 (ir/XLoad v4 "aec_fdl_m" fdl-rd))
+                      (ir/SLet "wr1" v4 (fmac fused v4 nil (ir/XVar "xm") (ir/XVar "sem")
+                                              (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "ser")
+                                                    (ir/XFBin (ir/FMul) v4 (kv4 0.9999) (ir/XLoad v4 "aec_wr" w-ix)))))
+                      (ir/SLet "wm1" v4 (fmac fused v4 t (ir/XVar "xm") (ir/XVar "ser")
+                                              (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "sem")
+                                                    (ir/XFBin (ir/FMul) v4 (kv4 0.9999) (ir/XLoad v4 "aec_wm" w-ix)))))
+                      (ir/SStore v4 "aec_wr" w-ix (safe-t v4 (ir/XVar "wr1")))
+                      (ir/SStore v4 "aec_wm" w-ix (safe-t v4 (ir/XVar "wm1")))))))
+              ;; Extract partition 0 weights -> IFFT -> zero noncausal [128..255] -> FFT -> store back
+              (ir/SFor "j" 33
+                (let ((w0-ix (ir/IMulc 48 (ir/IVar "j"))))
+                  (list (ir/SStore v4 "aec_dr" bin-ix (ir/XLoad v4 "aec_wr" w0-ix))
+                        (ir/SStore v4 "aec_dm" bin-ix (ir/XLoad v4 "aec_wm" w0-ix))))))
+            (append (nfft/emit-stereo-ifft-pack 256 "aec_dr" "aec_dm" "aec_zr" "aec_zm" "aec_pk_r" "aec_pk_m")
+              (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im")
+                (append (nfft/emit-fft-stages 256 t fused "aec_re" "aec_im" "aec256_tw")
+                  (append (nfft/emit-fft-scale 256 "aec_re" "aec_im")
+                    (append
+                      (list (ir/SFor "i" 32
+                              (let ((lo (ir/IMulc 4 (ir/IVar "i"))) (hi (ir/IAdd (ir/IConst 128) (ir/IMulc 4 (ir/IVar "i")))))
+                                (list (ir/SStore v4 "aec_pk_r" lo (ir/XLoad v4 "aec_re" lo))
+                                      (ir/SStore v4 "aec_pk_r" hi (kv4 0.0))))))
+                      (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "" "aec_re" "aec_im")
+                        (append (nfft/emit-fft-stages 256 nil fused "aec_re" "aec_im" "aec256_tw")
+                          (append (nfft/emit-stereo-fft-unpack 256 "aec_re" "aec_im" "aec_dr" "aec_dm" "aec_zr" "aec_zm")
+                            (list (ir/SFor "j" 33
+                                    (let ((w0-ix (ir/IMulc 48 (ir/IVar "j"))))
+                                      (list (ir/SStore v4 "aec_wr" w0-ix (safe-t v4 (ir/XLoad v4 "aec_dr" bin-ix)))
+                                            (ir/SStore v4 "aec_wm" w0-ix (safe-t v4 (ir/XLoad v4 "aec_dm" bin-ix))))))))))))))))
+          nil)
+        ;; Residual echo suppressor: true unity bypass (0 dB attenuation) during double-talk or silent far-end!
+        (ir/SIf (ir/XVar "far_act")
+          (list
+            (ir/SIf (ir/XVar "dt_p")
+              nil
+              (list
+                (ir/SFor "j" 33
+                  (list
+                    (ir/SLet "er" v4 (ir/XLoad v4 "aec_er" bin-ix))
+                    (ir/SLet "em" v4 (ir/XLoad v4 "aec_em" bin-ix))
+                    (ir/SLet "yr" v4 (ir/XLoad v4 "aec_yr" bin-ix))
+                    (ir/SLet "ym" v4 (ir/XLoad v4 "aec_ym" bin-ix))
+                    (ir/SLet "pe" v4 (fmac fused v4 nil (ir/XVar "er") (ir/XVar "er") (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "em"))))
+                    (ir/SLet "py" v4 (fmac fused v4 nil (ir/XVar "yr") (ir/XVar "yr") (ir/XFBin (ir/FMul) v4 (ir/XVar "ym") (ir/XVar "ym"))))
+                    (ir/SLet "spe" v4 (fmac fused v4 nil (kv4 0.5) (ir/XLoad v4 "aec_spe" bin-ix) (ir/XFBin (ir/FMul) v4 (kv4 0.5) (ir/XVar "pe"))))
+                    (ir/SLet "spy" v4 (fmac fused v4 nil (kv4 0.5) (ir/XLoad v4 "aec_spy" bin-ix) (ir/XFBin (ir/FMul) v4 (kv4 0.5) (ir/XVar "py"))))
+                    (ir/SStore v4 "aec_spe" bin-ix (safe-t v4 (ir/XVar "spe")))
+                    (ir/SStore v4 "aec_spy" bin-ix (safe-t v4 (ir/XVar "spy")))
+                    (ir/SLet "num" v4 (ir/XFBin (ir/FPmax) v4 (kv4 0.0)
+                                                (ir/XFBin (ir/FSub) v4 (ir/XVar "spe") (ir/XFBin (ir/FMul) v4 (kv4 0.15) (ir/XVar "spy")))))
+                    (ir/SLet "gn" v4 (ir/XFBin (ir/FPmax) v4 (kv4 0.05)
+                                               (ir/XFBin (ir/FDiv) v4 (ir/XVar "num") (ir/XFBin (ir/FAdd) v4 (ir/XVar "spe") (kv4 1.0e-8)))))
+                    (ir/SStore v4 "aec_er" bin-ix (safe-t v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "er") (ir/XVar "gn"))))
+                    (ir/SStore v4 "aec_em" bin-ix (safe-t v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "gn")))))))))
+          nil))))
+
+  ;; Build certified W9 Acoustic Echo Canceller Program (`sr` in `{16000, 32000, 48000}`, `B = 128`, `latency = 128`,
+  ;; 3 in `[capture, far_end, capture_validity]` -> 2 out `[speaker, send]`).
+  (def w9-aec-program ((sr i64) (fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (kname (cat "adsp_w9_aec_" (str (fx/ sr 1000)) "k"))
+           (regs (append (nfft/fft-const-regions "aec256" 256)
+                         (list
+                           (ir/make-region "aec_far" (ir/EF32) 256 16 (ir/KState) "aec")
+                           (ir/make-region "aec_mic" (ir/EF32) 256 16 (ir/KState) "aec")
+                           (ir/make-region "aec_fdl_r" (ir/EF32) 2112 16 (ir/KState) "aec")
+                           (ir/make-region "aec_fdl_m" (ir/EF32) 2112 16 (ir/KState) "aec")
+                           (ir/make-region "aec_wr" (ir/EF32) 1584 16 (ir/KState) "aec")
+                           (ir/make-region "aec_wm" (ir/EF32) 1584 16 (ir/KState) "aec")
+                           (ir/make-region "aec_spe" (ir/EF32) 132 16 (ir/KState) "aec")
+                           (ir/make-region "aec_spy" (ir/EF32) 132 16 (ir/KState) "aec")
+                           (ir/make-region "aec_out_spk" (ir/EF32) 128 16 (ir/KState) "aec")
+                           (ir/make-region "aec_out_snd" (ir/EF32) 128 16 (ir/KState) "aec")
+                           ;; `[0]=fdl_pos, [1]=rd_idx`
+                           (ir/make-region "aec_meta" (ir/EI32) 4 16 (ir/KState) "aec")
+                           ;; Working buffers
+                           (ir/make-region "aec_re" (ir/EF32) 256 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_im" (ir/EF32) 256 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_xr" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_xm" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_dr" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_dm" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_yr" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_ym" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_px" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_er" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_em" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_zr" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_zm" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_err_t" (ir/EF32) 256 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_pk_r" (ir/EF32) 256 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_pk_m" (ir/EF32) 256 16 (ir/KScratch) "aec"))))
+           (in-shift
+             (list
+               (ir/SFor "i" 33
+                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))) (zv (kv4 0.0)))
+                   (list (ir/SStore v4 "aec_xr" ix zv) (ir/SStore v4 "aec_xm" ix zv)
+                         (ir/SStore v4 "aec_dr" ix zv) (ir/SStore v4 "aec_dm" ix zv)
+                         (ir/SStore v4 "aec_er" ix zv) (ir/SStore v4 "aec_em" ix zv)
+                         (ir/SStore v4 "aec_zr" ix zv) (ir/SStore v4 "aec_zm" ix zv))))
+               (ir/SFor "i" 64
+                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))) (zv (kv4 0.0)))
+                   (list (ir/SStore v4 "aec_err_t" ix zv)
+                         (ir/SStore v4 "aec_pk_r" ix zv) (ir/SStore v4 "aec_pk_m" ix zv))))
+               (ir/SLet "cap_ok" i32 (ki32 1))
+               (ir/SFor "i" 128
+                 (let ((hi (ir/IAdd (ir/IVar "i") (ir/IConst 128))))
+                   (list
+                     (ir/SStore f32 "aec_far" (ir/IVar "i") (safe-t f32 (ir/XLoad f32 "aec_far" hi)))
+                     (ir/SStore f32 "aec_mic" (ir/IVar "i") (safe-t f32 (ir/XLoad f32 "aec_mic" hi)))
+                     (ir/SLet "mc" f32 (safe-t f32 (ir/XBlockIn 0 (ir/IVar "i"))))
+                     (ir/SLet "fr" f32 (safe-t f32 (ir/XBlockIn 1 (ir/IVar "i"))))
+                     (ir/SLet "cv" f32 (ir/XGuard f32 (ir/XBlockIn 2 (ir/IVar "i")) (kf32 0.0)))
+                     (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XVar "cv") (kf32 0.5))
+                       (list (ir/SSet "cap_ok" (ki32 0))) nil)
+                     (ir/SStore f32 "aec_mic" hi (ir/XVar "mc"))
+                     (ir/SStore f32 "aec_far" hi (ir/XVar "fr"))
+                     (ir/SStore f32 "aec_out_spk" (ir/IVar "i") (ir/XVar "fr")))))
+               (ir/SLet "pos" i32 (ir/XIBin (ir/IAnd) i32 (ir/XLoad i32 "aec_meta" (ir/IConst 0)) (ki32 15)))))
+           (pack-y-ifft
+             (append (nfft/emit-stereo-ifft-pack 256 "aec_yr" "aec_ym" "aec_zr" "aec_zm" "aec_pk_r" "aec_pk_m")
+               (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im")
+                 (append (nfft/emit-fft-stages 256 t fused "aec_re" "aec_im" "aec256_tw")
+                         (nfft/emit-fft-scale 256 "aec_re" "aec_im")))))
+           (fft-err
+             (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_err_t" "" "aec_re" "aec_im")
+               (append (nfft/emit-fft-stages 256 nil fused "aec_re" "aec_im" "aec256_tw")
+                       (nfft/emit-stereo-fft-unpack 256 "aec_re" "aec_im" "aec_er" "aec_em" "aec_zr" "aec_zm"))))
+           (ifft-send
+             (append (nfft/emit-stereo-ifft-pack 256 "aec_er" "aec_em" "aec_zr" "aec_zm" "aec_pk_r" "aec_pk_m")
+               (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im")
+                 (append (nfft/emit-fft-stages 256 t fused "aec_re" "aec_im" "aec256_tw")
+                   (append (nfft/emit-fft-scale 256 "aec_re" "aec_im")
+                     (list
+                       (ir/SFor "i" 32
+                         (let ((ix (ir/IMulc 4 (ir/IVar "i")))
+                               (hi (ir/IAdd (ir/IConst 128) (ir/IMulc 4 (ir/IVar "i")))))
+                           (list (ir/SStore v4 "aec_out_snd" ix (safe-t v4 (ir/XLoad v4 "aec_re" hi))))))
+                       (ir/SStore i32 "aec_meta" (ir/IConst 0)
+                                  (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "pos") (ki32 1)) (ki32 15)))
+                       (ir/SStore i32 "aec_meta" (ir/IConst 1) (ki32 0))))))))
+           (blk-body
+             (append in-shift
+               (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_far" "aec_mic" "aec_re" "aec_im")
+                 (append (nfft/emit-fft-stages 256 nil fused "aec_re" "aec_im" "aec256_tw")
+                   (append (nfft/emit-stereo-fft-unpack 256 "aec_re" "aec_im" "aec_xr" "aec_xm" "aec_dr" "aec_dm")
+                     (append (emit-aec-predict fused)
+                       (append pack-y-ifft
+                         (append (emit-aec-error-and-dtd fused)
+                           (append fft-err
+                             (append (emit-aec-update-and-res fused) ifft-send))))))))))
+           (fr-body (list
+                      (ir/SLet "ri" i32 (ir/XLoad i32 "aec_meta" (ir/IConst 1)))
+                      (ir/SOut 0 (ir/XLoad f32 "aec_out_spk" (ir/IMask 7 (ir/IVar "ri"))))
+                      (ir/SOut 1 (ir/XLoad f32 "aec_out_snd" (ir/IMask 7 (ir/IVar "ri"))))
+                      (ir/SStore i32 "aec_meta" (ir/IConst 1)
+                                 (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ki32 1)) (ki32 127)))))
+           (st-blk (ir/make-step "aec" (ir/SKBlock 128) 3 0 blk-body))
+           (st-fr (ir/make-step "aec" (ir/SKFrame) 0 2 fr-body))
+           (kern (ir/make-kernel kname 128 3 2 (list sr) 6 8 4 fused 67108864 regs (list st-blk st-fr))))
+      (sc/program-build kern 128 nil nil nil nil
+                        (list (list (sc/WireIn 0) (sc/WireIn 1) (sc/WireIn 2)) nil)
+                        (list (sc/WireOut 1 0) (sc/WireOut 1 1))
+                        nil (nfft/fft-const-inits "aec256" 256) nil))))
