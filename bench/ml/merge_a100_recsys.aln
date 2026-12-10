@@ -1,13 +1,15 @@
 #!/usr/bin/env alien-run
-;;; bench/ml/merge_a100_recsys.aln -- Merges raw Alien, PyTorch, and interleaved RecSys JSONs
-;;; into the canonical bench/ml/results_a100_recsys.json with computed speedups, tie-rule winners,
-;;; live parity summaries, and hardware/software provenance.
+;;; bench/ml/merge_a100_recsys.aln -- Merges one or more raw Alien, PyTorch, and interleaved
+;;; RecSys JSONs (computing exact cell-wise medians across repeated passes) into the canonical
+;;; bench/ml/results_a100_recsys.json with computed speedups, tie-rule winners, live parity
+;;; summaries, and hardware/software provenance.
 ;;;
-;;; Usage:
+;;; Usage (single pass or repeated passes for cell-wise median):
 ;;;   build/alien-run --lib-dir lib bench/ml/merge_a100_recsys.aln \
-;;;     --alien /tmp/aln_recsys_final.json \
-;;;     --pytorch /tmp/pt_recsys_final.json \
-;;;     --interleaved /tmp/interleaved_recsys_final.json \
+;;;     --alien /tmp/aln_recsys_r1.json --alien /tmp/aln_recsys_r2.json --alien /tmp/aln_recsys_r3.json \
+;;;     --pytorch /tmp/pt_recsys_r1.json --pytorch /tmp/pt_recsys_r2.json --pytorch /tmp/pt_recsys_r3.json \
+;;;     --interleaved /tmp/interleaved_recsys_r1.json --interleaved /tmp/interleaved_recsys_r2.json \
+;;;     --interleaved /tmp/interleaved_recsys_r3.json \
 ;;;     --out bench/ml/results_a100_recsys.json
 
 (import str :as s)
@@ -26,6 +28,38 @@
     ((or (null argv) (null (cdr argv))) dflt)
     ((equal (car argv) key) (car (cdr argv)))
     (t (flag-or (cdr argv) key dflt))))
+
+;; Collects all values following repeated occurrences of key in argv.
+(def- flags-all ((argv (list str)) (key str) (acc (list str))) -> (list str)
+  (cond
+    ((or (null argv) (null (cdr argv))) (reverse acc))
+    ((equal (car argv) key) (flags-all (cdr (cdr argv)) key (cons (car (cdr argv)) acc)))
+    (t (flags-all (cdr argv) key acc))))
+
+;; Inserts x into an ascending f64 list.
+(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((not (f64> x (car xs))) (cons x xs))
+    (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+;; Sorts a small list of f64 values in ascending order.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc
+    (sort-f64 (cdr xs) (insert-f64 (car xs) acc))))
+
+;; Returns the k-th element (0-indexed) of a list of f64 values.
+(def- nth-f64 ((xs (list f64)) (k i64)) -> f64
+  (if (fx<= k 0) (car xs) (nth-f64 (cdr xs) (fx- k 1))))
+
+;; Computes the exact median of a non-empty list of f64 values.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((sr (sort-f64 xs nil))
+         (n (length sr))
+         (mid (fx/ n 2)))
+    (if (fx= (fxmod n 2) 1)
+      (nth-f64 sr mid)
+      (f64/ (f64+ (nth-f64 sr (fx- mid 1)) (nth-f64 sr mid)) 2.0))))
 
 ;; Formats f64 to 2 decimal places.
 (def- f2 ((x f64)) -> str
@@ -54,6 +88,55 @@
   (if (fx>= i n) acc
     (let ((o (at arr i)))
       (index-by-name arr (fx+ i 1) n (put acc (get o "name") o)))))
+
+;; Decodes a list of JSON files and returns them in order.
+(def- load-json-list ((lab str) (paths (list str)) (acc (list any))) -> (list any) (!fs-ro)
+  (if (null paths) (reverse acc)
+    (load-json-list lab (cdr paths)
+      (cons (ok (cat lab ":" (car paths)) (j/decode (read-file (car paths)))) acc))))
+
+;; Indexes each doc's array field by "name".
+(def- index-docs ((docs (list any)) (field str) (acc (list (map str any)))) -> (list (map str any))
+  (if (null docs) (reverse acc)
+    (let ((arr (get (car docs) field)))
+      (index-docs (cdr docs) field (cons (index-by-name arr 0 (len arr) (map)) acc)))))
+
+;; Collects all unique string keys from a list of string-keyed maps into a map-set.
+(def- add-keys ((ks (list str)) (seen (map str bool))) -> (map str bool)
+  (if (null ks) seen
+    (add-keys (cdr ks) (put seen (car ks) t))))
+
+;; Collects the union of mode keys across a list of mode maps.
+(def- union-mode-keys ((ms (list any)) (seen (map str bool))) -> (list str)
+  (if (null ms) (map-keys seen)
+    (union-mode-keys (cdr ms) (add-keys (map-keys (car ms)) seen))))
+
+;; Collects positive f64 values for key k across a list of mode maps.
+(def- gather-mode-vals ((ms (list any)) (k str) (acc (list f64))) -> (list f64)
+  (if (null ms) acc
+    (let ((m (car ms)))
+      (if (has m k)
+        (let ((v (f64 (get m k))))
+          (gather-mode-vals (cdr ms) k (if (f64> v 0.0) (cons v acc) acc)))
+        (gather-mode-vals (cdr ms) k acc)))))
+
+;; Computes median per mode across a list of mode maps.
+(def- median-modes-map ((ms (list any)) (ks (list str)) (acc (map str f64))) -> (map str f64)
+  (if (null ks) acc
+    (let* ((k (car ks))
+           (vs (gather-mode-vals ms k nil)))
+      (if (null vs)
+        (median-modes-map ms (cdr ks) acc)
+        (median-modes-map ms (cdr ks) (put acc k (median-f64 vs)))))))
+
+;; Finds #(best-us best-mode) across a map of mode -> latency_us.
+(def- min-mode ((m (map str f64)) (ks (list str)) (best f64) (blab str)) -> any
+  (if (null ks) (vec best blab)
+    (let* ((k (car ks))
+           (v (f64 (get m k))))
+      (if (or (not (f64> best 0.0)) (f64< v best))
+        (min-mode m (cdr ks) v k)
+        (min-mode m (cdr ks) best blab)))))
 
 ;; Infers (family mode dtype) for an interleaved benchmark row name.
 (def- infer-interleaved-meta ((nm str)) -> (vec str)
@@ -112,14 +195,50 @@
         (fmt-int-modes m (cdr ks) (cons (cat (jstr (pretty-int-mode k)) ": " (f2 v)) acc))
         (fmt-int-modes m (cdr ks) acc)))))
 
-;; Formats one interleaved row as JSON and returns #(json-str winner parity-ok).
-(def- build-interleaved-row ((o any)) -> any
-  (let* ((nm (str (get o "name")))
-         (meta (infer-interleaved-meta nm))
-         (a (f64 (get o "alien_us")))
-         (pm (get o "pytorch_us"))
+;; Collects all row objects for name nm across indexed run maps.
+(def- gather-rows ((maps (list (map str any))) (nm str) (lab str) (acc (list any))) -> (list any)
+  (if (null maps) (reverse acc)
+    (let ((m (car maps)))
+      (if (has m nm)
+        (gather-rows (cdr maps) nm lab (cons (get m nm) acc))
+        (error (cat "merge_a100_recsys: missing " lab " row: " nm))))))
+
+;; Collects f64 field values across row objects.
+(def- gather-f64-field ((rows (list any)) (field str) (acc (list f64))) -> (list f64)
+  (if (null rows) acc
+    (gather-f64-field (cdr rows) field (cons (f64 (get (car rows) field)) acc))))
+
+;; Collects sub-map field values across row objects.
+(def- gather-map-field ((rows (list any)) (field str) (acc (list any))) -> (list any)
+  (if (null rows) acc
+    (gather-map-field (cdr rows) field (cons (get (car rows) field) acc))))
+
+;; Returns max non-null f64 value of field across row objects, or nil if all null.
+(def- max-nullable-field ((rows (list any)) (field str) (best any)) -> any
+  (if (null rows) best
+    (let* ((o (car rows))
+           (v (if (has o field) (get o field) nil)))
+      (if (is-null-v v)
+        (max-nullable-field (cdr rows) field best)
+        (let ((fv (f64 v)))
+          (max-nullable-field (cdr rows) field
+            (if (or (null best) (f64> fv (f64 best))) fv best)))))))
+
+;; Returns t iff every PyTorch row has parity_status == "PASS".
+(def- all-pt-parity-pass ((rows (list any))) -> bool
+  (if (null rows) t
+    (and (equal (str (get (car rows) "parity_status")) "PASS")
+         (all-pt-parity-pass (cdr rows)))))
+
+;; Formats one interleaved row (median across runs) as JSON and returns #(json-str winner parity-ok).
+(def- build-interleaved-row ((nm str) (rows (list any))) -> any
+  (let* ((meta (infer-interleaved-meta nm))
+         (a (median-f64 (gather-f64-field rows "alien_us" nil)))
+         (pms (gather-map-field rows "pytorch_us" nil))
+         (uks (union-mode-keys pms (map)))
+         (pm (median-modes-map pms uks (map)))
          (ks (map-keys pm))
-         (pe (f64 (get pm "eager")))
+         (pe (if (has pm "eager") (f64 (get pm "eager")) 0.0))
          (sc (scan-int-modes pm ks -1.0 "eager" nil))
          (best (f64 (at sc 0)))
          (blab (str (at sc 1)))
@@ -131,7 +250,7 @@
                       (t "eager (non-eager modes unavailable)")))
          (sp (if (f64> a 0.0) (f64/ best a) 0.0))
          (win (classify-winner a best))
-         (pmr (if (has o "parity_max_rel") (get o "parity_max_rel") nil))
+         (pmr (max-nullable-field rows "parity_max_rel" nil))
          (js (cat "    {\n"
                   "      \"name\": " (jstr nm) ",\n"
                   "      \"family\": " (jstr (at meta 0)) ",\n"
@@ -157,23 +276,27 @@
     (let ((k (car ks)))
       (fmt-modes m (cdr ks) (cons (cat (jstr k) ": " (f2 (f64 (get m k)))) acc)))))
 
-;; Formats one fused row from Alien + PyTorch objects; returns #(json-str winner parity-ok family rel-l2).
-(def- build-fused-row ((ao any) (po any)) -> any
-  (let* ((nm (str (get ao "name")))
+;; Formats one fused row from lists of Alien + PyTorch run objects; returns #(json-str winner parity-ok family rel-l2).
+(def- build-fused-row ((a-rows (list any)) (p-rows (list any))) -> any
+  (let* ((ao (car a-rows))
+         (nm (str (get ao "name")))
          (fam (str (get ao "family")))
          (mode (str (get ao "mode")))
          (dt (str (get ao "dtype")))
-         (a (f64 (get ao "alien_us")))
-         (p (f64 (get po "pytorch_us")))
-         (pmode (str (get po "pytorch_mode")))
-         (pmodes (get po "pytorch_modes"))
          (bk (int (get ao "batch_k")))
+         (a (median-f64 (gather-f64-field a-rows "alien_us" nil)))
+         (pms (gather-map-field p-rows "pytorch_modes" nil))
+         (uks (union-mode-keys pms (map)))
+         (pmodes (median-modes-map pms uks (map)))
+         (best-pair (min-mode pmodes (map-keys pmodes) -1.0 ""))
+         (p (f64 (at best-pair 0)))
+         (pmode (str (at best-pair 1)))
          (sp (if (f64> a 0.0) (f64/ p a) 0.0))
          (win (classify-winner a p))
-         (pstat (str (get po "parity_status")))
-         (pl2 (get po "parity_rel_l2"))
-         (pabs (get po "parity_max_abs"))
-         (pok (equal pstat "PASS"))
+         (pok (all-pt-parity-pass p-rows))
+         (pstat (if pok "PASS" (str (get (car p-rows) "parity_status"))))
+         (pl2 (max-nullable-field p-rows "parity_rel_l2" nil))
+         (pabs (max-nullable-field p-rows "parity_max_abs" nil))
          (js (cat "    {\n"
                   "      \"name\": " (jstr nm) ",\n"
                   "      \"family\": " (jstr fam) ",\n"
@@ -192,18 +315,20 @@
                   "    }")))
     (vec js win pok fam (if (is-null-v pl2) 0.0 (f64 pl2)))))
 
-;; Processes all interleaved rows into a list of result tuples.
-(def- proc-interleaved ((arr any) (i i64) (n i64) (acc (list any))) -> (list any)
+;; Processes all interleaved rows across one or more indexed run maps.
+(def- proc-interleaved ((base-arr any) (imaps (list (map str any))) (i i64) (n i64) (acc (list any))) -> (list any)
   (if (fx>= i n) (reverse acc)
-    (proc-interleaved arr (fx+ i 1) n (cons (build-interleaved-row (at arr i)) acc))))
+    (let* ((nm (str (get (at base-arr i) "name")))
+           (rows (gather-rows imaps nm "interleaved" nil)))
+      (proc-interleaved base-arr imaps (fx+ i 1) n (cons (build-interleaved-row nm rows) acc)))))
 
-;; Processes all fused rows by joining Alien rows with indexed PyTorch map.
-(def- proc-fused ((arr any) (pmap (map str any)) (i i64) (n i64) (acc (list any))) -> (list any)
+;; Processes all fused rows across one or more Alien + PyTorch indexed run maps.
+(def- proc-fused ((base-arr any) (amaps (list (map str any))) (pmaps (list (map str any))) (i i64) (n i64) (acc (list any))) -> (list any)
   (if (fx>= i n) (reverse acc)
-    (let* ((ao (at arr i))
-           (nm (str (get ao "name")))
-           (po (if (has pmap nm) (get pmap nm) (error (cat "missing PyTorch row: " nm)))))
-      (proc-fused arr pmap (fx+ i 1) n (cons (build-fused-row ao po) acc)))))
+    (let* ((nm (str (get (at base-arr i) "name")))
+           (a-rows (gather-rows amaps nm "alien" nil))
+           (p-rows (gather-rows pmaps nm "pytorch" nil)))
+      (proc-fused base-arr amaps pmaps (fx+ i 1) n (cons (build-fused-row a-rows p-rows) acc)))))
 
 ;; Counts #(total alien_wins ties pytorch_wins all_parity_pass) over tuple list.
 (def- tally ((xs (list any)) (tot i64) (aw i64) (ti i64) (pw i64) (pok bool)) -> any
@@ -263,24 +388,31 @@
       (s/trim (str (at (at r 1) 1)))
       dflt)))
 
-;; Entry point: merges Alien, PyTorch, and interleaved JSONs into canonical results_a100_recsys.json.
+;; Entry point: merges one or more Alien, PyTorch, and interleaved JSONs into canonical results_a100_recsys.json.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((argv (sys-argv))
-         (aln-p (flag-or argv "--alien" ""))
-         (pt-p (flag-or argv "--pytorch" ""))
-         (int-p (flag-or argv "--interleaved" ""))
+         (aln-ps (flags-all argv "--alien" nil))
+         (pt-ps (flags-all argv "--pytorch" nil))
+         (int-ps (flags-all argv "--interleaved" nil))
          (out-p (flag-or argv "--out" "bench/ml/results_a100_recsys.json"))
          (git-c (flag-or argv "--git-commit" (cmd-out (list "git" "rev-parse" "--short" "HEAD") "unknown")))
          (dt-utc (flag-or argv "--date-utc" (cmd-out (list "date" "-u" "+%Y-%m-%dT%H:%M:%SZ") "unknown")))
-         (aln-doc (ok "parse-alien" (j/decode (read-file aln-p))))
-         (pt-doc (ok "parse-pt" (j/decode (read-file pt-p))))
-         (int-doc (ok "parse-int" (j/decode (read-file int-p))))
+         (_chk (if (or (null aln-ps) (null pt-ps) (null int-ps))
+                 (error "merge_a100_recsys: --alien, --pytorch, and --interleaved are required")
+                 nil))
+         (aln-docs (load-json-list "parse-alien" aln-ps nil))
+         (pt-docs (load-json-list "parse-pt" pt-ps nil))
+         (int-docs (load-json-list "parse-int" int-ps nil))
+         (aln-doc (car aln-docs))
+         (pt-doc (car pt-docs))
+         (int-doc (car int-docs))
          (a-arr (get aln-doc "rows"))
-         (p-arr (get pt-doc "rows"))
          (i-arr (get int-doc "results"))
-         (pmap (index-by-name p-arr 0 (len p-arr) (map)))
-         (irows (proc-interleaved i-arr 0 (len i-arr) nil))
-         (frows (proc-fused a-arr pmap 0 (len a-arr) nil))
+         (amaps (index-docs aln-docs "rows" nil))
+         (pmaps (index-docs pt-docs "rows" nil))
+         (imaps (index-docs int-docs "results" nil))
+         (irows (proc-interleaved i-arr imaps 0 (len i-arr) nil))
+         (frows (proc-fused a-arr amaps pmaps 0 (len a-arr) nil))
          (tall (tally (append irows frows) 0 0 0 0 t))
          (tint (tally irows 0 0 0 0 t))
          (tfus (tally frows 0 0 0 0 t))
@@ -293,15 +425,21 @@
          (wins (int (get pt-doc "windows")))
          (km (int (get pt-doc "k_model")))
          (ks (int (get pt-doc "k_seq")))
-         (tproto (cat "Two timing protocols (both with TF32 disabled for strict IEEE FP32 and best-of-6 PyTorch modes: "
+         (tproto (cat "Two timing protocols (cell-wise medians across independent full passes on a quiet GPU: "
+                      "3 passes for the 33 fused/sequence cells and 5 passes for the 10 interleaved PLAN_RUN cells; "
+                      "multi-pass PyTorch selection takes the per-mode median across passes and then the minimum across valid modes; "
+                      "TF32 disabled for strict IEEE FP32; best-of-6 PyTorch modes: "
                       "eager, manual CUDAGraph on static buffers, torch.compile(default), "
                       "torch.compile(max-autotune-no-cudagraphs), torch.compile(reduce-overhead), and "
                       "torch.compile(max-autotune-no-cudagraphs)+manual CUDAGraph; compile modes hitting Dynamo "
                       "recompile limits are rejected): "
                       "(1) 33 high-batch fused/sequence cells use identical batched steady-state host wall-clock timing "
                       "(median over " (str wins) " windows of K=" (str km) " synchronized GPU replays for full models "
-                      "and K=" (str ks) " static CUDA-Graph replays for 16-bit sequence ops; Sparse MoE uses the 3 "
-                      "non-graph modes because dynamic .tolist() expert counts cannot be CUDA-Graph captured; relative L2 parity); "
+                      "and K=" (str ks) " static CUDA-Graph replays for 16-bit sequence ops; Sparse MoE evaluates "
+                      "routed sorted dispatch across the 3 non-graph modes, fixed-capacity [E, 1280, D] batched-matmul "
+                      "dispatch (1.25x capacity factor, 0 dropped tokens) across all 6 modes including compile+cudagraph, "
+                      "and dense-masked static-shape dispatch across all 6 modes, taking the fastest valid arm; "
+                      "relative L2 parity, checking all 5 output gradients d_x, d_w_exp, d_w_gate, d_w_t0, d_w_t1 on MMoE train); "
                       "(2) 10 interleaved PLAN_RUN cells alternate 5 rounds of 50 per-call synchronized runs on both sides "
                       "(DLRM sparse-Adagrad train is eager-only because nonzero() cannot be graph-captured; "
                       "max |a-b|/(1+|b|) parity)."))
@@ -313,10 +451,10 @@
                    "    \"date_utc\": " (jstr dt-utc) ",\n"
                    "    \"git_commit\": " (jstr git-c) ",\n"
                    "    \"reproduce\": {\n"
-                   "      \"interleaved_plan\": \"build/alien-run -O2 --lib-dir lib bench/ml/bench_gpu_recsys_plan.aln --py ${ALIEN_TORCH_PYTHON:-python3} --reps 5 --iters 50 --rows 20000 --out /tmp/interleaved_recsys.json\",\n"
-                   "      \"fused_alien\": \"build/alien-run -O2 --lib-dir lib bench/ml/bench_a100_recsys.aln --windows 15 --warmup 5 --k-model 10 --k-seq 50 --parity-dir /tmp/recsys_parity --out /tmp/aln_recsys.json\",\n"
-                   "      \"fused_pytorch\": \"${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_recsys_pt.py --windows 15 --warmup 5 --k-model 10 --k-seq 50 --parity-dir /tmp/recsys_parity --out /tmp/pt_recsys.json\",\n"
-                   "      \"merge\": \"build/alien-run --lib-dir lib bench/ml/merge_a100_recsys.aln --alien /tmp/aln_recsys.json --pytorch /tmp/pt_recsys.json --interleaved /tmp/interleaved_recsys.json --out bench/ml/results_a100_recsys.json\"\n"
+                   "      \"interleaved_plan\": \"for r in 1 2 3 4 5; do build/alien-run -O2 --lib-dir lib bench/ml/bench_gpu_recsys_plan.aln --py ${ALIEN_TORCH_PYTHON:-python3} --reps 5 --iters 50 --rows 20000 --out /tmp/interleaved_recsys_r${r}.json; done\",\n"
+                   "      \"fused_alien\": \"for r in 1 2 3; do build/alien-run -O2 --lib-dir lib bench/ml/bench_a100_recsys.aln --windows 15 --warmup 5 --k-model 10 --k-seq 50 --parity-dir /tmp/recsys_parity --out /tmp/aln_recsys_r${r}.json; done\",\n"
+                   "      \"fused_pytorch\": \"for r in 1 2 3; do ${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_recsys_pt.py --windows 15 --warmup 5 --k-model 10 --k-seq 50 --parity-dir /tmp/recsys_parity --out /tmp/pt_recsys_r${r}.json; done\",\n"
+                   "      \"merge\": \"build/alien-run --lib-dir lib bench/ml/merge_a100_recsys.aln --alien /tmp/aln_recsys_r1.json --alien /tmp/aln_recsys_r2.json --alien /tmp/aln_recsys_r3.json --pytorch /tmp/pt_recsys_r1.json --pytorch /tmp/pt_recsys_r2.json --pytorch /tmp/pt_recsys_r3.json --interleaved /tmp/interleaved_recsys_r1.json --interleaved /tmp/interleaved_recsys_r2.json --interleaved /tmp/interleaved_recsys_r3.json --interleaved /tmp/interleaved_recsys_r4.json --interleaved /tmp/interleaved_recsys_r5.json --out bench/ml/results_a100_recsys.json\"\n"
                    "    },\n"
                    "    \"timing_protocol\": " (jstr tproto) ",\n"
                    "    \"tie_rule\": \"winner='tie' when |alien_us - pytorch_us| / min <= 3.0%\"\n"
@@ -347,7 +485,9 @@
                    "  ]\n"
                    "}\n")))
     (write-file out-p doc)
-    (print (cat "MERGED " out-p ": total=" (str (at tall 0))
+    (print (cat "MERGED " out-p " (alien_runs=" (str (length aln-ps))
+                " pt_runs=" (str (length pt-ps))
+                " int_runs=" (str (length int-ps)) "): total=" (str (at tall 0))
                 " alien=" (str (at tall 1)) " tie=" (str (at tall 2))
                 " pytorch=" (str (at tall 3)) " parity=" (if (at tall 4) "PASS" "FAIL")))
     0))
