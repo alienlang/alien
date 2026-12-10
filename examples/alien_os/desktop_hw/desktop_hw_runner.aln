@@ -1185,7 +1185,90 @@
                         " ppm_ok=" (str ppm-ok) " fnv_ok=" (str fnv-ok) " out=" (s/trim out)))
         'fail))))
 
-;; Scenario H: VirtIO-Blk reboot persistence (Boot 1 write -> Boot 2 cold verify -> Boot 3a tamper -> Boot 3b rollback).
+;; Construct a relabel-attack disk image: rewrite active Slot 0 with a different 1024 B payload,
+;; freshly recomputed payload_sha256 & manifest_sha256, and matching current nv_epoch=2.
+(def- relabel-blk-slot0 ((img-raw str)) -> str
+  (let* ((orig-hdr (sub img-raw 0 56))
+         (orig-pay (sub img-raw 512 1536))
+         (evil-pay (cat (bytes-byte (fxxor (byte orig-pay 0) 165)) (sub orig-pay 1 1024)))
+         (evil-pay-sha (sha256 evil-pay))
+         (evil-man-pre (cat orig-hdr evil-pay-sha))
+         (evil-man-sha (sha256 evil-man-pre))
+         (evil-sec0 (cat evil-man-pre evil-man-sha (sub img-raw 120 512))))
+    (cat evil-sec0 evil-pay (sub img-raw 1536 (len img-raw)))))
+
+;; Corrupt the inactive A/B staging slot (Slot 1, sectors 8..15, offset 4096..8191) to simulate a mid-write crash.
+(def- corrupt-blk-slot1 ((img-raw str)) -> str
+  (let* ((junk16 "MID_WRITE_CRASH!")
+         (junk64 (cat junk16 junk16 junk16 junk16))
+         (junk256 (cat junk64 junk64 junk64 junk64))
+         (junk512 (cat junk256 junk256)))
+    (cat (sub img-raw 0 4096) junk512 junk512 (sub img-raw 5120 (len img-raw)))))
+
+;; Run Scenario H negative/recovery boots (crash-recover, tamper, relabel, rollback) on a valid Boot 1/2 image.
+(def- run-scenario-h-negatives ((work str) (blk-p str) (tpm-p str) (anc-p str) (img-raw str)) -> (vec any) (!fs-ro !fs !io !exec)
+  (let* (;; Boot 2b: mid-write crash recovery -- corrupt inactive Slot 1, leave committed Slot 0 & TPM NV untouched.
+         (_cr (write-file blk-p (corrupt-blk-slot1 img-raw)))
+         (r2b (run-kvm-vmm work
+                (list "--scenario" "h" "--blk-op" "verify" "--blk-image" blk-p
+                      "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv")))
+         (out2b (at r2b 1))
+         (b2b-ok (and (fx= (at r2b 0) 0)
+                      (has-sub out2b "DESKTOP_HW_SCEN_H_VERIFY ok=1 mounted=1 err=NONE nv_epoch=2 tpm_epoch=2 payload_len=1024 r3_commits=1")
+                      (has-sub out2b "DESKTOP_HW_OK")))
+         ;; Boot 3a: flip 1 byte in Slot 0 payload (offset 512) -> guest Ring-0 MUST fail closed with BLK_TAMPER!
+         (_tamper (write-file blk-p
+                    (cat (sub img-raw 0 512)
+                         (bytes-byte (fxxor (byte img-raw 512) 1))
+                         (sub img-raw 513 (len img-raw)))))
+         (r3a (if b2b-ok
+                (run-kvm-vmm work
+                  (list "--scenario" "h" "--blk-op" "verify" "--blk-image" blk-p
+                        "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"))
+                (vec 1 "" "skipped" 0)))
+         (out3a (at r3a 1))
+         (b3a-ok (and (fx= (at r3a 0) 0)
+                      (has-sub out3a "DESKTOP_HW_BLK_ERR code=BLK_TAMPER")
+                      (has-sub out3a "DESKTOP_HW_SCEN_H_VERIFY ok=0 mounted=0 err=BLK_TAMPER")
+                      (has-sub out3a "DESKTOP_HW_OK")))
+         ;; Boot 3c: relabel attack -- different payload + recomputed SHA-256 + matching epoch=2 -> BLK_DIGEST_MISMATCH!
+         (_relabel (if b3a-ok (write-file blk-p (relabel-blk-slot0 img-raw)) nil))
+         (r3c (if b3a-ok
+                (run-kvm-vmm work
+                  (list "--scenario" "h" "--blk-op" "verify" "--blk-image" blk-p
+                        "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"))
+                (vec 1 "" "skipped" 0)))
+         (out3c (at r3c 1))
+         (b3c-ok (and (fx= (at r3c 0) 0)
+                      (has-sub out3c "DESKTOP_HW_BLK_ERR code=BLK_DIGEST_MISMATCH nv_epoch=2 tpm_epoch=2")
+                      (has-sub out3c "DESKTOP_HW_SCEN_H_VERIFY ok=0 mounted=0 err=BLK_DIGEST_MISMATCH nv_epoch=2 tpm_epoch=2")
+                      (has-sub out3c "DESKTOP_HW_OK")))
+         ;; Boot 3b: restore untampered image (nv_epoch=2), advance TPM NV counter (2->3), cold boot -> BLK_ROLLBACK!
+         (_restore (if b3c-ok (write-file blk-p img-raw) nil))
+         (rbump (if b3c-ok
+                  (run-kvm-vmm work
+                    (list "--scenario" "h" "--blk-op" "rollback-bump" "--blk-image" blk-p
+                          "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"))
+                  (vec 1 "" "skipped" 0)))
+         (bump-ok (and (fx= (at rbump 0) 0)
+                       (has-sub (at rbump 1) "DESKTOP_HW_SCEN_H_BUMP ok=1 tpm_wctr_before=2 tpm_wctr_after=3")))
+         (r3b (if bump-ok
+                (run-kvm-vmm work
+                  (list "--scenario" "h" "--blk-op" "verify" "--blk-image" blk-p
+                        "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"))
+                (vec 1 "" "skipped" 0)))
+         (out3b (at r3b 1))
+         (b3b-ok (and (fx= (at r3b 0) 0)
+                      (has-sub out3b "DESKTOP_HW_BLK_ERR code=BLK_ROLLBACK nv_epoch=2 tpm_epoch=3")
+                      (has-sub out3b "DESKTOP_HW_SCEN_H_VERIFY ok=0 mounted=0 err=BLK_ROLLBACK nv_epoch=2 tpm_epoch=3")
+                      (has-sub out3b "DESKTOP_HW_OK"))))
+    (vec (and b2b-ok b3a-ok b3c-ok bump-ok b3b-ok)
+         (cat "b2b=" (str b2b-ok) " b3a=" (str b3a-ok) " b3c=" (str b3c-ok)
+              " bump=" (str bump-ok) " b3b=" (str b3b-ok)
+              " out2b=" (s/trim out2b) " out3a=" (s/trim out3a)
+              " out3c=" (s/trim out3c) " out3b=" (s/trim out3b)))))
+
+;; Scenario H: VirtIO-Blk A/B persistence bound to TPM NV {epoch, digest} + crash recovery, tamper, relabel & rollback.
 (def- run-scenario-h ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
   (let* ((blk-p (cat run-dir "/alienfiles_still.img"))
          (blk-bak (cat run-dir "/alienfiles_still.bak"))
@@ -1193,7 +1276,7 @@
          (anc-p (cat run-dir "/tpm_scen_h.anc"))
          (ppm1 (cat run-dir "/scen_h_boot1_1280x800.ppm"))
          (ppm2 (cat run-dir "/scen_h_boot2_1280x800.ppm"))
-         ;; Boot 1: increment TPM 2.0 CRB NV counter (1->2), write SHA-256 manifest + 1024 B still to VirtIO-Blk + fsync.
+         ;; Boot 1: write A/B Slot 0 + fsync, then commit digest (0x01400002) & increment epoch (1->2) in TPM NV.
          (r1 (run-kvm-vmm work
                (list "--scenario" "h" "--blk-op" "write" "--blk-image" blk-p
                      "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv" "--tpm-nv-init"
@@ -1205,7 +1288,7 @@
                      (has-sub out1 "DESKTOP_HW_SCEN_H_WRITE ok=1 nv_epoch=2 payload_len=1024 writes=3 flushes=1")
                      (has-sub out1 "DESKTOP_HW_OK")))
          (_bak (if b1-ok (write-file blk-bak (read-file blk-p)) nil))
-         ;; Boot 2: cold VM reboot with same --blk-image + --tpm-nv + --tpm-anchor -> verify SHA-256 + epoch + golden scanout.
+         ;; Boot 2: cold VM reboot with same --blk-image + --tpm-nv + --tpm-anchor -> verify {epoch, digest} + scanout.
          (r2 (if b1-ok
                (run-kvm-vmm work
                  (list "--scenario" "h" "--blk-op" "verify" "--blk-image" blk-p
@@ -1225,58 +1308,25 @@
                      (has-sub out2 "DESKTOP_HW_OK")
                      (res/ok-p v2) (fx= (res/ok-val v2) fnv2)
                      (fx= fnv1 fnv2) (fx= full1 full2)))
-         ;; Boot 3a: flip 1 byte in sector 1 payload (offset 512) -> guest Ring-0 MUST fail closed with BLK_TAMPER!
          (img-raw (if b2-ok (read-file blk-bak) ""))
-         (_tamper (if (fx> (len img-raw) 600)
-                    (write-file blk-p
-                      (cat (sub img-raw 0 512)
-                           (bytes-byte (fxxor (byte img-raw 512) 1))
-                           (sub img-raw 513 (len img-raw))))
-                    nil))
-         (r3a (if b2-ok
-                (run-kvm-vmm work
-                  (list "--scenario" "h" "--blk-op" "verify" "--blk-image" blk-p
-                        "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"))
-                (vec 1 "" "skipped" 0)))
-         (out3a (at r3a 1))
-         (b3a-ok (and (fx= (at r3a 0) 0)
-                      (has-sub out3a "DESKTOP_HW_BLK_ERR code=BLK_TAMPER")
-                      (has-sub out3a "DESKTOP_HW_SCEN_H_VERIFY ok=0 mounted=0 err=BLK_TAMPER")
-                      (has-sub out3a "DESKTOP_HW_OK")))
-         ;; Boot 3b: restore untampered image (nv_epoch=2), advance TPM NV counter (2->3), cold boot -> BLK_ROLLBACK!
-         (_restore (if b3a-ok (write-file blk-p img-raw) nil))
-         (rbump (if b3a-ok
-                  (run-kvm-vmm work
-                    (list "--scenario" "h" "--blk-op" "rollback-bump" "--blk-image" blk-p
-                          "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"))
-                  (vec 1 "" "skipped" 0)))
-         (bump-ok (and (fx= (at rbump 0) 0)
-                       (has-sub (at rbump 1) "DESKTOP_HW_SCEN_H_BUMP ok=1 tpm_wctr_before=2 tpm_wctr_after=3")))
-         (r3b (if bump-ok
-                (run-kvm-vmm work
-                  (list "--scenario" "h" "--blk-op" "verify" "--blk-image" blk-p
-                        "--tpm-nv" tpm-p "--tpm-anchor" anc-p "--require-tpm-nv"))
-                (vec 1 "" "skipped" 0)))
-         (out3b (at r3b 1))
-         (b3b-ok (and (fx= (at r3b 0) 0)
-                      (has-sub out3b "DESKTOP_HW_BLK_ERR code=BLK_ROLLBACK nv_epoch=2 tpm_epoch=3")
-                      (has-sub out3b "DESKTOP_HW_SCEN_H_VERIFY ok=0 mounted=0 err=BLK_ROLLBACK nv_epoch=2 tpm_epoch=3")
-                      (has-sub out3b "DESKTOP_HW_OK"))))
-    (if (and b1-ok b2-ok b3a-ok bump-ok b3b-ok)
+         (neg (if (and b2-ok (fx>= (len img-raw) 8192))
+                (run-scenario-h-negatives work blk-p tpm-p anc-p img-raw)
+                (vec nil "skipped"))))
+    (if (and b1-ok b2-ok (at neg 0))
       (progn
         (if (fx> (len save-ppm-dir) 0)
           (progn (sh/mkdir-p save-ppm-dir)
                  (write-file (cat save-ppm-dir "/scenario_h_blk_verified_1280x800.ppm") raw2))
           nil)
         (print (cat "[PASS] Scenario H [KVM-GUEST: bare_metal_t3_hw_1280x800] VirtIO-Blk reboot persistence"
-                    " write(epoch=2,1024B,fsync)->reboot-verify=OK tamper=BLK_TAMPER rollback(2<3)=BLK_ROLLBACK"
+                    " write(epoch=2,1024B,fsync)->reboot-verify=OK crash_recover=OK"
+                    " tamper=BLK_TAMPER relabel=BLK_DIGEST_MISMATCH rollback(2<3)=BLK_ROLLBACK"
                     " strip_fnv=" (str fnv2) " full_fnv=" (str full2)))
         'pass)
       (progn
         (print-err (cat "[FAIL] Scenario H: b1=" (str b1-ok) " b2=" (str b2-ok)
-                        " b3a=" (str b3a-ok) " bump=" (str bump-ok) " b3b=" (str b3b-ok)
-                        " out1=" (s/trim out1) " out2=" (s/trim out2)
-                        " out3a=" (s/trim out3a) " out3b=" (s/trim out3b)))
+                        " neg=" (str (at neg 1))
+                        " out1=" (s/trim out1) " out2=" (s/trim out2)))
         'fail))))
 
 ;; Offline software-bridge verification (no /dev/kvm required): P3/P7 lock fence, P3 gap custody & P6 LED.
