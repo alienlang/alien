@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 205 fns, 0 structs | 37 effectful]
+// [Alien pure view (cpp) | 207 fns, 0 structs | 37 effectful]
 
 #include <any>
 #include <cstddef>
@@ -207,34 +207,6 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
-template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
-  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
-  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    return static_cast<double>(a) / static_cast<double>(b);
-  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
-    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
-    if (y == 0) throw std::runtime_error("division by zero");
-    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);
-    const int64_t q = x / y, r = x % y;
-    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;
-  } else { (void)a; (void)b; return AlVal{}; }
-}
-template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {
-  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
-  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
-    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
-  } else { return al_div(a, b); }
-}
-template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
-  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
-  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
-    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
-    if (y == 0) throw std::runtime_error("modulo by zero");
-    if (x == (-9223372036854775807LL - 1) && y == -1) return int64_t{0};
-    const int64_t m = x % y;
-    return (m != 0 && ((m < 0) != (y < 0))) ? (m + y) : m;
-  } else { (void)a; (void)b; return AlVal{}; }
-}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -4294,10 +4266,32 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
+/// Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+// local
+[[nodiscard]] AlVal xa_air_opt_hl_par_loop(auto items, auto dk, auto kd_ctx, auto acc) {
+  if (al_is_null(items)) {
+    return al_cons(true, al_reverse(acc));
+  } else {
+    const auto it = al_head(items);
+    const auto nfn = xa_air_opt_l_fn(
+      xa_air_opt_kd_apply_one(
+        xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(al_tail(it), dk), dk),
+        kd_ctx
+      )
+    );
+    return xa_air_opt_hl_par_loop(
+      al_tail(items),
+      dk,
+      kd_ctx,
+      al_cons(al_cons(al_head(it), nfn), acc)
+    );
+  }
+}
+
+/// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one LPT bucket.
 [[nodiscard]] AlVal xa_air_opt_hl_par_chunk(auto task) {
   const auto sh = al_tail(task);
-  return xa_air_opt_hl_fns_loop(al_head(task), al_head(sh), al_tail(sh), nullptr);
+  return xa_air_opt_hl_par_loop(al_head(task), al_head(sh), al_tail(sh), nullptr);
 }
 
 /// Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
@@ -4333,30 +4327,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-/// module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
-[[nodiscard]] AlVal xa_air_opt_hl_fns(auto fns0, auto data_kinds0, auto mod_data) {
+/// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
+[[nodiscard]] AlVal xa_air_opt_hl_fns_opts(auto fns0, auto data_kinds0, auto mod_data, int64_t min_n, int64_t min_w) {
   const auto wcr = xa_air_wproof_certify_fns_opt(fns0, data_kinds0);
   const auto fns = al_head(wcr);
   const auto data_kinds = al_tail(wcr);
   const auto kd_ctx = xa_air_opt_kd_collect_seeds(fns, mod_data);
-  const auto n = xa_list_len(fns);
-  if (n >= int64_t{24}) {
-    const auto nw = int64_t{8};
-    const auto tasks = xa_air_opt_hl_split_loop(
-      fns,
-      int64_t{0},
-      nw,
-      al_fx_div(n, nw),
-      al_mod(n, nw),
-      al_cons(data_kinds, kd_ctx),
-      nullptr
-    );
-    const auto res_vec = al_pmap(xa_air_opt_hl_par_chunk, tasks);
-    return xa_air_opt_hl_merge_loop(res_vec, int64_t{0}, al_len(res_vec), nullptr);
-  } else {
+  const auto tg = xa_air_opt_par_tag_all(fns, int64_t{0}, nullptr, int64_t{0});
+  const auto n = al_nth(int64_t{1}, tg);
+  const auto tw = al_nth(int64_t{2}, tg);
+  if ((n < min_n) || (tw < min_w)) {
     return xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, nullptr);
+  } else {
+    const auto buckets = xa_air_opt_par_lpt_buckets(al_nth(int64_t{0}, tg), xa_air_choose_nchunks(n, nullptr));
+    const auto tasks = xa_air_opt_par_mk_tasks(buckets, al_cons(data_kinds, kd_ctx), nullptr);
+    const auto m = xa_air_opt_par_merge_res(al_pmap(xa_air_opt_hl_par_chunk, tasks));
+    return xa_air_opt_par_strip_idx(al_tail(m), nullptr);
   }
+}
+
+/// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
+/// the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+[[nodiscard]] AlVal xa_air_opt_hl_fns(auto fns0, auto data_kinds0, auto mod_data) {
+  return xa_air_opt_hl_fns_opts(fns0, data_kinds0, mod_data, int64_t{24}, int64_t{200});
 }
 
 /// Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).

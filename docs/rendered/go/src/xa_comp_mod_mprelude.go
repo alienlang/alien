@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 205 fns, 0 structs | 37 effectful]
+// [Alien pure view (go) | 207 fns, 0 structs | 37 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,8 +54,6 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
-func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
-func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -3356,10 +3354,22 @@ func xaAirOptHlFnsLoop(fns any, dataKinds any, kdCtx any, acc any) any {
 	}
 }
 
-// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
+// Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+// local
+func xaAirOptHlParLoop(items any, dk any, kdCtx any, acc any) any {
+	if (items == nil) {
+		return alCons(true, reverse(acc))
+	} else {
+		it := alHead(items)
+		nfn := xaAirOptLFn(xaAirOptKdApplyOne(xaAirH2lFnWithData(xaAirOptHFnDk(alTail(it), dk), dk), kdCtx))
+		return xaAirOptHlParLoop(alTail(items), dk, kdCtx, alCons(alCons(alHead(it), nfn), acc))
+	}
+}
+
+// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one LPT bucket.
 func xaAirOptHlParChunk(task any) any {
 	sh := alTail(task)
-	return xaAirOptHlFnsLoop(alHead(task), alHead(sh), alTail(sh), nil)
+	return xaAirOptHlParLoop(alHead(task), alHead(sh), alTail(sh), nil)
 }
 
 // Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
@@ -3390,30 +3400,29 @@ func xaAirOptHlMergeLoop(resVec any, idx any, n any, accRev any) any {
 	}
 }
 
-// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-// module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
-func xaAirOptHlFns(fns0 any, dataKinds0 any, modData any) any {
+// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
+func xaAirOptHlFnsOpts(fns0 any, dataKinds0 any, modData any, minN int64, minW int64) any {
 	wcr := xaAirWproofCertifyFnsOpt(fns0, dataKinds0)
 	fns := alHead(wcr)
 	dataKinds := alTail(wcr)
 	kdCtx := xaAirOptKdCollectSeeds(fns, modData)
-	n := xaListLen(fns)
-	if (n >= 24) {
-		nw := 8
-		tasks := xaAirOptHlSplitLoop(
-			fns,
-			0,
-			nw,
-			alWrap(alDiv(n, nw)),
-			alMod(n, nw),
-			alCons(dataKinds, kdCtx),
-			nil,
-		)
-		resVec := pmapVec(xaAirOptHlParChunk, tasks)
-		return xaAirOptHlMergeLoop(resVec, 0, alLen(resVec), nil)
-	} else {
+	tg := xaAirOptParTagAll(fns, 0, nil, 0)
+	n := nth(1, tg)
+	tw := nth(2, tg)
+	if ((n < minN) || (tw < minW)) {
 		return xaAirOptHlFnsLoop(fns, dataKinds, kdCtx, nil)
+	} else {
+		buckets := xaAirOptParLptBuckets(nth(0, tg), xaAirChooseNchunks(n, nil))
+		tasks := xaAirOptParMkTasks(buckets, alCons(dataKinds, kdCtx), nil)
+		m := xaAirOptParMergeRes(pmapVec(xaAirOptHlParChunk, tasks))
+		return xaAirOptParStripIdx(alTail(m), nil)
 	}
+}
+
+// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
+// the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+func xaAirOptHlFns(fns0 any, dataKinds0 any, modData any) any {
+	return xaAirOptHlFnsOpts(fns0, dataKinds0, modData, 24, 200)
 }
 
 // Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).

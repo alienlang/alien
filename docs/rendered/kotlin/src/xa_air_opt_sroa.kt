@@ -4561,14 +4561,7 @@ fun xaAirSroaCloFnsLoop(fs: Any?, orig: Any?, fm: Any?, dk: Any?, acc: Any?, chg
 // Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
 // become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
 fun xaAirSroaCloFns(fns: Any?, dk: Any?): Any? {
-    return xaAirSroaCloFnsLoop(
-        fns,
-        fns,
-        xaAirSroaFnMap(fns, emptyMap()),
-        if (dk == null) emptyMap() else dk,
-        null,
-        null
-    )
+    return xaAirOptParSroaCloFns(fns, dk)
 }
 
 // Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside

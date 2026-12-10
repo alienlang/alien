@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 162 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 163 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3083,6 +3083,17 @@ func xaXaoOptHooksA64(localSet any, force any) any {
 	}
 }
 
+// Compile AArch64 XAO functions sequentially for verified builds or below 32 functions, else via 8-way `pmap-vec`.
+// local
+func xaAirXaoA64CompilePar(funcs any, modData any, fnLblMap any, dataMap any, cmod any, checkP any) any {
+	if (alTruthy(checkP) || (xaListLen(funcs) < 32)) {
+		return xaBeA64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, nil, checkP, nil)
+	} else {
+		cmodp := func() any { if (modData == nil) { return cmod }; return xaAirPreinternDataLoop(modData, cmod) }()
+		return xaBeA64CompileModPar(funcs, fnLblMap, dataMap, cmodp, nil, checkP)
+	}
+}
+
 // Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 // !caps: (!jit !io !try)
 func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any, xmeP any) any {
@@ -3093,8 +3104,10 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
 	strictTc := func() any { if alEqual(objid, "std_") { return nil }; return xaCliStrictTypesP() }()
+	o2 := xaCliO2P()
 	mod0a := xaCmodNew()
-	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
+	cflags := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCflagsWithTc(nil, noTc, strictTc) }; return nil }()
+	mod0b := func() any { if (alTruthy(o2) || alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{o2, nil, nil, cflags}) }; return mod0a }()
 	mod0 := xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP())
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
@@ -3105,7 +3118,9 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	mod1s0 := xaShakeMod(xaTrmKeepImpls(mod1u), nil)
 	mod1s := func() any { if alEq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) { return mod1s0 }; return xaCheckFnCapsMod(mod1s0, nil) }()
 	mod1f := xaInferFixparams(mod1s)
-	mod1ty := xaXaoEtaWrapEffpolyMod(xaInferTypesMod(mod1f))
+	mres0 := func() any { if alTruthy(o2) { return xaO2MresBuild(xaCmodXcmfunord(mod1f), xaCmodXcmfuns(mod1f), nil) }; return nil }()
+	mod1ty0 := func() any { if alTruthy(o2) { return xaAirPrepCmodCanonTail(mod1f, mres0, true) }; return xaInferTypesMod(mod1f) }()
+	mod1ty := xaXaoEtaWrapEffpolyMod(mod1ty0)
 	localSet := xaBuildNameSet(xaCmodXcmfunord(mod1ty), nil)
 	extalist1 := xaXaoGenRefExterns(genRefs, localSet, extalist)
 	aliasMetas := xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm))
@@ -3127,11 +3142,11 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	lamDacc := xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(mod1ty), xaCmodXcmdata(mod1ty))
 	cmod0b := xaBeA64CmodSetData(mod1ty, lamDacc)
 	fSp := xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), nil, nil)
-	uRes := xaBeA64CompileModLoopOpts(alHead(fSp), fnLblMap, dataMap, cmod0b, nil, verifyIr, nil)
+	uRes := xaAirXaoA64CompilePar(alHead(fSp), modData, fnLblMap, dataMap, cmod0b, verifyIr)
 	uPl := func() any { if alTruthy(xaAirErrP(uRes)) { return func() any { panic(alTail(uRes)) }() }; return alTail(uRes) }()
 	uIrs := nth(0, uPl)
 	cmod0c1 := xaBeA64CmodResetCode(nth(1, uPl))
-	tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return xaBeA64CompileModLoopOpts(alTail(fSp), fnLblMap, dataMap, cmod0c1, nil, verifyIr, nil) }()
+	tRes := func() any { if (alTail(fSp) == nil) { return xaAirOk([]any{nil, cmod0c1}) }; return xaAirXaoA64CompilePar(alTail(fSp), modData, fnLblMap, dataMap, cmod0c1, verifyIr) }()
 	tPl := func() any { if alTruthy(xaAirErrP(tRes)) { return func() any { panic(alTail(tRes)) }() }; return alTail(tRes) }()
 	tIrs := nth(0, tPl)
 	cmod0c := xaBeA64CmodResetCode(nth(1, tPl))

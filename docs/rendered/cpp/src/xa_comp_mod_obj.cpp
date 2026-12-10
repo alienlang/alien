@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 189 fns, 0 structs | 18 effectful]
+// [Alien pure view (cpp) | 191 fns, 0 structs | 18 effectful]
 
 #include <any>
 #include <cstddef>
@@ -373,6 +373,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else { return al_at(c, static_cast<int64_t>(I)); }
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
@@ -3662,6 +3663,93 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
+/// Collect `xa-air-par-lower-chunk` results into `(funcs . data)`, propagating the first worker error in LPT bucket order if any.
+// local
+[[nodiscard]] AlVal xa_obj_collect_lower_res(auto res_vec, int64_t i, int64_t n, auto facc_rev, auto dacc_rev) {
+  if (i >= n) {
+    return xa_air_ok(al_cons(al_reverse(facc_rev), al_reverse(dacc_rev)));
+  } else {
+    const auto cr = al_vec_ref(res_vec, i);
+    if (al_truthy(xa_air_err_p(cr))) {
+      return cr;
+    } else {
+      const auto pl = al_tail(cr);
+      return xa_obj_collect_lower_res(
+        res_vec,
+        al_fx_add(i, int64_t{1}),
+        n,
+        xa_rev_prepend(al_head(pl), facc_rev),
+        xa_rev_prepend(al_tail(pl), dacc_rev)
+      );
+    }
+  }
+}
+
+/// Lower `cmod` to AIR-H using deterministic LPT `pmap-vec` when `>= 64` defs and no FFI callbacks.
+// local
+[[nodiscard]] AlVal xa_obj_lower_cmod_par(auto cmod, auto top_fn) {
+  if (xa_list_len(xa_cmod_xcmfunord(cmod)) < int64_t{64}) {
+    return xa_air_l_lower_mod_cmod_opts(cmod, top_fn, al_list("module", true, nullptr));
+  } else {
+    const auto cb_map = xa_ffi_collect_callback_map(cmod);
+    const auto has_cb = ((!al_is_null(cb_map)) && (al_len(cb_map) > int64_t{0}));
+    if (al_truthy(has_cb)) {
+      return xa_air_l_lower_mod_cmod_opts(cmod, top_fn, al_list("module", true, nullptr));
+    } else {
+      const auto tfn = [&]() -> AlVal {
+        if (al_is_null(top_fn)) {
+          return "xa_main";
+        } else if (al_is_str(top_fn) && (al_len(top_fn) > int64_t{0})) {
+          return top_fn;
+        } else {
+          const auto ts = xa_air_ident_str(top_fn);
+          if (al_is_str(ts)) {
+            return ts;
+          } else {
+            return "xa_main";
+          }
+        }
+      }();
+      const auto sr = xa_air_l_scan_cmod(cmod, tfn, nullptr);
+      if (al_truthy(xa_air_err_p(sr))) {
+        return sr;
+      } else {
+        const auto sigs = al_nth(int64_t{0}, al_tail(sr));
+        const auto defs = al_nth(int64_t{1}, al_tail(sr));
+        const auto n = xa_list_len(defs);
+        const auto pure_clo = xa_air_l_cmod_pure_clo_p(cmod, true);
+        const auto has_ext = xa_air_l_has_extern_c_sigs_p(sigs);
+        const auto mr = [&]() -> AlVal {
+          if (n < int64_t{64}) {
+            return xa_air_par_lower_chunk(al_list(int64_t{0}, defs, sigs, tfn, pure_clo));
+          } else {
+            const auto chunks = xa_air_lpt_partition(
+              xa_air_weight_defs_loop(defs, nullptr),
+              xa_air_choose_nchunks(n, nullptr)
+            );
+            const auto tasks = xa_air_mk_lower_tasks(chunks, int64_t{0}, sigs, tfn, pure_clo, nullptr);
+            return xa_obj_collect_lower_res(
+              al_pmap(xa_air_par_lower_chunk, tasks),
+              int64_t{0},
+              al_len(tasks),
+              nullptr,
+              nullptr
+            );
+          }
+        }();
+        if (al_truthy(xa_air_err_p(mr))) {
+          return mr;
+        } else {
+          const auto fns0 = al_head(al_tail(mr));
+          const auto fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, has_ext), cmod, tfn, cb_map);
+          const auto mattrs = al_if(al_truthy(has_ext), [&]() { return al_list("target-independent", "privileged"); }, [&]() { return al_list("target-independent"); });
+          return xa_air_ok(xa_air_mk_mod("module", al_tail(al_tail(mr)), fns, mattrs));
+        }
+      }
+    }
+  }
+}
+
 /// `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 // effects: (!io !try !jit)
 [[nodiscard]] AlVal xa_obj_prep_lmod_fpc(auto forms, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto caps_str, auto shk, auto o2, auto contracts, auto tc_mode, auto allow_stash, auto fp_contract) {
@@ -3684,7 +3772,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto exps = al_if(al_is_pair(ffi), [&]() { return al_tail(ffi); }, [&]() { return nullptr; });
   const auto top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), int64_t{0});
   const auto fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
-  const auto lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, al_list("module", true, nullptr));
+  const auto lr = xa_obj_lower_cmod_par(cmod0, top_fn);
   const auto hmod0 = [&]() -> AlVal {
     if (al_truthy(xa_air_err_p(lr))) {
       throw std::runtime_error(al_str(al_tail(lr)));
@@ -3695,7 +3783,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto hmod = al_if(al_truthy(xa_obj_wasm_no_simd_p(td)), [&]() { return xa_obj_no_loop_vec_mod(hmod0); }, [&]() { return hmod0; });
   const auto mod_data = xa_air_mod_data(hmod);
   const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
-  const auto lmod0 = xa_air_opt_compile_hmod_opts(nullptr, hmod, nullptr);
+  const auto lmod0 = xa_air_opt_compile_hmod(nullptr, hmod);
   const auto lmod = al_if(al_truthy(xa_tgt_wasm_p(td)), [&]() { return xa_obj_wasm_unspec_print_mod(lmod0); }, [&]() { return lmod0; });
   const auto lfuncs = xa_air_mod_funcs(lmod);
   const auto fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, int64_t{0});

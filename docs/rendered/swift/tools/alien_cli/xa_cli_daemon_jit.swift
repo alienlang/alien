@@ -838,14 +838,12 @@ func xacUnsupportedSecFlagsErr(_ opts: XacOpts, _ mode: String) -> Any {
     }
 }
 
-/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
+/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
 /// XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 func xacUnsupportedXaoFlagsErr(_ opts: XacOpts, _ mode: String) -> Any {
     let secErr = xacUnsupportedSecFlagsErr(opts, mode)
     if secErr != nil {
         return secErr
-    } else if (opts["o2"] != nil && xacA64TargetP(opts) != nil) {
-        return mode + " does not support -O2 for aarch64-linux yet"
     } else if (opts["acr"] != nil && xacA64TargetP(opts) != nil) {
         return mode + " does not support --acr for aarch64-linux yet"
     } else if (opts["acr"] != nil && opts["acr-rt-qos"] != nil) {

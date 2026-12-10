@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 117 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_twin_attrs/1, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_blks_clo_new_p/3, xa_air_ipa_insts_clo_new_p/3, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_opt_h_inline_update_cands/5, xa_air_opt_h_inline_has_site_p/5, xa_air_opt_h_inline_insts_site_p/5, xa_air_sroa_bx_rt_p/1, xa_air_sroa_bx_use_class/2, xa_air_sroa_bx_def_f64_p/4, xa_air_sroa_bx_region_op_p/1, xa_air_sroa_bx_param_f64s/2, xa_air_sroa_bx_param_names/2, xa_air_sroa_bx_raw_def_p/3, xa_air_sroa_bx_scan_insts/5, xa_air_sroa_bx_scan/6, xa_air_sroa_bx_bad_ops/2, xa_air_sroa_bx_dep/3, xa_air_sroa_bx_pinned_p/1, xa_air_sroa_bx_pinned_params/2, xa_air_sroa_bx_use_insts/4, xa_air_sroa_bx_use_edge/3, xa_air_sroa_bx_use_term/3, xa_air_sroa_bx_uses/5, xa_air_sroa_bx_close/4, xa_air_sroa_bx_seeds/3, xa_air_sroa_bx_root/3, xa_air_sroa_bx_proven_p/2, xa_air_sroa_bx_raw_p/2, xa_air_sroa_bx_chase/4, xa_air_sroa_bx_plan_ub/4, xa_air_sroa_bx_plan_bx/4, xa_air_sroa_bx_flat_put/3, xa_air_sroa_bx_flat_one/5, xa_air_sroa_bx_flatten/3, xa_air_sroa_bx_loads_insts/4, xa_air_sroa_bx_loads/4, xa_air_sroa_bx_win_ok_p/2, xa_air_sroa_bx_walk/9, xa_air_sroa_bx_check_loads/6, xa_air_sroa_bx_prune_loop/4, xa_air_sroa_bx_prune_loads/4, xa_air_sroa_bx_nuse/2, xa_air_sroa_bx_count_ops/3, xa_air_sroa_bx_inst_args/3, xa_air_sroa_bx_count_insts/7, xa_air_sroa_bx_count/7, xa_air_sroa_bx_src/3, xa_air_sroa_bx_deletable_p/4, xa_air_sroa_bx_dead_seeds/6, xa_air_sroa_bx_dead/5, xa_air_sroa_bx_dels/4, xa_air_sroa_bx_rw_insts/7, xa_air_sroa_bx_rw_blocks/7, xa_air_sroa_bx_apply/4, xa_air_sroa_bx_has_box_insts/3, xa_air_sroa_bx_has_box_p/3, xa_air_sroa_bx_raw_box_op/4, xa_air_sroa_bx_canon_insts/6, xa_air_sroa_bx_canon_blks/6, xa_air_sroa_bx_canon/1, xa_air_sroa_bx_fn/2, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0, xa_air_opt_l_sbpos_split_cands/8]).
+-export([xa_air_ipa_loop_opt_p/1, xa_air_ipa_has_handler_p/3, xa_air_ipa_callee_ok_p/2, xa_air_ipa_call_ok_p/2, xa_air_ipa_origin_name/1, xa_air_ipa_strip_clone_attrs/2, xa_air_ipa_twin_attrs/1, xa_air_ipa_clone_attrs/3, xa_air_ipa_drop_bmask/2, xa_air_ipa_fresh_name/3, xa_air_ipa_val_caps_ok_p/2, xa_air_ipa_ops_all_val_p/2, xa_air_ipa_ops_ref_p/2, xa_air_ipa_ops_ref_except_p/4, xa_air_ipa_repeat/3, xa_air_ipa_get_cnt/2, xa_air_ipa_clo_origin/3, xa_air_ipa_add_inc_ops/2, xa_air_ipa_collect_inc/4, xa_air_ipa_edges_all_in_p/3, xa_air_ipa_seed_bp/5, xa_air_ipa_seed_blks/5, xa_air_ipa_prune_bp/5, xa_air_ipa_alias_gfp/4, xa_air_ipa_hof_aliases/2, xa_air_ipa_hof_cls_inst/10, xa_air_ipa_hof_cls_insts/12, xa_air_ipa_hof_edge_ok_p/3, xa_air_ipa_hof_branch_ok_p/4, xa_air_ipa_hof_cls_term/12, xa_air_ipa_has_invoke_p/2, xa_air_ipa_hof_scan_blks/13, xa_air_ipa_hof_analyze/3, xa_air_ipa_drop_alias_params/3, xa_air_ipa_drop_alias_args/4, xa_air_ipa_hof_rw_blk_ref/6, xa_air_ipa_hof_rw_term_ops/7, xa_air_ipa_hof_rw_insts/10, xa_air_ipa_hof_rw_blks/14, xa_air_ipa_hof_clone/7, xa_air_ipa_pick_hof_arg/5, xa_air_ipa_get_lam_tgt/5, xa_air_ipa_get_hof_spec/8, xa_air_ipa_hof_rw_call/4, xa_air_ipa_hof_rw_tail/4, xa_air_ipa_hof_caller_insts/8, xa_air_ipa_hof_caller_blks/8, xa_air_ipa_drop_dead_clo_insts/6, xa_air_ipa_drop_dead_clo_blks/6, xa_air_ipa_top_init_p/1, xa_air_ipa_blks_clo_new_p/3, xa_air_ipa_insts_clo_new_p/3, xa_air_ipa_hof_caller/2, xa_air_ipa_spec_hof_loop/5, xa_air_ipa_spec_hof/2, xa_air_opt_h_inline_update_cands/5, xa_air_opt_h_inline_has_site_p/5, xa_air_opt_h_inline_insts_site_p/5, xa_air_sroa_bx_rt_p/1, xa_air_sroa_bx_use_class/2, xa_air_sroa_bx_def_f64_p/4, xa_air_sroa_bx_region_op_p/1, xa_air_sroa_bx_param_f64s/2, xa_air_sroa_bx_param_names/2, xa_air_sroa_bx_raw_def_p/3, xa_air_sroa_bx_scan_insts/5, xa_air_sroa_bx_scan/6, xa_air_sroa_bx_bad_ops/2, xa_air_sroa_bx_dep/3, xa_air_sroa_bx_pinned_p/1, xa_air_sroa_bx_pinned_params/2, xa_air_sroa_bx_use_insts/4, xa_air_sroa_bx_use_edge/3, xa_air_sroa_bx_use_term/3, xa_air_sroa_bx_uses/5, xa_air_sroa_bx_close/4, xa_air_sroa_bx_seeds/3, xa_air_sroa_bx_root/3, xa_air_sroa_bx_proven_p/2, xa_air_sroa_bx_raw_p/2, xa_air_sroa_bx_chase/4, xa_air_sroa_bx_plan_ub/4, xa_air_sroa_bx_plan_bx/4, xa_air_sroa_bx_flat_put/3, xa_air_sroa_bx_flat_one/5, xa_air_sroa_bx_flatten/3, xa_air_sroa_bx_loads_insts/4, xa_air_sroa_bx_loads/4, xa_air_sroa_bx_win_ok_p/2, xa_air_sroa_bx_walk/9, xa_air_sroa_bx_check_loads/6, xa_air_sroa_bx_prune_loop/4, xa_air_sroa_bx_prune_loads/4, xa_air_sroa_bx_nuse/2, xa_air_sroa_bx_count_ops/3, xa_air_sroa_bx_inst_args/3, xa_air_sroa_bx_count_insts/7, xa_air_sroa_bx_count/7, xa_air_sroa_bx_src/3, xa_air_sroa_bx_deletable_p/4, xa_air_sroa_bx_dead_seeds/6, xa_air_sroa_bx_dead/5, xa_air_sroa_bx_dels/4, xa_air_sroa_bx_rw_insts/7, xa_air_sroa_bx_rw_blocks/7, xa_air_sroa_bx_apply/4, xa_air_sroa_bx_has_box_insts/3, xa_air_sroa_bx_has_box_p/3, xa_air_sroa_bx_raw_box_op/4, xa_air_sroa_bx_canon_insts/6, xa_air_sroa_bx_canon_blks/6, xa_air_sroa_bx_canon/1, xa_air_sroa_bx_fn/2, xa_air_ipa_st_src_a/0, xa_air_ipa_st_src_b/0, xa_air_ipa_selftest/0, xa_air_opt_l_sbpos_split_cands/8, xa_air_opt_par_any_loop_opt_p/1, xa_air_opt_par_merge_runs_idx/1, xa_air_opt_par_lpt_buckets/2, xa_air_opt_par_merge_res/1, xa_air_opt_par_strip_idx/2, xa_air_opt_par_tag_all/4, xa_air_opt_par_mk_tasks/3, xa_air_opt_par_h_worker/1, xa_air_opt_par_h_fns_opts/5, xa_air_opt_par_h_fns/3, xa_air_opt_par_l_worker/1, xa_air_opt_par_l_fns_opts/3, xa_air_opt_par_l_fns/1, xa_air_opt_par_tc_devirt_fns/3, xa_air_opt_par_known_clo_fns/2, xa_air_opt_par_sroa_clo_fns/2, xa_air_opt_par_det_check_str/1]).
 
 %% True when `fn` carries the `-O2` `loop-opt` attribute.
 xa_air_ipa_loop_opt_p(Fn) ->
@@ -1439,17 +1439,21 @@ xa_air_ipa_spec_hof_loop(Fs, Orig, St, Acc, Chg) ->
 
 %% Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 xa_air_ipa_spec_hof(Funcs, DataKinds) ->
-    Fm = xa_air_sroa_fn_map(Funcs, #{}),
-    St = [Fm, #{}, #{}, #{}, 0, 0, nil],
-    P1 = xa_air_ipa_spec_hof_loop(Funcs, Funcs, St, nil, nil),
-    R1 = al_car(P1),
-    St1 = al_cdr(P1),
-    case (R1 =:= Funcs) of
+    case (not al_truthy(xa_air_opt_par_any_loop_opt_p(Funcs))) of
         true -> Funcs;
         false ->
-            Fm2 = xa_air_sroa_fn_map(R1, #{}),
-            St2 = [Fm2, al_nth(1, St1), al_nth(2, St1), al_nth(3, St1), al_nth(4, St1), al_nth(5, St1), nil],
-            al_car(xa_air_ipa_spec_hof_loop(R1, R1, St2, nil, nil))
+            Fm = xa_air_sroa_fn_map(Funcs, #{}),
+            St = [Fm, #{}, #{}, #{}, 0, 0, nil],
+            P1 = xa_air_ipa_spec_hof_loop(Funcs, Funcs, St, nil, nil),
+            R1 = al_car(P1),
+            St1 = al_cdr(P1),
+            case (R1 =:= Funcs) of
+                true -> Funcs;
+                false ->
+                    Fm2 = xa_air_sroa_fn_map(R1, #{}),
+                    St2 = [Fm2, al_nth(1, St1), al_nth(2, St1), al_nth(3, St1), al_nth(4, St1), al_nth(5, St1), nil],
+                    al_car(xa_air_ipa_spec_hof_loop(R1, R1, St2, nil, nil))
+            end
     end.
 
 %% The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
@@ -1497,14 +1501,11 @@ xa_air_opt_h_inline_insts_site_p(Insts, I, N, CandMap, Self) ->
         true -> nil;
         false ->
             Ins = al_at(Insts, I),
-            Args = xa_air_inst_args(Ins),
-            case ((al_str(xa_air_inst_op(Ins)) =:= "call") andalso
-                (is_list(Args) andalso Args =/= []) andalso
-                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') andalso
-                al_truthy(begin
-                    Cn = al_str(xa_air_v_op_arg1(al_car(Args))),
-                    (maps:is_key(Cn, CandMap) andalso (not (Cn =:= Self)))
-                end)) of
+            Cn = case (al_str(xa_air_inst_op(Ins)) =:= "call") of
+                true -> xa_air_v_callee_name(xa_air_inst_args(Ins));
+                false -> nil
+            end,
+            case (is_list(Cn) andalso maps:is_key(Cn, CandMap) andalso (not (Cn =:= Self))) of
                 true -> true;
                 false -> xa_air_opt_h_inline_insts_site_p(Insts, al_wrap((I + 1)), N, CandMap, Self)
             end
@@ -2824,6 +2825,446 @@ xa_air_opt_l_sbpos_split_cands(Rpo, Blocks, Preds, InM, OutM, Blkidx, Info, Acc)
                     false -> Acc
                 end
             )
+    end.
+
+%% Fast check whether any function carries `loop-opt` (avoids building whole-module maps on `-O1` modules).
+xa_air_opt_par_any_loop_opt_p(Fns) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_air_ipa_loop_opt_p(al_car(Fns))) of
+            true -> true;
+            false -> xa_air_opt_par_any_loop_opt_p(al_cdr(Fns))
+        end
+    end.
+
+%% Merge two `(idx . val)` lists sorted strictly ascending by fixnum `car`.
+% local
+xa_air_opt_par_merge_idx2(A, B, Acc) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> xa_rev_prepend(Acc, B);
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> xa_rev_prepend(Acc, A);
+            false -> case (al_car(al_car(A)) =< al_car(al_car(B))) of
+                true -> xa_air_opt_par_merge_idx2(al_cdr(A), B, al_cons(al_car(A), Acc));
+                false -> xa_air_opt_par_merge_idx2(A, al_cdr(B), al_cons(al_car(B), Acc))
+            end
+        end
+    end.
+
+%% Pairwise merge pass for bottom-up `idx`-ascending merge sort and k-way merge.
+% local
+xa_air_opt_par_pass_idx(Runs, Acc) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null(al_cdr(Runs)) of
+            true -> lists:reverse(al_cons(al_car(Runs), Acc));
+            false -> xa_air_opt_par_pass_idx(
+                al_cdr(al_cdr(Runs)),
+                al_cons(xa_air_opt_par_merge_idx2(al_car(Runs), al_car(al_cdr(Runs)), nil), Acc)
+            )
+        end
+    end.
+
+%% Reduce `idx`-ascending lists into one `idx`-ascending list in O(n log k).
+xa_air_opt_par_merge_runs_idx(Runs) ->
+    case (Runs =:= nil orelse Runs =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Runs)) of
+            true -> al_car(Runs);
+            false -> xa_air_opt_par_merge_runs_idx(xa_air_opt_par_pass_idx(Runs, nil))
+        end
+    end.
+
+%% Split list into singleton runs for bottom-up `idx`-ascending merge sort.
+% local
+xa_air_opt_par_singletons(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_opt_par_singletons(al_cdr(Xs), al_cons([al_car(Xs)], Acc))
+    end.
+
+%% Stable deterministic sort of `(idx . payload)` pairs ascending by `idx`.
+% local
+xa_air_opt_par_isort_asc(Xs) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse al_null(al_cdr(Xs))) of
+        true -> Xs;
+        false -> xa_air_opt_par_merge_runs_idx(xa_air_opt_par_singletons(Xs, nil))
+    end.
+
+%% Sort each LPT bucket of `(idx . item)` pairs ascending by `idx` for O(n log k) ordered merge.
+% local
+xa_air_opt_par_sort_buckets(Buckets, Acc) ->
+    case (Buckets =:= nil orelse Buckets =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_air_opt_par_sort_buckets(
+                al_cdr(Buckets),
+                al_cons(xa_air_opt_par_isort_asc(al_car(Buckets)), Acc)
+            )
+    end.
+
+%% Partition `(weight . (idx . item))` into up to `nchunks` heaviest-first LPT buckets via `xa-air-lpt-partition`,
+%% with each bucket internally sorted ascending by `idx` for O(n log k) order restoration.
+% -spec xa_air_opt_par_lpt_buckets(any(), integer()) -> any().
+xa_air_opt_par_lpt_buckets(Witems, Nchunks) ->
+    xa_air_opt_par_sort_buckets(xa_air_lpt_partition(Witems, Nchunks), nil).
+
+%% Collect `(chg . idx-sorted-pairs)` results from `pmap-vec` vector `res-vec` and return `(any-chg . runs)`.
+% local
+% -spec xa_air_opt_par_collect_res(any(), integer(), integer(), any(), any()) -> any().
+xa_air_opt_par_collect_res(ResVec, I, N, Chg, Runs) ->
+    case (I >= N) of
+        true -> al_cons(Chg, lists:reverse(Runs));
+        false ->
+            R = al_at(ResVec, I),
+            Ps = al_cdr(R),
+            xa_air_opt_par_collect_res(
+                ResVec,
+                al_wrap((I + 1)),
+                N,
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_car(R) end,
+                case (Ps =:= nil orelse Ps =:= []) of
+                    true -> Runs;
+                    false -> al_cons(Ps, Runs)
+                end
+            )
+    end.
+
+%% Merge `pmap-vec` results `res-vec` of `(chg . idx-sorted-pairs)` into `(any-chg . all-sorted-pairs)`.
+xa_air_opt_par_merge_res(ResVec) ->
+    C = xa_air_opt_par_collect_res(ResVec, 0, al_len(ResVec), nil, nil),
+    al_cons(al_car(C), xa_air_opt_par_merge_runs_idx(al_cdr(C))).
+
+%% Strip `(idx . fn)` indices from a full `0..n-1` sorted list to recover module function order.
+xa_air_opt_par_strip_idx(Pairs, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_air_opt_par_strip_idx(al_cdr(Pairs), al_cons(al_cdr(al_car(Pairs)), Acc))
+    end.
+
+%% Tag every function in `fns` as `(weight . (idx . fn))` using `xa-air-hfn-weight` and return `(witems count total-weight)`.
+% -spec xa_air_opt_par_tag_all(any(), integer(), any(), integer()) -> any().
+xa_air_opt_par_tag_all(Fns, Idx, Acc, Tw) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> [lists:reverse(Acc), Idx, Tw];
+        false ->
+            Fn = al_car(Fns),
+            W = xa_air_hfn_weight(Fn),
+            xa_air_opt_par_tag_all(
+                al_cdr(Fns),
+                al_wrap((Idx + 1)),
+                al_cons([W | al_cons(Idx, Fn)], Acc),
+                al_wrap((Tw + W))
+            )
+    end.
+
+%% Pack buckets with shared payload `sh` into a vector of `(bucket . sh)` tasks for `pmap-vec`.
+xa_air_opt_par_mk_tasks(Buckets, Sh, Acc) ->
+    case (Buckets =:= nil orelse Buckets =:= []) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false -> xa_air_opt_par_mk_tasks(al_cdr(Buckets), Sh, al_cons(al_cons(al_car(Buckets), Sh), Acc))
+    end.
+
+%% Worker inner loop running `xa-air-opt-h-fn-dk-lit` on one LPT bucket of `(idx . fn)` pairs.
+% local
+xa_air_opt_par_h_loop(Items, Dk, Literals, Acc, Chg) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> al_cons(Chg, lists:reverse(Acc));
+        false ->
+            It = al_car(Items),
+            Fn = al_cdr(It),
+            Nfn = xa_air_opt_h_fn_dk_lit(Fn, Dk, Literals),
+            xa_air_opt_par_h_loop(
+                al_cdr(Items),
+                Dk,
+                Literals,
+                al_cons(al_cons(al_car(It), Nfn), Acc),
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not (Nfn =:= Fn)) end
+            )
+    end.
+
+%% `pmap-vec` worker for per-function AIR-H optimization.
+xa_air_opt_par_h_worker(Task) ->
+    Sh = al_cdr(Task),
+    xa_air_opt_par_h_loop(al_car(Task), al_car(Sh), al_cdr(Sh), nil, nil).
+
+%% Deterministic LPT parallel AIR-H function optimization with configurable threshold (`min-n`, `min-w`).
+% -spec xa_air_opt_par_h_fns_opts(any(), any(), any(), integer(), integer()) -> any().
+xa_air_opt_par_h_fns_opts(Fns, Literals, Dk, MinN, MinW) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> nil;
+        false ->
+            Tg = xa_air_opt_par_tag_all(Fns, 0, nil, 0),
+            N = al_nth(1, Tg),
+            Tw = al_nth(2, Tg),
+            case ((N < MinN) orelse (Tw < MinW)) of
+                true -> xa_air_opt_h_fns_loop(Fns, Literals, Dk, nil);
+                false ->
+                    Buckets = xa_air_opt_par_lpt_buckets(al_nth(0, Tg), xa_air_choose_nchunks(N, nil)),
+                    Tasks = xa_air_opt_par_mk_tasks(Buckets, al_cons(Dk, Literals), nil),
+                    M = xa_air_opt_par_merge_res(pmap_vec(fun xa_air_opt_par_h_worker/1, Tasks)),
+                    case al_truthy(al_car(M)) of
+                        true -> xa_air_opt_par_strip_idx(al_cdr(M), nil);
+                        false -> Fns
+                    end
+            end
+    end.
+
+%% Deterministic LPT parallel AIR-H per-function pass (sequential below 24 functions or 200 inst weight).
+xa_air_opt_par_h_fns(Fns, Literals, Dk) ->
+    xa_air_opt_par_h_fns_opts(Fns, Literals, Dk, 24, 200).
+
+%% Worker inner loop running `xa-air-opt-l-fn` on one LPT bucket of `(idx . fn)` pairs.
+% local
+xa_air_opt_par_l_loop(Items, Acc, Chg) ->
+    case (Items =:= nil orelse Items =:= []) of
+        true -> al_cons(Chg, lists:reverse(Acc));
+        false ->
+            It = al_car(Items),
+            Fn = al_cdr(It),
+            Nfn = xa_air_opt_l_fn(Fn),
+            xa_air_opt_par_l_loop(
+                al_cdr(Items),
+                al_cons(al_cons(al_car(It), Nfn), Acc),
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not (Nfn =:= Fn)) end
+            )
+    end.
+
+%% `pmap-vec` worker for per-function AIR-L optimization (zero shared IPC payload).
+xa_air_opt_par_l_worker(Bucket) ->
+    xa_air_opt_par_l_loop(Bucket, nil, nil).
+
+%% Deterministic LPT parallel AIR-L function optimization with configurable threshold (`min-n`, `min-w`).
+% -spec xa_air_opt_par_l_fns_opts(any(), integer(), integer()) -> any().
+xa_air_opt_par_l_fns_opts(Fns, MinN, MinW) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> nil;
+        false ->
+            Tg = xa_air_opt_par_tag_all(Fns, 0, nil, 0),
+            N = al_nth(1, Tg),
+            Tw = al_nth(2, Tg),
+            case ((N < MinN) orelse (Tw < MinW)) of
+                true -> xa_air_opt_l_fns_loop(Fns, nil);
+                false ->
+                    Buckets = xa_air_opt_par_lpt_buckets(al_nth(0, Tg), xa_air_choose_nchunks(N, nil)),
+                    M = xa_air_opt_par_merge_res(pmap_vec(fun xa_air_opt_par_l_worker/1, xa_air_list_to_vec(Buckets))),
+                    case al_truthy(al_car(M)) of
+                        true -> xa_air_opt_par_strip_idx(al_cdr(M), nil);
+                        false -> Fns
+                    end
+            end
+    end.
+
+%% Deterministic LPT parallel AIR-L per-function pass (sequential below 24 functions or 200 inst weight).
+xa_air_opt_par_l_fns(Fns) ->
+    xa_air_opt_par_l_fns_opts(Fns, 24, 200).
+
+%% Zero-alloc check whether `blocks[b..nb-1]` has any `tailcall`/`tailcall.u` into `cand-map` (excluding `self`).
+% local
+% -spec xa_air_opt_par_has_tc_site_p(any(), integer(), integer(), any(), any()) -> any().
+xa_air_opt_par_has_tc_site_p(Blocks, B, Nb, CandMap, Self) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Term = xa_air_blk_term(al_at(Blocks, B)),
+            Cn = case ((not (Term =:= nil orelse Term =:= [])) andalso
+                al_truthy(begin
+                    Op = al_str(xa_air_term_op(Term)),
+                    ((Op =:= "tailcall") orelse (Op =:= "tailcall.u"))
+                end)) of
+                true -> xa_air_v_callee_name(xa_air_term_args(Term));
+                false -> nil
+            end,
+            case (is_list(Cn) andalso (not (Cn =:= Self)) andalso maps:is_key(Cn, CandMap)) of
+                true -> true;
+                false -> xa_air_opt_par_has_tc_site_p(Blocks, al_wrap((B + 1)), Nb, CandMap, Self)
+            end
+    end.
+
+%% Tailcall devirtualization across `fns` skipping functions with no eligible tailcall (zero alloc on misses).
+% local
+xa_air_opt_par_tcd_fast_loop(Fns, Orig, CandMap, Acc, Chg) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true ->
+            case al_truthy(Chg) of
+                true -> lists:reverse(Acc);
+                false -> Orig
+            end;
+        false ->
+            Fn = al_car(Fns),
+            Blks = xa_air_fn_blocks(Fn),
+            Nfn = case al_truthy(xa_air_opt_par_has_tc_site_p(Blks, 0, al_len(Blks), CandMap, xa_air_fn_name(Fn))) of
+                true -> xa_air_opt_h_tc_devirt_fn(Fn, CandMap);
+                false -> Fn
+            end,
+            xa_air_opt_par_tcd_fast_loop(
+                al_cdr(Fns),
+                Orig,
+                CandMap,
+                al_cons(Nfn, Acc),
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not (Nfn =:= Fn)) end
+            )
+    end.
+
+%% Fast sparse tailcall-devirt driver preserving list identity when unchanged.
+xa_air_opt_par_tc_devirt_fns(Fns, Orig, CandMap) ->
+    xa_air_opt_par_tcd_fast_loop(Fns, Orig, CandMap, nil, nil).
+
+%% Zero-alloc check whether `insts[i..n-1]` has any `call.clo` or `rt_b_funcall` site.
+% local
+% -spec xa_air_opt_par_has_kclo_insts_p(any(), integer(), integer()) -> any().
+xa_air_opt_par_has_kclo_insts_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Insts, I),
+            Op = xa_air_inst_op(Ins),
+            case ((Op =:= "call.clo") orelse
+                ((Op =:= "call.rt") andalso (xa_air_v_callee_name(xa_air_inst_args(Ins)) =:= "rt_b_funcall"))) of
+                true -> true;
+                false -> xa_air_opt_par_has_kclo_insts_p(Insts, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Zero-alloc check whether `blocks[b..nb-1]` has any known-closure or guarded scalar-tail site.
+% local
+% -spec xa_air_opt_par_has_kclo_blks_p(any(), integer(), integer()) -> any().
+xa_air_opt_par_has_kclo_blks_p(Blocks, B, Nb) ->
+    case (B >= Nb) of
+        true -> nil;
+        false ->
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            Term = xa_air_blk_term(Blk),
+            Top = case (Term =:= nil orelse Term =:= []) of
+                true -> "";
+                false -> xa_air_term_op(Term)
+            end,
+            case ((Top =:= "tailcall.clo") orelse
+                (((Top =:= "tailcall") orelse (Top =:= "tailcall.u")) andalso
+                    (xa_air_term_attrs(Term) =:= [["ret-guard", "any"]])) orelse
+                al_truthy(xa_air_opt_par_has_kclo_insts_p(Insts, 0, al_len(Insts)))) of
+                true -> true;
+                false -> xa_air_opt_par_has_kclo_blks_p(Blocks, al_wrap((B + 1)), Nb)
+            end
+    end.
+
+%% Known-closure specialization across `funcs` skipping functions with no closure or guarded-tail site.
+% local
+xa_air_opt_par_kclo_fast_loop(Funcs, Orig, Targets, Acc, Chg) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true ->
+            case al_truthy(Chg) of
+                true -> lists:reverse(Acc);
+                false -> Orig
+            end;
+        false ->
+            Fn = al_car(Funcs),
+            Blks = xa_air_fn_blocks(Fn),
+            Nfn = case al_truthy(xa_air_opt_par_has_kclo_blks_p(Blks, 0, al_len(Blks))) of
+                true -> xa_air_opt_h_known_clo_fn(Fn, Targets);
+                false -> Fn
+            end,
+            xa_air_opt_par_kclo_fast_loop(
+                al_cdr(Funcs),
+                Orig,
+                Targets,
+                al_cons(Nfn, Acc),
+                case Chg of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> (not (Nfn =:= Fn)) end
+            )
+    end.
+
+%% Fast sparse known-closure driver preserving list identity when unchanged.
+xa_air_opt_par_known_clo_fns(Funcs, Targets) ->
+    xa_air_opt_par_kclo_fast_loop(Funcs, Funcs, Targets, nil, nil).
+
+%% Fast-skip check whether any function has both `loop-opt` and at least one `h.clo.new` instruction.
+% local
+xa_air_opt_par_any_sroa_clo_p(Fns) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Fn = al_car(Fns),
+            case al_truthy(xa_air_ipa_loop_opt_p(Fn)) of
+                true ->
+                    xa_air_ipa_blks_clo_new_p(xa_air_fn_blocks(Fn), 0, al_len(xa_air_fn_blocks(Fn)));
+                false -> nil
+            end
+        end) of
+            true -> true;
+            false -> xa_air_opt_par_any_sroa_clo_p(al_cdr(Fns))
+        end
+    end.
+
+%% Closure-devirtualization module driver that skips building `fn-map` when no `loop-opt` function allocates a closure.
+xa_air_opt_par_sroa_clo_fns(Fns, Dk) ->
+    case (not al_truthy(xa_air_opt_par_any_sroa_clo_p(Fns))) of
+        true -> Fns;
+        false ->
+            xa_air_sroa_clo_fns_loop(
+                Fns,
+                Fns,
+                xa_air_sroa_fn_map(Fns, #{}),
+                case (Dk =:= nil orelse Dk =:= []) of
+                    true -> #{};
+                    false -> Dk
+                end,
+                nil,
+                nil
+            )
+    end.
+
+%% Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
+xa_air_opt_par_det_check_str(Src) ->
+    Pr = xa_air_parse_str(Src),
+    case al_truthy(xa_air_err_p(Pr)) of
+        true -> ("ERR:parse:" ++ al_str(al_cdr(Pr)));
+        false ->
+            Hmod = al_cdr(Pr),
+            Mname = xa_air_mod_name(Hmod),
+            Mdata = xa_air_mod_data(Hmod),
+            Mattrs = xa_air_mod_attrs(Hmod),
+            Dk = xa_air_h2l_build_data_kinds(Mdata, #{}),
+            Kinds = xa_air_opt_h_inline_build_data_kinds(Mdata, #{}),
+            Lits = maps:get('literal-vecs', Kinds, nil),
+            Hfns = xa_air_mod_funcs(Hmod),
+            HsS = xa_air_print_mod(xa_air_mk_mod(Mname, Mdata, xa_air_opt_h_fns_loop(Hfns, Lits, Dk, nil), Mattrs)),
+            Hp = xa_air_opt_par_h_fns_opts(Hfns, Lits, Dk, 2, 1),
+            HpS = xa_air_print_mod(xa_air_mk_mod(Mname, Mdata, Hp, Mattrs)),
+            HlsS = xa_air_print_mod(xa_air_mk_mod(Mname, Mdata, xa_air_opt_hl_fns_opts(Hfns, Dk, Mdata, 999999, 999999), Mattrs)),
+            HlpS = xa_air_print_mod(xa_air_mk_mod(Mname, Mdata, xa_air_opt_hl_fns_opts(Hfns, Dk, Mdata, 2, 1), Mattrs)),
+            Hlr = xa_air_h2l_mod(xa_air_mk_mod(Mname, Mdata, Hp, Mattrs)),
+            case (not (HsS =:= HpS)) of
+                true -> "ERR:airh-mismatch";
+                false -> case (not (HlsS =:= HlpS)) of
+                    true -> "ERR:hl-mismatch";
+                    false -> case al_truthy(xa_air_err_p(Hlr)) of
+                        true -> ("ERR:h2l:" ++ al_str(al_cdr(Hlr)));
+                        false -> Lmod = al_cdr(Hlr),
+                        Lfns = xa_air_mod_funcs(Lmod),
+                        LsS = xa_air_print_mod(
+                            xa_air_mk_mod(
+                                xa_air_mod_name(Lmod),
+                                xa_air_mod_data(Lmod),
+                                xa_air_opt_l_fns_loop(Lfns, nil),
+                                xa_air_mod_attrs(Lmod)
+                            )
+                        ),
+                        LpS = xa_air_print_mod(
+                            xa_air_mk_mod(
+                                xa_air_mod_name(Lmod),
+                                xa_air_mod_data(Lmod),
+                                xa_air_opt_par_l_fns_opts(Lfns, 2, 1),
+                                xa_air_mod_attrs(Lmod)
+                            )
+                        ),
+                        case (LsS =:= LpS) of
+                            true -> "OK";
+                            false -> "ERR:airl-mismatch"
+                        end
+                    end
+                end
+            end
     end.
 
 %% Alien semantics helpers
