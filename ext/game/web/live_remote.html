@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https: wss:; worker-src 'self'; base-uri 'none'; form-action 'none';" />
+  <title>Live Remote &amp; AI Mutator Runner - AlienGames</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/alien-games-icon-dark.svg" />
+  <link rel="stylesheet" href="../assets/alien_game_ui.css" />
+</head>
+<body>
+  <div class="ag-shell">
+    <header class="ag-topbar">
+      <div class="ag-brand">
+        <a href="../" class="ag-btn">Hub</a>
+        <img src="../assets/alien-games-icon-dark.svg" alt="AlienGames" />
+        <div>
+          <div class="ag-brand-title">Live Remote &amp; AI Mutator</div>
+          <div class="ag-brand-sub" id="modeBadge">Signed AGMP1 Stream + Local Unsigned Sandbox</div>
+        </div>
+      </div>
+      <div class="ag-actions">
+        <span class="ag-pill" id="fpsPill">60 FPS</span>
+        <span class="ag-pill" id="seqPill">Seq 0</span>
+        <button class="ag-btn" id="btnSwitchGame">Game: Saucer Breaker</button>
+      </div>
+    </header>
+
+    <main class="ag-stage-wrap">
+      <div class="ag-canvas-frame">
+        <canvas id="gameCanvas" class="ag-canvas"></canvas>
+      </div>
+    </main>
+
+    <section class="ag-drawer" style="max-width:560px;margin:8px auto 0;padding:10px 12px;border-radius:14px;background:rgba(13,20,38,.94);border:1px solid rgba(0,240,255,.35);color:#e6f4ff;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+        <strong style="color:#00f0ff;">Ed25519 Signed AGMP1 Stream / Prompt-to-Alien Sandbox</strong>
+        <span id="agmpMs" style="color:#39ff88;">Ready</span>
+      </div>
+      <div style="display:flex;gap:6px;margin-bottom:6px;">
+        <input id="promptInput" type="text" placeholder="Describe a live rule (e.g. fast plasma gravity wave)..." style="flex:1;background:#070d1b;color:#e6f4ff;border:1px solid rgba(0,240,255,.3);border-radius:8px;padding:6px 8px;font:12px ui-monospace,monospace;" />
+        <button class="ag-btn" id="btnGen" style="background:rgba(57,255,136,.18);border-color:#39ff88;color:#39ff88;">Mutate Live</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
+        <button class="ag-btn" id="btnSignTest">Run Ed25519 Signed Loopback</button>
+        <button class="ag-btn" id="btnClear">Reset Defaults</button>
+      </div>
+      <textarea id="agmpCode" rows="4" spellcheck="false" style="width:100%;box-sizing:border-box;background:#070d1b;color:#d6f7ff;border:1px solid rgba(0,240,255,.25);border-radius:8px;padding:8px;font:12px/1.35 ui-monospace,monospace;">(progn
+  (set-param 0 420.0)
+  (set-param 1 135.0)
+  (set-param 6 3.0))</textarea>
+      <div id="agmpStatus" style="margin-top:6px;color:#9eb8d8;">Session ready. Ed25519 verified streams enforce monotonic seq &amp; client_session_id before compiling.</div>
+    </section>
+
+    <footer class="ag-footer">
+      <span id="statusText">Remote Signed AGMP1 Runner (isolated CSP profile)</span>
+      <span>0-import Wasm 1.0 · 100 ms Watchdog</span>
+    </footer>
+  </div>
+
+  <script type="module">
+    import { AlienGameHost } from '../assets/alien_game_host.mjs';
+    import { Agmp1StreamGate, buildAgmp1CanonicalMsg } from '../assets/game_remote_stream.mjs';
+
+    const canvas = document.getElementById('gameCanvas');
+    const fpsPill = document.getElementById('fpsPill');
+    const seqPill = document.getElementById('seqPill');
+    const btnSwitchGame = document.getElementById('btnSwitchGame');
+    const promptInput = document.getElementById('promptInput');
+    const btnGen = document.getElementById('btnGen');
+    const btnSignTest = document.getElementById('btnSignTest');
+    const btnClear = document.getElementById('btnClear');
+    const agmpCode = document.getElementById('agmpCode');
+    const agmpMs = document.getElementById('agmpMs');
+    const agmpStatus = document.getElementById('agmpStatus');
+    const modeBadge = document.getElementById('modeBadge');
+
+    const GAMES = [
+      { id: 'saucer_breaker', title: 'Saucer Breaker', url: '../saucer_breaker/saucer_breaker.wasm' },
+      { id: 'swarm_gliese', title: 'Swarm of Gliese', url: '../swarm_gliese/swarm_gliese.wasm' },
+    ];
+    let gameIdx = 0;
+    const host = new AlienGameHost({ canvas, virtualW: 360, virtualH: 640 });
+    let mutWorker = null, mutReady = false, mutActive = false, mutBusy = false, mutReqId = 0;
+    let pendingAgov = null;
+
+    function promptToAln(prompt, gameId) {
+      const p = prompt.toLowerCase();
+      if (gameId === 'swarm_gliese') {
+        const rate = p.includes('fast') || p.includes('rapid') ? '18.0' : '10.0';
+        const moons = p.includes('moon') || p.includes('shield') ? '6.0' : '4.0';
+        const zap = p.includes('tesla') || p.includes('zap') ? '0.25' : '0.80';
+        return `(progn\n  (set-param 3 ${rate})\n  (set-param 5 ${moons})\n  (set-param 8 ${zap})\n  (set-param 11 2.5))`;
+      }
+      const speed = p.includes('fast') || p.includes('turbo') ? '440.0' : (p.includes('slow') ? '200.0' : '340.0');
+      const wide = p.includes('wide') || p.includes('big') ? '150.0' : '115.0';
+      const wave = p.includes('wave') || p.includes('gravity') ? '(set-param 4 (* 110.0 (sin (* (tel 0) 0.08))))' : '(set-param 4 0.0)';
+      return `(progn\n  (set-param 0 ${speed})\n  (set-param 1 ${wide})\n  ${wave}\n  (set-param 6 2.5))`;
+    }
+
+    async function ensureWorker() {
+      if (mutReady && mutWorker) return;
+      if (mutWorker) mutWorker.terminate();
+      mutWorker = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' });
+      const resp = await fetch('../assets/alien_games_livec.wasm');
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      await new Promise((resolve) => {
+        mutWorker.onmessage = (ev) => {
+          const m = ev.data || {};
+          if (m.type === 'ready') { mutReady = true; resolve(); }
+          else if (m.type === 'compile_res') {
+            if (m.ok) {
+              mutActive = true;
+              agmpMs.textContent = `${m.totalMs.toFixed(2)} ms`;
+              agmpStatus.textContent = `Compiled + audited (${m.wasmBytes} B Wasm) in ${m.compileMs.toFixed(2)} ms!`;
+            } else {
+              agmpStatus.textContent = `Rejected: ${m.error}`;
+            }
+          } else if (m.type === 'run_res') {
+            mutBusy = false;
+            if (mutActive && m.ok && m.agov) pendingAgov = new Uint8Array(m.agov);
+          }
+        };
+        mutWorker.postMessage({ type: 'init', id: ++mutReqId, wasmBytes: bytes });
+      });
+    }
+
+    async function applySource(src, badge) {
+      modeBadge.textContent = badge;
+      agmpCode.value = src;
+      await ensureWorker();
+      mutWorker.postMessage({ type: 'compile', id: ++mutReqId, source: src });
+    }
+
+    let loopSeq = 0n;
+    let demoKeyPair = null, demoGate = null;
+
+    btnGen.addEventListener('click', () => {
+      const g = GAMES[gameIdx];
+      const src = promptInput.value.trim() ? promptToAln(promptInput.value, g.id) : agmpCode.value;
+      applySource(src, 'Local Unsigned Sandbox');
+    });
+
+    btnSignTest.addEventListener('click', async () => {
+      const g = GAMES[gameIdx];
+      try {
+        if (!demoKeyPair) {
+          demoKeyPair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+          demoGate = new Agmp1StreamGate(g.id, demoKeyPair.publicKey);
+        }
+        if (demoGate.gameId !== g.id) {
+          demoGate = new Agmp1StreamGate(g.id, demoKeyPair.publicKey);
+          loopSeq = 0n;
+        }
+        const nextSeq = ++loopSeq;
+        const src = agmpCode.value;
+        const msg = buildAgmp1CanonicalMsg(g.id, demoGate.clientSessionId, nextSeq, src);
+        const sig = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, demoKeyPair.privateKey, msg));
+        const res = await demoGate.verifyEnvelope({ game_id: g.id, session_id: demoGate.clientSessionId, seq: nextSeq, src, sig });
+        if (!res.ok) { agmpStatus.textContent = `Ed25519 gate rejected: ${res.reason}`; return; }
+        seqPill.textContent = `Seq ${nextSeq}`;
+        await applySource(res.src, `Ed25519 Verified Stream (seq=${nextSeq})`);
+      } catch (err) {
+        agmpStatus.textContent = `Ed25519 browser WebCrypto note: ${err.message || err}`;
+      }
+    });
+
+    btnClear.addEventListener('click', () => {
+      mutActive = false; pendingAgov = null; host.resetParamsToDefault();
+      agmpStatus.textContent = 'Defaults restored.';
+    });
+
+    async function loadGame(idx) {
+      gameIdx = idx % GAMES.length;
+      const g = GAMES[gameIdx];
+      btnSwitchGame.textContent = `Game: ${g.title}`;
+      mutActive = false; pendingAgov = null;
+      const resp = await fetch(g.url);
+      await host.boot(new Uint8Array(await resp.arrayBuffer()), `${g.id}-v1`);
+    }
+
+    btnSwitchGame.addEventListener('click', () => loadGame(gameIdx + 1));
+
+    async function main() {
+      await loadGame(0);
+      let lastTs = performance.now(), fpsF = 0, fpsA = 0;
+      async function tick(now) {
+        const dtMs = Math.min(100, Math.max(0, now - lastTs)); lastTs = now;
+        fpsF++; fpsA += dtMs;
+        if (fpsA >= 500) { fpsPill.textContent = `${Math.round((fpsF * 1000) / fpsA)} FPS`; fpsF = 0; fpsA = 0; }
+        const ovr = pendingAgov; pendingAgov = null;
+        await host.stepAndRender({ keysDown: 0, keysPressed: host.lastTick === 2 ? 16 : 0, vw: 360, vh: 640 }, Math.round(dtMs * 1000), ovr);
+        if (mutActive && mutReady && mutWorker && !mutBusy && (host.lastTick % 4 === 0)) {
+          const tel = host.readTelemetry();
+          if (tel) {
+            mutBusy = true; host.mutatorGen = (host.mutatorGen + 1) >>> 0;
+            mutWorker.postMessage({ type: 'run', id: ++mutReqId, telemetry: tel, params: host.params, gen: host.mutatorGen });
+          }
+        }
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    }
+    main();
+  </script>
+</body>
+</html>
