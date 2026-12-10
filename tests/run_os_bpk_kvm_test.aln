@@ -1,0 +1,161 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_bpk_kvm_test.aln -- Live /dev/kvm bare-metal Stage 1 verified boot & SPINE-9 (k)/(m)/(n) suite
+;;;
+;;; Compiles examples/alien_os/boot_stage1/stage1_kvm_leaves.aln (pure Typed Alien-S Stage 1 & SPINE-9 leaves),
+;;; MIR-verifies both x86-64 and AArch64 dumps under build/alien-ir-verify --strict-unpriv, links the freestanding
+;;; bare-metal Stage 1 ELF64 guest (stage1_kvm_entry.S + stage1_kvm_guest.c + s1-leaves.o), builds stage1_kvm_vmm
+;;; backed by live TCG libtpms TPM 2.0 CRB MMIO (0xFED40000), and verifies inside real /dev/kvm:
+;;;   K1: Cross-arch Typed Alien-S emission & build/alien-ir-verify --strict-unpriv PASS on x86-64 & AArch64.
+;;;   K2: Normal bare-metal /dev/kvm boot: dual-mirror AOSC Mirror A winner, Root 6 slot choice, Root 3 admission,
+;;;       live libtpms CRB MMIO GetRandom + PCR 12 close, SPINE-9 (n) CRB buffer retirement to 0x00,
+;;;       SPINE-9 (k) B.13 BootHandoff check, SPINE-9 (m) assembly RAM scrub of poisoned 0xDEADBEEF scratch pages,
+;;;       and honest measured peak_working_mem <= 458,752 B (448 KiB budget).
+;;;   K3: Mirror A CRC tamper -> Mirror B failover (mirror=2 choice=1 status=OK scrub_ok=1 crb_retired=1).
+;;;   K4: Both mirrors corrupt -> fail-closed RECOVERY (mirror=0, kernel never entered).
+;;;   K5: Rollback SVN < floor -> compiled Alien Root 3 s1_ba_release_admit denies (DENY_ROLLBACK).
+;;;   K6: Tampered BootHandoff magic -> compiled Alien SPINE-9 (k) s1_handoff_b13_check fails closed (HANDOFF_INVALID).
+;;;   K7: Multi-boot KVM + libtpms benchmark gate (--bench 5) returning ok=true and peak_working_mem_bytes <= 458752.
+
+(import str :as s)
+(import sh :as sh)
+
+(def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
+  (if ok prev (progn (print-err (cat "[FAIL] bpk_kvm: " msg)) nil)))
+
+(def- has-flag-p ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag-p (cdr args) flag))))
+
+;; Locate libtpms compile flags (returns (vec ok inc-flag lib-flag)).
+(def- find-libtpms () -> (vec any) (!fs-ro !exec !try)
+  (let* ((home (sh/getenv "HOME"))
+         (h-loc (if (null home) "" (sh/path-join home ".local/include/libtpms/tpm_library.h")))
+         (a-loc (if (null home) "" (sh/path-join home ".local/lib/libtpms.a"))))
+    (cond
+      ((and (fx> (len h-loc) 0) (sh/file-p h-loc) (sh/file-p a-loc))
+       (vec t (cat "-I" (sh/path-join home ".local/include")) a-loc))
+      ((sh/file-p "/usr/include/libtpms/tpm_library.h")
+       (vec t "-I/usr/include" "-ltpms"))
+      (t (vec nil "" "")))))
+
+;; Scan decimal digits starting at i in s (returns -1 if no digits).
+(def- scan-uint ((s str) (i i64) (acc i64) (any bool)) -> i64
+  (if (fx>= i (len s))
+    (if any acc -1)
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (scan-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)) t))
+        (any acc)
+        (t -1)))))
+
+;; Parse decimal integer immediately following key (e.g. "peak_mem=") in line, or -1 if absent.
+(def- parse-kv-int ((line str) (key str)) -> i64
+  (let ((pos (s/index-of line key)))
+    (if (fx< pos 0) -1 (scan-uint line (fx+ pos (len key)) 0 nil))))
+
+;; Build freestanding Stage 1 KVM guest + libtpms VMM inside td. Returns (vec ok vmm-bin guest-elf err).
+(def- build-kvm-harness ((root str) (td str) (inc-f str) (lib-f str)) -> (vec any) (!io !fs !fs-ro !exec !try)
+  (let* ((emit-src (sh/path-join td "emitter.aln"))
+         (emit-bin (sh/path-join td "emitter"))
+         (s1-elf (sh/path-join td "s1-leaves.elf"))
+         (s1-asm (sh/path-join td "s1-leaves.S"))
+         (s1-x64 (sh/path-join td "s1-leaves.x64.airdump"))
+         (s1-a64 (sh/path-join td "s1-leaves.a64.airdump"))
+         (s1-obj (sh/path-join td "s1-leaves.o"))
+         (ent-obj (sh/path-join td "entry.o"))
+         (gst-obj (sh/path-join td "guest.o"))
+         (gst-elf (sh/path-join td "stage1_guest.elf"))
+         (vmm-bin (sh/path-join td "stage1_vmm"))
+         (bdir (sh/path-join root "examples/alien_os/boot_stage1"))
+         (_w (write-file emit-src
+               (bytes-concat (list (read-file (sh/path-join root "src/xa_compiler_all.aln")) "\n"
+                                   (read-file (sh/path-join root "tests/alien_s_os_selftest.aln")) "\n"
+                                   (read-file (sh/path-join root "bench/alien_os/kvm/kvm_os_inline.aln")) "\n"
+                                   (read-file (sh/path-join root "bench/alien_os/kvm/kvm_os_kernels.aln")) "\n"
+                                   (read-file (sh/path-join root "examples/alien_os/smp_net_x64/net_emit.aln")) "\n"
+                                   (read-file (sh/path-join bdir "stage1_kvm_leaves.aln")) "\n"))))
+         (r0 (sh/exec-cmd (list (sh/path-join root "build/alien-compiler") "--call" "xa-compile-air-m4b-elf-packed"
+                                "--aln-file-arg" emit-src "--out-elf" emit-bin) "")))
+    (if (not (fx= (at r0 0) 0)) (vec nil "" "" (cat "compile emitter failed: " (at r0 2)))
+      (let* ((r1 (sh/exec-cmd (list emit-bin "--call" "xa-bpk-s1-emit" "--arg" s1-elf "--arg" s1-asm "--arg" s1-x64) ""))
+             (r2 (sh/exec-cmd (list emit-bin "--call" "xa-bpk-s1-emit-a64-dump" "--arg" s1-a64) ""))
+             (r3 (sh/exec-cmd (list (sh/path-join root "build/alien-ir-verify") "--air-file" s1-x64 "--strict-unpriv") ""))
+             (r4 (sh/exec-cmd (list (sh/path-join root "build/alien-ir-verify") "--air-file" s1-a64 "--strict-unpriv") "")))
+        (cond
+          ((not (fx= (at r1 0) 0)) (vec nil "" "" (cat "xa-bpk-s1-emit failed: " (at r1 2))))
+          ((not (fx= (at r2 0) 0)) (vec nil "" "" (cat "xa-bpk-s1-emit-a64-dump failed: " (at r2 2))))
+          ((not (fx= (at r3 0) 0)) (vec nil "" "" (cat "x86-64 alien-ir-verify --strict-unpriv failed: " (at r3 1) (at r3 2))))
+          ((not (fx= (at r4 0) 0)) (vec nil "" "" (cat "aarch64 alien-ir-verify --strict-unpriv failed: " (at r4 1) (at r4 2))))
+          (t (let* ((r5 (sh/exec-cmd (list "gcc" "-c" (cat "-I" td) s1-asm "-o" s1-obj) ""))
+                    (r6 (sh/exec-cmd (list "gcc" "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone" "-O2" "-Wall" "-Wextra" "-Werror"
+                                           (sh/path-join bdir "stage1_kvm_entry.S") "-o" ent-obj) ""))
+                    (r7 (sh/exec-cmd (list "gcc" "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                           (sh/path-join bdir "stage1_kvm_guest.c") "-o" gst-obj) ""))
+                    (r8 (sh/exec-cmd (list "ld" "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib"
+                                           "-z" "max-page-size=0x1000" "--no-warn-rwx-segments"
+                                           ent-obj gst-obj s1-obj "-o" gst-elf) ""))
+                    (r9 (sh/exec-cmd (list "gcc" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc-f
+                                           (sh/path-join bdir "stage1_kvm_vmm.c") lib-f "-lcrypto" "-o" vmm-bin) "")))
+               (cond
+                 ((not (fx= (at r5 0) 0)) (vec nil "" "" (cat "assemble s1-leaves.S failed: " (at r5 2))))
+                 ((not (fx= (at r6 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_entry.S failed: " (at r6 2))))
+                 ((not (fx= (at r7 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_guest.c failed: " (at r7 2))))
+                 ((not (fx= (at r8 0) 0)) (vec nil "" "" (cat "link stage1_guest.elf failed: " (at r8 2))))
+                 ((not (fx= (at r9 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_vmm.c failed: " (at r9 2))))
+                 (t (vec t vmm-bin gst-elf ""))))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-kvm (has-flag-p args "--require-kvm"))
+         (cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (tpms (find-libtpms))
+         (td0 (sh/mktemp-dir "bpk-kvm")) (td (if (null td0) nil (sh/realpath-existing td0))))
+    (cond
+      ((null td) (progn (print-err "[FAIL] run_os_bpk_kvm_test: mktemp-dir failed") 1))
+      ((not (at tpms 0))
+       (progn (sh/rm-rf td)
+              (if req-kvm (progn (print-err "[FAIL] run_os_bpk_kvm_test: libtpms not found") 1)
+                (progn (print "[SKIP] run_os_bpk_kvm_test: libtpms headers/library not found") 0))))
+      (t (let ((bld (build-kvm-harness root td (at tpms 1) (at tpms 2))))
+           (if (not (at bld 0))
+               (progn (sh/rm-rf td) (print-err (cat "[FAIL] run_os_bpk_kvm_test: " (at bld 3))) 1)
+             (let* ((vmm (at bld 1))
+                    (gst (at bld 2))
+                    (r1 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td) "")))
+               (if (fx= (at r1 0) 77)
+                   (progn (sh/rm-rf td)
+                          (if req-kvm (progn (print-err "[FAIL] run_os_bpk_kvm_test: --require-kvm set but /dev/kvm unavailable") 1)
+                            (progn (print "[SKIP] run_os_bpk_kvm_test: /dev/kvm unavailable on host") 0)))
+                 (let* ((r2 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td "--tamper-mirror-a") ""))
+                        (r3 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td "--tamper-both-mirrors") ""))
+                        (r4 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td "--tamper-rollback") ""))
+                        (r5 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td "--tamper-handoff") ""))
+                        (r6 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td "--bench" "5") ""))
+                        (o1 (at r1 1)) (o2 (at r2 1)) (o3 (at r3 1)) (o4 (at r4 1)) (o5 (at r5 1)) (o6 (at r6 1))
+                        (pm1 (parse-kv-int o1 "peak_mem="))
+                        (ok (chk (and (fx= (at r1 0) 0)
+                                      (s/contains o1 "status=OK") (s/contains o1 "mirror=1") (s/contains o1 "choice=1")
+                                      (s/contains o1 "pcr12_closed=1") (s/contains o1 "crb_retired=1")
+                                      (s/contains o1 "scrub_ok=1") (s/contains o1 "handoff_ok=1")
+                                      (s/contains o1 "VMM_AUDIT halted=1 crb_zero=1")
+                                      (fx>= pm1 65536) (fx<= pm1 458752))
+                                 (cat "K2: normal KVM Stage 1 boot + SPINE-9 (k)/(m)/(n) + peak_mem<=448KiB (got " (str pm1) "): " o1) t))
+                        (ok (chk (and (fx= (at r2 0) 0)
+                                      (s/contains o2 "status=OK") (s/contains o2 "mirror=2") (s/contains o2 "choice=1")
+                                      (s/contains o2 "crb_retired=1") (s/contains o2 "scrub_ok=1") (s/contains o2 "handoff_ok=1"))
+                                 (cat "K3: Mirror A tamper -> Mirror B failover: " o2) ok))
+                        (ok (chk (and (fx= (at r3 0) 0) (s/contains o3 "status=RECOVERY mirror=0"))
+                                 (cat "K4: both mirrors corrupt -> RECOVERY: " o3) ok))
+                        (ok (chk (and (fx= (at r4 0) 0) (s/contains o4 "status=DENY_ROLLBACK"))
+                                 (cat "K5: rollback SVN < floor -> DENY_ROLLBACK: " o4) ok))
+                        (ok (chk (and (fx= (at r5 0) 0) (s/contains o5 "status=HANDOFF_INVALID"))
+                                 (cat "K6: BootHandoff magic tamper -> HANDOFF_INVALID: " o5) ok))
+                        (ok (chk (and (fx= (at r6 0) 0) (s/contains o6 "\"ok\":true"))
+                                 (cat "K7: multi-boot KVM + libtpms bench gate: " o6) ok))
+                        (_rm (sh/rm-rf td)))
+                   (if ok
+                       (progn (print (cat "[PASS] run_os_bpk_kvm_test: live /dev/kvm Stage 1 + libtpms CRB + --strict-unpriv x64/A64 + SPINE-9 (k)/(m)/(n) OK (peak_mem=" (str pm1) " B <= 458752 B)")) 0)
+                     1))))))))))
