@@ -862,6 +862,24 @@ static int check_whisper_grammar_negs(ampk_model *m) {
     if (ampk_append(m, eot_t, &e) != AMPK_OK) return 0;
     int32_t after_eot = 1;
     if (!check_reject_preserves(m, &after_eot, 1) || ampk_decode(m, &gr, &tok, &e) != AMPK_ERR_ARG) return 0;
+    /* Direct grammar automaton boundary check: tok >= vocab (e.g. vocab or INT32_MAX) MUST be rejected. */
+    {
+        uint32_t hl = 0u;
+        int hn = 0;
+        int32_t oob_tok = (int32_t)m->wm.vocab;
+        int32_t max_tok = 2147483647;
+        if (m->wm.vocab == 0u) return 0;
+        if (ampk_whisper_grammar_step(&m->wm, AMPK_WPG_IN_PREV, oob_tok, 1u, &hl, &hn) != UINT32_MAX ||
+            ampk_whisper_grammar_step(&m->wm, AMPK_WPG_HDR_DONE, oob_tok, 1u, &hl, &hn) != UINT32_MAX ||
+            ampk_whisper_grammar_step(&m->wm, AMPK_WPG_SAMPLED, max_tok, 2u, &hl, &hn) != UINT32_MAX) {
+            return 0;
+        }
+        int32_t oob_seq[2] = {prev_t, oob_tok};
+        if (ampk_whisper_grammar_state(&m->wm, oob_seq, 2u, &hl, &hn) != UINT32_MAX ||
+            ampk_whisper_grammar_accept(&m->wm, &prev_t, 1u, &oob_tok, 1u) != 0) {
+            return 0;
+        }
+    }
     return 1;
 }
 
