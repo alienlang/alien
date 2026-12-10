@@ -52,7 +52,7 @@ function al_list_head_or(xs, d) { // head of list or default
 /** Return the single-line CLI usage string for alien-link. */
 /** @returns {string} */
 function xalUsageLine() {
-  return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help";
 }
 
 /** Check whether the leading CLI argument requests help (--help or -h). */
@@ -126,11 +126,15 @@ function xaCliMain() {
         a64Lse
       );
       const target = al_at(opts, 8n);
-      if (((!(al_equal(a64Lse, ""))) && (!(al_equal(target, "aarch64-linux"))))) {
-        print(("ERROR: " + (al_equal(a64Lse, "off") ? "--no-a64-lse" : "--a64-lse") + " is only supported on --target aarch64-linux"));
+      if (((!(al_equal(a64Lse, ""))) &&
+        (!(al_equal(target, "aarch64-linux") || al_equal(target, "aarch64-apple-darwin"))))) {
+        print(("ERROR: " + (al_equal(a64Lse, "off") ? "--no-a64-lse" : "--a64-lse") + " is only supported on --target aarch64-linux or aarch64-apple-darwin"));
+        return 1n;
+      } else if ((al_equal(target, "aarch64-apple-darwin") && (!(al_equal(al_vec_get_or(opts, 13n, ""), ""))))) {
+        print("ERROR: --acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link");
         return 1n;
       } else if ((al_equal(man, "") || al_equal(outElf, "") || al_equal(comp, ""))) {
-        print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set");
+        print("ERROR: --manifest, --out-elf/--out, and --compiler are required unless --self-test is set");
         return 1n;
       } else {
         const cdir = (al_equal(cdir0, "") ? xalPathJoin(xalPathDirname(outElf), ".xao_cache") : cdir0);

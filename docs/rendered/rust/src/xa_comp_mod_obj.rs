@@ -3016,6 +3016,10 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
             xa_obj_cli_parse(tail(rest), map_put(opts_2, "file", head(rest)))
         } else if (a == "--aln-manifest") {
             xa_obj_cli_parse(tail(rest), map_put(opts_2, "manifest", head(rest)))
+        } else if (a == "--mod-cache") {
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "mod-cache", head(rest)))
+        } else if (a == "--mod-cache-comp-fp") {
+            xa_obj_cli_parse(tail(rest), map_put(opts_2, "mod-cache-comp-fp", head(rest)))
         } else if ((a.len() > 7) &&
             ((&a[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "--wasm-")) {
             xa_obj_cli_wasm_opt(a, rest, opts_2)
@@ -3112,7 +3116,7 @@ pub fn xa_obj_main_nursery_bytes_td(raw: Val, td: Val) -> Val {
 }
 
 /// 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 pub fn xa_compile_air_obj_cli() -> Val {
     let av = xa_obj_cli_after_dd(sys_argv());
     let defaults = map_put(map_put(map_put(map_put(HashMap::new(), "target", "x86-64-linux"), "caps", "all"), "shake", true), "lib-prefix", "");
@@ -3192,7 +3196,17 @@ pub fn xa_compile_air_obj_cli() -> Val {
         opts.get("gc-size")
     };
     let nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td);
-    xa_compile_air_obj_opts_ir_fpc(xa_obj_read_forms_loop(paths, None), td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"), opts.get("fp-contract"));
+    let mc_dir = opts.get("mod-cache");
+    let mc_fp = opts.get("mod-cache-comp-fp");
+    let forms = if (stringp(mc_dir) &&
+            (mc_dir.len() > 0) &&
+            al_truthy(&(xa_mc_valid_fp_p(mc_fp))) &&
+            al_truthy(&(xa_mc_dir_safe_p(mc_dir)))) {
+        xa_modcache_read_forms_loop(mc_dir, mc_fp, paths, None)
+    } else {
+        xa_obj_read_forms_loop(paths, None)
+    };
+    xa_compile_air_obj_opts_ir_fpc(forms, td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"), opts.get("fp-contract"));
     if (al_truthy(&(xa_tgt_coff_p(td0))) || al_truthy(&(xa_tgt_wasm_p(td0)))) {
         0
     } else {

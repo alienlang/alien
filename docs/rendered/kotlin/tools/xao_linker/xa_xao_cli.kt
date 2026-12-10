@@ -103,9 +103,9 @@ fun xalParseCli(args: XalStrlist, opts: List<Any?>): Any? {
                         return xalParseCli(rem.second, (opts + (0L to rem.first)))
                     }
                 }
-                flag == "--out-elf" -> {
+                (flag == "--out-elf" || flag == "--out") -> {
                     if (rem == null) {
-                        return Pair(null, "Missing value for --out-elf")
+                        return Pair(null, "Missing value for " + flag)
                     } else {
                         return xalParseCli(rem.second, (opts + (1L to rem.first)))
                     }
@@ -132,7 +132,7 @@ fun xalParseCli(args: XalStrlist, opts: List<Any?>): Any? {
                         if (ntgt != null) {
                             return xalParseCli(rem.second, (opts + (8L to ntgt)))
                         } else {
-                            return Pair(null, "Invalid --target (expected x86_64-linux or aarch64-linux): " + rem.first)
+                            return Pair(null, "Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + rem.first)
                         }
                     }
                 }
@@ -319,120 +319,203 @@ fun xalJsonBool(b: Boolean): String {
     }
 }
 
-// Print pretty-printed JSON build statistics (cache hits/misses, stage timings, ELF sizes, and relocation counts).
+// Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux).
 // !caps: !io
 fun xalPrintBuildJson(st: List<Any?>): Any? {
-    return println(bytesConcat(
-        listOf(
-            "{\n",
-            "  \"out_elf\": ",
-            xalJsonStr(st[0]),
-            ",\n",
-            "  \"manifest\": ",
-            xalJsonStr(st[1]),
-            ",\n",
-            "  \"compiler\": ",
-            xalJsonStr(st[2]),
-            ",\n",
-            "  \"cache_dir\": ",
-            xalJsonStr(st[3]),
-            ",\n",
-            "  \"total_objects\": ",
-            st[4].toString(),
-            ",\n",
-            "  \"user_objects\": ",
-            st[5].toString(),
-            ",\n",
-            "  \"include_stdlib\": ",
-            xalJsonBool(st[6]),
-            ",\n",
-            "  \"hits\": ",
-            st[7].toString(),
-            ",\n",
-            "  \"misses\": ",
-            st[8].toString(),
-            ",\n",
-            "  \"user_hits\": ",
-            st[9].toString(),
-            ",\n",
-            "  \"user_misses\": ",
-            st[10].toString(),
-            ",\n",
-            "  \"rt_hit\": ",
-            xalJsonBool(st[11]),
-            ",\n",
-            "  \"stdlib_hit\": ",
-            xalJsonBool(st[12]),
-            ",\n",
-            "  \"scan_ms\": ",
-            xalFmtMs10(st[13]),
-            ",\n",
-            "  \"compile_ms\": ",
-            xalFmtMs10(st[14]),
-            ",\n",
-            "  \"load_ms\": ",
-            xalFmtMs10(st[15]),
-            ",\n",
-            "  \"link_ms\": ",
-            xalFmtMs10(st[16]),
-            ",\n",
-            "  \"total_ms\": ",
-            xalFmtMs10(st[17]),
-            ",\n",
-            "  \"elf_bytes\": ",
-            st[18].toString(),
-            ",\n",
-            "  \"code_bytes\": ",
-            st[19].toString(),
-            ",\n",
-            "  \"data_bytes\": ",
-            st[20].toString(),
-            ",\n",
-            "  \"symbols\": ",
-            st[21].toString(),
-            ",\n",
-            "  \"exports\": ",
-            st[22].toString(),
-            ",\n",
-            "  \"rel32\": ",
-            st[23].toString(),
-            ",\n",
-            "  \"rel64\": ",
-            st[24].toString(),
-            "\n",
-            "}"
-        )
-    ))
+    if (vecGetOr(st, 25L, "") == "aarch64-apple-darwin") {
+        return println(bytesConcat(
+            listOf(
+                "{\n",
+                "  \"target\": \"aarch64-apple-darwin\",\n",
+                "  \"out_path\": ",
+                xalJsonStr(st[0]),
+                ",\n",
+                "  \"manifest\": ",
+                xalJsonStr(st[1]),
+                ",\n",
+                "  \"compiler\": ",
+                xalJsonStr(st[2]),
+                ",\n",
+                "  \"cache_dir\": ",
+                xalJsonStr(st[3]),
+                ",\n",
+                "  \"total_modules\": ",
+                st[4].toString(),
+                ",\n",
+                "  \"mod_parse_hits\": ",
+                st[7].toString(),
+                ",\n",
+                "  \"mod_parse_misses\": ",
+                st[8].toString(),
+                ",\n",
+                "  \"obj_hit\": ",
+                xalJsonBool(st[11]),
+                ",\n",
+                "  \"scan_ms\": ",
+                xalFmtMs10(st[13]),
+                ",\n",
+                "  \"compile_ms\": ",
+                xalFmtMs10(st[14]),
+                ",\n",
+                "  \"link_ms\": ",
+                xalFmtMs10(st[16]),
+                ",\n",
+                "  \"total_ms\": ",
+                xalFmtMs10(st[17]),
+                ",\n",
+                "  \"out_bytes\": ",
+                st[18].toString(),
+                ",\n",
+                "  \"obj_bytes\": ",
+                st[19].toString(),
+                ",\n",
+                "  \"link_plan\": ",
+                xalJsonStr(vecGetOr(st, 26L, "")),
+                "\n",
+                "}"
+            )
+        ))
+    } else {
+        return println(bytesConcat(
+            listOf(
+                "{\n",
+                "  \"out_elf\": ",
+                xalJsonStr(st[0]),
+                ",\n",
+                "  \"manifest\": ",
+                xalJsonStr(st[1]),
+                ",\n",
+                "  \"compiler\": ",
+                xalJsonStr(st[2]),
+                ",\n",
+                "  \"cache_dir\": ",
+                xalJsonStr(st[3]),
+                ",\n",
+                "  \"total_objects\": ",
+                st[4].toString(),
+                ",\n",
+                "  \"user_objects\": ",
+                st[5].toString(),
+                ",\n",
+                "  \"include_stdlib\": ",
+                xalJsonBool(st[6]),
+                ",\n",
+                "  \"hits\": ",
+                st[7].toString(),
+                ",\n",
+                "  \"misses\": ",
+                st[8].toString(),
+                ",\n",
+                "  \"user_hits\": ",
+                st[9].toString(),
+                ",\n",
+                "  \"user_misses\": ",
+                st[10].toString(),
+                ",\n",
+                "  \"rt_hit\": ",
+                xalJsonBool(st[11]),
+                ",\n",
+                "  \"stdlib_hit\": ",
+                xalJsonBool(st[12]),
+                ",\n",
+                "  \"scan_ms\": ",
+                xalFmtMs10(st[13]),
+                ",\n",
+                "  \"compile_ms\": ",
+                xalFmtMs10(st[14]),
+                ",\n",
+                "  \"load_ms\": ",
+                xalFmtMs10(st[15]),
+                ",\n",
+                "  \"link_ms\": ",
+                xalFmtMs10(st[16]),
+                ",\n",
+                "  \"total_ms\": ",
+                xalFmtMs10(st[17]),
+                ",\n",
+                "  \"elf_bytes\": ",
+                st[18].toString(),
+                ",\n",
+                "  \"code_bytes\": ",
+                st[19].toString(),
+                ",\n",
+                "  \"data_bytes\": ",
+                st[20].toString(),
+                ",\n",
+                "  \"symbols\": ",
+                st[21].toString(),
+                ",\n",
+                "  \"exports\": ",
+                st[22].toString(),
+                ",\n",
+                "  \"rel32\": ",
+                st[23].toString(),
+                ",\n",
+                "  \"rel64\": ",
+                st[24].toString(),
+                "\n",
+                "}"
+            )
+        ))
+    }
 }
 
 // Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 // !caps: !io
 fun xalPrintBuildText(st: List<Any?>): Any? {
-    return println(bytesConcat(
-        listOf(
-            "Built ",
-            st[0],
-            " (",
-            st[18].toString(),
-            " B, ",
-            st[5].toString(),
-            " engines, cache ",
-            st[7].toString(),
-            "/",
-            st[4].toString(),
-            " hits) in ",
-            xalFmtMs10(st[17]),
-            " ms (scan=",
-            xalFmtMs10(st[13]),
-            ", compile=",
-            xalFmtMs10(st[14]),
-            ", load=",
-            xalFmtMs10(st[15]),
-            ", link=",
-            xalFmtMs10(st[16]),
-            ")"
-        )
-    ))
+    if (vecGetOr(st, 25L, "") == "aarch64-apple-darwin") {
+        return println(bytesConcat(
+            listOf(
+                "Built ",
+                st[0],
+                " (",
+                st[18].toString(),
+                " B, ",
+                st[4].toString(),
+                " modules, parse cache ",
+                st[7].toString(),
+                "/",
+                st[4].toString(),
+                " hits, obj=",
+                if (st[11] != null) "hit" else "miss",
+                ") in ",
+                xalFmtMs10(st[17]),
+                " ms (scan=",
+                xalFmtMs10(st[13]),
+                ", compile=",
+                xalFmtMs10(st[14]),
+                ", link=",
+                xalFmtMs10(st[16]),
+                ")"
+            )
+        ))
+    } else {
+        return println(bytesConcat(
+            listOf(
+                "Built ",
+                st[0],
+                " (",
+                st[18].toString(),
+                " B, ",
+                st[5].toString(),
+                " engines, cache ",
+                st[7].toString(),
+                "/",
+                st[4].toString(),
+                " hits) in ",
+                xalFmtMs10(st[17]),
+                " ms (scan=",
+                xalFmtMs10(st[13]),
+                ", compile=",
+                xalFmtMs10(st[14]),
+                ", load=",
+                xalFmtMs10(st[15]),
+                ", link=",
+                xalFmtMs10(st[16]),
+                ")"
+            )
+        ))
+    }
 }
 
 // Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.
@@ -1868,6 +1951,11 @@ fun xalStA64FwdVeneerAndGuards(): Any? {
                     xalNormTarget("aarch64") == "aarch64-linux" &&
                     xalNormTarget("arm64") == "aarch64-linux" &&
                     xalNormTarget("x86-64-linux") == "x86_64-linux" &&
+                    xalNormTarget("aarch64-apple-darwin") == "aarch64-apple-darwin" &&
+                    xalNormTarget("arm64-darwin") == "aarch64-apple-darwin" &&
+                    xalNormTarget("macos-arm64") == "aarch64-apple-darwin" &&
+                    !(xalCompilerCacheKey("aarch64-apple-darwin", "same") == xalCompilerCacheKey("aarch64-linux", "same")) &&
+                    !(xalCompilerCacheKey("aarch64-apple-darwin", "same") == xalCompilerCacheKey("x86_64-linux", "same")) &&
                     xalNormTarget("riscv64-linux") == null) -> {
                     return "xal-norm-target failed"
                 }

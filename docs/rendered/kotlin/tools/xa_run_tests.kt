@@ -3694,6 +3694,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
         ),
         xrtMkJob(
             "temp-cmd",
+            "p4-modcache-macho",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p4t3",
+                xrtAlnScript(repo, "tests/compiler/p4_modcache_macho_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "o2-licm-loopsroa-soundness",
             "",
             listOf(

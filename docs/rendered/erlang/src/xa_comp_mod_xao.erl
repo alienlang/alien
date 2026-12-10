@@ -1,6 +1,7 @@
-% [Alien pure view (erlang) | 163 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 171 fns, 0 structs | 19 effectful]
+% effects: sys-exec=1
 -module(alien_mod).
--export([xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_movdqu_xrip/8, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_extract_user_text_end/3, xa_xao_fmt_btbl_funs/3, xa_xao_fmt_btbl_lams/3, xa_xao_fmt_user_text_end/2, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps_map/3, xa_xao_map_to_pairs/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/9, xa_xao_gen_std_refs/1, xa_xao_seed_gen_refs/2, xa_xao_gen_ref_externs/3, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao7_build_cdata_map/2, xa_xao7_pack_btbl_field/5, xa_xao7_pack_btbl_funs/5, xa_xao7_pack_btbl_lams/5, xa_xao7_format/11, xa_xao_mv_bnd_names/2, xa_xao_mk_eta_params/3, xa_xao_effpoly_param_mask/3, xa_xao_fn_cap_mask/2, xa_xao_eff_fn_arity/4, xa_xao_eta_wrap_fn/4, xa_xao_eta_wrap_call_args/6, xa_xao_eta_wrap_apply_args/7, xa_xao_callee_eff_mask/5, xa_xao_eta_eval/6, xa_xao_eta_cond_start/7, xa_xao_eta_case_start/9, xa_xao_eta_cont/5, xa_xao_eta_expr_list/6, xa_xao_eta_funs_loop/5, xa_xao_eta_wrap_effpoly_mod/1, xa_xao_std_conflict/2, xa_xao_chk_reserved_defs/1, xa_xao_has_xa_def_p/1, xa_xao_chk_extalist/1, xa_xao_dbase_pin_ok_p/1, xa_xao_t21_vec_head_p/1, xa_xao_t21_lenvec_head_p/1, xa_xao_t21_rec_head_p/1, xa_xao_t21_direct_vlin_len/1, xa_xao_t21_rec_fields_push/2, xa_xao_t21_dyn_push/2, xa_xao_t21_desc_str_p/1, xa_xao_t21_types_chk/2, xa_xao_t21_where_types/2, xa_xao_t21_def_types/2, xa_xao_t21_tmethods_types/2, xa_xao_t21_binds_types/2, xa_xao_t21_data_types/3, xa_xao_t21_defs_links_types/3, xa_xao_t21_meta_types/1, xa_xao_t21_meta_needs_p/1, xa_xao_t21_stub_needs_p/1, xa_xao_t21_unit_ok_p/1, xa_xao_t21_chk_marker/4, xa_xao_chk_meta_item_p/3, xa_xao_chk_ifitems_grp/5, xa_xao_chk_ifitems/1, xa_xao_drop_unit_items/2, xa_xao_unpack_extforms/1, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/9, xa_xao_a64_mv_ret_map/3, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/7, xa_compile_xao_a64_core/5, xa_compile_xao7_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao7_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao7_a64/0, xa_compile_xao_a64/3, xa_compile_xao7_a64/3, xa_cli_fp_contract/0, xa_cli_fp_contract_loop/2, xa_xao_fp_contract_key/1, xa_xao_cmod_fp_contract_mode/2, xa_xao_cmod_fp_contract/1, xa_xao_cflags_put11/4, xa_cmod_fp_contract_key/1, xa_xao_abi_desc_emit/4, xa_xao_abi_entry_stale_rebuild/1]).
+-export([xa_xao_text_rel5/8, xa_xao_text_jcc/8, xa_xao_text_jcc_ext/8, xa_xao_text_ripop/9, xa_xao_text_ripop_ext/9, xa_xao_text_movdqu_xrip/8, xa_xao_text_loop/6, xa_xao_text_lbl/7, xa_xao_enc_text_chs/1, xa_xao_enc_text/1, xa_xao_enc_text_bin/1, xa_xao_data_loop/5, xa_xao_data_lbl/6, xa_xao_enc_data_chs/1, xa_xao_enc_data/1, xa_xao_enc_data_bin/1, xa_xao_esc_rep/1, xa_xao_esc_loop/5, xa_xao_esc/1, xa_xao_fmt_defs/3, xa_xao_fmt_rels/3, xa_xao_fmt_exports/3, xa_xao_extract_user_text_end/3, xa_xao_fmt_btbl_funs/3, xa_xao_fmt_btbl_lams/3, xa_xao_fmt_user_text_end/2, xa_xao_pu_mask/3, xa_xao_fmt_uniq_exports/3, xa_xao_ins_pair_loop/3, xa_xao_sort_pairs/2, xa_xao_collect_checked_uniq/3, xa_xao_emit_uniq_checked/2, xa_xao_fmt_uniq_checked/2, xa_xao_fmt_cap_exports/3, xa_xao_collect_checked_caps_map/3, xa_xao_map_to_pairs/3, xa_xao_collect_checked_caps/3, xa_xao_emit_cap_checked/2, xa_xao_fmt_cap_checked/2, xa_xao_fmt_glob_flag/4, xa_xao_format/9, xa_xao_gen_std_refs/1, xa_xao_seed_gen_refs/2, xa_xao_gen_ref_externs/3, xa_xao_seed_externs/2, xa_xao_ext_name/1, xa_zero_bytes_loop/2, xa_pk_bytes_loop/3, xa_chunks_to_bytes_loop/2, xa_chunks_to_bytes/1, xa_xao6_str_cmp_loop/4, xa_xao6_str_lt_/2, xa_xao6_merge_str/3, xa_xao6_merge_str_pass/2, xa_xao6_runs_str/3, xa_xao6_msort_str_runs/1, xa_xao6_sort_str_list/1, xa_xao6_merge_fx/3, xa_xao6_merge_fx_pass/2, xa_xao6_runs_fx/3, xa_xao6_msort_fx_runs/1, xa_xao6_sort_by_car_fx/1, xa_xao6_has_start_def/1, xa_xao6_obj_has_local_pfx/1, xa_xao6_is_private_sym/4, xa_xao6_split_defs_loop/7, xa_xao6_split_cdata_defs_loop/8, xa_xao6_a64_rel_kind/1, xa_xao6_pack_a64_trels/2, xa_xao6_intern_rels_loop/6, xa_xao6_pack_rel_pairs_loop/2, xa_xao6_pack_rel_pairs/1, xa_xao6_tag_off29/2, xa_xao6_untag_rel_pairs/2, xa_xao6_pack_rel_pairs_a64/1, xa_xao6_pack_syms_loop/2, xa_xao6_pack_exports_loop/5, xa_xao6_pack_u64_map_loop/3, xa_xao6_pack_u64_map/1, xa_xao6_collect_uexp/3, xa_xao6_pairs_to_map/2, xa_xao6_collect_uchk/1, xa_xao6_collect_cexp/3, xa_xao6_collect_cchk/1, xa_xao6_glob_flag_p/2, xa_xao7_build_cdata_map/2, xa_xao7_pack_btbl_field/5, xa_xao7_pack_btbl_funs/5, xa_xao7_pack_btbl_lams/5, xa_xao7_format/11, xa_xao_mv_bnd_names/2, xa_xao_mk_eta_params/3, xa_xao_effpoly_param_mask/3, xa_xao_fn_cap_mask/2, xa_xao_eff_fn_arity/4, xa_xao_eta_wrap_fn/4, xa_xao_eta_wrap_call_args/6, xa_xao_eta_wrap_apply_args/7, xa_xao_callee_eff_mask/5, xa_xao_eta_eval/6, xa_xao_eta_cond_start/7, xa_xao_eta_case_start/9, xa_xao_eta_cont/5, xa_xao_eta_expr_list/6, xa_xao_eta_funs_loop/5, xa_xao_eta_wrap_effpoly_mod/1, xa_xao_std_conflict/2, xa_xao_chk_reserved_defs/1, xa_xao_has_xa_def_p/1, xa_xao_chk_extalist/1, xa_xao_dbase_pin_ok_p/1, xa_xao_t21_vec_head_p/1, xa_xao_t21_lenvec_head_p/1, xa_xao_t21_rec_head_p/1, xa_xao_t21_direct_vlin_len/1, xa_xao_t21_rec_fields_push/2, xa_xao_t21_dyn_push/2, xa_xao_t21_desc_str_p/1, xa_xao_t21_types_chk/2, xa_xao_t21_where_types/2, xa_xao_t21_def_types/2, xa_xao_t21_tmethods_types/2, xa_xao_t21_binds_types/2, xa_xao_t21_data_types/3, xa_xao_t21_defs_links_types/3, xa_xao_t21_meta_types/1, xa_xao_t21_meta_needs_p/1, xa_xao_t21_stub_needs_p/1, xa_xao_t21_unit_ok_p/1, xa_xao_t21_chk_marker/4, xa_xao_chk_meta_item_p/3, xa_xao_chk_ifitems_grp/5, xa_xao_chk_ifitems/1, xa_xao_drop_unit_items/2, xa_xao_unpack_extforms/1, xa_xao_fmt_rels_a64/2, xa_xao_format_a64/9, xa_xao_a64_mv_ret_map/3, xa_xao_a64_ext_sigs_loop/4, xa_xao_a64_ext_lbls_loop/3, xa_xao_a64_overlay_map/3, xa_xao_opt_hooks_a64/2, xa_compile_xao_a64_core_fmt/7, xa_compile_xao_a64_core/5, xa_compile_xao7_a64_core/5, xa_compile_rt_xao_a64_fmt/1, xa_compile_rt_xao_a64/0, xa_compile_rt_xao7_a64/0, xa_compile_stdlib_xao_a64/0, xa_compile_stdlib_xao7_a64/0, xa_compile_xao_a64/3, xa_compile_xao7_a64/3, xa_cli_fp_contract/0, xa_cli_fp_contract_loop/2, xa_xao_fp_contract_key/1, xa_xao_cmod_fp_contract_mode/2, xa_xao_cmod_fp_contract/1, xa_xao_cflags_put11/4, xa_cmod_fp_contract_key/1, xa_xao_abi_desc_emit/4, xa_xao_abi_entry_stale_rebuild/1, xa_mc_hex64_loop/2, xa_mc_valid_fp_p/1, xa_mc_dir_safe_p/1, xa_mc_rand_uuid/0, xa_modcache_read/2, xa_modcache_write/4, xa_modcache_read_forms_file/3, xa_modcache_read_forms_loop/4]).
 
 %% Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
 xa_xao_text_rel5(Opc, Lbl, Pos, Rem, Tbl, Chs, Defs, Rels) ->
@@ -3465,6 +3466,134 @@ xa_xao_abi_desc_emit(Cmod, Lmod, Xao7P, Obj) ->
 %% XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
 xa_xao_abi_entry_stale_rebuild(Items) ->
     xa_xif_abi_entry_stale_items(Items).
+
+%% Verify that `s` is a valid 64-character lowercase hexadecimal digest.
+xa_mc_hex64_loop(S, I) ->
+    case (I >= 64) of
+        true -> true;
+        false ->
+            C = al_at(S, I),
+            case (((C >= 48) andalso (C =< 57)) orelse ((C >= 97) andalso (C =< 102))) of
+                true -> xa_mc_hex64_loop(S, al_wrap((I + 1)));
+                false -> nil
+            end
+    end.
+
+%% Return true when `s` is a 64-char lowercase hex string (verified compiler fingerprint).
+xa_mc_valid_fp_p(S) ->
+    case is_list(S) of
+        true ->
+            case (al_len(S) =:= 64) of true -> xa_mc_hex64_loop(S, 0); false -> nil end;
+        false -> nil
+    end.
+
+%% Verify that `mc-dir` is a private, searchable mode-0700 non-symlink directory.
+% !caps: (!fs-ro !try)
+xa_mc_dir_safe_p(McDir) ->
+    R = al_try(fun() -> St = sys_lstat(McDir),
+    case (is_list(St) andalso St =/= []) of
+        true ->
+            case al_truthy(al_nth(3, St)) of
+                true ->
+                    (((al_nth(2, St) band 4095) =:= 448) andalso al_pairp(sys_lstat((McDir ++ "/."))));
+                false -> nil
+            end;
+        false -> nil
+    end end),
+    ((al_at(R, 0) =:= ok) andalso (not al_null(al_at(R, 1)))).
+
+%% Read a random kernel UUID for unpredictable private temp filenames, or nil if unavailable.
+% !caps: (!fs-ro !try)
+xa_mc_rand_uuid() ->
+    R = al_try(fun() -> read_file("/proc/sys/kernel/random/uuid") end),
+    case ((al_at(R, 0) =:= ok) andalso is_list(al_at(R, 1)) andalso (al_len(al_at(R, 1)) >= 36)) of
+        true -> al_sub(al_at(R, 1), 0, 36);
+        false -> nil
+    end.
+
+%% Read and verify a private 0600 `ALNMC2` cache entry bound to `key`; returns `(hit . forms)` or nil.
+% !caps: (!fs-ro !try)
+xa_modcache_read(Path, Key) ->
+    Sr = al_try(fun() -> sys_lstat(Path) end),
+    case (not ((al_at(Sr, 0) =:= ok) andalso
+        al_pairp(al_at(Sr, 1)) andalso
+        (al_nth(2, al_at(Sr, 1)) =:= 33152) andalso
+        (al_car(al_at(Sr, 1)) =< 33554432))) of
+        true -> nil;
+        false ->
+            R = al_try(fun() -> read_file(Path) end),
+            case (not ((al_at(R, 0) =:= ok) andalso is_list(al_at(R, 1)))) of
+                true -> nil;
+                false ->
+                    Raw = al_at(R, 1),
+                    N = al_len(Raw),
+                    case ((N < 74) orelse (not (al_sub(Raw, 0, 7) =:= "ALNMC2\n")) orelse (not (al_at(Raw, 71) =:= 10))) of
+                        true -> nil;
+                        false ->
+                            Csum = al_sub(Raw, 7, 71),
+                            Payload = al_sub(Raw, 72, N),
+                            Want = xa_xif_sha256_hex(("ALNMC2-SUM\n" ++ (Key ++ ("\n" ++ Payload)))),
+                            case (not (Want =:= Csum)) of
+                                true -> nil;
+                                false ->
+                                    Pr = xa_std_parse_lisp_try(Payload),
+                                    case ((al_at(Pr, 0) =:= ok) andalso al_pairp(al_at(Pr, 1)) andalso al_null(al_cdr(al_at(Pr, 1)))) of
+                                        true -> al_cons(hit, al_car(al_at(Pr, 1)));
+                                        false -> nil
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Atomically write a key-bound mode-0600 `ALNMC2` cache entry via random UUID temp inside private `mc-dir`.
+% !caps: (!fs !exec !try)
+xa_modcache_write(McDir, Path, Key, Payload) ->
+    Id = xa_mc_rand_uuid(),
+    case (Id =:= nil orelse Id =:= []) of
+        true -> nil;
+        false ->
+            Csum = xa_xif_sha256_hex(("ALNMC2-SUM\n" ++ (Key ++ ("\n" ++ Payload)))),
+            Body = ("ALNMC2\n" ++ (Csum ++ ("\n" ++ Payload))),
+            Tmp = (McDir ++ ("/.tmp." ++ (Id ++ ".mc2"))),
+            Wr = al_try(fun() -> R = sys_exec(
+        ["/bin/sh", "-c", "umask 077; cat > \"$1\" && mv -f -- \"$1\" \"$2\"", "_", Tmp, Path],
+        Body
+    ),
+    (al_car(R) =:= 0) end),
+            case ((al_at(Wr, 0) =:= ok) andalso al_truthy(al_at(Wr, 1))) of
+                true -> true;
+                false ->
+                    al_try(fun() -> sys_unlink(Tmp) end),
+                    nil
+            end
+    end.
+
+%% Read parsed forms for one file `fpath`, using the SHA-256 content-addressed cache under `mc-dir`.
+% !caps: (!fs !exec !try)
+xa_modcache_read_forms_file(McDir, CompFp, Fpath) ->
+    Raw = read_file(Fpath),
+    SrcH = xa_xif_sha256_hex(Raw),
+    Key = xa_xif_sha256_hex(("ALNMC2-FORMS\n" ++ (CompFp ++ ("\n" ++ (al_str(al_len(Raw)) ++ ("\n" ++ SrcH)))))),
+    Cpath = (McDir ++ ("/pf_" ++ (Key ++ ".mc2"))),
+    Hit = xa_modcache_read(Cpath, Key),
+    case ((is_list(Hit) andalso Hit =/= []) andalso (al_car(Hit) =:= hit)) of
+        true -> al_cdr(Hit);
+        false ->
+            Forms = xa_std_parse_lisp(Raw),
+            xa_modcache_write(McDir, Cpath, Key, xa_std_format_sexp(Forms)),
+            Forms
+    end.
+
+%% Read and concatenate parsed forms across `paths`, using the content-addressed `mc-dir` cache per file.
+% !caps: (!fs !exec !try)
+xa_modcache_read_forms_loop(McDir, CompFp, Paths, Acc) ->
+    case (Paths =:= nil orelse Paths =:= []) of
+        true -> Acc;
+        false ->
+            Fs = xa_modcache_read_forms_file(McDir, CompFp, al_car(Paths)),
+            xa_modcache_read_forms_loop(McDir, CompFp, al_cdr(Paths), xa_append_fast(Acc, Fs))
+    end.
 
 %% Alien semantics helpers
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 174 fns, 0 structs | 52 effectful]
+// [Alien pure view (go) | 175 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1986,6 +1986,7 @@ func xacPrintHelp() int64 {
 	print("  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)")
 	print("  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)")
 	print("  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache")
+	print("  --mod-cache [dir]         All-target content-addressed module frontend cache (or ALIEN_MOD_CACHE)")
 	print("  --lib-dir <dir>           Additional trusted search root for (import ...) modules")
 	print("  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary")
 	print("  --workers <N>             Parallel compile workers for --xao-cache")
@@ -2565,6 +2566,15 @@ func xacTakeAssemble(rest XacStrList, opts XacOpts) XacResult[any] {
 	}
 }
 
+// Consume the --mod-cache flag and its optional directory argument ("" means auto-default dir).
+func xacTakeModCache(rest XacStrList, opts XacOpts) XacResult[any] {
+	if ((!(rest == nil)) && (!alTruthy(xacStartsWithDash(alHead(rest))))) {
+		return xacParseArgsLoop(alTail(rest), alPut(opts, "mod-cache", alHead(rest)))
+	} else {
+		return xacParseArgsLoop(rest, alPut(opts, "mod-cache", ""))
+	}
+}
+
 // Map simple single-key boolean CLI flags to their options map key, or nil when not a simple boolean flag.
 // local
 func xacBoolFlagKey(a string) any {
@@ -2796,6 +2806,8 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacTakeUint(a, rest, opts, uk)
 		} else if alEqual(a, "--assemble") {
 			return xacTakeAssemble(rest, opts)
+		} else if alEqual(a, "--mod-cache") {
+			return xacTakeModCache(rest, opts)
 		} else if alEqual(a, "--setup-git-diff") {
 			return xacTakeGitDiff(rest, opts)
 		} else if alEqual(a, "--caps") {

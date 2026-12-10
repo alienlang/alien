@@ -1839,6 +1839,8 @@
           ((or (equal a "--a64-lse") (equal a "--no-a64-lse")) (xa-obj-cli-parse rest (put opts "a64-lse" (equal a "--a64-lse"))))
           ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
           ((equal a "--aln-manifest") (xa-obj-cli-parse (cdr rest) (put opts "manifest" (car rest))))
+          ((equal a "--mod-cache") (xa-obj-cli-parse (cdr rest) (put opts "mod-cache" (car rest))))
+          ((equal a "--mod-cache-comp-fp") (xa-obj-cli-parse (cdr rest) (put opts "mod-cache-comp-fp" (car rest))))
           ((and (fx> (len a) 7) (equal (sub a 0 7) "--wasm-")) (xa-obj-cli-wasm-opt a rest opts))
           (t (xa-dwarf-obj-cli-opt a rest opts)))))))
 
@@ -1897,7 +1899,7 @@
       nb)))
 
 ;; 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
-(def xa-compile-air-obj-cli () (!io !fs !try !jit)
+(def xa-compile-air-obj-cli () (!io !fs !exec !try !jit)
   (let* ((av (xa-obj-cli-after-dd (sys-argv)))
          (defaults (put (put (put (put (map) "target" "x86-64-linux") "caps" "all") "shake" t) "lib-prefix" ""))
          (opts (xa-obj-cli-parse av defaults))
@@ -1944,8 +1946,14 @@
          (tc-mode (get opts "tc"))
          ;; --wasm-compact defaults to the minimum 64 KiB nursery; an explicit --gc-size still wins.
          (gcsz (if (and (null (get opts "gc-size")) (not (null wo)) (get wo "compact")) "65536" (get opts "gc-size")))
-         (nursery-bytes (xa-obj-main-nursery-bytes-td gcsz td)))
-    (xa-compile-air-obj-opts-ir-fpc (xa-obj-read-forms-loop paths nil) td out-obj lib-p lib-pfx hdr modmap minos sdk
+         (nursery-bytes (xa-obj-main-nursery-bytes-td gcsz td))
+         (mc-dir (get opts "mod-cache"))
+         (mc-fp (get opts "mod-cache-comp-fp"))
+         (forms (if (and (stringp mc-dir) (fx> (len mc-dir) 0)
+                         (xa-mc-valid-fp-p mc-fp) (xa-mc-dir-safe-p mc-dir))
+                  (xa-modcache-read-forms-loop mc-dir mc-fp paths nil)
+                  (xa-obj-read-forms-loop paths nil))))
+    (xa-compile-air-obj-opts-ir-fpc forms td out-obj lib-p lib-pfx hdr modmap minos sdk
       caps shk o2 contracts tc-mode nursery-bytes (get opts "eval-host") (get opts "verify-ir") (get opts "fp-contract"))
     (if (or (xa-tgt-coff-p td0) (xa-tgt-wasm-p td0)) 0 (xa-dwarf-obj-cli-post opts out-obj))))
 

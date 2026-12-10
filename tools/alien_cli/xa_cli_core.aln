@@ -1240,6 +1240,7 @@
     (print "  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)")
     (print "  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)")
     (print "  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache")
+    (print "  --mod-cache [dir]         All-target content-addressed module frontend cache (or ALIEN_MOD_CACHE)")
     (print "  --lib-dir <dir>           Additional trusted search root for (import ...) modules")
     (print "  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary")
     (print "  --workers <N>             Parallel compile workers for --xao-cache")
@@ -1664,6 +1665,12 @@
     (xac-parse-args-loop (cdr rest) (put opts "assemble" (car rest)))
     (xac-parse-args-loop rest (put opts "assemble" "."))))
 
+;; Consume the --mod-cache flag and its optional directory argument ("" means auto-default dir).
+(def xac-take-mod-cache ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (and (not (null rest)) (not (xac-starts-with-dash (car rest))))
+    (xac-parse-args-loop (cdr rest) (put opts "mod-cache" (car rest)))
+    (xac-parse-args-loop rest (put opts "mod-cache" ""))))
+
 ;; Map simple single-key boolean CLI flags to their options map key, or nil when not a simple boolean flag.
 (def- xac-bool-flag-key ((a str)) -> any
   (cond
@@ -1790,6 +1797,7 @@
         ((not (null sk)) (xac-take-str a rest opts sk))
         ((not (null uk)) (xac-take-uint a rest opts uk))
         ((equal a "--assemble") (xac-take-assemble rest opts))
+        ((equal a "--mod-cache") (xac-take-mod-cache rest opts))
         ((equal a "--setup-git-diff") (xac-take-git-diff rest opts))
         ((equal a "--caps") (xac-take-caps rest opts))
         ((equal a "--acr") (xac-parse-args-loop rest (put (put opts "acr" t) "runtime-set" t)))
