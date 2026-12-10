@@ -38,6 +38,11 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default
+    if not isinstance(v, list): raise TypeError("vec-get-or: expected vec")
+    if type(i) is not int: raise TypeError("index must be an integer")
+    k = i + len(v) if i < 0 else i
+    return v[k] if 0 <= k < len(v) else d
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Options vec (15 slots):
@@ -109,9 +114,9 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
                 return (None, "Missing value for --manifest")
             else:
                 return xal_parse_cli(tail(rem), map_put(opts, 0, head(rem)))
-        elif al_equal(flag, "--out-elf"):
+        elif (al_equal(flag, "--out-elf") or al_equal(flag, "--out")):
             if (rem is None):
-                return (None, "Missing value for --out-elf")
+                return (None, ("Missing value for " + flag))
             else:
                 return xal_parse_cli(tail(rem), map_put(opts, 1, head(rem)))
         elif al_equal(flag, "--compiler"):
@@ -132,7 +137,7 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
                 if al_truthy(ntgt):
                     return xal_parse_cli(tail(rem), map_put(opts, 8, ntgt))
                 else:
-                    return (None, ("Invalid --target (expected x86_64-linux or aarch64-linux): " + head(rem)))
+                    return (None, ("Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + head(rem)))
         elif al_equal(flag, "--workers"):
             if (rem is None):
                 return (None, "Missing value for --workers")
@@ -269,123 +274,208 @@ def xal_json_bool(b: bool) -> str:
     else:
         return "false"
 
-# Print pretty-printed JSON build statistics (cache hits/misses, stage timings, ELF sizes, and relocation counts).
+# Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux).
 # !caps: !io
 def xal_print_build_json(st: list[Any]):
-    return print(
-        bytes_concat(
-            [
-                "{\n",
-                "  \"out_elf\": ",
-                xal_json_str(al_at(st, 0)),
-                ",\n",
-                "  \"manifest\": ",
-                xal_json_str(al_at(st, 1)),
-                ",\n",
-                "  \"compiler\": ",
-                xal_json_str(al_at(st, 2)),
-                ",\n",
-                "  \"cache_dir\": ",
-                xal_json_str(al_at(st, 3)),
-                ",\n",
-                "  \"total_objects\": ",
-                str(al_at(st, 4)),
-                ",\n",
-                "  \"user_objects\": ",
-                str(al_at(st, 5)),
-                ",\n",
-                "  \"include_stdlib\": ",
-                xal_json_bool(al_at(st, 6)),
-                ",\n",
-                "  \"hits\": ",
-                str(al_at(st, 7)),
-                ",\n",
-                "  \"misses\": ",
-                str(al_at(st, 8)),
-                ",\n",
-                "  \"user_hits\": ",
-                str(al_at(st, 9)),
-                ",\n",
-                "  \"user_misses\": ",
-                str(al_at(st, 10)),
-                ",\n",
-                "  \"rt_hit\": ",
-                xal_json_bool(al_at(st, 11)),
-                ",\n",
-                "  \"stdlib_hit\": ",
-                xal_json_bool(al_at(st, 12)),
-                ",\n",
-                "  \"scan_ms\": ",
-                xal_fmt_ms10(al_at(st, 13)),
-                ",\n",
-                "  \"compile_ms\": ",
-                xal_fmt_ms10(al_at(st, 14)),
-                ",\n",
-                "  \"load_ms\": ",
-                xal_fmt_ms10(al_at(st, 15)),
-                ",\n",
-                "  \"link_ms\": ",
-                xal_fmt_ms10(al_at(st, 16)),
-                ",\n",
-                "  \"total_ms\": ",
-                xal_fmt_ms10(al_at(st, 17)),
-                ",\n",
-                "  \"elf_bytes\": ",
-                str(al_at(st, 18)),
-                ",\n",
-                "  \"code_bytes\": ",
-                str(al_at(st, 19)),
-                ",\n",
-                "  \"data_bytes\": ",
-                str(al_at(st, 20)),
-                ",\n",
-                "  \"symbols\": ",
-                str(al_at(st, 21)),
-                ",\n",
-                "  \"exports\": ",
-                str(al_at(st, 22)),
-                ",\n",
-                "  \"rel32\": ",
-                str(al_at(st, 23)),
-                ",\n",
-                "  \"rel64\": ",
-                str(al_at(st, 24)),
-                "\n",
-                "}"
-            ]
+    if al_equal(al_vec_get_or(st, 25, ""), "aarch64-apple-darwin"):
+        return print(
+            bytes_concat(
+                [
+                    "{\n",
+                    "  \"target\": \"aarch64-apple-darwin\",\n",
+                    "  \"out_path\": ",
+                    xal_json_str(al_at(st, 0)),
+                    ",\n",
+                    "  \"manifest\": ",
+                    xal_json_str(al_at(st, 1)),
+                    ",\n",
+                    "  \"compiler\": ",
+                    xal_json_str(al_at(st, 2)),
+                    ",\n",
+                    "  \"cache_dir\": ",
+                    xal_json_str(al_at(st, 3)),
+                    ",\n",
+                    "  \"total_modules\": ",
+                    str(al_at(st, 4)),
+                    ",\n",
+                    "  \"mod_parse_hits\": ",
+                    str(al_at(st, 7)),
+                    ",\n",
+                    "  \"mod_parse_misses\": ",
+                    str(al_at(st, 8)),
+                    ",\n",
+                    "  \"obj_hit\": ",
+                    xal_json_bool(al_at(st, 11)),
+                    ",\n",
+                    "  \"scan_ms\": ",
+                    xal_fmt_ms10(al_at(st, 13)),
+                    ",\n",
+                    "  \"compile_ms\": ",
+                    xal_fmt_ms10(al_at(st, 14)),
+                    ",\n",
+                    "  \"link_ms\": ",
+                    xal_fmt_ms10(al_at(st, 16)),
+                    ",\n",
+                    "  \"total_ms\": ",
+                    xal_fmt_ms10(al_at(st, 17)),
+                    ",\n",
+                    "  \"out_bytes\": ",
+                    str(al_at(st, 18)),
+                    ",\n",
+                    "  \"obj_bytes\": ",
+                    str(al_at(st, 19)),
+                    ",\n",
+                    "  \"link_plan\": ",
+                    xal_json_str(al_vec_get_or(st, 26, "")),
+                    "\n",
+                    "}"
+                ]
+            )
         )
-    )
+    else:
+        return print(
+            bytes_concat(
+                [
+                    "{\n",
+                    "  \"out_elf\": ",
+                    xal_json_str(al_at(st, 0)),
+                    ",\n",
+                    "  \"manifest\": ",
+                    xal_json_str(al_at(st, 1)),
+                    ",\n",
+                    "  \"compiler\": ",
+                    xal_json_str(al_at(st, 2)),
+                    ",\n",
+                    "  \"cache_dir\": ",
+                    xal_json_str(al_at(st, 3)),
+                    ",\n",
+                    "  \"total_objects\": ",
+                    str(al_at(st, 4)),
+                    ",\n",
+                    "  \"user_objects\": ",
+                    str(al_at(st, 5)),
+                    ",\n",
+                    "  \"include_stdlib\": ",
+                    xal_json_bool(al_at(st, 6)),
+                    ",\n",
+                    "  \"hits\": ",
+                    str(al_at(st, 7)),
+                    ",\n",
+                    "  \"misses\": ",
+                    str(al_at(st, 8)),
+                    ",\n",
+                    "  \"user_hits\": ",
+                    str(al_at(st, 9)),
+                    ",\n",
+                    "  \"user_misses\": ",
+                    str(al_at(st, 10)),
+                    ",\n",
+                    "  \"rt_hit\": ",
+                    xal_json_bool(al_at(st, 11)),
+                    ",\n",
+                    "  \"stdlib_hit\": ",
+                    xal_json_bool(al_at(st, 12)),
+                    ",\n",
+                    "  \"scan_ms\": ",
+                    xal_fmt_ms10(al_at(st, 13)),
+                    ",\n",
+                    "  \"compile_ms\": ",
+                    xal_fmt_ms10(al_at(st, 14)),
+                    ",\n",
+                    "  \"load_ms\": ",
+                    xal_fmt_ms10(al_at(st, 15)),
+                    ",\n",
+                    "  \"link_ms\": ",
+                    xal_fmt_ms10(al_at(st, 16)),
+                    ",\n",
+                    "  \"total_ms\": ",
+                    xal_fmt_ms10(al_at(st, 17)),
+                    ",\n",
+                    "  \"elf_bytes\": ",
+                    str(al_at(st, 18)),
+                    ",\n",
+                    "  \"code_bytes\": ",
+                    str(al_at(st, 19)),
+                    ",\n",
+                    "  \"data_bytes\": ",
+                    str(al_at(st, 20)),
+                    ",\n",
+                    "  \"symbols\": ",
+                    str(al_at(st, 21)),
+                    ",\n",
+                    "  \"exports\": ",
+                    str(al_at(st, 22)),
+                    ",\n",
+                    "  \"rel32\": ",
+                    str(al_at(st, 23)),
+                    ",\n",
+                    "  \"rel64\": ",
+                    str(al_at(st, 24)),
+                    "\n",
+                    "}"
+                ]
+            )
+        )
 
 # Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 # !caps: !io
 def xal_print_build_text(st: list[Any]):
-    return print(
-        bytes_concat(
-            [
-                "Built ",
-                al_at(st, 0),
-                " (",
-                str(al_at(st, 18)),
-                " B, ",
-                str(al_at(st, 5)),
-                " engines, cache ",
-                str(al_at(st, 7)),
-                "/",
-                str(al_at(st, 4)),
-                " hits) in ",
-                xal_fmt_ms10(al_at(st, 17)),
-                " ms (scan=",
-                xal_fmt_ms10(al_at(st, 13)),
-                ", compile=",
-                xal_fmt_ms10(al_at(st, 14)),
-                ", load=",
-                xal_fmt_ms10(al_at(st, 15)),
-                ", link=",
-                xal_fmt_ms10(al_at(st, 16)),
-                ")"
-            ]
+    if al_equal(al_vec_get_or(st, 25, ""), "aarch64-apple-darwin"):
+        return print(
+            bytes_concat(
+                [
+                    "Built ",
+                    al_at(st, 0),
+                    " (",
+                    str(al_at(st, 18)),
+                    " B, ",
+                    str(al_at(st, 4)),
+                    " modules, parse cache ",
+                    str(al_at(st, 7)),
+                    "/",
+                    str(al_at(st, 4)),
+                    " hits, obj=",
+                    ("hit" if al_truthy(al_at(st, 11)) else "miss"),
+                    ") in ",
+                    xal_fmt_ms10(al_at(st, 17)),
+                    " ms (scan=",
+                    xal_fmt_ms10(al_at(st, 13)),
+                    ", compile=",
+                    xal_fmt_ms10(al_at(st, 14)),
+                    ", link=",
+                    xal_fmt_ms10(al_at(st, 16)),
+                    ")"
+                ]
+            )
         )
-    )
+    else:
+        return print(
+            bytes_concat(
+                [
+                    "Built ",
+                    al_at(st, 0),
+                    " (",
+                    str(al_at(st, 18)),
+                    " B, ",
+                    str(al_at(st, 5)),
+                    " engines, cache ",
+                    str(al_at(st, 7)),
+                    "/",
+                    str(al_at(st, 4)),
+                    " hits) in ",
+                    xal_fmt_ms10(al_at(st, 17)),
+                    " ms (scan=",
+                    xal_fmt_ms10(al_at(st, 13)),
+                    ", compile=",
+                    xal_fmt_ms10(al_at(st, 14)),
+                    ", load=",
+                    xal_fmt_ms10(al_at(st, 15)),
+                    ", link=",
+                    xal_fmt_ms10(al_at(st, 16)),
+                    ")"
+                ]
+            )
+        )
 
 # Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.
 def xal_st_name_escape():
@@ -1570,6 +1660,11 @@ def xal_st_a64_fwd_veneer_and_guards():
                 al_equal(xal_norm_target("aarch64"), "aarch64-linux") and
                 al_equal(xal_norm_target("arm64"), "aarch64-linux") and
                 al_equal(xal_norm_target("x86-64-linux"), "x86_64-linux") and
+                al_equal(xal_norm_target("aarch64-apple-darwin"), "aarch64-apple-darwin") and
+                al_equal(xal_norm_target("arm64-darwin"), "aarch64-apple-darwin") and
+                al_equal(xal_norm_target("macos-arm64"), "aarch64-apple-darwin") and
+                (not al_equal(xal_compiler_cache_key("aarch64-apple-darwin", "same"), xal_compiler_cache_key("aarch64-linux", "same"))) and
+                (not al_equal(xal_compiler_cache_key("aarch64-apple-darwin", "same"), xal_compiler_cache_key("x86_64-linux", "same"))) and
                 (xal_norm_target("riscv64-linux") is None))):
                 return "xal-norm-target failed"
             elif (not al_eq(al_at(rtag_bad, 0), sym("err"))):

@@ -2039,3 +2039,96 @@
 ;; XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
 (def xa-xao-abi-entry-stale-rebuild (items)
   (xa-xif-abi-entry-stale-items items))
+
+;;; ============================================================================
+;;; Content-Addressed Module Frontend Cache (`--mod-cache`)
+;;; ============================================================================
+
+;; Verify that `s` is a valid 64-character lowercase hexadecimal digest.
+(def xa-mc-hex64-loop (s i)
+  (if (fx>= i 64)
+    t
+    (let ((c (byte s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+        (xa-mc-hex64-loop s (fx+ i 1))
+        nil))))
+
+;; Return true when `s` is a 64-char lowercase hex string (verified compiler fingerprint).
+(def xa-mc-valid-fp-p (s)
+  (and (stringp s) (fx= (len s) 64) (xa-mc-hex64-loop s 0)))
+
+;; Verify that `mc-dir` is a private, searchable mode-0700 non-symlink directory.
+(def xa-mc-dir-safe-p (mc-dir) (!fs-ro !try)
+  (let ((r (xa-try (lambda ()
+                     (let ((st (sys-lstat mc-dir)))
+                       (and (pairp st) (nth 3 st)
+                            (fx= (fxand (nth 2 st) 4095) 448)
+                            (pairp (sys-lstat (cat mc-dir "/.")))))))))
+    (and (eq (at r 0) 'ok) (not (null (at r 1))))))
+
+;; Read a random kernel UUID for unpredictable private temp filenames, or nil if unavailable.
+(def xa-mc-rand-uuid () (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/sys/kernel/random/uuid")))))
+    (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (fx>= (len (at r 1)) 36))
+      (sub (at r 1) 0 36)
+      nil)))
+
+;; Read and verify a private 0600 `ALNMC2` cache entry bound to `key`; returns `(hit . forms)` or nil.
+(def xa-modcache-read (path key) (!fs-ro !try)
+  (let ((sr (xa-try (lambda () (sys-lstat path)))))
+    (if (not (and (eq (at sr 0) 'ok) (pairp (at sr 1))
+                  (fx= (nth 2 (at sr 1)) 33152) (fx<= (car (at sr 1)) 33554432)))
+      nil
+      (let ((r (xa-try (lambda () (read-file path)))))
+        (if (not (and (eq (at r 0) 'ok) (stringp (at r 1))))
+          nil
+          (let* ((raw (at r 1))
+                 (n (len raw)))
+            (if (or (fx< n 74) (not (equal (sub raw 0 7) "ALNMC2\n")) (not (fx= (byte raw 71) 10)))
+              nil
+              (let* ((csum (sub raw 7 71))
+                     (payload (sub raw 72 n))
+                     (want (xa-xif-sha256-hex (cat "ALNMC2-SUM\n" (cat key (cat "\n" payload))))))
+                (if (not (equal want csum))
+                  nil
+                  (let ((pr (xa-std-parse-lisp-try payload)))
+                    (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (null (cdr (at pr 1))))
+                      (cons 'hit (car (at pr 1)))
+                      nil)))))))))))
+
+;; Atomically write a key-bound mode-0600 `ALNMC2` cache entry via random UUID temp inside private `mc-dir`.
+(def xa-modcache-write (mc-dir path key payload) (!fs !exec !try)
+  (let ((id (xa-mc-rand-uuid)))
+    (if (null id)
+      nil
+      (let* ((csum (xa-xif-sha256-hex (cat "ALNMC2-SUM\n" (cat key (cat "\n" payload)))))
+             (body (cat "ALNMC2\n" (cat csum (cat "\n" payload))))
+             (tmp (cat mc-dir (cat "/.tmp." (cat id ".mc2"))))
+             (wr (xa-try (lambda ()
+                           (let ((r (sys-exec
+                                      (list "/bin/sh" "-c" "umask 077; cat > \"$1\" && mv -f -- \"$1\" \"$2\"" "_" tmp path)
+                                      body)))
+                             (fx= (car r) 0))))))
+        (if (and (eq (at wr 0) 'ok) (at wr 1))
+          t
+          (progn (xa-try (lambda () (sys-unlink tmp))) nil))))))
+
+;; Read parsed forms for one file `fpath`, using the SHA-256 content-addressed cache under `mc-dir`.
+(def xa-modcache-read-forms-file (mc-dir comp-fp fpath) (!fs !exec !try)
+  (let* ((raw (read-file fpath))
+         (src-h (xa-xif-sha256-hex raw))
+         (key (xa-xif-sha256-hex (cat "ALNMC2-FORMS\n" (cat comp-fp (cat "\n" (cat (str (len raw)) (cat "\n" src-h)))))))
+         (cpath (cat mc-dir (cat "/pf_" (cat key ".mc2"))))
+         (hit (xa-modcache-read cpath key)))
+    (if (and (pairp hit) (eq (car hit) 'hit))
+      (cdr hit)
+      (let ((forms (xa-std-parse-lisp raw)))
+        (xa-modcache-write mc-dir cpath key (xa-std-format-sexp forms))
+        forms))))
+
+;; Read and concatenate parsed forms across `paths`, using the content-addressed `mc-dir` cache per file.
+(def xa-modcache-read-forms-loop (mc-dir comp-fp paths acc) (!fs !exec !try)
+  (if (null paths)
+    acc
+    (let ((fs (xa-modcache-read-forms-file mc-dir comp-fp (car paths))))
+      (xa-modcache-read-forms-loop mc-dir comp-fp (cdr paths) (xa-append-fast acc fs)))))

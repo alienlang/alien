@@ -3844,6 +3844,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"p4-modcache-macho",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p4t3",
+				xrtAlnScript(repo, "tests/compiler/p4_modcache_macho_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"o2-licm-loopsroa-soundness",
 			"",
 			[]any{

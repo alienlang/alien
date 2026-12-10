@@ -3119,6 +3119,12 @@ fun xaObjCliParse(av: Any?, opts: Any?): Any? {
             a == "--aln-manifest" -> {
                 return xaObjCliParse(rest.second, (opts_2 + ("manifest" to rest.first)))
             }
+            a == "--mod-cache" -> {
+                return xaObjCliParse(rest.second, (opts_2 + ("mod-cache" to rest.first)))
+            }
+            a == "--mod-cache-comp-fp" -> {
+                return xaObjCliParse(rest.second, (opts_2 + ("mod-cache-comp-fp" to rest.first)))
+            }
             (a.size > 7L && sub(a, 0L, 7L) == "--wasm-") -> {
                 return xaObjCliWasmOpt(a, rest, opts_2)
             }
@@ -3232,7 +3238,7 @@ fun xaObjMainNurseryBytesTd(raw: Any?, td: Any?): Any? {
 }
 
 // 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
-// !caps: (!io !fs !try !jit)
+// !caps: (!io !fs !exec !try !jit)
 fun xaCompileAirObjCli(): Any? {
     val av = xaObjCliAfterDd(sysArgv())
     val defaults = ((((emptyMap() + ("target" to "x86-64-linux")) + ("caps" to "all")) + ("shake" to true)) + ("lib-prefix" to ""))
@@ -3307,8 +3313,11 @@ fun xaCompileAirObjCli(): Any? {
     val tcMode = opts["tc"]
     val gcsz = if (opts["gc-size"] == null && wo != null && wo["compact"] != null) "65536" else opts["gc-size"]
     val nurseryBytes = xaObjMainNurseryBytesTd(gcsz, td)
+    val mcDir = opts["mod-cache"]
+    val mcFp = opts["mod-cache-comp-fp"]
+    val forms = if (stringp(mcDir) && mcDir.size > 0L && xaMcValidFpP(mcFp) != null && xaMcDirSafeP(mcDir) != null) xaModcacheReadFormsLoop(mcDir, mcFp, paths, null) else xaObjReadFormsLoop(paths, null)
     xaCompileAirObjOptsIrFpc(
-        xaObjReadFormsLoop(paths, null),
+        forms,
         td,
         outObj,
         libP,

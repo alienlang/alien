@@ -2125,3 +2125,499 @@
                    (vec nil nil -1 "" nil nil -1 "" nil -1 "" nil -1 "" nil nil nil (map) (map) (map) (map) nil nil nil nil nil nil nil nil nil (map) (map)))
                (vec obj err)))))
     (values (at r 0) (at r 1))))
+
+;;; ---------------------------------------------------------------------------
+;;; Apple Silicon Mach-O (`aarch64-apple-darwin`) Incremental Object & BSD Archive Cache
+;;; ---------------------------------------------------------------------------
+
+;; Check whether raw bytes start with a valid 64-bit ARM64 Mach-O MH_OBJECT header (0xFEEDFACF, CPU_TYPE_ARM64).
+(def xal-macho-arm64-valid-p ((bs str)) -> bool
+  (and (stringp bs) (fx>= (len bs) 32)
+       (fx= (at bs 0) 207) (fx= (at bs 1) 250) (fx= (at bs 2) 237) (fx= (at bs 3) 254)
+       (fx= (at bs 4) 12) (fx= (at bs 5) 0) (fx= (at bs 6) 0) (fx= (at bs 7) 1)
+       (fx= (at bs 12) 1) (fx= (at bs 13) 0) (fx= (at bs 14) 0) (fx= (at bs 15) 0)))
+
+;; Read a little-endian unsigned 32-bit integer at byte offset `off` inside `bs`.
+(def- xal-u32-le ((bs str) (off i64)) -> i64
+  (fxor (at bs off)
+    (fxor (fxshl (at bs (fx+ off 1)) 8)
+      (fxor (fxshl (at bs (fx+ off 2)) 16)
+        (fxshl (at bs (fx+ off 3)) 24)))))
+
+;; Encode a 32-bit unsigned integer `v` as 4 little-endian raw bytes.
+(def- xal-put-u32-le ((v i64)) -> str
+  (bytes-concat
+    (list (bytes-byte (fxand v 255))
+          (bytes-byte (fxand (fxshr v 8) 255))
+          (bytes-byte (fxand (fxshr v 16) 255))
+          (bytes-byte (fxand (fxshr v 24) 255)))))
+
+;; Scan Mach-O 64-bit load commands to locate `LC_SYMTAB` (cmd == 2); returns `(vec symoff nsyms stroff strsize)` or nil.
+(def- xal-macho-find-symtab ((bs str) (off i64) (rem i64) (n i64)) -> any
+  (if (or (fx<= rem 0) (fx> (fx+ off 8) n))
+    nil
+    (let ((cmd (xal-u32-le bs off))
+          (csz (xal-u32-le bs (fx+ off 4))))
+      (cond
+        ((fx< csz 8) nil)
+        ((and (fx= cmd 2) (fx>= csz 24) (fx<= (fx+ off 24) n))
+         (vec (xal-u32-le bs (fx+ off 8)) (xal-u32-le bs (fx+ off 12))
+              (xal-u32-le bs (fx+ off 16)) (xal-u32-le bs (fx+ off 20))))
+        (t (xal-macho-find-symtab bs (fx+ off csz) (fx- rem 1) n))))))
+
+;; Extract all external defined (`N_SECT | N_EXT`, non-stab, non-private-ext) symbol names from a Mach-O 64-bit symtab.
+(def- xal-macho-collect-ext-syms ((bs str) (symoff i64) (i i64) (nsyms i64) (stroff i64) (strsize i64) (n i64) (acc xal-StrList)) -> xal-StrList
+  (if (fx>= i nsyms)
+    acc
+    (let ((eoff (fx+ symoff (fx* i 16))))
+      (if (fx> (fx+ eoff 16) n)
+        acc
+        (let ((strx (xal-u32-le bs eoff))
+              (ntype (at bs (fx+ eoff 4))))
+          (if (and (fx= ntype 15) (fx> strx 0) (fx< strx strsize) (fx< (fx+ stroff strx) n))
+            (let* ((s0 (fx+ stroff strx))
+                   (lim (if (fx< (fx+ stroff strsize) n) (fx+ stroff strsize) n))
+                   (nul (bytes-find-byte bs s0 0))
+                   (s1 (if (and (fx>= nul s0) (fx<= nul lim)) nul lim))
+                   (nm (sub bs s0 s1)))
+              (xal-macho-collect-ext-syms bs symoff (fx+ i 1) nsyms stroff strsize n
+                (if (fx> (len nm) 0) (cons nm acc) acc)))
+            (xal-macho-collect-ext-syms bs symoff (fx+ i 1) nsyms stroff strsize n acc)))))))
+
+;; Lexicographical byte-order comparison `a < b` for BSD `__.SYMDEF SORTED` symbol sorting.
+(def- xal-str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((and (fx>= i na) (fx>= i nb)) nil)
+    ((fx>= i na) t)
+    ((fx>= i nb) nil)
+    ((fx< (at a i) (at b i)) t)
+    ((fx> (at a i) (at b i)) nil)
+    (t (xal-str-lt-loop a b (fx+ i 1) na nb))))
+
+;; Insert string `x` into a sorted ascending list of strings (deduplicating exact repeats).
+(def- xal-str-insert-sorted ((x str) (xs xal-StrList)) -> xal-StrList
+  (cond
+    ((null xs) (list x))
+    ((equal x (car xs)) xs)
+    ((xal-str-lt-loop x (car xs) 0 (len x) (len (car xs))) (cons x xs))
+    (t (cons (car xs) (xal-str-insert-sorted x (cdr xs))))))
+
+;; Sort a list of symbol names lexicographically (ascending) for `__.SYMDEF SORTED`.
+(def- xal-str-sort-loop ((xs xal-StrList) (acc xal-StrList)) -> xal-StrList
+  (if (null xs) acc (xal-str-sort-loop (cdr xs) (xal-str-insert-sorted (car xs) acc))))
+
+;; Extract sorted external defined symbol names from a Mach-O 64-bit object file.
+(def- xal-macho-ext-syms ((bs str)) -> xal-StrList
+  (let* ((n (len bs))
+         (ncmds (if (fx>= n 32) (xal-u32-le bs 16) 0))
+         (st (xal-macho-find-symtab bs 32 ncmds n)))
+    (if (null st)
+      nil
+      (xal-str-sort-loop
+        (xal-macho-collect-ext-syms bs (at st 0) 0 (at st 1) (at st 2) (at st 3) n nil)
+        nil))))
+
+;; Right-pad ASCII string `s` with spaces to exact width `w` for deterministic BSD `ar` headers.
+(def- xal-ar-pad-right ((s str) (w i64)) -> str
+  (let ((n (len s)))
+    (if (fx>= n w) (sub s 0 w) (xal-ar-pad-right (cat s " ") w))))
+
+;; Encode one BSD `ar` member header + payload (with even-byte padding).
+(def- xal-ar-member ((name str) (mode str) (payload str)) -> str
+  (let* ((sz (len payload))
+         (hdr (bytes-concat
+                (list (xal-ar-pad-right name 16)
+                      (xal-ar-pad-right "0" 12)
+                      (xal-ar-pad-right "0" 6)
+                      (xal-ar-pad-right "0" 6)
+                      (xal-ar-pad-right mode 8)
+                      (xal-ar-pad-right (str sz) 10)
+                      "`\n")))
+         (pad (if (fx= (fxand sz 1) 1) "\n" "")))
+    (bytes-concat (list hdr payload pad))))
+
+;; Build `(ranlib-entries-rev . strtab-parts-rev . strtab-len)` for sorted external symbols pointing at `member-off`.
+(def- xal-symdef-build-loop ((syms xal-StrList) (member-off i64) (strx i64) (rl-acc xal-StrList) (st-acc xal-StrList))
+  (if (null syms)
+    (values (bytes-concat (reverse rl-acc)) (bytes-concat (reverse st-acc)) strx)
+    (let* ((s (car syms))
+           (entry (bytes-concat (list (xal-put-u32-le strx) (xal-put-u32-le member-off))))
+           (s-nul (cat s (bytes-byte 0))))
+      (xal-symdef-build-loop (cdr syms) member-off (fx+ strx (len s-nul))
+        (cons entry rl-acc) (cons s-nul st-acc)))))
+
+;; Return `k` zero bytes for 8-byte alignment padding in BSD `__.SYMDEF SORTED` tables and `#1/N` names.
+(def- xal-nul-pad ((k i64) (acc xal-StrList)) -> str
+  (if (fx<= k 0) (bytes-concat acc) (xal-nul-pad (fx- k 1) (cons (bytes-byte 0) acc))))
+
+;; Pack a single Mach-O arm64 `.o` object into a real Apple/BSD `ar` archive with a `__.SYMDEF SORTED` TOC
+;; and 8-byte aligned 64-bit Mach-O member payload (matching `llvm-ar --format=darwin` and Apple `ld64`).
+(def- xal-bsd-ar-pack ((obj-name str) (obj-bytes str)) -> str
+  (let* ((syms (xal-macho-ext-syms obj-bytes))
+         (nsyms (len syms))
+         (rl-bytes (fx* nsyms 8))
+         ;; Pad string table to 8-byte boundary so member-2 header starts at exact 8-byte offset.
+         (st-raw-len (xal-symdef-strtab-len syms 0))
+         (st-pad (fxand (fx- 8 (fxand st-raw-len 7)) 7))
+         (st-len (fx+ st-raw-len st-pad))
+         ;; BSD extended name "#1/20" = "__.SYMDEF SORTED\0\0\0\0" (20 bytes).
+         ;; Archive magic (8) + m1 header (60) + 20 + 4 + rl-bytes + 4 + st-len = 96 + 8*nsyms + st-len == 0 (mod 8).
+         (toc-body-len (fx+ 20 (fx+ 4 (fx+ rl-bytes (fx+ 4 st-len)))))
+         (obj-off (fx+ 68 toc-body-len))
+         ;; Emit member-2 with BSD extended name `#1/<n>` where `(60 + n) % 8 == 0` (`n % 8 == 4`),
+         ;; guaranteeing the Mach-O `0xFEEDFACF` payload starts at an exact 8-byte boundary.
+         (name-len (len obj-name))
+         (name-min (fx+ name-len 1))
+         (ext-name-len (fx+ name-min (fxand (fx- 4 (fxand name-min 7)) 7)))
+         (ext-name-bytes (cat obj-name (xal-nul-pad (fx- ext-name-len name-len) nil))))
+    (bind (rl-blob st-blob _sl) (xal-symdef-build-loop syms obj-off 0 nil nil)
+      (let* ((toc-name (cat "__.SYMDEF SORTED" (xal-nul-pad 4 nil)))
+             (toc-body (bytes-concat
+                         (list toc-name
+                               (xal-put-u32-le rl-bytes)
+                               rl-blob
+                               (xal-put-u32-le st-len)
+                               st-blob
+                               (xal-nul-pad st-pad nil))))
+             (m1 (xal-ar-member "#1/20" "0" toc-body))
+             (m2 (xal-ar-member (cat "#1/" (str ext-name-len)) "100644" (cat ext-name-bytes obj-bytes))))
+        (bytes-concat (list "!<arch>\n" m1 m2))))))
+
+;; Sum exact NUL-terminated string table bytes across `syms`.
+(def- xal-symdef-strtab-len ((syms xal-StrList) (acc i64)) -> i64
+  (if (null syms) acc (xal-symdef-strtab-len (cdr syms) (fx+ acc (fx+ (len (car syms)) 1)))))
+
+;; Extract `(mod-names . import-names)` from top-level parsed forms of one source file.
+(def- xal-macho-scan-forms ((forms any) (mods xal-StrList) (imps xal-StrList)) -> (pair xal-StrList xal-StrList)
+  (if (not (pairp forms))
+    (cons (reverse mods) (reverse imps))
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (cond
+            ((and (equal hn "module") (symbolp (cadr f)))
+             (let* ((mn (string-downcase (str (cadr f))))
+                    (sub-res (xal-macho-scan-forms (cddr f) nil nil)))
+               (xal-macho-scan-forms (cdr forms) (cons mn mods) (append (cdr sub-res) imps))))
+            ((and (equal hn "import") (symbolp (cadr f)))
+             (xal-macho-scan-forms (cdr forms) mods (cons (string-downcase (str (cadr f))) imps)))
+            (t (xal-macho-scan-forms (cdr forms) mods imps))))
+        (xal-macho-scan-forms (cdr forms) mods imps)))))
+
+;; Parse one source string and return `(mod-names . import-names)` for Mach-O dependency ordering.
+(def- xal-macho-file-meta ((src str)) -> (pair xal-StrList xal-StrList)
+  (let ((pr (try-parse-lisp src)))
+    (if (eq (at pr 0) 'ok)
+      (xal-macho-scan-forms (at pr 1) nil nil)
+      (cons nil nil))))
+
+;; Read a cached per-module metadata entry `(mod-names . import-names)` from `cache-dir`, or nil on miss/corruption.
+(def- xal-macho-read-meta-cache ((path str) (mkey str)) -> any (!fs-ro !try)
+  (let ((raw (xal-read-input path)))
+    (if (or (null raw) (fx< (len raw) 74) (not (equal (sub raw 0 7) "ALNMM1\n")) (not (fx= (at raw 71) 10)))
+      nil
+      (let* ((csum (sub raw 7 71))
+             (payload (sub raw 72 (len raw)))
+             (want (xal-sha256-hex (cat "ALNMM1-SUM\n" mkey "\n" payload))))
+        (if (not (equal want csum))
+          nil
+          (let ((pr (try-parse-lisp payload)))
+            (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (null (cdr (at pr 1))) (pairp (car (at pr 1))))
+              (car (at pr 1))
+              nil)))))))
+
+;; Atomically write a key-bound per-module metadata cache entry inside `cache-dir` (mode 0600).
+(def- xal-macho-write-meta-cache ((path str) (mkey str) (meta (pair xal-StrList xal-StrList))) -> nil (!io !fs !try)
+  (let* ((payload (format-sexp meta))
+         (csum (xal-sha256-hex (cat "ALNMM1-SUM\n" mkey "\n" payload)))
+         (body (cat "ALNMM1\n" csum "\n" payload))
+         (tmp (cat path ".tmp." (str (sys-time-ns))))
+         (wr (xa-try (lambda () (and (bytes-write-file body tmp 384) (sys-rename tmp path))))))
+    (if (and (eq (at wr 0) 'ok) (at wr 1)) nil (progn (xa-try (lambda () (sys-unlink tmp))) nil))))
+
+;; Load or parse per-module metadata for every manifest entry, counting genuine parse cache hits and misses.
+(def- xal-macho-load-metas-loop ((idx i64) (n i64) (fvec vec) (src-map any) (comp-key str)
+                                 (cache-dir str) (metas-acc (list any)) (mod-owner (map str i64)) (hits i64) (misses i64)) (!io !fs !try)
+  (if (fx>= idx n)
+    (values (apply vec (reverse metas-acc)) mod-owner hits misses)
+    (let* ((fs (at fvec idx))
+           (fpath (at fs 1))
+           (fhash (at fs 4))
+           (mkey (xal-hash16-multi (list "macho-meta-v1" comp-key fhash)))
+           (mpath (xal-path-join cache-dir (cat "mmeta_" mkey ".meta")))
+           (hit (xal-macho-read-meta-cache mpath mkey)))
+      (if (not (null hit))
+        (xal-macho-load-metas-loop (fx+ idx 1) n fvec src-map comp-key cache-dir
+          (cons hit metas-acc) (xal-macho-reg-mods (car hit) idx mod-owner) (fx+ hits 1) misses)
+        (let* ((cached (if src-map (get src-map idx) nil))
+               (src (or cached (xal-read-matching-source fpath fhash) (read-file fpath)))
+               (meta (xal-macho-file-meta src)))
+          (xal-macho-write-meta-cache mpath mkey meta)
+          (xal-macho-load-metas-loop (fx+ idx 1) n fvec src-map comp-key cache-dir
+            (cons meta metas-acc) (xal-macho-reg-mods (car meta) idx mod-owner) hits (fx+ misses 1)))))))
+
+;; Record every module name in `mnames` as provided by manifest index `idx` inside `mod-owner`.
+(def- xal-macho-reg-mods ((mnames xal-StrList) (idx i64) (mod-owner (map str i64))) -> (map str i64)
+  (if (null mnames)
+    mod-owner
+    (xal-macho-reg-mods (cdr mnames) idx (put mod-owner (car mnames) idx))))
+
+;; Resolve import names of index `idx` to manifest dependency indices (order-independent across the whole manifest).
+(def- xal-macho-imp-idxs ((imps xal-StrList) (self-idx i64) (mod-owner (map str i64)) (acc (list i64))) -> (list i64)
+  (if (null imps)
+    (reverse acc)
+    (let ((owner (get mod-owner (car imps))))
+      (if (and (not (null owner)) (not (fx= owner self-idx)))
+        (xal-macho-imp-idxs (cdr imps) self-idx mod-owner (cons owner acc))
+        (xal-macho-imp-idxs (cdr imps) self-idx mod-owner acc)))))
+
+;; Iterative DFS post-order topological sort over all manifest indices so dependencies always precede importers.
+(def- xal-macho-topo-dfs ((stack (list any)) (metas vec) (mod-owner (map str i64)) (visiting (map i64 bool))
+                          (visited (map i64 bool)) (order-rev (list i64))) -> (pair (map i64 bool) (list i64))
+  (if (null stack)
+    (cons visited order-rev)
+    (let* ((fr (car stack))
+           (rem (cdr stack))
+           (tag (car fr))
+           (idx (cdr fr)))
+      (cond
+        ((eq tag 'done)
+         (xal-macho-topo-dfs rem metas mod-owner (del visiting idx) (put visited idx t) (cons idx order-rev)))
+        ((or (has visited idx) (has visiting idx))
+         (xal-macho-topo-dfs rem metas mod-owner visiting visited order-rev))
+        (t
+         (let* ((deps (xal-macho-imp-idxs (cdr (at metas idx)) idx mod-owner nil))
+                (st1 (cons (cons 'done idx) rem))
+                (st2 (xal-macho-push-visit deps st1)))
+           (xal-macho-topo-dfs st2 metas mod-owner (put visiting idx t) visited order-rev)))))))
+
+;; Push `(cons 'visit idx)` frames onto the DFS stack in reverse so dependencies visit in source order.
+(def- xal-macho-push-visit ((idxs (list i64)) (stack (list any))) -> (list any)
+  (if (null idxs) stack (xal-macho-push-visit (cdr idxs) (cons (cons 'visit (car idxs)) stack))))
+
+;; Compute a complete topological ordering of manifest indices `0..n-1`.
+(def- xal-macho-topo-all ((i i64) (n i64) (metas vec) (mod-owner (map str i64)) (visited (map i64 bool)) (order-rev (list i64))) -> (list i64)
+  (cond
+    ((fx>= i n) (reverse order-rev))
+    ((has visited i)
+     (xal-macho-topo-all (fx+ i 1) n metas mod-owner visited order-rev))
+    (t
+     (let ((res (xal-macho-topo-dfs (list (cons 'visit i)) metas mod-owner (map) visited order-rev)))
+       (xal-macho-topo-all (fx+ i 1) n metas mod-owner (car res) (cdr res))))))
+
+;; Map a list of manifest indices `idxs` to their source paths or hashes from `fstats` vector `fvec`.
+(def- xal-macho-idx-field ((idxs (list i64)) (fvec vec) (slot i64) (acc xal-StrList)) -> xal-StrList
+  (if (null idxs)
+    (reverse acc)
+    (xal-macho-idx-field (cdr idxs) fvec slot (cons (at (at fvec (car idxs)) slot) acc))))
+
+;; Build `xa-compile-air-obj-cli` argv for whole-program Mach-O arm64 compilation, forwarding all supported flags.
+(def- xal-macho-obj-argv ((comp-bin str) (tc-mode str) (in-flag str) (in-val str) (out-obj str)) -> xal-StrList
+  (let* ((b0 (list comp-bin "--call" "xa-compile-air-obj-cli" "--"
+                   "--target" "aarch64-apple-darwin" "--out-obj" out-obj))
+         (b1 (if (xal-o2-mode-p tc-mode) (append b0 (list "-O2")) (append b0 (list "-O1"))))
+         (b2 (cond
+               ((fx>= (string-find tc-mode "strict" 0) 0) (append b1 (list "--strict-types")))
+               ((fx>= (string-find tc-mode "notc" 0) 0) (append b1 (list "--no-typecheck")))
+               (t b1)))
+         (b3 (if (fx>= (string-find tc-mode "verify-ir" 0) 0) (append b2 (list "--verify-ir")) b2))
+         (b4 (if (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0) (append b3 (list "--fp-contract=fast")) b3))
+         (lse (xal-a64-lse-dd-flag tc-mode))
+         (b5 (if lse (append b4 (list lse)) b4)))
+    (append b5 (list in-flag in-val))))
+
+;; Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
+(def- xal-macho-man-lines ((ps xal-StrList) (acc xal-StrList)) -> xal-StrList
+  (if (null ps) (reverse acc) (xal-macho-man-lines (cdr ps) (cons (cat (car ps) "\n") acc))))
+
+;; Encode a list of strings as a JSON array of quoted strings.
+(def- xal-macho-json-arr ((xs xal-StrList) (acc xal-StrList)) -> str
+  (if (null xs)
+    (cat "[" (bytes-concat (reverse acc)) "]")
+    (xal-macho-json-arr (cdr xs)
+      (cons (cat (if (null acc) "" ", ") (xal-json-str (car xs))) acc))))
+
+;; Derive a safe executable output path for `.darwin-link.json` that never overwrites a `.a` archive.
+(def- xal-macho-exe-out-path ((out-path str)) -> str
+  (let ((n (len out-path)))
+    (if (and (fx> n 2) (equal (sub out-path (fx- n 2) n) ".a"))
+      (sub out-path 0 (fx- n 2))
+      (cat out-path ".out"))))
+
+;; Build deterministic JSON link plan describing the cached Mach-O `.o` object, BSD archive, and Apple `clang` command.
+(def- xal-macho-link-plan-json ((out-path str) (obj-path str) (parse-hits i64) (parse-misses i64) (obj-hit bool)) -> str
+  (let* ((exe-out (xal-macho-exe-out-path out-path))
+         (cmd (list "clang" "-arch" "arm64" "-Wl,-dead_strip" obj-path "-o" exe-out)))
+    (bytes-concat
+      (list "{\n"
+            "  \"target\": \"aarch64-apple-darwin\",\n"
+            "  \"archive\": " (xal-json-str out-path) ",\n"
+            "  \"object\": " (xal-json-str obj-path) ",\n"
+            "  \"exe_out\": " (xal-json-str exe-out) ",\n"
+            "  \"link_cmd\": " (xal-macho-json-arr cmd nil) ",\n"
+            "  \"mod_parse_hits\": " (str parse-hits) ",\n"
+            "  \"mod_parse_misses\": " (str parse-misses) ",\n"
+            "  \"obj_hit\": " (if obj-hit "true" "false") "\n"
+            "}\n"))))
+
+;; True when running natively on macOS (`uname -s` == "Darwin") so `clang -arch arm64 -Wl,-dead_strip` can link directly.
+(def- xal-host-darwin-p () -> bool (!exec !try)
+  (let ((r (xa-try (lambda () (sys-exec (list "/usr/bin/uname" "-s") "")))))
+    (and (eq (at r 0) 'ok) (fx= (car (at r 1)) 0)
+         (fx>= (string-find (cadr (at r 1)) "Darwin" 0) 0))))
+
+;; Unlink every file path in `paths`, ignoring missing files.
+(def- xal-macho-unlink-list ((paths xal-StrList)) -> nil (!fs !try)
+  (if (null paths)
+    nil
+    (progn (xa-try (lambda () (sys-unlink (car paths))))
+           (xal-macho-unlink-list (cdr paths)))))
+
+;; Write scanned `src-map` snapshots (or hash-verified reads) into private `stage-dir` so live source edits cannot poison the Mach-O cache.
+(def- xal-macho-stage-srcs ((idxs (list i64)) (fvec vec) (src-map any) (stage-dir str) (out-i i64) (acc xal-StrList)) (!fs !try)
+  (if (null idxs)
+    (values (reverse acc) nil)
+    (let* ((midx (car idxs))
+           (fs (at fvec midx))
+           (p (at fs 1))
+           (fhash (at fs 4))
+           (cached (if src-map (get src-map midx) nil))
+           (src (or cached (xal-read-matching-source p fhash))))
+      (if (not (stringp src))
+        (values (reverse acc) (cat "Source changed or unreadable during Mach-O staging: " p))
+        (let* ((stem (xal-safe-stem (xal-strip-ext (xal-path-basename p)) "mod"))
+               (sp (xal-path-join stage-dir (cat "u" (str out-i) "_" stem ".aln"))))
+          (if (bytes-write-file src sp 384)
+            (xal-macho-stage-srcs (cdr idxs) fvec src-map stage-dir (fx+ out-i 1) (cons sp acc))
+            (values (reverse acc) (cat "Cannot write staged Mach-O source snapshot: " sp))))))))
+
+;; Compile or reuse the cached Mach-O arm64 `.o` object using the verified private compiler snapshot
+;; and private staged copies of the scanned `src-map` bytes (eliminating mid-build TOCTOU).
+(def- xal-macho-ensure-obj ((topo-idxs (list i64)) (fvec vec) (ordered-hashes xal-StrList) (src-map any)
+                            (compiler vec) (tc-mode str) (cache-dir str)) (!io !fs !exec !try)
+  (let* ((comp-key (at compiler 1))
+         (okey (xal-hash16-multi (cons "macho-obj-v2" (cons comp-key (cons "aarch64-apple-darwin" (cons tc-mode ordered-hashes))))))
+         (obj-path (xal-path-join cache-dir (cat "macho_" okey ".o")))
+         (sha-path (xal-path-join cache-dir (cat "macho_" okey ".sha256")))
+         (c-obj (xal-read-input obj-path))
+         (c-sha (xal-read-input sha-path))
+         (hit-p (and (stringp c-obj) (stringp c-sha)
+                     (xal-macho-arm64-valid-p c-obj)
+                     (equal (xal-sha256-hex (cat "MACHO-OBJ-V2\n" okey "\n" c-obj)) c-sha))))
+    (if hit-p
+      (values obj-path c-obj t nil)
+      (let* ((snap0 (at compiler 0))
+             (comp-bytes (vec-get-or compiler 7 nil))
+             (comp-bin (cond
+                         ((and (stringp snap0) (fx> (len snap0) 0)) snap0)
+                         ((stringp comp-bytes) (xal-ensure-cached-compiler-snap cache-dir comp-key comp-bytes))
+                         (t nil))))
+        (if (null comp-bin)
+          (values nil nil nil "Cannot materialize private compiler snapshot for Mach-O build")
+          (let* ((tmp-tag (str (sys-time-ns)))
+                 (stage-dir (cat obj-path ".src." tmp-tag)))
+            (if (not (sys-mkdir stage-dir))
+              (values nil nil nil (cat "Cannot create private Mach-O source staging directory: " stage-dir))
+              (bind (staged-paths serr) (xal-macho-stage-srcs topo-idxs fvec src-map stage-dir 0 nil)
+                (if serr
+                  (progn (xal-macho-unlink-list staged-paths)
+                         (xal-rm-empty-stage stage-dir)
+                         (values nil nil nil serr))
+                  (let* ((tmp-obj (cat obj-path ".tmp." tmp-tag))
+                         (single-p (and (pairp staged-paths) (null (cdr staged-paths))))
+                         (tmp-man (if single-p nil (cat obj-path ".man." tmp-tag)))
+                         (_wm (if tmp-man
+                                (bytes-write-file (bytes-concat (xal-macho-man-lines staged-paths nil)) tmp-man 384)
+                                nil))
+                         (argv (xal-macho-obj-argv comp-bin tc-mode
+                                 (if tmp-man "--aln-manifest" "--file")
+                                 (or tmp-man (car staged-paths))
+                                 tmp-obj))
+                         (ex (sys-exec argv "")))
+                    (if tmp-man (sys-unlink tmp-man) nil)
+                    (xal-macho-unlink-list staged-paths)
+                    (xal-rm-empty-stage stage-dir)
+                    (if (not (fx= (car ex) 0))
+                      (progn (sys-unlink tmp-obj)
+                             (values nil nil nil (cat "Mach-O arm64 compile failed: " (nth 2 ex) (cadr ex))))
+                      (let ((bs (xal-read-input tmp-obj)))
+                        (if (not (xal-macho-arm64-valid-p bs))
+                          (progn (sys-unlink tmp-obj)
+                                 (values nil nil nil "Invalid Mach-O arm64 object emitted"))
+                          (let* ((dig (xal-sha256-hex (cat "MACHO-OBJ-V2\n" okey "\n" bs)))
+                                 (tmp-sha (cat sha-path ".tmp." tmp-tag)))
+                            (sys-rename tmp-obj obj-path)
+                            (bytes-write-file dig tmp-sha 384)
+                            (sys-rename tmp-sha sha-path)
+                            (values obj-path bs nil nil)))))))))))))))
+
+;; Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
+;; Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
+;; Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
+(def xal-build-macho-manifest ((manifest-path str) (out-path str) (compiler vec) (cache-dir str)
+                               (wb-pair xal-IntPair) (t-tot0 i64)) (!io !fs !exec !actors !try)
+  (let* ((nw (if (fx<= (car wb-pair) 0) 4 (car wb-pair)))
+         (comp-key (at compiler 1))
+         (compiler-label (at compiler 2))
+         (stage-info (vec-get-or compiler 8 nil))
+         (pre-upaths (vec-get-or compiler 9 nil))
+         (tc-mode (vec-get-or compiler 10 ""))
+         (acr-m (xal-acr-mode-of tc-mode))
+         (t-scan0 (sys-time-ns)))
+    (if (not (equal acr-m ""))
+      (xal-fail-staged stage-info "--acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link")
+      (bind (user-paths merr) (if pre-upaths (values pre-upaths nil) (xal-read-manifest manifest-path))
+        (if merr
+          (xal-fail-staged stage-info merr)
+          (bind (fstats src-map ferr) (xal-hash-all-sources-with-srcs user-paths nw)
+            (if ferr
+              (xal-fail-staged stage-info ferr)
+              (let* ((fvec (apply vec fstats))
+                     (n-user (vec-len fvec)))
+                (bind (metas mod-owner parse-hits parse-misses)
+                    (xal-macho-load-metas-loop 0 n-user fvec src-map comp-key cache-dir nil (map) 0 0)
+                  (let* ((scan-ns (fx- (sys-time-ns) t-scan0))
+                         (t-comp0 (sys-time-ns))
+                         (topo-idxs (xal-macho-topo-all 0 n-user metas mod-owner (map) nil))
+                         (ord-hashes (xal-macho-idx-field topo-idxs fvec 4 nil)))
+                    (bind (obj-path obj-bytes obj-hit oerr)
+                        (xal-macho-ensure-obj topo-idxs fvec ord-hashes src-map compiler tc-mode cache-dir)
+                      (if oerr
+                        (xal-fail-staged stage-info oerr)
+                        (let* ((comp-ns (fx- (sys-time-ns) t-comp0))
+                               (t-lnk0 (sys-time-ns))
+                               (is-ar-out (and (fx>= (len out-path) 2)
+                                               (equal (sub out-path (fx- (len out-path) 2) (len out-path)) ".a")))
+                               (use-darwin-ld (and (xal-host-darwin-p) (not is-ar-out)))
+                               (plan-p (cat out-path ".darwin-link.json"))
+                               (link-err
+                                 (if use-darwin-ld
+                                   (let ((lx (sys-exec (list "clang" "-arch" "arm64" "-Wl,-dead_strip" obj-path "-o" out-path) "")))
+                                     (if (fx= (car lx) 0) nil (cat "clang arm64 link failed: " (nth 2 lx))))
+                                   (let* ((ar-bytes (xal-bsd-ar-pack "app.o" obj-bytes))
+                                          (tmp-ar (cat out-path ".tmp." (str (sys-time-ns))))
+                                          (plan-json (xal-macho-link-plan-json out-path obj-path parse-hits parse-misses obj-hit))
+                                          (tmp-pl (cat plan-p ".tmp." (str (sys-time-ns)))))
+                                     (if (and (bytes-write-file ar-bytes tmp-ar 420) (sys-rename tmp-ar out-path))
+                                       (if (and (bytes-write-file plan-json tmp-pl 420) (sys-rename tmp-pl plan-p))
+                                         nil
+                                         (progn (sys-unlink tmp-pl) (cat "Cannot write Darwin link plan: " plan-p)))
+                                       (progn (sys-unlink tmp-ar) (cat "Cannot write Mach-O archive: " out-path)))))))
+                          (if link-err
+                            (xal-fail-staged stage-info link-err)
+                            (let* ((lnk-ns (fx- (sys-time-ns) t-lnk0))
+                                   (tot-ns (fx- (sys-time-ns) t-tot0))
+                                   (out-bs (or (xal-read-input out-path) ""))
+                                   (out-sz (len out-bs)))
+                              (xal-cleanup-stage-info stage-info)
+                              (values
+                                (vec out-path manifest-path compiler-label cache-dir
+                                     n-user n-user nil parse-hits parse-misses parse-hits parse-misses obj-hit nil
+                                     (fx/ (fx+ scan-ns 50000) 100000)
+                                     (fx/ (fx+ comp-ns 50000) 100000)
+                                     0
+                                     (fx/ (fx+ lnk-ns 50000) 100000)
+                                     (fx/ (fx+ tot-ns 50000) 100000)
+                                     out-sz (len obj-bytes) 0 0 0 0 0
+                                     "aarch64-apple-darwin" (if use-darwin-ld "" plan-p))
+                                nil))))))))))))))))

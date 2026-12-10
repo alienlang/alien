@@ -89,9 +89,9 @@ xal_parse_cli(Args, Opts) ->
                                                                 true -> {values, nil, "Missing value for --manifest"};
                                                                 false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 0, al_car(Rem)))
                                                             end;
-                                                            false -> case (Flag =:= "--out-elf") of
+                                                            false -> case ((Flag =:= "--out-elf") orelse (Flag =:= "--out")) of
                                                                 true -> case (Rem =:= nil orelse Rem =:= []) of
-                                                                    true -> {values, nil, "Missing value for --out-elf"};
+                                                                    true -> {values, nil, ("Missing value for " ++ Flag)};
                                                                     false -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 1, al_car(Rem)))
                                                                 end;
                                                                 false -> case (Flag =:= "--compiler") of
@@ -111,7 +111,7 @@ xal_parse_cli(Args, Opts) ->
                                                                                     Ntgt = xal_norm_target(al_car(Rem)),
                                                                                     case al_truthy(Ntgt) of
                                                                                         true -> xal_parse_cli(al_cdr(Rem), al_put(Opts, 8, Ntgt));
-                                                                                        false -> {values, nil, ("Invalid --target (expected x86_64-linux or aarch64-linux): " ++ al_car(Rem))}
+                                                                                        false -> {values, nil, ("Invalid --target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " ++ al_car(Rem))}
                                                                                     end
                                                                             end;
                                                                             false -> case (Flag =:= "--workers") of
@@ -316,125 +316,217 @@ xal_json_bool(B) ->
         false -> "false"
     end.
 
-%% Print pretty-printed JSON build statistics (cache hits/misses, stage timings, ELF sizes, and relocation counts).
+%% Print pretty-printed JSON build statistics (honest Mach-O fields for Darwin, ELF/XAO fields for Linux).
 % !caps: !io
 % -spec xal_print_build_json(list()) -> any().
 xal_print_build_json(St) ->
-    print(
-        bytes_concat(
-            [
-                "{\n",
-                "  \"out_elf\": ",
-                xal_json_str(al_at(St, 0)),
-                ",\n",
-                "  \"manifest\": ",
-                xal_json_str(al_at(St, 1)),
-                ",\n",
-                "  \"compiler\": ",
-                xal_json_str(al_at(St, 2)),
-                ",\n",
-                "  \"cache_dir\": ",
-                xal_json_str(al_at(St, 3)),
-                ",\n",
-                "  \"total_objects\": ",
-                al_str(al_at(St, 4)),
-                ",\n",
-                "  \"user_objects\": ",
-                al_str(al_at(St, 5)),
-                ",\n",
-                "  \"include_stdlib\": ",
-                xal_json_bool(al_at(St, 6)),
-                ",\n",
-                "  \"hits\": ",
-                al_str(al_at(St, 7)),
-                ",\n",
-                "  \"misses\": ",
-                al_str(al_at(St, 8)),
-                ",\n",
-                "  \"user_hits\": ",
-                al_str(al_at(St, 9)),
-                ",\n",
-                "  \"user_misses\": ",
-                al_str(al_at(St, 10)),
-                ",\n",
-                "  \"rt_hit\": ",
-                xal_json_bool(al_at(St, 11)),
-                ",\n",
-                "  \"stdlib_hit\": ",
-                xal_json_bool(al_at(St, 12)),
-                ",\n",
-                "  \"scan_ms\": ",
-                xal_fmt_ms10(al_at(St, 13)),
-                ",\n",
-                "  \"compile_ms\": ",
-                xal_fmt_ms10(al_at(St, 14)),
-                ",\n",
-                "  \"load_ms\": ",
-                xal_fmt_ms10(al_at(St, 15)),
-                ",\n",
-                "  \"link_ms\": ",
-                xal_fmt_ms10(al_at(St, 16)),
-                ",\n",
-                "  \"total_ms\": ",
-                xal_fmt_ms10(al_at(St, 17)),
-                ",\n",
-                "  \"elf_bytes\": ",
-                al_str(al_at(St, 18)),
-                ",\n",
-                "  \"code_bytes\": ",
-                al_str(al_at(St, 19)),
-                ",\n",
-                "  \"data_bytes\": ",
-                al_str(al_at(St, 20)),
-                ",\n",
-                "  \"symbols\": ",
-                al_str(al_at(St, 21)),
-                ",\n",
-                "  \"exports\": ",
-                al_str(al_at(St, 22)),
-                ",\n",
-                "  \"rel32\": ",
-                al_str(al_at(St, 23)),
-                ",\n",
-                "  \"rel64\": ",
-                al_str(al_at(St, 24)),
-                "\n",
-                "}"
-            ]
-        )
-    ).
+    case (al_vec_get_or(St, 25, "") =:= "aarch64-apple-darwin") of
+        true ->
+            print(
+                bytes_concat(
+                    [
+                        "{\n",
+                        "  \"target\": \"aarch64-apple-darwin\",\n",
+                        "  \"out_path\": ",
+                        xal_json_str(al_at(St, 0)),
+                        ",\n",
+                        "  \"manifest\": ",
+                        xal_json_str(al_at(St, 1)),
+                        ",\n",
+                        "  \"compiler\": ",
+                        xal_json_str(al_at(St, 2)),
+                        ",\n",
+                        "  \"cache_dir\": ",
+                        xal_json_str(al_at(St, 3)),
+                        ",\n",
+                        "  \"total_modules\": ",
+                        al_str(al_at(St, 4)),
+                        ",\n",
+                        "  \"mod_parse_hits\": ",
+                        al_str(al_at(St, 7)),
+                        ",\n",
+                        "  \"mod_parse_misses\": ",
+                        al_str(al_at(St, 8)),
+                        ",\n",
+                        "  \"obj_hit\": ",
+                        xal_json_bool(al_at(St, 11)),
+                        ",\n",
+                        "  \"scan_ms\": ",
+                        xal_fmt_ms10(al_at(St, 13)),
+                        ",\n",
+                        "  \"compile_ms\": ",
+                        xal_fmt_ms10(al_at(St, 14)),
+                        ",\n",
+                        "  \"link_ms\": ",
+                        xal_fmt_ms10(al_at(St, 16)),
+                        ",\n",
+                        "  \"total_ms\": ",
+                        xal_fmt_ms10(al_at(St, 17)),
+                        ",\n",
+                        "  \"out_bytes\": ",
+                        al_str(al_at(St, 18)),
+                        ",\n",
+                        "  \"obj_bytes\": ",
+                        al_str(al_at(St, 19)),
+                        ",\n",
+                        "  \"link_plan\": ",
+                        xal_json_str(al_vec_get_or(St, 26, "")),
+                        "\n",
+                        "}"
+                    ]
+                )
+            );
+        false ->
+            print(
+                bytes_concat(
+                    [
+                        "{\n",
+                        "  \"out_elf\": ",
+                        xal_json_str(al_at(St, 0)),
+                        ",\n",
+                        "  \"manifest\": ",
+                        xal_json_str(al_at(St, 1)),
+                        ",\n",
+                        "  \"compiler\": ",
+                        xal_json_str(al_at(St, 2)),
+                        ",\n",
+                        "  \"cache_dir\": ",
+                        xal_json_str(al_at(St, 3)),
+                        ",\n",
+                        "  \"total_objects\": ",
+                        al_str(al_at(St, 4)),
+                        ",\n",
+                        "  \"user_objects\": ",
+                        al_str(al_at(St, 5)),
+                        ",\n",
+                        "  \"include_stdlib\": ",
+                        xal_json_bool(al_at(St, 6)),
+                        ",\n",
+                        "  \"hits\": ",
+                        al_str(al_at(St, 7)),
+                        ",\n",
+                        "  \"misses\": ",
+                        al_str(al_at(St, 8)),
+                        ",\n",
+                        "  \"user_hits\": ",
+                        al_str(al_at(St, 9)),
+                        ",\n",
+                        "  \"user_misses\": ",
+                        al_str(al_at(St, 10)),
+                        ",\n",
+                        "  \"rt_hit\": ",
+                        xal_json_bool(al_at(St, 11)),
+                        ",\n",
+                        "  \"stdlib_hit\": ",
+                        xal_json_bool(al_at(St, 12)),
+                        ",\n",
+                        "  \"scan_ms\": ",
+                        xal_fmt_ms10(al_at(St, 13)),
+                        ",\n",
+                        "  \"compile_ms\": ",
+                        xal_fmt_ms10(al_at(St, 14)),
+                        ",\n",
+                        "  \"load_ms\": ",
+                        xal_fmt_ms10(al_at(St, 15)),
+                        ",\n",
+                        "  \"link_ms\": ",
+                        xal_fmt_ms10(al_at(St, 16)),
+                        ",\n",
+                        "  \"total_ms\": ",
+                        xal_fmt_ms10(al_at(St, 17)),
+                        ",\n",
+                        "  \"elf_bytes\": ",
+                        al_str(al_at(St, 18)),
+                        ",\n",
+                        "  \"code_bytes\": ",
+                        al_str(al_at(St, 19)),
+                        ",\n",
+                        "  \"data_bytes\": ",
+                        al_str(al_at(St, 20)),
+                        ",\n",
+                        "  \"symbols\": ",
+                        al_str(al_at(St, 21)),
+                        ",\n",
+                        "  \"exports\": ",
+                        al_str(al_at(St, 22)),
+                        ",\n",
+                        "  \"rel32\": ",
+                        al_str(al_at(St, 23)),
+                        ",\n",
+                        "  \"rel64\": ",
+                        al_str(al_at(St, 24)),
+                        "\n",
+                        "}"
+                    ]
+                )
+            )
+    end.
 
 %% Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 % !caps: !io
 % -spec xal_print_build_text(list()) -> any().
 xal_print_build_text(St) ->
-    print(
-        bytes_concat(
-            [
-                "Built ",
-                al_at(St, 0),
-                " (",
-                al_str(al_at(St, 18)),
-                " B, ",
-                al_str(al_at(St, 5)),
-                " engines, cache ",
-                al_str(al_at(St, 7)),
-                "/",
-                al_str(al_at(St, 4)),
-                " hits) in ",
-                xal_fmt_ms10(al_at(St, 17)),
-                " ms (scan=",
-                xal_fmt_ms10(al_at(St, 13)),
-                ", compile=",
-                xal_fmt_ms10(al_at(St, 14)),
-                ", load=",
-                xal_fmt_ms10(al_at(St, 15)),
-                ", link=",
-                xal_fmt_ms10(al_at(St, 16)),
-                ")"
-            ]
-        )
-    ).
+    case (al_vec_get_or(St, 25, "") =:= "aarch64-apple-darwin") of
+        true ->
+            print(
+                bytes_concat(
+                    [
+                        "Built ",
+                        al_at(St, 0),
+                        " (",
+                        al_str(al_at(St, 18)),
+                        " B, ",
+                        al_str(al_at(St, 4)),
+                        " modules, parse cache ",
+                        al_str(al_at(St, 7)),
+                        "/",
+                        al_str(al_at(St, 4)),
+                        " hits, obj=",
+                        case al_truthy(al_at(St, 11)) of
+                            true -> "hit";
+                            false -> "miss"
+                        end,
+                        ") in ",
+                        xal_fmt_ms10(al_at(St, 17)),
+                        " ms (scan=",
+                        xal_fmt_ms10(al_at(St, 13)),
+                        ", compile=",
+                        xal_fmt_ms10(al_at(St, 14)),
+                        ", link=",
+                        xal_fmt_ms10(al_at(St, 16)),
+                        ")"
+                    ]
+                )
+            );
+        false ->
+            print(
+                bytes_concat(
+                    [
+                        "Built ",
+                        al_at(St, 0),
+                        " (",
+                        al_str(al_at(St, 18)),
+                        " B, ",
+                        al_str(al_at(St, 5)),
+                        " engines, cache ",
+                        al_str(al_at(St, 7)),
+                        "/",
+                        al_str(al_at(St, 4)),
+                        " hits) in ",
+                        xal_fmt_ms10(al_at(St, 17)),
+                        " ms (scan=",
+                        xal_fmt_ms10(al_at(St, 13)),
+                        ", compile=",
+                        xal_fmt_ms10(al_at(St, 14)),
+                        ", load=",
+                        xal_fmt_ms10(al_at(St, 15)),
+                        ", link=",
+                        xal_fmt_ms10(al_at(St, 16)),
+                        ")"
+                    ]
+                )
+            )
+    end.
 
 %% Self-test verifying XAO1 symbol escaping/unescaping (including empty \e and special bytes) across XAO7 round-trips.
 xal_st_name_escape() ->
@@ -1890,6 +1982,11 @@ xal_st_a64_fwd_veneer_and_guards() ->
                                                 (xal_norm_target("aarch64") =:= "aarch64-linux") andalso
                                                 (xal_norm_target("arm64") =:= "aarch64-linux") andalso
                                                 (xal_norm_target("x86-64-linux") =:= "x86_64-linux") andalso
+                                                (xal_norm_target("aarch64-apple-darwin") =:= "aarch64-apple-darwin") andalso
+                                                (xal_norm_target("arm64-darwin") =:= "aarch64-apple-darwin") andalso
+                                                (xal_norm_target("macos-arm64") =:= "aarch64-apple-darwin") andalso
+                                                (not (xal_compiler_cache_key("aarch64-apple-darwin", "same") =:= xal_compiler_cache_key("aarch64-linux", "same"))) andalso
+                                                (not (xal_compiler_cache_key("aarch64-apple-darwin", "same") =:= xal_compiler_cache_key("x86_64-linux", "same"))) andalso
                                                 al_null(xal_norm_target("riscv64-linux")))) of
                                                 true -> "xal-norm-target failed";
                                                 false -> case (not (al_at(RtagBad, 0) =:= err)) of
@@ -3518,6 +3615,15 @@ al_at(L, I) when is_list(L) ->
     Len = length(L),
     K = case I < 0 of true -> Len + I; false -> I end,
     lists:nth(K + 1, L).
+
+al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    case K >= 0 andalso K < Len of
+        true -> lists:nth(K + 1, L);
+        false -> D
+    end;
+al_vec_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

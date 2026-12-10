@@ -2298,7 +2298,10 @@ function xalOutputInputAlias(output, inputs) {
   }
 }
 
-/** Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets. */
+/**
+ * Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64,
+ * aarch64-apple-darwin/arm64-darwin/macos-arm64) or return nil on invalid targets.
+ */
 /** @param {string} tgt */
 function xalNormTarget(tgt) {
   if ((al_equal(tgt, "x86_64-linux") || al_equal(tgt, "x86-64-linux"))) {
@@ -2308,6 +2311,11 @@ function xalNormTarget(tgt) {
     al_equal(tgt, "aarch64") ||
     al_equal(tgt, "arm64"))) {
     return "aarch64-linux";
+  } else if ((al_equal(tgt, "aarch64-apple-darwin") ||
+    al_equal(tgt, "arm64-darwin") ||
+    al_equal(tgt, "macos-arm64") ||
+    al_equal(tgt, "arm64-apple-darwin"))) {
+    return "aarch64-apple-darwin";
   } else {
     return null;
   }
@@ -2545,7 +2553,7 @@ function xalBuildManifestTargetTc(manifestPath, outElf, compilerBin, cacheDir, w
   const tcm = (((tcMode === null) || al_equal(tcMode, "")) ? "" : tcMode);
   const cacc = (((cacheDir === null) || al_equal(cacheDir, "")) ? null : xalCacheDirAccessErr(cacheDir));
   if ((ntgt === null)) {
-    return [null, ("Invalid target (expected x86_64-linux or aarch64-linux): " + target)];
+    return [null, ("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + target)];
   } else if (al_truthy(cacc)) {
     return [null, cacc];
   } else {
@@ -2992,11 +3000,13 @@ function xalBuildManifestPrivate(manifestPath, outElf, compiler, cacheDir, wbPai
   const target = xalNormTarget((((rawTarget === null) || al_equal(rawTarget, "")) ? "x86_64-linux" : rawTarget));
   const isA64 = al_equal(target, "aarch64-linux");
   if ((target === null)) {
-    return xalFailStaged(stageInfo, ("Invalid target (expected x86_64-linux or aarch64-linux): " + rawTarget));
+    return xalFailStaged(stageInfo, ("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + rawTarget));
   } else if (((workers < 0n) || (workers > 64n))) {
     return xalFailStaged(stageInfo, "Invalid workers (must be 0..64)");
   } else if (((bssSize < 0n) || (bssSize > 268435456n))) {
     return xalFailStaged(stageInfo, "Invalid bss-size (must be 0..268435456)");
+  } else if (al_equal(target, "aarch64-apple-darwin")) {
+    return xalBuildMachoManifest(manifestPath, outElf, compiler, cacheDir, wbPair, tTot0);
   } else {
     return xalLetChain(
       xalFailStaged(stageInfo),
