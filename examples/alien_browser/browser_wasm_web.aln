@@ -806,8 +806,7 @@
     (let ((raw (bwsub-raw-html (bwstate-sub (bw-state)))))
       (if (fx= (len raw) 0)
         (write-out "[]" out-ptr out-cap)
-        (with-arena
-          (write-out (wm/web-h5-inline-media-json raw 32) out-ptr out-cap))))))
+        (write-out (wm/web-h5-inline-media-json raw 32) out-ptr out-cap)))))
 
 ;; V12 bounded live Find-in-Page over the active WebPage returning `{ok, query, count, truncated, matches:[...]}`.
 (def browser-web-find-v12-json ((q-ptr any) (q-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
@@ -821,16 +820,15 @@
            (let ((q (if (fx= q-len 0) "" (ffi-read-str q-ptr q-len))))
              (write-out (we/web-find-in-page-v12-json pg q) out-ptr out-cap))))))))
 
-;; Audited external stylesheet, image and audio URLs of the current page (`wm/web-subresources-json` +
-;; `wm/web-extract-audio-subresources`, http/https public hosts only) as `{"stylesheets":[...],"images":[...],"audios":[...]}`.
+;; Audited external stylesheet, image and audio URLs of the current page (`wm/web-h5-subresources-json`,
+;; http/https public hosts only) as `{"stylesheets":[...],"images":[...],"audios":[...]}`.
 (def browser-web-subresources-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
     -1
     (let ((sb (bwstate-sub (bw-state))))
       (if (fx= (len (bwsub-raw-html sb)) 0)
         (write-out "{\"stylesheets\":[],\"images\":[],\"audios\":[]}" out-buf out-cap)
-        (with-arena
-          (write-out (wm/web-h5-subresources-json (bwsub-url sb) (bwsub-raw-html sb) 8 24 16) out-buf out-cap))))))
+        (write-out (wm/web-h5-subresources-json (bwsub-url sb) (bwsub-raw-html sb) 8 24 16) out-buf out-cap)))))
 
 ;; Form-value storage key of a control: uniquely scoped by parse generation and DOM node ID (`n:<gen>:<nid>` for
 ;; normal controls, `p:<gen>:<nid>` for password controls) so page attributes or stale renders can never collide.
