@@ -29,6 +29,7 @@ sides use IEEE f32 GEMMs.
 """
 
 import argparse
+import math
 import os
 import socket
 import time
@@ -462,6 +463,9 @@ def serve(sock_path):
                 reply("OK")
             elif cmd == "RAMP":
                 ms = float(tok[1]) if len(tok) > 1 else 250.0
+                if not math.isfinite(ms) or ms < 0.0 or ms > 10000.0:
+                    reply("ERR invalid_ramp_ms")
+                    continue
                 a = torch.randn((1024, 1024), device=DEV, dtype=torch.float32)
                 b = torch.randn((1024, 1024), device=DEV, dtype=torch.float32)
                 torch.cuda.synchronize()
