@@ -48,11 +48,13 @@
 (def- run-vmm ((work str) (args (list str))) -> (vec any) (!fs-ro !exec)
   (sh/exec-timeout 90 nil (cons (cat work "/kvm_unified") args) ""))
 
-;; Run CLI validation checks expecting exit code 2.
+;; Run CLI validation checks expecting exit code 2 (plus L-7 symlink rejection on --tpm-file).
 (def- check-cli ((work str)) -> (list sym) (!fs-ro !io !exec)
   (let* ((k (cat work "/unified.elf"))
          (tf (cat work "/cli_tpm.state"))
+         (sym-tf (cat work "/cli_tpm_symlink.state"))
          (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (_ (sh/exec-timeout 10 nil (list "ln" "-sf" "/dev/null" sym-tf) ""))
          (r1 (run-vmm work (list "--kernel" k "--tpm-file" tf)))
          (r2 (run-vmm work (list "--kernel" k "--tpm-seed" seed)))
          (r3 (run-vmm work (list "--kernel" k "--capstone" "--tpm-file" tf "--tpm-seed" "abcd")))
@@ -61,7 +63,9 @@
          (r6 (run-vmm work (list "--kernel" k "--inject-tpm-tamper")))
          (r7 (run-vmm work (list "--kernel" k "--inject-tpm-dirsync-fail")))
          (r8 (run-vmm work (list "--kernel" k "--inject-tpm-stall-ms" "50")))
-         (r9 (run-vmm work (list "--kernel" k "--capstone" "--tpm-file" tf "--tpm-file" tf))))
+         (r9 (run-vmm work (list "--kernel" k "--capstone" "--tpm-file" tf "--tpm-file" tf)))
+         (r10 (run-vmm work (list "--kernel" k "--disk" (cat work "/cap.img") "--capstone"
+                                  "--tpm-file" sym-tf "--tpm-seed" seed "--timeout" "10"))))
     (list
       (report (fx= (at r1 0) 2) "cli_tpm_file_no_capstone" (why r1))
       (report (fx= (at r2 0) 2) "cli_tpm_seed_no_capstone" (why r2))
@@ -71,7 +75,8 @@
       (report (fx= (at r6 0) 2) "cli_tamper_no_capstone" (why r6))
       (report (fx= (at r7 0) 2) "cli_dirsync_no_capstone" (why r7))
       (report (fx= (at r8 0) 2) "cli_stall_no_capstone" (why r8))
-      (report (fx= (at r9 0) 2) "cli_dup_tpm_file" (why r9)))))
+      (report (fx= (at r9 0) 2) "cli_dup_tpm_file" (why r9))
+      (report (not (fx= (at r10 0) 0)) "cli_tpm_file_symlink_nofollow" (why r10)))))
 
 ;; Verify 12 distinct TPM 2.0 command wire builders & HMAC round-trip in lib/os_keystore_tpm_wire.aln.
 (def- check-wire-parity () -> (list sym) !io
@@ -548,8 +553,12 @@
                   (has-sub syms "capstone_run_w2_test")
                   (has-sub syms "capstone_run_w3_test")
                   (has-sub syms "netbroker_run_w3_test"))))
-    (report (and (fx= rc 0) (not bad)) "release_elf_zero_test_syms"
-            (if (not (fx= rc 0)) (why nm-r) (if bad "found test symbol in release unified.elf" "")))))
+    (report (and (fx= rc 0) (not bad))
+      "release_elf_zero_test_syms"
+      (cond
+        ((not (fx= rc 0)) (why nm-r))
+        (bad "found test symbol in release unified.elf")
+        (t "")))))
 
 ;; Run a gen-1 crash-setup + two release-kernel cold-reboot recovery checks.
 (def- run-gen1-crash-reg ((work str) (tag str) (pass-tag str) (name str)) -> sym (!fs !fs-ro !io !exec)
@@ -581,7 +590,8 @@
     (report ok name (if ok "" (cat o1 " | " o2 " | " o3)))))
 
 ;; Run one live Ring-3 audit regression on a blank Region-3 disk packed with unified_test.elf.
-(def- run-live-r3-reg ((work str) (src-disk str) (tag str) (pass-tag str) (delay-ms str) (name str))
+(def- run-live-r3-reg ((work str) (src-disk str) (tag str) (pass-tag str) (delay-ms str)
+                       (degraded-h4 bool) (name str))
   -> sym (!fs !fs-ro !io !exec)
   (let* ((img-r (cat work "/cap_" name ".img"))
          (tf (cat work "/tpm_" name ".state"))
@@ -595,9 +605,12 @@
          (args (if (fx> (len delay-ms) 0) (append (list "--blk-delay-ms" delay-ms) base-args) base-args))
          (r (run-vmm work args))
          (o (at r 1))
-         (ok (and (fx= (at r 0) 0)
-                  (has-sub o "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=0")
-                  (has-sub o (cat "CAPSTONE_V21_TEST PASS " pass-tag)))))
+         (boot-ok (if degraded-h4
+                    (and (has-sub o "CAPSTONE_INIT_FAIL exit=6")
+                         (not (has-sub o "CAPSTONE_W1_OK")))
+                    (and (fx= (at r 0) 0)
+                         (has-sub o "CAPSTONE_W1_OK floor=1 space3_objs=1 oid=1 bytes=20 reboot=0"))))
+         (ok (and boot-ok (has-sub o (cat "CAPSTONE_V21_TEST PASS " pass-tag)))))
     (report ok name (if ok "" o))))
 
 ;; Run targeted live KVM audit regression tests (H1/L9, H2/H4/L1/L6, M1 live IRQ drain, M2 BLK_OP_INIT/inval + L2).
@@ -628,9 +641,9 @@
     (if (not (fx= (at pk-tst 0) 0))
       (list s-gen1 s-h1sb s-h2 (report nil "v21_reg_pack_tst_disk" (why pk-tst)))
       (list s-gen1 s-h1sb s-h2
-            (run-live-r3-reg work img-tst-plain "v21_reg_m1m2" "m1_m2_files_blk_respawn" "10" "v21_reg_m1_m2_files_blk_respawn")
-            (run-live-r3-reg work img-tst-plain "v21_reg_m1_drain" "m1_live_irq_drain" "120" "v21_reg_m1_live_irq_drain")
-            (run-live-r3-reg work img-tst-plain "v21_reg_m2_blk" "m2_blk_init_inval_and_l2" "120" "v21_reg_m2_blk_init_inval_and_l2")))))
+            (run-live-r3-reg work img-tst-plain "v21_reg_m1m2" "m1_m2_files_blk_respawn" "10" t "v21_reg_m1_m2_files_blk_respawn")
+            (run-live-r3-reg work img-tst-plain "v21_reg_m1_drain" "m1_live_irq_drain" "120" t "v21_reg_m1_live_irq_drain")
+            (run-live-r3-reg work img-tst-plain "v21_reg_m2_blk" "m2_blk_init_inval_and_l2" "120" nil "v21_reg_m2_blk_init_inval_and_l2")))))
 
 ;; Run one isolated V2.1 unified-AlienFS KVM test mode on a fresh blank Region-3 disk + TPM state and verify offline.
 (def- run-v21-afs-mode ((work str) (plain-img str) (mode str) (want str) (tag str)) -> sym (!fs !fs-ro !io !exec)

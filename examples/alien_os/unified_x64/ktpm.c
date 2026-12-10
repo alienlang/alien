@@ -17,6 +17,7 @@ static u8 g_tpm_rsp_buf[TPM_CRB_DATA_BUFFER_SIZE];
 #define KTPM_ST_NO_SESSIONS 0x8001u
 #define KTPM_ST_SESSIONS 0x8002u
 #define KTPM_SU_CLEAR 0x0000u
+#define KTPM_SU_STATE 0x0001u
 #define KTPM_ALG_AES 0x0006u
 #define KTPM_ALG_KEYEDHASH 0x0008u
 #define KTPM_ALG_SHA256 0x000Bu
@@ -31,9 +32,13 @@ static u8 g_tpm_rsp_buf[TPM_CRB_DATA_BUFFER_SIZE];
 #define KTPM_RS_PW 0x40000009u
 
 #define KTPM_RC_SUCCESS 0x00000000u
+#define KTPM_RC_VALUE 0x00000084u
 #define KTPM_RC_HANDLE 0x0000008Bu
+#define KTPM_RC_INITIALIZE 0x00000100u
+#define KTPM_RC_PCR_CHANGED 0x00000127u
 #define KTPM_RC_HANDLE_1 0x0000018Bu
 #define KTPM_RC_REFERENCE_H0 0x00000910u
+#define KTPM_RC_POLICY_FAIL 0x0000099Du
 
 #define KTPM_CC_EVICT_CONTROL 0x00000120u
 #define KTPM_CC_NV_UNDEFINE_SPACE 0x00000122u
@@ -73,12 +78,23 @@ static u8 g_tpm_rsp_buf[TPM_CRB_DATA_BUFFER_SIZE];
 /* ---- Big-Endian & Memory Helpers ---- */
 static void ktpm_zero(void *p, u64 n) {
     volatile u8 *b = (volatile u8 *)p;
-    for (u64 i = 0; i < n; i++) b[i] = 0;
+    while (n > 0 && ((uintptr_t)b & 7u) != 0) {
+        *b++ = 0;
+        n--;
+    }
+    volatile u64 *w = (volatile u64 *)b;
+    while (n >= 8u) {
+        *w++ = 0ULL;
+        n -= 8u;
+    }
+    b = (volatile u8 *)w;
+    while (n > 0) {
+        *b++ = 0;
+        n--;
+    }
 }
 static void ktpm_cpy(void *dst, const void *src, u64 n) {
-    u8 *d = (u8 *)dst;
-    const u8 *s = (const u8 *)src;
-    for (u64 i = 0; i < n; i++) d[i] = s[i];
+    if (n > 0) memcpy(dst, src, (size_t)n);
 }
 static int ktpm_ct_eq(const u8 *a, const u8 *b, u64 n) {
     u8 d = 0;
@@ -159,11 +175,17 @@ static inline u32 ktpm_rd32(u32 off) {
 static inline void ktpm_wr32_mmio(u32 off, u32 val) {
     *(volatile u32 *)(u64)(G_TPM_CRB_MMIO + off) = val;
 }
+static inline u64 ktpm_rd64(u32 off) {
+    return *(volatile u64 *)(u64)(G_TPM_CRB_MMIO + off);
+}
+static inline void ktpm_wr64_mmio(u32 off, u64 val) {
+    *(volatile u64 *)(u64)(G_TPM_CRB_MMIO + off) = val;
+}
 
 static void ktpm_scrub_crb_buf(u32 nbytes) {
-    u32 words = (nbytes + 3u) / 4u;
-    if (words > TPM_CRB_DATA_BUFFER_SIZE / 4u) words = TPM_CRB_DATA_BUFFER_SIZE / 4u;
-    for (u32 i = 0; i < words; i++) ktpm_wr32_mmio(TPM_CRB_DATA_BUFFER_0 + i * 4u, 0u);
+    u32 qwords = (nbytes + 7u) / 8u;
+    if (qwords > TPM_CRB_DATA_BUFFER_SIZE / 8u) qwords = TPM_CRB_DATA_BUFFER_SIZE / 8u;
+    for (u32 i = 0; i < qwords; i++) ktpm_wr64_mmio(TPM_CRB_DATA_BUFFER_0 + i * 8u, 0ULL);
 }
 
 static int g_tpm_crb_ready = 0;
@@ -214,13 +236,17 @@ static i64 ktpm_transact(const u8 *cmd, u32 cmd_len, u8 *rsp, u32 *rsp_len_out) 
     if (cmd_len < 10u || cmd_len > TPM_CRB_DATA_BUFFER_SIZE) return AOS_EINVAL;
     if (!g_tpm_crb_ready && ktpm_crb_prepare() != 0) return AOS_ETPM_FAULT;
 
-    /* Split 32-bit aligned write into DATA_BUFFER */
-    u32 words = (cmd_len + 3u) / 4u;
-    for (u32 i = 0; i < words; i++) {
-        u32 w = 0;
-        u32 off = i * 4u;
-        for (u32 b = 0; b < 4u && off + b < cmd_len; b++) w |= ((u32)cmd[off + b] << (b * 8u));
-        ktpm_wr32_mmio(TPM_CRB_DATA_BUFFER_0 + off, w);
+    /* Aligned 64-bit write into DATA_BUFFER (cuts CRB MMIO VMEXITs in half). */
+    u32 qwords = (cmd_len + 7u) / 8u;
+    for (u32 i = 0; i < qwords; i++) {
+        u64 w = 0ULL;
+        u32 off = i * 8u;
+        if (off + 8u <= cmd_len) {
+            __builtin_memcpy(&w, cmd + off, 8);
+        } else {
+            for (u32 b = 0; off + b < cmd_len; b++) w |= ((u64)cmd[off + b] << (b * 8u));
+        }
+        ktpm_wr64_mmio(TPM_CRB_DATA_BUFFER_0 + off, w);
     }
 
     /* Ring CTRL_START = 1 and poll with 1000 ms command timeout (keeps reaper bounded and catches
@@ -233,36 +259,36 @@ static i64 ktpm_transact(const u8 *cmd, u32 cmd_len, u8 *rsp, u32 *rsp_len_out) 
             ktpm_go_idle_quiesce();
             return AOS_ETPM_FAULT;
         }
-        for (int sp = 0; sp < 64; sp++) __asm__ volatile("pause");
+        for (int sp = 0; sp < 16; sp++) __asm__ volatile("pause");
     }
 
-    /* Read 10-byte response header first via 32-bit words (reusing words 0..2 without re-reading). */
-    u8 hdr[12];
-    for (u32 i = 0; i < 3u; i++) {
-        u32 w = ktpm_rd32(TPM_CRB_DATA_BUFFER_0 + i * 4u);
-        hdr[i * 4u + 0] = (u8)(w & 0xFFu);
-        hdr[i * 4u + 1] = (u8)((w >> 8) & 0xFFu);
-        hdr[i * 4u + 2] = (u8)((w >> 16) & 0xFFu);
-        hdr[i * 4u + 3] = (u8)((w >> 24) & 0xFFu);
-    }
+    /* Read first 16 bytes (including 10-byte response header) via two 64-bit MMIO loads. */
+    u8 hdr[16];
+    u64 q0 = ktpm_rd64(TPM_CRB_DATA_BUFFER_0);
+    u64 q1 = ktpm_rd64(TPM_CRB_DATA_BUFFER_0 + 8u);
+    __builtin_memcpy(hdr, &q0, 8);
+    __builtin_memcpy(hdr + 8, &q1, 8);
     u32 rlen = ktpm_be32(hdr + 2);
     if (rlen < 10u || rlen > TPM_CRB_DATA_BUFFER_SIZE) {
         g_tpm_crb_ready = 0;
-        ktpm_scrub_crb_buf(cmd_len);
+        ktpm_scrub_crb_buf(cmd_len > 16u ? cmd_len : 16u);
         return AOS_ETPM_FAULT;
     }
-    u32 first = rlen < 12u ? rlen : 12u;
+    u32 first = rlen < 16u ? rlen : 16u;
     ktpm_cpy(rsp, hdr, first);
-    u32 rwords = (rlen + 3u) / 4u;
-    for (u32 i = 3u; i < rwords; i++) {
-        u32 w = ktpm_rd32(TPM_CRB_DATA_BUFFER_0 + i * 4u);
-        u32 off = i * 4u;
-        for (u32 b = 0; b < 4u && off + b < rlen; b++) rsp[off + b] = (u8)((w >> (b * 8u)) & 0xFFu);
+    u32 rqwords = (rlen + 7u) / 8u;
+    for (u32 i = 2u; i < rqwords; i++) {
+        u64 w = ktpm_rd64(TPM_CRB_DATA_BUFFER_0 + i * 8u);
+        u32 off = i * 8u;
+        if (off + 8u <= rlen) {
+            __builtin_memcpy(rsp + off, &w, 8);
+        } else {
+            for (u32 b = 0; off + b < rlen; b++) rsp[off + b] = (u8)((w >> (b * 8u)) & 0xFFu);
+        }
     }
 
-    /* Scrub max(cmd_len, rlen) bytes from CRB DATA_BUFFER so no command tail leaks. */
-    u32 scrub_len = (cmd_len > rlen) ? cmd_len : rlen;
-    ktpm_scrub_crb_buf(scrub_len);
+    /* Scrub all rlen response bytes from CRB DATA_BUFFER (vmm_tpm.h already zeroed bytes >= rlen). */
+    ktpm_scrub_crb_buf(rlen);
     *rsp_len_out = rlen;
     return 0;
 }
@@ -273,6 +299,10 @@ typedef struct {
     u8 nonce_tpm[32];
     u8 nonce_caller[32];
 } ktpm_sess_t;
+
+static u8 g_tpm_fresh_name[34];
+static ktpm_sess_t g_tpm_fresh_sess;
+static u64 g_tpm_fresh_seq = 0;
 
 static i64 ktpm_start_session(u8 stype, ktpm_sess_t *s) {
     u8 *c = g_tpm_cmd_buf;
@@ -398,8 +428,16 @@ static i64 ktpm_cmd_hmac(ktpm_sess_t *s, u32 cc, const u32 *handles, u32 nhandle
 
     u32 rlen = 0;
     i64 tr = ktpm_transact(c, p, g_tpm_rsp_buf, &rlen);
-    if (tr != 0) return tr;
-    return ktpm_verify_rsp_hmac(s, cc, g_tpm_rsp_buf, rlen, rsp_nhandles, rsp_params, rsp_plen);
+    int sens_cc = (cc == KTPM_CC_CREATE || cc == KTPM_CC_LOAD ||
+                   cc == KTPM_CC_UNSEAL || cc == KTPM_CC_GET_RANDOM);
+    if (sens_cc) ktpm_zero(g_tpm_cmd_buf, p);
+    if (tr != 0) {
+        if (sens_cc) ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
+        return tr;
+    }
+    i64 vrc = ktpm_verify_rsp_hmac(s, cc, g_tpm_rsp_buf, rlen, rsp_nhandles, rsp_params, rsp_plen);
+    if (sens_cc && vrc != 0) ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
+    return vrc;
 }
 
 /* ---- Pinned Templates & Policy Digests (Section 2.2) ---- */
@@ -667,22 +705,52 @@ static i64 ktpm_pcr_extend(ktpm_sess_t *s, u32 pcr_idx, const u8 digest[32]) {
     return rc == 0 ? 0 : (rc < 0 ? rc : AOS_ETPM_FAULT);
 }
 
+#ifdef CAPSTONE_W1_TESTS
 static i64 ktpm_pcr_read(ktpm_sess_t *s, u32 pcr_idx, u8 out[32]) {
+    if (pcr_idx >= 24u) return AOS_EINVAL;
     u8 params[10] = {0, 0, 0, 1, 0, 0x0B, 3, 0, 0, 0};
     params[7 + (pcr_idx / 8u)] = (u8)(1u << (pcr_idx % 8u));
     const u8 *rp = NULL;
     u32 rplen = 0;
     i64 rc = ktpm_cmd_hmac(s, KTPM_CC_PCR_READ, NULL, 0, NULL, 0, params, 10, 0, &rp, &rplen);
     if (rc != 0) return rc < 0 ? rc : AOS_ETPM_FAULT;
-    /* pcrUpdateCounter(4) + sel(10) + count(4) + 2B(32) = 52 */
-    if (rplen < 52u || ktpm_be16(rp + 18) != 32u) return AOS_ETPM_TAMPER;
+    /* pcrUpdateCounter(4) + sel(10) + count(4 == 1) + 2B(32) = 52 */
+    if (rplen < 52u ||
+        ktpm_be32(rp + 4) != 1u || ktpm_be16(rp + 8) != KTPM_ALG_SHA256 || rp[10] != 3u ||
+        rp[11] != params[7] || rp[12] != params[8] || rp[13] != params[9] ||
+        ktpm_be32(rp + 14) != 1u || ktpm_be16(rp + 18) != 32u)
+        return AOS_ETPM_TAMPER;
     ktpm_cpy(out, rp + 20, 32);
+    return 0;
+}
+#endif
+
+/* Read two distinct PCR indices (pcr_lo < pcr_hi) in a single HMAC-authenticated TPM2_PCR_Read. */
+static i64 ktpm_pcr_read_pair(ktpm_sess_t *s, u32 pcr_lo, u32 pcr_hi, u8 out_lo[32], u8 out_hi[32]) {
+    if (pcr_lo >= 24u || pcr_hi >= 24u || pcr_lo >= pcr_hi) return AOS_EINVAL;
+    u8 params[10] = {0, 0, 0, 1, 0, 0x0B, 3, 0, 0, 0};
+    params[7 + (pcr_lo / 8u)] |= (u8)(1u << (pcr_lo % 8u));
+    params[7 + (pcr_hi / 8u)] |= (u8)(1u << (pcr_hi % 8u));
+    const u8 *rp = NULL;
+    u32 rplen = 0;
+    i64 rc = ktpm_cmd_hmac(s, KTPM_CC_PCR_READ, NULL, 0, NULL, 0, params, 10, 0, &rp, &rplen);
+    if (rc != 0) return rc < 0 ? rc : AOS_ETPM_FAULT;
+    /* pcrUpdateCounter(4) + sel(10) + count(4 == 2) + 2B(32) + 2B(32) = 86 */
+    if (rplen < 86u ||
+        ktpm_be32(rp + 4) != 1u || ktpm_be16(rp + 8) != KTPM_ALG_SHA256 || rp[10] != 3u ||
+        rp[11] != params[7] || rp[12] != params[8] || rp[13] != params[9] ||
+        ktpm_be32(rp + 14) != 2u || ktpm_be16(rp + 18) != 32u || ktpm_be16(rp + 52) != 32u)
+        return AOS_ETPM_TAMPER;
+    ktpm_cpy(out_lo, rp + 20, 32);
+    ktpm_cpy(out_hi, rp + 54, 32);
     return 0;
 }
 
 static i64 ktpm_unseal_seed(u8 seed_out[32]) {
     ktpm_sess_t ps;
     if (ktpm_start_session(KTPM_SE_POLICY, &ps) != 0) return AOS_ETPM_FAULT;
+    i64 ret = AOS_ETPM_FAULT;
+    int need_flush = 1;
     /* 1. PolicyPCR({PCR12 == 0^32}) */
     u8 *c = g_tpm_cmd_buf;
     u8 zeros[32], pcr0_dig[32];
@@ -700,8 +768,8 @@ static i64 ktpm_unseal_seed(u8 seed_out[32]) {
     u32 rlen = 0;
     i64 tr = ktpm_transact(c, p, g_tpm_rsp_buf, &rlen);
     if (tr != 0 || ktpm_be32(g_tpm_rsp_buf + 6) != KTPM_RC_SUCCESS) {
-        ktpm_flush_context(ps.handle);
-        return AOS_EKEY_SEALED;
+        ret = AOS_EKEY_SEALED;
+        goto out;
     }
     /* 2. PolicyCommandCode(TPM2_Unseal) */
     ktpm_wr16(c, KTPM_ST_NO_SESSIONS);
@@ -711,8 +779,8 @@ static i64 ktpm_unseal_seed(u8 seed_out[32]) {
     ktpm_wr32(c + 14, KTPM_CC_UNSEAL);
     tr = ktpm_transact(c, 18u, g_tpm_rsp_buf, &rlen);
     if (tr != 0 || ktpm_be32(g_tpm_rsp_buf + 6) != KTPM_RC_SUCCESS) {
-        ktpm_flush_context(ps.handle);
-        return AOS_ETPM_FAULT;
+        ret = AOS_ETPM_FAULT;
+        goto out;
     }
     /* 3. TPM2_Unseal(TPM_H_SEED) */
     p = 10u;
@@ -727,18 +795,32 @@ static i64 ktpm_unseal_seed(u8 seed_out[32]) {
     ktpm_wr32(c + 6, KTPM_CC_UNSEAL);
     tr = ktpm_transact(c, p, g_tpm_rsp_buf, &rlen);
     if (tr != 0 || ktpm_be32(g_tpm_rsp_buf + 6) != KTPM_RC_SUCCESS) {
-        ktpm_flush_context(ps.handle);
-        return AOS_EKEY_SEALED;
+        ret = AOS_EKEY_SEALED;
+        goto out;
     }
+    need_flush = 0;
     /* Response: hdr(10) + paramSize(4) + 2B(32) */
-    if (rlen < 48u || ktpm_be16(g_tpm_rsp_buf + 14) != 32u) return AOS_ETPM_TAMPER;
+    if (rlen < 48u || ktpm_be16(g_tpm_rsp_buf + 14) != 32u) {
+        ret = AOS_ETPM_TAMPER;
+        goto out;
+    }
     ktpm_cpy(seed_out, g_tpm_rsp_buf + 16, 32);
-    return 0;
+    ret = 0;
+out:
+    if (need_flush) ktpm_flush_context(ps.handle);
+    ktpm_zero(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf);
+    ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
+    return ret;
 }
 
 /* ---- First-Boot Provisioning (Marker-Last, S0 -> S6) ---- */
 static i64 ktpm_provision_s0_to_s6(ktpm_sess_t *s, const u8 d_seed[32], const u8 d_inc[32]) {
     u8 srk_pub[64], seed_pub[64];
+    u8 params[256];
+    u8 raw_seed[32];
+    ktpm_zero(params, sizeof params);
+    ktpm_zero(raw_seed, sizeof raw_seed);
+    i64 ret = AOS_ETPM_FAULT;
     u32 srk_pub_len = ktpm_build_srk_pub(srk_pub);
     u32 seed_pub_len = ktpm_build_seed_pub(seed_pub, d_seed);
 
@@ -746,7 +828,6 @@ static i64 ktpm_provision_s0_to_s6(ktpm_sess_t *s, const u8 d_seed[32], const u8
     u32 hs1[1] = {KTPM_RH_OWNER};
     u8 hn1[4];
     ktpm_wr32(hn1, KTPM_RH_OWNER);
-    u8 params[256];
     u32 p = 0;
     ktpm_wr16(params + p, 4u); p += 2; /* inSensitive: empty userAuth + empty data */
     ktpm_wr16(params + p, 0u); p += 2;
@@ -758,22 +839,22 @@ static i64 ktpm_provision_s0_to_s6(ktpm_sess_t *s, const u8 d_seed[32], const u8
     const u8 *rp = NULL;
     u32 rplen = 0;
     i64 rc = ktpm_cmd_hmac(s, KTPM_CC_CREATE_PRIMARY, hs1, 1, hn1, 4, params, p, 1, &rp, &rplen);
-    if (rc != 0) return rc < 0 ? rc : AOS_ETPM_FAULT;
+    if (rc != 0) { ret = rc < 0 ? rc : AOS_ETPM_FAULT; goto out; }
     u32 srk_th = ktpm_be32(g_tpm_rsp_buf + 10);
     u8 srk_name[34];
     ktpm_wr16(srk_name, KTPM_ALG_SHA256);
     ktpm_sha256(srk_pub, srk_pub_len, srk_name + 2);
     rc = ktpm_evict_control(s, srk_th, srk_name, TPM_H_SRK);
     ktpm_flush_context(srk_th);
-    if (rc != 0) return rc;
+    if (rc != 0) { ret = rc; goto out; }
 
     /* Step 2: GetRandom(32) -> Create(SEED) -> Load -> EvictControl -> TPM_H_SEED */
     u8 gr_p[2];
     ktpm_wr16(gr_p, 32u);
     rc = ktpm_cmd_hmac(s, KTPM_CC_GET_RANDOM, NULL, 0, NULL, 0, gr_p, 2, 0, &rp, &rplen);
-    if (rc != 0 || rplen < 34u || ktpm_be16(rp) != 32u) return rc < 0 ? rc : AOS_ETPM_FAULT;
-    u8 raw_seed[32];
+    if (rc != 0 || rplen < 34u || ktpm_be16(rp) != 32u) { ret = rc < 0 ? rc : AOS_ETPM_FAULT; goto out; }
     ktpm_cpy(raw_seed, rp + 2, 32);
+    ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
 
     u32 hs2[1] = {TPM_H_SRK};
     p = 0;
@@ -787,65 +868,77 @@ static i64 ktpm_provision_s0_to_s6(ktpm_sess_t *s, const u8 d_seed[32], const u8
     ktpm_wr16(params + p, 0u); p += 2;
     ktpm_wr32(params + p, 0u); p += 4;
     rc = ktpm_cmd_hmac(s, KTPM_CC_CREATE, hs2, 1, srk_name, 34, params, p, 0, &rp, &rplen);
-    if (rc != 0 || rplen < 6u) return rc < 0 ? rc : AOS_ETPM_FAULT;
+    ktpm_zero(params, sizeof params);
+    if (rc != 0 || rplen < 6u) { ret = rc < 0 ? rc : AOS_ETPM_FAULT; goto out; }
     u16 priv_len = ktpm_be16(rp);
-    if ((u32)priv_len > rplen - 2u || (rplen - 2u - (u32)priv_len) < 2u) return AOS_ETPM_TAMPER;
+    if ((u32)priv_len > rplen - 2u || (rplen - 2u - (u32)priv_len) < 2u) { ret = AOS_ETPM_TAMPER; goto out; }
     u16 opub_len = ktpm_be16(rp + 2u + priv_len);
-    if ((u32)opub_len > rplen - 4u - (u32)priv_len || 4u + (u32)priv_len + (u32)opub_len > sizeof(params))
-        return AOS_ETPM_TAMPER;
+    if ((u32)opub_len > rplen - 4u - (u32)priv_len || 4u + (u32)priv_len + (u32)opub_len > sizeof(params)) {
+        ret = AOS_ETPM_TAMPER;
+        goto out;
+    }
 
     /* Load(SRK, outPrivate, outPublic) */
     p = 0;
     ktpm_cpy(params + p, rp, 4u + (u32)priv_len + (u32)opub_len);
     p += 4u + (u32)priv_len + (u32)opub_len;
+    ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
     rc = ktpm_cmd_hmac(s, KTPM_CC_LOAD, hs2, 1, srk_name, 34, params, p, 1, &rp, &rplen);
-    if (rc != 0) return rc < 0 ? rc : AOS_ETPM_FAULT;
+    ktpm_zero(params, sizeof params);
+    if (rc != 0) { ret = rc < 0 ? rc : AOS_ETPM_FAULT; goto out; }
     u32 seed_th = ktpm_be32(g_tpm_rsp_buf + 10);
+    ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
     u8 seed_name[34];
     ktpm_wr16(seed_name, KTPM_ALG_SHA256);
     ktpm_sha256(seed_pub, seed_pub_len, seed_name + 2);
     rc = ktpm_evict_control(s, seed_th, seed_name, TPM_H_SEED);
     ktpm_flush_context(seed_th);
-    if (rc != 0) return rc;
+    if (rc != 0) { ret = rc; goto out; }
 
     /* Step 3: NV_DefineSpace(CTR_SVN) + initial NV_Increment -> read svn_base */
     rc = ktpm_nv_define(s, TPM_H_CTR_SVN, KTPMA_NV_NT_COUNTER | KTPMA_NV_OWNERREAD | KTPMA_NV_POLICYWRITE,
                         d_inc, 32u, 8u);
-    if (rc != 0) return rc;
+    if (rc != 0) { ret = rc; goto out; }
     rc = ktpm_nv_increment_policy(TPM_H_CTR_SVN);
-    if (rc != 0) return rc;
+    if (rc != 0) { ret = rc; goto out; }
     ktpm_nv_info_t ctr_info;
-    if (ktpm_nv_read_public(TPM_H_CTR_SVN, &ctr_info) != 0) return AOS_ETPM_FAULT;
+    if (ktpm_nv_read_public(TPM_H_CTR_SVN, &ctr_info) != 0) { ret = AOS_ETPM_FAULT; goto out; }
     u8 ctr_bytes[8];
     rc = ktpm_nv_read(s, TPM_H_CTR_SVN, ctr_info.name, 8u, ctr_bytes);
-    if (rc != 0) return rc;
+    if (rc != 0) { ret = rc; goto out; }
     u64 svn_base = ktpm_be64(ctr_bytes);
 
     /* Step 4: NV_DefineSpace(FRESH, 112 B) + canonical zero init */
     rc = ktpm_nv_define(s, TPM_H_FRESH, KTPMA_NV_OWNERWRITE | KTPMA_NV_OWNERREAD, NULL, 0u, 112u);
-    if (rc != 0) return rc;
+    if (rc != 0) { ret = rc; goto out; }
     ktpm_nv_info_t fresh_info;
-    if (ktpm_nv_read_public(TPM_H_FRESH, &fresh_info) != 0) return AOS_ETPM_FAULT;
+    if (ktpm_nv_read_public(TPM_H_FRESH, &fresh_info) != 0) { ret = AOS_ETPM_FAULT; goto out; }
     u8 fresh_zero[112];
     ktpm_zero(fresh_zero, 112);
     rc = ktpm_nv_write(s, TPM_H_FRESH, fresh_info.name, fresh_zero, 112u);
-    if (rc != 0) return rc;
+    if (rc != 0) { ret = rc; goto out; }
 
     /* Step 5 (Commit Point, LAST): NV_DefineSpace(MARKER, 16 B) + Write("AOSV21M1", svn_base) + WriteLock */
     rc = ktpm_nv_define(s, TPM_H_MARKER, KTPMA_NV_OWNERWRITE | KTPMA_NV_OWNERREAD | KTPMA_NV_WRITEDEFINE,
                         NULL, 0u, 16u);
-    if (rc != 0) return rc;
+    if (rc != 0) { ret = rc; goto out; }
     ktpm_nv_info_t mk_info;
-    if (ktpm_nv_read_public(TPM_H_MARKER, &mk_info) != 0) return AOS_ETPM_FAULT;
+    if (ktpm_nv_read_public(TPM_H_MARKER, &mk_info) != 0) { ret = AOS_ETPM_FAULT; goto out; }
     u8 mk_data[16];
     ktpm_cpy(mk_data, "AOSV21M1", 8);
     ktpm_wr_le64(mk_data + 8, svn_base);
     rc = ktpm_nv_write(s, TPM_H_MARKER, mk_info.name, mk_data, 16u);
-    if (rc != 0) return rc;
-    if (ktpm_nv_read_public(TPM_H_MARKER, &mk_info) != 0) return AOS_ETPM_FAULT;
+    if (rc != 0) { ret = rc; goto out; }
+    if (ktpm_nv_read_public(TPM_H_MARKER, &mk_info) != 0) { ret = AOS_ETPM_FAULT; goto out; }
     rc = ktpm_nv_writelock(s, TPM_H_MARKER, mk_info.name);
-    if (rc != 0) return rc;
-    return 0;
+    if (rc != 0) { ret = rc; goto out; }
+    ret = 0;
+out:
+    ktpm_zero(raw_seed, sizeof raw_seed);
+    ktpm_zero(params, sizeof params);
+    ktpm_zero(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf);
+    ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
+    return ret;
 }
 
 /* ---- Total 5-Handle Prefix Lattice Classification (S0..S6) ---- */
@@ -1104,22 +1197,20 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
     ktpm_hkdf_sha256(raw_seed, 32, "bpk-kdf-dom-kek-root", g_tpm_kek_root);
     ktpm_zero(raw_seed, 32);
 
-    /* Extend & HMAC-authenticated read-confirm PCR 12 (close before init!) */
+    /* Extend PCR 12 (close before init!) and PCR 13 (tpm_mode + pq_stage1_active), then confirm both
+     * in a single HMAC-authenticated TPM2_PCR_Read({12, 13}). */
     u8 p12_in[13 + 32], p12_dig[32], p12_val[32];
     ktpm_cpy(p12_in, "AOSV21P12CLOSE", 13);
     ktpm_cpy(p12_in + 13, aosu1_hash, 32);
     ktpm_sha256(p12_in, sizeof p12_in, p12_dig);
-    if (ktpm_pcr_extend(&hs, 12u, p12_dig) != 0 || ktpm_pcr_read(&hs, 12u, p12_val) != 0 ||
-        ktpm_is_all_zero(p12_val, 32)) {
+    if (ktpm_pcr_extend(&hs, 12u, p12_dig) != 0) {
         ktpm_zero(g_tpm_cdi_auth, 32);
         ktpm_zero(g_tpm_kek_root, 32);
         ktpm_flush_context(hs.handle);
         *err_reason = "pcr12_close";
         return AOS_ETPM_FAULT;
     }
-    g_tpm_pcr12_closed = 1;
 
-    /* Extend & HMAC-authenticated read-confirm PCR 13 (tpm_mode + pq_stage1_active) */
     u8 p13_in[8 + 2 + 32], p13_ev[32], p13_exp_cat[64], p13_exp[32], p13_val[32];
     ktpm_cpy(p13_in, "AOSV21P13", 8);
     p13_in[8] = 1u; /* tpm_mode = 1 */
@@ -1129,8 +1220,23 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
     ktpm_zero(p13_exp_cat, 32);
     ktpm_cpy(p13_exp_cat + 32, p13_ev, 32);
     ktpm_sha256(p13_exp_cat, 64, p13_exp);
-    if (ktpm_pcr_extend(&hs, 13u, p13_ev) != 0 || ktpm_pcr_read(&hs, 13u, p13_val) != 0 ||
-        !ktpm_ct_eq(p13_val, p13_exp, 32)) {
+    if (ktpm_pcr_extend(&hs, 13u, p13_ev) != 0 ||
+        ktpm_pcr_read_pair(&hs, 12u, 13u, p12_val, p13_val) != 0) {
+        ktpm_zero(g_tpm_cdi_auth, 32);
+        ktpm_zero(g_tpm_kek_root, 32);
+        ktpm_flush_context(hs.handle);
+        *err_reason = "pcr13_measure";
+        return AOS_ETPM_FAULT;
+    }
+    if (ktpm_is_all_zero(p12_val, 32)) {
+        ktpm_zero(g_tpm_cdi_auth, 32);
+        ktpm_zero(g_tpm_kek_root, 32);
+        ktpm_flush_context(hs.handle);
+        *err_reason = "pcr12_close";
+        return AOS_ETPM_FAULT;
+    }
+    g_tpm_pcr12_closed = 1;
+    if (!ktpm_ct_eq(p13_val, p13_exp, 32)) {
         ktpm_zero(g_tpm_cdi_auth, 32);
         ktpm_zero(g_tpm_kek_root, 32);
         ktpm_flush_context(hs.handle);
@@ -1138,7 +1244,16 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
         return AOS_ETPM_FAULT;
     }
 
-    ktpm_flush_context(hs.handle);
+    /* Hand off the live HMAC session and verified WRITTEN TPM_H_FRESH name directly to ktpm_fresh_*
+     * so post-Stage-1 Region-3 mount avoids 3 redundant TPM round-trips (Flush + ReadPublic + StartAuthSession). */
+    if (!need_provision && p3 && (fresh_i.attrs & KTPMA_NV_WRITTEN) && fresh_i.data_size == 112u) {
+        ktpm_cpy(g_tpm_fresh_name, fresh_i.name, 34u);
+        g_tpm_fresh_cached = 1;
+    }
+    if (hs.handle != 0u) {
+        g_tpm_fresh_sess = hs;
+        g_tpm_fresh_sess_open = 1;
+    }
     print("CAPSTONE_V21_TPM_OK");
     kv("svn_base", g_tpm_svn_base);
     kv("eff_svn", g_tpm_effective_svn);
@@ -1189,6 +1304,31 @@ void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn) {
         u32 sts = ktpm_rd32(TPM_CRB_CTRL_STS_0);
         u32 z0 = ktpm_rd32(TPM_CRB_DATA_BUFFER_0);
         if ((sts & 2u) == 0u || z0 != 0u) ktpm_test_halt(0, "spike_scrub");
+        /* Neon M1 regression: start a second stalled command, test overlapping CTRL_START rejection
+         * and goIdle+cmdReady race while worker is busy (must NOT clear go_idle_req or set cmdReady!). */
+        if (ktpm_crb_prepare() != 0) ktpm_test_halt(0, "spike_prep2");
+        for (u32 i = 0; i < 3u; i++) {
+            u32 w = (u32)cmd[i * 4] | ((u32)cmd[i * 4 + 1] << 8) | ((u32)cmd[i * 4 + 2] << 16) | ((u32)cmd[i * 4 + 3] << 24);
+            ktpm_wr32_mmio(TPM_CRB_DATA_BUFFER_0 + i * 4u, w);
+        }
+        ktpm_wr32_mmio(TPM_CRB_CTRL_START_0, 1u);
+        /* Wait 15 ms (out of 80 ms stall) so async worker enters worker_busy == 1 before racing goIdle+cmdReady. */
+        u64 t_spin = clock_ns();
+        while (clock_ns() - t_spin < 15000000ull) __asm__ volatile("pause");
+        /* Overlapping CTRL_START while stalled worker is busy must latch tpmSts = 1. */
+        ktpm_wr32_mmio(TPM_CRB_CTRL_START_0, 1u);
+        if ((ktpm_rd32(TPM_CRB_CTRL_STS_0) & 1u) == 0u) ktpm_test_halt(0, "spike_m1_overlap_start");
+        /* Issue goIdle then immediately race cmdReady while worker is still busy: goIdle must win! */
+        ktpm_wr32_mmio(TPM_CRB_CTRL_REQ_0, 2u); /* goIdle */
+        ktpm_wr32_mmio(TPM_CRB_CTRL_REQ_0, 1u); /* premature cmdReady while busy */
+        u32 req_mid = ktpm_rd32(TPM_CRB_CTRL_REQ_0);
+        if ((req_mid & 1u) != 0u) ktpm_test_halt(0, "spike_m1_premature_ready");
+        u64 t_m1 = clock_ns();
+        while ((ktpm_rd32(TPM_CRB_CTRL_STS_0) & 2u) == 0u) {
+            if (clock_ns() - t_m1 > 500000000ull) ktpm_test_halt(0, "spike_m1_idle_timeout");
+            __asm__ volatile("pause");
+        }
+        if (ktpm_rd32(TPM_CRB_DATA_BUFFER_0) != 0u) ktpm_test_halt(0, "spike_m1_scrub");
         print("V21_SPIKE");
         kv("spins", spins);
         print("\n");
@@ -1219,6 +1359,18 @@ void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn) {
         if ((ktpm_rd32(TPM_CRB_CTRL_STS_0) & 1u) == 0u) ktpm_test_halt(0, "crb_misalign");
         ktpm_test_halt(1, "neg10a_crb");
     } else if (test_mode == 206) { /* neg10a_wire26: exercise all 26 commands live over CRB */
+        /* C1/H-1: TPM2_Startup(SU_STATE) with no saved state must return VTPM_RC_INITIALIZE (0x100). */
+        {
+            u8 *c = g_tpm_cmd_buf;
+            ktpm_wr16(c, KTPM_ST_NO_SESSIONS);
+            ktpm_wr32(c + 2, 12u);
+            ktpm_wr32(c + 6, KTPM_CC_STARTUP);
+            ktpm_wr16(c + 10, KTPM_SU_STATE);
+            u32 rlen = 0;
+            if (ktpm_transact(c, 12u, g_tpm_rsp_buf, &rlen) != 0 ||
+                ktpm_be32(g_tpm_rsp_buf + 6) != KTPM_RC_INITIALIZE)
+                ktpm_test_halt(0, "w26_su_state_reject");
+        }
         if (ktpm_startup_clear() != 0) ktpm_test_halt(0, "w26_startup");
         ktpm_sess_t hs, ps;
         if (ktpm_start_session(KTPM_SE_HMAC, &hs) != 0) ktpm_test_halt(0, "w26_hmac_sess");
@@ -1232,6 +1384,8 @@ void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn) {
         ktpm_wr16(gr_p, 16u);
         if (ktpm_cmd_hmac(&hs, KTPM_CC_GET_RANDOM, NULL, 0, NULL, 0, gr_p, 2, 0, NULL, NULL) != 0)
             ktpm_test_halt(0, "w26_getrand");
+        ktpm_zero(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf);
+        ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
         /* PolicyAuthValue + PolicyGetDigest */
         u8 *c = g_tpm_cmd_buf;
         ktpm_wr16(c, KTPM_ST_NO_SESSIONS); ktpm_wr32(c + 2, 14u);
@@ -1246,17 +1400,49 @@ void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn) {
         ktpm_flush_context(ps.handle);
         ktpm_flush_context(hs.handle);
         ktpm_test_halt(1, "neg10a_wire26");
-    } else if (test_mode == 203) { /* neg10a_pcr12: PCR 12 closed post-Stage-1 & TPM2_Unseal(SEED) rejected */
+    } else if (test_mode == 203) { /* neg10a_pcr12: PCR 12 closed, duplicate Startup rejected, & honest Unseal rejected */
         ktpm_sess_t hs;
         if (ktpm_start_session(KTPM_SE_HMAC, &hs) != 0) ktpm_test_halt(0, "pcr12_sess");
-        u8 p12_val[32];
-        if (ktpm_pcr_read(&hs, 12u, p12_val) != 0 || ktpm_is_all_zero(p12_val, 32)) {
+        u8 p12_before[32], p12_after[32];
+        if (ktpm_pcr_read(&hs, 12u, p12_before) != 0 || ktpm_is_all_zero(p12_before, 32)) {
             ktpm_flush_context(hs.handle);
             ktpm_test_halt(0, "pcr12_zero");
+        }
+        /* C1 / H-1: Duplicate TPM2_Startup(SU_CLEAR) MUST fail with VTPM_RC_INITIALIZE (0x100) and NOT wipe PCR 12! */
+        {
+            u8 *c = g_tpm_cmd_buf;
+            u32 rlen = 0;
+            ktpm_wr16(c, KTPM_ST_NO_SESSIONS);
+            ktpm_wr32(c + 2, 12u);
+            ktpm_wr32(c + 6, KTPM_CC_STARTUP);
+            ktpm_wr16(c + 10, KTPM_SU_CLEAR);
+            if (ktpm_transact(c, 12u, g_tpm_rsp_buf, &rlen) != 0 ||
+                ktpm_be32(g_tpm_rsp_buf + 6) != KTPM_RC_INITIALIZE) {
+                ktpm_flush_context(hs.handle);
+                ktpm_test_halt(0, "pcr12_dup_startup_clear");
+            }
+            ktpm_wr16(c, KTPM_ST_NO_SESSIONS);
+            ktpm_wr32(c + 2, 12u);
+            ktpm_wr32(c + 6, KTPM_CC_STARTUP);
+            ktpm_wr16(c + 10, KTPM_SU_STATE);
+            if (ktpm_transact(c, 12u, g_tpm_rsp_buf, &rlen) != 0 ||
+                ktpm_be32(g_tpm_rsp_buf + 6) != KTPM_RC_INITIALIZE) {
+                ktpm_flush_context(hs.handle);
+                ktpm_test_halt(0, "pcr12_dup_startup_state");
+            }
+        }
+        if (ktpm_pcr_read(&hs, 12u, p12_after) != 0 || ktpm_is_all_zero(p12_after, 32) ||
+            !ktpm_ct_eq(p12_before, p12_after, 32)) {
+            ktpm_flush_context(hs.handle);
+            ktpm_test_halt(0, "pcr12_wiped");
         }
         ktpm_flush_context(hs.handle);
         if (!g_tpm_pcr12_closed || ktpm_try_unseal_post_stage1() != AOS_EKEY_SEALED)
             ktpm_test_halt(0, "pcr12_unseal_not_rejected");
+        /* L-5: verify command/response buffers scrubbed after sensitive unseal probe. */
+        if (!ktpm_is_all_zero(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf) ||
+            !ktpm_is_all_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf))
+            ktpm_test_halt(0, "pcr12_buf_not_scrubbed");
         ktpm_test_halt(1, "neg10a_pcr12");
     } else if (test_mode == 204) { /* neg10a_pcr13: PCR 13 matches SHA256(0^32 || SHA256("AOSV21P13"||1||0||aosu1)) */
         ktpm_sess_t hs;
@@ -1304,6 +1490,24 @@ void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn) {
             ktpm_test_halt(0, "lattice_ctr_writable");
         }
         ktpm_flush_context(hs.handle);
+        /* Neon L2: EvictControl with mismatched pers_h != h[1] must fail VTPM_RC_HANDLE and keep SRK intact. */
+        u8 srk_pub[256], srk_name[34];
+        u32 srk_len = 0;
+        if (ktpm_start_session(KTPM_SE_HMAC, &hs) != 0) ktpm_test_halt(0, "lattice_sess3");
+        if (ktpm_read_public_obj(&hs, TPM_H_SRK, srk_pub, sizeof srk_pub, &srk_len, srk_name) != 0) {
+            ktpm_flush_context(hs.handle);
+            ktpm_test_halt(0, "lattice_srk_read");
+        }
+        if (ktpm_evict_control(&hs, TPM_H_SRK, srk_name, TPM_H_SEED) == 0 ||
+            g_tpm_last_rc != KTPM_RC_HANDLE) {
+            ktpm_flush_context(hs.handle);
+            ktpm_test_halt(0, "lattice_evict_mismatch");
+        }
+        if (ktpm_read_public_obj(&hs, TPM_H_SRK, srk_pub, sizeof srk_pub, &srk_len, srk_name) != 0) {
+            ktpm_flush_context(hs.handle);
+            ktpm_test_halt(0, "lattice_srk_evicted");
+        }
+        ktpm_flush_context(hs.handle);
         ktpm_test_halt(1, "neg10a_lattice");
     }
 }
@@ -1320,10 +1524,6 @@ void ktpm_sha256_pub(const void *data, u64 n, u8 out[32]) {
 void ktpm_hkdf_sha256_pub(const u8 *ikm, u64 ikm_len, const char *domain, u8 out[32]) {
     ktpm_hkdf_sha256(ikm, ikm_len, domain, out);
 }
-
-static u8 g_tpm_fresh_name[34];
-static ktpm_sess_t g_tpm_fresh_sess;
-static u64 g_tpm_fresh_seq = 0;
 
 static void ktpm_fresh_invalidate_sess(int after_timeout) {
     if (g_tpm_fresh_sess_open) {
@@ -1432,11 +1632,24 @@ i64 ktpm_ctr_svn_increment(void) {
     return rc;
 }
 
+static int ktpm_is_policy_fail_rc(u32 rc) {
+    return rc == KTPM_RC_VALUE || rc == KTPM_RC_PCR_CHANGED || rc == KTPM_RC_POLICY_FAIL;
+}
+
 i64 ktpm_try_unseal_post_stage1(void) {
-    /* First verify live vTPM rejects TPM2_Unseal under PolicyPCR(PCR12=0) after PCR 12 closure. */
+    /* Honest post-Stage-1 unseal probe (Opus M-1 / C1): run the full PolicyPCR(PCR12=0) ->
+     * PolicyCommandCode(TPM2_Unseal) -> TPM2_Unseal(TPM_H_SEED) sequence without masking success!
+     * Returns 0 if Unseal succeeded (sealing failed!), AOS_EKEY_SEALED strictly on real policy/PCR
+     * failure codes, and AOS_ETPM_FAULT on transport/other errors; always scrubs cmd/rsp buffers. */
     ktpm_sess_t ps;
-    i64 rc = ktpm_start_session(0x01u, &ps);
-    if (rc != 0) return AOS_EKEY_SEALED;
+    i64 rc = ktpm_start_session(KTPM_SE_POLICY, &ps);
+    if (rc != 0) {
+        ktpm_zero(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf);
+        ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
+        return AOS_ETPM_FAULT;
+    }
+    i64 ret = AOS_ETPM_FAULT;
+    int need_flush = 1;
     u8 pcr_zero[32], pcr_dig[32];
     ktpm_zero(pcr_zero, 32);
     ktpm_sha256(pcr_zero, 32, pcr_dig);
@@ -1448,18 +1661,61 @@ i64 ktpm_try_unseal_post_stage1(void) {
     ktpm_wr16(c + 14, 32u);
     ktpm_cpy(c + 16, pcr_dig, 32u);
     ktpm_wr32(c + 48, 1u);
-    ktpm_wr16(c + 52, 0x000Bu);
+    ktpm_wr16(c + 52, KTPM_ALG_SHA256);
     c[54] = 3u; c[55] = 0u; c[56] = 0x10u; c[57] = 0u;
     u32 rlen = 0;
     rc = ktpm_transact(c, 58u, g_tpm_rsp_buf, &rlen);
-    if (rc != 0 || ktpm_be32(g_tpm_rsp_buf + 6) != 0) {
-        ktpm_flush_context(ps.handle);
-        return AOS_EKEY_SEALED;
+    if (rc != 0) {
+        ret = AOS_ETPM_FAULT;
+        goto out;
     }
-    /* Issue TPM2_Unseal(TPM_H_SEED) with the policy session; must fail because PCR 12 is closed. */
-    u32 hlist[1] = { TPM_H_SEED };
-    rc = ktpm_cmd_hmac(&ps, KTPM_CC_UNSEAL, hlist, 1, NULL, 0, NULL, 0, 0, NULL, NULL);
-    ktpm_flush_context(ps.handle);
-    if (rc != 0 || g_tpm_pcr12_closed) return AOS_EKEY_SEALED;
-    return 0;
+    u32 tpm_rc = ktpm_be32(g_tpm_rsp_buf + 6);
+    if (tpm_rc != KTPM_RC_SUCCESS) {
+        ret = ktpm_is_policy_fail_rc(tpm_rc) ? AOS_EKEY_SEALED : AOS_ETPM_FAULT;
+        goto out;
+    }
+    /* Step 2: PolicyCommandCode(TPM2_Unseal). */
+    ktpm_wr16(c, KTPM_ST_NO_SESSIONS);
+    ktpm_wr32(c + 2, 18u);
+    ktpm_wr32(c + 6, KTPM_CC_POLICY_COMMANDCODE);
+    ktpm_wr32(c + 10, ps.handle);
+    ktpm_wr32(c + 14, KTPM_CC_UNSEAL);
+    rc = ktpm_transact(c, 18u, g_tpm_rsp_buf, &rlen);
+    if (rc != 0) {
+        ret = AOS_ETPM_FAULT;
+        goto out;
+    }
+    tpm_rc = ktpm_be32(g_tpm_rsp_buf + 6);
+    if (tpm_rc != KTPM_RC_SUCCESS) {
+        ret = ktpm_is_policy_fail_rc(tpm_rc) ? AOS_EKEY_SEALED : AOS_ETPM_FAULT;
+        goto out;
+    }
+    /* Step 3: TPM2_Unseal(TPM_H_SEED) with the policy session. */
+    u32 p = 10u;
+    ktpm_wr32(c + p, TPM_H_SEED); p += 4;
+    ktpm_wr32(c + p, 9u); p += 4;
+    ktpm_wr32(c + p, ps.handle); p += 4;
+    ktpm_wr16(c + p, 0u); p += 2;
+    c[p++] = 0u; /* flush on completion */
+    ktpm_wr16(c + p, 0u); p += 2;
+    ktpm_wr16(c, KTPM_ST_SESSIONS);
+    ktpm_wr32(c + 2, p);
+    ktpm_wr32(c + 6, KTPM_CC_UNSEAL);
+    rc = ktpm_transact(c, p, g_tpm_rsp_buf, &rlen);
+    if (rc != 0) {
+        ret = AOS_ETPM_FAULT;
+        goto out;
+    }
+    tpm_rc = ktpm_be32(g_tpm_rsp_buf + 6);
+    if (tpm_rc == KTPM_RC_SUCCESS) {
+        need_flush = 0;
+        ret = 0; /* Unseal succeeded: sealing failed! */
+    } else {
+        ret = ktpm_is_policy_fail_rc(tpm_rc) ? AOS_EKEY_SEALED : AOS_ETPM_FAULT;
+    }
+out:
+    if (need_flush) ktpm_flush_context(ps.handle);
+    ktpm_zero(g_tpm_cmd_buf, sizeof g_tpm_cmd_buf);
+    ktpm_zero(g_tpm_rsp_buf, sizeof g_tpm_rsp_buf);
+    return ret;
 }

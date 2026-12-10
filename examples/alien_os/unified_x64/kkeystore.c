@@ -15,11 +15,23 @@ u8 cap_pq_scratch[65536] __attribute__((aligned(4096)));
 /* --- Little-endian & constant-time helpers --- */
 static void ks_zero(void *p, u64 n) {
     volatile u8 *b = (volatile u8 *)p;
-    for (u64 i = 0; i < n; i++) b[i] = 0;
+    while (n > 0 && ((uintptr_t)b & 7u) != 0) {
+        *b++ = 0;
+        n--;
+    }
+    volatile u64 *w = (volatile u64 *)b;
+    while (n >= 8u) {
+        *w++ = 0ULL;
+        n -= 8u;
+    }
+    b = (volatile u8 *)w;
+    while (n > 0) {
+        *b++ = 0;
+        n--;
+    }
 }
 static void ks_cpy(void *dst, const void *src, u64 n) {
-    u8 *d = (u8 *)dst; const u8 *s = (const u8 *)src;
-    for (u64 i = 0; i < n; i++) d[i] = s[i];
+    if (n > 0) memcpy(dst, src, (size_t)n);
 }
 static int ks_ct_eq(const u8 *a, const u8 *b, u64 n) {
     u8 diff = 0;
@@ -31,25 +43,94 @@ static int ks_is_zero(const u8 *a, u64 n) {
     for (u64 i = 0; i < n; i++) acc |= a[i];
     return acc == 0;
 }
-static u16 ks_le16(const u8 *p) { return (u16)((u16)p[0] | ((u16)p[1] << 8)); }
-static u32 ks_le32(const u8 *p) {
-    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
-}
-static u64 ks_le64(const u8 *p) { return (u64)ks_le32(p) | ((u64)ks_le32(p + 4) << 32); }
-static void ks_wr_le16(u8 *p, u16 v) { p[0] = (u8)v; p[1] = (u8)(v >> 8); }
-static void ks_wr_le32(u8 *p, u32 v) {
-    p[0] = (u8)v; p[1] = (u8)(v >> 8); p[2] = (u8)(v >> 16); p[3] = (u8)(v >> 24);
-}
-static void ks_wr_le64(u8 *p, u64 v) { ks_wr_le32(p, (u32)v); ks_wr_le32(p + 4, (u32)(v >> 32)); }
+static inline u16 ks_le16(const u8 *p) { u16 v; __builtin_memcpy(&v, p, 2); return v; }
+static inline u32 ks_le32(const u8 *p) { u32 v; __builtin_memcpy(&v, p, 4); return v; }
+static inline u64 ks_le64(const u8 *p) { u64 v; __builtin_memcpy(&v, p, 8); return v; }
+static inline void ks_wr_le16(u8 *p, u16 v) { __builtin_memcpy(p, &v, 2); }
+static inline void ks_wr_le32(u8 *p, u32 v) { __builtin_memcpy(p, &v, 4); }
+static inline void ks_wr_le64(u8 *p, u64 v) { __builtin_memcpy(p, &v, 8); }
 
-/* --- Constant-Time 4-Block Bitsliced AES-256 (Boyar-Peralta S-box, zero tables, zero SSE/AVX) --- */
+/* --- Constant-Time 4-Block Bitsliced AES-256 (Boyar-Peralta S-box, SWAR ortho, zero tables/SSE/AVX) --- */
 static inline u64 rotr64(u64 x, unsigned n) { return (x >> n) | (x << (64u - n)); }
 
-static void aes_sbox_bs(u64 q[8]) {
-    /* Boyar-Peralta (2010/2012) minimal multiplicative-complexity constant-time AES S-box
-     * across 64 bytes (4 full AES blocks) in parallel. U0 = MSB (q[7]) .. U7 = LSB (q[0]). */
-    u64 U0 = q[7], U1 = q[6], U2 = q[5], U3 = q[4];
-    u64 U4 = q[3], U5 = q[2], U6 = q[1], U7 = q[0];
+#define KS_SWAPMOVE(a, b, mask, shift) do { \
+    u64 _t = (((a) >> (shift)) ^ (b)) & (mask); \
+    (a) ^= (_t << (shift)); \
+    (b) ^= _t; \
+} while (0)
+
+static inline void aes_ortho4(u64 q[8]) {
+    KS_SWAPMOVE(q[0], q[1], 0x5555555555555555ULL, 1);
+    KS_SWAPMOVE(q[2], q[3], 0x5555555555555555ULL, 1);
+    KS_SWAPMOVE(q[4], q[5], 0x5555555555555555ULL, 1);
+    KS_SWAPMOVE(q[6], q[7], 0x5555555555555555ULL, 1);
+    KS_SWAPMOVE(q[0], q[2], 0x3333333333333333ULL, 2);
+    KS_SWAPMOVE(q[1], q[3], 0x3333333333333333ULL, 2);
+    KS_SWAPMOVE(q[4], q[6], 0x3333333333333333ULL, 2);
+    KS_SWAPMOVE(q[5], q[7], 0x3333333333333333ULL, 2);
+    KS_SWAPMOVE(q[0], q[4], 0x0F0F0F0F0F0F0F0FULL, 4);
+    KS_SWAPMOVE(q[1], q[5], 0x0F0F0F0F0F0F0F0FULL, 4);
+    KS_SWAPMOVE(q[2], q[6], 0x0F0F0F0F0F0F0F0FULL, 4);
+    KS_SWAPMOVE(q[3], q[7], 0x0F0F0F0F0F0F0F0FULL, 4);
+}
+
+/* Pack 4 AES blocks into 8 row-major bit-planes: pos(row, col, blk) = 16*row + 4*col + blk. */
+static inline void aes_pack4(const u8 b0[16], const u8 b1[16], const u8 b2[16], const u8 b3[16], u64 q[8]) {
+    q[0] = ks_le64(b0);     q[1] = ks_le64(b1);     q[2] = ks_le64(b2);     q[3] = ks_le64(b3);
+    q[4] = ks_le64(b0 + 8); q[5] = ks_le64(b1 + 8); q[6] = ks_le64(b2 + 8); q[7] = ks_le64(b3 + 8);
+    aes_ortho4(q);
+    for (int b = 0; b < 8; b++) {
+        u64 x = q[b], t;
+        t = ((x >> 16) ^ x) & 0x00000000FFFF0000ULL; x ^= t ^ (t << 16);
+        t = ((x >> 8)  ^ x) & 0x0000FF000000FF00ULL; x ^= t ^ (t << 8);
+        t = ((x >> 4)  ^ x) & 0x00F000F000F000F0ULL; x ^= t ^ (t << 4);
+        q[b] = x;
+    }
+}
+
+static inline void aes_unpack4_planes(u64 q[8]) {
+    for (int b = 0; b < 8; b++) {
+        u64 x = q[b], t;
+        t = ((x >> 4)  ^ x) & 0x00F000F000F000F0ULL; x ^= t ^ (t << 4);
+        t = ((x >> 8)  ^ x) & 0x0000FF000000FF00ULL; x ^= t ^ (t << 8);
+        t = ((x >> 16) ^ x) & 0x00000000FFFF0000ULL; x ^= t ^ (t << 16);
+        q[b] = x;
+    }
+    aes_ortho4(q);
+}
+
+static inline void aes_unpack4(u64 q[8], u8 b0[16], u8 b1[16], u8 b2[16], u8 b3[16]) {
+    aes_unpack4_planes(q);
+    ks_wr_le64(b0, q[0]); ks_wr_le64(b0 + 8, q[4]);
+    ks_wr_le64(b1, q[1]); ks_wr_le64(b1 + 8, q[5]);
+    ks_wr_le64(b2, q[2]); ks_wr_le64(b2 + 8, q[6]);
+    ks_wr_le64(b3, q[3]); ks_wr_le64(b3 + 8, q[7]);
+}
+
+/* Pack 4 x 32-bit counters into column 0 (pos(row, 0, blk) = 16*row + blk) of 8 bit-planes. */
+static inline void aes_pack4_col0(u32 c0, u32 c1, u32 c2, u32 c3, u64 q[8]) {
+    u64 cs[4] = { c0, c1, c2, c3 };
+    u64 x[4];
+    for (int k = 0; k < 4; k++) {
+        u64 t = ((cs[k] & 0xFFFF0000ULL) << 16) | (cs[k] & 0x0000FFFFULL);
+        x[k] = ((t & 0x0000FF000000FF00ULL) << 8) | (t & 0x000000FF000000FFULL);
+    }
+    KS_SWAPMOVE(x[0], x[1], 0x5555555555555555ULL, 1);
+    KS_SWAPMOVE(x[2], x[3], 0x5555555555555555ULL, 1);
+    KS_SWAPMOVE(x[0], x[2], 0x3333333333333333ULL, 2);
+    KS_SWAPMOVE(x[1], x[3], 0x3333333333333333ULL, 2);
+    for (int b = 0; b < 4; b++) {
+        q[b]     = x[b] & 0x000F000F000F000FULL;
+        q[b + 4] = (x[b] >> 4) & 0x000F000F000F000FULL;
+    }
+}
+
+/* Boyar-Peralta (2010/2012) constant-time AES S-box across 64 bytes (4 AES blocks) in parallel,
+ * returning S(x) ^ 0x63 so the 4 affine NOT gates fold into precomputed round keys rk[1..14]. */
+static inline void aes_sbox_bs_no_aff(u64 *q0, u64 *q1, u64 *q2, u64 *q3,
+                                      u64 *q4, u64 *q5, u64 *q6, u64 *q7) {
+    u64 U0 = *q7, U1 = *q6, U2 = *q5, U3 = *q4;
+    u64 U4 = *q3, U5 = *q2, U6 = *q1, U7 = *q0;
     u64 y14 = U3 ^ U5, y13 = U0 ^ U6, y9 = U0 ^ U3, y8 = U0 ^ U5;
     u64 t0 = U1 ^ U2, y1 = t0 ^ U7, y4 = y1 ^ U3, y12 = y13 ^ y14;
     u64 y2 = y1 ^ U0, y5 = y1 ^ U6, y3 = y5 ^ y8, t1 = U4 ^ y12;
@@ -86,97 +167,123 @@ static void aes_sbox_bs(u64 q[8]) {
     u64 t52 = z7 ^ z8, t53 = z0 ^ z3, t54 = z6 ^ z7;
     u64 t55 = z16 ^ z17, t56 = z12 ^ t48, t57 = t50 ^ t53;
     u64 t58 = z4 ^ t46, t59 = z3 ^ t54, t60 = t46 ^ t57;
-    u64 t61 = z14 ^ t57, t62 = t52 ^ t58, t63 = t49 ^ t58;
+    u64 t61 = z14 ^ t57;
+    u64 t62 = t52 ^ t58, t63 = t49 ^ t58;
     u64 t64 = z4 ^ t59, t65 = t61 ^ t62, t66 = z1 ^ t63;
-    u64 s0 = t59 ^ t63;
-    u64 s6 = ~(t56 ^ t62);
-    u64 s7 = ~(t48 ^ t60);
-    u64 t67 = t64 ^ t65;
     u64 s3 = t53 ^ t66;
-    u64 s4 = t51 ^ t66;
-    u64 s5 = t47 ^ t65;
-    u64 s1 = ~(t64 ^ s3);
-    u64 s2 = ~(t55 ^ t67);
-
-    q[7] = s0; q[6] = s1; q[5] = s2; q[4] = s3;
-    q[3] = s4; q[2] = s5; q[1] = s6; q[0] = s7;
+    *q7 = t59 ^ t63;
+    *q6 = t64 ^ s3;
+    *q5 = t55 ^ (t64 ^ t65);
+    *q4 = s3;
+    *q3 = t51 ^ t66;
+    *q2 = t47 ^ t65;
+    *q1 = t56 ^ t62;
+    *q0 = t48 ^ t60;
 }
 
-static u8 aes_sbox_byte_ct(u8 x) {
-    u64 q[8];
-    for (int b = 0; b < 8; b++) q[b] = (u64)(-(i64)((x >> b) & 1u));
-    aes_sbox_bs(q);
-    u8 r = 0;
-    for (int b = 0; b < 8; b++) r |= (u8)((q[b] & 1ULL) << b);
-    return r;
-}
-
-/* Pack 4 AES blocks into 8 bit-planes: pos(row, col, blk) = 16*row + 4*col + blk. */
-static void aes_pack4(const u8 b0[16], const u8 b1[16], const u8 b2[16], const u8 b3[16], u64 q[8]) {
-    for (int b = 0; b < 8; b++) q[b] = 0ULL;
-    const u8 *src[4] = { b0, b1, b2, b3 };
-    for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 4; c++) {
-            int idx = c * 4 + r;
-            int base = r * 16 + c * 4;
-            u8 v0 = src[0][idx], v1 = src[1][idx], v2 = src[2][idx], v3 = src[3][idx];
-            for (int b = 0; b < 8; b++) {
-                u64 nib = (u64)(((v0 >> b) & 1u) | (((v1 >> b) & 1u) << 1) |
-                                (((v2 >> b) & 1u) << 2) | (((v3 >> b) & 1u) << 3));
-                q[b] |= nib << base;
-            }
-        }
-    }
-}
-
-static void aes_unpack4(const u64 q[8], u8 b0[16], u8 b1[16], u8 b2[16], u8 b3[16]) {
-    u8 *dst[4] = { b0, b1, b2, b3 };
-    for (int r = 0; r < 4; r++) {
-        for (int c = 0; c < 4; c++) {
-            int idx = c * 4 + r;
-            int base = r * 16 + c * 4;
-            u8 v0 = 0, v1 = 0, v2 = 0, v3 = 0;
-            for (int b = 0; b < 8; b++) {
-                u64 nib = (q[b] >> base) & 0xFULL;
-                v0 |= (u8)((nib & 1u) << b);
-                v1 |= (u8)(((nib >> 1) & 1u) << b);
-                v2 |= (u8)(((nib >> 2) & 1u) << b);
-                v3 |= (u8)(((nib >> 3) & 1u) << b);
-            }
-            dst[0][idx] = v0; dst[1][idx] = v1; dst[2][idx] = v2; dst[3][idx] = v3;
-        }
-    }
+/* 2-step butterfly ShiftRows on a row-major bit-plane (row r = bits 16r..16r+15 rotated right by 4r). */
+static inline u64 aes_shift_row_plane(u64 x) {
+    x = (x & 0x0000FFFF0000FFFFULL)
+      | ((x & 0xFFF00000FFF00000ULL) >> 4)
+      | ((x & 0x000F0000000F0000ULL) << 12);
+    u32 hi = __builtin_bswap32((u32)(x >> 32));
+    hi = (hi << 16) | (hi >> 16);
+    return (u64)(u32)x | ((u64)hi << 32);
 }
 
 typedef struct {
-    u64 rk[15][8]; /* Pre-bitsliced round keys broadcast across all 4 block lanes. */
+    u64 rk[15][8]; /* Pre-bitsliced round keys broadcast across all 4 block lanes, with 0x63 folded into rk[1..14]. */
 } aes256_bs_rk_t;
 
 static void aes256_expand_key_bs(const u8 key[32], aes256_bs_rk_t *out) {
     u8 rk[240];
+    u8 t[4] = {0, 0, 0, 0};
+    u64 qs[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    u8 sb[4] = {0, 0, 0, 0};
     ks_cpy(rk, key, 32);
     u8 rcon = 1u;
     for (u32 i = 32; i < 240; i += 4) {
-        u8 t[4];
         ks_cpy(t, rk + i - 4, 4);
-        if ((i & 31u) == 0u) {
-            u8 tmp = t[0];
-            t[0] = (u8)(aes_sbox_byte_ct(t[1]) ^ rcon);
-            t[1] = aes_sbox_byte_ct(t[2]);
-            t[2] = aes_sbox_byte_ct(t[3]);
-            t[3] = aes_sbox_byte_ct(tmp);
-            u8 hi = (u8)(-(rcon >> 7));
-            rcon = (u8)((rcon << 1) ^ (0x1Bu & hi));
-        } else if ((i & 31u) == 16u) {
-            for (int j = 0; j < 4; j++) t[j] = aes_sbox_byte_ct(t[j]);
+        if ((i & 31u) == 0u || (i & 31u) == 16u) {
+            u32 w = ks_le32(t);
+            u64 q0, q1, q2, q3, q4, q5, q6, q7;
+            for (int b = 0; b < 8; b++) {
+                qs[b] = (u64)(((w >> b) & 1u)
+                            | (((w >> (8 + b)) & 1u) << 1)
+                            | (((w >> (16 + b)) & 1u) << 2)
+                            | (((w >> (24 + b)) & 1u) << 3));
+            }
+            q0 = qs[0]; q1 = qs[1]; q2 = qs[2]; q3 = qs[3];
+            q4 = qs[4]; q5 = qs[5]; q6 = qs[6]; q7 = qs[7];
+            aes_sbox_bs_no_aff(&q0, &q1, &q2, &q3, &q4, &q5, &q6, &q7);
+            qs[0] = ~q0; qs[1] = ~q1; qs[2] = q2;  qs[3] = q3;
+            qs[4] = q4;  qs[5] = ~q5; qs[6] = ~q6; qs[7] = q7;
+            sb[0] = 0; sb[1] = 0; sb[2] = 0; sb[3] = 0;
+            for (int b = 0; b < 8; b++) {
+                u64 v = qs[b];
+                sb[0] |= (u8)((v & 1u) << b);
+                sb[1] |= (u8)(((v >> 1) & 1u) << b);
+                sb[2] |= (u8)(((v >> 2) & 1u) << b);
+                sb[3] |= (u8)(((v >> 3) & 1u) << b);
+            }
+            if ((i & 31u) == 0u) {
+                t[0] = (u8)(sb[1] ^ rcon);
+                t[1] = sb[2];
+                t[2] = sb[3];
+                t[3] = sb[0];
+                u8 hi = (u8)(-(rcon >> 7));
+                rcon = (u8)((rcon << 1) ^ (0x1Bu & hi));
+            } else {
+                t[0] = sb[0]; t[1] = sb[1]; t[2] = sb[2]; t[3] = sb[3];
+            }
         }
         for (int j = 0; j < 4; j++) rk[i + j] = (u8)(rk[i - 32 + j] ^ t[j]);
     }
     for (int r = 0; r < 15; r++) {
         const u8 *p = rk + r * 16;
         aes_pack4(p, p, p, p, out->rk[r]);
+        if (r >= 1) {
+            out->rk[r][0] ^= ~0ULL;
+            out->rk[r][1] ^= ~0ULL;
+            out->rk[r][5] ^= ~0ULL;
+            out->rk[r][6] ^= ~0ULL;
+        }
     }
+    ks_zero(t, sizeof t);
+    ks_zero(qs, sizeof qs);
+    ks_zero(sb, sizeof sb);
     ks_zero(rk, sizeof rk);
+}
+
+static inline void aes256_rounds_4blocks(const aes256_bs_rk_t *ks, u64 q[8]) {
+    u64 q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+    u64 q4 = q[4], q5 = q[5], q6 = q[6], q7 = q[7];
+    for (int r = 1; r <= 13; r++) {
+        aes_sbox_bs_no_aff(&q0, &q1, &q2, &q3, &q4, &q5, &q6, &q7);
+        q0 = aes_shift_row_plane(q0); q1 = aes_shift_row_plane(q1);
+        q2 = aes_shift_row_plane(q2); q3 = aes_shift_row_plane(q3);
+        q4 = aes_shift_row_plane(q4); q5 = aes_shift_row_plane(q5);
+        q6 = aes_shift_row_plane(q6); q7 = aes_shift_row_plane(q7);
+        u64 s0 = rotr64(q0, 16u), s1 = rotr64(q1, 16u), s2 = rotr64(q2, 16u), s3 = rotr64(q3, 16u);
+        u64 s4 = rotr64(q4, 16u), s5 = rotr64(q5, 16u), s6 = rotr64(q6, 16u), s7 = rotr64(q7, 16u);
+        u64 d0 = q0 ^ s0, d1 = q1 ^ s1, d2 = q2 ^ s2, d3 = q3 ^ s3;
+        u64 d4 = q4 ^ s4, d5 = q5 ^ s5, d6 = q6 ^ s6, d7 = q7 ^ s7;
+        const u64 *kr = ks->rk[r];
+        q0 = (d7      ^ s0 ^ rotr64(d0, 32u)) ^ kr[0];
+        q1 = (d0 ^ d7 ^ s1 ^ rotr64(d1, 32u)) ^ kr[1];
+        q2 = (d1      ^ s2 ^ rotr64(d2, 32u)) ^ kr[2];
+        q3 = (d2 ^ d7 ^ s3 ^ rotr64(d3, 32u)) ^ kr[3];
+        q4 = (d3 ^ d7 ^ s4 ^ rotr64(d4, 32u)) ^ kr[4];
+        q5 = (d4      ^ s5 ^ rotr64(d5, 32u)) ^ kr[5];
+        q6 = (d5      ^ s6 ^ rotr64(d6, 32u)) ^ kr[6];
+        q7 = (d6      ^ s7 ^ rotr64(d7, 32u)) ^ kr[7];
+    }
+    aes_sbox_bs_no_aff(&q0, &q1, &q2, &q3, &q4, &q5, &q6, &q7);
+    const u64 *kr = ks->rk[14];
+    q[0] = aes_shift_row_plane(q0) ^ kr[0]; q[1] = aes_shift_row_plane(q1) ^ kr[1];
+    q[2] = aes_shift_row_plane(q2) ^ kr[2]; q[3] = aes_shift_row_plane(q3) ^ kr[3];
+    q[4] = aes_shift_row_plane(q4) ^ kr[4]; q[5] = aes_shift_row_plane(q5) ^ kr[5];
+    q[6] = aes_shift_row_plane(q6) ^ kr[6]; q[7] = aes_shift_row_plane(q7) ^ kr[7];
 }
 
 static void aes256_encrypt_4blocks_bs(const aes256_bs_rk_t *ks,
@@ -187,37 +294,9 @@ static void aes256_encrypt_4blocks_bs(const aes256_bs_rk_t *ks,
     u64 q[8];
     aes_pack4(in0, in1, in2, in3, q);
     for (int b = 0; b < 8; b++) q[b] ^= ks->rk[0][b];
-    for (int r = 1; r <= 14; r++) {
-        aes_sbox_bs(q);
-        /* ShiftRows across all 4 blocks simultaneously */
-        for (int b = 0; b < 8; b++) {
-            u64 x = q[b];
-            u64 r0 = x & 0x000000000000FFFFULL;
-            u64 r1 = ((x & 0x00000000FFF00000ULL) >> 4)  | ((x & 0x00000000000F0000ULL) << 12);
-            u64 r2 = ((x & 0x0000FF0000000000ULL) >> 8)  | ((x & 0x000000FF00000000ULL) << 8);
-            u64 r3 = ((x & 0xF000000000000000ULL) >> 12) | ((x & 0x0FFF000000000000ULL) << 4);
-            q[b] = r0 | r1 | r2 | r3;
-        }
-        /* MixColumns (rounds 1..13) across all 16 columns simultaneously */
-        if (r < 14) {
-            u64 s1[8], d[8];
-            for (int b = 0; b < 8; b++) {
-                s1[b] = rotr64(q[b], 16u);
-                d[b] = q[b] ^ s1[b];
-            }
-            u64 d7 = d[7];
-            q[0] = d7        ^ s1[0] ^ rotr64(d[0], 32u);
-            q[1] = d[0] ^ d7 ^ s1[1] ^ rotr64(d[1], 32u);
-            q[2] = d[1]      ^ s1[2] ^ rotr64(d[2], 32u);
-            q[3] = d[2] ^ d7 ^ s1[3] ^ rotr64(d[3], 32u);
-            q[4] = d[3] ^ d7 ^ s1[4] ^ rotr64(d[4], 32u);
-            q[5] = d[4]      ^ s1[5] ^ rotr64(d[5], 32u);
-            q[6] = d[5]      ^ s1[6] ^ rotr64(d[6], 32u);
-            q[7] = d[6]      ^ s1[7] ^ rotr64(d[7], 32u);
-        }
-        for (int b = 0; b < 8; b++) q[b] ^= ks->rk[r][b];
-    }
+    aes256_rounds_4blocks(ks, q);
     aes_unpack4(q, out0, out1, out2, out3);
+    ks_zero(q, sizeof q);
 }
 
 static void aes256_encrypt_block_bs(const aes256_bs_rk_t *ks, const u8 in[16], u8 out[16]) {
@@ -226,59 +305,97 @@ static void aes256_encrypt_block_bs(const aes256_bs_rk_t *ks, const u8 in[16], u
     ks_zero(dummy, sizeof dummy);
 }
 
-/* --- Constant-Time Karatsuba clmul32 POLYVAL (RFC 8452 Section 3, zero tables/SSE/AVX) --- */
-static inline u64 clmul32_ct(u32 a, u32 b) {
-    u64 x0 = (u64)(a & 0x11111111u), x1 = (u64)(a & 0x22222222u);
-    u64 x2 = (u64)(a & 0x44444444u), x3 = (u64)(a & 0x88888888u);
-    u64 y0 = (u64)(b & 0x11111111u), y1 = (u64)(b & 0x22222222u);
-    u64 y2 = (u64)(b & 0x44444444u), y3 = (u64)(b & 0x88888888u);
-    u64 z0 = (x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1);
-    u64 z1 = (x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2);
-    u64 z2 = (x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3);
-    u64 z3 = (x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0);
-    return (z0 & 0x1111111111111111ULL) | (z1 & 0x2222222222222222ULL) |
-           (z2 & 0x4444444444444444ULL) | (z3 & 0x8888888888888888ULL);
+/* --- Constant-Time 5-Bit Spaced mulq Karatsuba 4-Block Aggregated POLYVAL (RFC 8452, zero tables/SSE/AVX) --- */
+typedef unsigned __int128 ks_u128;
+#define PV_M5   0x1084210842108421ULL
+#define PV_M5_1 (PV_M5 << 1)
+#define PV_M5_2 (PV_M5 << 2)
+#define PV_M5_3 (PV_M5 << 3)
+#define PV_M5_4 (PV_M5 << 4)
+
+typedef struct { u64 y[5]; } pv5_limb_t;
+typedef struct { pv5_limb_t yl, yh, ym; } pv5_key_t;
+
+static inline void pv5_prep_limb(u64 y, pv5_limb_t *p) {
+    p->y[0] = y & PV_M5;
+    p->y[1] = y & PV_M5_1;
+    p->y[2] = y & PV_M5_2;
+    p->y[3] = y & PV_M5_3;
+    p->y[4] = y & PV_M5_4;
 }
 
-static inline void clmul64_ct(u64 a, u64 b, u64 *lo_out, u64 *hi_out) {
-    u32 al = (u32)a, ah = (u32)(a >> 32);
-    u32 bl = (u32)b, bh = (u32)(b >> 32);
-    u64 p0 = clmul32_ct(al, bl);
-    u64 p2 = clmul32_ct(ah, bh);
-    u64 p1 = clmul32_ct(al ^ ah, bl ^ bh) ^ p0 ^ p2;
-    *lo_out = p0 ^ (p1 << 32);
-    *hi_out = p2 ^ (p1 >> 32);
+static inline void pv5_prep_key(u64 yl, u64 yh, pv5_key_t *k) {
+    pv5_prep_limb(yl, &k->yl);
+    pv5_prep_limb(yh, &k->yh);
+    pv5_prep_limb(yl ^ yh, &k->ym);
 }
 
-static void polyval_mul_block(u64 *sl, u64 *sh, u64 yl, u64 yh) {
-    /* Exact X * Y * x^-128 mod (x^128 + x^127 + x^126 + x^121 + 1) via Karatsuba + 2-step Montgomery. */
-    u64 xl = *sl, xh = *sh;
+static inline void clmul64_5bit_ct(u64 a, const pv5_limb_t *b, u64 *lo_out, u64 *hi_out) {
+    u64 a0 = a & PV_M5, a1 = a & PV_M5_1, a2 = a & PV_M5_2, a3 = a & PV_M5_3, a4 = a & PV_M5_4;
+    ks_u128 z0 = ((ks_u128)a0 * b->y[0]) ^ ((ks_u128)a1 * b->y[4]) ^ ((ks_u128)a2 * b->y[3]) ^
+                 ((ks_u128)a3 * b->y[2]) ^ ((ks_u128)a4 * b->y[1]);
+    ks_u128 z1 = ((ks_u128)a0 * b->y[1]) ^ ((ks_u128)a1 * b->y[0]) ^ ((ks_u128)a2 * b->y[4]) ^
+                 ((ks_u128)a3 * b->y[3]) ^ ((ks_u128)a4 * b->y[2]);
+    ks_u128 z2 = ((ks_u128)a0 * b->y[2]) ^ ((ks_u128)a1 * b->y[1]) ^ ((ks_u128)a2 * b->y[0]) ^
+                 ((ks_u128)a3 * b->y[4]) ^ ((ks_u128)a4 * b->y[3]);
+    ks_u128 z3 = ((ks_u128)a0 * b->y[3]) ^ ((ks_u128)a1 * b->y[2]) ^ ((ks_u128)a2 * b->y[1]) ^
+                 ((ks_u128)a3 * b->y[0]) ^ ((ks_u128)a4 * b->y[4]);
+    ks_u128 z4 = ((ks_u128)a0 * b->y[4]) ^ ((ks_u128)a1 * b->y[3]) ^ ((ks_u128)a2 * b->y[2]) ^
+                 ((ks_u128)a3 * b->y[1]) ^ ((ks_u128)a4 * b->y[0]);
+    *lo_out = ((u64)z0 & PV_M5) | ((u64)z1 & PV_M5_1) | ((u64)z2 & PV_M5_2) |
+              ((u64)z3 & PV_M5_3) | ((u64)z4 & PV_M5_4);
+    *hi_out = ((u64)(z0 >> 64) & PV_M5_1) | ((u64)(z1 >> 64) & PV_M5_2) | ((u64)(z2 >> 64) & PV_M5_3) |
+              ((u64)(z3 >> 64) & PV_M5_4) | ((u64)(z4 >> 64) & PV_M5);
+}
+
+static inline void pv5_mul_acc(u64 xl, u64 xh, const pv5_key_t *k,
+                               u64 *c0, u64 *c1, u64 *c2, u64 *c3) {
     u64 lo0, lo1, hi0, hi1, mid0, mid1;
-    clmul64_ct(xl, yl, &lo0, &lo1);
-    clmul64_ct(xh, yh, &hi0, &hi1);
-    clmul64_ct(xl ^ xh, yl ^ yh, &mid0, &mid1);
+    clmul64_5bit_ct(xl, &k->yl, &lo0, &lo1);
+    clmul64_5bit_ct(xh, &k->yh, &hi0, &hi1);
+    clmul64_5bit_ct(xl ^ xh, &k->ym, &mid0, &mid1);
     mid0 ^= lo0 ^ hi0;
     mid1 ^= lo1 ^ hi1;
-    u64 c0 = lo0;
-    u64 c1 = lo1 ^ mid0;
-    u64 c2 = hi0 ^ mid1;
-    u64 c3 = hi1;
-    /* Montgomery step 1 (cancel c0) */
+    *c0 ^= lo0;
+    *c1 ^= lo1 ^ mid0;
+    *c2 ^= hi0 ^ mid1;
+    *c3 ^= hi1;
+}
+
+static inline void pv5_reduce(u64 c0, u64 c1, u64 c2, u64 c3, u64 *sl, u64 *sh) {
+    /* Exact 2-step Montgomery reduction mod (x^128 + x^127 + x^126 + x^121 + 1). */
     c1 ^= (c0 << 63) ^ (c0 << 62) ^ (c0 << 57);
     c2 ^= c0 ^ (c0 >> 1) ^ (c0 >> 2) ^ (c0 >> 7);
-    /* Montgomery step 2 (cancel c1) */
     c2 ^= (c1 << 63) ^ (c1 << 62) ^ (c1 << 57);
     c3 ^= c1 ^ (c1 >> 1) ^ (c1 >> 2) ^ (c1 >> 7);
     *sl = c2;
     *sh = c3;
 }
 
-static void polyval_update(u64 *sl, u64 *sh, u64 yl, u64 yh, const u8 *data, u64 len) {
+static inline void polyval_mul_pre(u64 *sl, u64 *sh, const pv5_key_t *k) {
+    u64 c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    pv5_mul_acc(*sl, *sh, k, &c0, &c1, &c2, &c3);
+    pv5_reduce(c0, c1, c2, c3, sl, sh);
+}
+
+static void polyval_update_pre(u64 *sl, u64 *sh, const pv5_key_t hk[4], int has_h4,
+                               const u8 *data, u64 len) {
     u64 off = 0;
+    if (has_h4) {
+        while (off + 64ULL <= len) {
+            u64 c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+            pv5_mul_acc(*sl ^ ks_le64(data + off),      *sh ^ ks_le64(data + off + 8),  &hk[3], &c0, &c1, &c2, &c3);
+            pv5_mul_acc(ks_le64(data + off + 16),       ks_le64(data + off + 24),       &hk[2], &c0, &c1, &c2, &c3);
+            pv5_mul_acc(ks_le64(data + off + 32),       ks_le64(data + off + 40),       &hk[1], &c0, &c1, &c2, &c3);
+            pv5_mul_acc(ks_le64(data + off + 48),       ks_le64(data + off + 56),       &hk[0], &c0, &c1, &c2, &c3);
+            pv5_reduce(c0, c1, c2, c3, sl, sh);
+            off += 64ULL;
+        }
+    }
     while (off + 16ULL <= len) {
         *sl ^= ks_le64(data + off);
         *sh ^= ks_le64(data + off + 8);
-        polyval_mul_block(sl, sh, yl, yh);
+        polyval_mul_pre(sl, sh, &hk[0]);
         off += 16ULL;
     }
     if (off < len) {
@@ -287,7 +404,8 @@ static void polyval_update(u64 *sl, u64 *sh, u64 yl, u64 yh, const u8 *data, u64
         ks_cpy(blk, data + off, len - off);
         *sl ^= ks_le64(blk);
         *sh ^= ks_le64(blk + 8);
-        polyval_mul_block(sl, sh, yl, yh);
+        polyval_mul_pre(sl, sh, &hk[0]);
+        ks_zero(blk, 16);
     }
 }
 
@@ -315,45 +433,75 @@ static void aes256_gcm_siv_derive_keys(const u8 key[32], const u8 nonce[12],
 
 static void aes256_gcm_siv_ctr(const aes256_bs_rk_t *enc_rk, const u8 tag[16],
                                const u8 *in, u8 *out, u64 len) {
-    u8 ctr[4][16], ks_blk[4][16];
-    for (int k = 0; k < 4; k++) {
-        ks_cpy(ctr[k], tag, 16);
-        ctr[k][15] |= 0x80u;
-    }
-    u32 c = ks_le32(ctr[0]);
+    u8 base[16];
+    ks_cpy(base, tag, 16);
+    base[15] |= 0x80u;
+    u32 c = ks_le32(base);
+    ks_wr_le32(base, 0u);
+    u64 base_q[8], cq[8], q[8];
+    aes_pack4(base, base, base, base, base_q);
+    for (int b = 0; b < 8; b++) base_q[b] ^= enc_rk->rk[0][b];
+
     u64 off = 0;
     while (off + 64ULL <= len) {
-        ks_wr_le32(ctr[0], c);
-        ks_wr_le32(ctr[1], c + 1u);
-        ks_wr_le32(ctr[2], c + 2u);
-        ks_wr_le32(ctr[3], c + 3u);
-        aes256_encrypt_4blocks_bs(enc_rk, ctr[0], ctr[1], ctr[2], ctr[3],
-                                  ks_blk[0], ks_blk[1], ks_blk[2], ks_blk[3]);
-        for (int k = 0; k < 4; k++) {
-            const u8 *ip = in + off + (u64)k * 16ULL;
-            u8 *op = out + off + (u64)k * 16ULL;
-            ks_wr_le64(op, ks_le64(ip) ^ ks_le64(ks_blk[k]));
-            ks_wr_le64(op + 8, ks_le64(ip + 8) ^ ks_le64(ks_blk[k] + 8));
-        }
+        aes_pack4_col0(c, c + 1u, c + 2u, c + 3u, cq);
+        for (int b = 0; b < 8; b++) q[b] = base_q[b] ^ cq[b];
+        aes256_rounds_4blocks(enc_rk, q);
+        aes_unpack4_planes(q);
+        ks_wr_le64(out + off +  0, ks_le64(in + off +  0) ^ q[0]);
+        ks_wr_le64(out + off +  8, ks_le64(in + off +  8) ^ q[4]);
+        ks_wr_le64(out + off + 16, ks_le64(in + off + 16) ^ q[1]);
+        ks_wr_le64(out + off + 24, ks_le64(in + off + 24) ^ q[5]);
+        ks_wr_le64(out + off + 32, ks_le64(in + off + 32) ^ q[2]);
+        ks_wr_le64(out + off + 40, ks_le64(in + off + 40) ^ q[6]);
+        ks_wr_le64(out + off + 48, ks_le64(in + off + 48) ^ q[3]);
+        ks_wr_le64(out + off + 56, ks_le64(in + off + 56) ^ q[7]);
         c += 4u;
         off += 64ULL;
     }
     if (off < len) {
-        ks_wr_le32(ctr[0], c);
-        ks_wr_le32(ctr[1], c + 1u);
-        ks_wr_le32(ctr[2], c + 2u);
-        ks_wr_le32(ctr[3], c + 3u);
-        aes256_encrypt_4blocks_bs(enc_rk, ctr[0], ctr[1], ctr[2], ctr[3],
-                                  ks_blk[0], ks_blk[1], ks_blk[2], ks_blk[3]);
+        u8 ks_blk[4][16];
+        aes_pack4_col0(c, c + 1u, c + 2u, c + 3u, cq);
+        for (int b = 0; b < 8; b++) q[b] = base_q[b] ^ cq[b];
+        aes256_rounds_4blocks(enc_rk, q);
+        aes_unpack4(q, ks_blk[0], ks_blk[1], ks_blk[2], ks_blk[3]);
         for (int k = 0; k < 4 && off < len; k++) {
             u64 rem = len - off;
             u64 take = rem < 16ULL ? rem : 16ULL;
             for (u64 i = 0; i < take; i++) out[off + i] = (u8)(in[off + i] ^ ks_blk[k][i]);
             off += take;
         }
+        ks_zero(ks_blk, sizeof ks_blk);
     }
-    ks_zero(ctr, sizeof ctr);
-    ks_zero(ks_blk, sizeof ks_blk);
+    ks_zero(base, sizeof base);
+    ks_zero(base_q, sizeof base_q);
+    ks_zero(cq, sizeof cq);
+    ks_zero(q, sizeof q);
+}
+
+static void polyval_eval_tag(const u8 auth_key[16], const u8 nonce[12],
+                             const u8 *aad, u64 aad_len, const u8 *msg, u64 msg_len,
+                             u8 s_out[16]) {
+    pv5_key_t hk[4];
+    u64 yl = ks_le64(auth_key), yh = ks_le64(auth_key + 8);
+    pv5_prep_key(yl, yh, &hk[0]);
+    int has_h4 = (aad_len >= 64ULL || msg_len >= 64ULL);
+    if (has_h4) {
+        u64 h2l = yl, h2h = yh; polyval_mul_pre(&h2l, &h2h, &hk[0]); pv5_prep_key(h2l, h2h, &hk[1]);
+        u64 h3l = h2l, h3h = h2h; polyval_mul_pre(&h3l, &h3h, &hk[0]); pv5_prep_key(h3l, h3h, &hk[2]);
+        u64 h4l = h3l, h4h = h3h; polyval_mul_pre(&h4l, &h4h, &hk[0]); pv5_prep_key(h4l, h4h, &hk[3]);
+    }
+    u64 sl = 0ULL, sh = 0ULL;
+    polyval_update_pre(&sl, &sh, hk, has_h4, aad, aad_len);
+    polyval_update_pre(&sl, &sh, hk, has_h4, msg, msg_len);
+    sl ^= aad_len * 8ULL;
+    sh ^= msg_len * 8ULL;
+    polyval_mul_pre(&sl, &sh, &hk[0]);
+    ks_wr_le64(s_out, sl);
+    ks_wr_le64(s_out + 8, sh);
+    for (int i = 0; i < 12; i++) s_out[i] ^= nonce[i];
+    s_out[15] &= 0x7Fu;
+    ks_zero(hk, sizeof hk);
 }
 
 int cap_aes256_gcm_siv_seal(const u8 key[32], const u8 nonce[12],
@@ -366,17 +514,7 @@ int cap_aes256_gcm_siv_seal(const u8 key[32], const u8 nonce[12],
     aes256_bs_rk_t enc_rk;
     aes256_gcm_siv_derive_keys(key, nonce, auth_key, enc_key);
     aes256_expand_key_bs(enc_key, &enc_rk);
-    u64 sl = 0ULL, sh = 0ULL;
-    u64 yl = ks_le64(auth_key), yh = ks_le64(auth_key + 8);
-    polyval_update(&sl, &sh, yl, yh, aad, aad_len);
-    polyval_update(&sl, &sh, yl, yh, pt, pt_len);
-    sl ^= aad_len * 8ULL;
-    sh ^= pt_len * 8ULL;
-    polyval_mul_block(&sl, &sh, yl, yh);
-    ks_wr_le64(s, sl);
-    ks_wr_le64(s + 8, sh);
-    for (int i = 0; i < 12; i++) s[i] ^= nonce[i];
-    s[15] &= 0x7Fu;
+    polyval_eval_tag(auth_key, nonce, aad, aad_len, pt, pt_len, s);
     aes256_encrypt_block_bs(&enc_rk, s, tag_out);
     aes256_gcm_siv_ctr(&enc_rk, tag_out, pt, ct_out, pt_len);
     ks_zero(s, sizeof s);
@@ -397,17 +535,7 @@ int cap_aes256_gcm_siv_open(const u8 key[32], const u8 nonce[12],
     aes256_gcm_siv_derive_keys(key, nonce, auth_key, enc_key);
     aes256_expand_key_bs(enc_key, &enc_rk);
     aes256_gcm_siv_ctr(&enc_rk, tag, ct, pt_out, ct_len);
-    u64 sl = 0ULL, sh = 0ULL;
-    u64 yl = ks_le64(auth_key), yh = ks_le64(auth_key + 8);
-    polyval_update(&sl, &sh, yl, yh, aad, aad_len);
-    polyval_update(&sl, &sh, yl, yh, pt_out, ct_len);
-    sl ^= aad_len * 8ULL;
-    sh ^= ct_len * 8ULL;
-    polyval_mul_block(&sl, &sh, yl, yh);
-    ks_wr_le64(s, sl);
-    ks_wr_le64(s + 8, sh);
-    for (int i = 0; i < 12; i++) s[i] ^= nonce[i];
-    s[15] &= 0x7Fu;
+    polyval_eval_tag(auth_key, nonce, aad, aad_len, pt_out, ct_len, s);
     aes256_encrypt_block_bs(&enc_rk, s, exp_tag);
     int ok = ks_ct_eq(exp_tag, tag, 16);
     if (!ok) ks_zero(pt_out, ct_len);
@@ -625,8 +753,12 @@ static i64 aosk_seal_sector(const u8 key[32], const u8 store_uuid[16],
         payload_len > 4032u)
         return AOS_EAOSK_STALE;
     u8 pt_pad[4032];
-    ks_zero(pt_pad, 4032);
-    ks_cpy(pt_pad, pt, payload_len);
+    const u8 *src_pt = pt;
+    if (payload_len < 4032u) {
+        ks_cpy(pt_pad, pt, payload_len);
+        ks_zero(pt_pad + payload_len, 4032u - payload_len);
+        src_pt = pt_pad;
+    }
     u8 nonce[12], aad[58], tag[16];
     aosk_build_nonce(fresh_gen, block_seq, write_ctr, nonce);
     u64 aad_len = aosk_build_aad(store_uuid, fresh_gen, block_gen, block_seq, write_ctr,
@@ -641,15 +773,15 @@ static i64 aosk_seal_sector(const u8 key[32], const u8 store_uuid[16],
     ks_wr_le32(out4096 + 0x24, write_ctr);
     ks_cpy(out4096 + 0x28, "AAD1", 4);
     ks_wr_le32(out4096 + 0x2C, 0u);
-    if (cap_aes256_gcm_siv_seal(key, nonce, aad, aad_len, pt_pad, 4032u, out4096 + 0x40, tag) != 0) {
-        ks_zero(pt_pad, sizeof pt_pad);
+    int seal_rc = cap_aes256_gcm_siv_seal(key, nonce, aad, aad_len, src_pt, 4032u, out4096 + 0x40, tag);
+    if (payload_len < 4032u) ks_zero(pt_pad, payload_len);
+    if (seal_rc != 0) {
         ks_zero(nonce, sizeof nonce);
         ks_zero(aad, sizeof aad);
         ks_zero(tag, sizeof tag);
         return AOS_EAOSK_STALE;
     }
     ks_cpy(out4096 + 0x30, tag, 16);
-    ks_zero(pt_pad, sizeof pt_pad);
     ks_zero(nonce, sizeof nonce);
     ks_zero(aad, sizeof aad);
     ks_zero(tag, sizeof tag);
@@ -1297,7 +1429,22 @@ void kkeystore_on_dom_cut1(u32 dom, u64 dying_gen) {
 }
 
 static int kkeystore_finish_files_cut2_locked(u64 dying_gen) {
-    if (g_aosk_tx_token != 0 && g_aosk_owner_dom == 3u && g_aosk_owner_gen == dying_gen) {
+    /* Freeze Region-3 writes and verify g_r3_inflight_writes == 0 BEFORE aborting the pending AOSK
+     * transaction or clearing g_r3_bitmap_ready, returning 0 immediately so BSP yields to sti;hlt
+     * for VirtIO-Blk IRQs without blocking in TPM CRB I/O while a DMA write is still in flight. */
+    {
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        g_r3_write_frozen = 1;
+        int infl = (g_r3_inflight_writes != 0);
+        spin_unlock_irqrestore(&frame_lock, rf);
+        if (infl) return 0;
+    }
+    if (g_aosk_tx_token != 0 && g_aosk_owner_dom == 3u && g_aosk_owner_gen <= dying_gen) {
+#ifdef CAPSTONE_W1_TESTS
+        /* Opus M-3 invariant: current CPU MUST NEVER hold lifecycle_lock across TPM CRB I/O! */
+        if (__atomic_load_n(&g_lifecycle_lock_owner, __ATOMIC_ACQUIRE) == (int)cpu_id())
+            panic("M-3: lifecycle_lock held across TPM CRB abort");
+#endif
         /* L3: never hold IRQs off on BSP across TPM CRB waits during reaper! */
         u64 rf_irq;
         __asm__ volatile("pushfq; pop %0" : "=r"(rf_irq));
@@ -1308,8 +1455,6 @@ static int kkeystore_finish_files_cut2_locked(u64 dying_gen) {
         if (!(rf_irq & 0x200ull)) __asm__ volatile("cli" ::: "memory");
         __atomic_store_n(&percpu[c0].timer_on, prev_tmr, __ATOMIC_RELEASE);
     }
-    /* Freeze Region-3 writes and verify g_r3_inflight_writes == 0 before clearing g_r3_bitmap_ready.
-     * Return 0 immediately when writes are still in flight so BSP yields to sti;hlt for VirtIO-Blk IRQs! */
     u64 rf = spin_lock_irqsave(&frame_lock);
     g_r3_write_frozen = 1;
     int drained = (g_r3_inflight_writes == 0);
@@ -1333,24 +1478,33 @@ int kkeystore_on_dom_cut2(u32 dom, u64 dying_gen) {
     }
     spin_unlock_irqrestore(&permit_lock, prf);
     if (dom == 3u) {
-        if (!ks_mutex_trylock()) {
-            g_aosk_reap_pending_gen = dying_gen;
-            return 0;
+        /* Opus M-3: never perform TPM CRB I/O under lifecycle_lock; record pending reap gen
+         * monotonically and let kkeystore_reap_step() complete outside lifecycle_lock! */
+        u64 cur = __atomic_load_n(&g_aosk_reap_pending_gen, __ATOMIC_ACQUIRE);
+        while (dying_gen > cur &&
+               !__atomic_compare_exchange_n(&g_aosk_reap_pending_gen, &cur, dying_gen, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         }
-        int done = kkeystore_finish_files_cut2_locked(dying_gen);
-        if (!done) g_aosk_reap_pending_gen = dying_gen;
-        ks_mutex_unlock();
-        return done;
+        return 0;
     }
     return 1;
 }
 
 int kkeystore_reap_step(void) {
-    u64 pend = g_aosk_reap_pending_gen;
+    u64 pend = __atomic_load_n(&g_aosk_reap_pending_gen, __ATOMIC_ACQUIRE);
     if (pend == 0ULL) return 0;
     if (!ks_mutex_trylock()) return 1;
+    pend = __atomic_load_n(&g_aosk_reap_pending_gen, __ATOMIC_ACQUIRE);
+    if (pend == 0ULL) {
+        ks_mutex_unlock();
+        return 0;
+    }
     int done = kkeystore_finish_files_cut2_locked(pend);
-    if (done) g_aosk_reap_pending_gen = 0ULL;
+    if (done) {
+        u64 cur = pend;
+        (void)__atomic_compare_exchange_n(&g_aosk_reap_pending_gen, &cur, 0ULL, 0,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
     ks_mutex_unlock();
     return done ? 2 : 1;
 }
@@ -1586,6 +1740,27 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             ks_mutex_unlock();
             return AOS_EPERM;
         }
+        u64 delta = g_aosu1_svn - g_tpm_effective_svn;
+        if (delta == 0ULL) {
+            /* L2: no advance happened; return success without transitioning HEALTH_LIVE -> HEALTH_COMMITTED. */
+            ks_wr_le64(g_ks_rsp_buf, g_tpm_effective_svn);
+            if (!ks_copy_out(caller_slot, caller_dom, caller_gen, buf_va, g_ks_rsp_buf, 8)) {
+                ks_zero(g_ks_req_buf, 8); ks_zero(g_ks_rsp_buf, 8);
+                ks_mutex_unlock(); return AOS_EFAULT;
+            }
+            ks_zero(g_ks_req_buf, 8);
+            ks_zero(g_ks_rsp_buf, 8);
+            if (rdx_out) *rdx_out = BOOT_OK;
+            ks_mutex_unlock();
+            return 0;
+        }
+        /* Neon H4: enforce kernel critical-service health gate (HEALTH_LIVE -> HEALTH_ADVANCING
+         * + all_crit_ready + g_health_dirty == 0) BEFORE burning any oneshot cap or TPM increment! */
+        if (!cap_health_begin_advance()) {
+            ks_zero(g_ks_req_buf, 8);
+            ks_mutex_unlock();
+            return AOS_EPERM;
+        }
         int burned_oneshot = 0;
         if (cap_snap.flags & KS_CAP_FLAG_ONESHOT) {
             u64 prf = spin_lock_irqsave(&permit_lock);
@@ -1593,10 +1768,10 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             spin_unlock_irqrestore(&permit_lock, prf);
             burned_oneshot = 1;
         }
-        u64 delta = g_aosu1_svn - g_tpm_effective_svn;
         for (u64 i = 0; i < delta; i++) {
             if (ktpm_ctr_svn_increment() != 0) {
                 g_tpm_frozen = 1;
+                cap_health_finish_advance(0);
                 if (rdx_out) *rdx_out = BOOT_ERR_INDET;
                 ks_zero(g_ks_req_buf, 8);
                 ks_mutex_unlock();
@@ -1604,6 +1779,7 @@ i64 kkeystore_syscall(unsigned caller_slot, u32 caller_dom, u64 caller_gen,
             }
             g_tpm_effective_svn++;
         }
+        cap_health_finish_advance(1);
         ks_wr_le64(g_ks_rsp_buf, g_tpm_effective_svn);
         if (!ks_copy_out(caller_slot, caller_dom, caller_gen, buf_va, g_ks_rsp_buf, 8)) {
             ks_zero(g_ks_req_buf, 8); ks_zero(g_ks_rsp_buf, 8);
@@ -2933,8 +3109,8 @@ void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn) {
             ks_test_halt(0, "neg10b_r239_aba_revoke_stale");
         if (kkeystore_syscall(ST_ND, 3u, 1ULL, files_cap2, KS_OP_AOSK_ATTACH_READ, 0, 0, (u64)rec, 56, &rdx) != 0)
             ks_test_halt(0, "neg10b_r239_new_cap_alive");
-        /* Simulate files Cut-2 respawn: clears g_r3_bitmap_ready so RECONCILE succeeds. */
-        if (kkeystore_on_dom_cut2(3u, 1ULL) != 1 || g_r3_bitmap_ready != 0)
+        /* Simulate files Cut-2 respawn: defers to kkeystore_reap_step() (M-3) and clears g_r3_bitmap_ready. */
+        if (kkeystore_on_dom_cut2(3u, 1ULL) != 0 || kkeystore_reap_step() != 2 || g_r3_bitmap_ready != 0)
             ks_test_halt(0, "neg10b_cut2_clear");
         ks_test_halt(1, "neg10b_all");
     }
@@ -3001,6 +3177,35 @@ void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn) {
         u8 adv[8]; ks_wr_le64(adv, rel_svn + 5ULL);
         if (kkeystore_syscall(ST_ND, 2u, 1ULL, root_cap, KS_OP_COUNTER_ADVANCE, 0, 0, (u64)adv, 8, &rdx) != AOS_EPERM)
             ks_test_halt(0, "neg12_svn_mismatch");
+        /* Neon H4: degraded health (HEALTH_NOT_READY / HEALTH_INVALIDATED) MUST reject KS_OP_COUNTER_ADVANCE
+         * BEFORE burning a oneshot cap or advancing TPM_H_CTR_SVN! */
+        {
+            u8 os_mint[32];
+            ks_zero(os_mint, 32);
+            ks_wr_le32(os_mint + 0, 2u);
+            ks_wr_le32(os_mint + 4, (1u << KS_OP_COUNTER_READ) | (1u << KS_OP_COUNTER_ADVANCE));
+            ks_wr_le32(os_mint + 8, KS_CAP_FLAG_ONESHOT);
+            if (kkeystore_syscall(ST_ND, 2u, 1ULL, root_cap, KS_OP_CAP_MINT, 0, 0, (u64)os_mint, 32, &rdx) != 0)
+                ks_test_halt(0, "neg12_h4_mint_oneshot");
+            u64 os_cap = ks_le64(os_mint);
+            u64 svn_before = g_tpm_effective_svn;
+            u32 prev_h = cap_test_set_health_state(HEALTH_NOT_READY);
+            ks_wr_le64(adv, rel_svn);
+            if (kkeystore_syscall(ST_ND, 2u, 1ULL, os_cap, KS_OP_COUNTER_ADVANCE, 0, 0, (u64)adv, 8, &rdx) != AOS_EPERM ||
+                g_tpm_effective_svn != svn_before)
+                ks_test_halt(0, "neg12_h4_not_ready");
+            /* Oneshot cap MUST still be live (not burned) when health gate rejected advance! */
+            u8 rd8[8]; ks_zero(rd8, 8);
+            if (kkeystore_syscall(ST_ND, 2u, 1ULL, os_cap, KS_OP_COUNTER_READ, 0, 0, (u64)rd8, 8, &rdx) != 0 ||
+                ks_le64(rd8) != svn_before)
+                ks_test_halt(0, "neg12_h4_oneshot_burned");
+            (void)cap_test_set_health_state(HEALTH_INVALIDATED);
+            ks_wr_le64(adv, rel_svn);
+            if (kkeystore_syscall(ST_ND, 2u, 1ULL, os_cap, KS_OP_COUNTER_ADVANCE, 0, 0, (u64)adv, 8, &rdx) != AOS_EPERM ||
+                g_tpm_effective_svn != svn_before)
+                ks_test_halt(0, "neg12_h4_invalidated");
+            (void)cap_test_set_health_state(prev_h);
+        }
         ks_test_halt(1, "neg12_all");
     }
 
@@ -3362,5 +3567,20 @@ u64 kkeystore_test_mint_files_cap(u64 fgen) {
     }
     spin_unlock_irqrestore(&permit_lock, prf);
     return cap;
+}
+
+u64 kkeystore_test_reap_pending(void) {
+    return __atomic_load_n(&g_aosk_reap_pending_gen, __ATOMIC_ACQUIRE);
+}
+
+u64 kkeystore_test_tx_token(void) {
+    return g_aosk_tx_token;
+}
+
+int kkeystore_test_bitmap_ready(void) {
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    int r = g_r3_bitmap_ready;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return r;
 }
 #endif
