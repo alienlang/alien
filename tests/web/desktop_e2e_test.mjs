@@ -41,6 +41,13 @@ import {
   validateBrowserUrl,
   bootVerifiedDesktop,
   isLoopbackHostname,
+  ATTACK_SCENARIOS,
+  runAttackScenario,
+  runAllAttackScenarios,
+  V16_LAB_URL,
+  V16_PRESETS,
+  validateV16LabUrl,
+  AlienBrowserV16Bridge,
 } from '../../examples/alien_os/desktop/web/desktop_host.mjs';
 import {
   validateWorkerWasmSchema,
@@ -2589,9 +2596,11 @@ async function testWave3ModularAppsUxAndPages() {
   assert.equal(manifest.aosd1_sha256, EXPECTED_AOSD1);
   assert.ok(manifest.kernel && manifest.workers && manifest.worker_sha256 && manifest.worklet_sha256);
   const caps = {
-    'desktop_host.mjs': 960,
+    'desktop_host.mjs': 1050,
     'desktop_wm_input.mjs': 520,
     'desktop_media_bridge.mjs': 520,
+    'desktop_attack_lab.mjs': 350,
+    'desktop_browser_v16_bridge.mjs': 350,
     'desktop_worker.mjs': 1500,
     'desktop_worklet.mjs': 1500,
   };
@@ -3120,6 +3129,110 @@ async function testWave3ModularAppsUxAndPages() {
   console.log('[PASS] Group 11: Wave 3 modular ES split/pins, AlienFiles CRUD+OpenPic, AlienPic gallery/snap/export, AlienBrowser pages/history/TabPolicy, WM Maximize/Snap+SUB sync, Telemetry HUD & publish_pages.aln (+ tamper/symlink/URL detection) OK');
 }
 
+// Group 12: Live Interactive Security Attack Lab (5 real-kernel attacks + strip parity) &
+// Strictly Lazy-Loaded AlienBrowser V16 HTML5/CSS/AML Wasm32 Engine (0 cold fetch + SHA-256 + RGBA render).
+async function testWave4AttackLabAndLazyBrowserV16() {
+  const manifest = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'desktop_manifest.json'), 'utf8'));
+  assert.ok(manifest.kernel && manifest.kernel.gzip_bytes <= 295 * 1024,
+    `alien_os_desktop.wasm gzip must stay <= 295 KiB (got ${manifest.kernel?.gzip_bytes})`);
+  assert.ok(manifest.browser_v16 && manifest.browser_v16.file === 'alien_browser_v16.wasm',
+    'desktop_manifest.json must pin browser_v16');
+  assert.ok(manifest.browser_v16.gzip_bytes <= 550 * 1024,
+    `alien_browser_v16.wasm gzip must stay <= 550 KiB (got ${manifest.browser_v16.gzip_bytes})`);
+
+  for (const fname of ['desktop_attack_lab.mjs', 'desktop_browser_v16_bridge.mjs']) {
+    const src = fs.readFileSync(path.join(DIST_DIR, fname), 'utf8');
+    assert.ok(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), `forbidden HTML sink in ${fname}`);
+    assert.ok(!/\beval\s*\(|\bnew\s+Function\b/.test(src), `forbidden dynamic code sink in ${fname}`);
+    assert.equal(sha256Hex(Buffer.from(src, 'utf8')), manifest.assets_sha256[fname], `assets_sha256 mismatch for ${fname}`);
+  }
+
+  // 12a. Cold-boot zero-fetch invariant: bootVerifiedDesktop MUST NOT fetch alien_browser_v16.wasm!
+  const fetchedUrls = [];
+  const localFetch = async (url) => {
+    fetchedUrls.push(String(url));
+    const rel = String(url).replace(/^\.\//, '');
+    const buf = fs.readFileSync(path.join(DIST_DIR, rel));
+    return {
+      ok: true,
+      json: async () => JSON.parse(buf.toString('utf8')),
+      arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    };
+  };
+  const booted = await bootVerifiedDesktop({ fetchFn: localFetch, w: 1280, h: 800, nowMs: 1000 });
+  assert.equal(fetchedUrls.some((u) => u.includes('alien_browser_v16.wasm')), false,
+    'Cold boot MUST NOT fetch alien_browser_v16.wasm');
+  assert.equal(booted.shim.browserV16.getState().loaded, false);
+  assert.equal(booted.shim.browserV16.getState().fetchCount, 0);
+
+  // 12b. Live Interactive Security Attack Lab: all 5 attacks against the REAL Wasm32 kernel!
+  const shim = booted.shim;
+  assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+  assert.equal(shim.launchApp('alien-pic').ok, true);
+  assert.equal(shim.launchApp('alien-browser').ok, true);
+  assert.equal(shim.launchApp('sec-inspector').ok, true);
+
+  assert.equal(ATTACK_SCENARIOS.length, 5);
+  const report = runAllAttackScenarios(shim);
+  assert.equal(report.total, 5);
+  assert.equal(report.blockedCount, 5, `expected 5/5 blocked, got ${JSON.stringify(report.results)}`);
+  assert.equal(report.allBlocked, true);
+  assert.equal(report.stripOk, true);
+
+  const byId = Object.fromEntries(report.results.map((r) => [r.id, r]));
+  assert.equal(byId['spoof-tcb-strip'].strip_digest_parity, true);
+  assert.equal(byId['spoof-tcb-strip'].kernel_replies.forged.code, 'ERR_PERM');
+  assert.equal(byId['rogue-camera-snap'].cam_off, true);
+  assert.ok(byId['cross-domain-exfil'].provenance_rows > 0);
+  assert.equal(byId['receipt-replay'].blocked, true);
+  assert.equal(byId['hostile-nav'].url_preserved, true);
+  assert.equal(byId['hostile-nav'].kernel_replies.js.code, 'ERR_POLICY');
+  assert.equal(byId['hostile-nav'].kernel_replies.net.status, 'ERR_PERM');
+
+  // Verify single-scenario runner also works cleanly.
+  const single = runAttackScenario(shim, 'spoof-tcb-strip');
+  assert.equal(single.blocked, true);
+  assert.equal(single.strip_ok, true);
+
+  // 12c. Lazy-Loaded AlienBrowser V16 Engine: TabPolicy, tamper rejection, and real RGBA render!
+  assert.equal(validateV16LabUrl(V16_LAB_URL).ok, true);
+  assert.equal(validateV16LabUrl('javascript:alert(1)').ok, false);
+  assert.equal(validateV16LabUrl('file:///etc/passwd').ok, false);
+
+  const tamperedBridge = new AlienBrowserV16Bridge({ manifest });
+  const tamperRes = await tamperedBridge.loadEngine({
+    manifest,
+    fetchFn: async () => {
+      const orig = Buffer.from(fs.readFileSync(path.join(DIST_DIR, 'alien_browser_v16.wasm')));
+      orig[orig.length - 1] ^= 0xff;
+      return { ok: true, arrayBuffer: async () => orig.buffer.slice(orig.byteOffset, orig.byteOffset + orig.byteLength) };
+    },
+  });
+  assert.equal(tamperRes.ok, false, 'tampered alien_browser_v16.wasm MUST fail closed');
+  assert.match(tamperRes.error, /SHA-256 mismatch/);
+  assert.equal(tamperedBridge.getState().loaded, false);
+
+  const v16Load = await shim.browserV16.loadEngine({ manifest, fetchFn: localFetch });
+  assert.equal(v16Load.ok, true, `V16 load failed: ${v16Load.error}`);
+  assert.equal(v16Load.cid, manifest.browser_v16.cid);
+  assert.equal(shim.browserV16.getState().fetchCount, 1);
+
+  for (const preset of V16_PRESETS) {
+    const rr = shim.browserV16.renderPreset(preset.id, 320, 200, null);
+    assert.equal(rr.ok, true, `V16 preset ${preset.id} failed: ${rr.error}`);
+    assert.equal(rr.rgbaLen, 320 * 200 * 4);
+    assert.equal(rr.audit.ok, true);
+    assert.equal(rr.patch.ok, true);
+    // Verify real non-uniform rendered pixels (not blank/all-zero).
+    let nonZero = 0;
+    for (let i = 0; i < rr.rgba.length; i += 64) { if (rr.rgba[i] !== 0) nonZero++; }
+    assert.ok(nonZero > 100, `V16 preset ${preset.id} produced blank RGBA output`);
+  }
+
+  shim.destroy();
+  console.log('[PASS] Group 12: Wave 4 Live Attack Lab (5/5 real-kernel denials + TCB strip parity) & Lazy AlienBrowser V16 Wasm32 Engine (0 cold fetch + SHA-256 tamper reject + 3 RGBA presets) OK');
+}
+
 async function main() {
   await testBootUnlockAndSecurityGates();
   await testServiceCallsAndNegatives();
@@ -3132,10 +3245,11 @@ async function main() {
   await testResizeKeyboardAndPngSnapshot();
   await testWave2AuditRegressions();
   await testWave3ModularAppsUxAndPages();
+  await testWave4AttackLabAndLazyBrowserV16();
   const browserRan = await testRealBrowserGate();
   console.log(browserRan
-    ? '[PASS] desktop_e2e_test: ALL 11 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit, Wave 2 & Wave 3) + REAL-BROWSER Chromium gate OK'
-    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 11 Node v24 E2E groups OK; real-browser gate skipped');
+    ? '[PASS] desktop_e2e_test: ALL 12 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit, Wave 2, Wave 3 & Wave 4 Attack Lab + V16) + REAL-BROWSER Chromium gate OK'
+    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 12 Node v24 E2E groups OK; real-browser gate skipped');
 }
 
 main().catch((err) => {
