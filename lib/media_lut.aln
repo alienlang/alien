@@ -3,6 +3,7 @@
 
 (module media_lut
   (export Lut3D lut3d-p lut-size lut-entries
+          lut-working-bytes lut-fusion-extra-bytes lut-fusion-work
           lut-identity lut-g5-reference-33 lut-from-entries lut-parse-cube
           lut-build-axis-tab lut-build-axis3-tab lut-can-compose-1d? lut-compose-1d
           lut-apply-buf-with-axis! lut-apply-buf! lut-apply-frame)
@@ -151,6 +152,33 @@
 
   ;; Returns LUT Q8 i32-vec entries (length 3*N^3).
   (def lut-entries ((lut Lut3D)) -> i32-vec (lut3d-entries lut))
+
+  ;; Returns total working-memory bytes for lut (raw Q8 grid + packed 3D or 1D/2D channel tables + 768-entry axis table).
+  (def lut-working-bytes ((lut Lut3D)) -> i64
+    (let* ((n (lut3d-size lut))
+           (b-raw (mf/cap-align (fx* 12 (fx* n (fx* n n)))))
+           (b-pk (mf/cap-align (fx* 8 (i64-vec-len (lut3d-packed lut)))))
+           (b-tabs (mf/sat-bytes-add (mf/cap-align (u8-vec-len (lut3d-tab-r lut)))
+                     (mf/sat-bytes-add (mf/cap-align (u8-vec-len (lut3d-tab-g lut)))
+                                       (mf/cap-align (u8-vec-len (lut3d-tab-b lut))))))
+           (b-axis (mf/cap-align 3072)))
+      (mf/sat-bytes-add b-raw (mf/sat-bytes-add b-pk (mf/sat-bytes-add b-tabs b-axis)))))
+
+  ;; Returns extra working-memory bytes allocated when composing a 1D LUT into lut's 1D/2D channel tables.
+  (def lut-fusion-extra-bytes ((lut Lut3D)) -> i64
+    (if (not (lut-can-compose-1d? lut))
+      0
+      (mf/sat-bytes-add (mf/cap-align (u8-vec-len (lut3d-tab-r lut)))
+        (mf/sat-bytes-add (mf/cap-align (u8-vec-len (lut3d-tab-g lut)))
+                          (mf/cap-align (u8-vec-len (lut3d-tab-b lut)))))))
+
+  ;; Returns work units for remapping lut's 1D/2D channel tables during 1D LUT fusion.
+  (def lut-fusion-work ((lut Lut3D)) -> i64
+    (if (not (lut-can-compose-1d? lut))
+      0
+      (mf/sat-work-add (u8-vec-len (lut3d-tab-r lut))
+        (mf/sat-work-add (u8-vec-len (lut3d-tab-g lut))
+                         (u8-vec-len (lut3d-tab-b lut))))))
 
   ;; Clamps Q8 LUT value to [0, 65280].
   (def- clamp-q8 ((x i64)) -> i64
@@ -778,10 +806,8 @@
             ((fx< nbytes 0) (res/Err "media: LUT output exceeds frame limits"))
             ((fx> nbytes 268435456) (res/Err "media: LUT output exceeds 256 MiB single-vector limit"))
             (t
-             (let* ((n (lut3d-size lut))
-                    (lut-bytes (mf/cap-align (fx* 12 (fx* n (fx* n n)))))
-                    (b-axis (mf/cap-align 1024))
-                    (wb (mf/sat-bytes-add (mf/sat-bytes-add lut-bytes b-axis)
+             (let* ((lut-bytes (lut-working-bytes lut))
+                    (wb (mf/sat-bytes-add lut-bytes
                           (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes))))
                     (wk (mf/sat-work-add 272 (mf/sat-work-mul 32 (mf/sat-work-mul w h)))))
                (cond

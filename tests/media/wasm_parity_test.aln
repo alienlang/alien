@@ -370,7 +370,7 @@
                "(_ (if (fx< wb 30000000) (error \"soak-too-small\") 0)) "
                "(step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) (error e)) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 256)))))))) "
                "(cat (str wb) \":\" (step (step (step \"soak40m\"))))))))")
-          "3f0321221cace91787a1b09887f3550d7bbb9015be4560b50d5e9dae84a965e4")))
+          "560297030b6a3eba5a72e3e571a3be2a8909e1b759d70cae490e9d9ea534a28a")))
 
 ;; All 19 promoted Wasm32 parity probes.
 (def- promoted-probes () -> (list (list str)) !fs-ro

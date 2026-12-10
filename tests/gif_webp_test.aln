@@ -1309,8 +1309,46 @@
          (check-w4b-pred-one w 2)
          (check-w4b-pred-widths (fx+ w 1)))))
 
+;; Fills a 64x64 literal token stream with 4 distinct quadrant colors so Meta-Huffman streaming opens 4 clusters.
+(def- fill-meta-quad-toks! ((ta !i32-vec) (i i64) (n i64)) -> i32-vec
+  (if (fx>= i n)
+    ta
+    (let* ((x (fxand i 63))
+           (y (fxshr i 6))
+           (q (fxor (if (fx>= x 32) 1 0) (if (fx>= y 32) 2 0)))
+           (px (cond
+                 ((fx= q 0) (wp/pack-argb 127 10 20 30))
+                 ((fx= q 1) (wp/pack-argb 127 200 40 50))
+                 ((fx= q 2) (wp/pack-argb 127 30 210 60))
+                 (t (wp/pack-argb 127 40 50 220)))))
+      (fill-meta-quad-toks! (i32-vec-set ta i px) (fx+ i 1) n))))
+
+;; Verifies consolidate-clusters! debits rem and fails closed when streaming leaves tiny remaining budget,
+;; and sim-cc-loop! debits full match pixel span on a 4096x1 flat image.
+(def- check-w4b-budget-regressions () -> bool
+  (let* ((lut (weh/log2-mant-lut))
+         (ta (fill-meta-quad-toks! (i32-vec-make 4096 0) 0 4096))
+         (tb (i32-vec-make 4096 0))
+         ;; Streaming 64x64 (tw=2, th=2, 4 distinct tiles): 2*2688 + 4096 + (1+1+2+3)*1344 = 18880.
+         ;; Tight budget 19380 leaves 500 after streaming -> consolidate-clusters! must fail closed (< 1344).
+         (mr-tight (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 19380))
+         (mr-full (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 10000000))
+         ;; 4096x1 flat image (n=4096, 1 literal + 1 match of len=4095) with preset=1, palette=nil:
+         ;; budget 24500 passes preflight (1+5*4096=20481) and LZ77, then exhausts during sim-cc-loop! match span!
+         (flat-im (ok (img/image-make 4096 1 4 8 (u8-vec-make 16384 77))))
+         (flat-opts (webp/webp-encode-opts 1 nil t 0 24500))
+         (flat-lim (c/codec-limits 16384 16384 16777216 67108864 67108864 2048 524288))
+         (flat-res (webp/webp-lossless-encode-with-opts flat-im flat-opts flat-lim)))
+    (and (fx= (weh/metares-k mr-tight) -1)
+         (fx<= (weh/metares-rem mr-tight) 0)
+         (fx>= (weh/metares-k mr-full) 1)
+         (fx< (weh/metares-rem mr-full) (fx- 10000000 18880))
+         (match flat-res
+           ((res/Err e) (equal e "webp: encode work budget exceeded"))
+           ((res/Ok _) nil)))))
+
 ;; Runs all W4B-D targeted regressions: 4x match copy (dist 1..5 x len 1..17 x cache), cache-hit 2-token tile boundary
-;; (kind 0/1/2) + bit-30 tag clearing, and predictor width sweep 1..17.
+;; (kind 0/1/2) + bit-30 tag clearing, predictor width sweep 1..17, and consolidation/sim-cc budget regressions.
 (def- vp8l-w4b-d-regressions () -> str
   (cond
     ((not (check-w4b-match-all 1)) "match-all")
@@ -1318,6 +1356,7 @@
     ((not (check-w4b-cache-tile-tag 1)) "cache-tile-1")
     ((not (check-w4b-cache-tile-tag 2)) "cache-tile-2")
     ((not (check-w4b-pred-widths 1)) "pred-widths")
+    ((not (check-w4b-budget-regressions)) "budget-regressions")
     (t "OK")))
 
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
