@@ -1184,7 +1184,27 @@
                                   (res/ok-p r-cm)
                                   (fx= (paint/os-paint-pixel-rgba (paint/uisealedframe-fb (res/ok-val r-cm)) 90 110)
                                        (paint/os-paint-rgba 255 0 255)))))
-                      "paint: 256x256 dirty tiles, overflow-safe fill/dirty/blit/clip/stroke/text, invalid-FB & narrow-strip guards" ok)))
+                      "paint: 256x256 dirty tiles, overflow-safe fill/dirty/blit/clip/stroke/text, invalid-FB & narrow-strip guards" ok))
+             ;; Audit L2: native unit test for Obsidian Bioluminescence wallpaper motif (bg=118692607) across
+             ;; normal 512x200, bh==sh (512x40) zero-workspace boundary, and secure-mode dimming + strip immunity.
+             (ok (chk (let* ((sc-w (disp/make-uiscene 512 200 40 nil (map) (map)))
+                             (rw (paint/os-paint-compose-and-seal d00 sc-w meta st-n "12:00"
+                                                                  (paint/os-paint-overlay-none) 118692607 10 1))
+                             (rws (paint/os-paint-compose-and-seal d00 sc-w meta st-s "12:00"
+                                                                   (paint/os-paint-overlay-none) 118692607 11 1))
+                             (sc-z (disp/make-uiscene 512 40 40 nil (map) (map)))
+                             (rwz (paint/os-paint-compose-and-seal d00 sc-z meta st-n "12:00"
+                                                                   (paint/os-paint-overlay-none) 118692607 12 1)))
+                        (and (res/ok-p rw) (res/ok-p rws) (res/ok-p rwz)
+                             (paint/uisealedframe-strip-verified (res/ok-val rw))
+                             (paint/uisealedframe-strip-verified (res/ok-val rws))
+                             (paint/uisealedframe-strip-verified (res/ok-val rwz))
+                             ;; Center emblem core dot at (256, 120) renders #1c5d6b (475884543) in normal mode
+                             ;; and dims below normal luminance in secure mode while strip stays 100% immune.
+                             (fx= (paint/os-paint-pixel-rgba (paint/uisealedframe-fb (res/ok-val rw)) 256 120) 475884543)
+                             (not (fx= (paint/os-paint-pixel-rgba (paint/uisealedframe-fb (res/ok-val rws)) 256 120) 475884543))
+                             (fx= (paint/os-paint-pixel-rgba (paint/uisealedframe-fb (res/ok-val rw)) 20 12) 4294967295)))
+                      "paint: Obsidian Bioluminescence wallpaper motif, bh==sh boundary, secure dimming & strip immunity" ok)))
         (and ok (test-disp-paint-font-parity))))))
 
 ;; Reconstruct an 8-bit glyph row mask from framebuffer pixels at (gx, gy + r), returning -1 on unexpected RGBA.

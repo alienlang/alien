@@ -175,6 +175,44 @@
                                 "style-src 'self'"))
     (reject-needles csp (list "*" "unsafe-inline" "'unsafe-eval'" "http:" "https:" "ws:" "wss:") "index.html CSP")))
 
+;; Return index of first byte > 32 (non-ASCII-whitespace) at or after i, or n.
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx> (byte s i) 32)) i (skip-ws s (fx+ i 1) n)))
+
+;; True when ASCII byte b is a lowercase letter 'a'..'z'.
+(def- lower-alpha-p ((b i64)) -> bool
+  (and (fx>= b 97) (fx<= b 122)))
+
+;; Scan forward past lowercase ASCII letters starting at i.
+(def- skip-lower-alpha ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (lower-alpha-p (byte s i))) (skip-lower-alpha s (fx+ i 1) n) i))
+
+;; True when lowercased SVG text contains any inline event-handler attribute matching [\s/]on[a-z]+\s*=.
+(def- svg-has-on-attr-loop ((lo str) (i i64) (n i64)) -> bool
+  (let ((p (string-find lo "on" i)))
+    (if (fx< p 0)
+      nil
+      (let* ((prev-ok (and (fx> p 0) (or (fx<= (byte lo (fx- p 1)) 32) (fx= (byte lo (fx- p 1)) 47))))
+             (after-nm (skip-lower-alpha lo (fx+ p 2) n))
+             (after-ws (skip-ws lo after-nm n)))
+        (if (and prev-ok (fx> after-nm (fx+ p 2)) (fx< after-ws n) (fx= (byte lo after-ws) 61))
+          t
+          (svg-has-on-attr-loop lo (fx+ p 2) n))))))
+
+;; Validate a bundled static .svg asset: strip only xmlns="http://www.w3.org/2000/svg", verify zero external
+;; URLs, and fail closed on scripts, event handlers, entities, external href/url references, or active elements.
+(def- check-svg-asset ((fname str) (raw str)) -> bool
+  (let* ((lo (ascii-lower raw))
+         (scrubbed (s/replace-all lo "xmlns=\"http://www.w3.org/2000/svg\"" "")))
+    (check-zero-external-urls fname scrubbed)
+    (need (not (svg-has-on-attr-loop scrubbed 0 (len scrubbed)))
+          (cat "forbidden inline event handler attribute in " fname))
+    (reject-needles scrubbed
+      (list "<script" "<foreignobject" "javascript:" "<!entity" "<!doctype"
+            "href=" "xlink:href" "<iframe" "<object" "<embed" "@import"
+            "<animate" "<set" "<use" "url(http" "url(//" "url(data:" "url(\"http" "url('http")
+      fname)))
+
 ;; Reject external URLs, protocol-relative URLs, CDNs, and string-split URL smuggling across all text assets.
 (def- check-zero-external-urls ((fname str) (raw str)) -> bool
   (let ((lo (ascii-lower raw)))
@@ -243,6 +281,7 @@
            (fpath (assert-regular-confined dir-real fname))
            (raw (read-file fpath))
            (_u (if (text-asset-p fname) (check-zero-external-urls fname raw) t))
+           (_svg (if (s/ends-with fname ".svg") (check-svg-asset fname raw) t))
            (_w (if (s/ends-with fname ".wasm") (check-wasm-binary fname raw) t))
            (dg (s/bytes-to-hex (sha256 raw)))
            (entry (map "sha256" dg "bytes" (len raw))))
@@ -319,6 +358,7 @@
            (_dg (need (equal actual-sha want-sha)
                       (cat "SHA-256 mismatch for " fname " (expected " want-sha ", got " actual-sha ")")))
            (_u (if (text-asset-p fname) (check-zero-external-urls fname raw) t))
+           (_svg (if (s/ends-with fname ".svg") (check-svg-asset fname raw) t))
            (_w (if (s/ends-with fname ".wasm") (check-wasm-binary fname raw) t)))
       (verify-pinned-files dir-real (cdr names) files (fx+ cnt 1)))))
 
