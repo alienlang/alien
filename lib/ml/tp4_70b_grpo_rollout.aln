@@ -229,6 +229,9 @@
   ;; Allocates a zero-copy CUDA-Graphed TP4 rollout engine directly over resident model md.
   (def grpo70-rollout-new! ((ss (list rt/RtSession)) (md any) (p-batch i64) (g-size i64) (max-seq i64))
     -> any (!io !net !try)
+    (if (or (fx< p-batch 1) (fx< g-size 1) (fx< max-seq 1))
+      (error "grpo70-rollout-new!: p-batch, g-size, and max-seq must be >= 1")
+      nil)
     (let* ((c (get md 'cfg)) (d (get c 'dim)) (hd (get c 'head-dim)) (half (fx/ hd 2))
            (hkv (fx/ (get c 'n-kv) 4)) (nl (get c 'n-layers)) (vl (fx/ (get c 'vocab) 4))
            (b-gen (fx* p-batch g-size))

@@ -506,19 +506,24 @@
                        "act_dt" (str (quantdlrmcfg-act-dt c)))))
           (rm/st-encode e2 meta)))))
 
-  ;; Parses a strict unsigned decimal integer string in [1, 2^31-1], returning (ok . n) or (err . msg).
+  ;; Parses digits of a canonical unsigned decimal integer string in [1, 2^31-1].
+  (def- parse-pos-digits ((raw str) (i i64) (n i64) (acc i64)) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok acc)
+      (let ((ch (byte raw i)))
+        (if (or (fx< ch 48) (fx> ch 57))
+          (cons 'err (cat "invalid integer digit in " raw))
+          (let ((d (fx- ch 48)))
+            (if (fx> acc (fx/ (fx- 2147483647 d) 10))
+              (cons 'err (cat "integer overflow in " raw))
+              (parse-pos-digits raw (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+  ;; Parses a strict canonical unsigned decimal integer string in [1, 2^31-1], returning (ok . n) or (err . msg).
   (def- parse-pos-i64 ((raw str) (i i64) (n i64) (acc i64)) -> (pair sym any)
     (cond
       ((fx= n 0) (cons 'err "empty integer field"))
-      ((fx>= i n) (if (fx>= acc 1) (cons 'ok acc) (cons 'err "integer must be >= 1")))
-      (t
-       (let ((ch (byte raw i)))
-         (if (or (fx< ch 48) (fx> ch 57))
-           (cons 'err (cat "invalid integer digit in " raw))
-           (let ((d (fx- ch 48)))
-             (if (fx> acc (fx/ (fx- 2147483647 d) 10))
-               (cons 'err (cat "integer overflow in " raw))
-               (parse-pos-i64 raw (fx+ i 1) n (fx+ (fx* acc 10) d)))))))))
+      ((fx= (byte raw i) 48) (cons 'err (cat "leading zero in integer field " raw)))
+      (t (parse-pos-digits raw i n acc))))
 
   ;; Parses a non-empty comma-separated list of positive integers.
   (def- parse-csv-pos ((raw str)) -> (pair sym any)
@@ -930,11 +935,14 @@
              (nxt (eval-mlp-layer! cur ly b adt relu-p 0 0 buf)))
         (eval-mlp-chain nxt (cdr lys) b adt final-relu))))
 
-  ;; Converts f32-vec to f64-vec in-place.
+  ;; Converts f32-vec to f64-vec in-place, failing closed on any non-finite (NaN/Inf) input.
   (def- f32v-to-f64v! ((src f32-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst
-      (let (((d1 !f64-vec) (put dst i (at src i))))
-        (f32v-to-f64v! src (fx+ i 1) n d1))))
+      (let ((v (at src i)))
+        (if (f64= (f64- v v) 0.0)
+          (let (((d1 !f64-vec) (put dst i v)))
+            (f32v-to-f64v! src (fx+ i 1) n d1))
+          (error "quant-dlrm-cpu-fp64-ref: non-finite x-f32")))))
 
   ;; Reads (scale . bias) for embedding row r from either emb-qp or inline emb-q bytes.
   (def- read-emb-qp ((m QuantDlrmModel) (r i64)) -> (pair f64 f64)
@@ -961,29 +969,43 @@
              ((o1 !f64-vec) (put out idx (f64+ (at out idx) v))))
         (add-emb-row! m row dst-base (fx+ c 1) d sc bi o1))))
 
-  ;; Pools indices [k, en) for bag (b, t) into embs[b, t, 0..D) in FP64.
-  (def- eval-tbe-bag! ((m QuantDlrmModel) (indices i32-vec) (toff i64) (k i64) (en i64)
+  ;; Validates that every table_row_offsets[t] fits [0, total_rows - table_rows[t]].
+  (def- check-table-offsets! ((toffs i32-vec) (trows i64-vec) (t0 i64) (nt i64) (nrows i64)) -> bool
+    (if (fx>= t0 nt)
+      t
+      (let ((to (at toffs t0)) (tr (at trows t0)))
+        (if (or (fx< to 0) (fx> to (fx- nrows tr)))
+          (error (cat "quant-dlrm-cpu-fp64-ref: table_row_offsets out of bounds at table " (str t0)))
+          (check-table-offsets! toffs trows (fx+ t0 1) nt nrows)))))
+
+  ;; Pools validated indices [k, en) for bag (b, t) into embs[b, t, 0..D) in FP64.
+  (def- eval-tbe-bag! ((m QuantDlrmModel) (indices i32-vec) (toff i64) (trows-t i64) (k i64) (en i64)
                        (dst-base i64) (d i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= k en)
       out
-      (let* ((row (fx+ toff (at indices k)))
+      (let* ((lidx (at indices k))
+             (_ok (if (and (fx>= lidx 0) (fx< lidx trows-t)) t
+                    (error (cat "quant-dlrm-cpu-fp64-ref: index out of table bounds at " (str k)))))
+             (row (fx+ toff lidx))
              (sb (read-emb-qp m row))
              ((o1 !f64-vec) (add-emb-row! m row dst-base 0 d (car sb) (cdr sb) out)))
-        (eval-tbe-bag! m indices toff (fx+ k 1) en dst-base d o1))))
+        (eval-tbe-bag! m indices toff trows-t (fx+ k 1) en dst-base d o1))))
 
-  ;; Evaluates quantized multi-table TBE lookup into [B, T, D] f64-vec.
+  ;; Evaluates quantized multi-table TBE lookup into [B, T, D] f64-vec with strict offset/index checks.
   (def- eval-tbe-all! ((m QuantDlrmModel) (indices i32-vec) (offsets i32-vec) (toffs i32-vec)
-                       (t0 i64) (b0 i64) (out !f64-vec)) -> !f64-vec
+                       (trows i64-vec) (nnz i64) (t0 i64) (b0 i64) (out !f64-vec)) -> !f64-vec
     (let* ((c (quantdlrmmodel-cfg m)) (nt (quantdlrmcfg-t c)) (b (quantdlrmcfg-b c)) (d (quantdlrmcfg-d c)))
       (cond
         ((fx>= t0 nt) out)
-        ((fx>= b0 b) (eval-tbe-all! m indices offsets toffs (fx+ t0 1) 0 out))
+        ((fx>= b0 b) (eval-tbe-all! m indices offsets toffs trows nnz (fx+ t0 1) 0 out))
         (t
          (let* ((bag (fx+ (fx* t0 b) b0))
                 (st (at offsets bag)) (en (at offsets (fx+ bag 1)))
+                (_ok (if (and (fx>= st 0) (fx>= en st) (fx<= en nnz)) t
+                       (error (cat "quant-dlrm-cpu-fp64-ref: invalid bag offsets at bag " (str bag)))))
                 (dst-base (fx* (fx+ (fx* b0 nt) t0) d))
-                ((o1 !f64-vec) (eval-tbe-bag! m indices (at toffs t0) st en dst-base d out)))
-           (eval-tbe-all! m indices offsets toffs t0 (fx+ b0 1) o1))))))
+                ((o1 !f64-vec) (eval-tbe-bag! m indices (at toffs t0) (at trows t0) st en dst-base d out)))
+           (eval-tbe-all! m indices offsets toffs trows nnz t0 (fx+ b0 1) o1))))))
 
   ;; Computes FP64 dot product between two vectors at bases a0 and b0 of length d.
   (def- vec-dot-f64 ((va f64-vec) (a0 i64) (vb f64-vec) (b0 i64) (c i64) (d i64) (acc f64)) -> f64
@@ -1020,19 +1042,77 @@
              ((o2 !f64-vec) (eval-pairs-row! bot embs b0 nt d idim 0 1 0 o1)))
         (eval-inter-all! bot embs (fx+ b0 1) b nt d idim o2))))
 
+  ;; O(L) structural check on MLP layer counts, dims, bitwidth, and backing vector lengths.
+  (def- check-mlp-struct! ((who str) (prev i64) (dims (list i64)) (lys (list QuantMlpLayer)) (mb i64)) -> bool
+    (cond
+      ((and (null dims) (null lys)) t)
+      ((or (null dims) (null lys)) (error (cat who ": MLP layer count mismatch")))
+      (t
+       (let* ((n (car dims)) (ly (car lys)) (rb (qmlp/quant-mlp-row-bytes mb prev)))
+         (if (and (fx= (quantmlplayer-bits ly) mb) (fx= (quantmlplayer-n ly) n)
+                  (fx= (quantmlplayer-k ly) prev) (fx= (len (quantmlplayer-w-q ly)) (fx* n rb))
+                  (fx= (len (quantmlplayer-qparams ly)) (fx* n 2)) (fx= (len (quantmlplayer-bias ly)) n))
+           (check-mlp-struct! who n (cdr dims) (cdr lys) mb)
+           (error (cat who ": MLP layer shape/length mismatch")))))))
+
+  ;; O(T + L) structural check on QuantDlrmModel backing buffers before CPU reference evaluation.
+  (def- check-model-struct! ((m QuantDlrmModel) (c QuantDlrmCfg) (nt i64)) -> bool
+    (let* ((nrows (quantdlrmmodel-total-rows m))
+           (eb (quantdlrmcfg-emb-bits c)) (d (quantdlrmcfg-d c))
+           (eqp (quantdlrmcfg-emb-qp-mode c)) (mb (quantdlrmcfg-mlp-bits c))
+           (exp-erb (if (eq eqp 'inline)
+                      (qtbe/tbe-quant-inline-row-bytes eb d)
+                      (qtbe/tbe-quant-row-bytes eb d)))
+           (exp-qpl (if (eq eqp 'inline) 0 (fx* nrows 2))))
+      (cond
+        ((not (fx= (quantdlrmmodel-emb-row-bytes m) exp-erb))
+         (error "quant-dlrm-cpu-fp64-ref: emb_row_bytes mismatch"))
+        ((not (fx= (len (quantdlrmmodel-emb-q m)) (fx* nrows exp-erb)))
+         (error "quant-dlrm-cpu-fp64-ref: emb_q length mismatch"))
+        ((not (fx= (len (quantdlrmmodel-emb-qp m)) exp-qpl))
+         (error "quant-dlrm-cpu-fp64-ref: emb_qp length mismatch"))
+        (t
+         (check-mlp-struct! "quant-dlrm-cpu-fp64-ref/bot" (quantdlrmcfg-in-dim c)
+                            (quantdlrmcfg-bot-dims c) (quantdlrmmodel-bot-layers m) mb)
+         (check-mlp-struct! "quant-dlrm-cpu-fp64-ref/top" (quant-dlrm-inter-dim nt d)
+                            (quantdlrmcfg-top-dims c) (quantdlrmmodel-top-layers m) mb)))))
+
+  ;; Copies positive table-rows into !i64-vec while checking count == nt and sum == nrows.
+  (def- fill-check-trows! ((rs (list i64)) (i i64) (nt i64) (acc i64) (nrows i64) (dst !i64-vec)) -> !i64-vec
+    (cond
+      ((null rs)
+       (if (and (fx= i nt) (fx= acc nrows)) dst
+         (error "quant-dlrm-cpu-fp64-ref: table_rows / total_rows mismatch")))
+      ((or (fx>= i nt) (fx<= (car rs) 0) (fx> (car rs) (fx- 2147483647 acc)))
+       (error "quant-dlrm-cpu-fp64-ref: invalid table_rows"))
+      (t
+       (let (((d1 !i64-vec) (put dst i (car rs))))
+         (fill-check-trows! (cdr rs) (fx+ i 1) nt (fx+ acc (car rs)) nrows d1)))))
+
   ;; Exact CPU FP64 dequantized-weight reference for end-to-end quantized DLRM-V2 serving.
   (def quant-dlrm-cpu-fp64-ref ((m QuantDlrmModel) (x-f32 f32-vec) (indices i32-vec)
                                 (offsets i32-vec) (table-row-offsets i32-vec)) -> f64-vec
     (let* ((c (quantdlrmmodel-cfg m))
            (_ok (check-cfg! "quant-dlrm-cpu-fp64-ref" c))
            (b (quantdlrmcfg-b c)) (nt (quantdlrmcfg-t c)) (d (quantdlrmcfg-d c))
+           (din (quantdlrmcfg-in-dim c)) (xn (fx* b din))
+           (nrows (quantdlrmmodel-total-rows m))
+           (_xl (if (fx= (len x-f32) xn) t (error "quant-dlrm-cpu-fp64-ref: x-f32 length mismatch")))
+           (_ol (if (fx= (len offsets) (fx+ (fx* nt b) 1)) t
+                  (error "quant-dlrm-cpu-fp64-ref: offsets length mismatch")))
+           (_tl (if (fx= (len table-row-offsets) nt) t
+                  (error "quant-dlrm-cpu-fp64-ref: table-row-offsets length mismatch")))
+           ((tr0 !i64-vec) (i64-vec-make nt 0))
+           (trows (fill-check-trows! (quantdlrmmodel-table-rows m) 0 nt 0 nrows tr0))
+           (_ms (check-model-struct! m c nt))
+           (_to (check-table-offsets! table-row-offsets trows 0 nt nrows))
            (idim (quant-dlrm-inter-dim nt d))
            (adt (quantdlrmcfg-act-dt c))
-           ((x0 !f64-vec) (f64-vec-make (fx* b (quantdlrmcfg-in-dim c)) 0.0))
-           (x64 (f32v-to-f64v! x-f32 0 (fx* b (quantdlrmcfg-in-dim c)) x0))
+           ((x0 !f64-vec) (f64-vec-make xn 0.0))
+           (x64 (f32v-to-f64v! x-f32 0 xn x0))
            (bot (eval-mlp-chain x64 (quantdlrmmodel-bot-layers m) b adt t))
            ((e0 !f64-vec) (f64-vec-make (fx* (fx* b nt) d) 0.0))
-           (embs (eval-tbe-all! m indices offsets table-row-offsets 0 0 e0))
+           (embs (eval-tbe-all! m indices offsets table-row-offsets trows (len indices) 0 0 e0))
            ((i0 !f64-vec) (f64-vec-make (fx* b idim) 0.0))
            (inter (eval-inter-all! bot embs 0 b nt d idim i0)))
       (eval-mlp-chain inter (quantdlrmmodel-top-layers m) b adt nil))))

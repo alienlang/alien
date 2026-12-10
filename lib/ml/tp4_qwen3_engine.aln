@@ -325,13 +325,18 @@
           (tp4/tp4-j (list "DIST_ALLREDUCE_SLICE" 0 (fx+ seq 1) "sum" (nth r pj) (nth r pj) 0 (fx* tt d)))) 60000)
         (emit-q3-single! ss e (cdr ls) (cdr kcs) (cdr vcs) tt mt (fx+ seq 2) nil dec-q))))
 
-  ;; Emits sliced AllReduce on comm stream (chunking > 1 MiB into 1 MiB host two-shot slices).
+  ;; Tail helper emitting <= 524288-element (1 MiB) host two-shot AllReduce chunks.
+  (def- emit-q3-ar-go! ((ss (list rt/RtSession)) (ov any) (seq i64) (h (list i64))
+                        (off i64) (rem i64) (wev (list i64)) (dev (list i64)) (cap-p bool)) -> i64 (!io !net !try)
+    (if (fx<= rem 0) seq
+      (let* ((chunk (imin rem 524288))
+             (s1 (tp4/tp4-emit-ov-ar! ss ov seq h off chunk wev dev cap-p)))
+        (emit-q3-ar-go! ss ov s1 h (fx+ off chunk) (fx- rem chunk) wev dev cap-p))))
+
+  ;; Emits sliced AllReduce on comm stream (chunking > 1 MiB into <= 1 MiB host two-shot slices).
   (def- emit-q3-ar! ((ss (list rt/RtSession)) (ov any) (seq i64) (h (list i64))
                      (n i64) (wev (list i64)) (dev (list i64)) (cap-p bool)) -> i64 (!io !net !try)
-    (if (fx<= n 524288)
-      (tp4/tp4-emit-ov-ar! ss ov seq h 0 n wev dev cap-p)
-      (let ((s1 (tp4/tp4-emit-ov-ar! ss ov seq h 0 524288 wev dev cap-p)))
-        (tp4/tp4-emit-ov-ar! ss ov s1 h 524288 (fx- n 524288) wev dev cap-p))))
+    (emit-q3-ar-go! ss ov seq h 0 n wev dev cap-p))
 
   ;; Emits all layers with zero-bubble mb=2 ping-pong across stream 0 and comm stream.
   (def- emit-q3-mb2! ((ss (list rt/RtSession)) (e any) (ls (list any)) (dws (list any))
