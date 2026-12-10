@@ -809,9 +809,9 @@
                                  (tcpconn-rcv-wnd c2) 0 seg-data perm)))
            (emit-unsent-loop c2 now-ms (if use-claim (ta/TCP-OUT-CLAIMED-TX) first-out-kind)
                              new-claim-off (cons cmd cmds-rev))))
-        ;; After payload loop: emit queued separate header-only FIN if tx-buf drained and snd_wnd > 0.
+        ;; After payload loop: emit queued separate header-only FIN if tx-buf drained and peer window fits FIN.
         ((and (tcpconn-fin-queued c) (not (tcpconn-fin-sent c))
-              (fx= (os-net-tcp-unsent-bytes c) 0) (fx> (tcpconn-snd-wnd c) 0))
+              (fx= (os-net-tcp-unsent-bytes c) 0) (fx< flight (tcpconn-snd-wnd c)))
          (let* ((seq (tcpconn-snd-nxt c))
                 (perm (classify-emit-permit c (ta/TCP-OUT-CTRL) 1))
                 (c2 (conn-set-core c (tcpconn-state c) (tcpconn-snd-una c) (fx+ seq 1)
@@ -1394,8 +1394,8 @@
            (c1 (conn-set-core c st (tcpconn-snd-una c) (tcpconn-snd-nxt c)
                               (tcpconn-snd-wnd c) (tcpconn-snd-wl1 c) (tcpconn-snd-wl2 c)
                               (tcpconn-max-snd-wnd c) rnxt2 (tcpconn-rcv-right-edge c)
-                              (tcpconn-rx-credit-used c) (tcpconn-tx-sent-data c) (tcpconn-tx-acked-data c)
-                              (tcpconn-tx-buf c) (tcpconn-tx-ranges c) (tcpconn-rx-buf c) (tcpconn-ooo-segs c)
+                              (len (tcpconn-rx-buf c)) (tcpconn-tx-sent-data c) (tcpconn-tx-acked-data c)
+                              (tcpconn-tx-buf c) (tcpconn-tx-ranges c) (tcpconn-rx-buf c) nil
                               (tcpconn-srtt-ms c) (tcpconn-rttvar-ms c) (tcpconn-rto-ms c)
                               (tcpconn-cwnd c) (tcpconn-ssthresh c) (tcpconn-dup-acks c)
                               (tcpconn-last-tx-ms c) (tcpconn-retx-count c) (tcpconn-zwp-count c)
@@ -1501,8 +1501,11 @@
                                            (tcpconn-snd-nxt c) (tcpconn-max-snd-wnd c)))
          (maybe-challenge-ack c tbl now-ms ctrl-budget))
         (t
-         ;; Post-close in-window DATA (including combined DATA+FIN) in FIN_WAIT_1/FIN_WAIT_2 -> RST+discard.
-         (if (and (fx> plen 0) (or (fx= st (ta/TCP-FIN-WAIT-1)) (fx= st (ta/TCP-FIN-WAIT-2))))
+         ;; Post-close unread in-window DATA (including combined DATA+FIN) in FIN_WAIT_1/FIN_WAIT_2 -> RST+discard.
+         (let ((left-skip (if (ta/os-net-tcp-seq-lt (tcpsegment-seq seg) (tcpconn-rcv-nxt c))
+                            (ta/os-net-tcp-seq-diff (tcpsegment-seq seg) (tcpconn-rcv-nxt c))
+                            0)))
+         (if (and (fx< left-skip plen) (or (fx= st (ta/TCP-FIN-WAIT-1)) (fx= st (ta/TCP-FIN-WAIT-2))))
            (post-close-rst-discard c tbl now-ms eff-lease-exp-ms ctrl-budget)
            (let* ((ar (process-sync-ack c seg now-ms))
                   (c1 (car ar))
@@ -1550,7 +1553,7 @@
                     ((fx= nxt-st (ta/TCP-CLOSED))
                      (finish-closed c2 tbl cmds1 ""))
                     (t (make-tcpstepout c2 tbl cmds1 "")))))
-               (t (make-tcpstepout c2 tbl cmds1 "")))))))))
+               (t (make-tcpstepout c2 tbl cmds1 ""))))))))))
 
   ;; Top-level inbound segment entrypoint for an active TcpConn.
   (def os-net-tcp-on-segment ((c TcpConn) (tbl TcpTwTable) (seg TcpSegment) (now-ms i64)
@@ -1605,8 +1608,9 @@
         ((fx= st (ta/TCP-FIN-WAIT-2))
          (let ((_ (ta/os-net-tcp-state-step st (ta/TCP-EV-TIMEOUT) 2)))
            (finish-time-wait c tbl now-ms eff-lease-exp-ms nil "ERR_NET_TIMEOUT")))
-        ;; ZWP persist when pending_seq_work > 0 and snd_wnd == 0 (header-only ACK, seq = snd_una - 1).
-        ((and (fx> (os-net-tcp-pending-seq-work c) 0) (fx= (tcpconn-snd-wnd c) 0))
+        ;; ZWP persist when nothing is in flight, pending_seq_work > 0, and snd_wnd == 0 (header-only ACK, seq = snd_una - 1).
+        ((and (fx= (os-net-tcp-data-in-flight c) 0) (not (tcpconn-fin-sent c))
+              (fx> (os-net-tcp-pending-seq-work c) 0) (fx= (tcpconn-snd-wnd c) 0))
          (if (fx>= (tcpconn-zwp-count c) (TCP-MAX-ZWP-PROBES))
            (let* ((closing (or (fx= st (ta/TCP-FIN-WAIT-1)) (fx= st (ta/TCP-CLOSING)) (fx= st (ta/TCP-LAST-ACK))))
                   (nxt-st (ta/os-net-tcp-state-step st (ta/TCP-EV-TIMEOUT) (if closing 2 1))))
