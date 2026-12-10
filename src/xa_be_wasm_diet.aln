@@ -1809,19 +1809,24 @@
         ((equal acc src) (xa-be-wasm-common-tag-src (cdr iedges) k lm acc))
         (t nil)))))
 
-;; Extend slot-0 load map `lm` with block parameters whose every incoming edge carries a slot-0 load of the same var.
-(def- xa-be-wasm-bparam-tag-loads (blks bi nb reach rincs lm)
+;; Extend slot-0 load map `lm` with block parameters of non-handler blocks whose every incoming edge carries a slot-0 load of the same var.
+(def- xa-be-wasm-bparam-tag-loads (blks bi nb reach in-cnt rincs lm)
   (if (fx>= bi nb)
     lm
     (let* ((b (xa-air-v-blk-at blks bi))
            (bn (xa-air-blk-name b))
            (ps (xa-air-blk-params b))
-           (iedges (if (or (fx= bi 0) (null ps) (null (get reach bn))) nil (get rincs bn)))
+           (ic (get in-cnt bn))
+           (iedges (if (or (fx= bi 0) (null ps) (null (get reach bn)) (null ic)
+                           (xa-air-v-has-attr-p (xa-air-blk-attrs b) "handler"))
+                     nil
+                     (let ((es (get rincs bn)))
+                       (if (and (not (null es)) (fx= (xa-list-len es) ic)) es nil))))
            (lm1 (if (and (not (null iedges)) (null (cdr ps)))
                   (let ((src (xa-be-wasm-common-tag-src iedges 0 lm nil)))
                     (if (null src) lm (put lm (xa-air-v-param-name (car ps)) src)))
                   lm)))
-      (xa-be-wasm-bparam-tag-loads blks (fx+ bi 1) nb reach rincs lm1))))
+      (xa-be-wasm-bparam-tag-loads blks (fx+ bi 1) nb reach in-cnt rincs lm1))))
 
 ;; Scan block instructions for tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`) or ADT variant tag check
 ;; (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm`), returning `(cons 'fix v)` or
@@ -2081,21 +2086,26 @@
       (xa-be-wasm-bparam-nvp-loop (cdr ps) (fx+ k 1) iedges
         (if (and (null (get nvp pn)) (xa-be-wasm-all-inc-nvp-p iedges k pn nvp)) (put nvp pn t) nvp)))))
 
-;; One pass propagating loop-invariant `(vec <num>)` block params across reachable blocks.
-(def- xa-be-wasm-bparam-nvp-pass (blks bi nb reach rincs nvp)
+;; One pass propagating loop-invariant `(vec <num>)` block params across reachable non-handler blocks.
+(def- xa-be-wasm-bparam-nvp-pass (blks bi nb reach in-cnt rincs nvp)
   (if (fx>= bi nb)
     nvp
     (let* ((b (xa-air-v-blk-at blks bi))
            (bn (xa-air-blk-name b))
            (ps (xa-air-blk-params b))
-           (iedges (if (or (fx= bi 0) (null ps) (null (get reach bn))) nil (get rincs bn))))
-      (xa-be-wasm-bparam-nvp-pass blks (fx+ bi 1) nb reach rincs
+           (ic (get in-cnt bn))
+           (iedges (if (or (fx= bi 0) (null ps) (null (get reach bn)) (null ic)
+                           (xa-air-v-has-attr-p (xa-air-blk-attrs b) "handler"))
+                     nil
+                     (let ((es (get rincs bn)))
+                       (if (and (not (null es)) (fx= (xa-list-len es) ic)) es nil)))))
+      (xa-be-wasm-bparam-nvp-pass blks (fx+ bi 1) nb reach in-cnt rincs
         (if (null iedges) nvp (xa-be-wasm-bparam-nvp-loop ps 0 iedges nvp))))))
 
 ;; Propagate `(vec <num>)` block params to fixed point (including tail-recursive loop headers).
-(def- xa-be-wasm-bparam-nvps (blks nb reach rincs nvp)
-  (let ((nvp1 (xa-be-wasm-bparam-nvp-pass blks 0 nb reach rincs nvp)))
-    (if (fx> (map-len nvp1) (map-len nvp)) (xa-be-wasm-bparam-nvps blks nb reach rincs nvp1) nvp1)))
+(def- xa-be-wasm-bparam-nvps (blks nb reach in-cnt rincs nvp)
+  (let ((nvp1 (xa-be-wasm-bparam-nvp-pass blks 0 nb reach in-cnt rincs nvp)))
+    (if (fx> (map-len nvp1) (map-len nvp)) (xa-be-wasm-bparam-nvps blks nb reach in-cnt rincs nvp1) nvp1)))
 
 ;; Apply flow-sensitive numeric `(f64 x)` specialization across function list `fns`.
 (def- xa-be-wasm-spec-f64-fns (fns cmod st0 acc)
@@ -2112,7 +2122,7 @@
                        (reach (xa-be-wasm-cfg-reach (list entry) (map) (nth 3 st)))
                        (rcfg (xa-be-wasm-build-reach-cfg blks 0 nb reach (nth 3 st) (map) (map) (map)))
                        (tl (xa-be-wasm-collect-tag-loads-blks blks 0 nb reach (map) (map)))
-                       (lm (xa-be-wasm-bparam-tag-loads blks 0 nb reach (nth 2 rcfg) (car tl)))
+                       (lm (xa-be-wasm-bparam-tag-loads blks 0 nb reach (nth 0 rcfg) (nth 2 rcfg) (car tl)))
                        (km (cdr tl))
                        (gs (xa-be-wasm-seed-num-guards blks 0 nb entry reach (nth 0 rcfg) st0 lm (map) (map)))
                        (fg-eff (xa-be-wasm-compute-eff blks nb entry reach (nth 1 rcfg) (car gs)))
@@ -2121,9 +2131,9 @@
                                  (xa-be-wasm-ag-loop blks nb entry reach (nth 1 rcfg) (cdr gs) (put (map) entry (map)))))
                        (nvp0 (xa-be-wasm-num-vec-params fn cmod))
                        (nvp (if (fx= (map-len nvp0) 0) nvp0
-                              (xa-be-wasm-bparam-nvps blks nb reach (nth 2 rcfg) nvp0)))
+                              (xa-be-wasm-bparam-nvps blks nb reach (nth 0 rcfg) (nth 2 rcfg) nvp0)))
                        (nm0 (xa-be-wasm-nm-blks blks 0 nb reach nvp km ag-eff (nth 1 st)))
-                       (nm (xa-be-wasm-bparam-strs blks nb reach (nth 2 rcfg) fg-eff nm0)))
+                       (nm (xa-be-wasm-bparam-strs blks nb reach (nth 0 rcfg) (nth 2 rcfg) fg-eff nm0)))
                   (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
                     (xa-air-fn-effects fn) (xa-air-fn-caps fn)
                     (xa-be-wasm-spec-f64-blks blks 0 nb reach fg-eff nm nil)
