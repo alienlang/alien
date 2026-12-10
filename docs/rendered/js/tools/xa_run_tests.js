@@ -1788,6 +1788,7 @@ function xrtCompilerModules() {
     "src/xa_be_wasm.aln",
     "src/xa_be_wasm_isel.aln",
     "src/xa_be_wasm_vec.aln",
+    "src/xa_be_wasm_diet.aln",
     "src/xa_comp_mac.aln",
     "src/xa_comp_mac_struct.aln",
     "src/xa_comp_newtype.aln",
@@ -2848,6 +2849,7 @@ function xrtMtMlJobs(cfg) {
     xrtCmdJob("p10-mt-apple-android-ml", "", xrtAlnScript(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", null), env, wd, 300n),
     xrtCmdJob("p11-mt-gpu-fp16-wasm", "", xrtAlnScript(repo, "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln", null), env, wd, 300n),
     xrtCmdJob("p12-wasm32-opt-w2", "", xrtAlnScript(repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", null), env, wd, 120n),
+    xrtCmdJob("p2b-wasm-diet-speed", "", xrtAlnScript(repo, "tests/multi_target/p2b_wasm_diet_speed_test.aln", null), env, wd, 120n),
     xrtCmdJob("wasm32-rt-diet", "", xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", null), env, wd, 180n),
     xrtCmdJob("wasm32-simd-2x128", "", xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", null), env, wd, 300n),
     xrtCmdJob("native-elf-diet", "", xrtAlnScript(repo, "tests/multi_target/native_elf_diet_test.aln", null), env, wd, 180n),
@@ -2970,6 +2972,13 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       envS
     ]),
     xrtMkJob(sym("temp-cmd"), "p2-rt-shake", "", [repo, needCd, "p2rtshake", xrtAlnScript(repo, "tests/compiler/p2_rt_shake_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p2b-compile-speed-quote", "", [
+      repo,
+      needCd,
+      "p2bcsq",
+      xrtAlnScript(repo, "tests/compiler/p2b_compile_speed_quote_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "w13b-layout-sites", "", [
       repo,
       needCd,
