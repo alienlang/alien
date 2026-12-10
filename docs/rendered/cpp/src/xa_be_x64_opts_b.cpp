@@ -1033,7 +1033,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto p3 = xa_be_x64_post_lv_br_clean(p2o, ref0, cold_first, xa_be_x64_fr_counted_p(fr));
     const auto p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out);
     const auto p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m);
-    const auto p4x = xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min);
+    const auto p4x = xa_be_x64_fwd_imm_ovf_stores(
+      xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min),
+      safe_slot_min
+    );
     return xa_be_x64_dead_slot_stores(p4x, fr, safe_slot_min, has_fp_get_p);
   }
 }
@@ -2493,22 +2496,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
 /// callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
 /// and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-[[nodiscard]] AlVal xa_be_x64_remap_callee_saved_ex(auto ir, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_arity_m, auto mv_ret_p) {
-  if (al_is_null(ir) ||
+[[nodiscard]] AlVal xa_be_x64_remap_callee_saved_ex(auto ir0, auto fr, auto clo_self_vids, auto has_fp_get_p, auto call_arity_m, auto mv_ret_p) {
+  if (al_is_null(ir0) ||
     al_truthy(xa_be_x64_fr_frameless_p(fr)) ||
     al_truthy(xa_be_x64_fr_counted_p(fr)) ||
     (!al_is_null(xa_be_x64_fr_prof_fid(fr))) ||
     al_truthy(xa_be_x64_fr_has_simd(fr)) ||
     (xa_be_x64_fr_alloca_base(fr) < int64_t{0}) ||
     al_truthy(has_fp_get_p)) {
-    return ir;
+    return ir0;
   } else if (al_is_null(xa_be_x64_fr_saved_raw_offs(fr))) {
+    const auto ir = xa_be_x64_tc_ovf_leaf_fwd(ir0);
     if (al_truthy(xa_be_x64_rcs_can_strip_frame_p(ir, nullptr))) {
       return xa_be_x64_rcs_strip_frame(ir, nullptr, nullptr);
     } else {
       return ir;
     }
   } else {
+    const auto ir = xa_be_x64_tc_ovf_leaf_fwd(ir0);
     const auto sraw = xa_be_x64_fr_saved_raw_offs(fr);
     const auto sb = xa_be_x64_rcs_build_saved(sraw, nullptr, AlMap{}, int64_t{0});
     const auto cs_list = al_nth(int64_t{0}, sb);

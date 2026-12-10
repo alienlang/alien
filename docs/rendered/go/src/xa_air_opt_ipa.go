@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 224 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -105,6 +105,16 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string {
@@ -4557,6 +4567,1059 @@ func xaAirOptLPostDceCascade(blks any, blkidx any, chg any, hasHnd any, hasHcase
 			pr := xaAirOptPruneUnreachableWithRpo(alHead(tr), blkidx, nil)
 			dr := xaAirOptDceAfterPrune(pr, alOr(hasHnd, func() any { return hasHcase }))
 			return xaAirOptLPostDceCascade(alHead(dr), nth(1, pr), true, hasHnd, hasHcase, alWrap((rem - 1)))
+		}
+	}
+}
+
+// True when `v` is an exact signed 32-bit integer immediate encodable in x86-64 `tc_store_imm` (op 150).
+// local
+func xaBeX64OvfI32P(v any) any {
+	return (numberp(v) && (!f64p(v)) && (v >= -2147483648) && (v <= 2147483647))
+}
+
+// Delete any `[rbp+k]` entry in `m` whose 8-byte range overlaps `[off, off+8)`.
+// local
+func xaBeX64OvfDelOverlap(keys any, off any, m any) any {
+	if (keys == nil) {
+		return m
+	} else {
+		k := alHead(keys)
+		d := alWrap((k - off))
+		return xaBeX64OvfDelOverlap(
+			alTail(keys),
+			off,
+			func() any { if ((d > -8) && (d < 8)) { return alDel(m, k) }; return m }(),
+		)
+	}
+}
+
+// True when `r11` (scratch reg 11) is provably dead at the head of `xs` (overwritten or clobbered before any read).
+// local
+func xaBeX64R11DeadAtP(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 2) && (nth(1, ins) == 11) && (!(nth(2, ins) == 11))) {
+			return true
+		} else if ((op == 1) && (nth(1, ins) == 11) && (!(nth(2, ins) == 11))) {
+			return true
+		} else if (((op == 4) || (op == 70)) && (nth(1, ins) == 11)) {
+			return true
+		} else if ((op == 9) || (op == 7) || (op == 21)) {
+			return true
+		} else if ((op == 150) ||
+			((op == 1) && (!(nth(2, ins) == 11))) ||
+			((op == 2) && (!(nth(1, ins) == 11)) && (!(nth(2, ins) == 11))) ||
+			((op == 4) && (!(nth(1, ins) == 11))) ||
+			((op == 70) && (!(nth(1, ins) == 11))) ||
+			((op == 71) && (!(nth(2, ins) == 11))) ||
+			((op == 3) && (!(nth(1, ins) == 11)) && (!(nth(3, ins) == 11))) ||
+			((op == 137) && (!(nth(1, ins) == 11))) ||
+			((op == 31) && (!(nth(1, ins) == 11))) ||
+			((op == 10) && (!(nth(1, ins) == 11)))) {
+			return xaBeX64R11DeadAtP(alTail(xs))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Collect consecutive `(71 tc-off 11)` stores into `tc[512..]` at the head of `xs`, returning `(rev-offs . rest)`.
+// local
+func xaBeX64OvfTakeR11Tcstores(xs any, acc any) any {
+	if (pairp(xs) &&
+		alTruthy(func() any {
+			ins := alHead(xs)
+			return ((alHead(ins) == 71) && (nth(1, ins) >= 512) && (nth(2, ins) == 11))
+		}())) {
+		return xaBeX64OvfTakeR11Tcstores(alTail(xs), alCons(nth(1, alHead(xs)), acc))
+	} else {
+		return alCons(acc, xs)
+	}
+}
+
+// Emit `(150 tc-off imm)` for each offset in reversed `offs`, prepending onto `acc`.
+// local
+func xaBeX64OvfEmitImm150s(offs any, imm any, acc any) any {
+	if (offs == nil) {
+		return acc
+	} else {
+		return xaBeX64OvfEmitImm150s(alTail(offs), imm, alCons([]any{150, alHead(offs), imm}, acc))
+	}
+}
+
+// Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
+// local
+func xaBeX64FwdImmOvfLoop(xs any, safeSlotMin any, regM any, slotM any, acc any, chg any) any {
+	if (xs == nil) {
+		return alCons(func() any { if alTruthy(chg) { return reverse(acc) }; return nil }(), chg)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if ((op == 2) && (nth(1, ins) == 11) && (nth(2, ins) == 5) && alHas(slotM, nth(3, ins))) {
+			imm := alGet(slotM, nth(3, ins))
+			tk := xaBeX64OvfTakeR11Tcstores(r1, nil)
+			offs := alHead(tk)
+			rest := alTail(tk)
+			if (pairp(offs) && alTruthy(xaBeX64R11DeadAtP(rest))) {
+				return xaBeX64FwdImmOvfLoop(
+					rest,
+					safeSlotMin,
+					alDel(regM, 11),
+					slotM,
+					xaBeX64OvfEmitImm150s(reverse(offs), imm, acc),
+					true,
+				)
+			} else {
+				return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, alPut(regM, 11, imm), slotM, alCons(ins, acc), chg)
+			}
+		} else if ((op == 142) && (nth(1, ins) == 5) && (nth(2, ins) < 0) && (nth(2, ins) >= safeSlotMin)) {
+			off := nth(2, ins)
+			imm := nth(3, ins)
+			sm0 := xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM)
+			sm1 := func() any { if alTruthy(xaBeX64OvfI32P(imm)) { return alPut(sm0, off, imm) }; return sm0 }()
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, regM, sm1, alCons(ins, acc), chg)
+		} else if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) < 0) && (nth(2, ins) >= safeSlotMin)) {
+			off := nth(2, ins)
+			src := nth(3, ins)
+			sm0 := xaBeX64OvfDelOverlap(mapKeys(slotM), off, slotM)
+			sm1 := func() any { if alHas(regM, src) { return alPut(sm0, off, alGet(regM, src)) }; return sm0 }()
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, regM, sm1, alCons(ins, acc), chg)
+		} else if ((op == 4) && (!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))) {
+			r := nth(1, ins)
+			imm := nth(2, ins)
+			rm1 := func() any { if alTruthy(xaBeX64OvfI32P(imm)) { return alPut(regM, r, imm) }; return alDel(regM, r) }()
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, rm1, slotM, alCons(ins, acc), chg)
+		} else if ((op == 163) && (nth(1, ins) == nth(2, ins)) && (!(nth(1, ins) == 4)) && (!(nth(1, ins) == 5))) {
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, alPut(regM, nth(1, ins), 0), slotM, alCons(ins, acc), chg)
+		} else if ((op == 0) ||
+			(op == 5) ||
+			(op == 6) ||
+			(op == 7) ||
+			(op == 8) ||
+			(op == 9) ||
+			(op == 21) ||
+			(op == 53) ||
+			(op == 59) ||
+			(op == 60) ||
+			(op == 18) ||
+			(op == 19) ||
+			(op == 20)) {
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, map[any]any{}, map[any]any{}, alCons(ins, acc), chg)
+		} else if ((((op == 39) ||
+					(op == 136) ||
+					(op == 144) ||
+					(op == 96) ||
+					(op == 98) ||
+					(op == 115) ||
+					(op == 3) ||
+					(op == 142)) &&
+				(nth(1, ins) == 5)) ||
+			(((op == 41) || (op == 43) || (op == 45) || (op == 188) || (op == 211)) &&
+				((nth(1, ins) == 5) || (nth(2, ins) == 5)))) {
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, map[any]any{}, map[any]any{}, alCons(ins, acc), chg)
+		} else if ((op == 71) || (op == 150) || (op == 3) || (op == 142)) {
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, regM, slotM, alCons(ins, acc), chg)
+		} else {
+			return xaBeX64FwdImmOvfLoop(r1, safeSlotMin, map[any]any{}, slotM, alCons(ins, acc), chg)
+		}
+	}
+}
+
+// Fold caller spilled-immediate overflow-arg loads directly into `(150 tc-off imm)` before dead-slot-stores runs.
+func xaBeX64FwdImmOvfStores(ir any, safeSlotMin any) any {
+	if ((ir == nil) || (safeSlotMin >= 0)) {
+		return ir
+	} else {
+		r := xaBeX64FwdImmOvfLoop(ir, safeSlotMin, map[any]any{}, map[any]any{}, nil, nil)
+		if alTruthy(alTail(r)) {
+			return alHead(r)
+		} else {
+			return ir
+		}
+	}
+}
+
+// True when `lbl` is a known noreturn runtime error/trap target that never returns to clobber `tc[512..]`.
+// local
+func xaBeX64TcOvfNoreturnP(lbl any) any {
+	return (stringp(lbl) &&
+		(((alLen(lbl) > 7) && alEqual(alSub(lbl, 0, 7), "rt_err_")) ||
+			alEqual(lbl, "rt_prim_oob") ||
+			alEqual(lbl, "rt_prim_oob_val") ||
+			alEqual(lbl, "rt_div_zero") ||
+			alEqual(lbl, "rt_sb_cap_err") ||
+			alEqual(lbl, "rt_sb_stack_err") ||
+			alEqual(lbl, "rt_sandbox_fuel_err") ||
+			alEqual(lbl, "rt_gc_oom") ||
+			alEqual(lbl, "rt_fatal_str") ||
+			alEqual(lbl, "rt_b_error")))
+}
+
+// Fail-closed allowlist: returns nil only when `ins` either leaves `rbp` (reg 5) untouched or accesses it via
+// canonical prologue/epilogue (`push`/`pop`/`mov rbp,rsp`/`mov rsp,rbp`) or aligned 64-bit `[rbp-k]` load/store.
+// local
+func xaBeX64TcOvfBadRbpOpP(op any, ins any) any {
+	u := xaBeX64LvScRwMask(ins, 0)
+	return (!(alTruthy(func() any {
+		if (alEqual(ins, []any{18, 5}) ||
+			alEqual(ins, []any{19, 5}) ||
+			alEqual(ins, []any{1, 5, 4}) ||
+			alEqual(ins, []any{1, 4, 5})) {
+			return true
+		} else if ((op == 2) && (nth(2, ins) == 5)) {
+			return ((!(nth(1, ins) == 5)) && (nth(3, ins) < 0) && ((nth(3, ins) & 7) == 0))
+		} else if ((op == 3) && (nth(1, ins) == 5)) {
+			return ((!(nth(3, ins) == 5)) && (nth(2, ins) < 0) && ((nth(2, ins) & 7) == 0))
+		} else if ((op == 142) && (nth(1, ins) == 5)) {
+			return ((nth(2, ins) < 0) && ((nth(2, ins) & 7) == 0))
+		} else if ((u >= 0) && ((u & 32) == 0)) {
+			return true
+		} else if ((op == 0) ||
+			(op == 5) ||
+			(op == 6) ||
+			(op == 7) ||
+			(op == 8) ||
+			(op == 9) ||
+			(op == 20) ||
+			(op == 21) ||
+			(op == 51) ||
+			(op == 52) ||
+			(op == 54) ||
+			(op == 55) ||
+			(op == 68) ||
+			(op == 75) ||
+			(op == 82) ||
+			(op == 83) ||
+			(op == 85) ||
+			(op == 86) ||
+			(op == 87) ||
+			(op == 88) ||
+			(op == 89) ||
+			(op == 90) ||
+			(op == 91) ||
+			(op == 94) ||
+			(op == 99) ||
+			(op == 100) ||
+			(op == 101) ||
+			(op == 102) ||
+			(op == 116) ||
+			(op == 117) ||
+			(op == 118) ||
+			(op == 119) ||
+			(op == 152) ||
+			(op == 168) ||
+			(op == 179) ||
+			(op == 180) ||
+			(op == 181) ||
+			(op == 184) ||
+			(op == 185) ||
+			(op == 186) ||
+			(op == 191) ||
+			(op == 192) ||
+			(op == 193) ||
+			(op == 194) ||
+			(op == 195) ||
+			((op >= 198) && (op <= 206)) ||
+			(op == 208) ||
+			(op == 209) ||
+			((op >= 212) && (op <= 226)) ||
+			(op == 243) ||
+			(op == 244)) {
+			return true
+		} else if ((op == 18) ||
+			(op == 19) ||
+			(op == 57) ||
+			(op == 58) ||
+			(op == 63) ||
+			(op == 64) ||
+			(op == 65) ||
+			(op == 66) ||
+			(op == 67) ||
+			(op == 80) ||
+			(op == 84) ||
+			(op == 93) ||
+			(op == 96) ||
+			(op == 98) ||
+			(op == 115) ||
+			(op == 137) ||
+			(op == 138) ||
+			(op == 151) ||
+			(op == 183) ||
+			(op == 207) ||
+			(op == 238)) {
+			return (!(nth(1, ins) == 5))
+		} else if ((op == 17) ||
+			(op == 79) ||
+			(op == 81) ||
+			(op == 92) ||
+			(op == 95) ||
+			(op == 97) ||
+			(op == 114)) {
+			return (!(nth(2, ins) == 5))
+		} else if ((op == 29) || (op == 30) || (op == 69) || (op == 78) || (op == 139) || (op == 189)) {
+			return ((!(nth(1, ins) == 5)) && (!(nth(2, ins) == 5)))
+		} else {
+			return nil
+		}
+	}())))
+}
+
+// Build CFG adjacency map `lbl -> succ-lbls` for local labels in `ir` to prove true acyclicity (cold-to-epilogue jumps ok).
+// local
+func xaBeX64TcOvfCfgBuild(xs any, curLbl any, defs any, succsM any) any {
+	if (xs == nil) {
+		return succsM
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if (op == 0) {
+			nlbl := nth(1, ins)
+			sm1 := func() any { if (curLbl == nil) { return succsM }; return alPut(succsM, curLbl, alCons(nlbl, alGet(succsM, curLbl))) }()
+			return xaBeX64TcOvfCfgBuild(r1, nlbl, defs, sm1)
+		} else if ((op == 5) || (op == 6)) {
+			tgt := nth(2, ins)
+			sm1 := func() any { if ((!(curLbl == nil)) && alHas(defs, tgt)) { return alPut(succsM, curLbl, alCons(tgt, alGet(succsM, curLbl))) }; return succsM }()
+			return xaBeX64TcOvfCfgBuild(r1, curLbl, defs, sm1)
+		} else if ((op == 7) || (op == 8)) {
+			tgt := nth(1, ins)
+			sm1 := func() any { if ((!(curLbl == nil)) && alHas(defs, tgt)) { return alPut(succsM, curLbl, alCons(tgt, alGet(succsM, curLbl))) }; return succsM }()
+			return xaBeX64TcOvfCfgBuild(r1, nil, defs, sm1)
+		} else if ((op == 21) || (op == 75) || (op == 9)) {
+			return xaBeX64TcOvfCfgBuild(r1, nil, defs, succsM)
+		} else {
+			return xaBeX64TcOvfCfgBuild(r1, curLbl, defs, succsM)
+		}
+	}
+}
+
+// Iterative three-color DFS (1=gray, 2=black) verifying a local IR CFG has zero cycles.
+// local
+func xaBeX64TcOvfDfs(stk any, color any, succsM any) any {
+	if (stk == nil) {
+		return alCons(true, color)
+	} else {
+		top := alHead(stk)
+		u := alHead(top)
+		rem := alTail(top)
+		if (rem == nil) {
+			return xaBeX64TcOvfDfs(alTail(stk), alPut(color, u, 2), succsM)
+		} else {
+			v := alHead(rem)
+			nstk := alCons(alCons(u, alTail(rem)), alTail(stk))
+			vc := alGet(color, v)
+			if alEqual(vc, 1) {
+				return alCons(nil, color)
+			} else if alEqual(vc, 2) {
+				return xaBeX64TcOvfDfs(nstk, color, succsM)
+			} else {
+				return xaBeX64TcOvfDfs(alCons(alCons(v, alGet(succsM, v)), nstk), alPut(color, v, 1), succsM)
+			}
+		}
+	}
+}
+
+// Run three-color cycle detection across all local labels in `ks`.
+// local
+func xaBeX64TcOvfAcyclicP(ks any, color any, succsM any) any {
+	if (ks == nil) {
+		return true
+	} else if (!(alGet(color, alHead(ks)) == nil)) {
+		return xaBeX64TcOvfAcyclicP(alTail(ks), color, succsM)
+	} else {
+		u := alHead(ks)
+		r := xaBeX64TcOvfDfs([]any{alCons(u, alGet(succsM, u))}, alPut(color, u, 1), succsM)
+		if (alHead(r) == nil) {
+			return nil
+		} else {
+			return xaBeX64TcOvfAcyclicP(alTail(ks), alTail(r), succsM)
+		}
+	}
+}
+
+// Whole-function safety scan for acyclic call-free uncounted direct-TC overflow-arg reads; returns `(defs ref-lbls wr-cnt bad-slot)` or nil.
+// local
+func xaBeX64TcOvfScan(xs any, seenLbls any, refLbls any, wrCnt any, badSlot any, hasOvf any) any {
+	if (xs == nil) {
+		if alTruthy(hasOvf) {
+			return []any{seenLbls, refLbls, wrCnt, badSlot}
+		} else {
+			return nil
+		}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 53) || (op == 59) || (op == 60) || (op == 177) || (op == 178)) {
+			return nil
+		} else if ((op == 9) && (!(alTruthy(xaBeX64TcOvfNoreturnP(nth(1, ins)))))) {
+			return nil
+		} else if (((op == 71) || (op == 150)) && (nth(1, ins) >= 512)) {
+			return nil
+		} else if ((op == 70) && (nth(2, ins) == 0)) {
+			return nil
+		} else if alTruthy(xaBeX64TcOvfBadRbpOpP(op, ins)) {
+			return nil
+		} else if (op == 0) {
+			return xaBeX64TcOvfScan(
+				alTail(xs),
+				alPut(seenLbls, nth(1, ins), true),
+				refLbls,
+				wrCnt,
+				badSlot,
+				hasOvf,
+			)
+		} else if ((op == 5) || (op == 6)) {
+			return xaBeX64TcOvfScan(
+				alTail(xs),
+				seenLbls,
+				alPut(refLbls, nth(2, ins), true),
+				wrCnt,
+				badSlot,
+				hasOvf,
+			)
+		} else if ((op == 7) || (op == 8)) {
+			return xaBeX64TcOvfScan(
+				alTail(xs),
+				seenLbls,
+				alPut(refLbls, nth(1, ins), true),
+				wrCnt,
+				badSlot,
+				hasOvf,
+			)
+		} else if ((op == 70) && (nth(2, ins) >= 512)) {
+			return xaBeX64TcOvfScan(alTail(xs), seenLbls, refLbls, wrCnt, badSlot, true)
+		} else if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) < 0)) {
+			disp := nth(2, ins)
+			if (!((disp & 7) == 0)) {
+				return nil
+			} else {
+				prev := alGet(wrCnt, disp)
+				return xaBeX64TcOvfScan(
+					alTail(xs),
+					seenLbls,
+					refLbls,
+					alPut(wrCnt, disp, func() any { if (prev == nil) { return 1 }; return alWrap((prev + 1)) }()),
+					badSlot,
+					hasOvf,
+				)
+			}
+		} else if ((op == 2) && (nth(2, ins) == 5) && (nth(3, ins) < 0)) {
+			if (!((nth(3, ins) & 7) == 0)) {
+				return nil
+			} else {
+				return xaBeX64TcOvfScan(alTail(xs), seenLbls, refLbls, wrCnt, badSlot, hasOvf)
+			}
+		} else if ((op == 142) && (nth(1, ins) == 5) && (nth(2, ins) < 0)) {
+			return xaBeX64TcOvfScan(
+				alTail(xs),
+				seenLbls,
+				refLbls,
+				wrCnt,
+				alPut(badSlot, nth(2, ins), true),
+				hasOvf,
+			)
+		} else {
+			return xaBeX64TcOvfScan(alTail(xs), seenLbls, refLbls, wrCnt, badSlot, hasOvf)
+		}
+	}
+}
+
+// Walk the straight-line entry dominator prefix to map single-write `[rbp+disp]` overflow-arg spill slots to `tc[off]`.
+// local
+func xaBeX64TcOvfFindSlots(xs any, refLbls any, wrCnt any, badSlot any, regM any, slotM any) any {
+	if (xs == nil) {
+		return slotM
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((op == 7) || (op == 8) || (op == 9) || (op == 21)) {
+			return slotM
+		} else if ((op == 0) && alHas(refLbls, nth(1, ins))) {
+			return slotM
+		} else if ((op == 70) && (nth(2, ins) >= 512)) {
+			return xaBeX64TcOvfFindSlots(
+				alTail(xs),
+				refLbls,
+				wrCnt,
+				badSlot,
+				alPut(regM, nth(1, ins), nth(2, ins)),
+				slotM,
+			)
+		} else if ((op == 2) && (nth(2, ins) == 5) && alHas(slotM, nth(3, ins))) {
+			return xaBeX64TcOvfFindSlots(
+				alTail(xs),
+				refLbls,
+				wrCnt,
+				badSlot,
+				alPut(regM, nth(1, ins), alGet(slotM, nth(3, ins))),
+				slotM,
+			)
+		} else if (op == 1) {
+			dst := nth(1, ins)
+			src := nth(2, ins)
+			rm1 := func() any { if alHas(regM, src) { return alPut(regM, dst, alGet(regM, src)) }; return alDel(regM, dst) }()
+			return xaBeX64TcOvfFindSlots(alTail(xs), refLbls, wrCnt, badSlot, rm1, slotM)
+		} else if ((op == 3) && (nth(1, ins) == 5) && (nth(2, ins) < 0)) {
+			disp := nth(2, ins)
+			src := nth(3, ins)
+			sm1 := func() any { if ((!(alHas(badSlot, disp))) && alEqual(alGet(wrCnt, disp), 1) && alHas(regM, src)) { return alPut(slotM, disp, alGet(regM, src)) }; return slotM }()
+			return xaBeX64TcOvfFindSlots(alTail(xs), refLbls, wrCnt, badSlot, regM, sm1)
+		} else if ((op == 0) ||
+			(op == 5) ||
+			(op == 6) ||
+			(op == 10) ||
+			(op == 22) ||
+			(op == 28) ||
+			(op == 31) ||
+			(op == 137) ||
+			(op == 150) ||
+			(op == 71) ||
+			(op == 18) ||
+			(op == 20) ||
+			(op == 142) ||
+			(op == 3)) {
+			return xaBeX64TcOvfFindSlots(alTail(xs), refLbls, wrCnt, badSlot, regM, slotM)
+		} else if ((op == 2) ||
+			(op == 4) ||
+			(op == 11) ||
+			(op == 12) ||
+			(op == 16) ||
+			(op == 70) ||
+			((op >= 23) && (op <= 27)) ||
+			((op >= 32) && (op <= 36)) ||
+			(op == 163)) {
+			return xaBeX64TcOvfFindSlots(alTail(xs), refLbls, wrCnt, badSlot, alDel(regM, nth(1, ins)), slotM)
+		} else {
+			return xaBeX64TcOvfFindSlots(alTail(xs), refLbls, wrCnt, badSlot, map[any]any{}, slotM)
+		}
+	}
+}
+
+// Drop single-write entry copies into `slot-m` and rewrite every `[rbp+disp]` read directly to `(70 dst off)`.
+// local
+func xaBeX64TcOvfRewrite(xs any, slotM any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		r1 := alTail(xs)
+		if ((op == 70) &&
+			(nth(1, ins) == 11) &&
+			(nth(2, ins) >= 512) &&
+			pairp(r1) &&
+			alTruthy(func() any {
+				n1 := alHead(r1)
+				return ((alHead(n1) == 3) && (nth(1, n1) == 5) && (nth(3, n1) == 11) && alHas(slotM, nth(2, n1)))
+			}()) &&
+			alTruthy(xaBeX64R11DeadAtP(alTail(r1)))) {
+			return xaBeX64TcOvfRewrite(alTail(r1), slotM, acc)
+		} else if ((op == 3) && (nth(1, ins) == 5) && alHas(slotM, nth(2, ins))) {
+			return xaBeX64TcOvfRewrite(r1, slotM, acc)
+		} else if ((op == 2) && (nth(2, ins) == 5) && alHas(slotM, nth(3, ins))) {
+			return xaBeX64TcOvfRewrite(r1, slotM, alCons([]any{70, nth(1, ins), alGet(slotM, nth(3, ins))}, acc))
+		} else {
+			return xaBeX64TcOvfRewrite(r1, slotM, alCons(ins, acc))
+		}
+	}
+}
+
+// Eliminate eager `tc[512..] -> [rbp-k]` prologue/entry copies in acyclic call-free uncounted functions via direct `tc_load` (op 70).
+func xaBeX64TcOvfLeafFwd(ir any) any {
+	if (ir == nil) {
+		return ir
+	} else {
+		sc := xaBeX64TcOvfScan(ir, map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}, nil)
+		if (sc == nil) {
+			return ir
+		} else {
+			defs := nth(0, sc)
+			succsM := xaBeX64TcOvfCfgBuild(ir, nil, defs, map[any]any{})
+			if (!(alTruthy(xaBeX64TcOvfAcyclicP(mapKeys(defs), map[any]any{}, succsM)))) {
+				return ir
+			} else {
+				slotM := xaBeX64TcOvfFindSlots(ir, nth(1, sc), nth(2, sc), nth(3, sc), map[any]any{}, map[any]any{})
+				if (alLen(slotM) == 0) {
+					return ir
+				} else {
+					return xaBeX64TcOvfRewrite(ir, slotM, nil)
+				}
+			}
+		}
+	}
+}
+
+// Map each entry parameter name of `params` to its 0-based index (excluding params already annotated `"fix"`).
+// local
+func xaAirIpaFixPidxMap(params any, idx int64, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		p := alHead(params)
+		nm := xaAirVParamName(p)
+		ty := alStr(xaAirVParamType(p))
+		pf := xaAirVParamFacts(p)
+		return xaAirIpaFixPidxMap(
+			alTail(params),
+			alWrap((idx + 1)),
+			func() any { if (alEqual(ty, "val") && (!(alTruthy(xaAirVHasFactP(pf, "fix"))))) { return alPut(acc, nm, idx) }; return acc }(),
+		)
+	}
+}
+
+// Scan entry block instructions for `(h.check (kind fix) (var p))` guards, returning map `param-idx -> t`.
+// local
+func xaAirIpaFixScanEntry(insts any, i int64, n int64, pidxM any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		nacc := func() any {
+			if (alEqual(op, "h.check") &&
+				pairp(args) &&
+				pairp(alTail(args)) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-kind")) &&
+				alEqual(xaAirVOpArg1(alHead(args)), "fix") &&
+				alEq(xaAirVOpTag(alHead(alTail(args))), alSym("var"))) {
+				idx := alGet(pidxM, xaAirVOpArg1(alHead(alTail(args))))
+				if (idx == nil) {
+					return acc
+				} else {
+					return alPut(acc, idx, true)
+				}
+			} else {
+				return acc
+			}
+		}()
+		return xaAirIpaFixScanEntry(insts, alWrap((i + 1)), n, pidxM, nacc)
+	}
+}
+
+// Collect pure single-return candidates with `>= 2` entry `h.check fix` param guards and zero entry predecessors into `fn-name -> (fn . fix-idx-m)`.
+// local
+func xaAirIpaFixCands(funcs any, acc any) any {
+	if (funcs == nil) {
+		return acc
+	} else {
+		fn := alHead(funcs)
+		blks := xaAirFnBlocks(fn)
+		nb := alLen(blks)
+		blkidx := xaAirFnBlkidx(fn)
+		nacc := func() any {
+			if (alEqual(xaAirFnCaps(fn), 0) &&
+				(xaListLen(xaAirFnRets(fn)) == 1) &&
+				(nb >= 1) &&
+				(!(blkidx == nil)) &&
+				(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(fn))) &&
+				(!(alTruthy(xaAirIpaHasHandlerP(blks, 0, nb)))) &&
+				(!(alTruthy(xaAirOptHInlineEntryHasPredP(blks, 0, nb, blkidx))))) {
+				blk0 := alVecRef(blks, 0)
+				pidxM := xaAirIpaFixPidxMap(xaAirBlkParams(blk0), 0, map[any]any{})
+				insts := xaAirBlkInsts(blk0)
+				fm := func() any { if (alLen(pidxM) < 2) { return map[any]any{} }; return xaAirIpaFixScanEntry(insts, 0, alLen(insts), pidxM, map[any]any{}) }()
+				if (alLen(fm) >= 2) {
+					return alPut(acc, xaAirFnName(fn), alCons(fn, fm))
+				} else {
+					return acc
+				}
+			} else {
+				return acc
+			}
+		}()
+		return xaAirIpaFixCands(alTail(funcs), nacc)
+	}
+}
+
+// Check whether every incoming edge operand in `edges` at param slot `pos` satisfies `xa-air-ipa-fix-op-p`.
+// local
+func xaAirIpaFixEdgesOkP(edges any, pos int64, blks any, vt any, incM any, fuel int64) any {
+	if (edges == nil) {
+		return true
+	} else if alTruthy(func() any {
+		args := alHead(edges)
+		return alAnd(
+			(pos < xaListLen(args)),
+			func() any {
+				return xaAirIpaFixOpP(nth(pos, args), blks, vt, incM, fuel)
+			},
+		)
+	}()) {
+		return xaAirIpaFixEdgesOkP(alTail(edges), pos, blks, vt, incM, fuel)
+	} else {
+		return nil
+	}
+}
+
+// Find 0-based index of `nm` in block parameter list `bparams`, or -1 if absent.
+// local
+func xaAirIpaFixBpPos(bparams any, nm any, i int64) any {
+	if (bparams == nil) {
+		return -1
+	} else if alEqual(xaAirVParamName(alHead(bparams)), nm) {
+		return i
+	} else {
+		return xaAirIpaFixBpPos(alTail(bparams), nm, alWrap((i + 1)))
+	}
+}
+
+// True when `opnd` is provably `"fix"` in `caller` (fixnum immediate, `"fix"` fact, fix-producing op, or all-fix phi).
+// local
+func xaAirIpaFixOpP(opnd any, blks any, vt any, incM any, fuel int64) any {
+	tag := xaAirVOpTag(opnd)
+	if alEq(tag, alSym("imm-i")) {
+		v := xaAirVOpArg1(opnd)
+		return alAnd(
+			numberp(v),
+			func() any {
+				return alAnd((!f64p(v)), func() any { return xaAirLFixnumFits(v) })
+			},
+		)
+	} else if alEq(tag, alSym("var")) {
+		vn := xaAirVOpArg1(opnd)
+		ve := alGet(vt, vn)
+		if (ve == nil) {
+			return nil
+		} else if alTruthy(xaAirVHasFactP(nth(2, ve), "fix")) {
+			return true
+		} else if ((nth(3, ve) >= 0) && (nth(4, ve) >= 0)) {
+			ins := alVecRef(xaAirBlkInsts(alVecRef(blks, nth(3, ve))), nth(4, ve))
+			op := alStr(xaAirInstOp(ins))
+			args := xaAirInstArgs(ins)
+			return (alEqual(xaAirOptHDefProvenFact(op, args), "fix") ||
+				(alEqual(op, "h.check") &&
+					pairp(args) &&
+					alEq(xaAirVOpTag(alHead(args)), alSym("imm-kind")) &&
+					alEqual(xaAirVOpArg1(alHead(args)), "fix")))
+		} else if ((fuel > 0) && (nth(3, ve) > 0) && (nth(4, ve) < 0)) {
+			blk := alVecRef(blks, nth(3, ve))
+			pos := xaAirIpaFixBpPos(xaAirBlkParams(blk), vn, 0)
+			eds := alGet(incM, xaAirBlkName(blk))
+			return alAnd(
+				(pos >= 0),
+				func() any {
+					return alAnd(
+						pairp(eds),
+						func() any {
+							return xaAirIpaFixEdgesOkP(eds, pos, blks, vt, incM, alWrap((fuel - 1)))
+						},
+					)
+				},
+			)
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
+// local
+func xaAirIpaFixArgsOkP(cargs any, idx int64, fixIdxM any, blks any, vt any, incM any) any {
+	if (cargs == nil) {
+		return true
+	} else if (alHas(fixIdxM, idx) && (!(alTruthy(xaAirIpaFixOpP(alHead(cargs), blks, vt, incM, 2))))) {
+		return nil
+	} else {
+		return xaAirIpaFixArgsOkP(alTail(cargs), alWrap((idx + 1)), fixIdxM, blks, vt, incM)
+	}
+}
+
+// Annotate entry parameters whose index is in `fix-idx-m` with `"fix"` fact.
+// local
+func xaAirIpaFixAddPfacts(params any, idx int64, fixIdxM any, acc any) any {
+	if (params == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(params)
+		nm := xaAirVParamName(p)
+		ty := xaAirVParamType(p)
+		pf := xaAirVParamFacts(p)
+		np := func() any { if (alHas(fixIdxM, idx) && (!(alTruthy(xaAirVHasFactP(pf, "fix"))))) { return []any{nm, ty, alCons("fix", pf)} }; return p }()
+		return xaAirIpaFixAddPfacts(alTail(params), alWrap((idx + 1)), fixIdxM, alCons(np, acc))
+	}
+}
+
+// Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
+// local
+func xaAirIpaFixMakeClone(fn any, fixIdxM any, newName any) any {
+	blks := xaAirFnBlocks(fn)
+	nb := alLen(blks)
+	blk0 := alVecRef(blks, 0)
+	nparams := xaAirIpaFixAddPfacts(xaAirBlkParams(blk0), 0, fixIdxM, nil)
+	nblk0 := xaAirMkBlk(
+		0,
+		xaAirBlkName(blk0),
+		nparams,
+		xaAirBlkInsts(blk0),
+		xaAirBlkTerm(blk0),
+		xaAirBlkAttrs(blk0),
+	)
+	nblks := xaAirOptHMergeBlks(blks, 0, nb, alPut(map[any]any{}, 0, nblk0), nil)
+	nattrs := xaAirIpaStripCloneAttrs(xaAirFnAttrs(fn), nil)
+	cfn := xaAirMkFn(
+		newName,
+		nparams,
+		xaAirFnRets(fn),
+		xaAirFnEffects(fn),
+		xaAirFnCaps(fn),
+		nblks,
+		xaAirFnValtbl(fn),
+		xaAirFnValord(fn),
+		xaAirFnBlkidx(fn),
+		nattrs,
+	)
+	return xaAirOptRebuildFn(cfn, nblks)
+}
+
+// Rewrite eligible direct `call` instructions in one block to target `"fix"`-specialized clones (cap 64 clones/module).
+// local
+func xaAirIpaFixRwInsts(insts any, i int64, n int64, callerNm any, blks any, vt any, incM any, cands any, st any, acc any, chg any) any {
+	if (i >= n) {
+		return []any{
+			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(),
+			st,
+			chg,
+		}
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		args := xaAirInstArgs(ins)
+		attrs := xaAirInstAttrs(ins)
+		cn := func() any {
+			if (alEqual(op, "call") &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+				(!(alTruthy(xaAirVHasAttrP(attrs, "noinline")))) &&
+				(!(alTruthy(xaAirVHasAttrP(attrs, "ret-guard")))) &&
+				(!(alTruthy(xaAirVHasAttrP(attrs, "cap")))) &&
+				(!(alTruthy(xaAirVHasAttrP(attrs, "caps")))) &&
+				(!(alTruthy(xaAirVHasAttrP(attrs, "unique"))))) {
+				return alStr(xaAirVOpArg1(alHead(args)))
+			} else {
+				return nil
+			}
+		}()
+		ent := func() any { if ((cn == nil) || alEqual(cn, callerNm)) { return nil }; return alGet(cands, cn) }()
+		if ((!(ent == nil)) &&
+			(xaListLen(alTail(args)) == xaListLen(xaAirFnParams(alHead(ent)))) &&
+			alTruthy(xaAirIpaFixArgsOkP(alTail(args), 0, alTail(ent), blks, vt, incM))) {
+			clM := nth(0, st)
+			fm := nth(1, st)
+			clones := nth(2, st)
+			cnt := nth(3, st)
+			existing := alGet(clM, cn)
+			if (!(existing == nil)) {
+				nins := xaAirMkInst(
+					xaAirInstDsts(ins),
+					op,
+					alCons([]any{alSym("imm-sym"), existing}, alTail(args)),
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					attrs,
+				)
+				return xaAirIpaFixRwInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					callerNm,
+					blks,
+					vt,
+					incM,
+					cands,
+					st,
+					alCons(nins, acc),
+					true,
+				)
+			} else if (cnt >= 64) {
+				return xaAirIpaFixRwInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					callerNm,
+					blks,
+					vt,
+					incM,
+					cands,
+					st,
+					alCons(ins, acc),
+					chg,
+				)
+			} else {
+				newNm := alHead(xaAirIpaFreshName(alCat(cn, "__fx"), 0, fm))
+				cfn := xaAirIpaFixMakeClone(alHead(ent), alTail(ent), newNm)
+				nst := []any{alPut(clM, cn, newNm), alPut(fm, newNm, cfn), alCons(cfn, clones), alWrap((cnt + 1))}
+				nins := xaAirMkInst(
+					xaAirInstDsts(ins),
+					op,
+					alCons([]any{alSym("imm-sym"), newNm}, alTail(args)),
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					attrs,
+				)
+				return xaAirIpaFixRwInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					callerNm,
+					blks,
+					vt,
+					incM,
+					cands,
+					nst,
+					alCons(nins, acc),
+					true,
+				)
+			}
+		} else {
+			return xaAirIpaFixRwInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				callerNm,
+				blks,
+				vt,
+				incM,
+				cands,
+				st,
+				alCons(ins, acc),
+				chg,
+			)
+		}
+	}
+}
+
+// Rewrite all blocks of one caller function for `xa-air-ipa-spec-fixnum`.
+// local
+func xaAirIpaFixRwBlks(blks any, b int64, nb int64, callerNm any, vt any, incM any, cands any, st any, acc any, chg any) any {
+	if (b >= nb) {
+		return []any{
+			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return blks }(),
+			st,
+			chg,
+		}
+	} else {
+		blk := alVecRef(blks, b)
+		insts := xaAirBlkInsts(blk)
+		r := xaAirIpaFixRwInsts(insts, 0, alLen(insts), callerNm, blks, vt, incM, cands, st, nil, nil)
+		nblk := func() any {
+			if alTruthy(nth(2, r)) {
+				return xaAirMkBlk(
+					b,
+					xaAirBlkName(blk),
+					xaAirBlkParams(blk),
+					nth(0, r),
+					xaAirBlkTerm(blk),
+					xaAirBlkAttrs(blk),
+				)
+			} else {
+				return blk
+			}
+		}()
+		return xaAirIpaFixRwBlks(
+			blks,
+			alWrap((b + 1)),
+			nb,
+			callerNm,
+			vt,
+			incM,
+			cands,
+			nth(1, r),
+			alCons(nblk, acc),
+			alOr(chg, func() any { return nth(2, r) }),
+		)
+	}
+}
+
+// True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+// local
+func xaAirIpaFixHasSiteP(blks any, b int64, nb int64, callerNm any, cands any) any {
+	if (b >= nb) {
+		return nil
+	} else if alTruthy(xaAirOptHInlineInstsSiteP(
+		xaAirBlkInsts(alVecRef(blks, b)),
+		0,
+		alLen(xaAirBlkInsts(alVecRef(blks, b))),
+		cands,
+		callerNm,
+	)) {
+		return true
+	} else {
+		return xaAirIpaFixHasSiteP(blks, alWrap((b + 1)), nb, callerNm, cands)
+	}
+}
+
+// Loop over all module functions rewriting provably-`"fix"` calls to specialized clones.
+// local
+func xaAirIpaFixFnsLoop(fns any, cands any, st any, acc any, chg any) any {
+	if (fns == nil) {
+		return []any{reverse(acc), st, chg}
+	} else {
+		fn := alHead(fns)
+		blks := xaAirFnBlocks(fn)
+		nb := alLen(blks)
+		nm := xaAirFnName(fn)
+		if (!(alTruthy(xaAirIpaFixHasSiteP(blks, 0, nb, nm, cands)))) {
+			return xaAirIpaFixFnsLoop(alTail(fns), cands, st, alCons(fn, acc), chg)
+		} else {
+			incM := xaAirIpaCollectInc(blks, 0, nb, map[any]any{})
+			r := xaAirIpaFixRwBlks(blks, 0, nb, nm, xaAirFnValtbl(fn), incM, cands, st, nil, nil)
+			nfn := func() any { if alTruthy(nth(2, r)) { return xaAirOptRebuildFn(fn, nth(0, r)) }; return fn }()
+			return xaAirIpaFixFnsLoop(
+				alTail(fns),
+				cands,
+				nth(1, r),
+				alCons(nfn, acc),
+				alOr(chg, func() any { return nth(2, r) }),
+			)
+		}
+	}
+}
+
+// Count how many call-site operands in `cargs` are compile-time constants (`h.const` / imm) in `vt`.
+func xaAirOptHInlineConstArgs(cargs any, vt any, acc int64) any {
+	if (cargs == nil) {
+		return acc
+	} else {
+		op := alHead(cargs)
+		tag := xaAirVOpTag(op)
+		isC := func() any {
+			if (alEq(tag, alSym("imm-i")) || alEq(tag, alSym("imm-nil")) || alEq(tag, alSym("imm-t"))) {
+				return true
+			} else if alEq(tag, alSym("var")) {
+				ve := alGet(vt, xaAirVOpArg1(op))
+				return ((!(ve == nil)) && alEqual(nth(5, ve), "h.const"))
+			} else {
+				return nil
+			}
+		}()
+		return xaAirOptHInlineConstArgs(
+			alTail(cargs),
+			vt,
+			func() any { if alTruthy(isC) { return alWrap((acc + 1)) }; return acc }(),
+		)
+	}
+}
+
+// Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
+// private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+func xaAirIpaSpecFixnum(funcs any) any {
+	cands := xaAirIpaFixCands(funcs, map[any]any{})
+	if (alLen(cands) == 0) {
+		return funcs
+	} else {
+		fm := xaAirSroaFnMap(funcs, map[any]any{})
+		r := xaAirIpaFixFnsLoop(funcs, cands, []any{map[any]any{}, fm, nil, 0}, nil, nil)
+		if (!(alTruthy(nth(2, r)))) {
+			return funcs
+		} else {
+			return xaAppendFast(nth(0, r), reverse(nth(2, nth(1, r))))
 		}
 	}
 }

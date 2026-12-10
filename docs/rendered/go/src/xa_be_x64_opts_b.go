@@ -614,7 +614,7 @@ func xaBeX64PeepholeSvEx(irList any, fr any, hasJtblP any, hasFpGetP any, cmodIn
 		p3 := xaBeX64PostLvBrClean(p2o, ref0, coldFirst, xaBeX64FrCountedP(fr))
 		p3h := xaBeX64SteadyPeep(p3, fr, hasFpGetP, callArityM, safeSlotMin, cmodOut)
 		p4 := xaBeX64DeadMvClear(p3h, fr, svM)
-		p4x := xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin)
+		p4x := xaBeX64FwdImmOvfStores(xaBeX64XsPeep(p4, fr, hasFpGetP, safeSlotMin), safeSlotMin)
 		return xaBeX64DeadSlotStores(p4x, fr, safeSlotMin, hasFpGetP)
 	}
 }
@@ -1357,22 +1357,24 @@ func xaBeX64RcsPatchHdr(xs any, oldHdr any, newHdr any, acc any) any {
 // explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
 // callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
 // and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-func xaBeX64RemapCalleeSavedEx(ir any, fr any, cloSelfVids any, hasFpGetP any, callArityM any, mvRetP any) any {
-	if ((ir == nil) ||
+func xaBeX64RemapCalleeSavedEx(ir0 any, fr any, cloSelfVids any, hasFpGetP any, callArityM any, mvRetP any) any {
+	if ((ir0 == nil) ||
 		alTruthy(xaBeX64FrFramelessP(fr)) ||
 		alTruthy(xaBeX64FrCountedP(fr)) ||
 		(!(xaBeX64FrProfFid(fr) == nil)) ||
 		alTruthy(xaBeX64FrHasSimd(fr)) ||
 		(xaBeX64FrAllocaBase(fr) < 0) ||
 		alTruthy(hasFpGetP)) {
-		return ir
+		return ir0
 	} else if (xaBeX64FrSavedRawOffs(fr) == nil) {
+		ir := xaBeX64TcOvfLeafFwd(ir0)
 		if alTruthy(xaBeX64RcsCanStripFrameP(ir, nil)) {
 			return xaBeX64RcsStripFrame(ir, nil, nil)
 		} else {
 			return ir
 		}
 	} else {
+		ir := xaBeX64TcOvfLeafFwd(ir0)
 		sraw := xaBeX64FrSavedRawOffs(fr)
 		sb := xaBeX64RcsBuildSaved(sraw, nil, map[any]any{}, 0)
 		csList := nth(0, sb)

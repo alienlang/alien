@@ -514,6 +514,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_opt_h_has_handler_in_edge_p(auto in_edges);
 [[nodiscard]] AlVal xa_air_opt_h_facts_multi(auto blocks, auto blkidx, int64_t nb);
 [[nodiscard]] AlVal xa_air_opt_facts_del_unique(auto facts);
+[[nodiscard]] AlVal xa_air_opt_h_fn_leaf_only_p(auto fn);
 [[nodiscard]] AlVal xa_air_opt_h_refold_loop(auto blocks, auto blkidx, int64_t fuel, auto chg, auto literals);
 [[nodiscard]] AlVal xa_air_opt_h_term_folded_p(auto old, auto new_, int64_t b, int64_t nb);
 
@@ -3780,7 +3781,7 @@ inline std::string al_string_downcase(std::string s) {
         if (nrets > int64_t{1}) {
           return int64_t{64};
         } else {
-          return int64_t{320};
+          return int64_t{360};
         }
       } else if (nrets > int64_t{1}) {
         return int64_t{160};
@@ -3828,7 +3829,7 @@ inline std::string al_string_downcase(std::string s) {
       );
     } else if ((nb >= int64_t{2}) &&
       (nrets <= int64_t{4}) &&
-      al_truthy((al_truthy(pure_p) ? (nb <= ((nrets > int64_t{1}) ? int64_t{12} : int64_t{48})) : (nb <= ((nrets > int64_t{1}) ? int64_t{28} : int64_t{36}))))) {
+      al_truthy((al_truthy(pure_p) ? (nb <= ((nrets > int64_t{1}) ? int64_t{12} : int64_t{180})) : (nb <= ((nrets > int64_t{1}) ? int64_t{28} : int64_t{36}))))) {
       const auto blk0 = al_at_c<0>(blocks);
       const auto blkidx = xa_air_fn_blkidx(fn);
       return al_and(
@@ -4981,8 +4982,45 @@ inline std::string al_string_downcase(std::string s) {
       const auto cblk0 = al_at_c<0>(cblocks);
       const auto cparams = xa_air_blk_params(cblk0);
       const auto tot_cni = al_if((cnb == int64_t{1}), [&]() { return al_len(xa_air_blk_insts(cblk0)); }, [&]() { return xa_air_opt_h_inline_count_insts_blks(cblocks, int64_t{0}, cnb, int64_t{0}); });
-      const auto est_max = al_fx_add(tot_cni, al_fx_add(xa_list_len(cargs), al_fx_add(xa_list_len(dsts), cnb)));
-      const auto caller_budget = ((callee_caps == int64_t{0}) ? int64_t{360} : int64_t{300});
+      const auto nargs = xa_list_len(cargs);
+      const auto est_raw = al_fx_add(tot_cni, al_fx_add(nargs, al_fx_add(xa_list_len(dsts), cnb)));
+      const auto tiny_leaf = al_and(
+        (callee_caps == int64_t{0}),
+        [&]() -> AlVal {
+          return al_and(
+            (tot_cni <= int64_t{20}),
+            [&]() -> AlVal {
+              return xa_air_opt_h_fn_leaf_only_p(callee);
+            }
+          );
+        }
+      );
+      const auto const_bonus = al_and(
+        (callee_caps == int64_t{0}),
+        [&]() -> AlVal {
+          return al_and(
+            (nargs >= int64_t{4}),
+            [&]() -> AlVal {
+              return [&]() -> AlVal {
+                const auto nc = xa_air_opt_h_inline_const_args(cargs, cur_vt, int64_t{0});
+                return ((nc >= int64_t{4}) && (al_fx_mul(nc, int64_t{2}) >= nargs));
+              }();
+            }
+          );
+        }
+      );
+      const auto est_max = al_if((al_truthy(tiny_leaf) || al_truthy(const_bonus)), [&]() { return al_shr(est_raw, int64_t{2}); }, [&]() { return est_raw; });
+      const auto caller_budget = [&]() -> AlVal {
+        if (al_truthy(tiny_leaf)) {
+          return int64_t{1600};
+        } else if (al_truthy(const_bonus)) {
+          return int64_t{1200};
+        } else if (callee_caps == int64_t{0}) {
+          return int64_t{400};
+        } else {
+          return int64_t{300};
+        }
+      }();
       const auto can_inline = al_and(
         xa_air_cap_allowed_p(callee_caps, caller_caps),
         [&]() -> AlVal {
@@ -5171,7 +5209,14 @@ inline std::string al_string_downcase(std::string s) {
           ),
           nullptr
         );
-        const auto net_added = al_fx_add(tot_cni, al_fx_add(bp_emit, cnb));
+        const auto net_added = [&]() -> AlVal {
+          const auto raw = al_fx_add(tot_cni, al_fx_add(bp_emit, cnb));
+          if (al_truthy(tiny_leaf) || al_truthy(const_bonus)) {
+            return al_shr(raw, int64_t{2});
+          } else {
+            return raw;
+          }
+        }();
         return xa_air_opt_h_inline_insts(
           insts,
           al_fx_add(i, int64_t{1}),
@@ -6033,12 +6078,14 @@ inline std::string al_string_downcase(std::string s) {
   return xa_air_w13b_promote_mod(
     xa_air_ipa_ret_sroa(
       xa_air_opt_h_inline_leaf_loops_fns(
-        xa_air_opt_h_inline_local_fns(
-          xa_air_ipa_spec_hof(
-            xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+        xa_air_ipa_spec_fixnum(
+          xa_air_opt_h_inline_local_fns(
+            xa_air_ipa_spec_hof(
+              xa_air_sroa_clo_fns(xa_air_opt_h_known_clo_local(funcs), data_kinds),
+              data_kinds
+            ),
             data_kinds
-          ),
-          data_kinds
+          )
         ),
         data_kinds
       ),

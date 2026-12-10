@@ -2860,6 +2860,18 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
         ),
         xrtMkJob(
             "temp-cmd",
+            "p5-high-arity-leaf-inline",
+            "",
+            [
+                repo,
+                needCd,
+                "p5arity",
+                xrtAlnScript(repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "alien-s-selftest",
             "",
             [repo, needCd, "alien-s", xrtAlnScript(repo, "tests/run_alien_s_selftest.aln", nil), envS]

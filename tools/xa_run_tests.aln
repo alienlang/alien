@@ -1834,6 +1834,8 @@
       (vec repo need-cd "p3dwarf" (xrt-aln-script repo "tests/compiler/p3_dwarf_a64_macho_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p4-dwarf-locals-inlined (-g)" ""
       (vec repo need-cd "p4dwarf" (xrt-aln-script repo "tests/compiler/p4_dwarf_locals_inlined_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p5-high-arity-leaf-inline" ""
+      (vec repo need-cd "p5arity" (xrt-aln-script repo "tests/compiler/p5_high_arity_leaf_inline_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-selftest" ""
       (vec repo need-cd "alien-s" (xrt-aln-script repo "tests/run_alien_s_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-s2-mmio-test" ""

@@ -486,7 +486,7 @@ pub fn xa_be_x64_peephole_sv_ex(ir_list: Val, fr: Val, has_jtbl_p: Val, has_fp_g
         let p3 = xa_be_x64_post_lv_br_clean(p2o, ref0, cold_first, xa_be_x64_fr_counted_p(fr));
         let p3h = xa_be_x64_steady_peep(p3, fr, has_fp_get_p, call_arity_m, safe_slot_min, cmod_out);
         let p4 = xa_be_x64_dead_mv_clear(p3h, fr, sv_m);
-        let p4x = xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min);
+        let p4x = xa_be_x64_fwd_imm_ovf_stores(xa_be_x64_xs_peep(p4, fr, has_fp_get_p, safe_slot_min), safe_slot_min);
         xa_be_x64_dead_slot_stores(p4x, fr, safe_slot_min, has_fp_get_p)
     }
 }
@@ -1222,22 +1222,24 @@ fn xa_be_x64_rcs_patch_hdr(xs: Val, old_hdr: Val, new_hdr: Val, acc: Val) -> Val
 /// explicit `mv-ret-p` keeping `rdx`/`rcx`/`r8` live at `ret` for `raw-mv` and multi-return `no-tc` functions) to remap
 /// callee-saved GPRs into free caller-saved GPRs, drops their saves/restores (updating any no-heap-regs header tag),
 /// and recovers a 100% frameless leaf whenever all callee-saved regs, calls, and frame accesses vanish.
-pub fn xa_be_x64_remap_callee_saved_ex(ir: Val, fr: Val, clo_self_vids: Val, has_fp_get_p: Val, call_arity_m: Val, mv_ret_p: Val) -> Val {
-    if (ir.is_none() ||
+pub fn xa_be_x64_remap_callee_saved_ex(ir0: Val, fr: Val, clo_self_vids: Val, has_fp_get_p: Val, call_arity_m: Val, mv_ret_p: Val) -> Val {
+    if (ir0.is_none() ||
         al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
         al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
         (!xa_be_x64_fr_prof_fid(fr).is_none()) ||
         al_truthy(&(xa_be_x64_fr_has_simd(fr))) ||
         (xa_be_x64_fr_alloca_base(fr) < 0) ||
         al_truthy(&(has_fp_get_p))) {
-        ir
+        ir0
     } else if xa_be_x64_fr_saved_raw_offs(fr).is_none() {
+        let ir = xa_be_x64_tc_ovf_leaf_fwd(ir0);
         if al_truthy(&(xa_be_x64_rcs_can_strip_frame_p(ir, None))) {
             xa_be_x64_rcs_strip_frame(ir, None, None)
         } else {
             ir
         }
     } else {
+        let ir = xa_be_x64_tc_ovf_leaf_fwd(ir0);
         let sraw = xa_be_x64_fr_saved_raw_offs(fr);
         let sb = xa_be_x64_rcs_build_saved(sraw, None, HashMap::new(), 0);
         let cs_list = nth(0, sb);
