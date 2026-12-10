@@ -12,6 +12,7 @@
     AdrsTableRows make-adrstablerows adrstablerows-tid adrstablerows-rows
     AdrsPayload make-adrspayload adrspayload-schema-bytes adrspayload-schema adrspayload-table-rows
     u60-to-dec add-u60 mul-u60 sort-i64
+    push-i61! read-i61 push-u16! u16-at push-row-vals! dec-row-vals valid-vals-p tid-in-mts-p
     adsc-encode adsc-decode
     admw-encode admw-decode
     admm-encode admm-decode
@@ -125,15 +126,15 @@
     (if (null xs) acc (sort-i64 (cdr xs) (ins-i64 (car xs) acc nil))))
 
   ;; Push u16 little-endian into sb.
-  (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf
+  (def push-u16! ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
 
   ;; Read u16 little-endian at off.
-  (def- u16-at ((s str) (off i64)) -> i64
+  (def u16-at ((s str) (off i64)) -> i64
     (fxor (char-code-at s off) (fxshl (char-code-at s (fx+ off 1)) 8)))
 
   ;; Push signed 61-bit integer in canonical LE two's complement into sb.
-  (def- push-i61! ((sb !strbuf) (n i64)) -> !strbuf
+  (def push-i61! ((sb !strbuf) (n i64)) -> !strbuf
     (if (fx>= n 0)
       (strbuf-push-u64! sb n)
       (let ((lo (fxand n 4294967295))
@@ -141,7 +142,7 @@
         (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
 
   ;; Decode canonical signed 61-bit two's-complement integer at off; returns (values val ok?).
-  (def- read-i61 ((raw str) (off i64)) -> (values i64 bool)
+  (def read-i61 ((raw str) (off i64)) -> (values i64 bool)
     (let* ((lo (bytes-u32-at raw off))
            (hi (bytes-u32-at raw (fx+ off 4)))
            (top4 (fxand hi 4026531840)))
@@ -248,6 +249,23 @@
                      (if (utf8-loop sl 0 blen) (values (dbt/DbText sl) (fx+ s0 blen) t) (values (dbt/DbNull) p nil))
                      (values (dbt/DbBytes sl) (fx+ s0 blen) t)))))))
           (t (values (dbt/DbNull) off nil))))))
+
+  ;; Push canonical row values payload (u16 column count + canonical DbVals) into sb.
+  (def push-row-vals! ((sb !strbuf) (vs (vec dbt/DbVal))) -> !strbuf
+    (let ((nc (vec-len vs)))
+      (push-vals! (push-u16! sb nc) vs 0 nc)))
+
+  ;; Decode canonical row values payload (u16 column count + canonical DbVals) from raw[off..end) with exact end check.
+  (def dec-row-vals ((raw str) (off i64) (end i64)) -> (res/Result (vec dbt/DbVal) CodecErr)
+    (if (fx> (fx+ off 2) end)
+      (res/Err (CodecBadPayload))
+      (let ((nc (u16-at raw off)))
+        (if (or (fx< nc 1) (fx> nc (val/MAX-COLS)))
+          (res/Err (CodecBadPayload))
+          (match (dec-vals-loop raw (fx+ off 2) end 0 nc (vec-make nc (dbt/DbNull)))
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (if (fx= (cdr pr) end) (res/Ok (car pr)) (res/Err (CodecBadPayload)))))))))
 
   ;; Decode ncols DbVals into a fresh vector (100% tail-recursive).
   (def- dec-vals-loop ((raw str) (off i64) (end i64) (i i64) (ncols i64) (out (!vec dbt/DbVal)))
@@ -539,7 +557,7 @@
       ((dbt/DbBytes b) (fx<= (len b) (val/MAX-ROW-BYTES)))))
 
   ;; True iff every DbVal in vs[i..n) is valid for canonical encoding (100% tail-recursive).
-  (def- valid-vals-p ((vs (vec dbt/DbVal)) (i i64) (n i64)) -> bool
+  (def valid-vals-p ((vs (vec dbt/DbVal)) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (valid-dbval-p (vec-ref vs i))) nil)
@@ -688,7 +706,7 @@
           (rows-strict-p (cdr rs) t pk)))))
 
   ;; True iff tid appears in mts (100% tail-recursive).
-  (def- tid-in-mts-p ((tid i64) (mts (list val/MobileTable))) -> bool
+  (def tid-in-mts-p ((tid i64) (mts (list val/MobileTable))) -> bool
     (cond
       ((null mts) nil)
       ((fx= tid (dbt/tableschema-id (val/mobiletable-schema (car mts)))) t)
