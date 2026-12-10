@@ -2437,6 +2437,11 @@ func xatThreadBadHeadP(h any) any {
 		alEqual(h, "case") ||
 		alEqual(h, "match") ||
 		alEqual(h, "recv-match") ||
+		alEqual(h, "if-some") ||
+		alEqual(h, "when-some") ||
+		alEqual(h, "if-match") ||
+		alEqual(h, "when-match") ||
+		alEqual(h, "pack-dyn") ||
 		alEqual(h, "let") ||
 		alEqual(h, "let*") ||
 		alEqual(h, "par-let") ||
@@ -2466,6 +2471,10 @@ func xatThreadBadHeadP(h any) any {
 		alEqual(h, "future") ||
 		alEqual(h, "map") ||
 		alEqual(h, "->>") ||
+		alEqual(h, "quasiquote") ||
+		alEqual(h, "unquote") ||
+		alEqual(h, "unquote-splicing") ||
+		alEqual(h, "defmacro") ||
 		alEqual(h, "newtype"))
 }
 
