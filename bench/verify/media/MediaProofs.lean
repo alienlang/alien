@@ -3410,6 +3410,413 @@ theorem p11_anmf_rect_in_canvas_bounds (x y fw fh cw ch dx dy : Int)
   omega
 
 -- ===========================================================================
+-- P12-P13: JPEG decode frame geometry, scan header spec, and AC step bounds
+-- ===========================================================================
+
+private theorem shl_small_id (a k d : Int) (ha0 : 0 ≤ a) (ha1 : a * d < 1152921504606846976)
+    (hk0 : 0 ≤ k) (hk1 : k < 64) (hd : (2 : Int) ^ k.toNat = d) (hd0 : 1 ≤ d) :
+    aFxShlInt a k = a * d := by
+  unfold aFxShlInt
+  rw [wrap_id k (by omega) (by omega)]
+  have e : Int.emod k 64 = k := Int.emod_eq_of_lt hk0 hk1
+  rw [e]
+  dsimp only
+  have ha_lt : a < aFxModVal := by
+    have hle : a ≤ a * d := by
+      have := Int.mul_le_mul_of_nonneg_left hd0 ha0
+      omega
+    unfold aFxModVal; omega
+  have he : Int.emod a aFxModVal = a := Int.emod_eq_of_lt ha0 ha_lt
+  rw [he]
+  have hsh : Int.ofNat (a.toNat <<< k.toNat) = a * d := by
+    rw [Nat.shiftLeft_eq]
+    have hpow : (2 : Nat) ^ k.toNat = d.toNat := by
+      have h1 : Int.ofNat ((2 : Nat) ^ k.toNat) = (2 : Int) ^ k.toNat := by
+        induction k.toNat with
+        | zero => rfl
+        | succ m ih =>
+          rw [Nat.pow_succ, Int.pow_succ]
+          have hm : Int.ofNat (2 ^ m * 2) = Int.ofNat (2 ^ m) * Int.ofNat 2 := rfl
+          rw [hm, ih]; rfl
+      have h2 : Int.ofNat d.toNat = d := Int.toNat_of_nonneg (by omega)
+      exact Int.ofNat.inj (by rw [h1, h2]; exact hd)
+    rw [hpow]
+    have hmul : Int.ofNat (a.toNat * d.toNat) = Int.ofNat a.toNat * Int.ofNat d.toNat := rfl
+    have hta : Int.ofNat a.toNat = a := Int.toNat_of_nonneg ha0
+    have htd : Int.ofNat d.toNat = d := Int.toNat_of_nonneg (by omega)
+    rw [hmul, hta, htd]
+  rw [hsh]
+  have hprod0 : 0 ≤ a * d := Int.mul_nonneg ha0 (by omega)
+  exact wrap_id (a * d) (by omega) ha1
+
+private theorem ceil_div_id (a b : Int) (ha0 : 1 ≤ a) (ha1 : a ≤ 65535)
+    (hb0 : 1 ≤ b) (hb1 : b ≤ 32) :
+    media_geom_ceil_div_typed a b = (a + b - 1) / b := by
+  unfold media_geom_ceil_div_typed
+  rw [wrap_id b (by omega) (by omega), wrap_c 0]
+  have hnot : ¬(b ≤ 0) := by omega
+  simp only [hnot, dite_false]
+  rw [sub_id b 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      add_id a (b - 1) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  unfold aFxDivInt
+  rw [wrap_id (a + (b - 1)) (by omega) (by omega), wrap_id b (by omega) (by omega)]
+  have hnz : (b == 0) = false := by
+    cases hb : (b == 0)
+    · rfl
+    · have : b = 0 := beq_iff_eq.mp hb; omega
+  simp only [hnz, Bool.false_eq_true, ite_false]
+  have hf : Int.fdiv (a + (b - 1)) b = (a + b - 1) / b := by
+    have heq : a + (b - 1) = a + b - 1 := by omega
+    rw [heq, Int.fdiv_eq_ediv_of_nonneg _ (by omega)]
+  rw [hf]
+  have hq0 : 0 ≤ (a + b - 1) / b := Int.ediv_nonneg (by omega) (by omega)
+  have hq1 : (a + b - 1) / b ≤ a + b - 1 := Int.ediv_le_self b (by omega)
+  exact wrap_id _ (by omega) (by omega)
+
+private theorem jpeg_active_axis_le (n s m : Int) (hn0 : 1 ≤ n) (hn1 : n ≤ 65535)
+    (hs0 : 1 ≤ s) (hs1 : s ≤ m) (hm1 : m ≤ 4) :
+    1 ≤ ((n * s + m - 1) / m + 7) / 8 ∧
+    ((n * s + m - 1) / m + 7) / 8 ≤ ((n + 8 * m - 1) / (8 * m)) * s := by
+  have hm_cases : m = 1 ∨ m = 2 ∨ m = 3 ∨ m = 4 := by omega
+  have hs_cases : s = 1 ∨ s = 2 ∨ s = 3 ∨ s = 4 := by omega
+  rcases hm_cases with rfl | rfl | rfl | rfl <;>
+    rcases hs_cases with rfl | rfl | rfl | rfl <;> omega
+
+def jpegActiveBlks (w h hi vi mh mv : Int) : Int :=
+  (((w * hi + mh - 1) / mh + 7) / 8) * (((h * vi + mv - 1) / mv + 7) / 8)
+
+def jpegCompWordsSpec (idx ncomp hi vi mcols mrows : Int) (prog : Bool) : Int :=
+  if idx < ncomp then
+    let nblks := (mcols * hi) * (mrows * vi)
+    (if prog then 32 * nblks else 16 * nblks) + 4
+  else 0
+
+private theorem jpeg_active_blks_le (w h hi vi mh mv : Int)
+    (hw0 : 1 ≤ w) (hw1 : w ≤ 65535) (hh0 : 1 ≤ h) (hh1 : h ≤ 65535)
+    (hhi0 : 1 ≤ hi) (hhi1 : hi ≤ mh) (hmh1 : mh ≤ 4)
+    (hvi0 : 1 ≤ vi) (hvi1 : vi ≤ mv) (hmv1 : mv ≤ 4) :
+    1 ≤ jpegActiveBlks w h hi vi mh mv ∧
+    jpegActiveBlks w h hi vi mh mv ≤ (((w + 8 * mh - 1) / (8 * mh)) * hi) * (((h + 8 * mv - 1) / (8 * mv)) * vi) := by
+  unfold jpegActiveBlks
+  have hx := jpeg_active_axis_le w hi mh hw0 hw1 hhi0 hhi1 hmh1
+  have hy := jpeg_active_axis_le h vi mv hh0 hh1 hvi0 hvi1 hmv1
+  refine ⟨?_, mul_le_prod (by omega) hx.2 (by omega) hy.2⟩
+  have := mul_le_prod (by decide : (0 : Int) ≤ 1) hx.1 (by decide : (0 : Int) ≤ 1) hy.1
+  omega
+
+private theorem jpeg_comp_words_eq (idx ncomp hi vi mcols mrows : Int) (prog : Bool)
+    (hidx0 : 0 ≤ idx) (hidx1 : idx ≤ 3) (hn0 : 1 ≤ ncomp) (hn1 : ncomp ≤ 4)
+    (hhi0 : 0 ≤ hi) (hhi1 : hi ≤ 4) (hvi0 : 0 ≤ vi) (hvi1 : vi ≤ 4)
+    (hmc0 : 1 ≤ mcols) (hmc1 : mcols ≤ 8192) (hmr0 : 1 ≤ mrows) (hmr1 : mrows ≤ 8192) :
+    media_geom_jpeg_comp_words_typed idx ncomp hi vi mcols mrows prog =
+      jpegCompWordsSpec idx ncomp hi vi mcols mrows prog := by
+  unfold media_geom_jpeg_comp_words_typed jpegCompWordsSpec
+  rw [wrap_id idx (by omega) (by omega), wrap_id ncomp (by omega) (by omega)]
+  by_cases hlt : idx < ncomp
+  · simp only [hlt, dite_true, ite_true]
+    have hbwi0 : 0 ≤ mcols * hi := Int.mul_nonneg (by omega) hhi0
+    have hbwi1 : mcols * hi ≤ 32768 := mul_le_prod (by omega) hmc1 hhi0 hhi1
+    have hbhi0 : 0 ≤ mrows * vi := Int.mul_nonneg (by omega) hvi0
+    have hbhi1 : mrows * vi ≤ 32768 := mul_le_prod (by omega) hmr1 hvi0 hvi1
+    have hnb0 : 0 ≤ (mcols * hi) * (mrows * vi) := Int.mul_nonneg hbwi0 hbhi0
+    have hnb1 : (mcols * hi) * (mrows * vi) ≤ 1073741824 := mul_le_prod hbwi0 hbwi1 hbhi0 hbhi1
+    rw [mul_id mcols hi (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        mul_id mrows vi (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        mul_id (mcols * hi) (mrows * vi) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    cases prog
+    · simp only [Bool.false_eq_true, dite_false, ite_false]
+      rw [shl_small_id _ 4 16 hnb0 (by omega) (by decide) (by decide) (by decide) (by decide),
+          add_id _ 4 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+      have hc : (mcols * hi) * (mrows * vi) * 16 = 16 * ((mcols * hi) * (mrows * vi)) := Int.mul_comm _ _
+      omega
+    · simp only [dite_true, ite_true]
+      rw [shl_small_id _ 5 32 hnb0 (by omega) (by decide) (by decide) (by decide) (by decide),
+          add_id _ 4 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+      have hc : (mcols * hi) * (mrows * vi) * 32 = 32 * ((mcols * hi) * (mrows * vi)) := Int.mul_comm _ _
+      omega
+  · simp only [hlt, dite_false, ite_false]
+
+private theorem max2_is_max (a b : Int) (ha1 : -1152921504606846976 ≤ a) (ha2 : a < 1152921504606846976)
+    (hb1 : -1152921504606846976 ≤ b) (hb2 : b < 1152921504606846976) :
+    media_geom_max2_typed a b = max a b := by
+  rw [max2_eq a b ha1 ha2 hb1 hb2]
+  simp only [Int.max_def]
+  split <;> split <;> omega
+
+theorem p12_jpeg_mcu_bounds_ok_sound (w h ncomp h1 v1 h2 v2 h3 v3 h4 v4 max_bytes : Int) (prog : Bool)
+    (hw0 : -1152921504606846976 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : -1152921504606846976 ≤ h) (hh1 : h < 1152921504606846976)
+    (hn0 : -1152921504606846976 ≤ ncomp) (hn1 : ncomp < 1152921504606846976)
+    (hh10 : -1152921504606846976 ≤ h1) (hh11 : h1 < 1152921504606846976)
+    (hv10 : -1152921504606846976 ≤ v1) (hv11 : v1 < 1152921504606846976)
+    (hh20 : -1152921504606846976 ≤ h2) (hh21 : h2 < 1152921504606846976)
+    (hv20 : -1152921504606846976 ≤ v2) (hv21 : v2 < 1152921504606846976)
+    (hh30 : -1152921504606846976 ≤ h3) (hh31 : h3 < 1152921504606846976)
+    (hv30 : -1152921504606846976 ≤ v3) (hv31 : v3 < 1152921504606846976)
+    (hh40 : -1152921504606846976 ≤ h4) (hh41 : h4 < 1152921504606846976)
+    (hv40 : -1152921504606846976 ≤ v4) (hv41 : v4 < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ max_bytes) (hmb1 : max_bytes < 1152921504606846976) :
+    media_geom_jpeg_mcu_bounds_ok_typed w h ncomp h1 v1 h2 v2 h3 v3 h4 v4 prog max_bytes = true →
+    let mh := max (max h1 h2) (max h3 h4)
+    let mv := max (max v1 v2) (max v3 v4)
+    let mcols := (w + 8 * mh - 1) / (8 * mh)
+    let mrows := (h + 8 * mv - 1) / (8 * mv)
+    let w1 := jpegCompWordsSpec 0 ncomp h1 v1 mcols mrows prog
+    let w2 := jpegCompWordsSpec 1 ncomp h2 v2 mcols mrows prog
+    let w3 := jpegCompWordsSpec 2 ncomp h3 v3 mcols mrows prog
+    let w4 := jpegCompWordsSpec 3 ncomp h4 v4 mcols mrows prog
+    1 ≤ w ∧ w ≤ 65535 ∧ 1 ≤ h ∧ h ≤ 65535 ∧ 1 ≤ ncomp ∧ ncomp ≤ 4 ∧ 1 ≤ max_bytes ∧
+    1 ≤ mh ∧ mh ≤ 4 ∧ 1 ≤ mv ∧ mv ≤ 4 ∧
+    (1 ≤ jpegActiveBlks w h h1 v1 mh mv ∧ jpegActiveBlks w h h1 v1 mh mv ≤ (mcols * h1) * (mrows * v1)) ∧
+    (2 ≤ ncomp → 1 ≤ jpegActiveBlks w h h2 v2 mh mv ∧ jpegActiveBlks w h h2 v2 mh mv ≤ (mcols * h2) * (mrows * v2)) ∧
+    (3 ≤ ncomp → 1 ≤ jpegActiveBlks w h h3 v3 mh mv ∧ jpegActiveBlks w h h3 v3 mh mv ≤ (mcols * h3) * (mrows * v3)) ∧
+    (4 ≤ ncomp → 1 ≤ jpegActiveBlks w h h4 v4 mh mv ∧ jpegActiveBlks w h h4 v4 mh mv ≤ (mcols * h4) * (mrows * v4)) ∧
+    w1 ≤ 134217724 ∧ w2 ≤ 134217724 ∧ w3 ≤ 134217724 ∧ w4 ≤ 134217724 ∧
+    (if prog then w * h * ncomp else 0) + 4 * (w1 + w2 + w3 + w4) ≤ max_bytes := by
+  dsimp only
+  unfold media_geom_jpeg_mcu_bounds_ok_typed
+  intro hok
+  rw [wrap_id w hw0 hw1, wrap_id h hh0 hh1, wrap_id ncomp hn0 hn1, wrap_id max_bytes hmb0 hmb1,
+      wrap_c 1, wrap_c 4, wrap_c 65535] at hok
+  have hw_lo : w ≥ 1 := by by_cases hc : w ≥ 1; exact hc; simp only [hc, dite_false, Bool.false_eq_true] at hok
+  have hw_hi : w ≤ 65535 := by by_cases hc : w ≤ 65535; exact hc; simp only [hw_lo, hc, dite_true, dite_false, Bool.false_eq_true] at hok
+  have hh_lo : h ≥ 1 := by by_cases hc : h ≥ 1; exact hc; simp only [hw_lo, hw_hi, hc, dite_true, dite_false, Bool.false_eq_true] at hok
+  have hh_hi : h ≤ 65535 := by by_cases hc : h ≤ 65535; exact hc; simp only [hw_lo, hw_hi, hh_lo, hc, dite_true, dite_false, Bool.false_eq_true] at hok
+  have hn_lo : ncomp ≥ 1 := by by_cases hc : ncomp ≥ 1; exact hc; simp only [hw_lo, hw_hi, hh_lo, hh_hi, hc, dite_true, dite_false, Bool.false_eq_true] at hok
+  have hn_hi : ncomp ≤ 4 := by by_cases hc : ncomp ≤ 4; exact hc; simp only [hw_lo, hw_hi, hh_lo, hh_hi, hn_lo, hc, dite_true, dite_false, Bool.false_eq_true] at hok
+  have hmb_lo : max_bytes ≥ 1 := by by_cases hc : max_bytes ≥ 1; exact hc; simp only [hw_lo, hw_hi, hh_lo, hh_hi, hn_lo, hn_hi, hc, dite_true, dite_false, Bool.false_eq_true] at hok
+  have hhv1 : media_geom_jpeg_comp_hv_ok_typed 0 ncomp h1 v1 = true := by
+    by_cases hc : media_geom_jpeg_comp_hv_ok_typed 0 ncomp h1 v1 = true; exact hc
+    simp only [hw_lo, hw_hi, hh_lo, hh_hi, hn_lo, hn_hi, hmb_lo, hc, dite_true, dite_false, Bool.false_eq_true] at hok
+  have hhv2 : media_geom_jpeg_comp_hv_ok_typed 1 ncomp h2 v2 = true := by
+    by_cases hc : media_geom_jpeg_comp_hv_ok_typed 1 ncomp h2 v2 = true; exact hc
+    simp only [hw_lo, hw_hi, hh_lo, hh_hi, hn_lo, hn_hi, hmb_lo, hhv1, hc, dite_true, dite_false, Bool.false_eq_true] at hok
+  have hhv3 : media_geom_jpeg_comp_hv_ok_typed 2 ncomp h3 v3 = true := by
+    by_cases hc : media_geom_jpeg_comp_hv_ok_typed 2 ncomp h3 v3 = true; exact hc
+    simp only [hw_lo, hw_hi, hh_lo, hh_hi, hn_lo, hn_hi, hmb_lo, hhv1, hhv2, hc, dite_true, dite_false, Bool.false_eq_true] at hok
+  have hhv4 : media_geom_jpeg_comp_hv_ok_typed 3 ncomp h4 v4 = true := by
+    by_cases hc : media_geom_jpeg_comp_hv_ok_typed 3 ncomp h4 v4 = true; exact hc
+    simp only [hw_lo, hw_hi, hh_lo, hh_hi, hn_lo, hn_hi, hmb_lo, hhv1, hhv2, hhv3, hc, dite_true, dite_false, Bool.false_eq_true] at hok
+  simp only [hw_lo, hw_hi, hh_lo, hh_hi, hn_lo, hn_hi, hmb_lo, hhv1, hhv2, hhv3, hhv4, dite_true] at hok
+  unfold media_geom_jpeg_comp_hv_ok_typed at hhv1 hhv2 hhv3 hhv4
+  rw [wrap_c 0, wrap_c 1, wrap_c 4, wrap_id ncomp hn0 hn1, wrap_id h1 hh10 hh11, wrap_id v1 hv10 hv11] at hhv1
+  rw [wrap_c 0, wrap_c 1, wrap_c 4, wrap_id ncomp hn0 hn1, wrap_id h2 hh20 hh21, wrap_id v2 hv20 hv21] at hhv2
+  rw [wrap_c 0, wrap_c 1, wrap_c 2, wrap_c 4, wrap_id ncomp hn0 hn1, wrap_id h3 hh30 hh31, wrap_id v3 hv30 hv31] at hhv3
+  rw [wrap_c 0, wrap_c 1, wrap_c 3, wrap_c 4, wrap_id ncomp hn0 hn1, wrap_id h4 hh40 hh41, wrap_id v4 hv40 hv41] at hhv4
+  have hc1 : 1 ≤ h1 ∧ h1 ≤ 4 ∧ 1 ≤ v1 ∧ v1 ≤ 4 := by
+    have h0n : (0 : Int) < ncomp := by omega
+    simp only [h0n, dite_true, Bool.and_eq_true, decide_eq_true_eq] at hhv1
+    omega
+  have hc2 : (2 ≤ ncomp → 1 ≤ h2 ∧ h2 ≤ 4 ∧ 1 ≤ v2 ∧ v2 ≤ 4) ∧ (ncomp < 2 → h2 = 0 ∧ v2 = 0) := by
+    by_cases hlt : (1 : Int) < ncomp
+    · simp only [hlt, dite_true, Bool.and_eq_true, decide_eq_true_eq] at hhv2
+      exact ⟨fun _ => by omega, fun h => by omega⟩
+    · simp only [hlt, dite_false, Bool.and_eq_true, decide_eq_true_eq] at hhv2
+      exact ⟨fun h => by omega, fun _ => by omega⟩
+  have hc3 : (3 ≤ ncomp → 1 ≤ h3 ∧ h3 ≤ 4 ∧ 1 ≤ v3 ∧ v3 ≤ 4) ∧ (ncomp < 3 → h3 = 0 ∧ v3 = 0) := by
+    by_cases hlt : (2 : Int) < ncomp
+    · simp only [hlt, dite_true, Bool.and_eq_true, decide_eq_true_eq] at hhv3
+      exact ⟨fun _ => by omega, fun h => by omega⟩
+    · simp only [hlt, dite_false, Bool.and_eq_true, decide_eq_true_eq] at hhv3
+      exact ⟨fun h => by omega, fun _ => by omega⟩
+  have hc4 : (4 ≤ ncomp → 1 ≤ h4 ∧ h4 ≤ 4 ∧ 1 ≤ v4 ∧ v4 ≤ 4) ∧ (ncomp < 4 → h4 = 0 ∧ v4 = 0) := by
+    by_cases hlt : (3 : Int) < ncomp
+    · simp only [hlt, dite_true, Bool.and_eq_true, decide_eq_true_eq] at hhv4
+      exact ⟨fun _ => by omega, fun h => by omega⟩
+    · simp only [hlt, dite_false, Bool.and_eq_true, decide_eq_true_eq] at hhv4
+      exact ⟨fun h => by omega, fun _ => by omega⟩
+  have h2_b : 0 ≤ h2 ∧ h2 ≤ 4 ∧ 0 ≤ v2 ∧ v2 ≤ 4 := by
+    by_cases h : 2 ≤ ncomp
+    · have := hc2.1 h; omega
+    · have := hc2.2 (by omega); omega
+  have h3_b : 0 ≤ h3 ∧ h3 ≤ 4 ∧ 0 ≤ v3 ∧ v3 ≤ 4 := by
+    by_cases h : 3 ≤ ncomp
+    · have := hc3.1 h; omega
+    · have := hc3.2 (by omega); omega
+  have h4_b : 0 ≤ h4 ∧ h4 ≤ 4 ∧ 0 ≤ v4 ∧ v4 ≤ 4 := by
+    by_cases h : 4 ≤ ncomp
+    · have := hc4.1 h; omega
+    · have := hc4.2 (by omega); omega
+  have hmh_eq : media_geom_max2_typed (media_geom_max2_typed h1 h2) (media_geom_max2_typed h3 h4) =
+      max (max h1 h2) (max h3 h4) := by
+    rw [max2_is_max h1 h2 (by omega) (by omega) (by omega) (by omega),
+        max2_is_max h3 h4 (by omega) (by omega) (by omega) (by omega),
+        max2_is_max (max h1 h2) (max h3 h4) (by omega) (by omega) (by omega) (by omega)]
+  have hmv_eq : media_geom_max2_typed (media_geom_max2_typed v1 v2) (media_geom_max2_typed v3 v4) =
+      max (max v1 v2) (max v3 v4) := by
+    rw [max2_is_max v1 v2 (by omega) (by omega) (by omega) (by omega),
+        max2_is_max v3 v4 (by omega) (by omega) (by omega) (by omega),
+        max2_is_max (max v1 v2) (max v3 v4) (by omega) (by omega) (by omega) (by omega)]
+  rw [hmh_eq, hmv_eq] at hok
+  let mh := max (max h1 h2) (max h3 h4)
+  let mv := max (max v1 v2) (max v3 v4)
+  have hmh_b : 1 ≤ mh ∧ mh ≤ 4 := by omega
+  have hmv_b : 1 ≤ mv ∧ mv ≤ 4 := by omega
+  have hsh_mh : aFxShlInt mh 3 = 8 * mh := by
+    rw [shl_small_id mh 3 8 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)]
+    omega
+  have hsh_mv : aFxShlInt mv 3 = 8 * mv := by
+    rw [shl_small_id mv 3 8 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)]
+    omega
+  rw [hsh_mh, hsh_mv,
+      ceil_div_id w (8 * mh) hw_lo hw_hi (by omega) (by omega),
+      ceil_div_id h (8 * mv) hh_lo hh_hi (by omega) (by omega)] at hok
+  let mcols := (w + 8 * mh - 1) / (8 * mh)
+  let mrows := (h + 8 * mv - 1) / (8 * mv)
+  have hmc_b : 1 ≤ mcols ∧ mcols ≤ 8192 := by
+    have : mh = 1 ∨ mh = 2 ∨ mh = 3 ∨ mh = 4 := by omega
+    rcases this with h_eq | h_eq | h_eq | h_eq <;> simp only [mcols, h_eq] <;> omega
+  have hmr_b : 1 ≤ mrows ∧ mrows ≤ 8192 := by
+    have : mv = 1 ∨ mv = 2 ∨ mv = 3 ∨ mv = 4 := by omega
+    rcases this with h_eq | h_eq | h_eq | h_eq <;> simp only [mrows, h_eq] <;> omega
+  rw [jpeg_comp_words_eq 0 ncomp h1 v1 mcols mrows prog (by decide) (by decide) hn_lo hn_hi (by omega) (by omega) (by omega) (by omega) hmc_b.1 hmc_b.2 hmr_b.1 hmr_b.2,
+      jpeg_comp_words_eq 1 ncomp h2 v2 mcols mrows prog (by decide) (by decide) hn_lo hn_hi h2_b.1 h2_b.2.1 h2_b.2.2.1 h2_b.2.2.2 hmc_b.1 hmc_b.2 hmr_b.1 hmr_b.2,
+      jpeg_comp_words_eq 2 ncomp h3 v3 mcols mrows prog (by decide) (by decide) hn_lo hn_hi h3_b.1 h3_b.2.1 h3_b.2.2.1 h3_b.2.2.2 hmc_b.1 hmc_b.2 hmr_b.1 hmr_b.2,
+      jpeg_comp_words_eq 3 ncomp h4 v4 mcols mrows prog (by decide) (by decide) hn_lo hn_hi h4_b.1 h4_b.2.1 h4_b.2.2.1 h4_b.2.2.2 hmc_b.1 hmc_b.2 hmr_b.1 hmr_b.2] at hok
+  let w1 := jpegCompWordsSpec 0 ncomp h1 v1 mcols mrows prog
+  let w2 := jpegCompWordsSpec 1 ncomp h2 v2 mcols mrows prog
+  let w3 := jpegCompWordsSpec 2 ncomp h3 v3 mcols mrows prog
+  let w4 := jpegCompWordsSpec 3 ncomp h4 v4 mcols mrows prog
+  have hw_bound : ∀ idx hi vi, 0 ≤ hi → hi ≤ 4 → 0 ≤ vi → vi ≤ 4 →
+      0 ≤ jpegCompWordsSpec idx ncomp hi vi mcols mrows prog ∧
+      jpegCompWordsSpec idx ncomp hi vi mcols mrows prog ≤ 34359738372 := by
+    intro idx hi vi hhi0 hhi1 hvi0 hvi1
+    unfold jpegCompWordsSpec
+    split
+    · have hb1 : 0 ≤ mcols * hi ∧ mcols * hi ≤ 32768 :=
+        ⟨Int.mul_nonneg (by omega) hhi0, mul_le_prod (by omega) hmc_b.2 hhi0 hhi1⟩
+      have hb2 : 0 ≤ mrows * vi ∧ mrows * vi ≤ 32768 :=
+        ⟨Int.mul_nonneg (by omega) hvi0, mul_le_prod (by omega) hmr_b.2 hvi0 hvi1⟩
+      have hnb : 0 ≤ (mcols * hi) * (mrows * vi) ∧ (mcols * hi) * (mrows * vi) ≤ 1073741824 :=
+        ⟨Int.mul_nonneg hb1.1 hb2.1, mul_le_prod hb1.1 hb1.2 hb2.1 hb2.2⟩
+      cases prog <;> simp <;> omega
+    · omega
+  have hw1_b := hw_bound 0 h1 v1 (by omega) (by omega) (by omega) (by omega)
+  have hw2_b := hw_bound 1 h2 v2 h2_b.1 h2_b.2.1 h2_b.2.2.1 h2_b.2.2.2
+  have hw3_b := hw_bound 2 h3 v3 h3_b.1 h3_b.2.1 h3_b.2.2.1 h3_b.2.2.2
+  have hw4_b := hw_bound 3 h4 v4 h4_b.1 h4_b.2.1 h4_b.2.2.1 h4_b.2.2.2
+  have hwh_b : 1 ≤ w * h ∧ w * h ≤ 4294836225 :=
+    ⟨by have := mul_le_prod (by decide : (0 : Int) ≤ 1) hw_lo (by decide) hh_lo; omega,
+     mul_le_prod (by omega) hw_hi (by omega) hh_hi⟩
+  have hwhn_b : 1 ≤ w * h * ncomp ∧ w * h * ncomp ≤ 17179344900 :=
+    ⟨by have := mul_le_prod (by decide : (0 : Int) ≤ 1) hwh_b.1 (by decide) hn_lo; omega,
+     mul_le_prod (by omega) hwh_b.2 (by omega) hn_hi⟩
+  have hinit_eq : (if _h : prog then aFxMulInt (aFxMulInt w h) ncomp else 0) =
+      (if prog then w * h * ncomp else 0) := by
+    cases prog
+    · simp
+    · simp only [dite_true, ite_true]
+      rw [mul_id w h hw0 hw1 hh0 hh1 (by omega) (by omega),
+          mul_id (w * h) ncomp (by omega) (by omega) hn0 hn1 (by omega) (by omega)]
+  have hinit_b : 0 ≤ (if prog then w * h * ncomp else 0) ∧
+      (if prog then w * h * ncomp else 0) ≤ 17179344900 := by
+    cases prog <;> simp <;> omega
+  have hsum_eq : aFxAddInt (aFxAddInt w1 w2) (aFxAddInt w3 w4) = w1 + w2 + (w3 + w4) := by
+    rw [add_id w1 w2 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id w3 w4 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id (w1 + w2) (w3 + w4) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  have hsh4 : aFxShlInt (w1 + w2 + (w3 + w4)) 2 = (w1 + w2 + (w3 + w4)) * 4 :=
+    shl_small_id _ 2 4 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)
+  rw [hinit_eq, hsum_eq, hsh4,
+      add_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      wrap_id w1 (by omega) (by omega), wrap_id w2 (by omega) (by omega),
+      wrap_id w3 (by omega) (by omega), wrap_id w4 (by omega) (by omega),
+      wrap_c 134217724, wrap_id _ (by omega) (by omega)] at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨⟨⟨⟨hw1_le, hw2_le⟩, hw3_le⟩, hw4_le⟩, htot_le⟩
+  have htot_fin : (if prog then w * h * ncomp else 0) + 4 * (w1 + w2 + w3 + w4) ≤ max_bytes := by omega
+  refine ⟨hw_lo, hw_hi, hh_lo, hh_hi, hn_lo, hn_hi, hmb_lo, hmh_b.1, hmh_b.2, hmv_b.1, hmv_b.2,
+          jpeg_active_blks_le w h h1 v1 mh mv hw_lo hw_hi hh_lo hh_hi hc1.1 (by omega) hmh_b.2 hc1.2.2.1 (by omega) hmv_b.2,
+          fun h2n => jpeg_active_blks_le w h h2 v2 mh mv hw_lo hw_hi hh_lo hh_hi (hc2.1 h2n).1 (by omega) hmh_b.2 (hc2.1 h2n).2.2.1 (by omega) hmv_b.2,
+          fun h3n => jpeg_active_blks_le w h h3 v3 mh mv hw_lo hw_hi hh_lo hh_hi (hc3.1 h3n).1 (by omega) hmh_b.2 (hc3.1 h3n).2.2.1 (by omega) hmv_b.2,
+          fun h4n => jpeg_active_blks_le w h h4 v4 mh mv hw_lo hw_hi hh_lo hh_hi (hc4.1 h4n).1 (by omega) hmh_b.2 (hc4.1 h4n).2.2.1 (by omega) hmv_b.2,
+          hw1_le, hw2_le, hw3_le, hw4_le, htot_fin⟩
+
+theorem p12_jpeg_mcu_tight_1x1_reject :
+    media_geom_jpeg_mcu_bounds_ok_typed 1 1 1 1 1 0 0 0 0 0 0 false 64 = false ∧
+    media_geom_jpeg_mcu_bounds_ok_typed 1 1 1 1 1 0 0 0 0 0 0 false 80 = true ∧
+    media_geom_jpeg_mcu_bounds_ok_typed 16 16 1 4 4 0 0 0 0 0 0 false 4096 = true := by
+  decide
+
+theorem p13_jpeg_scan_spec_ok_iff (prog : Bool) (ns ss se ah al blk_sum : Int)
+    (hns0 : -1152921504606846976 ≤ ns) (hns1 : ns < 1152921504606846976)
+    (hss0 : -1152921504606846976 ≤ ss) (hss1 : ss < 1152921504606846976)
+    (hse0 : -1152921504606846976 ≤ se) (hse1 : se < 1152921504606846976)
+    (hah0 : -1152921504606846976 ≤ ah) (hah1 : ah < 1152921504606846976)
+    (hal0 : -1152921504606846976 ≤ al) (hal1 : al < 1152921504606846976)
+    (hbs0 : -1152921504606846976 ≤ blk_sum) (hbs1 : blk_sum < 1152921504606846976) :
+    media_geom_jpeg_scan_spec_ok_typed prog ns ss se ah al blk_sum = true ↔
+      (1 ≤ ns ∧ ns ≤ 4 ∧ (ns = 1 ∨ (1 ≤ blk_sum ∧ blk_sum ≤ 10)) ∧
+       (if prog then
+          0 ≤ ss ∧ ss ≤ se ∧ se ≤ 63 ∧ 0 ≤ ah ∧ ah ≤ 13 ∧ 0 ≤ al ∧ al ≤ 13 ∧
+          (ah = 0 ∨ ah = al + 1) ∧ ((ss = 0 ∧ se = 0) ∨ (1 ≤ ss ∧ ns = 1))
+        else
+          ss = 0 ∧ se = 63 ∧ ah = 0 ∧ al = 0)) := by
+  unfold media_geom_jpeg_scan_spec_ok_typed
+  rw [wrap_id ns hns0 hns1, wrap_id ss hss0 hss1, wrap_id se hse0 hse1,
+      wrap_id ah hah0 hah1, wrap_id al hal0 hal1, wrap_id blk_sum hbs0 hbs1,
+      wrap_c 0, wrap_c 1, wrap_c 4, wrap_c 10, wrap_c 13, wrap_c 63]
+  cases prog
+  · simp only [Bool.false_eq_true, dite_false, ite_false,
+               Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+    constructor <;> intro h <;> omega
+  · simp only [dite_true, ite_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+    constructor
+    · rintro ⟨⟨⟨hns_lo, hns_hi⟩, hblk⟩, ⟨⟨⟨⟨⟨⟨⟨⟨hss_lo, hss_se⟩, hse_hi⟩, hah_lo⟩, hah_hi⟩, hal_lo⟩, hal_hi⟩, hah_al⟩, hdc_ac⟩⟩
+      rw [add_id al 1 hal0 hal1 (by decide) (by decide) (by omega) (by omega),
+          wrap_id (al + 1) (by omega) (by omega)] at hah_al
+      exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, hah_al, by omega⟩
+    · rintro ⟨hns_lo, hns_hi, hblk, hss_lo, hss_se, hse_hi, hah_lo, hah_hi, hal_lo, hal_hi, hah_al, hdc_ac⟩
+      rw [add_id al 1 hal0 hal1 (by decide) (by decide) (by omega) (by omega),
+          wrap_id (al + 1) (by omega) (by omega)]
+      exact ⟨⟨⟨by omega, by omega⟩, by omega⟩, ⟨⟨⟨⟨⟨⟨⟨⟨by omega, by omega⟩, by omega⟩, by omega⟩, by omega⟩, by omega⟩, by omega⟩, hah_al⟩, by omega⟩⟩
+
+theorem p13_jpeg_ac_step_ok_bounds (k r se : Int) (is_zrl : Bool)
+    (hk0 : -1152921504606846976 ≤ k) (hk1 : k < 1152921504606846976)
+    (hr0 : -1152921504606846976 ≤ r) (hr1 : r < 1152921504606846976)
+    (hse0 : -1152921504606846976 ≤ se) (hse1 : se < 1152921504606846976) :
+    (media_geom_jpeg_ac_step_ok_typed k r se is_zrl = true ↔
+      (1 ≤ k ∧ k ≤ se ∧ se ≤ 63 ∧
+       (if is_zrl then r = 16 ∧ k + 16 ≤ se + 1 else 0 ≤ r ∧ r ≤ 15 ∧ k + r ≤ se))) ∧
+    (media_geom_jpeg_ac_step_ok_typed k r se false = true → 1 ≤ k + r ∧ k + r ≤ 63) ∧
+    media_geom_jpeg_ac_step_ok_typed 48 16 63 true = true ∧
+    media_geom_jpeg_ac_step_ok_typed 49 16 63 true = false := by
+  have hiff : ∀ z : Bool,
+      media_geom_jpeg_ac_step_ok_typed k r se z = true ↔
+      (1 ≤ k ∧ k ≤ se ∧ se ≤ 63 ∧
+       (if z then r = 16 ∧ k + 16 ≤ se + 1 else 0 ≤ r ∧ r ≤ 15 ∧ k + r ≤ se)) := by
+    intro z
+    unfold media_geom_jpeg_ac_step_ok_typed
+    rw [wrap_id k hk0 hk1, wrap_id r hr0 hr1, wrap_id se hse0 hse1,
+        wrap_c 0, wrap_c 1, wrap_c 15, wrap_c 16, wrap_c 63]
+    cases z
+    · simp only [Bool.false_eq_true, dite_false, ite_false, Bool.and_eq_true, decide_eq_true_eq]
+      constructor
+      · rintro ⟨⟨⟨hk_lo, hk_se⟩, hse_hi⟩, ⟨⟨hr_lo, hr_hi⟩, hkr⟩⟩
+        rw [add_id k r hk0 hk1 hr0 hr1 (by omega) (by omega), wrap_id (k + r) (by omega) (by omega)] at hkr
+        omega
+      · rintro ⟨hk_lo, hk_se, hse_hi, hr_lo, hr_hi, hkr⟩
+        rw [add_id k r hk0 hk1 hr0 hr1 (by omega) (by omega), wrap_id (k + r) (by omega) (by omega)]
+        omega
+    · simp only [dite_true, ite_true, Bool.and_eq_true, decide_eq_true_eq]
+      constructor
+      · rintro ⟨⟨⟨hk_lo, hk_se⟩, hse_hi⟩, ⟨hr16, hk16⟩⟩
+        rw [add_id k 16 hk0 hk1 (by decide) (by decide) (by omega) (by omega),
+            add_id se 1 hse0 hse1 (by decide) (by decide) (by omega) (by omega),
+            wrap_id (k + 16) (by omega) (by omega), wrap_id (se + 1) (by omega) (by omega)] at hk16
+        omega
+      · rintro ⟨hk_lo, hk_se, hse_hi, hr16, hk16⟩
+        rw [add_id k 16 hk0 hk1 (by decide) (by decide) (by omega) (by omega),
+            add_id se 1 hse0 hse1 (by decide) (by decide) (by omega) (by omega),
+            wrap_id (k + 16) (by omega) (by omega), wrap_id (se + 1) (by omega) (by omega)]
+        omega
+  refine ⟨hiff is_zrl, ?_, by decide, by decide⟩
+  intro hf
+  have h := (hiff false).mp hf
+  simp only [Bool.false_eq_true, ite_false] at h
+  omega
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -3456,5 +3863,9 @@ theorem p11_anmf_rect_in_canvas_bounds (x y fw fh cw ch dx dy : Int)
 #print axioms p9_vp8_mb_dims_bounds
 #print axioms p10_vp8_next_part_end_bounds
 #print axioms p11_anmf_rect_in_canvas_bounds
+#print axioms p12_jpeg_mcu_bounds_ok_sound
+#print axioms p12_jpeg_mcu_tight_1x1_reject
+#print axioms p13_jpeg_scan_spec_ok_iff
+#print axioms p13_jpeg_ac_step_ok_bounds
 
 end MediaProofs

@@ -309,10 +309,38 @@
          (fx= (img/image-sample-at l2-im 0 0 0) 137)
          no-dbl post-ok)))
 
+;; Tests W10 P12/P13 hardening: tight 1x1 max-bytes=64 reject / 80 accept, baseline & progressive ZRL k=48 accept / k=49 reject.
+(def- test-w10-hardening () -> bool
+  (let* (;; 1x1 baseline Gray8 JPEG (1 block -> alloc-comp-buf needs 16+4=20 i32s = 80 bytes)
+         (g1x1 (cat (min-jpg-hdr 1) (unhex "ffc0000b080001000101011100ffda0008010100003f0000ffd9")))
+         (lim64 (img/image-limits 16 16 256 64))
+         (lim80 (img/image-limits 16 16 256 80))
+         (p12-tight-ok (and (jerr? (jpeg/jpeg-decode-opts g1x1 (jpeg/jpeg-opts lim64 nil)))
+                            (not (jerr? (jpeg/jpeg-decode-opts g1x1 (jpeg/jpeg-opts lim80 nil))))))
+         ;; AC table: 1-bit 0 -> 0xF0 (ZRL), 2-bit 10 -> 0xE1 (run=14,sz=1), 3-bit 110 -> 0xF1 (run=15,sz=1)
+         (dqt1 (cat (unhex "ffdb004300") (rep-s (bytes-byte 1) 64)))
+         (dc0 (unhex "ffc40014000100000000000000000000000000000000"))
+         (ac-zrl (unhex "ffc400161001010100000000000000000000000000f0e1f1"))
+         ;; Baseline k=48 ZRL accept (bits 0 101 0 0 0 1 = 0x51) vs k=49 ZRL reject (bits 0 1101 0 0 0 = 0x68)
+         (base-pfx (cat (unhex "ffd8") dqt1 dc0 ac-zrl (unhex "ffc0000b080008000801011100ffda0008010100003f00")))
+         (base-k48 (cat base-pfx (unhex "51ffd9")))
+         (base-k49 (cat base-pfx (unhex "68ffd9")))
+         ;; Progressive k=48 ZRL accept (AC bits 101 0 0 0 11 = 0xA3) vs k=49 ZRL reject (AC bits 1101 0 0 0 1 = 0xD1)
+         (prog-pfx (cat (unhex "ffd8") dqt1 dc0 ac-zrl
+                        (unhex "ffc2000b080008000801011100ffda00080101000000007fffda0008010100013f00")))
+         (prog-k48 (cat prog-pfx (unhex "a3ffd9")))
+         (prog-k49 (cat prog-pfx (unhex "d1ffd9")))
+         (zrl-ok (and (not (jerr? (jpeg/jpeg-decode base-k48)))
+                      (jerr? (jpeg/jpeg-decode base-k49))
+                      (not (jerr? (jpeg/jpeg-decode prog-k48)))
+                      (jerr? (jpeg/jpeg-decode prog-k49)))))
+    (and p12-tight-ok zrl-ok)))
+
 ;; Runs all jpeg pure tests.
 (def main () -> str
   (cond
     ((not (test-valid-jpegs)) "FAIL: test-valid-jpegs")
     ((not (test-security-rejections)) "FAIL: test-security-rejections")
     ((not (test-review-regressions)) "FAIL: test-review-regressions")
+    ((not (test-w10-hardening)) "FAIL: test-w10-hardening")
     (t "ALL_TESTS_PASSED")))
