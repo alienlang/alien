@@ -11,6 +11,7 @@
           normalize-to-f32 apply-exif-orientation)
 
   (import result :as res)
+  (import media_exif_geom :as eg)
 
   ;; Maximum byte length of a single runtime u8-vec (256 MiB).
   (def max-u8-vec-bytes () -> i64
@@ -661,30 +662,19 @@
                    (res/Ok (norm-rows-loop (f32-vec-make n 0.0) bytes chunks crows w h ch depth chw lut mv sv 0)))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; EXIF Orientation transforms (1..8)
+  ;; EXIF Orientation transforms (1..8, delegating geometry to media_exif_geom)
   ;; ---------------------------------------------------------------------------
 
-  ;; Maps output coordinate (dx, dy) back to source coordinate (sx . sy) for EXIF orientation 1..8.
-  (def- orient-src-xy ((orient i64) (sw i64) (sh i64) (dx i64) (dy i64)) -> (pair i64 i64)
-    (cond
-      ((fx= orient 2) (cons (fx- (fx- sw 1) dx) dy))
-      ((fx= orient 3) (cons (fx- (fx- sw 1) dx) (fx- (fx- sh 1) dy)))
-      ((fx= orient 4) (cons dx (fx- (fx- sh 1) dy)))
-      ((fx= orient 5) (cons dy dx))
-      ((fx= orient 6) (cons dy (fx- (fx- sh 1) dx)))
-      ((fx= orient 7) (cons (fx- (fx- sw 1) dy) (fx- (fx- sh 1) dx)))
-      ((fx= orient 8) (cons (fx- (fx- sw 1) dy) dx))
-      (t (cons dx dy))))
-
-  ;; Fills one output scanline dy for EXIF orientation transform.
+  ;; Fills one output scanline dy for EXIF orientation transform using shared D4 mapping.
   (def- orient-row-loop ((dst !u8-vec) (doff i64) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64)
                          (sw i64) (sh i64) (srow i64) (dw i64) (bpp i64) (orient i64) (dy i64)
                          (dx i64)) -> !u8-vec
     (if (fx>= dx dw)
       dst
-      (let* ((xy (orient-src-xy orient sw sh dx dy))
-             (sr (row-u8-ref bytes chunks crows srow (cdr xy)))
-             ((d1 !u8-vec) (copy-u8-span dst doff (car sr) (fx+ (cdr sr) (fx* (car xy) bpp)) bpp)))
+      (let* ((sx (eg/d4-map-x sw sh orient dx dy))
+             (sy (eg/d4-map-y sw sh orient dx dy))
+             (sr (row-u8-ref bytes chunks crows srow sy))
+             ((d1 !u8-vec) (copy-u8-span dst doff (car sr) (fx+ (cdr sr) (fx* sx bpp)) bpp)))
         (orient-row-loop d1 (fx+ doff bpp) bytes chunks crows sw sh srow dw bpp orient dy (fx+ dx 1)))))
 
   ;; Renders EXIF-oriented rows [dy .. ye) into affine dst.
@@ -701,9 +691,8 @@
                                (chunks (vec u8-vec)) (crows i64)) -> (tuple i64 i64 u8-vec (vec u8-vec) i64)
     (if (or (fx<= orient 1) (fx> orient 8))
       (vec w h bytes chunks crows)
-      (let* ((swap (fx>= orient 5))
-             (dw (if swap h w))
-             (dh (if swap w h))
+      (let* ((dw (eg/d4-dst-w w h orient))
+             (dh (eg/d4-dst-h w h orient))
              (bpp (fx* ch (fxshr depth 3)))
              (srow (fx* w bpp))
              (drow (fx* dw bpp))

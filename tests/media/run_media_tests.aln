@@ -32,7 +32,8 @@
         (list "tests/media/w5_admission_test.aln" "MEDIA_W5_ADMISSION_OK")
         (list "tests/media/webp_vp8_test.aln" "MEDIA_WEBP_VP8_OK")
         (list "tests/media/r4_simd_test.aln" "MEDIA_R4_SIMD_OK")
-        (list "tests/media/r5_pool_cap_test.aln" "MEDIA_R5_POOL_CAP_OK")))
+        (list "tests/media/r5_pool_cap_test.aln" "MEDIA_R5_POOL_CAP_OK")
+        (list "tests/media/exif_test.aln" "MEDIA_EXIF_OK")))
 
 ;; Per-process caps for every suite binary: wall-clock seconds and virtual memory in KiB.
 (def- timeout-s () -> str "600")
@@ -186,7 +187,7 @@
       ((equal marker "MEDIA_CHARTS_OK")
        (if (and (fx= (length ws) 6) (uint? (nth 1 ws)) (equal (nth 2 ws) "generated")) "" "malformed chart record"))
       ((or (equal marker "MEDIA_W5_CAMERA_OK") (equal marker "MEDIA_W5_ADMISSION_OK")
-           (equal marker "MEDIA_JPEG_ENC_OK"))
+           (equal marker "MEDIA_JPEG_ENC_OK") (equal marker "MEDIA_EXIF_OK"))
        (if (fx= (length ws) 1) "" (cat "malformed " marker " record")))
       ((equal marker "MEDIA_WEBP_VP8_OK")
        (if (and (keys-exact? (cdr ws) (list "n" "transcript"))
