@@ -6,18 +6,17 @@
     STATUS-OK STATUS-BAD-REQUEST STATUS-NOT-OPEN STATUS-ALREADY-OPEN STATUS-UNSUPPORTED-PROFILE
     STATUS-DURABILITY-UNAVAILABLE STATUS-SCHEMA-TOO-NEW STATUS-SCHEMA-OLDER STATUS-INDEX-UNAVAILABLE
     STATUS-HANDLE-POISONED STATUS-UNKNOWN-OP STATUS-DUPLICATE-KEY STATUS-NOT-FOUND
-    PROFILE-CORE PROFILE-SEARCH PROFILE-FULL
+    PROFILE-LOCAL PROFILE-CORE PROFILE-SEARCH PROFILE-FULL
     status-from-proto status-from-eng status-from-qry status-from-live status-from-rec status-from-sync
     status-from-admc status-from-search status-from-search-seg status-from-vec
     mv-at mv-as-int mv-as-bool-tag mv-as-str mv-as-bytes mv-as-real mv-as-list
-    mv-list-0 mv-list-1 mv-list-2 mv-list-3 mv-list-4 mv-list-5 mv-list-6 mv-list-7 mv-list-8
+    mv-list-0
     mv-ok-resp mv-err-resp
     i64-list-to-mv str-list-to-mv mv-to-str-list mv-to-i64-list
     dbval-to-mv mv-to-dbval dbrow-to-mv mv-to-dbrow dbrows-to-mv
     mv-to-mobile-table mv-to-mobile-tables
     mv-to-access-path mv-to-pred mv-to-sort-keys mv-to-page-spec mv-to-agg-ops mv-to-qry-budget
-    struct-entry-to-mv seg-entry-to-mv log-entry-to-mv
-    structs-to-mv segs-to-mv logs-to-mv mv-to-struct-entries mv-to-seg-entries mv-to-log-entries)
+    structs-to-mv segs-to-mv logs-to-mv mv-to-struct-entries)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -28,10 +27,11 @@
   (import db_mobile.query :as qr)
   (import db_mobile.live :as lv)
   (import db_mobile.recover :as rc)
-  (import db_mobile.sync :as sy)
-  (import db_mobile.sync_codec :as syc)
 
   ;; Profile identifiers enforced by the section 15.2 open-time profile gate.
+  ;; Profile level for local-only core (zero CRDT sync, search, or vector code).
+  (def PROFILE-LOCAL () -> i64 0)
+  ;; Profile level for core plus CRDT sync.
   (def PROFILE-CORE () -> i64 1)
   ;; Profile level for core plus instant search.
   (def PROFILE-SEARCH () -> i64 2)
@@ -75,10 +75,10 @@
   (def status-from-live ((e lv/LiveErr)) -> i64 (fx+ 300 (lv/live-err-code e)))
   ;; Map RecErr to ADMR status range 401..412.
   (def status-from-rec ((e rc/RecErr)) -> i64 (fx+ 400 (rc/rec-err-code e)))
-  ;; Map SyncErr to ADMR status range 501..515.
-  (def status-from-sync ((e sy/SyncErr)) -> i64 (fx+ 500 (sy/sync-err-code e)))
-  ;; Map AdmcErr to ADMR status range 551..566.
-  (def status-from-admc ((e syc/AdmcErr)) -> i64 (fx+ 550 (syc/admc-err-code e)))
+  ;; Map SyncErr integer code to ADMR status range 501..516 without importing sync.
+  (def status-from-sync ((code i64)) -> i64 (fx+ 500 code))
+  ;; Map AdmcErr integer code to ADMR status range 551..566 without importing sync_codec.
+  (def status-from-admc ((code i64)) -> i64 (fx+ 550 code))
   ;; Map SearchErr integer code to ADMR status range 601..610 without importing search.
   (def status-from-search ((code i64)) -> i64 (fx+ 600 code))
   ;; Map SearchSegErr integer code to ADMR status range 651..662 without importing search_seg.
@@ -120,25 +120,6 @@
 
   ;; Construct an empty MvList.
   (def mv-list-0 () -> pr/Mv (pr/MvList (vec)))
-  ;; Construct a 1-element MvList.
-  (def mv-list-1 ((a pr/Mv)) -> pr/Mv (pr/MvList (vec a)))
-  ;; Construct a 2-element MvList.
-  (def mv-list-2 ((a pr/Mv) (b pr/Mv)) -> pr/Mv (pr/MvList (vec a b)))
-  ;; Construct a 3-element MvList.
-  (def mv-list-3 ((a pr/Mv) (b pr/Mv) (c pr/Mv)) -> pr/Mv (pr/MvList (vec a b c)))
-  ;; Construct a 4-element MvList.
-  (def mv-list-4 ((a pr/Mv) (b pr/Mv) (c pr/Mv) (d pr/Mv)) -> pr/Mv (pr/MvList (vec a b c d)))
-  ;; Construct a 5-element MvList.
-  (def mv-list-5 ((a pr/Mv) (b pr/Mv) (c pr/Mv) (d pr/Mv) (e pr/Mv)) -> pr/Mv (pr/MvList (vec a b c d e)))
-  ;; Construct a 6-element MvList.
-  (def mv-list-6 ((a pr/Mv) (b pr/Mv) (c pr/Mv) (d pr/Mv) (e pr/Mv) (f pr/Mv)) -> pr/Mv
-    (pr/MvList (vec a b c d e f)))
-  ;; Construct a 7-element MvList.
-  (def mv-list-7 ((a pr/Mv) (b pr/Mv) (c pr/Mv) (d pr/Mv) (e pr/Mv) (f pr/Mv) (g pr/Mv)) -> pr/Mv
-    (pr/MvList (vec a b c d e f g)))
-  ;; Construct an 8-element MvList.
-  (def mv-list-8 ((a pr/Mv) (b pr/Mv) (c pr/Mv) (d pr/Mv) (e pr/Mv) (f pr/Mv) (g pr/Mv) (h pr/Mv)) -> pr/Mv
-    (pr/MvList (vec a b c d e f g h)))
 
   ;; Encode an error ADMR response with constant error text; falls back to an empty-body envelope if oversized.
   (def mv-err-resp ((status i64) (msg str)) -> str
@@ -240,7 +221,7 @@
     (let* ((vs (dbt/dbrow-vals r))
            (n (vec-len vs))
            (mvs (if (fx= n 0) (mv-list-0) (pr/MvList (dbvals-mv-loop vs 0 n (vec-make n (pr/MvNull)))))))
-      (mv-list-2 (pr/MvInt (dbt/dbrow-pk r)) mvs)))
+      (pr/MvList (vec (pr/MvInt (dbt/dbrow-pk r)) mvs))))
 
   ;; Convert a vector of Mv into a vector of DbVal.
   (def- mv-dbvals-loop ((xs (vec pr/Mv)) (i i64) (n i64) (out (!vec dbt/DbVal))) -> (res/Result (vec dbt/DbVal) i64)
@@ -574,22 +555,22 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Encode StructEntry as [id, def-version, kind, available].
-  (def struct-entry-to-mv ((e sg/StructEntry)) -> pr/Mv
-    (mv-list-4 (pr/MvInt (sg/structentry-id e)) (pr/MvInt (sg/structentry-def-version e))
-               (pr/MvInt (sg/structentry-kind e)) (pr/MvBool (sg/structentry-available e))))
+  (def- struct-entry-to-mv ((e sg/StructEntry)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt (sg/structentry-id e)) (pr/MvInt (sg/structentry-def-version e))
+                    (pr/MvInt (sg/structentry-kind e)) (pr/MvBool (sg/structentry-available e)))))
 
   ;; Encode SegEntry as [kind, name, length, crc32c, cut-lsn, owner-id, def-version].
-  (def seg-entry-to-mv ((e sg/SegEntry)) -> pr/Mv
-    (mv-list-7 (pr/MvInt (sg/segentry-kind e)) (pr/MvStr (sg/segentry-name e))
-               (pr/MvInt (sg/segentry-length e)) (pr/MvInt (sg/segentry-crc32c e))
-               (pr/MvInt (sg/segentry-cut-lsn e)) (pr/MvInt (sg/segentry-owner-id e))
-               (pr/MvInt (sg/segentry-def-version e))))
+  (def- seg-entry-to-mv ((e sg/SegEntry)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt (sg/segentry-kind e)) (pr/MvStr (sg/segentry-name e))
+                    (pr/MvInt (sg/segentry-length e)) (pr/MvInt (sg/segentry-crc32c e))
+                    (pr/MvInt (sg/segentry-cut-lsn e)) (pr/MvInt (sg/segentry-owner-id e))
+                    (pr/MvInt (sg/segentry-def-version e)))))
 
   ;; Encode LogEntry as [seq, name, salt-bytes, first-lsn, replay-end-lsn].
-  (def log-entry-to-mv ((e sg/LogEntry)) -> pr/Mv
-    (mv-list-5 (pr/MvInt (sg/logentry-seq e)) (pr/MvStr (sg/logentry-name e))
-               (pr/MvBytes (sg/logentry-salt e)) (pr/MvInt (sg/logentry-first-lsn e))
-               (pr/MvInt (sg/logentry-replay-end-lsn e))))
+  (def- log-entry-to-mv ((e sg/LogEntry)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt (sg/logentry-seq e)) (pr/MvStr (sg/logentry-name e))
+                    (pr/MvBytes (sg/logentry-salt e)) (pr/MvInt (sg/logentry-first-lsn e))
+                    (pr/MvInt (sg/logentry-replay-end-lsn e)))))
 
   ;; Fill an Mv vector from StructEntry list.
   (def- structs-mv-loop ((xs (list sg/StructEntry)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
@@ -642,57 +623,4 @@
        (if (fx> (vec-len xs) (sg/ADMN-MAX-STRUCTS))
          (res/Err (STATUS-BAD-REQUEST))
          (dec-structs-loop xs 0 (vec-len xs) nil)))
-      (_ (res/Err (STATUS-BAD-REQUEST)))))
-
-  ;; Decode a list of SegEntry values from an MvList.
-  (def- dec-segs-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list sg/SegEntry)))
-      -> (res/Result (list sg/SegEntry) i64)
-    (if (fx>= i n)
-      (res/Ok (reverse acc))
-      (match (vec-ref xs i)
-        ((pr/MvList e)
-         (if (not (fx= (vec-len e) 7))
-           (res/Err (STATUS-BAD-REQUEST))
-           (let ((k (mv-as-int (vec-ref e 0))) (nm (mv-as-str (vec-ref e 1)))
-                 (ln (mv-as-int (vec-ref e 2))) (crc (mv-as-int (vec-ref e 3)))
-                 (cut (mv-as-int (vec-ref e 4))) (oid (mv-as-int (vec-ref e 5)))
-                 (dv (mv-as-int (vec-ref e 6))))
-             (if (or (null k) (null nm) (null ln) (null crc) (null cut) (null oid) (null dv))
-               (res/Err (STATUS-BAD-REQUEST))
-               (dec-segs-loop xs (fx+ i 1) n (cons (sg/make-segentry k nm ln crc cut oid dv) acc))))))
-        (_ (res/Err (STATUS-BAD-REQUEST))))))
-
-  ;; Decode SegEntry list from MvList (max ADMN-MAX-SEGS).
-  (def mv-to-seg-entries ((v pr/Mv)) -> (res/Result (list sg/SegEntry) i64)
-    (match v
-      ((pr/MvList xs)
-       (if (fx> (vec-len xs) (sg/ADMN-MAX-SEGS))
-         (res/Err (STATUS-BAD-REQUEST))
-         (dec-segs-loop xs 0 (vec-len xs) nil)))
-      (_ (res/Err (STATUS-BAD-REQUEST)))))
-
-  ;; Decode a list of LogEntry values from an MvList.
-  (def- dec-logs-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list sg/LogEntry)))
-      -> (res/Result (list sg/LogEntry) i64)
-    (if (fx>= i n)
-      (res/Ok (reverse acc))
-      (match (vec-ref xs i)
-        ((pr/MvList e)
-         (if (not (fx= (vec-len e) 5))
-           (res/Err (STATUS-BAD-REQUEST))
-           (let ((sq (mv-as-int (vec-ref e 0))) (nm (mv-as-str (vec-ref e 1)))
-                 (sa (mv-as-bytes (vec-ref e 2))) (fl (mv-as-int (vec-ref e 3)))
-                 (re (mv-as-int (vec-ref e 4))))
-             (if (or (null sq) (null nm) (null sa) (null fl) (null re))
-               (res/Err (STATUS-BAD-REQUEST))
-               (dec-logs-loop xs (fx+ i 1) n (cons (sg/make-logentry sq nm sa fl re) acc))))))
-        (_ (res/Err (STATUS-BAD-REQUEST))))))
-
-  ;; Decode LogEntry list from MvList (max ADMN-MAX-LOGS).
-  (def mv-to-log-entries ((v pr/Mv)) -> (res/Result (list sg/LogEntry) i64)
-    (match v
-      ((pr/MvList xs)
-       (if (fx> (vec-len xs) (sg/ADMN-MAX-LOGS))
-         (res/Err (STATUS-BAD-REQUEST))
-         (dec-logs-loop xs 0 (vec-len xs) nil)))
       (_ (res/Err (STATUS-BAD-REQUEST))))))
