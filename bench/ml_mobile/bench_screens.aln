@@ -1168,7 +1168,30 @@
                        (res/Err "shader(warm): build_ms[i] exceeded 2*warm_med + 2ms"))
                       (t (res/Ok "warm-verified"))))))))))))))
 
-  ;; Verify provenance-verified signed-delta R1 calibration samples (r1_empty_samples or r1_warm_samples).
+  ;; Verify stored r1_empty_bytes / r1_warm_bytes / close_residue_r1_bytes matches replayed signed median (BP-27).
+  ;; Requires at least one of vk or close_residue_r1_bytes to be present (non-null) and exact-equal to med.
+  (def- check-r1-stored-median ((row bj/JObjMap) (which str) (med int)) -> (res/Result int str)
+    (let* ((vk (if (equal which "empty") "r1_empty_bytes" "r1_warm_bytes"))
+           (has-vk (not (bj/obj-null? row vk)))
+           (has-cb (not (bj/obj-null? row "close_residue_r1_bytes")))
+           (e0 (if (or has-vk has-cb) "" (cat "r1: missing stored " vk " (or close_residue_r1_bytes)")))
+           (e1 (if (or (fx> (len e0) 0) (not has-vk))
+                 ""
+                 (match (bj/obj-i64 row vk)
+                   ((res/Err e) (cat "r1: invalid " vk ": " e))
+                   ((res/Ok v) (if (= v med) "" (cat "r1: stored " vk " diverges from replayed median"))))))
+           (e2 (if (or (fx> (len e0) 0) (fx> (len e1) 0) (not has-cb))
+                 ""
+                 (match (bj/obj-i64 row "close_residue_r1_bytes")
+                   ((res/Err e) (cat "r1: invalid close_residue_r1_bytes: " e))
+                   ((res/Ok v) (if (= v med) "" "r1: stored close_residue_r1_bytes diverges from replayed median"))))))
+      (cond
+        ((fx> (len e0) 0) (res/Err e0))
+        ((fx> (len e1) 0) (res/Err e1))
+        ((fx> (len e2) 0) (res/Err e2))
+        (t (res/Ok med)))))
+
+  ;; Verify provenance-verified signed-delta R1 calibration samples and stored median equality (BP-12 / BP-27).
   (def verify-r1-calibration ((row bj/JObjMap) (which str)) -> (res/Result int str)
     (let* ((arr-key (if (equal which "empty") "r1_empty_samples" "r1_warm_samples"))
            (want-st (if (equal which "empty") "empty-verified" "warm-verified"))
@@ -1186,8 +1209,10 @@
               ((res/Some arr)
                (if (fx< (len arr) 5)
                  (res/Err "r1: require >= 5 distinct calibration samples")
-                 (scan-r1-samples row arr want-st gate-id (cons gst gen) (equal which "empty")
-                                  0 (len arr) (map) nil nil))))))))))
+                 (match (scan-r1-samples row arr want-st gate-id (cons gst gen) (equal which "empty")
+                                         0 (len arr) (map) nil nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok med) (check-r1-stored-median row which med))))))))))))
 
   ;; Scan R1 calibration records verifying full Section 3.4 provenance, unique run_id, disjointness, chronology,
   ;; and allowing shader_cache_state == "n/a" ONLY when the gate row's shader_cache_state == "n/a" (BP-12).
@@ -1507,7 +1532,7 @@
            (c-rp (bj/obj-int crow "r_planned" 0))
            (mf-a (verify-row-engine-manifest arow files require-elf))
            (mf-c (verify-row-engine-manifest crow files require-elf))
-           (r1-err (check-optional-r1 arow crow)))
+           (r1-err (check-r1-gate arow crow metric)))
       (cond
         ((or (not (equal (bj/obj-str arow "status" "") "measured"))
              (not (equal (bj/obj-str crow "status" "") "measured")))
@@ -1571,17 +1596,28 @@
             (res/Ok t)
             (res/Err "step2: pair_order unbalanced, mismatched, or wrong length")))))))
 
-  ;; Verify R1 residue calibration records whenever present on A or C (BP-01 / BP-12).
-  (def- check-optional-r1 ((arow bj/JObjMap) (crow bj/JObjMap)) -> str
-    (let ((e1 (if (bj/obj-has arow "r1_empty_samples")
-                (match (verify-r1-calibration arow "empty") ((res/Err e) e) ((res/Ok _) "")) ""))
-          (e2 (if (bj/obj-has arow "r1_warm_samples")
-                (match (verify-r1-calibration arow "warm") ((res/Err e) e) ((res/Ok _) "")) ""))
-          (e3 (if (bj/obj-has crow "r1_empty_samples")
-                (match (verify-r1-calibration crow "empty") ((res/Err e) e) ((res/Ok _) "")) ""))
-          (e4 (if (bj/obj-has crow "r1_warm_samples")
-                (match (verify-r1-calibration crow "warm") ((res/Err e) e) ((res/Ok _) "")) "")))
-      (cond ((fx> (len e1) 0) e1) ((fx> (len e2) 0) e2) ((fx> (len e3) 0) e3) (t e4))))
+  ;; Verify R1 residue calibration on one row whenever the R1 gate applies (cold-open metrics, declared r1_*_bytes,
+  ;; close_residue_r1_bytes, gate_run_id, or present samples) and compare replayed median vs stored values (BP-27).
+  (def- check-row-r1 ((row bj/JObjMap) (metric str)) -> str
+    (let* ((has-es (not (bj/obj-null? row "r1_empty_samples")))
+           (has-ws (not (bj/obj-null? row "r1_warm_samples")))
+           (has-eb (not (bj/obj-null? row "r1_empty_bytes")))
+           (has-wb (not (bj/obj-null? row "r1_warm_bytes")))
+           (has-cb (not (bj/obj-null? row "close_residue_r1_bytes")))
+           (has-gid (fx> (len (bj/obj-str row "gate_run_id" "")) 0))
+           (need-e (or (equal metric "ttft_open_empty_cache") has-es has-eb
+                       (and (or has-cb has-gid) (not has-ws) (not has-wb))))
+           (need-w (or (equal metric "ttft_open_warm_cache") has-ws has-wb))
+           (e1 (if need-e (match (verify-r1-calibration row "empty") ((res/Err e) e) ((res/Ok _) "")) ""))
+           (e2 (if (and (fx= (len e1) 0) need-w)
+                 (match (verify-r1-calibration row "warm") ((res/Err e) e) ((res/Ok _) ""))
+                 "")))
+      (if (fx> (len e1) 0) e1 e2)))
+
+  ;; Enforce R1 calibration replay & stored-median comparison across both A and C wherever the R1 gate applies (BP-27).
+  (def- check-r1-gate ((arow bj/JObjMap) (crow bj/JObjMap) (metric str)) -> str
+    (let ((ea (check-row-r1 arow metric)))
+      (if (fx> (len ea) 0) ea (check-row-r1 crow metric))))
 
   ;; Convert raw median observation to display unit & scaled value for SVG cards (ms or MiB).
   (def- display-metric-scale ((metric str)) -> (pair f64 str)
