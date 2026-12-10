@@ -1711,6 +1711,28 @@ fn xa_be_a64_scalar_peep_adv_selftest() -> Val {
         HashMap::new(),
         None
     );
+    let ir_fp_ldp = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((ldr-x 30 29 8) (str-x 30 29 16) (ldr-x 29 29 0) (ret))"),
+        None
+    );
+    let ir_fp_init1 = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (ldr-x 29 29 0) (stur-x 0 29 -32) (ret))"),
+        None
+    );
+    let ir_fp_init2 = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (str-x 5 29 -28) (stur-x 0 29 -32) (ret))"),
+        None
+    );
+    let ir_fp_init3 = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (ldur-x 5 29 -28) (stur-x 0 29 -32) (ret))"),
+        None
+    );
+    let ir_fp_init4 = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (ldp-off 29 5 29 -2) (stur-x 0 29 -32) (ret))"),
+        None
+    );
+    let ir_nil_ref1 = xa_be_a64_peep_post_loop(xa_be_a64_parse_ir("((tbz 0 63 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"), HashMap::new(), None);
+    let ir_nil_ref2 = xa_be_a64_peep_post_loop(xa_be_a64_parse_ir("((cmp-i 0 5) (bcond \"ge\" 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"), HashMap::new(), None);
     if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_jtb, vec![sym("add-i"), 16, 0, 16]))) {
         if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_x16, vec![sym("add-i"), 16, 0, 16]))) {
             if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_x16, vec![sym("ldr-rx"), 3, 16, 4, 3]))) {
@@ -1721,7 +1743,35 @@ fn xa_be_a64_scalar_peep_adv_selftest() -> Val {
                                 if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_sw, vec![sym("cmp-r"), 17, 16]))) {
                                     if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_rl, vec![sym("mov-rr"), 5, 2]))) {
                                         if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_rl, vec![sym("mov-rr"), 5, 1]))) {
-                                            xa_be_a64_ir_has_exact_op_p(ir_mv, vec![sym("movz"), 1, 336, 0])
+                                            if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_mv, vec![sym("movz"), 1, 336, 0]))) {
+                                                if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_fp_ldp, sym("ldp-off")))))) {
+                                                    if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_fp_init1, vec![sym("stp-off"), 16, 16, 29, -4]))) {
+                                                        if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_fp_init2, vec![sym("stp-off"), 16, 16, 29, -4]))) {
+                                                            if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_fp_init3, vec![sym("stp-off"), 16, 16, 29, -4]))) {
+                                                                if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_fp_init4, vec![sym("stp-off"), 16, 16, 29, -4]))) {
+                                                                    if al_truthy(&(xa_be_a64_ir_has_op_p(ir_nil_ref1, sym("tbnz")))) {
+                                                                        xa_be_a64_ir_has_op_p(ir_nil_ref2, sym("cmp-i"))
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }

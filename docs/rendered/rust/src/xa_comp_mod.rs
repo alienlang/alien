@@ -3856,11 +3856,22 @@ fn xa_fev_bi_num(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
                 } else {
                     None
                 }
-            } else if ((hn == "fx/") || (hn == "/")) {
+            } else if (hn == "fx/") {
                 if (b == 0) {
                     None
                 } else {
-                    vec![true, al_div(a, b), fuel, mem]
+                    vec![true, al_wrap(al_div(a, b)), fuel, mem]
+                }
+            } else if (hn == "/") {
+                if (b == 0) {
+                    None
+                } else {
+                    let r = al_div(a, b);
+                    if al_truthy(&(xa_fixnum_fits(r))) {
+                        vec![true, r, fuel, mem]
+                    } else {
+                        None
+                    }
                 }
             } else if ((hn == "fxmod") || (hn == "mod")) {
                 if (b == 0) {
@@ -4168,7 +4179,17 @@ pub fn xa_fev_apply_bi(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
             }
         } else if (hn == "eq") {
             if (n == 2) {
-                vec![true, al_eq(head(args), nth(1, args)), f1, mem]
+                let a = head(args);
+                let b = nth(1, args);
+                if al_eq(a, b) {
+                    vec![true, true, f1, mem]
+                } else if ((stringp(a) && stringp(b)) ||
+                    (f64p(a) && f64p(b)) ||
+                    (numberp(a) && numberp(b) && (!al_truthy(&(xa_fev_fixp(a)))) && (!al_truthy(&(xa_fev_fixp(b)))))) {
+                    None
+                } else {
+                    vec![true, None, f1, mem]
+                }
             } else {
                 None
             }

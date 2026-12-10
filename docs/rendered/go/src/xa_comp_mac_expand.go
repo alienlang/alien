@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3939,14 +3939,27 @@ func xaFevParseHparams(ps any, nacc any, tacc any) any {
 		return nil
 	} else {
 		p := alHead(ps)
-		if (symbolp(p) && (!(p == nil)) && (!(alEqual(stringDowncase(alStr(p)), "&rest")))) {
-			return xaFevParseHparams(alTail(ps), alCons(stringDowncase(alStr(p)), nacc), alCons(nil, tacc))
-		} else if (pairp(p) && (xaFevPlen(p, 0) == 2) && symbolp(alHead(p)) && (!(alHead(p) == nil))) {
-			ty := xaFevScalarTy(nth(1, p))
-			if (ty == nil) {
+		if (symbolp(p) &&
+			(!(p == nil)) &&
+			(!(alEq(p, true))) &&
+			(!(alEqual(stringDowncase(alStr(p)), "&rest")))) {
+			bn := stringDowncase(alStr(p))
+			if alTruthy(xaChkBadBindP(bn, nil)) {
 				return nil
 			} else {
-				return xaFevParseHparams(alTail(ps), alCons(stringDowncase(alStr(alHead(p))), nacc), alCons(ty, tacc))
+				return xaFevParseHparams(alTail(ps), alCons(bn, nacc), alCons(nil, tacc))
+			}
+		} else if (pairp(p) &&
+			(xaFevPlen(p, 0) == 2) &&
+			symbolp(alHead(p)) &&
+			(!(alHead(p) == nil)) &&
+			(!(alEq(alHead(p), true)))) {
+			bn := stringDowncase(alStr(alHead(p)))
+			ty := xaFevScalarTy(nth(1, p))
+			if ((ty == nil) || alTruthy(xaChkBadBindP(bn, nil))) {
+				return nil
+			} else {
+				return xaFevParseHparams(alTail(ps), alCons(bn, nacc), alCons(ty, tacc))
 			}
 		} else {
 			return nil
@@ -4113,6 +4126,8 @@ func xaFevTyCompatP(act any, exp any) any {
 		return true
 	} else if (alEqual(act, "nil") && (alEqual(exp, "bool") || alEqual(exp, "list"))) {
 		return true
+	} else if (alEqual(act, "pair") && alEqual(exp, "list")) {
+		return true
 	} else {
 		return nil
 	}
@@ -4127,12 +4142,26 @@ func xaFevTyJoin(t1 any, t2 any) any {
 		return t1
 	} else if alEqual(t1, t2) {
 		return t1
+	} else if (alEqual(t1, "unk") || alEqual(t2, "unk")) {
+		return "unk"
+	} else if ((alEqual(t1, "pair") || alEqual(t1, "list")) && (alEqual(t2, "pair") || alEqual(t2, "list"))) {
+		return "list"
 	} else if (alEqual(t1, "nil") && (alEqual(t2, "bool") || alEqual(t2, "list"))) {
 		return t2
 	} else if (alEqual(t2, "nil") && (alEqual(t1, "bool") || alEqual(t1, "list"))) {
 		return t1
 	} else {
 		return "any"
+	}
+}
+
+// Join a list of branch static types conservatively into `acc`.
+// local
+func xaFevTyJoinAll(ts any, acc any) any {
+	if (ts == nil) {
+		return acc
+	} else {
+		return xaFevTyJoinAll(alTail(ts), xaFevTyJoin(acc, alHead(ts)))
 	}
 }
 
@@ -4209,6 +4238,8 @@ func xaFevBiTchk(hn any, atys any) any {
 		if alTruthy(xaFevTyCompatP(nth(1, atys), "i64")) {
 			if alEqual(alHead(atys), "str") {
 				return "i64"
+			} else if alEqual(alHead(atys), "unk") {
+				return "unk"
 			} else {
 				return "any"
 			}
@@ -4272,6 +4303,8 @@ func xaFevBiTchk(hn any, atys any) any {
 		}
 	} else if alTruthy(xaStrIn(hn, "list", "reverse")) {
 		return "list"
+	} else if alEqual(hn, "cons") {
+		return "pair"
 	} else {
 		return "any"
 	}
@@ -4286,9 +4319,23 @@ func xaFevTchkEv(e any, tenv any, fnMap any, req any, kstk any) any {
 	} else if alEq(e, true) {
 		return xaFevTchkCo("bool", fnMap, req, kstk)
 	} else if f64p(e) {
-		return xaFevTchkCo("any", fnMap, req, kstk)
+		return xaFevTchkCo("f64", fnMap, req, kstk)
 	} else if numberp(e) {
-		return xaFevTchkCo("i64", fnMap, req, kstk)
+		return xaFevTchkCo(
+			func() any {
+				d := xaTypIntLitType(e)
+				if alEqual(d, 1) {
+					return "i64"
+				} else if alEqual(d, 0) {
+					return "any"
+				} else {
+					return "int"
+				}
+			}(),
+			fnMap,
+			req,
+			kstk,
+		)
 	} else if stringp(e) {
 		return xaFevTchkCo("str", fnMap, req, kstk)
 	} else if symbolp(e) {
@@ -4321,9 +4368,16 @@ func xaFevTchkEv(e any, tenv any, fnMap any, req any, kstk any) any {
 					} else if stringp(q) {
 						return "str"
 					} else if f64p(q) {
-						return "any"
+						return "f64"
 					} else if numberp(q) {
-						return "i64"
+						d := xaTypIntLitType(q)
+						if alEqual(d, 1) {
+							return "i64"
+						} else if alEqual(d, 0) {
+							return "any"
+						} else {
+							return "int"
+						}
 					} else if pairp(q) {
 						return "list"
 					} else {
@@ -4354,7 +4408,7 @@ func xaFevTchkEv(e any, tenv any, fnMap any, req any, kstk any) any {
 			if (args == nil) {
 				return xaFevTchkCo("bool", fnMap, req, kstk)
 			} else {
-				return xaFevTchkList(args, tenv, fnMap, alCons([]any{7, req}, kstk))
+				return xaFevTchkList(args, tenv, fnMap, alCons([]any{7, alEqual(hn, "or"), req}, kstk))
 			}
 		} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
 			bs := alHead(args)
@@ -4383,7 +4437,7 @@ func xaFevTchkEv(e any, tenv any, fnMap any, req any, kstk any) any {
 			if (args == nil) {
 				return xaFevTchkCo("nil", fnMap, req, kstk)
 			} else {
-				return xaFevTchkCond(args, "bot", tenv, fnMap, req, kstk)
+				return xaFevTchkCond(args, "bot", nil, tenv, fnMap, req, kstk)
 			}
 		} else if alEqual(hn, "case") {
 			return xaFevTchkEv(alHead(args), tenv, fnMap, nil, alCons([]any{4, alTail(args), tenv, req}, kstk))
@@ -4417,45 +4471,67 @@ func xaFevTchkList(xs any, tenv any, fnMap any, kstk any) any {
 	}
 }
 
-// Type-check `cond` clauses, checking each clause body against `req`.
+// Type-check `cond` clauses, checking each clause body against `req` and accounting for implicit nil fallthrough.
 // local
-func xaFevTchkCond(cls any, accTy any, tenv any, fnMap any, req any, kstk any) any {
+func xaFevTchkCond(cls any, accTy any, hasDef any, tenv any, fnMap any, req any, kstk any) any {
 	if (cls == nil) {
-		return xaFevTchkCo(
-			func() any { if alEqual(accTy, "bot") { return "nil" }; return accTy }(),
-			fnMap,
-			req,
-			kstk,
-		)
+		if ((!alTruthy(hasDef)) && (!(req == nil)) && (!(alTruthy(xaFevTyCompatP("nil", req))))) {
+			return nil
+		} else {
+			return xaFevTchkCo(
+				func() any { if alTruthy(hasDef) { return func() any { if alEqual(accTy, "bot") { return "nil" }; return accTy }() }; return xaFevTyJoin(accTy, "nil") }(),
+				fnMap,
+				req,
+				kstk,
+			)
+		}
 	} else {
 		cl := alHead(cls)
 		ct := alHead(cl)
 		cb := alTail(cl)
 		if (symbolp(ct) && alEqual(stringDowncase(alStr(ct)), "else") && (!(alHas(tenv, "else")))) {
-			return xaFevTchkSeq(cb, tenv, fnMap, req, alCons([]any{3, alTail(cls), accTy, tenv, req}, kstk))
+			return xaFevTchkSeq(cb, tenv, fnMap, req, alCons([]any{3, alTail(cls), accTy, true, tenv, req}, kstk))
 		} else {
-			return xaFevTchkEv(ct, tenv, fnMap, nil, alCons([]any{9, cb, alTail(cls), accTy, tenv, req}, kstk))
+			return xaFevTchkEv(
+				ct,
+				tenv,
+				fnMap,
+				nil,
+				alCons([]any{9, cb, alTail(cls), accTy, alOr(hasDef, func() any { return alEq(ct, true) }), tenv, req}, kstk),
+			)
 		}
 	}
 }
 
-// Type-check `case` clause bodies against `req`.
+// Type-check `case` clause bodies against `req` and account for implicit nil fallthrough when no default clause exists.
 // local
-func xaFevTchkCase(cls any, accTy any, tenv any, fnMap any, req any, kstk any) any {
+func xaFevTchkCase(cls any, accTy any, hasDef any, tenv any, fnMap any, req any, kstk any) any {
 	if (cls == nil) {
-		return xaFevTchkCo(
-			func() any { if alEqual(accTy, "bot") { return "nil" }; return accTy }(),
-			fnMap,
-			req,
-			kstk,
-		)
+		if ((!alTruthy(hasDef)) && (!(req == nil)) && (!(alTruthy(xaFevTyCompatP("nil", req))))) {
+			return nil
+		} else {
+			return xaFevTchkCo(
+				func() any { if alTruthy(hasDef) { return func() any { if alEqual(accTy, "bot") { return "nil" }; return accTy }() }; return xaFevTyJoin(accTy, "nil") }(),
+				fnMap,
+				req,
+				kstk,
+			)
+		}
 	} else {
+		cl := alHead(cls)
+		ck := alHead(cl)
+		defP := alOr(
+			hasDef,
+			func() any {
+				return (symbolp(ck) && (alEq(ck, true) || alEqual(stringDowncase(alStr(ck)), "else")))
+			},
+		)
 		return xaFevTchkSeq(
-			alTail(alHead(cls)),
+			alTail(cl),
 			tenv,
 			fnMap,
 			req,
-			alCons([]any{10, alTail(cls), accTy, tenv, req}, kstk),
+			alCons([]any{10, alTail(cls), accTy, defP, tenv, req}, kstk),
 		)
 	}
 }
@@ -4470,7 +4546,12 @@ func xaFevTchkCall(hn any, atys any, fnMap any, req any, kstk any) any {
 				func() any {
 					rt := nth(2, hf)
 					if (rt == nil) {
-						return "any"
+						it := nth(4, hf)
+						if (it == nil) {
+							return "bot"
+						} else {
+							return it
+						}
 					} else {
 						return rt
 					}
@@ -4538,9 +4619,17 @@ func xaFevTchkCo(ty any, fnMap any, req any, kstk any) any {
 				)
 			}
 		} else if (k == 3) {
-			return xaFevTchkCond(nth(1, fr), xaFevTyJoin(nth(2, fr), ty), nth(3, fr), fnMap, nth(4, fr), rem)
+			return xaFevTchkCond(
+				nth(1, fr),
+				xaFevTyJoin(nth(2, fr), ty),
+				nth(3, fr),
+				nth(4, fr),
+				fnMap,
+				nth(5, fr),
+				rem,
+			)
 		} else if (k == 4) {
-			return xaFevTchkCase(nth(1, fr), "bot", nth(2, fr), fnMap, nth(3, fr), rem)
+			return xaFevTchkCase(nth(1, fr), "bot", nil, nth(2, fr), fnMap, nth(3, fr), rem)
 		} else if (k == 5) {
 			nd := alCons(ty, nth(1, fr))
 			td := nth(2, fr)
@@ -4558,23 +4647,52 @@ func xaFevTchkCo(ty any, fnMap any, req any, kstk any) any {
 		} else if (k == 6) {
 			return xaFevTchkCall(nth(1, fr), ty, fnMap, nth(2, fr), rem)
 		} else if (k == 7) {
-			return xaFevTchkCo("any", fnMap, nth(1, fr), rem)
+			return xaFevTchkCo(
+				func() any {
+					if alTruthy(nth(1, fr)) {
+						return xaFevTyJoinAll(ty, "bot")
+					} else if alEqual(alHead(reverse(ty)), "bool") {
+						return "bool"
+					} else {
+						return "any"
+					}
+				}(),
+				fnMap,
+				nth(2, fr),
+				rem,
+			)
 		} else if (k == 8) {
 			return xaFevTchkSeq(nth(1, fr), nth(2, fr), fnMap, nth(3, fr), rem)
 		} else if (k == 9) {
 			if (nth(1, fr) == nil) {
-				return xaFevTchkCond(nth(2, fr), xaFevTyJoin(nth(3, fr), ty), nth(4, fr), fnMap, nth(5, fr), rem)
+				return xaFevTchkCond(
+					nth(2, fr),
+					xaFevTyJoin(nth(3, fr), ty),
+					nth(4, fr),
+					nth(5, fr),
+					fnMap,
+					nth(6, fr),
+					rem,
+				)
 			} else {
 				return xaFevTchkSeq(
 					nth(1, fr),
-					nth(4, fr),
-					fnMap,
 					nth(5, fr),
-					alCons([]any{3, nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr)}, rem),
+					fnMap,
+					nth(6, fr),
+					alCons([]any{3, nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)}, rem),
 				)
 			}
 		} else if (k == 10) {
-			return xaFevTchkCase(nth(1, fr), xaFevTyJoin(nth(2, fr), ty), nth(3, fr), fnMap, nth(4, fr), rem)
+			return xaFevTchkCase(
+				nth(1, fr),
+				xaFevTyJoin(nth(2, fr), ty),
+				nth(3, fr),
+				nth(4, fr),
+				fnMap,
+				nth(5, fr),
+				rem,
+			)
 		} else {
 			return xaFevTchkCo(xaFevTyJoin(nth(1, fr), ty), fnMap, nth(2, fr), rem)
 		}
@@ -4629,6 +4747,41 @@ func xaFevTchkMacros(ks any, macMap any, fnMap any) any {
 	}
 }
 
+// One untyped-helper inference pass: slot 4 := body type under `src` (`unk` on error; uninferred callees read `bot`).
+// local
+func xaFevInferPass(ks any, src any, fm any, chg any) any {
+	if (ks == nil) {
+		return alCons(fm, chg)
+	} else {
+		hf := alGet(src, alHead(ks))
+		ty := func() any { if (nth(2, hf) == nil) { return xaFevTchkEv(nth(3, hf), xaFevTchkPenv(nth(0, hf), nth(1, hf), map[any]any{}), src, nil, nil) }; return true }()
+		it := func() any { if (ty == nil) { return "unk" }; return ty }()
+		if alEq(ty, true) {
+			return xaFevInferPass(alTail(ks), src, fm, chg)
+		} else {
+			return xaFevInferPass(
+				alTail(ks),
+				src,
+				alPut(fm, alHead(ks), []any{nth(0, hf), nth(1, hf), nil, nth(3, hf), it}),
+				alOr(chg, func() any { return (!(alEqual(it, nth(4, hf)))) }),
+			)
+		}
+	}
+}
+
+// Infer untyped helper result types (the sandbox compiler infers them) to a fixpoint within `n` passes, else `nil`.
+// local
+func xaFevInferRtys(fm any, n any) any {
+	r := xaFevInferPass(mapKeys(fm), fm, fm, nil)
+	if (!alTruthy(alTail(r))) {
+		return alHead(r)
+	} else if (n > 0) {
+		return xaFevInferRtys(alHead(r), alWrap((n - 1)))
+	} else {
+		return nil
+	}
+}
+
 // Build `(fn-map . mac-map)` for direct host macro evaluation when no builtins are shadowed, all ready macros and
 // helpers lie inside the pure Stage-0 subset, and static checks pass; returns `nil` to fall back to sandbox JIT.
 func xaFevBuildEnv(ready any, helpers any, forms any) any {
@@ -4643,10 +4796,10 @@ func xaFevBuildEnv(ready any, helpers any, forms any) any {
 			if (hres == nil) {
 				return nil
 			} else {
-				fnMap := alHead(hres)
 				typedP := alTail(hres)
+				fnMap := func() any { if alTruthy(typedP) { return xaFevInferRtys(alHead(hres), 6) }; return alHead(hres) }()
 				macMap := xaFevIndexMacros(ready, hset, map[any]any{})
-				if (macMap == nil) {
+				if ((fnMap == nil) || (macMap == nil)) {
 					return nil
 				} else if (alTruthy(typedP) &&
 					((xaFevTchkHelpers(mapKeys(fnMap), fnMap) == nil) ||

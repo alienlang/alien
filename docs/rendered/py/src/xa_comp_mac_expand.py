@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 177 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -3212,14 +3212,26 @@ def xa_fev_parse_hparams(ps, nacc, tacc):
         return None
     else:
         p = head(ps)
-        if (symbolp(p) and (not (p is None)) and (not al_equal(string_downcase(str(p)), "&rest"))):
-            return xa_fev_parse_hparams(tail(ps), cons(string_downcase(str(p)), nacc), cons(None, tacc))
-        elif (pairp(p) and al_num_eq(xa_fev_plen(p, 0), 2) and symbolp(head(p)) and (not (head(p) is None))):
-            ty = xa_fev_scalar_ty(nth(1, p))
-            if (ty is None):
+        if (symbolp(p) and
+            (not (p is None)) and
+            (not al_eq(p, True)) and
+            (not al_equal(string_downcase(str(p)), "&rest"))):
+            bn = string_downcase(str(p))
+            if al_truthy(xa_chk_bad_bind_p(bn, None)):
                 return None
             else:
-                return xa_fev_parse_hparams(tail(ps), cons(string_downcase(str(head(p))), nacc), cons(ty, tacc))
+                return xa_fev_parse_hparams(tail(ps), cons(bn, nacc), cons(None, tacc))
+        elif (pairp(p) and
+            al_num_eq(xa_fev_plen(p, 0), 2) and
+            symbolp(head(p)) and
+            (not (head(p) is None)) and
+            (not al_eq(head(p), True))):
+            bn = string_downcase(str(head(p)))
+            ty = xa_fev_scalar_ty(nth(1, p))
+            if ((ty is None) or al_truthy(xa_chk_bad_bind_p(bn, None))):
+                return None
+            else:
+                return xa_fev_parse_hparams(tail(ps), cons(bn, nacc), cons(ty, tacc))
         else:
             return None
 
@@ -3359,6 +3371,8 @@ def xa_fev_ty_compat_p(act, exp):
         return True
     elif (al_equal(act, "nil") and (al_equal(exp, "bool") or al_equal(exp, "list"))):
         return True
+    elif (al_equal(act, "pair") and al_equal(exp, "list")):
+        return True
     else:
         return None
 
@@ -3371,12 +3385,25 @@ def xa_fev_ty_join(t1, t2):
         return t1
     elif al_equal(t1, t2):
         return t1
+    elif (al_equal(t1, "unk") or al_equal(t2, "unk")):
+        return "unk"
+    elif ((al_equal(t1, "pair") or al_equal(t1, "list")) and
+        (al_equal(t2, "pair") or al_equal(t2, "list"))):
+        return "list"
     elif (al_equal(t1, "nil") and (al_equal(t2, "bool") or al_equal(t2, "list"))):
         return t2
     elif (al_equal(t2, "nil") and (al_equal(t1, "bool") or al_equal(t1, "list"))):
         return t1
     else:
         return "any"
+
+# Join a list of branch static types conservatively into `acc`.
+# local
+def xa_fev_ty_join_all(ts, acc):
+    if (ts is None):
+        return acc
+    else:
+        return xa_fev_ty_join_all(tail(ts), xa_fev_ty_join(acc, head(ts)))
 
 # Check every argument type in `atys` against helper parameter types `ptys`.
 # local
@@ -3441,6 +3468,8 @@ def xa_fev_bi_tchk(hn, atys):
         if al_truthy(xa_fev_ty_compat_p(nth(1, atys), "i64")):
             if al_equal(head(atys), "str"):
                 return "i64"
+            elif al_equal(head(atys), "unk"):
+                return "unk"
             else:
                 return "any"
         else:
@@ -3496,6 +3525,8 @@ def xa_fev_bi_tchk(hn, atys):
             return None
     elif al_truthy(xa_str_in(hn, "list", "reverse")):
         return "list"
+    elif al_equal(hn, "cons"):
+        return "pair"
     else:
         return "any"
 
@@ -3508,9 +3539,12 @@ def xa_fev_tchk_ev(e, tenv, fn_map, req, kstk):
     elif al_eq(e, True):
         return xa_fev_tchk_co("bool", fn_map, req, kstk)
     elif f64p(e):
-        return xa_fev_tchk_co("any", fn_map, req, kstk)
+        return xa_fev_tchk_co("f64", fn_map, req, kstk)
     elif numberp(e):
-        return xa_fev_tchk_co("i64", fn_map, req, kstk)
+        return xa_fev_tchk_co((
+            lambda d:
+                ("i64" if al_equal(d, 1) else ("any" if al_equal(d, 0) else "int"))
+        )(xa_typ_int_lit_type(e)), fn_map, req, kstk)
     elif stringp(e):
         return xa_fev_tchk_co("str", fn_map, req, kstk)
     elif symbolp(e):
@@ -3520,7 +3554,10 @@ def xa_fev_tchk_ev(e, tenv, fn_map, req, kstk):
         args = tail(e)
         if al_equal(hn, "quote"):
             q = head(args)
-            return xa_fev_tchk_co(("nil" if (q is None) else ("bool" if al_eq(q, True) else ("sym" if symbolp(q) else ("str" if stringp(q) else ("any" if f64p(q) else ("i64" if numberp(q) else ("list" if pairp(q) else "any"))))))), fn_map, req, kstk)
+            return xa_fev_tchk_co(("nil" if (q is None) else ("bool" if al_eq(q, True) else ("sym" if symbolp(q) else ("str" if stringp(q) else ("f64" if f64p(q) else ((
+                lambda d:
+                    ("i64" if al_equal(d, 1) else ("any" if al_equal(d, 0) else "int"))
+            )(xa_typ_int_lit_type(q)) if numberp(q) else ("list" if pairp(q) else "any"))))))), fn_map, req, kstk)
         elif al_equal(hn, "if"):
             return xa_fev_tchk_ev(head(args), tenv, fn_map, None, cons([0, nth(1, args), (nth(2, args) if pairp(tail(tail(args))) else None), tenv, req], kstk))
         elif al_equal(hn, "progn"):
@@ -3529,7 +3566,7 @@ def xa_fev_tchk_ev(e, tenv, fn_map, req, kstk):
             if (args is None):
                 return xa_fev_tchk_co("bool", fn_map, req, kstk)
             else:
-                return xa_fev_tchk_list(args, tenv, fn_map, cons([7, req], kstk))
+                return xa_fev_tchk_list(args, tenv, fn_map, cons([7, al_equal(hn, "or"), req], kstk))
         elif (al_equal(hn, "let") or al_equal(hn, "let*")):
             bs = head(args)
             body = tail(args)
@@ -3544,7 +3581,7 @@ def xa_fev_tchk_ev(e, tenv, fn_map, req, kstk):
             if (args is None):
                 return xa_fev_tchk_co("nil", fn_map, req, kstk)
             else:
-                return xa_fev_tchk_cond(args, "bot", tenv, fn_map, req, kstk)
+                return xa_fev_tchk_cond(args, "bot", None, tenv, fn_map, req, kstk)
         elif al_equal(hn, "case"):
             return xa_fev_tchk_ev(head(args), tenv, fn_map, None, cons([4, tail(args), tenv, req], kstk))
         elif (args is None):
@@ -3570,27 +3607,55 @@ def xa_fev_tchk_list(xs, tenv, fn_map, kstk):
     else:
         return xa_fev_tchk_ev(head(xs), tenv, fn_map, None, cons([5, None, tail(xs), tenv], kstk))
 
-# Type-check `cond` clauses, checking each clause body against `req`.
+# Type-check `cond` clauses, checking each clause body against `req` and accounting for implicit nil fallthrough.
 # local
-def xa_fev_tchk_cond(cls, acc_ty, tenv, fn_map, req, kstk):
+def xa_fev_tchk_cond(cls, acc_ty, has_def, tenv, fn_map, req, kstk):
     if (cls is None):
-        return xa_fev_tchk_co(("nil" if al_equal(acc_ty, "bot") else acc_ty), fn_map, req, kstk)
+        if ((not al_truthy(has_def)) and
+            (not (req is None)) and
+            (not al_truthy(xa_fev_ty_compat_p("nil", req)))):
+            return None
+        else:
+            return xa_fev_tchk_co((
+                ("nil" if al_equal(acc_ty, "bot") else acc_ty)
+                if al_truthy(has_def)
+                else xa_fev_ty_join(acc_ty, "nil")
+            ), fn_map, req, kstk)
     else:
         cl = head(cls)
         ct = head(cl)
         cb = tail(cl)
         if (symbolp(ct) and al_equal(string_downcase(str(ct)), "else") and (not ("else" in tenv))):
-            return xa_fev_tchk_seq(cb, tenv, fn_map, req, cons([3, tail(cls), acc_ty, tenv, req], kstk))
+            return xa_fev_tchk_seq(cb, tenv, fn_map, req, cons([3, tail(cls), acc_ty, True, tenv, req], kstk))
         else:
-            return xa_fev_tchk_ev(ct, tenv, fn_map, None, cons([9, cb, tail(cls), acc_ty, tenv, req], kstk))
+            return xa_fev_tchk_ev(ct, tenv, fn_map, None, cons(
+                [9, cb, tail(cls), acc_ty, (has_def if al_truthy(has_def) else al_eq(ct, True)), tenv, req],
+                kstk
+            ))
 
-# Type-check `case` clause bodies against `req`.
+# Type-check `case` clause bodies against `req` and account for implicit nil fallthrough when no default clause exists.
 # local
-def xa_fev_tchk_case(cls, acc_ty, tenv, fn_map, req, kstk):
+def xa_fev_tchk_case(cls, acc_ty, has_def, tenv, fn_map, req, kstk):
     if (cls is None):
-        return xa_fev_tchk_co(("nil" if al_equal(acc_ty, "bot") else acc_ty), fn_map, req, kstk)
+        if ((not al_truthy(has_def)) and
+            (not (req is None)) and
+            (not al_truthy(xa_fev_ty_compat_p("nil", req)))):
+            return None
+        else:
+            return xa_fev_tchk_co((
+                ("nil" if al_equal(acc_ty, "bot") else acc_ty)
+                if al_truthy(has_def)
+                else xa_fev_ty_join(acc_ty, "nil")
+            ), fn_map, req, kstk)
     else:
-        return xa_fev_tchk_seq(tail(head(cls)), tenv, fn_map, req, cons([10, tail(cls), acc_ty, tenv, req], kstk))
+        cl = head(cls)
+        ck = head(cl)
+        def_p = (
+            has_def
+            if al_truthy(has_def)
+            else (symbolp(ck) and (al_eq(ck, True) or al_equal(string_downcase(str(ck)), "else")))
+        )
+        return xa_fev_tchk_seq(tail(cl), tenv, fn_map, req, cons([10, tail(cls), acc_ty, def_p, tenv, req], kstk))
 
 # Verify call `(hn . atys)` against helper signature or builtin table.
 # local
@@ -3598,7 +3663,10 @@ def xa_fev_tchk_call(hn, atys, fn_map, req, kstk):
     if (hn in fn_map):
         hf = fn_map.get(hn)
         if al_truthy(xa_fev_tchk_args_p(atys, nth(1, hf))):
-            return xa_fev_tchk_co((lambda rt: ("any" if (rt is None) else rt))(nth(2, hf)), fn_map, req, kstk)
+            return xa_fev_tchk_co((
+                lambda rt:
+                    ((lambda it: ("bot" if (it is None) else it))(nth(4, hf)) if (rt is None) else rt)
+            )(nth(2, hf)), fn_map, req, kstk)
         else:
             return None
     else:
@@ -3635,9 +3703,9 @@ def xa_fev_tchk_co(ty, fn_map, req, kstk):
                     rem
                 ))
         elif al_num_eq(k, 3):
-            return xa_fev_tchk_cond(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), fn_map, nth(4, fr), rem)
+            return xa_fev_tchk_cond(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), nth(4, fr), fn_map, nth(5, fr), rem)
         elif al_num_eq(k, 4):
-            return xa_fev_tchk_case(nth(1, fr), "bot", nth(2, fr), fn_map, nth(3, fr), rem)
+            return xa_fev_tchk_case(nth(1, fr), "bot", None, nth(2, fr), fn_map, nth(3, fr), rem)
         elif al_num_eq(k, 5):
             nd = cons(ty, nth(1, fr))
             td = nth(2, fr)
@@ -3648,16 +3716,16 @@ def xa_fev_tchk_co(ty, fn_map, req, kstk):
         elif al_num_eq(k, 6):
             return xa_fev_tchk_call(nth(1, fr), ty, fn_map, nth(2, fr), rem)
         elif al_num_eq(k, 7):
-            return xa_fev_tchk_co("any", fn_map, nth(1, fr), rem)
+            return xa_fev_tchk_co((xa_fev_ty_join_all(ty, "bot") if al_truthy(nth(1, fr)) else ("bool" if al_equal(head(reverse(ty)), "bool") else "any")), fn_map, nth(2, fr), rem)
         elif al_num_eq(k, 8):
             return xa_fev_tchk_seq(nth(1, fr), nth(2, fr), fn_map, nth(3, fr), rem)
         elif al_num_eq(k, 9):
             if (nth(1, fr) is None):
-                return xa_fev_tchk_cond(nth(2, fr), xa_fev_ty_join(nth(3, fr), ty), nth(4, fr), fn_map, nth(5, fr), rem)
+                return xa_fev_tchk_cond(nth(2, fr), xa_fev_ty_join(nth(3, fr), ty), nth(4, fr), nth(5, fr), fn_map, nth(6, fr), rem)
             else:
-                return xa_fev_tchk_seq(nth(1, fr), nth(4, fr), fn_map, nth(5, fr), cons([3, nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr)], rem))
+                return xa_fev_tchk_seq(nth(1, fr), nth(5, fr), fn_map, nth(6, fr), cons([3, nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)], rem))
         elif al_num_eq(k, 10):
-            return xa_fev_tchk_case(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), fn_map, nth(4, fr), rem)
+            return xa_fev_tchk_case(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), nth(4, fr), fn_map, nth(5, fr), rem)
         else:
             return xa_fev_tchk_co(xa_fev_ty_join(nth(1, fr), ty), fn_map, nth(2, fr), rem)
 
@@ -3697,6 +3765,35 @@ def xa_fev_tchk_macros(ks, mac_map, fn_map):
         else:
             return xa_fev_tchk_macros(tail(ks), mac_map, fn_map)
 
+# One untyped-helper inference pass: slot 4 := body type under `src` (`unk` on error; uninferred callees read `bot`).
+# local
+def xa_fev_infer_pass(ks, src, fm, chg):
+    if (ks is None):
+        return cons(fm, chg)
+    else:
+        hf = src.get(head(ks))
+        ty = (
+            xa_fev_tchk_ev(nth(3, hf), xa_fev_tchk_penv(nth(0, hf), nth(1, hf), {}), src, None, None)
+            if (nth(2, hf) is None)
+            else True
+        )
+        it = ("unk" if (ty is None) else ty)
+        if al_eq(ty, True):
+            return xa_fev_infer_pass(tail(ks), src, fm, chg)
+        else:
+            return xa_fev_infer_pass(tail(ks), src, map_put(fm, head(ks), [nth(0, hf), nth(1, hf), None, nth(3, hf), it]), (chg if al_truthy(chg) else al_bool((not al_equal(it, nth(4, hf))))))
+
+# Infer untyped helper result types (the sandbox compiler infers them) to a fixpoint within `n` passes, else `nil`.
+# local
+def xa_fev_infer_rtys(fm, n):
+    r = xa_fev_infer_pass(map_keys(fm), fm, fm, None)
+    if (not al_truthy(tail(r))):
+        return head(r)
+    elif (n > 0):
+        return xa_fev_infer_rtys(head(r), al_wrap((n - 1)))
+    else:
+        return None
+
 # Build `(fn-map . mac-map)` for direct host macro evaluation when no builtins are shadowed, all ready macros and
 # helpers lie inside the pure Stage-0 subset, and static checks pass; returns `nil` to fall back to sandbox JIT.
 def xa_fev_build_env(ready, helpers, forms):
@@ -3711,10 +3808,10 @@ def xa_fev_build_env(ready, helpers, forms):
             if (hres is None):
                 return None
             else:
-                fn_map = head(hres)
                 typed_p = tail(hres)
+                fn_map = (xa_fev_infer_rtys(head(hres), 6) if al_truthy(typed_p) else head(hres))
                 mac_map = xa_fev_index_macros(ready, hset, {})
-                if (mac_map is None):
+                if ((fn_map is None) or (mac_map is None)):
                     return None
                 elif (al_truthy(typed_p) and
                     ((xa_fev_tchk_helpers(map_keys(fn_map), fn_map) is None) or

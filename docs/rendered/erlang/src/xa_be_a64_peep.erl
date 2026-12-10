@@ -1651,6 +1651,36 @@ xa_be_a64_scalar_peep_adv_selftest() ->
         #{},
         nil
     ),
+    IrFpLdp = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((ldr-x 30 29 8) (str-x 30 29 16) (ldr-x 29 29 0) (ret))"),
+        nil
+    ),
+    IrFpInit1 = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (ldr-x 29 29 0) (stur-x 0 29 -32) (ret))"),
+        nil
+    ),
+    IrFpInit2 = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (str-x 5 29 -28) (stur-x 0 29 -32) (ret))"),
+        nil
+    ),
+    IrFpInit3 = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (ldur-x 5 29 -28) (stur-x 0 29 -32) (ret))"),
+        nil
+    ),
+    IrFpInit4 = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((stp-off 16 16 29 -4) (ldp-off 29 5 29 -2) (stur-x 0 29 -32) (ret))"),
+        nil
+    ),
+    IrNilRef1 = xa_be_a64_peep_post_loop(
+        xa_be_a64_parse_ir("((tbz 0 63 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"),
+        #{},
+        nil
+    ),
+    IrNilRef2 = xa_be_a64_peep_post_loop(
+        xa_be_a64_parse_ir("((cmp-i 0 5) (bcond \"ge\" 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"),
+        #{},
+        nil
+    ),
     case al_truthy(xa_be_a64_ir_has_exact_op_p(IrJtb, ['add-i', 16, 0, 16])) of
         true ->
             case al_truthy(xa_be_a64_ir_has_exact_op_p(IrX16, ['add-i', 16, 0, 16])) of
@@ -1671,7 +1701,35 @@ xa_be_a64_scalar_peep_adv_selftest() ->
                                                                         true ->
                                                                             case al_truthy(xa_be_a64_ir_has_exact_op_p(IrRl, ['mov-rr', 5, 1])) of
                                                                                 true ->
-                                                                                    xa_be_a64_ir_has_exact_op_p(IrMv, [movz, 1, 336, 0]);
+                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(IrMv, [movz, 1, 336, 0])) of
+                                                                                        true ->
+                                                                                            case (not al_truthy(xa_be_a64_ir_has_op_p(IrFpLdp, 'ldp-off'))) of
+                                                                                                true ->
+                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(IrFpInit1, ['stp-off', 16, 16, 29, -4])) of
+                                                                                                        true ->
+                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(IrFpInit2, ['stp-off', 16, 16, 29, -4])) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xa_be_a64_ir_has_exact_op_p(IrFpInit3, ['stp-off', 16, 16, 29, -4])) of
+                                                                                                                        true ->
+                                                                                                                            case al_truthy(xa_be_a64_ir_has_exact_op_p(IrFpInit4, ['stp-off', 16, 16, 29, -4])) of
+                                                                                                                                true ->
+                                                                                                                                    case al_truthy(xa_be_a64_ir_has_op_p(IrNilRef1, tbnz)) of
+                                                                                                                                        true ->
+                                                                                                                                            xa_be_a64_ir_has_op_p(IrNilRef2, 'cmp-i');
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
                                                                                 false -> nil
                                                                             end;
                                                                         false -> nil

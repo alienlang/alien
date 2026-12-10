@@ -704,6 +704,7 @@ pub fn xa_be_a64_peep_fold_range_cm(r: Val, lo: Val, r1: Val, ref_m: Val, flag_m
             al_eq(head(nth(1, r1)), sym("b")) &&
             al_eq(head(nth(2, r1)), sym("lbl")) &&
             (nth(1, nth(2, r1)) == nth(2, b1)) &&
+            (!ref_m.is_none()) &&
             (ref_m.get(nth(2, b1)) == 1) &&
             ((nth(1, b1) == "ge") || (lo < 4095))) { vec![
             (if (nth(1, b1) == "ge") { lo } else { al_wrap((lo + 1)) }),
@@ -779,6 +780,7 @@ pub fn xa_be_a64_peep_fold_tbnz63_range(ins: Val, r1: Val, ref_m: Val, flag_m: V
             al_eq(head(head(r1)), sym("b")) &&
             al_eq(head(nth(1, r1)), sym("lbl")) &&
             (nth(1, nth(1, r1)) == nth(3, ins)) &&
+            (!ref_m.is_none()) &&
             (ref_m.get(nth(3, ins)) == 1)) { cons(nth(1, head(r1)), tail(tail(r1))) } else { None }) });
         if (s1.is_none() || (!(pairp(tail(s1)) && pairp(tail(tail(s1)))))) {
             None

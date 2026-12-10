@@ -647,6 +647,7 @@ def xa_be_a64_peep_fold_range_cm(r, lo, r1, ref_m, flag_m, x16_ok_p, copy_m):
             al_eq(head(nth(1, r1)), sym("b")) and
             al_eq(head(nth(2, r1)), sym("lbl")) and
             al_equal(nth(1, nth(2, r1)), nth(2, b1)) and
+            (not (ref_m is None)) and
             al_equal(ref_m.get(nth(2, b1)), 1) and
             (al_equal(nth(1, b1), "ge") or (lo < 4095))) else None)))
         if ((s1 is None) or (not (pairp(nth(2, s1)) and pairp(tail(nth(2, s1)))))):
@@ -710,6 +711,7 @@ def xa_be_a64_peep_fold_tbnz63_range(ins, r1, ref_m, flag_m, copy_m):
             al_eq(head(head(r1)), sym("b")) and
             al_eq(head(nth(1, r1)), sym("lbl")) and
             al_equal(nth(1, nth(1, r1)), nth(3, ins)) and
+            (not (ref_m is None)) and
             al_equal(ref_m.get(nth(3, ins)), 1)) else None))
         if ((s1 is None) or (not (pairp(tail(s1)) and pairp(tail(tail(s1)))))):
             return None
