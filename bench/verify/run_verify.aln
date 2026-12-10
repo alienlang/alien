@@ -3618,7 +3618,12 @@
     (vec "OsNetTcpSafety" 'proof "bench/verify/os/OsNetTcpSafety.lean" nil nil)
     (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
          "lib/os_net_freestanding.aln" "os-net-freestanding")
-    (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/OsNetFreestandingBridge.lean" nil nil)))
+    (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/OsNetFreestandingBridge.lean" nil nil)
+    (vec "OsWholeSystemExtracted" 'extracted "bench/verify/os/OsWholeSystemExtracted.lean" "lib/os_whole_access.aln"
+         (rv-os-whole-access-roots))
+    (vec "OsWholeSystemSafety" 'proof "bench/verify/os/OsWholeSystemSafety.lean" nil nil)
+    (vec "OsWholeSystemObligations" 'proof "bench/verify/os/OsWholeSystemObligations.lean" nil nil)
+    (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
 ;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
@@ -3680,6 +3685,20 @@
        "os_ui_access/os-ui-activation-ok-core,os_ui_access/os-ui-consent-admit-core,os_ui_access/os-ui-consent-complete-ok-core,"
        "os_ui_access/os-ui-media-deliver-ok-core,os_ui_access/os-ui-sensor-power-ok-core,os_ui_access/os-ui-indicator-on-core,"
        "os_ui_access/os-ui-derive-sub-ok-core,os_ui_access/os-ui-sys-decide-ok-core"))
+
+;; alien-lean roots of OsWholeSystemExtracted: the 20 composed Whole-OS roots of lib/os_whole_access.aln, extracted from
+;; the macro-expanded module (the five kernels inlined), so the composed roots and their transitive callees are the code.
+(def rv-os-whole-access-roots ()
+  (cat "os_whole_access/os-wc-path-sink,os_whole_access/os-wc-flow-transfer-ok,"
+       "os_whole_access/os-wc-render-ok,os_whole_access/os-wc-consent-mint-ok,"
+       "os_whole_access/os-wc-consent-export-ok,os_whole_access/os-wc-coherent-p,"
+       "os_whole_access/os-wc-epoch-step-ok,os_whole_access/os-wc-epoch-revokes-p,"
+       "os_whole_access/os-wc-launch-record-ok,os_whole_access/os-wc-supervisor-p,"
+       "os_whole_access/os-wc-held-gate-p,os_whole_access/os-wc-policy-update-ok,"
+       "os_whole_access/os-wc-ks-priv-ok,os_whole_access/os-wc-dma-map-ok,"
+       "os_whole_access/os-wc-flash-write-ok,os_whole_access/os-wc-kind-bit,"
+       "os_whole_access/os-wc-fs-within-p,os_whole_access/os-wc-net-within-p,"
+       "os_whole_access/os-wc-ui-within-p,os_whole_access/os-wc-dev-within-p"))
 
 ;; alien-lean roots of OsUiHwSmExtracted: the 22 pure R1+R2 wrapper state-machine roots of lib/os_ui_hw_sm.aln.
 (def rv-os-ui-hw-sm-roots ()
@@ -8789,6 +8808,57 @@
           "manifest_ceilings_valid" "manifest_trust_matches_aosp1" "manifest_picker_owner_matches_aosp1"
           "manifest_consent_gated_rows" "manifest_permanent_confinement")))
 
+;; Required Whole-OS composed safety theorem stems (docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 5.2).
+(def rv-os-whole-safety-stems ()
+  (list "W1a_sensitive_render_only" "W1b_private_never_off_device" "W1c_sink_mask_monotone"
+        "W1d_render_respects_sinks" "W1e_ipc_loopback_no_laundering" "W1f_consent_export_bound"
+        "W1g_mint_export_roles" "W2a_gate_denies_privileged" "W2b_boot_and_keystore_contained"
+        "W2c_device_contained" "W2d_foreign_space_contained" "W2e_net_admin_and_secure_layer_contained"
+        "W3a_shared_identity" "W3b_stale_stamp_denied" "W3c_no_resurrection"
+        "W3d_recheck_after_revocation_fails" "W3e_step_preorder" "W3f_respawn_denies_old_stamp"
+        "W3g_reboot_revokes" "W4a_within_exact" "W4b_fs_derive_preserves_ceiling"
+        "W4c_net_derive_preserves_ceiling" "W4d_ui_derive_preserves_ceiling" "W4e_dev_derive_preserves_ceiling"
+        "W4f_chain_preserves_ceiling" "W5c_bridges" "W5a_composed_implies_constituents"
+        "W5b_transfer_scalar_equiv" "W6a_deny_by_default" "W6b_positive_witnesses"
+        "W6c_paired_negative_witnesses" "W6d_boxed_agreement_on_witnesses" "wc_unpack_eq" "mask_subset_trans"
+        "mask_subset_of_and"))
+
+;; Required qualified theorem names for OsWholeSystemObligations.lean (every W* restated, plus the inFix61 pin).
+(def rv-os-whole-obligations-required ()
+  (rv-prefix-names "OsWholeSystemObligations.Obl_"
+    (cons "inFix61_pin"
+      (list "W1a_sensitive_render_only" "W1b_private_never_off_device" "W1c_sink_mask_monotone"
+            "W1d_render_respects_sinks" "W1e_ipc_loopback_no_laundering" "W1f_consent_export_bound"
+            "W1g_mint_export_roles" "W2a_gate_denies_privileged" "W2b_boot_and_keystore_contained"
+            "W2c_device_contained" "W2d_foreign_space_contained" "W2e_net_admin_and_secure_layer_contained"
+            "W3a_shared_identity" "W3b_stale_stamp_denied" "W3c_no_resurrection"
+            "W3d_recheck_after_revocation_fails" "W3e_step_preorder" "W3f_respawn_denies_old_stamp"
+            "W3g_reboot_revokes" "W4a_within_exact" "W4b_fs_derive_preserves_ceiling"
+            "W4c_net_derive_preserves_ceiling" "W4d_ui_derive_preserves_ceiling" "W4e_dev_derive_preserves_ceiling"
+            "W4f_chain_preserves_ceiling" "W5c_bridges" "W5a_composed_implies_constituents"
+            "W5b_transfer_scalar_equiv" "W6a_deny_by_default" "W6b_positive_witnesses"
+            "W6c_paired_negative_witnesses" "W6d_boxed_agreement_on_witnesses"))))
+
+;; Required qualified theorem names for AlienOsWholeSystemCert.lean (Section 5.4 global and app theorems per tier).
+(def rv-os-whole-cert-required ()
+  (rv-prefix-names "AlienOsWholeSystemCert."
+    (list "T1.wos_aosw1_digest_pinned" "T1.wos_profile_digests_pinned" "T1.wos_all_launch_rows_consistent"
+          "T1.wos_all_caps_within_ceilings" "T1.wos_no_app_holds_priv_authority" "T1Enc.wos_aosw1_digest_pinned"
+          "T1Enc.wos_profile_digests_pinned" "T1Enc.wos_all_launch_rows_consistent"
+          "T1Enc.wos_all_caps_within_ceilings" "T1Enc.wos_no_app_holds_priv_authority"
+          "T2.wos_aosw1_digest_pinned" "T2.wos_profile_digests_pinned" "T2.wos_all_launch_rows_consistent"
+          "T2.wos_all_caps_within_ceilings" "T2.wos_no_app_holds_priv_authority" "T3Wasm.wos_aosw1_digest_pinned"
+          "T3Wasm.wos_profile_digests_pinned" "T3Wasm.wos_all_launch_rows_consistent"
+          "T3Wasm.wos_all_caps_within_ceilings" "T3Wasm.wos_no_app_holds_priv_authority"
+          "T3Hw.wos_aosw1_digest_pinned" "T3Hw.wos_profile_digests_pinned" "T3Hw.wos_all_launch_rows_consistent"
+          "T3Hw.wos_all_caps_within_ceilings" "T3Hw.wos_no_app_holds_priv_authority" "T1.wos_held_matches_rows"
+          "T1Enc.wos_held_matches_rows" "T2.wos_held_matches_rows" "T3Wasm.wos_held_matches_rows" "T3Hw.wos_held_matches_rows"
+          "T1.wos_counter_t1_within_manifest" "T1.wos_counter_no_ui_no_devices"
+          "T2.wos_alienpic_upload_bound_photo_only" "T3Wasm.wos_files_system_view_never_leaves"
+          "T3Wasm.wos_files_picker_mint" "T3Wasm.wos_alienpic_photos_never_to_ai" "T3Wasm.wos_alienpic_contained"
+          "T3Wasm.wos_browser_contained" "T3Wasm.wos_browser_no_boot_fs_grant"
+          "T3Wasm.wos_inspector_no_network_no_devices")))
+
 ;; Required qualified theorem names for OsUiHwSmSafety.lean (39 public R1+R2 desktop wrapper state-machine theorems).
 (def rv-os-ui-hw-sm-required ()
   (rv-prefix-names "OsUiHwSmSafety."
@@ -9079,11 +9149,24 @@
     ((equal label "ExtractedOsNetFreestanding.lean") (list "Init"))
     ((equal label "OsNetFreestandingBridge.lean")
      (list "Init" "AlienPrelude" "OsNetAccessExtracted" "ExtractedOsNetFreestanding"))
+    ((equal label "OsWholeSystemExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsWholeSystemSafety.lean")
+     (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetAccessExtracted" "OsUiAccessExtracted"
+           "OsDevAccessExtracted" "OsBootAccessExtracted" "OsAccessSafety" "OsNetAccessSafety" "OsNetAccessBridge"
+           "OsUiAccessSafety" "OsDevAccessSafety" "OsBootAccessSafety"))
+    ((equal label "OsWholeSystemObligations.lean")
+     (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetAccessExtracted" "OsUiAccessExtracted"
+           "OsDevAccessExtracted" "OsBootAccessExtracted" "OsAccessSafety" "OsNetAccessSafety" "OsNetAccessBridge"
+           "OsUiAccessSafety" "OsDevAccessSafety" "OsBootAccessSafety" "OsWholeSystemSafety"))
+    ((equal label "AlienOsWholeSystemCert.lean")
+     (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsAccessExtracted" "OsNetAccessExtracted"
+           "OsUiAccessExtracted" "OsDevAccessExtracted" "OsBootAccessExtracted"))
     (t nil)))
 
-;; The proof family named in an import-allowlist rejection (AlienOS boot, HW-HAL, AlienOS desktop, AlienNet or AlienFS).
+;; The proof family named in an import-allowlist rejection (AlienOS whole-OS, boot, HW-HAL, desktop, AlienNet or AlienFS).
 (def rv-os-proof-family (label)
   (cond
+    ((or (s/starts-with label "OsWhole") (s/starts-with label "AlienOsWholeSystem")) "AlienOS whole-OS")
     ((or (s/starts-with label "OsBoot") (s/starts-with label "AlienOsBoot")) "AlienOS boot")
     ((or (s/starts-with label "OsDev") (s/starts-with label "AlienOsDev")) "HW-HAL")
     ((or (s/starts-with label "OsUi") (s/starts-with label "AlienOsDesktop")) "AlienOS desktop")
@@ -9097,7 +9180,12 @@
     ((null (member (car names) allowed)) (car names))
     (t (rv-first-disallowed-import (cdr names) allowed))))
 
-;; Enforce strict per-module import allowlist on the parsed import list of AlienFS, HW-HAL, Media, and AlienDB modules.
+;; xs without the element x, in order.
+(def rv-without (x xs acc)
+  (cond ((null xs) (reverse acc)) ((equal (car xs) x) (rv-without x (cdr xs) acc)) (t (rv-without x (cdr xs) (cons (car xs) acc)))))
+
+;; Enforce strict per-module import allowlist on the parsed import list of AlienFS, HW-HAL, Media, and AlienDB modules
+;; (for the AlienOS whole-OS modules the allowlist is also the required direct import set).
 (def rv-check-module-imports (raw label)
   (cond
     ((equal label "MediaProofs.lean")
@@ -9123,6 +9211,16 @@
        (if (null bad)
          (cons 'ok nil)
          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienDB Init-only allowlist")))))
+    ((or (s/starts-with label "OsWhole") (s/starts-with label "AlienOsWholeSystem"))
+     (let* ((imps (rv-lean-file-imports raw)) (allowed (rv-alienfs-allowed-imports label))
+            (bad (rv-first-disallowed-import imps allowed))
+            (miss (rv-first-disallowed-import (rv-without "Init" allowed nil) imps)))
+       (cond
+         ((null allowed) (cons 'err (cat label ": no AlienOS whole-OS import allowlist")))
+         ((not (null bad)) (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienOS whole-OS local-only allowlist")))
+         ((not (null miss))
+          (cons 'err (cat label ": missing required direct import '" miss "' (the Section 5 header is the exact direct import set)")))
+         (t (cons 'ok nil)))))
     (t
      (let* ((fs (rv-alienfs-allowed-imports label))
             (allowed (if (null fs) (rv-alienhal-allowed-imports label) fs)))
@@ -10122,6 +10220,9 @@
              "F5_short_slice_denied"
              "F6_os_net_rx_chunk_ok_equiv"
              "F6_short_slice_denied")))
+    ((equal label "OsWholeSystemSafety.lean") (rv-prefix-names "OsWholeSystemSafety." (rv-os-whole-safety-stems)))
+    ((equal label "OsWholeSystemObligations.lean") (rv-os-whole-obligations-required))
+    ((equal label "AlienOsWholeSystemCert.lean") (rv-os-whole-cert-required))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
