@@ -87,6 +87,8 @@
   (def UI-MIN-PREVIEW-H () -> i64 120)
   ;; Compact display frame maximum byte size (Section 5.3).
   (def UI-COMPACT-MAX-BYTES () -> i64 3900)
+  ;; Maximum CompactDisplayFrame viewport pixel count (2560 x 1440 = 3,686,400 px).
+  (def- UI-MAX-VIEWPORT-PX () -> i64 3686400)
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Records
@@ -887,7 +889,7 @@
                 ((or (null ver) (null seq) (null w) (null h) (null bg) (null mh)
                      (not (vecp cs)) (fx> (vec-len cs) 48) (not (fx= (len (map-keys obj)) 7)))
                  (e-comp))
-                ((fx> (fx* w h) 8294400) (res/Err "ERR_LIMIT: viewport"))
+                ((fx> (fx* w h) (UI-MAX-VIEWPORT-PX)) (res/Err "ERR_LIMIT: viewport"))
                 (t (let ((cr (decode-cmds-loop cs 0 mh 1 0 nil)))
                      (if (res/err-p cr) (res/Err (res/err-err cr))
                        (res/Ok (vec seq w h bg (res/ok-val cr)))))))))))))
