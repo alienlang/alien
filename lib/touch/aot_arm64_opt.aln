@@ -79,7 +79,6 @@
     (match e
       ((fe/MEBool b) b)
       ((fe/MEInt _) t)
-      ((fe/MEStr _) t)
       (_ nil)))
 
   ;; Safe operand bound for + / - folding (|a +/- b| < 2^31 << 2^58).
