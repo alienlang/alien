@@ -10,9 +10,9 @@
   <rect x="16.0" y="79.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="79.0" width="21.5" height="11.0" rx="4" fill="#0f766e"/>
   <text x="16.0" y="110.0" font-size="14.5" font-weight="700" fill="#1f2328">.aml Parse+Audit</text>
-  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">414 us</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">320 us</text>
   <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="117.0" width="254.0" height="11.0" rx="4" fill="#14b8a6"/>
+  <rect x="16.0" y="117.0" width="196.3" height="11.0" rx="4" fill="#14b8a6"/>
   <text x="16.0" y="148.0" font-size="14.5" font-weight="600" fill="#57606a">HTML5+CSS4 Parse</text>
   <text x="370.0" y="148.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">449 us</text>
   <rect x="16.0" y="155.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
