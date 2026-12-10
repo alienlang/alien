@@ -864,8 +864,36 @@
                 ((eq ct 'true) (or (live-exact-call? test pat) (live-exact-call? t-br pat)))
                 ((eq ct 'false) (or (live-exact-call? test pat) (live-exact-call? e-br pat)))
                 (t (or (live-exact-call? test pat) (live-exact-call? t-br pat) (live-exact-call? e-br pat))))))
+           ((and (stringp hd) (equal hd "cond")) (live-exact-cond? tl pat))
+           ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+            (or (live-exact-binds? (car tl) (cdr tl) pat) (live-exact-seq? (cdr tl) pat)))
            ((and (stringp hd) (equal hd "progn")) (live-exact-seq? tl pat))
            (t (live-exact-list? tl pat)))))))
+
+;; Cond helper for live-exact-call?.
+(def- live-exact-cond? ((clauses (list any)) (pat any)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((cl (car clauses))
+           (test (if (pairp cl) (car cl) nil))
+           (body (if (pairp cl) (cdr cl) nil))
+           (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (or (live-exact-call? test pat) (live-exact-cond? (cdr clauses) pat)))
+        ((eq ct 'true) (or (live-exact-call? test pat) (live-exact-seq? body pat)))
+        (t (or (live-exact-call? test pat) (live-exact-seq? body pat) (live-exact-cond? (cdr clauses) pat)))))))
+
+;; Non-discarded live binding helper for live-exact-call?.
+(def- live-exact-binds? ((binds (list any)) (body (list any)) (pat any)) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds))
+           (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+      (if (and (not (equal vname "_")) (live-exact-call? rhs pat) (var-reaches-live? rest body vname))
+        t
+        (live-exact-binds? rest body pat)))))
 
 ;; Short-circuit helper for live-exact-call?.
 (def- live-exact-sc? ((xs (list any)) (dead-sym sym) (pat any)) -> bool
@@ -909,6 +937,197 @@
 ;; List helper for pred-exact-branch?.
 (def- pred-exact-list? ((xs (list any)) (pat any)) -> bool
   (cond ((null xs) nil) ((pred-exact-branch? (car xs) pat) t) (t (pred-exact-list? (cdr xs) pat))))
+
+;; True iff AST e contains exact S-expression pat anywhere (including inside let bindings or branches).
+(def- expr-has-pat? ((e any) (pat any)) -> bool
+  (cond
+    ((equal e pat) t)
+    ((not (pairp e)) nil)
+    (t (or (expr-has-pat? (car e) pat) (expr-has-pat? (cdr e) pat)))))
+
+;; Walks cond clauses verifying that a clause testing (not guard-pat) rejects without calling read-pat,
+;; no earlier clause calls read-pat, and a subsequent clause calls read-pat in a live position.
+(def- cond-guard-dominates? ((clauses (list any)) (guard-pat any) (read-pat any)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((c0 (car clauses)) (rest (cdr clauses))
+           (test (if (pairp c0) (car c0) nil))
+           (br0 (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil))
+           (neg-guard (list "not" guard-pat)))
+      (cond
+        ((and (eq (const-truth test) 'unknown)
+              (live-exact-call? test neg-guard)
+              (not (expr-has-pat? test read-pat))
+              (not (expr-has-pat? br0 read-pat))
+              (not (null rest))
+              (expr-has-pat? rest read-pat))
+         t)
+        ((expr-has-pat? c0 read-pat) nil)
+        (t (cond-guard-dominates? rest guard-pat read-pat))))))
+
+;; True iff guard-pat dominates read-pat in AST e (read-pat only appears in the accept branch after guard-pat).
+(def- guard-dominates-read? ((e any) (guard-pat any) (read-pat any)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd "cond"))
+         (or (cond-guard-dominates? tl guard-pat read-pat)
+             (guard-dom-list? tl guard-pat read-pat)))
+        ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+         (let ((test (nth 0 tl)) (br1 (nth 1 tl)) (br2 (nth 2 tl)) (ct (const-truth (nth 0 tl))))
+           (or (and (eq ct 'unknown) (not (expr-has-pat? test read-pat))
+                    (or (and (live-exact-call? test (list "not" guard-pat))
+                             (not (expr-has-pat? br1 read-pat)) (expr-has-pat? br2 read-pat))
+                        (and (live-exact-call? test guard-pat)
+                             (expr-has-pat? br1 read-pat) (not (expr-has-pat? br2 read-pat)))))
+               (guard-dominates-read? br1 guard-pat read-pat)
+               (guard-dominates-read? br2 guard-pat read-pat))))
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (if (expr-has-pat? (car tl) read-pat)
+           nil
+           (guard-dom-list? (cdr tl) guard-pat read-pat)))
+        (t (guard-dom-list? tl guard-pat read-pat))))))
+
+;; List helper for guard-dominates-read?.
+(def- guard-dom-list? ((xs (list any)) (guard-pat any) (read-pat any)) -> bool
+  (cond ((null xs) nil) ((guard-dominates-read? (car xs) guard-pat read-pat) t)
+        (t (guard-dom-list? (cdr xs) guard-pat read-pat))))
+
+;; Checks live-argument S-expression caller links for W11 EXIF/D4 (P15) and VP8 lossy encode (P16).
+(def- check-w11-caller-links ((et-raw str) (mf-raw str) (im-raw str) (io-raw str) (ve-raw str)) -> (list str)
+  (let* ((strip1 (lambda ((raw str)) (strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
+         (et (strip1 et-raw)) (mf (strip1 mf-raw)) (im (strip1 im-raw))
+         (io (strip1 io-raw)) (ve (strip1 ve-raw))
+         (f-opt (parse-def-form et "(def exif-parse-tiff-orientation-opt "))
+         (f-u8 (parse-def-form et "(def exif-parse-tiff-orientation-u8 "))
+         (f-fori (parse-def-form mf "(def frame-orient "))
+         (f-frow (parse-def-form mf "(def- orient-row! "))
+         (f-iori (parse-def-form im "(def image-apply-orientation "))
+         (f-irow (parse-def-form im "(def- orient-flat-row! "))
+         (f-oori (parse-def-form io "(def apply-exif-orientation "))
+         (f-orow (parse-def-form io "(def- orient-row-loop "))
+         (f-vcfg (parse-def-form ve "(def- validate-cfg "))
+         (f-friff (parse-def-form ve "(def- finalize-riff "))
+         (hdr-pat (list "eg/exif-ifd-hdr-ok" "blen" "off" "eff-len" "ifd0-off"))
+         (rd-str (list "rd16-str" "buf" (list "fx+" "off" "ifd0-off") "is-le"))
+         (rd-u8 (list "rd16-u8" "buf" (list "fx+" "off" "ifd0-off") "is-le"))
+         (checks
+           (list
+             (list "media_exif_tiff:opt:slice-ok"
+                   (pred-exact-branch? f-opt (list "eg/exif-tiff-slice-ok" "blen" "off" "slen")))
+             (list "media_exif_tiff:opt:ifd-hdr-dom"
+                   (and (pred-exact-branch? f-opt hdr-pat) (guard-dominates-read? f-opt hdr-pat rd-str)))
+             (list "media_exif_tiff:opt:ifd-entries-ok"
+                   (pred-exact-branch? f-opt (list "eg/exif-ifd-entries-ok" "blen" "off" "eff-len" "ifd0-off" "cnt")))
+             (list "media_exif_tiff:u8:slice-ok"
+                   (pred-exact-branch? f-u8 (list "eg/exif-tiff-slice-ok" "blen" "off" "slen")))
+             (list "media_exif_tiff:u8:ifd-hdr-dom"
+                   (and (pred-exact-branch? f-u8 hdr-pat) (guard-dominates-read? f-u8 hdr-pat rd-u8)))
+             (list "media_exif_tiff:u8:ifd-entries-ok"
+                   (pred-exact-branch? f-u8 (list "eg/exif-ifd-entries-ok" "blen" "off" "eff-len" "ifd0-off" "cnt")))
+             (list "media_frame:frame-orient:d4-dst-w" (live-exact-call? f-fori (list "eg/d4-dst-w" "sw" "sh" "orientation")))
+             (list "media_frame:frame-orient:d4-dst-h" (live-exact-call? f-fori (list "eg/d4-dst-h" "sw" "sh" "orientation")))
+             (list "media_frame:orient-row!:d4-map-x" (live-exact-call? f-frow (list "eg/d4-map-x" "sw" "sh" "ori" "dx" "dy")))
+             (list "media_frame:orient-row!:d4-map-y" (live-exact-call? f-frow (list "eg/d4-map-y" "sw" "sh" "ori" "dx" "dy")))
+             (list "image:apply-orientation:d4-dst-w" (live-exact-call? f-iori (list "eg/d4-dst-w" "sw" "sh" "orient")))
+             (list "image:apply-orientation:d4-dst-h" (live-exact-call? f-iori (list "eg/d4-dst-h" "sw" "sh" "orient")))
+             (list "image:orient-flat-row!:d4-map-x" (live-exact-call? f-irow (list "eg/d4-map-x" "sw" "sh" "ori" "dx" "dy")))
+             (list "image:orient-flat-row!:d4-map-y" (live-exact-call? f-irow (list "eg/d4-map-y" "sw" "sh" "ori" "dx" "dy")))
+             (list "image_ops:apply-exif-orientation:d4-dst-w" (live-exact-call? f-oori (list "eg/d4-dst-w" "w" "h" "orient")))
+             (list "image_ops:apply-exif-orientation:d4-dst-h" (live-exact-call? f-oori (list "eg/d4-dst-h" "w" "h" "orient")))
+             (list "image_ops:orient-row-loop:d4-map-x" (live-exact-call? f-orow (list "eg/d4-map-x" "sw" "sh" "orient" "dx" "dy")))
+             (list "image_ops:orient-row-loop:d4-map-y" (live-exact-call? f-orow (list "eg/d4-map-y" "sw" "sh" "orient" "dx" "dy")))
+             (list "webp_vp8_enc:validate-cfg:dims-ok" (pred-exact-branch? f-vcfg (list "eg/vp8-enc-dims-ok" "w" "h")))
+             (list "webp_vp8_enc:validate-cfg:working-bytes-ok"
+                   (pred-exact-branch? f-vcfg (list "eg/vp8-enc-working-bytes-ok" "w" "h" "max-out" "max-work")))
+             (list "webp_vp8_enc:validate-cfg:quality-to-qindex"
+                   (live-exact-call? f-vcfg (list "eg/vp8-enc-quality-to-qindex" "q")))
+             (list "webp_vp8_enc:finalize-riff:final-caps-ok"
+                   (pred-exact-branch? f-friff (list "eg/vp8-enc-final-caps-ok" "w" "h" "p0-len" "p1-len" "max-out")))
+             (list "webp_vp8_enc:finalize-riff:riff-padded-len"
+                   (live-exact-call? f-friff (list "eg/vp8-enc-riff-padded-len" "payload"))))))
+    (missing-checks checks nil)))
+
+;; Parses all top-level S-expressions in stripped source src starting at pos.
+(def- parse-all-sexps ((src str) (pos i64) (n i64) (acc (list any))) -> (list any)
+  (let ((i (skip-ws src pos n)))
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((r (parse-sexp src i n)))
+        (parse-all-sexps src (cdr r) n (cons (car r) acc))))))
+
+;; Collects direct (import <mod> ...) module names from a list of S-expression forms (descending into (module ...)).
+(def- collect-imports-forms ((forms (list any)) (acc (list str))) -> (list str)
+  (if (null forms)
+    (reverse acc)
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (stringp (car f)) (equal (car f) "import")
+              (pairp (cdr f)) (stringp (car (cdr f))))
+         (collect-imports-forms (cdr forms) (cons (car (cdr f)) acc)))
+        ((and (pairp f) (stringp (car f)) (equal (car f) "module")
+              (pairp (cdr f)) (pairp (cdr (cdr f))))
+         (collect-imports-forms (cdr forms) (append (reverse (collect-imports-forms (cdr (cdr f)) nil)) acc)))
+        (t (collect-imports-forms (cdr forms) acc))))))
+
+;; Extracts direct imported module names from raw Alien source text.
+(def- extract-direct-imports ((raw str)) -> (list str)
+  (let* ((clean (strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw))))
+         (forms (parse-all-sexps clean 0 (len clean) nil)))
+    (collect-imports-forms forms nil)))
+
+;; Computes transitive import closure for worklist of module names under lib/ (with optional in-memory override).
+(def- transitive-imports-go ((work (list str)) (visited (list str)) (ov-mod str) (ov-src str)) -> (list str) (!fs-ro !try)
+  (if (null work)
+    visited
+    (let ((m (car work)) (rest (cdr work)))
+      (if (str-in-list? m visited)
+        (transitive-imports-go rest visited ov-mod ov-src)
+        (let* ((path (cat "lib/" m ".aln"))
+               (raw (cond
+                      ((and (fx> (len ov-mod) 0) (equal m ov-mod)) ov-src)
+                      ((sh/file-p path) (read-file path))
+                      (t "")))
+               (imps (if (fx> (len raw) 0) (extract-direct-imports raw) nil)))
+          (transitive-imports-go (append imps rest) (cons m visited) ov-mod ov-src))))))
+
+;; Prohibited encoder and camera-pipeline modules that no decode-only root may transitively import.
+(def- prohibited-decode-mods () -> (list str)
+  (list "png_enc" "gif_encode" "gif_quant" "bmp" "webp_encode" "webp_encode_huff"
+        "jpeg_enc" "jpeg_enc_geom" "jpeg_fdct" "webp_vp8_enc" "webp_vp8_enc_bool"
+        "webp_vp8_enc_geom" "media_lut" "media_pipeline" "media_filter" "media_resize"))
+
+;; Decode-only roots audited for full transitive import isolation.
+(def- decode-only-roots () -> (list str)
+  (list "png_decode" "gif_decode" "bmp_decode" "webp" "webp_lossless_decode" "webp_vp8_decode"
+        "jpeg" "jpeg_scan" "jpeg_color" "media_exif_tiff" "media_exif" "media_decode_core"))
+
+;; Returns first prohibited module present in closure, or "" if clean.
+(def- first-prohibited ((closure (list str)) (prohib (list str))) -> str
+  (cond
+    ((null closure) "")
+    ((str-in-list? (car closure) prohib) (car closure))
+    (t (first-prohibited (cdr closure) prohib))))
+
+;; Returns first module starting with "webp" present in closure, or "" if clean.
+(def- first-webp-mod ((closure (list str))) -> str
+  (cond
+    ((null closure) "")
+    ((s/starts-with (car closure) "webp") (car closure))
+    (t (first-webp-mod (cdr closure)))))
+
+;; Audits all decode-only roots for zero transitive prohibited imports and jpeg for zero transitive webp* imports.
+(def- check-decode-import-closure ((roots (list str)) (prohib (list str)) (ov-mod str) (ov-src str) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null roots)
+    (reverse acc)
+    (let* ((r (car roots))
+           (clos (transitive-imports-go (list r) nil ov-mod ov-src))
+           (bad (first-prohibited clos prohib))
+           (bad-w (if (equal r "jpeg") (first-webp-mod clos) ""))
+           (a1 (if (fx> (len bad) 0) (cons (cat "closure:" r ":prohibited:" bad) acc) acc))
+           (a2 (if (fx> (len bad-w) 0) (cons (cat "closure:jpeg:webp:" bad-w) a1) a1)))
+      (check-decode-import-closure (cdr roots) prohib ov-mod ov-src a2))))
 
 ;; Checks structural drift for W10 JPEG decode + encode callers (P12/P13/P14) with exact live arg checks and
 ;; full 8-root decode/encode isolation.
@@ -1053,7 +1272,36 @@
        (progn (print-err "[FAIL] media proof self-test: disabled R4 h-pass-r4! dispatch was accepted") 1))
       ((not (str-in-list? "media_resize:v-pass-rows!:resample-v16" miss25))
        (progn (print-err "[FAIL] media proof self-test: disabled R4 u8-vec-resample-v16 dispatch was accepted") 1))
-      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=25") 0)))))
+      (t 0))))
+
+;; True iff any string in xs starts with pfx.
+(def- any-starts-with? ((xs (list str)) (pfx str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((s/starts-with (car xs) pfx) t)
+    (t (any-starts-with? (cdr xs) pfx))))
+
+;; Runs W11 negative self-tests (cases 26..28): u8-vec exif-ifd-hdr-ok removal and prohibited decode-root imports.
+(def- run-self-test-w11 ((et str) (mf str) (im str) (io str) (ve str) (pd str) (jp str)) -> i64 (!io !fs-ro !try)
+  (let* (;; 26) Removing exif-ifd-hdr-ok on the u8-vec path must fail the checker
+         (et-no-u8 (replace-once et
+                     "(let ((magic (rd16-u8 buf (fx+ off 2) is-le))\n                  (ifd0-off (rd32-u8 buf (fx+ off 4) is-le)))\n              (cond\n                ((not (fx= magic 42)) (res/Err \"exif: invalid TIFF magic\"))\n                ((not (eg/exif-ifd-hdr-ok blen off eff-len ifd0-off))\n                 (res/Err \"exif: invalid IFD0 offset\"))"
+                     "(let ((magic (rd16-u8 buf (fx+ off 2) is-le))\n                  (ifd0-off (rd32-u8 buf (fx+ off 4) is-le)))\n              (cond\n                ((not (fx= magic 42)) (res/Err \"exif: invalid TIFF magic\"))"))
+         (miss26 (check-w11-caller-links et-no-u8 mf im io ve))
+         ;; 27) Adding a prohibited encoder import to a decode-only root must fail the closure check
+         (pd-bad (replace-once pd "(import result :as res)" "(import result :as res)\n  (import webp_vp8_enc :as bad)"))
+         (miss27 (check-decode-import-closure (decode-only-roots) (prohibited-decode-mods) "png_decode" pd-bad nil))
+         ;; 28) Adding a webp import to jpeg must fail the jpeg webp-free closure check
+         (jp-bad (replace-once jp "(import result :as res)" "(import result :as res)\n  (import webp :as bad)"))
+         (miss28 (check-decode-import-closure (decode-only-roots) (prohibited-decode-mods) "jpeg" jp-bad nil)))
+    (cond
+      ((not (str-in-list? "media_exif_tiff:u8:ifd-hdr-dom" miss26))
+       (progn (print-err "[FAIL] media proof self-test: removed exif-ifd-hdr-ok on u8-vec path was accepted") 1))
+      ((not (any-starts-with? miss27 "closure:png_decode:prohibited:"))
+       (progn (print-err "[FAIL] media proof self-test: prohibited encoder import in decode-only root was accepted") 1))
+      ((not (any-starts-with? miss28 "closure:jpeg:webp:"))
+       (progn (print-err "[FAIL] media proof self-test: webp import in jpeg root was accepted") 1))
+      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=28") 0)))))
 
 ;; Automated negative gate self-test without mutating repository files.
 (def- run-self-test ((runner str) (rv-path str) (proofs-path str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1078,9 +1326,15 @@
              (mg (read-file "lib/media_geom.aln"))
              (md (read-file "lib/media_decode.aln"))
              (je (read-file "lib/jpeg_enc.aln"))
+             (et (read-file "lib/media_exif_tiff.aln"))
+             (io (read-file "lib/image_ops.aln"))
+             (ve (read-file "lib/webp_vp8_enc.aln"))
              ;; 0) Baseline must be completely clean (0 missing checks) so negative tests cannot pass via baseline failure!
              (base-miss (append (check-all-caller-links pf pu pn im mf mr my ml mz)
-                                (check-jpeg-caller-links jp js jc ji jh im mg md je)))
+                                (append (check-jpeg-caller-links jp js jc ji jh im mg md je)
+                                        (append (check-w11-caller-links et mf im io ve)
+                                                (check-decode-import-closure (decode-only-roots)
+                                                                             (prohibited-decode-mods) "" "" nil)))))
              ;; 1) Spoof: import Std + trivial True theorem
              (spoof (cat "import Std\nnamespace MediaProofs\n"
                          "theorem p1_plain : True := True.intro\n#print axioms p1_plain\nend MediaProofs\n"))
@@ -1163,7 +1417,8 @@
           ((null miss10) (progn (print-err "[FAIL] media proof self-test: predicate discarded inside test was accepted") 1))
           ((null miss11) (progn (print-err "[FAIL] media proof self-test: nested short-circuited predicate was accepted") 1))
           ((null miss12) (progn (print-err "[FAIL] media proof self-test: bound var in (or t fits?) was accepted") 1))
-          (t (run-self-test-lanes pf pu pn im mf mr my ml mz)))))))
+          (t (let ((rc-l (run-self-test-lanes pf pu pn im mf mr my ml mz)))
+               (if (not (fx= rc-l 0)) rc-l (run-self-test-w11 et mf im io ve pn jp)))))))))
 
 ;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -1206,13 +1461,21 @@
                                       (read-file "lib/media_frame.aln") (read-file "lib/media_row.aln")
                                       (read-file "lib/media_yuv.aln") (read-file "lib/media_lut.aln")
                                       (read-file "lib/media_resize.aln"))
-                                    (check-jpeg-caller-links
-                                      (read-file "lib/jpeg.aln") (read-file "lib/jpeg_scan.aln")
-                                      (read-file "lib/jpeg_color.aln") (read-file "lib/jpeg_idct.aln")
-                                      (read-file "lib/jpeg_huff.aln") (read-file "lib/image.aln")
-                                      (read-file "lib/media_geom.aln") (read-file "lib/media_decode.aln")
-                                      (read-file "lib/jpeg_enc.aln")))))
+                                    (append
+                                      (check-jpeg-caller-links
+                                        (read-file "lib/jpeg.aln") (read-file "lib/jpeg_scan.aln")
+                                        (read-file "lib/jpeg_color.aln") (read-file "lib/jpeg_idct.aln")
+                                        (read-file "lib/jpeg_huff.aln") (read-file "lib/image.aln")
+                                        (read-file "lib/media_geom.aln") (read-file "lib/media_decode.aln")
+                                        (read-file "lib/jpeg_enc.aln"))
+                                      (append
+                                        (check-w11-caller-links
+                                          (read-file "lib/media_exif_tiff.aln") (read-file "lib/media_frame.aln")
+                                          (read-file "lib/image.aln") (read-file "lib/image_ops.aln")
+                                          (read-file "lib/webp_vp8_enc.aln"))
+                                        (check-decode-import-closure
+                                          (decode-only-roots) (prohibited-decode-mods) "" "" nil))))))
                  (if (not (null caller-miss))
                    (progn (print-err (cat "[FAIL] structural caller drift check failed: "
                                           (string-join caller-miss ", "))) 1)
-                   (progn (print "MEDIA_EXTRACTION_OK theorems=49") 0)))))))))))
+                   (progn (print "MEDIA_EXTRACTION_OK theorems=59") 0)))))))))))
