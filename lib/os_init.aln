@@ -261,29 +261,160 @@
   ;; ---------------------------------------------------------------------------
   ;; 3. Kahn deterministic topological sort & critical health set
   ;; ---------------------------------------------------------------------------
+  ;; Single contiguous !i64-vec layout (zero copies, zero per-step struct allocs):
+  ;;   [0 .. n-1]             : doms  (strictly ascending dom_id)
+  ;;   [n .. 2n-1]            : indeg (remaining unmet requires count)
+  ;;   [2n .. 3n-1]           : head  (CSR adjacency head edge index, or -1)
+  ;;   [3n .. 4n-1]           : heap  (binary min-heap of ready service indices)
+  ;;   [4n .. 4n+ecap-1]      : eto   (edge target service index)
+  ;;   [4n+ecap .. 4n+2ec-1]  : enext (next edge index, or -1)
 
-  ;; True when every dom in reqs is already placed in done.
-  (def- reqs-done-p ((reqs (list i64)) (done (list i64))) -> bool
-    (or (null reqs) (and (mem-i (car reqs) done) (reqs-done-p (cdr reqs) done))))
+  ;; True when svcs is already strictly ascending by dom_id.
+  (def- svcs-strict-asc-p ((svcs (list InitSvc)) (prev i64) (has-prev bool)) -> bool
+    (if (null svcs) t
+      (let ((d (initsvc-dom-id (car svcs))))
+        (if (and has-prev (fx<= d prev)) nil (svcs-strict-asc-p (cdr svcs) d t)))))
 
-  ;; Pick smallest dom_id not in done whose requires are all in done, or -1.
-  (def- pick-kahn-next ((svcs (list InitSvc)) (done (list i64)) (best i64)) -> i64
-    (if (null svcs) best
-      (let* ((sv (car svcs)) (d (initsvc-dom-id sv))
-             (ok (and (not (mem-i d done)) (reqs-done-p (initsvc-requires sv) done))))
-        (pick-kahn-next (cdr svcs) done (if (and ok (or (fx< best 0) (fx< d best))) d best)))))
+  ;; Split list xs into two halves for O(V log V) merge sort.
+  (def- split-svcs ((xs (list InitSvc)) (a (list InitSvc)) (b (list InitSvc))) -> (pair (list InitSvc) (list InitSvc))
+    (if (null xs) (cons a b) (split-svcs (cdr xs) b (cons (car xs) a))))
 
-  ;; Iteratively emit Kahn topological order with ascending dom_id tie-breaking.
-  (def- kahn-loop ((svcs (list InitSvc)) (rem i64) (done (list i64))) -> (res/Result (list i64) str)
-    (if (fx<= rem 0) (res/Ok (reverse done))
-      (let ((nxt (pick-kahn-next svcs done -1)))
-        (if (fx< nxt 0)
-            (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement"))
-          (kahn-loop svcs (fx- rem 1) (cons nxt done))))))
+  ;; Merge two ascending dom_id lists into a reversed accumulator, then reverse.
+  (def- merge-svcs ((a (list InitSvc)) (b (list InitSvc)) (acc (list InitSvc))) -> (list InitSvc)
+    (cond
+      ((null a) (rev-app acc b))
+      ((null b) (rev-app acc a))
+      ((fx<= (initsvc-dom-id (car a)) (initsvc-dom-id (car b)))
+       (merge-svcs (cdr a) b (cons (car a) acc)))
+      (t (merge-svcs a (cdr b) (cons (car b) acc)))))
 
-  ;; Deterministic start order: Kahn's topological order over requires, ties broken by ascending dom_id (Section 9.2).
+  ;; Reverse-append rev-prefix onto tail in O(|rev-prefix|) tail recursion.
+  (def- rev-app ((rev (list InitSvc)) (tail (list InitSvc))) -> (list InitSvc)
+    (if (null rev) tail (rev-app (cdr rev) (cons (car rev) tail))))
+
+  ;; O(V log V) merge sort of svcs ascending by dom_id (O(V) no-op when already strictly ascending).
+  (def- msort-svcs ((xs (list InitSvc))) -> (list InitSvc)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (split-svcs xs nil nil)))
+        (merge-svcs (msort-svcs (car sp)) (msort-svcs (cdr sp)) nil))))
+
+  ;; Count total requires edges across svcs.
+  (def- count-req-edges ((svcs (list InitSvc)) (acc i64)) -> i64
+    (if (null svcs) acc (count-req-edges (cdr svcs) (fx+ acc (len (initsvc-requires (car svcs)))))))
+
+  ;; Fill doms[0..n-1] with ascending dom_ids and head[2n..3n-1] with -1 inside buf.
+  (def- init-kahn-buf ((svcs (list InitSvc)) (i i64) (n i64) (buf !i64-vec)) -> !i64-vec
+    (if (null svcs) buf
+      (let* (((buf !i64-vec) (put buf i (initsvc-dom-id (car svcs))))
+             ((buf !i64-vec) (put buf (fx+ (fxshl n 1) i) -1)))
+        (init-kahn-buf (cdr svcs) (fx+ i 1) n buf))))
+
+  ;; Sift val up from pos inside heap segment [hb .. hb+sz-1] of buf.
+  (def- heap-sift-up ((buf !i64-vec) (hb i64) (pos i64) (val i64)) -> !i64-vec
+    (if (fx<= pos 0) (put buf hb val)
+      (let* ((par (fxshr (fx- pos 1) 1)) (pv (at buf (fx+ hb par))))
+        (if (fx<= pv val)
+            (put buf (fx+ hb pos) val)
+          (heap-sift-up (put buf (fx+ hb pos) pv) hb par val)))))
+
+  ;; Sift val down from pos inside heap segment [hb .. hb+sz-1] of buf.
+  (def- heap-sift-down ((buf !i64-vec) (hb i64) (sz i64) (pos i64) (val i64)) -> !i64-vec
+    (let ((l (fx+ (fxshl pos 1) 1)))
+      (if (fx>= l sz) (put buf (fx+ hb pos) val)
+        (let* ((r (fx+ l 1))
+               (lv (at buf (fx+ hb l)))
+               (best (if (and (fx< r sz) (fx< (at buf (fx+ hb r)) lv)) r l))
+               (bv (at buf (fx+ hb best))))
+          (if (fx<= val bv)
+              (put buf (fx+ hb pos) val)
+            (heap-sift-down (put buf (fx+ hb pos) bv) hb sz best val))))))
+
+  ;; Seed heap[3n..] with all i in 0..n-1 having indeg[n+i] == 0, then enter Kahn loop.
+  (def- kahn-seed-and-run ((buf !i64-vec) (n i64) (ecap i64) (i i64) (hsz i64)) -> (res/Result (list i64) str)
+    (cond
+      ((fx>= i n)
+       (kahn-pop-loop buf n (fxshl n 1) (fx* 3 n) (fxshl n 2) (fx+ (fxshl n 2) ecap) hsz n nil))
+      ((fx= (at buf (fx+ n i)) 0)
+       (kahn-seed-and-run (put buf (fx+ (fx* 3 n) hsz) i) n ecap (fx+ i 1) (fx+ hsz 1)))
+      (t (kahn-seed-and-run buf n ecap (fx+ i 1) hsz))))
+
+  ;; Relax outgoing edges of popped node u, pushing zero-indegree dependents onto min-heap, then continue pop loop.
+  (def- kahn-relax-and-cont ((buf !i64-vec) (n i64) (hdb i64) (hb i64) (etob i64) (enxb i64)
+                             (e i64) (hsz i64) (rem i64) (done (list i64))) -> (res/Result (list i64) str)
+    (if (fx< e 0)
+        (kahn-pop-loop buf n hdb hb etob enxb hsz rem done)
+      (let* ((v (at buf (fx+ etob e)))
+             (nx (at buf (fx+ enxb e)))
+             (d (fx- (at buf (fx+ n v)) 1))
+             ((buf !i64-vec) (put buf (fx+ n v) d)))
+        (if (fx= d 0)
+            (kahn-relax-and-cont (heap-sift-up buf hb hsz v) n hdb hb etob enxb nx (fx+ hsz 1) rem done)
+          (kahn-relax-and-cont buf n hdb hb etob enxb nx hsz rem done)))))
+
+  ;; Pop smallest ready index from min-heap and relax its outgoing edges in place.
+  (def- kahn-pop-loop ((buf !i64-vec) (n i64) (hdb i64) (hb i64) (etob i64) (enxb i64)
+                       (hsz i64) (rem i64) (done (list i64))) -> (res/Result (list i64) str)
+    (cond
+      ((fx<= rem 0) (res/Ok (reverse done)))
+      ((fx<= hsz 0) (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement")))
+      (t (let* ((u (at buf hb))
+                (sz1 (fx- hsz 1))
+                (dom-u (at buf u))
+                (e0 (at buf (fx+ hdb u)))
+                (last-v (if (fx> sz1 0) (at buf (fx+ hb sz1)) 0))
+                ((buf !i64-vec) (if (fx> sz1 0) (heap-sift-down buf hb sz1 0 last-v) buf)))
+           (kahn-relax-and-cont buf n hdb hb etob enxb e0 sz1 (fx- rem 1) (cons dom-u done))))))
+
+  ;; Binary search doms[lo..hi] in linear buf for req and push edge ridx -> dst in place.
+  (def- kahn-find-and-add ((buf !i64-vec) (n i64) (ecap i64) (dst i64) (req i64) (lo i64) (hi i64)
+                           (more-reqs (list i64)) (rest (list InitSvc)) (ecnt i64)) -> (res/Result (list i64) str)
+    (if (fx> lo hi)
+        (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement"))
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (v (at buf mid)))
+        (cond
+          ((fx= v req)
+           (let* ((hdb (fxshl n 1))
+                  (etob (fxshl n 2))
+                  (enxb (fx+ etob ecap))
+                  (prev (at buf (fx+ hdb mid)))
+                  (ind-d (fx+ (at buf (fx+ n dst)) 1))
+                  ((buf !i64-vec) (put buf (fx+ etob ecnt) dst))
+                  ((buf !i64-vec) (put buf (fx+ enxb ecnt) prev))
+                  ((buf !i64-vec) (put buf (fx+ hdb mid) ecnt))
+                  ((buf !i64-vec) (put buf (fx+ n dst) ind-d)))
+             (kahn-add-reqs buf n ecap dst more-reqs rest (fx+ ecnt 1))))
+          ((fx< v req) (kahn-find-and-add buf n ecap dst req (fx+ mid 1) hi more-reqs rest ecnt))
+          (t (kahn-find-and-add buf n ecap dst req lo (fx- mid 1) more-reqs rest ecnt))))))
+
+  ;; Add directed edges ridx -> dst for one service's requires list, continuing straight into remaining svcs.
+  (def- kahn-add-reqs ((buf !i64-vec) (n i64) (ecap i64) (dst i64) (reqs (list i64))
+                       (rest (list InitSvc)) (ecnt i64)) -> (res/Result (list i64) str)
+    (if (null reqs)
+        (kahn-add-svcs buf n ecap rest (fx+ dst 1) ecnt)
+      (kahn-find-and-add buf n ecap dst (car reqs) 0 (fx- n 1) (cdr reqs) rest ecnt)))
+
+  ;; Populate CSR edges for all sorted services, then seed heap and run Kahn.
+  (def- kahn-add-svcs ((buf !i64-vec) (n i64) (ecap i64) (svcs (list InitSvc))
+                       (i i64) (ecnt i64)) -> (res/Result (list i64) str)
+    (if (null svcs)
+        (kahn-seed-and-run buf n ecap 0 0)
+      (kahn-add-reqs buf n ecap i (initsvc-requires (car svcs)) (cdr svcs) ecnt)))
+
+  ;; Deterministic start order: O((V + E) log V) Kahn topological order over requires, ties broken by ascending dom_id (Section 9.2).
   (def init-topo-order ((svcs (list InitSvc))) -> (res/Result (list i64) str)
-    (kahn-loop svcs (len svcs) nil))
+    (let ((n (len svcs)))
+      (cond
+        ((fx= n 0) (res/Ok nil))
+        ((fx> n 65535) (res/Err (sys/os-err "ERR_LIMIT" "AOSI1 service count exceeds bound")))
+        (t (let ((ord (if (svcs-strict-asc-p svcs 0 nil) svcs (msort-svcs svcs))))
+             (if (not (svcs-strict-asc-p ord 0 nil))
+                 (res/Err (sys/os-err "ERR_ARG" "AOSI1 dependency graph has a cycle or missing requirement"))
+               (let ((m (count-req-edges ord 0)))
+                 (if (fx> m 1048576)
+                     (res/Err (sys/os-err "ERR_LIMIT" "AOSI1 dependency edge count exceeds bound"))
+                   (let* ((ecap (if (fx> m 0) m 1))
+                          ((buf !i64-vec) (init-kahn-buf ord 0 n (i64-vec-make (fx+ (fxshl n 2) (fxshl ecap 1)) 0))))
+                     (kahn-add-svcs buf n ecap ord 0 0))))))))))
 
   ;; Deterministic stop order: exact reverse of start order (Section 9.2).
   (def init-stop-order ((svcs (list InitSvc))) -> (res/Result (list i64) str)
