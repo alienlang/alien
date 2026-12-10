@@ -2280,6 +2280,8 @@ private func xaAirRtDietRefBitsLo(_ nm: Any?, _ bits: Any?) -> Any? {
             xaAirRtDietHasSubP(nm, "u8_set") != nil ||
             xaAirRtDietHasSubP(nm, "beam_") != nil ||
             xaAirRtDietHasSubP(nm, "code_rows") != nil ||
+            xaAirRtDietHasSubP(nm, "pread_u8") != nil ||
+            xaAirRtDietHasSubP(nm, "mmap_read_u8") != nil ||
             nm == "rt_b_f64_vec_mask_filter" ||
             nm == "rt_b_i32_vec_mask_range" ||
             nm == "rt_b_i64_vec_count_distinct_sel" ||
@@ -2538,6 +2540,7 @@ func xaAirRtCompactElfAltsExt(_ uRefs: Any?, _ uAll: Any?, _ extraRoots: Any?, _
     let arenaP = (parP != nil || xaAirRtRefsUseArenaP(uBoth) != nil)
     let cliArgsP = (xaAirRtInListP("rt_b_cli_args", uBoth) != nil ||
         xaAirRtInListP("rt_clo_cli_args", uBoth) != nil)
+    let allZeroEff = (allZeroP != nil && !(xaAirRtInListP("rt_w2s_jit_cli_exec", extraRoots) != nil))
     let a0 = xaAirRtStandaloneJitAlts()
     let a1 = (parP != nil ? a0 : (("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0))
     let a2 = ({
@@ -2570,7 +2573,7 @@ func xaAirRtCompactElfAltsExt(_ uRefs: Any?, _ uAll: Any?, _ extraRoots: Any?, _
         uBoth,
         cmod,
         cliMainP,
-        allZeroP,
+        allZeroEff,
         hasReplP,
         scalarP,
         cliArgsP,
@@ -2579,7 +2582,7 @@ func xaAirRtCompactElfAltsExt(_ uRefs: Any?, _ uAll: Any?, _ extraRoots: Any?, _
     )
     let noSymP = (!(parP != nil) &&
         !(tryP != nil) &&
-        (cliMainP != nil || allZeroP != nil) &&
+        (cliMainP != nil || allZeroEff != nil) &&
         cmod != nil &&
         xaCmodXcmsymord(cmod) == nil &&
         !(xaAirRtRefsUseSymP(uBoth) != nil))
@@ -2604,7 +2607,7 @@ func xaAirRtCompactElfAltsExt(_ uRefs: Any?, _ uAll: Any?, _ extraRoots: Any?, _
             !(parP != nil) &&
             !(tryP != nil) &&
             scalarP != nil &&
-            (cliMainP != nil || allZeroP != nil)) {
+            (cliMainP != nil || allZeroEff != nil)) {
             return xaAppendFast(xaAirRtCliMinElfAlts(), a6)
         } else {
             return a6

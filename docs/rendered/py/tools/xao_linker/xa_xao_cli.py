@@ -1405,6 +1405,7 @@ def xal_st_a64_veneer_and_guards():
                 k_a64 = xal_compiler_cache_key("aarch64-linux", "same")
                 fake_fs = [[0, "a.aln", 1, 0, xal_hash16("x")]]
                 cli_a64, cli_err1 = xal_parse_cli(["--target", "arm64-linux"], xal_default_cli_opts())
+                cli_a64b, cli_err1b = xal_parse_cli(["--target", "aarch64"], xal_default_cli_opts())
                 if (not al_num_eq(w_far_bl, 2483027972)):
                     return ("a64 veneer bl mismatch: " + str(w_far_bl))
                 elif (not al_num_eq(w_far_b, 335544323)):
@@ -1428,6 +1429,8 @@ def xal_st_a64_veneer_and_guards():
                     return "manifest key collided across targets"
                 elif (al_truthy(cli_err1) or (not al_equal(al_at(cli_a64, 8), "aarch64-linux"))):
                     return "alien-link --target arm64-linux normalization failed"
+                elif (al_truthy(cli_err1b) or (not al_equal(al_at(cli_a64b, 8), "aarch64-linux"))):
+                    return "alien-link --target aarch64 normalization failed"
                 elif (xal_err_of(xal_parse_cli(["--target", "riscv64-linux"], xal_default_cli_opts())) is None):
                     return "alien-link invalid --target was not rejected"
                 elif (xal_err_of(xal_parse_cli(["--backend", "elf"], xal_default_cli_opts())) is None):
@@ -1564,6 +1567,8 @@ def xal_st_a64_fwd_veneer_and_guards():
             )):
                 return "a64 ADR21 rd=31 (XZR/SP) was not rejected"
             elif (not (al_equal(xal_norm_target("arm64-linux"), "aarch64-linux") and
+                al_equal(xal_norm_target("aarch64"), "aarch64-linux") and
+                al_equal(xal_norm_target("arm64"), "aarch64-linux") and
                 al_equal(xal_norm_target("x86-64-linux"), "x86_64-linux") and
                 (xal_norm_target("riscv64-linux") is None))):
                 return "xal-norm-target failed"

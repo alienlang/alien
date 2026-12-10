@@ -2265,7 +2265,7 @@
 ;; Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
 ;; become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
 (def xa-air-sroa-clo-fns (fns dk)
-  (xa-air-sroa-clo-fns-loop fns fns (xa-air-sroa-fn-map fns (map)) (if (null dk) (map) dk) nil nil))
+  (xa-air-opt-par-sroa-clo-fns fns dk))
 
 ;; Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 ;; `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a

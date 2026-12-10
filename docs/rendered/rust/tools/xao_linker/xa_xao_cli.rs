@@ -1626,6 +1626,7 @@ pub fn xal_st_a64_veneer_and_guards() -> Val {
                 let k_a64 = xal_compiler_cache_key("aarch64-linux", "same");
                 let fake_fs = vec![vec![0, "a.aln", 1, 0, xal_hash16("x")]];
                 let (cli_a64, cli_err1) = xal_parse_cli(vec!["--target", "arm64-linux"], xal_default_cli_opts());
+                let (cli_a64b, cli_err1b) = xal_parse_cli(vec!["--target", "aarch64"], xal_default_cli_opts());
                 if (!(w_far_bl == 2483027972)) {
                     concat("a64 veneer bl mismatch: ", w_far_bl.to_string())
                 } else if (!(w_far_b == 335544323)) {
@@ -1646,6 +1647,8 @@ pub fn xal_st_a64_veneer_and_guards() -> Val {
                     "manifest key collided across targets"
                 } else if (al_truthy(&(cli_err1)) || (!(al_at(cli_a64, 8) == "aarch64-linux"))) {
                     "alien-link --target arm64-linux normalization failed"
+                } else if (al_truthy(&(cli_err1b)) || (!(al_at(cli_a64b, 8) == "aarch64-linux"))) {
+                    "alien-link --target aarch64 normalization failed"
                 } else if (xal_err_of(xal_parse_cli(vec!["--target", "riscv64-linux"], xal_default_cli_opts()))).is_none() {
                     "alien-link invalid --target was not rejected"
                 } else if (xal_err_of(xal_parse_cli(vec!["--backend", "elf"], xal_default_cli_opts()))).is_none() {
@@ -1788,6 +1791,8 @@ pub fn xal_st_a64_fwd_veneer_and_guards() -> Val {
             ))) {
                 "a64 ADR21 rd=31 (XZR/SP) was not rejected"
             } else if (!((xal_norm_target("arm64-linux") == "aarch64-linux") &&
+                (xal_norm_target("aarch64") == "aarch64-linux") &&
+                (xal_norm_target("arm64") == "aarch64-linux") &&
                 (xal_norm_target("x86-64-linux") == "x86_64-linux") &&
                 xal_norm_target("riscv64-linux").is_none())) {
                 "xal-norm-target failed"

@@ -113,11 +113,12 @@
   (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
         "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
 
-;; The ml_mobile text and speech runtime units shared by runtime_harness and speech_harness (Section 10.2).
+;; The ml_mobile text, speech and vision runtime units shared by runtime_harness, speech_harness and vision_harness
+;; (Section 10.2).
 (def- mlm-rt-common-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c"
         "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_speech.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
         "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
@@ -131,6 +132,10 @@
 (def- mlm-speech-srcs () -> (list str)
   (append (mlm-rt-common-srcs) (list "tests/ml_mobile/speech_harness.c")))
 
+;; The ml_mobile vision runtime units and Wave 6 vision harness (Section 10.2).
+(def- mlm-vision-srcs () -> (list str)
+  (append (mlm-rt-common-srcs) (list "tests/ml_mobile/vision_harness.c")))
+
 ;; The ml_mobile tokenizer harness sources (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tok.c" "tests/ml_mobile/tok_harness.c" "tests/ml_mobile/harness_hosted.c"))
@@ -140,7 +145,8 @@
   (list "ext/db_mobile/core/adm_crc32c.c" "ext/db_mobile/core/adm_store_posix.c"
         "ext/db_mobile/core/adm_core.c" "tests/db_mobile/c_store_conformance_test.c"))
 
-;; Write the container, plan, runtime, tokenizer and speech fixtures into wd/mlm-{format,plan,runtime,tok,speech};
+;; Write the container, plan, runtime, tokenizer, speech and vision fixtures into
+;; wd/mlm-{format,plan,runtime,tok,speech,vision};
 ;; returns 0, or non-zero after [FAIL] lines when any emission fails.
 (def- mlm-format-emit ((wd str)) -> i64 (!io !exec)
   (let* ((r1 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_format.aln" "--emit" (cat wd "/mlm-format")) ""))
@@ -152,12 +158,15 @@
          (r4 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_tokenizer.aln" "--emit" (cat wd "/mlm-tok")) ""))
          (ok4 (and (fx= (at r4 0) 0) (s/contains (at r4 1) "[PASS] tokenizer fixtures written")))
          (r5 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_speech.aln" "--emit" (cat wd "/mlm-speech")) ""))
-         (ok5 (and (fx= (at r5 0) 0) (s/contains (at r5 1) "[PASS] speech fixtures written"))))
+         (ok5 (and (fx= (at r5 0) 0) (s/contains (at r5 1) "[PASS] speech fixtures written")))
+         (r6 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_vision.aln" "--emit" (cat wd "/mlm-vision")) ""))
+         (ok6 (and (fx= (at r6 0) 0) (s/contains (at r6 1) "[PASS] vision fixtures written"))))
     (fx+ (if ok1 0 (progn (print (cat "[FAIL] ml_mobile format fixtures: " (cat (at r1 1) (at r1 2)))) 1))
          (fx+ (if ok2 0 (progn (print (cat "[FAIL] ml_mobile plan fixtures: " (cat (at r2 1) (at r2 2)))) 1))
               (fx+ (if ok3 0 (progn (print (cat "[FAIL] ml_mobile runtime fixtures: " (cat (at r3 1) (at r3 2)))) 1))
                    (fx+ (if ok4 0 (progn (print (cat "[FAIL] ml_mobile tokenizer fixtures: " (cat (at r4 1) (at r4 2)))) 1))
-                        (if ok5 0 (progn (print (cat "[FAIL] ml_mobile speech fixtures: " (cat (at r5 1) (at r5 2)))) 1))))))))
+                        (fx+ (if ok5 0 (progn (print (cat "[FAIL] ml_mobile speech fixtures: " (cat (at r5 1) (at r5 2)))) 1))
+                             (if ok6 0 (progn (print (cat "[FAIL] ml_mobile vision fixtures: " (cat (at r6 1) (at r6 2)))) 1)))))))))
 
 ;; The run checks of one tier's speech harness (diff-ops, Whisper E2E, Whisper state/negatives, Silero VAD).
 (def- mlm-speech-checks ((wd str) (t0 Tier)) -> (list Check)
@@ -185,7 +194,24 @@
                                  (cat sdir "/vad_ovf.ampk") "200" "0") (san-env) nil 120)
                       "[PASS] vad-e2e"))))
 
-;; The run checks of one tier's format, runtime, tokenizer and speech harnesses.
+;; The run checks of one tier's vision harness (diff-ops, SigLIP and CLIP E2E with argument errors, NaN fault).
+(def- mlm-vision-checks ((wd str) (t0 Tier)) -> (list Check)
+  (let ((vh (art wd t0 "ampk_vision_harness"))
+        (vdir (cat wd "/mlm-vision")))
+    (list (make-check (vec (cat (tier-name t0) " ml_mobile vision_harness (diff-ops)")
+                           (list vh "diff-ops" (cat vdir "/vision_diff.txt")) (san-env) nil 120)
+                      "[PASS] vision diff-ops")
+          (make-check (vec (cat (tier-name t0) " ml_mobile vision_harness (siglip f16 2t)")
+                           (list vh "vision-e2e" (cat vdir "/vis_sig_f16.ampk") "2" (cat vdir "/vis_vad.ampk")) (san-env) nil 120)
+                      "[PASS] vision-e2e")
+          (make-check (vec (cat (tier-name t0) " ml_mobile vision_harness (clip q8_0 l2 4t)")
+                           (list vh "vision-e2e" (cat vdir "/vis_clip_q8l2.ampk") "4") (san-env) nil 120)
+                      "[PASS] vision-e2e")
+          (make-check (vec (cat (tier-name t0) " ml_mobile vision_harness (fault)")
+                           (list vh "vision-fault" (cat vdir "/vis_sig_fault.ampk") (cat vdir "/vis_sig_q8l1.ampk")) (san-env) nil 120)
+                      "[PASS] vision-fault"))))
+
+;; The run checks of one tier's format, runtime, tokenizer, speech and vision harnesses.
 (def- mlm-format-checks ((wd str) (t0 Tier)) -> (list Check)
   (let ((rt (art wd t0 "ampk_runtime_harness"))
         (rdir (cat wd "/mlm-runtime")))
@@ -226,7 +252,7 @@
             (make-check (vec (cat (tier-name t0) " ml_mobile tok_harness")
                              (list (art wd t0 "ampk_tok_harness") (cat wd "/mlm-tok/tok_cases.bin")) (san-env) nil 120)
                         "[PASS] tok_harness"))
-      (mlm-speech-checks wd t0))))
+      (append (mlm-speech-checks wd t0) (mlm-vision-checks wd t0)))))
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
@@ -362,7 +388,12 @@
                            (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect"
                                  "--error-exitcode=99" (art wd trap "stage0_vm") "tests/stage0_t15_smoke.aln" "(main)")
                            nil nil 300)
-                      (smoke-want "tests/stage0_t15_smoke.aln" "")))))
+                      (smoke-want "tests/stage0_t15_smoke.aln" ""))
+          (make-check (vec "Valgrind ml_mobile vision_harness (siglip q8_0 l1 1t)"
+                           (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99"
+                                 (art wd trap "ampk_vision_harness") "vision-e2e" (cat wd "/mlm-vision/vis_sig_q8l1.ampk") "1")
+                           nil nil 600)
+                      "[PASS] vision-e2e"))))
 
 ;; Print the last 12 lines of a failing job's output so the diagnostic stays readable.
 (def- print-tail ((ls (list str)) (skip i64)) -> bool !io
@@ -427,13 +458,17 @@
                               (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (append (mlm-isa "") (append (mlm-speech-srcs)
                                       (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_speech_harness")))))))
                               nil nil 300)
+                   (cons (vec (cat (tier-name t0) " ml_mobile vision_harness build")
+                              (append (tier-base t0) (append (mlm-flags) (cons "-DAMPK_SPEECH_STRONG=1" (cons "-DAMPK_VISION_STRONG=1" (append (mlm-isa "") (append (mlm-vision-srcs)
+                                      (list (art wd t0 "ampk_fenv.o") (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o") "-pthread" "-o" (art wd t0 "ampk_vision_harness"))))))))
+                              nil nil 300)
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
                                                                                                   (art wd t0 "ampk_tier_dotprod.o")
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil))))))))
+                         (link-specs wd t0 (touch-harnesses) nil)))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.

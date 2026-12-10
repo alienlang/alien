@@ -13,7 +13,7 @@
           opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
-          check-header-constants)
+          check-header-constants wasm-mem-grow-count)
 
   ;; The files of input group g from a suite's suite-inputs table; an unknown group is an error.
   (def inputs-from ((g str) (t0 (list (pair str (list str))))) -> (list str)
@@ -286,4 +286,131 @@
         ((and (fx>= c 48) (fx<= c 57)) (parse-hex h (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48)) (fx+ n 1)))
         ((and (fx>= c 65) (fx<= c 70)) (parse-hex h (fx+ i 1) (fx+ (fx* acc 16) (fx- c 55)) (fx+ n 1)))
         ((and (fx>= c 97) (fx<= c 102)) (parse-hex h (fx+ i 1) (fx+ (fx* acc 16) (fx- c 87)) (fx+ n 1)))
-        (t (if (fx= n 0) -1 acc))))))
+        (t (if (fx= n 0) -1 acc)))))
+
+  ;; ---- Static WebAssembly decode (Section 7.5 single-memory.grow audit, no external disassembler) ----
+
+  ;; Position after the LEB128 number at i (signed or unsigned, at most 10 bytes), or -1 when it runs past n.
+  (def- leb-skip ((b str) (i i64) (n i64) (k i64)) -> i64
+    (cond ((or (fx>= i n) (fx>= k 10)) -1)
+          ((fx= (fxand (byte b i) 128) 0) (fx+ i 1))
+          (t (leb-skip b (fx+ i 1) n (fx+ k 1)))))
+
+  ;; The unsigned LEB128 value at i below 2^35 as (next position . value), next -1 when malformed.
+  (def- leb-u ((b str) (i i64) (n i64) (sh0 i64) (acc i64)) -> (pair i64 i64)
+    (if (or (fx>= i n) (fx> sh0 28))
+      (cons -1 0)
+      (let* ((c (byte b i)) (v (fxor acc (fxshl (fxand c 127) sh0))))
+        (if (fx= (fxand c 128) 0) (cons (fx+ i 1) v) (leb-u b (fx+ i 1) n (fx+ sh0 7) v)))))
+
+  ;; Position after k bytes at i, or -1 past n.
+  (def- bytes-skip ((i i64) (k i64) (n i64)) -> i64 (if (or (fx< i 0) (fx> (fx+ i k) n)) -1 (fx+ i k)))
+
+  ;; Position after two LEB128 numbers, or -1.
+  (def- leb2-skip ((b str) (i i64) (n i64)) -> i64 (let ((j (leb-skip b i n 0))) (if (fx< j 0) -1 (leb-skip b j n 0))))
+
+  ;; Position after a memarg (alignment whose bit 6 flags a memory index, the index, then the offset), or -1.
+  (def- memarg-skip ((b str) (i i64) (n i64)) -> i64
+    (let ((a (leb-u b i n 0 0)))
+      (cond ((fx< (car a) 0) -1)
+            ((fx= (fxand (cdr a) 64) 0) (leb-skip b (car a) n 0))
+            (t (leb2-skip b (car a) n)))))
+
+  ;; Position after a block type (0x40, a one-byte value type or a non-negative s33 type index), or -1.
+  (def- blocktype-skip ((b str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1)
+          ((or (fx< (byte b i) 65) (and (fx>= (byte b i) 111) (fx<= (byte b i) 127))) (fx+ i 1))
+          ((fx>= (byte b i) 128) (leb-skip b i n 0))
+          (t -1)))
+
+  ;; Position after a br_table (label vector and default label), or -1.
+  (def- br-table-skip ((b str) (i i64) (n i64)) -> i64
+    (let ((c (leb-u b i n 0 0))) (if (fx< (car c) 0) -1 (lebs-skip b (car c) n (fx+ (cdr c) 1)))))
+
+  ;; Position after k LEB128 numbers, or -1.
+  (def- lebs-skip ((b str) (i i64) (n i64) (k i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx<= k 0) i) (t (lebs-skip b (leb-skip b i n 0) n (fx- k 1)))))
+
+  ;; Position after a typed select's value-type vector, or -1.
+  (def- select-t-skip ((b str) (i i64) (n i64)) -> i64
+    (let ((c (leb-u b i n 0 0))) (if (fx< (car c) 0) -1 (bytes-skip (car c) (cdr c) n))))
+
+  ;; Position after a 0xFC-prefixed instruction (saturating truncation, bulk memory and table ops), or -1.
+  (def- fc-skip ((b str) (i i64) (n i64)) -> i64
+    (let* ((c (leb-u b i n 0 0)) (j (car c)) (k (cdr c)))
+      (cond ((fx< j 0) -1)
+            ((fx<= k 7) j)
+            ((or (fx= k 8) (fx= k 10) (fx= k 12) (fx= k 14)) (leb2-skip b j n))
+            ((fx<= k 17) (leb-skip b j n 0))
+            (t -1))))
+
+  ;; Position after a 0xFD-prefixed SIMD128 or relaxed-SIMD instruction (memargs, 16-byte constants and shuffles,
+  ;; lane indices), or -1 for an opcode above the relaxed-SIMD range.
+  (def- fd-skip ((b str) (i i64) (n i64)) -> i64
+    (let* ((c (leb-u b i n 0 0)) (j (car c)) (k (cdr c)))
+      (cond ((fx< j 0) -1)
+            ((or (fx<= k 11) (fx= k 92) (fx= k 93)) (memarg-skip b j n))
+            ((or (fx= k 12) (fx= k 13)) (bytes-skip j 16 n))
+            ((and (fx>= k 21) (fx<= k 34)) (bytes-skip j 1 n))
+            ((and (fx>= k 84) (fx<= k 91)) (bytes-skip (memarg-skip b j n) 1 n))
+            ((fx<= k 275) j)
+            (t -1))))
+
+  ;; Position after the instruction at i (core, sign-extension, reference-type, tail-call, 0xFC and 0xFD encodings),
+  ;; or -1 for any other opcode or a truncation.
+  (def- insn-skip ((b str) (i i64) (n i64)) -> i64
+    (let ((op (byte b i)) (j (fx+ i 1)))
+      (cond
+        ((or (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27) (fx= op 209) (and (fx>= op 69) (fx<= op 196))) j)
+        ((and (fx>= op 2) (fx<= op 4)) (blocktype-skip b j n))
+        ((or (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18) (and (fx>= op 32) (fx<= op 38)) (and (fx>= op 63) (fx<= op 66)) (fx= op 210))
+         (leb-skip b j n 0))
+        ((or (fx= op 17) (fx= op 19)) (leb2-skip b j n))
+        ((fx= op 14) (br-table-skip b j n))
+        ((fx= op 28) (select-t-skip b j n))
+        ((and (fx>= op 40) (fx<= op 62)) (memarg-skip b j n))
+        ((fx= op 67) (bytes-skip j 4 n))
+        ((fx= op 68) (bytes-skip j 8 n))
+        ((fx= op 208) (bytes-skip j 1 n))
+        ((fx= op 252) (fc-skip b j n))
+        ((fx= op 253) (fd-skip b j n))
+        (t -1))))
+
+  ;; memory.grow (0x40) count of the instructions in [i, end), or -1 when one does not decode or overruns end.
+  (def- body-grows ((b str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      (if (fx= i end) acc -1)
+      (let ((j (insn-skip b i end))) (if (fx< j 0) -1 (body-grows b j end (fx+ acc (if (fx= (byte b i) 64) 1 0)))))))
+
+  ;; Position after k local declarations (count and value type each), or -1.
+  (def- locals-skip ((b str) (i i64) (n i64) (k i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx<= k 0) i) (t (locals-skip b (bytes-skip (leb-skip b i n 0) 1 n) n (fx- k 1)))))
+
+  ;; memory.grow count of k function bodies from i that must end exactly at n, or -1.
+  (def- funcs-grows ((b str) (i i64) (n i64) (k i64) (acc i64)) -> i64
+    (if (fx<= k 0)
+      (if (fx= i n) acc -1)
+      (let* ((sz (leb-u b i n 0 0)) (bend (fx+ (car sz) (cdr sz))))
+        (if (or (fx< (car sz) 0) (fx> bend n))
+          -1
+          (let* ((lc (leb-u b (car sz) bend 0 0)) (p (if (fx< (car lc) 0) -1 (locals-skip b (car lc) bend (cdr lc))))
+                 (g (if (fx< p 0) -1 (body-grows b p bend 0))))
+            (if (fx< g 0) -1 (funcs-grows b bend n (fx- k 1) (fx+ acc g))))))))
+
+  ;; memory.grow count over the code sections of the sections from i, or -1 when a section does not decode.
+  (def- sections-grows ((b str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((sz (leb-u b (fx+ i 1) n 0 0)) (end (fx+ (car sz) (cdr sz))))
+        (cond ((or (fx< (car sz) 0) (fx> end n)) -1)
+              ((fx= (byte b i) 10)
+               (let* ((c (leb-u b (car sz) end 0 0)) (g (if (fx< (car c) 0) -1 (funcs-grows b (car c) end (cdr c) 0))))
+                 (if (fx< g 0) -1 (sections-grows b end n (fx+ acc g)))))
+              (t (sections-grows b end n acc))))))
+
+  ;; Number of memory.grow instructions in a WebAssembly binary module's code, decoded without any external tool, or
+  ;; -1 when the module (magic, version, sections, bodies, instruction immediates) does not decode.
+  (def wasm-mem-grow-count ((b str)) -> i64
+    (if (or (fx< (len b) 8) (not (equal (sub b 0 8) (bytes-concat (list (bytes-byte 0) "asm" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))))
+      -1
+      (sections-grows b 8 (len b) 0))))

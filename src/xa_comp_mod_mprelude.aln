@@ -2002,10 +2002,21 @@
                 kd-ctx))
             acc))))
 
-;; Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
+;; Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+(def- xa-air-opt-hl-par-loop (items dk kd-ctx acc)
+  (if (null items)
+    (cons t (reverse acc))
+    (let* ((it (car items))
+           (nfn (xa-air-opt-l-fn
+                  (xa-air-opt-kd-apply-one
+                    (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk (cdr it) dk) dk)
+                    kd-ctx))))
+      (xa-air-opt-hl-par-loop (cdr items) dk kd-ctx (cons (cons (car it) nfn) acc)))))
+
+;; Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one LPT bucket.
 (def xa-air-opt-hl-par-chunk (task)
   (let ((sh (cdr task)))
-    (xa-air-opt-hl-fns-loop (car task) (car sh) (cdr sh) nil)))
+    (xa-air-opt-hl-par-loop (car task) (car sh) (cdr sh) nil)))
 
 ;; Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
 (def xa-air-opt-hl-split-loop (fns k nworkers q r shared acc)
@@ -2022,20 +2033,26 @@
     (reverse acc-rev)
     (xa-air-opt-hl-merge-loop res-vec (fx+ idx 1) n (xa-rev-prepend (at res-vec idx) acc-rev))))
 
-;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-;; module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
-(def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data)
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
+(def xa-air-opt-hl-fns-opts (fns0 data-kinds0 mod-data (min-n i64) (min-w i64))
   (let* ((wcr (xa-air-wproof-certify-fns-opt fns0 data-kinds0))
          (fns (car wcr))
          (data-kinds (cdr wcr))
          (kd-ctx (xa-air-opt-kd-collect-seeds fns mod-data))
-         (n (xa-list-len fns)))
-    (if (fx>= n 24)
-      (let* ((nw 8)
-             (tasks (xa-air-opt-hl-split-loop fns 0 nw (fx/ n nw) (fxmod n nw) (cons data-kinds kd-ctx) nil))
-             (res-vec (pmap-vec xa-air-opt-hl-par-chunk tasks)))
-        (xa-air-opt-hl-merge-loop res-vec 0 (vec-len res-vec) nil))
-      (xa-air-opt-hl-fns-loop fns data-kinds kd-ctx nil))))
+         (tg (xa-air-opt-par-tag-all fns 0 nil 0))
+         (n (nth 1 tg))
+         (tw (nth 2 tg)))
+    (if (or (fx< n min-n) (fx< tw min-w))
+      (xa-air-opt-hl-fns-loop fns data-kinds kd-ctx nil)
+      (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) (xa-air-choose-nchunks n nil)))
+             (tasks (xa-air-opt-par-mk-tasks buckets (cons data-kinds kd-ctx) nil))
+             (m (xa-air-opt-par-merge-res (pmap-vec xa-air-opt-hl-par-chunk tasks))))
+        (xa-air-opt-par-strip-idx (cdr m) nil)))))
+
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
+;; the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+(def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data)
+  (xa-air-opt-hl-fns-opts fns0 data-kinds0 mod-data 24 200))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
 ;; The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the

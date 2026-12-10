@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 162 fns, 0 structs | 13 effectful]
+// [Alien pure view (js) | 163 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2704,6 +2704,17 @@ function xaXaoOptHooksA64(localSet, force_2) {
   }
 }
 
+/** Compile AArch64 XAO functions sequentially for verified builds or below 32 functions, else via 8-way `pmap-vec`. */
+// local
+function xaAirXaoA64CompilePar(funcs, modData, fnLblMap, dataMap, cmod, checkP) {
+  if ((al_truthy(checkP) || (xaListLen(funcs) < 32n))) {
+    return xaBeA64CompileModLoopOpts(funcs, fnLblMap, dataMap, cmod, null, checkP, null);
+  } else {
+    const cmodp = ((modData === null) ? cmod : xaAirPreinternDataLoop(modData, cmod));
+    return xaBeA64CompileModPar(funcs, fnLblMap, dataMap, cmodp, null, checkP);
+  }
+}
+
 /** Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`. */
 /** @caps (!jit !io !try) */
 function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xao7P, xmeP) {
@@ -2714,10 +2725,12 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const _pchk = xaCheckPureSyntax(mforms);
   const noTc = xaCliNoTypecheckP();
   const strictTc = (al_equal(objid, "std_") ? null : xaCliStrictTypesP());
+  const o2 = xaCliO2P();
   const mod0a = xaCmodNew();
+  const cflags = ((al_truthy(noTc) || al_truthy(strictTc)) ? xaCflagsWithTc(null, noTc, strictTc) : null);
   const mod0b = (
-    (al_truthy(noTc) || al_truthy(strictTc))
-      ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
+    (al_truthy(o2) || al_truthy(noTc) || al_truthy(strictTc))
+      ? xaCmodUpd(mod0a, _o2, [o2, null, null, cflags])
       : mod0a
   );
   const mod0 = xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP());
@@ -2734,7 +2747,9 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
       : xaCheckFnCapsMod(mod1s0, null)
   );
   const mod1f = xaInferFixparams(mod1s);
-  const mod1ty = xaXaoEtaWrapEffpolyMod(xaInferTypesMod(mod1f));
+  const mres0 = (al_truthy(o2) ? xaO2MresBuild(xaCmodXcmfunord(mod1f), xaCmodXcmfuns(mod1f), null) : null);
+  const mod1ty0 = (al_truthy(o2) ? xaAirPrepCmodCanonTail(mod1f, mres0, true) : xaInferTypesMod(mod1f));
+  const mod1ty = xaXaoEtaWrapEffpolyMod(mod1ty0);
   const localSet = xaBuildNameSet(xaCmodXcmfunord(mod1ty), null);
   const extalist1 = xaXaoGenRefExterns(genRefs, localSet, extalist);
   const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
@@ -2760,14 +2775,14 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const lamDacc = xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(mod1ty), xaCmodXcmdata(mod1ty));
   const cmod0b = xaBeA64CmodSetData(mod1ty, lamDacc);
   const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
-  const uRes = xaBeA64CompileModLoopOpts(head(fSp), fnLblMap, dataMap, cmod0b, null, verifyIr, null);
+  const uRes = xaAirXaoA64CompilePar(head(fSp), modData, fnLblMap, dataMap, cmod0b, verifyIr);
   const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
   const uIrs = nth(0n, uPl);
   const cmod0c1 = xaBeA64CmodResetCode(nth(1n, uPl));
   const tRes = (
     (tail(fSp) === null)
       ? xaAirOk([null, cmod0c1])
-      : xaBeA64CompileModLoopOpts(tail(fSp), fnLblMap, dataMap, cmod0c1, null, verifyIr, null)
+      : xaAirXaoA64CompilePar(tail(fSp), modData, fnLblMap, dataMap, cmod0c1, verifyIr)
   );
   const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
   const tIrs = nth(0n, tPl);

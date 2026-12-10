@@ -1643,6 +1643,7 @@ export function xalStA64VeneerAndGuards(): unknown {
         const kA64 = xalCompilerCacheKey("aarch64-linux", "same");
         const fakeFs = [[0n, "a.aln", 1n, 0n, xalHash16("x")]];
         const [cliA64, cliErr1] = xalParseCli(["--target", "arm64-linux"], xalDefaultCliOpts());
+        const [cliA64b, cliErr1b] = xalParseCli(["--target", "aarch64"], xalDefaultCliOpts());
         if ((!(wFarBl === 2483027972n))) {
           return ("a64 veneer bl mismatch: " + al_str(wFarBl));
         } else if ((!(wFarB === 335544323n))) {
@@ -1663,6 +1664,8 @@ export function xalStA64VeneerAndGuards(): unknown {
           return "manifest key collided across targets";
         } else if ((al_truthy(cliErr1) || (!(al_equal(al_at(cliA64, 8n), "aarch64-linux"))))) {
           return "alien-link --target arm64-linux normalization failed";
+        } else if ((al_truthy(cliErr1b) || (!(al_equal(al_at(cliA64b, 8n), "aarch64-linux"))))) {
+          return "alien-link --target aarch64 normalization failed";
         } else if ((xalErrOf(xalParseCli(["--target", "riscv64-linux"], xalDefaultCliOpts())) === null)) {
           return "alien-link invalid --target was not rejected";
         } else if ((xalErrOf(xalParseCli(["--backend", "elf"], xalDefaultCliOpts())) === null)) {
@@ -1805,6 +1808,8 @@ export function xalStA64FwdVeneerAndGuards(): unknown {
       ))) {
         return "a64 ADR21 rd=31 (XZR/SP) was not rejected";
       } else if ((!(al_equal(xalNormTarget("arm64-linux"), "aarch64-linux") &&
+        al_equal(xalNormTarget("aarch64"), "aarch64-linux") &&
+        al_equal(xalNormTarget("arm64"), "aarch64-linux") &&
         al_equal(xalNormTarget("x86-64-linux"), "x86_64-linux") &&
         (xalNormTarget("riscv64-linux") === null)))) {
         return "xal-norm-target failed";

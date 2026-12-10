@@ -1,0 +1,249 @@
+{
+  "suite": "alien-db-mobile-platform-qualification",
+  "design_ref": "docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md#section-12",
+  "tested_commit": "b346e56e4",
+  "seal_profile_included": false,
+  "platforms": {
+    "linux_x86_64": {
+      "status": "PASS",
+      "os": "Linux 6.16 x86_64",
+      "cpu": "AMD EPYC-Genoa",
+      "toolchain": "clang 23.1.3",
+      "sqlite3_version": "3.34.1",
+      "checks": {
+        "platform_qual_checks": {
+          "status": "PASS",
+          "passed": 5,
+          "skipped": 1,
+          "failed": 0,
+          "dirlock_check": "PASS",
+          "boot_id_check": { "status": "PASS", "boot_id_len": 36, "stable": true },
+          "dirflush_check": { "status": "PASS", "create_fsync_us": 299, "unlink_fsync_us": 193 },
+          "android_class_detect": { "status": "PASS", "live_class": "termination-safe", "allowlist_cases": 9 },
+          "apple_hooks_check": { "status": "SKIPPED", "reason": "macOS/iOS host required" },
+          "touch_bridge_db_smoke": { "status": "PASS", "store_id_max": 64, "rejected_65_120": true }
+        },
+        "c_store_conformance_test": { "status": "PASS", "passed": 705, "failed": 0, "sanitizers": "ASan+UBSan" },
+        "posix_fault_test": { "status": "PASS", "passed": 121, "failed": 0, "sanitizers": "ASan+UBSan" },
+        "c_core_integration_test": {
+          "status": "PASS",
+          "core_passed": 129,
+          "search_passed": 28,
+          "cross_profile_reject_passed": 5,
+          "full_passed": 45,
+          "failed": 0
+        }
+      }
+    },
+    "macos_arm64_apfs": {
+      "status": "PASSED_WITH_LIMITS",
+      "os": "macOS 27.0 (Darwin 27.0.0 arm64)",
+      "cpu": "Apple M4 Pro (Virtual)",
+      "toolchain": "Xcode 27.1 / Apple clang 21.0.0 / Apple Swift 6.4",
+      "sqlite3_version": "3.54.0",
+      "checks": {
+        "platform_qual_checks": {
+          "status": "PASS",
+          "passed": 6,
+          "skipped": 0,
+          "failed": 0,
+          "apple_dirlock_check": { "status": "PASS", "same_proc": "excluded", "cross_proc": "excluded" },
+          "boot_id_check": { "status": "PASS", "source": "kern.bootsessionuuid", "boot_id_len": 36, "stable": true },
+          "apple_dirflush_spike": {
+            "status": "PASS",
+            "create_fsync_us": 0,
+            "unlink_fsync_us": 1,
+            "create_fullfsync_us": 816,
+            "unlink_fullfsync_us": 286,
+            "note": "host APFS syscall check, not physical power-cut; adapter conservatively reports termination-safe"
+          },
+          "android_class_detect": { "status": "PASS", "live_class": "termination-safe", "allowlist_cases": 9 },
+          "apple_hooks_check": {
+            "status": "PASS_WITH_SKIPS",
+            "backup_excluded": "ok",
+            "protection": "noop_on_macos",
+            "avail_mem_probe": { "status": "SKIPPED", "reason": "os_proc_available_memory unavailable on macOS/Simulator (UINT64_MAX sentinel)" }
+          },
+          "touch_bridge_db_smoke": { "status": "PASS", "store_id_max": 64, "rejected_65_120": true }
+        },
+        "c_store_conformance_test": { "status": "PASS", "passed": 705, "failed": 0 },
+        "posix_fault_test": {
+          "status": "KNOWN_PLATFORM_LIMIT",
+          "passed": 119,
+          "failed": 2,
+          "note": "macOS CoreFoundation aborts fork()-without-exec() child when adm_apple_exclude_backup calls NSURL setResourceValue"
+        },
+        "c_core_integration_test": {
+          "status": "PASS",
+          "core_passed": 129,
+          "search_passed": 28,
+          "cross_profile_reject_passed": 5,
+          "full_passed": 45,
+          "failed": 0
+        },
+        "xcframework_build": {
+          "status": "PASS",
+          "slices": ["ios-arm64", "ios-arm64-sim", "macos-arm64"]
+        },
+        "swift_pm_build": {
+          "status": "PASS",
+          "command": "swift build --disable-sandbox",
+          "build_sec": 5.55
+        },
+        "swift_consumer_smoke": {
+          "status": "PASS",
+          "swift_version": "6.4",
+          "linked": "AlienDBMobileCore + AlienDBBridgeEmitter"
+        }
+      },
+      "binary_sizes_bytes": {
+        "ios_arm64_core": {
+          "static_a_raw": 2387552,
+          "static_a_gz": 742582,
+          "dylib_stripped_raw": 1902872,
+          "dylib_stripped_gz": 628880
+        },
+        "ios_arm64_sim_core": {
+          "static_a_raw": 2387200,
+          "static_a_gz": 742376,
+          "dylib_stripped_raw": 1901224,
+          "dylib_stripped_gz": 644138
+        },
+        "macos_arm64_core": {
+          "static_a_raw": 2386304,
+          "static_a_gz": 742079,
+          "dylib_stripped_raw": 1900792,
+          "dylib_stripped_gz": 644085
+        },
+        "macos_arm64_local": {
+          "dylib_stripped_raw": 1387128,
+          "dylib_stripped_gz": 475776
+        },
+        "macos_arm64_search": {
+          "dylib_stripped_raw": 2331912,
+          "dylib_stripped_gz": 786329
+        },
+        "macos_arm64_full": {
+          "dylib_stripped_raw": 2630392,
+          "dylib_stripped_gz": 890898
+        }
+      },
+      "w3_durable_oltp_apfs": {
+        "parity_ok": true,
+        "point_hash": "18403657696791169919",
+        "range_hash": "2419480389524059369",
+        "alien": {
+          "engine": "alien_db_mobile",
+          "durability": "full",
+          "read_api": "direct_r1",
+          "seed_rows": 10000,
+          "seed_ms": 11.548,
+          "point_get_p50_us": 0.0,
+          "point_get_p99_us": 1.0,
+          "point_get_ops_s": 2699055.3,
+          "range50_p50_us": 8.0,
+          "range50_p99_us": 10.0,
+          "range50_ops_s": 96487.8,
+          "single_commit_p50_ms": 0.066,
+          "single_commit_p99_ms": 0.115,
+          "single_commit_ops_s": 14476.0,
+          "batch1000_commit_ms": 1.057,
+          "batch1000_rows_s": 946073.8,
+          "reopen_ms": 10.076,
+          "reopen_ok": true
+        },
+        "sqlite": {
+          "engine": "sqlite3_wal_full",
+          "durability": "full",
+          "seed_rows": 10000,
+          "seed_ms": 5.901,
+          "point_get_p50_us": 2.0,
+          "point_get_p99_us": 3.0,
+          "point_get_ops_s": 508647.0,
+          "range50_p50_us": 6.0,
+          "range50_p99_us": 8.0,
+          "range50_ops_s": 172532.8,
+          "single_commit_p50_ms": 0.071,
+          "single_commit_p99_ms": 0.11,
+          "single_commit_ops_s": 13266.1,
+          "batch1000_commit_ms": 0.624,
+          "batch1000_rows_s": 1602564.1,
+          "reopen_ms": 0.541,
+          "reopen_ok": true
+        }
+      }
+    },
+    "ios_simulator": {
+      "status": "PASS",
+      "os": "iOS 26.0 Simulator (arm64, iPhone 11, Xcode 27.1)",
+      "execution": "xcrun simctl spawn",
+      "checks": {
+        "platform_qual_checks": {
+          "status": "PASS",
+          "passed": 6,
+          "skipped": 0,
+          "failed": 0,
+          "apple_dirlock_check": { "status": "PASS", "same_proc": "excluded", "cross_proc": "excluded" },
+          "boot_id_check": { "status": "PASS", "boot_id_len": 36, "stable": true },
+          "apple_dirflush_spike": {
+            "status": "PASS",
+            "create_fsync_us": 1,
+            "unlink_fsync_us": 1,
+            "create_fullfsync_us": 12827,
+            "unlink_fullfsync_us": 11001,
+            "note": "simulator host APFS syscall check, not physical power-cut"
+          },
+          "android_class_detect": { "status": "PASS", "live_class": "termination-safe", "allowlist_cases": 9 },
+          "apple_hooks_check": {
+            "status": "PASS_WITH_SKIPS",
+            "backup_excluded": "ok",
+            "protection": "ok",
+            "avail_mem_probe": { "status": "SKIPPED", "reason": "os_proc_available_memory unavailable on Simulator (UINT64_MAX sentinel)" }
+          },
+          "touch_bridge_db_smoke": { "status": "PASS", "store_id_max": 64, "rejected_65_120": true }
+        },
+        "c_core_integration_test": {
+          "status": "SKIPPED",
+          "reason": "c_core_integration_test.c invokes system(), which is unavailable in the iOS Simulator SDK"
+        }
+      }
+    },
+    "android_15_arm64": {
+      "status": "SKIPPED",
+      "reason": "Android NDK clang not installed locally and Android 15 emulator unavailable during qualification run",
+      "cross_compile_elf64_aarch64": {
+        "status": "PASS",
+        "target": "aarch64-linux-android",
+        "android_api": 26,
+        "elf_machine": "AArch64",
+        "objects_bytes": {
+          "profile_local_native_o": { "raw": 1874920, "gz": 514878 },
+          "profile_core_native_o": { "raw": 2628216, "gz": 711765 },
+          "profile_search_native_o": { "raw": 3267792, "gz": 879045 }
+        }
+      },
+      "live_emulator_execution": {
+        "status": "SKIPPED",
+        "reason": "Android 15 emulator unavailable during qualification run"
+      }
+    },
+    "web_browser": {
+      "status": "PASS_NODE_ONLY",
+      "node_wasm32_sdk": {
+        "status": "PASS",
+        "runtime": "Node.js v24.19.0",
+        "suites_passed": 27,
+        "suites_failed": 0,
+        "note": "unsealed baseline suites on tested_commit"
+      },
+      "bun_jsc": {
+        "status": "SKIPPED",
+        "reason": "bun not found on host"
+      },
+      "headless_chromium_webkit": {
+        "status": "SKIPPED",
+        "reason": "headless Chromium/WebKit not found on host"
+      }
+    }
+  }
+}

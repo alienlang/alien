@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 189 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 192 fns, 0 structs | 18 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -38,6 +39,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Parse a dotted major.minor[.patch] Apple version string into packed Mach-O LC_BUILD_VERSION u32 (0 if nil/empty).
@@ -1347,6 +1349,15 @@ def xa_obj_x64_compile_rt_hybrid(tgt_desc, u_refs0, extra_roots, link_mode, bclo
     bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_m4b_merge_bclos(tmpl_bclos, live_bclos))
     return [head(rr), tail(rr), bclo_refs1, kept_m, rt_pos, rt_sdefs, rt_cacc, live_fns]
 
+# Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+# local
+def xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, m):
+    if (bclo_refs is None):
+        return m
+    else:
+        ent = xa_sb_get_val(head(bclo_refs), bclo_tbl)
+        return xa_obj_add_bclo_flbls(tail(bclo_refs), bclo_tbl, (xa_sb_put(head(ent), True, m) if pairp(ent) else m))
+
 # Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves).
 # local
 def xa_obj_x64_tramps_shaken(tc_r15_p, android_p, win64_p, ffi_p, uses_jit_p, gc_rt_p, bmi2_p, ref_m, pswap_ir):
@@ -1440,7 +1451,10 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
                                                 lambda __th_6:
                                                     (
                                                         lambda __th_7:
-                                                            xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7)
+                                                            (
+                                                                lambda __th_8:
+                                                                    xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
+                                                            )(xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7))
                                                     )(xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6))
                                             )(xa_obj_x64_collect_ref_lbls(init_ir, __th_5))
                                     )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
@@ -1615,7 +1629,10 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                                                     lambda __th_6:
                                                         (
                                                             lambda __th_7:
-                                                                xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7)
+                                                                (
+                                                                    lambda __th_8:
+                                                                        xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
+                                                                )(xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7))
                                                         )(xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_6))
                                                 )(xa_obj_x64_collect_ref_lbls(init_ir, __th_5))
                                         )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
@@ -1968,7 +1985,10 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
                             lambda __th_3:
                                 (
                                     lambda __th_4:
-                                        xa_obj_a64_collect_ref_lbls(init_ir, __th_4)
+                                        (
+                                            lambda __th_5:
+                                                xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_5)
+                                        )(xa_obj_a64_collect_ref_lbls(init_ir, __th_4))
                                 )(xa_obj_a64_collect_ref_lbls(cb_ir, __th_3))
                         )(xa_obj_a64_collect_ref_lbls(exp_ir, __th_2))
                 )(xa_obj_a64_collect_ref_lbls(entry_ir, __th_1))
@@ -2213,6 +2233,59 @@ def xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_p
 def xa_obj_prep_lmod(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash):
     return xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash, None)
 
+# Collect `xa-air-par-lower-chunk` results into `(funcs . data)`, propagating the first worker error in LPT bucket order if any.
+# local
+def xa_obj_collect_lower_res(res_vec, i: int, n: int, facc_rev, dacc_rev):
+    if (i >= n):
+        return xa_air_ok(cons(reverse(facc_rev), reverse(dacc_rev)))
+    else:
+        cr = al_vec_ref(res_vec, i)
+        if al_truthy(xa_air_err_p(cr)):
+            return cr
+        else:
+            pl = tail(cr)
+            return xa_obj_collect_lower_res(res_vec, al_wrap((i + 1)), n, xa_rev_prepend(head(pl), facc_rev), xa_rev_prepend(tail(pl), dacc_rev))
+
+# Lower `cmod` to AIR-H using deterministic LPT `pmap-vec` when `>= 64` defs and no FFI callbacks.
+# local
+def xa_obj_lower_cmod_par(cmod, top_fn):
+    if (xa_list_len(xa_cmod_xcmfunord(cmod)) < 64):
+        return xa_air_l_lower_mod_cmod_opts(cmod, top_fn, ["module", True, None])
+    else:
+        cb_map = xa_ffi_collect_callback_map(cmod)
+        has_cb = (al_bool((not (cb_map is None))) and al_bool((al_len(cb_map) > 0)))
+        if al_truthy(has_cb):
+            return xa_air_l_lower_mod_cmod_opts(cmod, top_fn, ["module", True, None])
+        else:
+            tfn = ("xa_main" if (top_fn is None) else (top_fn if (stringp(top_fn) and (al_len(top_fn) > 0)) else (lambda ts: (ts if stringp(ts) else "xa_main"))(xa_air_ident_str(top_fn))))
+            sr = xa_air_l_scan_cmod(cmod, tfn, None)
+            if al_truthy(xa_air_err_p(sr)):
+                return sr
+            else:
+                sigs = nth(0, tail(sr))
+                defs = nth(1, tail(sr))
+                n = xa_list_len(defs)
+                pure_clo = xa_air_l_cmod_pure_clo_p(cmod, True)
+                has_ext = xa_air_l_has_extern_c_sigs_p(sigs)
+                mr = (
+                    xa_air_par_lower_chunk([0, defs, sigs, tfn, pure_clo])
+                    if (n < 64)
+                    else (
+                        lambda chunks:
+                            (
+                                lambda tasks:
+                                    xa_obj_collect_lower_res(pmap_vec(xa_air_par_lower_chunk, tasks), 0, al_len(tasks), None, None)
+                            )(xa_air_mk_lower_tasks(chunks, 0, sigs, tfn, pure_clo, None))
+                    )(xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), xa_air_choose_nchunks(n, None)))
+                )
+                if al_truthy(xa_air_err_p(mr)):
+                    return mr
+                else:
+                    fns0 = head(tail(mr))
+                    fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, has_ext), cmod, tfn, cb_map)
+                    mattrs = (["target-independent", "privileged"] if al_truthy(has_ext) else ["target-independent"])
+                    return xa_air_ok(xa_air_mk_mod("module", tail(tail(mr)), fns, mattrs))
+
 # `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 # !caps: (!io !try !jit)
 def xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash, fp_contract):
@@ -2226,12 +2299,12 @@ def xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, c
     exps = (tail(ffi) if pairp(ffi) else None)
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
-    lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
+    lr = xa_obj_lower_cmod_par(cmod0, top_fn)
     hmod0 = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
     hmod = (xa_obj_no_loop_vec_mod(hmod0) if al_truthy(xa_obj_wasm_no_simd_p(td)) else hmod0)
     mod_data = xa_air_mod_data(hmod)
     data_map = xa_air_build_data_map_loop(mod_data, {})
-    lmod0 = xa_air_opt_compile_hmod_opts(None, hmod, None)
+    lmod0 = xa_air_opt_compile_hmod(None, hmod)
     lmod = (xa_obj_wasm_unspec_print_mod(lmod0) if al_truthy(xa_tgt_wasm_p(td)) else lmod0)
     lfuncs = xa_air_mod_funcs(lmod)
     fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)

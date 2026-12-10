@@ -2,7 +2,7 @@
 
 (module webp_vp8_tables
   (export vp8-dc-q-lookup vp8-ac-q-lookup vp8-default-coeffs-proba vp8-coeff-update-proba
-          vp8-b-mode-probs vp8-zigzag vp8-bands vp8-norm-shift
+          vp8-b-mode-probs vp8-zigzag vp8-bands vp8-bands-33 vp8-norm-shift vp8-norm-shift-256
           vp8-cat3-probs vp8-cat4-probs vp8-cat5-probs vp8-cat6-probs
           vp8-y-mode-probs vp8-uv-mode-probs vp8-b-mode-tree)
 
@@ -162,6 +162,10 @@
   (def vp8-bands () -> u8-vec
     (hex->u8 "0001020306040506060606060606060700"))
 
+  ;; RFC 6386 coefficient index to band*33 mapping (16 entries plus sentinel) for multiply-free prob indexing.
+  (def vp8-bands-33 () -> u8-vec
+    (hex->u8 "00214263c684a5c6c6c6c6c6c6c6c6e700"))
+
   ;; 128-entry single-step Boolean decoder renormalization shift table (index 0..127).
   (def vp8-norm-shift () -> u8-vec
     (hex->u8 (cat
@@ -169,6 +173,18 @@
         "0202020202020202020202020202020202020202020202020202020202020202"
         "0101010101010101010101010101010101010101010101010101010101010101"
         "0101010101010101010101010101010101010101010101010101010101010101")))
+
+  ;; 256-entry branch-free Boolean decoder renormalization shift table (index 0..127 = shift, 128..255 = 0).
+  (def vp8-norm-shift-256 () -> u8-vec
+    (hex->u8 (cat
+        "0007060605050505040404040404040403030303030303030303030303030303"
+        "0202020202020202020202020202020202020202020202020202020202020202"
+        "0101010101010101010101010101010101010101010101010101010101010101"
+        "0101010101010101010101010101010101010101010101010101010101010101"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000")))
 
   ;; RFC 6386 Section 13.2 DCT_CAT3 extra-bit probabilities (3 entries).
   (def vp8-cat3-probs () -> u8-vec

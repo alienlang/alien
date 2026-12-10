@@ -1,9 +1,12 @@
-;;; examples/games/render_showcase_gif.aln -- Rule 14 pure-Alien interactive showcase GIF renderer.
+;;; examples/games/render_showcase_gif_core.aln -- Pure-Alien 2D + 3D HDR-glow showcase GIF renderer.
 ;;;
-;;; Steps Saucer Breaker, Swarm of Gliese, and Titan Defense live through their real pure-Alien
-;;; simulation engines, rasterizes their AGDL v1 binary draw-lists side-by-side onto a 640x400
-;;; RGB canvas, and encodes docs/assets/alien-games-showcase.gif via lib/gif_encode.aln.
-;;; Supports `--check` to verify docs/assets/alien-games-showcase.gif is fresh & <= 1.5 MiB.
+;;; Steps Plasma Rift (Game #6, Flagship 2D) and Hyperion 3D (Game #7, Flagship 3D) live through their
+;;; real pure-Alien simulation engines, rasterizes their AGDL v1 binary draw-lists (including shaded
+;;; 3D/2D triangles op=5, additive HDR glow flags&1, soft-core laser beams, shockwave rings, and world
+;;; theme gradients op=12), and encodes:
+;;;   1. docs/assets/alien-games-showcase.gif          (640x400, 28 frames, side-by-side 2D + 3D)
+;;;   2. docs/assets/alien-games-2d-plasma-rift.gif    (360x440, 24 frames, flagship 2D)
+;;;   3. docs/assets/alien-games-3d-hyperion.gif       (360x440, 24 frames, flagship 3D)
 
 (import sh :as sh)
 (import result :as r)
@@ -11,77 +14,181 @@
 (import image_codec :as ic)
 (import gif_encode :as gife)
 (import game.core :as gcore)
-(import saucer_breaker :as sb)
-(import swarm_gliese :as sg)
-(import titan_defense :as td)
+(import game.agmp_eval :as geval)
+(import game.agmp_compile :as gcomp)
+(import game.agmp_audit :as gaud)
+(import plasma_rift :as pr)
+(import hyperion_3d :as h3)
 
-;; Canvas: 640x400 RGB8 (3 panels of 196x348 -> exact 360:640 portrait aspect ratio!)
-;; Panel x offsets: 14, 222, 430; y offset: 40 (top 40px header bar!)
-
-(def- put-px ((buf !u8-vec) (x i64) (y i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
-  (if (or (fx< x 0) (fx>= x 640) (fx< y 0) (fx>= y 400))
-    buf
-    (let ((idx (fx* (fx+ (fx* y 640) x) 3)))
-      (u8-vec-set (u8-vec-set (u8-vec-set buf idx r0) (fx+ idx 1) g0) (fx+ idx 2) b0))))
-
-(def- fill-row ((buf !u8-vec) (x i64) (x1 i64) (y i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
-  (if (fx>= x x1) buf
-    (fill-row (put-px buf x y r0 g0 b0) (fx+ x 1) x1 y r0 g0 b0)))
-
-(def- fill-rect ((buf !u8-vec) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
-  (let* ((cx0 (if (fx< x0 0) 0 x0)) (cy0 (if (fx< y0 0) 0 y0))
-         (cx1 (if (fx> x1 640) 640 x1)) (cy1 (if (fx> y1 400) 400 y1)))
-    (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
-      buf
-      (fill-rect (fill-row buf cx0 cx1 cy0 r0 g0 b0) cx0 (fx+ cy0 1) cx1 cy1 r0 g0 b0))))
-
-(def- draw-circle-row ((buf !u8-vec) (cx i64) (cy i64) (r2 i64) (ri2 i64) (x i64) (x1 i64) (y i64)
-                       (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
-  (if (fx> x x1) buf
-    (let* ((dx (fx- x cx)) (dy (fx- y cy)) (d2 (fx+ (fx* dx dx) (fx* dy dy)))
-           (in (and (fx<= d2 r2) (fx>= d2 ri2) (fx>= x bx0) (fx< x bx1) (fx>= y by0) (fx< y by1))))
-      (draw-circle-row (if in (put-px buf x y r0 g0 b0) buf)
-                       cx cy r2 ri2 (fx+ x 1) x1 y bx0 by0 bx1 by1 r0 g0 b0))))
-
-(def- draw-circle-loop ((buf !u8-vec) (cx i64) (cy i64) (rad i64) (r2 i64) (ri2 i64) (y i64) (y1 i64)
-                        (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
-  (if (fx> y y1) buf
-    (draw-circle-loop (draw-circle-row buf cx cy r2 ri2 (fx- cx rad) (fx+ cx rad) y bx0 by0 bx1 by1 r0 g0 b0)
-                      cx cy rad r2 ri2 (fx+ y 1) y1 bx0 by0 bx1 by1 r0 g0 b0)))
-
-(def- draw-line-steps ((buf !u8-vec) (x0 f64) (y0 f64) (dx f64) (dy f64) (i i64) (n i64)
-                       (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
-  (if (fx> i n) buf
-    (let* ((t (f64/ (gcore/ag-i64->f64 i) (gcore/ag-i64->f64 n)))
-           (px (f64->int (f64+ x0 (f64* dx t))))
-           (py (f64->int (f64+ y0 (f64* dy t))))
-           (in (and (fx>= px bx0) (fx< px bx1) (fx>= py by0) (fx< py by1)))
-           ((b1 !u8-vec) (if in (put-px (put-px buf px py r0 g0 b0) (fx+ px 1) py r0 g0 b0) buf)))
-      (draw-line-steps b1 x0 y0 dx dy (fx+ i 1) n bx0 by0 bx1 by1 r0 g0 b0))))
+(def- clamp255 ((v i64)) -> i64
+  (if (fx< v 0) 0 (if (fx> v 255) 255 v)))
 
 (def- rgba-r ((c i64)) -> i64 (fxand (fxshr c 24) 255))
 (def- rgba-g ((c i64)) -> i64 (fxand (fxshr c 16) 255))
 (def- rgba-b ((c i64)) -> i64 (fxand (fxshr c 8) 255))
+(def- rgba-a ((c i64)) -> i64 (fxand c 255))
 
-(def- draw-stars ((buf !u8-vec) (bx0 i64) (by0 i64) (bw i64) (bh i64) (seed i64) (scroll f64) (i i64) (n i64)) -> !u8-vec
+(def- put-px ((buf !u8-vec) (cw i64) (ch i64) (x i64) (y i64)
+              (r0 i64) (g0 i64) (b0 i64) (a0 i64) (add bool)) -> !u8-vec
+  (if (or (fx< x 0) (fx>= x cw) (fx< y 0) (fx>= y ch) (fx<= a0 0))
+    buf
+    (let ((idx (fx* (fx+ (fx* y cw) x) 3)))
+      (if add
+        (let* ((br (u8-vec-ref buf idx))
+               (bg (u8-vec-ref buf (fx+ idx 1)))
+               (bb (u8-vec-ref buf (fx+ idx 2)))
+               (nr (clamp255 (fx+ br (fx/ (fx* r0 a0) 255))))
+               (ng (clamp255 (fx+ bg (fx/ (fx* g0 a0) 255))))
+               (nb (clamp255 (fx+ bb (fx/ (fx* b0 a0) 255)))))
+          (u8-vec-set (u8-vec-set (u8-vec-set buf idx nr) (fx+ idx 1) ng) (fx+ idx 2) nb))
+        (if (fx>= a0 250)
+          (u8-vec-set (u8-vec-set (u8-vec-set buf idx r0) (fx+ idx 1) g0) (fx+ idx 2) b0)
+          (let* ((ia (fx- 255 a0))
+                 (nr (clamp255 (fx/ (fx+ (fx* r0 a0) (fx* (u8-vec-ref buf idx) ia)) 255)))
+                 (ng (clamp255 (fx/ (fx+ (fx* g0 a0) (fx* (u8-vec-ref buf (fx+ idx 1)) ia)) 255)))
+                 (nb (clamp255 (fx/ (fx+ (fx* b0 a0) (fx* (u8-vec-ref buf (fx+ idx 2)) ia)) 255))))
+            (u8-vec-set (u8-vec-set (u8-vec-set buf idx nr) (fx+ idx 1) ng) (fx+ idx 2) nb)))))))
+
+(def- fill-row ((buf !u8-vec) (cw i64) (ch i64) (x i64) (x1 i64) (y i64)
+                (r0 i64) (g0 i64) (b0 i64) (a0 i64) (add bool)) -> !u8-vec
+  (if (fx>= x x1) buf
+    (fill-row (put-px buf cw ch x y r0 g0 b0 a0 add) cw ch (fx+ x 1) x1 y r0 g0 b0 a0 add)))
+
+(def- fill-rect ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                 (r0 i64) (g0 i64) (b0 i64) (a0 i64) (add bool)) -> !u8-vec
+  (let* ((cx0 (if (fx< x0 0) 0 x0)) (cy0 (if (fx< y0 0) 0 y0))
+         (cx1 (if (fx> x1 cw) cw x1)) (cy1 (if (fx> y1 ch) ch y1)))
+    (if (or (fx>= cx0 cx1) (fx>= cy0 cy1)) buf
+      (fill-rect (fill-row buf cw ch cx0 cx1 cy0 r0 g0 b0 a0 add) cw ch cx0 (fx+ cy0 1) cx1 cy1 r0 g0 b0 a0 add))))
+
+(def- fill-grad-loop ((buf !u8-vec) (cw i64) (ch i64) (px0 i64) (py0 i64) (pw i64) (ph i64) (y i64)
+                      (rt i64) (gt i64) (bt i64) (rb i64) (gb i64) (bb i64)) -> !u8-vec
+  (if (fx>= y ph) buf
+    (let* ((r0 (fx+ rt (fx/ (fx* (fx- rb rt) y) (if (fx< ph 1) 1 ph))))
+           (g0 (fx+ gt (fx/ (fx* (fx- gb gt) y) (if (fx< ph 1) 1 ph))))
+           (b0 (fx+ bt (fx/ (fx* (fx- bb bt) y) (if (fx< ph 1) 1 ph)))))
+      (fill-grad-loop (fill-row buf cw ch px0 (fx+ px0 pw) (fx+ py0 y) r0 g0 b0 255 nil)
+                      cw ch px0 py0 pw ph (fx+ y 1) rt gt bt rb gb bb))))
+
+;; Soft-glow circle & shockwave ring rasterizer
+(def- draw-circle-row ((buf !u8-vec) (cw i64) (ch i64) (cx i64) (cy i64) (r2 i64) (ri2 i64) (x i64) (x1 i64) (y i64)
+                       (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (r0 i64) (g0 i64) (b0 i64) (a0 i64) (add bool)) -> !u8-vec
+  (if (fx> x x1) buf
+    (let* ((dx (fx- x cx)) (dy (fx- y cy)) (d2 (fx+ (fx* dx dx) (fx* dy dy)))
+           (in (and (fx<= d2 r2) (fx>= d2 ri2) (fx>= x bx0) (fx< x bx1) (fx>= y by0) (fx< y by1))))
+      (if (not in)
+        (draw-circle-row buf cw ch cx cy r2 ri2 (fx+ x 1) x1 y bx0 by0 bx1 by1 r0 g0 b0 a0 add)
+        (let* ((aa (if add
+                     (if (fx> ri2 0)
+                       (let* ((mid (fx/ (fx+ r2 ri2) 2))
+                              (span (let ((s (fx/ (fx- r2 ri2) 2))) (if (fx< s 1) 1 s)))
+                              (dist (let ((dd (fx- d2 mid))) (if (fx< dd 0) (fx- 0 dd) dd)))
+                              (f (fx- 255 (fx/ (fx* dist 255) span))))
+                         (fx/ (fx* a0 (if (fx< f 25) 25 f)) 255))
+                       (let ((f (fx- 255 (fx/ (fx* d2 220) (if (fx< r2 1) 1 r2)))))
+                         (fx/ (fx* a0 (if (fx< f 20) 20 f)) 255)))
+                     a0)))
+          (draw-circle-row (put-px buf cw ch x y r0 g0 b0 aa add)
+                           cw ch cx cy r2 ri2 (fx+ x 1) x1 y bx0 by0 bx1 by1 r0 g0 b0 a0 add))))))
+
+(def- draw-circle-loop ((buf !u8-vec) (cw i64) (ch i64) (cx i64) (cy i64) (rad i64) (r2 i64) (ri2 i64) (y i64) (y1 i64)
+                        (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (r0 i64) (g0 i64) (b0 i64) (a0 i64) (add bool)) -> !u8-vec
+  (if (fx> y y1) buf
+    (draw-circle-loop (draw-circle-row buf cw ch cx cy r2 ri2 (fx- cx rad) (fx+ cx rad) y bx0 by0 bx1 by1 r0 g0 b0 a0 add)
+                      cw ch cx cy rad r2 ri2 (fx+ y 1) y1 bx0 by0 bx1 by1 r0 g0 b0 a0 add)))
+
+;; Thick glowing neon line with hot white center when additive
+(def- draw-line-steps ((buf !u8-vec) (cw i64) (ch i64) (x0 f64) (y0 f64) (dx f64) (dy f64) (i i64) (n i64)
+                       (bx0 i64) (by0 i64) (bx1 i64) (by1 i64)
+                       (r0 i64) (g0 i64) (b0 i64) (a0 i64) (add bool) (thick bool)) -> !u8-vec
+  (if (fx> i n) buf
+    (let* ((t (f64/ (gcore/ag-i64->f64 i) (gcore/ag-i64->f64 (if (fx< n 1) 1 n))))
+           (px (f64->int (f64+ x0 (f64* dx t))))
+           (py (f64->int (f64+ y0 (f64* dy t))))
+           (in (and (fx>= px bx0) (fx< px bx1) (fx>= py by0) (fx< py by1))))
+      (if (not in)
+        (draw-line-steps buf cw ch x0 y0 dx dy (fx+ i 1) n bx0 by0 bx1 by1 r0 g0 b0 a0 add thick)
+        (let* ((ah (fx/ a0 2))
+               ((b1 !u8-vec) (put-px buf cw ch px py (if add (clamp255 (fx+ r0 70)) r0)
+                                     (if add (clamp255 (fx+ g0 70)) g0) (if add (clamp255 (fx+ b0 70)) b0) a0 add))
+               ((b2 !u8-vec) (if thick
+                               (let* (((ba !u8-vec) (if (fx< (fx+ px 1) bx1) (put-px b1 cw ch (fx+ px 1) py r0 g0 b0 ah add) b1))
+                                      ((bb !u8-vec) (if (fx>= (fx- px 1) bx0) (put-px ba cw ch (fx- px 1) py r0 g0 b0 ah add) ba))
+                                      ((bc !u8-vec) (if (fx< (fx+ py 1) by1) (put-px bb cw ch px (fx+ py 1) r0 g0 b0 ah add) bb)))
+                                 (if (fx>= (fx- py 1) by0) (put-px bc cw ch px (fx- py 1) r0 g0 b0 ah add) bc))
+                               b1)))
+          (draw-line-steps b2 cw ch x0 y0 dx dy (fx+ i 1) n bx0 by0 bx1 by1 r0 g0 b0 a0 add thick))))))
+
+;; Filled barycentric triangle rasterizer (op=5) for crisp 3D monoliths, wings, warp gates & 2D crystals
+(def- edge-fn ((ax i64) (ay i64) (bx i64) (by i64) (px i64) (py i64)) -> i64
+  (fx- (fx* (fx- px ax) (fx- by ay)) (fx* (fx- py ay) (fx- bx ax))))
+
+(def- draw-tri-row ((buf !u8-vec) (cw i64) (ch i64) (x i64) (x1 i64) (y i64)
+                    (ax i64) (ay i64) (bx i64) (by i64) (cx i64) (cy i64) (ccw bool)
+                    (r0 i64) (g0 i64) (b0 i64) (a0 i64) (add bool)) -> !u8-vec
+  (if (fx> x x1) buf
+    (let* ((e0 (edge-fn ax ay bx by x y))
+           (e1 (edge-fn bx by cx cy x y))
+           (e2 (edge-fn cx cy ax ay x y))
+           (in (if ccw
+                 (and (fx>= e0 0) (fx>= e1 0) (fx>= e2 0))
+                 (and (fx<= e0 0) (fx<= e1 0) (fx<= e2 0)))))
+      (draw-tri-row (if in (put-px buf cw ch x y r0 g0 b0 a0 add) buf)
+                    cw ch (fx+ x 1) x1 y ax ay bx by cx cy ccw r0 g0 b0 a0 add))))
+
+(def- draw-tri-loop ((buf !u8-vec) (cw i64) (ch i64) (minx i64) (maxx i64) (y i64) (maxy i64)
+                     (ax i64) (ay i64) (bx i64) (by i64) (cx i64) (cy i64) (ccw bool)
+                     (r0 i64) (g0 i64) (b0 i64) (a0 i64) (add bool)) -> !u8-vec
+  (if (fx> y maxy) buf
+    (draw-tri-loop (draw-tri-row buf cw ch minx maxx y ax ay bx by cx cy ccw r0 g0 b0 a0 add)
+                   cw ch minx maxx (fx+ y 1) maxy ax ay bx by cx cy ccw r0 g0 b0 a0 add)))
+
+(def- min3 ((a i64) (b i64) (c i64)) -> i64 (let ((m (if (fx< a b) a b))) (if (fx< m c) m c)))
+(def- max3 ((a i64) (b i64) (c i64)) -> i64 (let ((m (if (fx> a b) a b))) (if (fx> m c) m c)))
+
+(def- draw-tri ((buf !u8-vec) (cw i64) (ch i64)
+                (ax i64) (ay i64) (bx i64) (by i64) (cx i64) (cy i64)
+                (bx0 i64) (by0 i64) (bx1 i64) (by1 i64)
+                (r0 i64) (g0 i64) (b0 i64) (a0 i64) (add bool)) -> !u8-vec
+  (let* ((area (edge-fn ax ay bx by cx cy)))
+    (if (fx= area 0) buf
+      (let* ((minx (let ((m (min3 ax bx cx))) (if (fx< m bx0) bx0 m)))
+             (maxx (let ((m (max3 ax bx cx))) (if (fx>= m bx1) (fx- bx1 1) m)))
+             (miny (let ((m (min3 ay by cy))) (if (fx< m by0) by0 m)))
+             (maxy (let ((m (max3 ay by cy))) (if (fx>= m by1) (fx- by1 1) m))))
+        (if (or (fx> minx maxx) (fx> miny maxy)) buf
+          (draw-tri-loop buf cw ch minx maxx miny maxy ax ay bx by cx cy (fx> area 0) r0 g0 b0 a0 add))))))
+
+(def- draw-stars ((buf !u8-vec) (cw i64) (ch i64) (bx0 i64) (by0 i64) (bw i64) (bh i64)
+                  (seed i64) (scroll f64) (c i64) (i i64) (n i64)) -> !u8-vec
   (if (fx>= i n) buf
     (let* ((h1 (fxand (fx+ (fx* (fx+ i 1) 2654435761) (fx* seed 1013904223)) 2147483647))
            (h2 (fxand (fx+ (fx* (fx+ i 7) 1597334677) (fx* seed 2246822519)) 2147483647))
            (sx (fx+ bx0 (fxmod h1 bw)))
-           (sy (fx+ by0 (fxmod (fx+ h2 (f64->int (f64* scroll 10.0))) bh))))
-      (draw-stars (put-px buf sx sy 165 215 255) bx0 by0 bw bh seed scroll (fx+ i 1) n))))
+           (sy (fx+ by0 (fxmod (fx+ h2 (f64->int (f64* scroll 2.0))) bh)))
+           (r0 (rgba-r c)) (g0 (rgba-g c)) (b0 (rgba-b c)))
+      (draw-stars (put-px buf cw ch sx sy r0 g0 b0 190 t) cw ch bx0 by0 bw bh seed scroll c (fx+ i 1) n))))
 
-;; Rasterize one AGDL v1 binary draw-list into panel rectangle [px0, py0, pw, ph]
-(def- raster-agdl-loop ((buf !u8-vec) (dl str) (off i64) (end i64) (px0 i64) (py0 i64) (pw i64) (ph i64)) -> !u8-vec
+;; Full AGDL v1 software rasterizer (supporting op=1..12 incl. op=5 shaded tris, op=12 gradients & flags&1 additive glow)
+(def- raster-agdl-loop ((buf !u8-vec) (cw i64) (ch i64) (dl str) (off i64) (end i64)
+                        (px0 i64) (py0 i64) (pw i64) (ph i64) (has-grad bool)) -> !u8-vec
   (if (fx>= off end) buf
-    (let* ((op (byte dl off))
+    (let* ((hdr (bytes-u32-at dl off))
+           (op (fxand hdr 255))
+           (add (not (fx= (fxand (fxshr hdr 8) 1) 0)))
            (sx (f64/ (gcore/ag-i64->f64 pw) 360.0))
            (sy (f64/ (gcore/ag-i64->f64 ph) 640.0)))
       (cond
+        ((and (fx= op 12) (fx<= (fx+ off 20) end))
+         (let ((ct (bytes-u32-at dl (fx+ off 4))) (cb (bytes-u32-at dl (fx+ off 8))))
+           (raster-agdl-loop
+             (fill-grad-loop buf cw ch px0 py0 pw ph 0 (rgba-r ct) (rgba-g ct) (rgba-b ct) (rgba-r cb) (rgba-g cb) (rgba-b cb))
+             cw ch dl (fx+ off 20) end px0 py0 pw ph t)))
         ((and (fx= op 1) (fx<= (fx+ off 8) end))
          (let ((c (bytes-u32-at dl (fx+ off 4))))
-           (raster-agdl-loop (fill-rect buf px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c))
-                             dl (fx+ off 8) end px0 py0 pw ph)))
+           (raster-agdl-loop
+             (if has-grad buf (fill-rect buf cw ch px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c) 255 nil))
+             cw ch dl (fx+ off 8) end px0 py0 pw ph has-grad)))
         ((and (fx= op 2) (fx<= (fx+ off 28) end))
          (let* ((x (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 4)) sx))))
                 (y (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 8)) sy))))
@@ -91,184 +198,348 @@
                 (bx0 (if (fx< x px0) px0 x)) (by0 (if (fx< y py0) py0 y))
                 (bx1 (if (fx> (fx+ x w) (fx+ px0 pw)) (fx+ px0 pw) (fx+ x w)))
                 (by1 (if (fx> (fx+ y h) (fx+ py0 ph)) (fx+ py0 ph) (fx+ y h))))
-           (raster-agdl-loop (fill-rect buf bx0 by0 bx1 by1 (rgba-r c) (rgba-g c) (rgba-b c))
-                             dl (fx+ off 28) end px0 py0 pw ph)))
+           (raster-agdl-loop (fill-rect buf cw ch bx0 by0 bx1 by1 (rgba-r c) (rgba-g c) (rgba-b c) (rgba-a c) add)
+                             cw ch dl (fx+ off 28) end px0 py0 pw ph has-grad)))
         ((and (fx= op 3) (fx<= (fx+ off 24) end))
          (let* ((cx (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 4)) sx))))
                 (cy (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 8)) sy))))
-                (rad (let ((rr (f64->int (f64* (bytes-f32-at dl (fx+ off 12)) sx)))) (if (fx< rr 2) 2 rr)))
+                (rad (let ((rr (f64->int (f64* (bytes-f32-at dl (fx+ off 12)) sx)))) (if (fx< rr 2) 2 (if (fx> rr 64) 64 rr))))
                 (c (bytes-u32-at dl (fx+ off 16))))
-           (raster-agdl-loop (draw-circle-loop buf cx cy rad (fx* rad rad) 0 (fx- cy rad) (fx+ cy rad)
-                                               px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c))
-                             dl (fx+ off 24) end px0 py0 pw ph)))
+           (raster-agdl-loop (draw-circle-loop buf cw ch cx cy rad (fx* rad rad) 0 (fx- cy rad) (fx+ cy rad)
+                                               px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c) (rgba-a c) add)
+                             cw ch dl (fx+ off 24) end px0 py0 pw ph has-grad)))
         ((and (fx= op 4) (fx<= (fx+ off 28) end))
          (let* ((x0 (f64+ (gcore/ag-i64->f64 px0) (f64* (bytes-f32-at dl (fx+ off 4)) sx)))
                 (y0 (f64+ (gcore/ag-i64->f64 py0) (f64* (bytes-f32-at dl (fx+ off 8)) sy)))
                 (x1 (f64+ (gcore/ag-i64->f64 px0) (f64* (bytes-f32-at dl (fx+ off 12)) sx)))
                 (y1 (f64+ (gcore/ag-i64->f64 py0) (f64* (bytes-f32-at dl (fx+ off 16)) sy)))
-                (c (bytes-u32-at dl (fx+ off 24))))
-           (raster-agdl-loop (draw-line-steps buf x0 y0 (f64- x1 x0) (f64- y1 y0) 0 28
-                                              px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c))
-                             dl (fx+ off 28) end px0 py0 pw ph)))
-        ((and (fx= op 5) (fx<= (fx+ off 32) end)) (raster-agdl-loop buf dl (fx+ off 32) end px0 py0 pw ph))
+                (lw (bytes-f32-at dl (fx+ off 20)))
+                (c (bytes-u32-at dl (fx+ off 24)))
+                (dx (f64- x1 x0)) (dy (f64- y1 y0))
+                (steps (let ((s (f64->int (f64+ (gcore/ag-f64-abs dx) (gcore/ag-f64-abs dy)))))
+                         (if (fx< s 8) 8 (if (fx> s 160) 160 s)))))
+           (raster-agdl-loop (draw-line-steps buf cw ch x0 y0 dx dy 0 steps
+                                              px0 py0 (fx+ px0 pw) (fx+ py0 ph)
+                                              (rgba-r c) (rgba-g c) (rgba-b c) (rgba-a c) add (f64> lw 1.9))
+                             cw ch dl (fx+ off 28) end px0 py0 pw ph has-grad)))
+        ((and (fx= op 5) (fx<= (fx+ off 32) end))
+         (let* ((x0 (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 4)) sx))))
+                (y0 (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 8)) sy))))
+                (x1 (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 12)) sx))))
+                (y1 (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 16)) sy))))
+                (x2 (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 20)) sx))))
+                (y2 (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 24)) sy))))
+                (c (bytes-u32-at dl (fx+ off 28))))
+           (raster-agdl-loop (draw-tri buf cw ch x0 y0 x1 y1 x2 y2 px0 py0 (fx+ px0 pw) (fx+ py0 ph)
+                                       (rgba-r c) (rgba-g c) (rgba-b c) (rgba-a c) add)
+                             cw ch dl (fx+ off 32) end px0 py0 pw ph has-grad)))
         ((and (fx= op 6) (fx<= (fx+ off 24) end))
-         (let* ((tlen (fxand (fxshr (bytes-u32-at dl off) 16) 65535))
+         (let* ((tlen (fxand (fxshr hdr 16) 65535))
                 (rec (fx+ 24 (fxand (fx+ tlen 3) 1073741820))))
-           (raster-agdl-loop buf dl (fx+ off rec) end px0 py0 pw ph)))
+           (raster-agdl-loop buf cw ch dl (fx+ off rec) end px0 py0 pw ph has-grad)))
         ((and (fx= op 7) (fx<= (fx+ off 20) end))
-         (let ((seed (bytes-u32-at dl (fx+ off 4))) (scr (bytes-f32-at dl (fx+ off 8))))
-           (raster-agdl-loop (draw-stars buf px0 py0 pw ph seed scr 0 36) dl (fx+ off 20) end px0 py0 pw ph)))
+         (let ((seed (bytes-u32-at dl (fx+ off 4))) (scr (bytes-f32-at dl (fx+ off 8))) (c (bytes-u32-at dl (fx+ off 16))))
+           (raster-agdl-loop (draw-stars buf cw ch px0 py0 pw ph seed scr c 0 48)
+                             cw ch dl (fx+ off 20) end px0 py0 pw ph has-grad)))
         ((and (fx= op 8) (fx<= (fx+ off 28) end))
          (let* ((cx (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 4)) sx))))
                 (cy (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 8)) sy))))
                 (ri (f64->int (f64* (bytes-f32-at dl (fx+ off 12)) sx)))
-                (ro (let ((rr (f64->int (f64* (bytes-f32-at dl (fx+ off 16)) sx)))) (if (fx< rr 3) 3 rr)))
+                (ro (let ((rr (f64->int (f64* (bytes-f32-at dl (fx+ off 16)) sx)))) (if (fx< rr 3) 3 (if (fx> rr 76) 76 rr))))
                 (c (bytes-u32-at dl (fx+ off 20))))
-           (raster-agdl-loop (draw-circle-loop buf cx cy ro (fx* ro ro) (fx* ri ri) (fx- cy ro) (fx+ cy ro)
-                                               px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c))
-                             dl (fx+ off 28) end px0 py0 pw ph)))
-        ((and (fx= op 9) (fx<= (fx+ off 36) end))
-         (let* ((cx (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 4)) sx))))
-                (cy (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 8)) sy))))
-                (w (let ((ww (f64->int (f64* (bytes-f32-at dl (fx+ off 12)) sx)))) (if (fx< ww 2) 2 ww)))
-                (h (let ((hh (f64->int (f64* (bytes-f32-at dl (fx+ off 16)) sy)))) (if (fx< hh 2) 2 hh)))
-                (c (bytes-u32-at dl (fx+ off 24)))
-                (x0 (fx- cx (fx/ w 2))) (y0 (fx- cy (fx/ h 2)))
-                (bx0 (if (fx< x0 px0) px0 x0)) (by0 (if (fx< y0 py0) py0 y0))
-                (bx1 (if (fx> (fx+ x0 w) (fx+ px0 pw)) (fx+ px0 pw) (fx+ x0 w)))
-                (by1 (if (fx> (fx+ y0 h) (fx+ py0 ph)) (fx+ py0 ph) (fx+ y0 h))))
-           (raster-agdl-loop (fill-rect buf bx0 by0 bx1 by1 (rgba-r c) (rgba-g c) (rgba-b c))
-                             dl (fx+ off 36) end px0 py0 pw ph)))
-        ((and (fx= op 10) (fx<= (fx+ off 20) end)) (raster-agdl-loop buf dl (fx+ off 20) end px0 py0 pw ph))
-        ((and (fx= op 11) (fx<= (fx+ off 12) end)) (raster-agdl-loop buf dl (fx+ off 12) end px0 py0 pw ph))
-        ((and (fx= op 12) (fx<= (fx+ off 20) end)) (raster-agdl-loop buf dl (fx+ off 20) end px0 py0 pw ph))
+           (raster-agdl-loop (draw-circle-loop buf cw ch cx cy ro (fx* ro ro) (fx* ri ri) (fx- cy ro) (fx+ cy ro)
+                                               px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c) (rgba-a c) t)
+                             cw ch dl (fx+ off 28) end px0 py0 pw ph has-grad)))
+        ((and (fx= op 9) (fx<= (fx+ off 36) end)) (raster-agdl-loop buf cw ch dl (fx+ off 36) end px0 py0 pw ph has-grad))
+        ((and (fx= op 10) (fx<= (fx+ off 20) end)) (raster-agdl-loop buf cw ch dl (fx+ off 20) end px0 py0 pw ph has-grad))
+        ((and (fx= op 11) (fx<= (fx+ off 12) end)) (raster-agdl-loop buf cw ch dl (fx+ off 12) end px0 py0 pw ph has-grad))
         (t buf)))))
 
-(def- draw-border ((buf !u8-vec) (x0 i64) (y0 i64) (w i64) (h i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
-  (let* (((b1 !u8-vec) (fill-rect buf (fx- x0 2) (fx- y0 2) (fx+ (fx+ x0 w) 2) y0 r0 g0 b0))
-         ((b2 !u8-vec) (fill-rect b1 (fx- x0 2) (fx+ y0 h) (fx+ (fx+ x0 w) 2) (fx+ (fx+ y0 h) 2) r0 g0 b0))
-         ((b3 !u8-vec) (fill-rect b2 (fx- x0 2) y0 x0 (fx+ y0 h) r0 g0 b0)))
-    (fill-rect b3 (fx+ x0 w) y0 (fx+ (fx+ x0 w) 2) (fx+ y0 h) r0 g0 b0)))
+(def- draw-border-w ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (w i64) (h i64) (t i64)
+                    (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* (((b1 !u8-vec) (fill-rect buf cw ch (fx- x0 t) (fx- y0 t) (fx+ (fx+ x0 w) t) y0 r0 g0 b0 255 nil))
+         ((b2 !u8-vec) (fill-rect b1 cw ch (fx- x0 t) (fx+ y0 h) (fx+ (fx+ x0 w) t) (fx+ (fx+ y0 h) t) r0 g0 b0 255 nil))
+         ((b3 !u8-vec) (fill-rect b2 cw ch (fx- x0 t) y0 x0 (fx+ y0 h) r0 g0 b0 255 nil)))
+    (fill-rect b3 cw ch (fx+ x0 w) y0 (fx+ (fx+ x0 w) t) (fx+ y0 h) r0 g0 b0 255 nil)))
 
-;; Tiny 3x5 bitmap glyphs for crisp panel headers ("SAUCER BREAKER", "SWARM OF GLIESE", "TITAN DEFENSE")
-(def- glyph-bits ((ch i64)) -> i64
-  (cond
-    ((fx= ch 65) 11245) ((fx= ch 66) 27566) ((fx= ch 67) 14627) ((fx= ch 68) 27502)
-    ((fx= ch 69) 31143) ((fx= ch 70) 31140) ((fx= ch 71) 14699) ((fx= ch 72) 23533)
-    ((fx= ch 73) 29847) ((fx= ch 75) 23277) ((fx= ch 76) 18727) ((fx= ch 77) 24429)
-    ((fx= ch 78) 24557) ((fx= ch 79) 11114) ((fx= ch 80) 27556) ((fx= ch 82) 27565)
-    ((fx= ch 83) 14478) ((fx= ch 84) 29842) ((fx= ch 85) 23407) ((fx= ch 86) 23402) ((fx= ch 87) 23549)
-    ((fx= ch 48) 11114) ((fx= ch 49) 11415) ((fx= ch 50) 29671) ((fx= ch 51) 29647)
-    ((fx= ch 52) 23497) ((fx= ch 53) 31183) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
-    ((fx= ch 56) 11119) ((fx= ch 57) 31689) (t 0)))
+(def- draw-border ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (w i64) (h i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (draw-border-w buf cw ch x0 y0 w h 2 r0 g0 b0))
 
-(def- draw-glyph-px ((buf !u8-vec) (bits i64) (x i64) (y i64) (sc i64) (i i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+;; Crisp 3x5 bitmap glyphs for headers & live .aln reload code overlays (auto-uppercases a..z)
+(def- glyph-bits ((ch0 i64)) -> i64
+  (let ((ch (if (and (fx>= ch0 97) (fx<= ch0 122)) (fx- ch0 32) ch0)))
+    (cond
+      ((fx= ch 65) 11245) ((fx= ch 66) 27566) ((fx= ch 67) 14627) ((fx= ch 68) 27502)
+      ((fx= ch 69) 31143) ((fx= ch 70) 31140) ((fx= ch 71) 14699) ((fx= ch 72) 23533)
+      ((fx= ch 73) 29847) ((fx= ch 74) 4714)  ((fx= ch 75) 23277) ((fx= ch 76) 18727)
+      ((fx= ch 77) 24365) ((fx= ch 78) 27437) ((fx= ch 79) 11114) ((fx= ch 80) 27556)
+      ((fx= ch 81) 11131) ((fx= ch 82) 27565) ((fx= ch 83) 14478) ((fx= ch 84) 29842)
+      ((fx= ch 85) 23407) ((fx= ch 86) 23402) ((fx= ch 87) 23549) ((fx= ch 88) 23213)
+      ((fx= ch 89) 23186) ((fx= ch 90) 29351)
+      ((fx= ch 45) 448)   ((fx= ch 43) 1488)  ((fx= ch 40) 10530) ((fx= ch 41) 8778)
+      ((fx= ch 46) 2)     ((fx= ch 58) 1040)  ((fx= ch 62) 17492) ((fx= ch 47) 4772)
+      ((fx= ch 33) 9346)
+      ((fx= ch 48) 11114) ((fx= ch 49) 11415) ((fx= ch 50) 29671) ((fx= ch 51) 29647)
+      ((fx= ch 52) 23497) ((fx= ch 53) 31183) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
+      ((fx= ch 56) 11119) ((fx= ch 57) 31689) (t 0))))
+
+(def- draw-glyph-px ((buf !u8-vec) (cw i64) (ch i64) (bits i64) (x i64) (y i64) (sc i64) (i i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
   (if (fx>= i 15) buf
     (let* ((bit (fxand (fxshr bits (fx- 14 i)) 1))
            (gx (fx+ x (fx* (fxmod i 3) sc)))
            (gy (fx+ y (fx* (fx/ i 3) sc)))
-           ((b1 !u8-vec) (if (fx= bit 1) (fill-rect buf gx gy (fx+ gx sc) (fx+ gy sc) r0 g0 b0) buf)))
-      (draw-glyph-px b1 bits x y sc (fx+ i 1) r0 g0 b0))))
+           ((b1 !u8-vec) (if (fx= bit 1) (fill-rect buf cw ch gx gy (fx+ gx sc) (fx+ gy sc) r0 g0 b0 255 nil) buf)))
+      (draw-glyph-px b1 cw ch bits x y sc (fx+ i 1) r0 g0 b0))))
 
-(def- draw-text ((buf !u8-vec) (s str) (i i64) (x i64) (y i64) (sc i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+(def- draw-text ((buf !u8-vec) (cw i64) (ch i64) (s str) (i i64) (x i64) (y i64) (sc i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
   (if (fx>= i (len s)) buf
     (let ((bits (glyph-bits (byte s i))))
-      (draw-text (if (fx> bits 0) (draw-glyph-px buf bits x y sc 0 r0 g0 b0) buf)
-                 s (fx+ i 1) (fx+ x (fx* 4 sc)) y sc r0 g0 b0))))
+      (draw-text (if (fx> bits 0) (draw-glyph-px buf cw ch bits x y sc 0 r0 g0 b0) buf)
+                 cw ch s (fx+ i 1) (fx+ x (fx* 4 sc)) y sc r0 g0 b0))))
 
-(def- mk-agin ((kd i64) (kp i64) (px f64) (py f64) (tdn bool)) -> str
-  (let* (((s0 !strbuf) (strbuf-new 80))
+;; Extract default parameter vector from a 1,544-byte AGPC1 param contract
+(def- contract-defaults-loop ((c str) (v f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i 64) v
+    (let ((dv (bytes-f64-at c (fx+ 24 (fx* i 24)))))
+      (contract-defaults-loop c (f64-vec-set v i dv) (fx+ i 1)))))
+
+(def- contract-defaults ((c str)) -> f64-vec
+  (contract-defaults-loop c (f64-vec-make 64 0.0) 0))
+
+;; Real AGMP v1 live-reload pipeline: compile -> independent Wasm 1.0 audit -> eval to AGOV v1
+(def- compile-audit-eval-agmp ((src str) (contract str) (gen i64)) -> str
+  (match (gcomp/agmp-compile-source src)
+    ((r/Err e) (error (cat "agmp compile failed: " (str e))))
+    ((r/Ok wasm)
+     (if (not (fx= (gaud/agmp-audit-wasm wasm) 0))
+       (error "agmp independent audit rejected live-reload wasm")
+       (match (geval/agmp-eval-source src (f64-vec-make 64 0.0) (contract-defaults contract) gen)
+         ((r/Err e2) (error (cat "agmp eval failed: " (str e2))))
+         ((r/Ok agov) agov))))))
+
+(def- mk-agin ((kd i64) (kp i64) (px f64) (py f64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 64))
          ((s1 !strbuf) (strbuf-push-u32! s0 1313425217))
          ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s1 1) 0))
          ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 kd) kp))
          ((s4 !strbuf) (strbuf-push-f32! (strbuf-push-f32! s3 px) py))
-         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 (if tdn 1 0)) 360) 640))
-         ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 65536) (if tdn 1 0)))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 0) 360) 640))
+         ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 65536) 0))
          ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s6 0) 0) 0) 0) 0)))
-    (if (not tdn)
-      (strbuf-to-str s7)
-      (strbuf-to-str (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! s7 1) 1) 0) px) py)))))
+    (strbuf-to-str s7)))
 
-(def- step-sb-n ((st sb/SbState) (n i64) (tick i64)) -> sb/SbState
+(def- step-pr-n ((st pr/PlasmaState) (n i64) (tick i64) (agov str)) -> pr/PlasmaState
   (if (fx<= n 0) st
-    (let* ((px (f64+ 180.0 (f64* 110.0 (gcore/ag-sin (f64* (gcore/ag-i64->f64 tick) 0.09)))))
-           (in (mk-agin 0 (if (fx= tick 1) 16 0) px 560.0 t)))
-      (step-sb-n (cdr (sb/sb-step st in "" 16667)) (fx- n 1) (fx+ tick 1)))))
+    (let* ((in (mk-agin (if (fx= (fxmod tick 70) 15) 16 0) 0 180.0 480.0))
+           (res (pr/pr-step st in agov 16667)))
+      (if (fx< (car res) 0) (error "pr-step rejected agov")
+        (step-pr-n (cdr res) (fx- n 1) (fx+ tick 1) agov)))))
 
-(def- step-sg-n ((st sg/SgState) (n i64) (tick i64)) -> sg/SgState
+(def- step-h3-n ((st h3/HyperionState) (n i64) (tick i64) (agov str)) -> h3/HyperionState
   (if (fx<= n 0) st
-    (let* ((kd (if (fx< (fxmod tick 40) 20) 2 1))
-           (in (mk-agin kd 0 180.0 320.0 nil)))
-      (step-sg-n (cdr (sg/sg-step st in "" 16667)) (fx- n 1) (fx+ tick 1)))))
+    (let* ((in (mk-agin 0 0 180.0 420.0))
+           (res (h3/h3-step st in agov 16667)))
+      (if (fx< (car res) 0) (error "h3-step rejected agov")
+        (step-h3-n (cdr res) (fx- n 1) (fx+ tick 1) agov)))))
 
-(def- step-td-n ((st td/TdState) (n i64) (tick i64)) -> td/TdState
-  (if (fx<= n 0) st
-    (let ((in (if (fx= tick 2) (mk-agin 0 0 144.0 258.0 t) (mk-agin 0 0 180.0 320.0 nil))))
-      (step-td-n (cdr (td/td-step st in "" 16667)) (fx- n 1) (fx+ tick 1)))))
+;; Overlay a live code-reload drawer + flash pulse directly over a viewport rectangle
+;; phase: 0=baseline(GEN 0), 1=editing .aln, 2=COMMIT FLASH(RELOAD!), 3=applied badge, 4=GEN 1 LIVE
+(def- draw-reload-overlay ((buf !u8-vec) (cw i64) (ch i64) (px0 i64) (py0 i64) (pw i64) (ph i64)
+                           (phase i64) (line1 str) (line2 str) (solo bool)) -> !u8-vec
+  (let* ((sc (if solo 2 1))
+         (pill-w (if (fx= phase 2) 60 56))
+         (pill-x (fx- (fx+ px0 pw) (fx+ pill-w 6)))
+         (pill-y (fx+ py0 4))
+         ;; Top-right status pill
+         ((b1 !u8-vec)
+           (cond
+             ((fx= phase 0)
+              (let* (((p0 !u8-vec) (fill-rect buf cw ch pill-x pill-y (fx+ pill-x pill-w) (fx+ pill-y 15) 14 24 44 235 nil))
+                     ((p1 !u8-vec) (draw-border-w p0 cw ch pill-x pill-y pill-w 15 1 71 85 105)))
+                (draw-text p1 cw ch "GEN 0 BASE" 0 (fx+ pill-x 8) (fx+ pill-y 5) 1 148 163 184)))
+             ((fx= phase 1)
+              (let* (((p0 !u8-vec) (fill-rect buf cw ch pill-x pill-y (fx+ pill-x pill-w) (fx+ pill-y 15) 45 28 8 242 nil))
+                     ((p1 !u8-vec) (draw-border-w p0 cw ch pill-x pill-y pill-w 15 1 251 191 36)))
+                (draw-text p1 cw ch "EDIT .ALN" 0 (fx+ pill-x 10) (fx+ pill-y 5) 1 253 224 71)))
+             ((fx= phase 2)
+              (let* (((p0 !u8-vec) (fill-rect buf cw ch pill-x pill-y (fx+ pill-x pill-w) (fx+ pill-y 15) 16 185 129 255 nil))
+                     ((p1 !u8-vec) (draw-border-w p0 cw ch pill-x pill-y pill-w 15 1 236 253 245)))
+                (draw-text p1 cw ch "RELOAD 2.1MS" 0 (fx+ pill-x 6) (fx+ pill-y 5) 1 6 20 18)))
+             (t
+              (let* (((p0 !u8-vec) (fill-rect buf cw ch pill-x pill-y (fx+ pill-x pill-w) (fx+ pill-y 15) 6 78 59 242 nil))
+                     ((p1 !u8-vec) (draw-border-w p0 cw ch pill-x pill-y pill-w 15 1 52 211 153)))
+                (draw-text p1 cw ch "GEN 1 LIVE!" 0 (fx+ pill-x 6) (fx+ pill-y 5) 1 110 231 183)))))
+         ;; Commit flash additive wash + thick neon emerald border on phase 2
+         ((b2 !u8-vec)
+           (if (fx= phase 2)
+             (let* (((f0 !u8-vec) (fill-rect b1 cw ch px0 py0 (fx+ px0 pw) (fx+ py0 ph) 34 211 153 56 t))
+                    ((f1 !u8-vec) (draw-border-w f0 cw ch px0 py0 pw ph 4 110 231 183)))
+               f1)
+             (if (fx>= phase 3)
+               (draw-border-w b1 cw ch px0 py0 pw ph 2 52 211 153)
+               b1)))
+         ;; Bottom dark-glass Live Code Drawer during phases 1, 2, 3
+         (dh (if solo 86 68))
+         (dy (fx- (fx+ py0 ph) (fx+ dh 6)))
+         (dx (fx+ px0 6))
+         (dw (fx- pw 12)))
+    (if (or (fx= phase 1) (fx= phase 2) (fx= phase 3))
+      (let* (((d0 !u8-vec) (fill-rect b2 cw ch dx dy (fx+ dx dw) (fx+ dy dh) 7 13 28 236 nil))
+             (ar (if (fx= phase 1) 251 52))
+             (ag (if (fx= phase 1) 191 211))
+             (ab (if (fx= phase 1) 36 153))
+             ((d1 !u8-vec) (fill-rect d0 cw ch dx dy (fx+ dx dw) (fx+ dy 3) ar ag ab 255 nil))
+             ((d2 !u8-vec) (draw-border-w d1 cw ch dx dy dw dh 1 ar ag ab))
+             (hdr (cond
+                    ((fx= phase 1) "> LIVE EDIT AGMP .ALN")
+                    ((fx= phase 2) "> HOT RELOAD! 2.1MS - 0 RESET")
+                    (t "> GEN 1 ACTIVE - 0 STATE LOST")))
+             ((d3 !u8-vec) (draw-text d2 cw ch hdr 0 (fx+ dx 8) (fx+ dy 8) (if solo 2 1) ar ag ab))
+             (y1 (fx+ dy (if solo 28 22)))
+             (y2 (fx+ dy (if solo 48 37)))
+             (y3 (fx+ dy (if solo 68 52)))
+             ((d4 !u8-vec) (draw-text d3 cw ch line1 0 (fx+ dx 8) y1 sc 125 211 252))
+             ((d5 !u8-vec) (draw-text d4 cw ch line2 0 (fx+ dx 8) y2 sc 167 243 208)))
+        (if (fx= phase 2)
+          (draw-text d5 cw ch "WASM 1.0 AUDITED + SWAPPED" 0 (fx+ dx 8) y3 1 253 224 71)
+          (draw-text d5 cw ch (if (fx= phase 1) "COMPILING IN BROWSER..." "LIVE OVERDRIVE RUNNING") 0 (fx+ dx 8) y3 1 148 163 184)))
+      b2)))
 
-(def- render-frame ((s1 sb/SbState) (s2 sg/SgState) (s3 td/TdState) (fidx i64)) -> img/Image
-  (let* (((b0 !u8-vec) (fill-rect (u8-vec-make 768000 0) 0 0 640 400 7 12 24))
-         ;; Top header bar
-         ((b1 !u8-vec) (fill-rect b0 0 0 640 34 11 20 40))
-         ((b2 !u8-vec) (fill-rect b1 0 33 640 35 0 240 255))
-         ((b3 !u8-vec) (draw-text b2 "ALIENGAMES  LIVE WASM32 ARCADE" 0 16 11 2 0 240 255))
-         ;; Rasterize real AGDL v1 output of all 3 live games!
-         (dl1 (sb/sb-render s1))
-         (dl2 (sg/sg-render s2))
-         (dl3 (td/td-render s3))
-         ((b4 !u8-vec) (raster-agdl-loop b3 dl1 40 (len dl1) 14 44 196 344))
-         ((b5 !u8-vec) (raster-agdl-loop b4 dl2 40 (len dl2) 222 44 196 344))
-         ((b6 !u8-vec) (raster-agdl-loop b5 dl3 40 (len dl3) 430 44 196 344))
-         ;; Neon panel borders + titles
-         ((b7 !u8-vec) (draw-border b6 14 44 196 344 0 240 255))
-         ((b8 !u8-vec) (draw-border b7 222 44 196 344 57 255 136))
-         ((b9 !u8-vec) (draw-border b8 430 44 196 344 251 191 36))
-         ((b10 !u8-vec) (fill-rect b9 14 44 210 62 7 14 30))
-         ((b11 !u8-vec) (fill-rect b10 222 44 418 62 7 14 30))
-         ((b12 !u8-vec) (fill-rect b11 430 44 626 62 7 14 30))
-         ((b13 !u8-vec) (draw-text b12 "SAUCER BREAKER" 0 24 48 2 0 240 255))
-         ((b14 !u8-vec) (draw-text b13 "SWARM OF GLIESE" 0 230 48 2 57 255 136))
-         ((b15 !u8-vec) (draw-text b14 "TITAN DEFENSE" 0 448 48 2 251 191 36)))
-    (match (img/image-make 640 400 3 8 b15)
+(def- phase-for-frame ((i i64)) -> i64
+  (cond
+    ((fx< i 10) 0)
+    ((fx< i 14) 1)
+    ((fx< i 16) 2)
+    ((fx< i 19) 3)
+    (t 4)))
+
+(def- delay-for-frame ((i i64)) -> i64
+  (cond
+    ((and (fx>= i 10) (fx< i 14)) 14)
+    ((and (fx>= i 14) (fx< i 16)) 16)
+    ((and (fx>= i 16) (fx< i 19)) 11)
+    (t 8)))
+
+;; Render side-by-side 640x400 flagship frame: Left = Plasma Rift 2D, Right = Hyperion 3D
+(def- render-dual-frame ((s2d pr/PlasmaState) (s3d h3/HyperionState) (phase i64)) -> img/Image
+  (let* (((b0 !u8-vec) (fill-rect (u8-vec-make 768000 0) 640 400 0 0 640 400 6 10 22 255 nil))
+         ((b1 !u8-vec) (fill-rect b0 640 400 0 0 640 34 10 18 38 255 nil))
+         ((b2 !u8-vec) (fill-rect b1 640 400 0 33 640 35 (if (fx= phase 2) 110 34) (if (fx= phase 2) 255 211) (if (fx= phase 2) 190 238) 255 nil))
+         (top-title (cond
+                      ((fx= phase 0) "ALIENGAMES  2D + 3D WASM32  GEN 0")
+                      ((fx= phase 1) "ALIENGAMES  LIVE .ALN CODE EDIT...")
+                      ((fx= phase 2) "HOT RELOAD! GEN 1  2.1MS  0 RESET")
+                      (t "ALIENGAMES  GEN 1 LIVE OVERDRIVE!")))
+         (tr (if (fx= phase 1) 253 (if (fx= phase 2) 110 52)))
+         (tg (if (fx= phase 1) 224 (if (fx= phase 2) 255 211)))
+         (tb (if (fx= phase 1) 71  (if (fx= phase 2) 190 153)))
+         ((b3 !u8-vec) (draw-text b2 640 400 top-title 0 18 11 2 tr tg tb))
+         (dl2 (pr/pr-render s2d))
+         (dl3 (h3/h3-render s3d))
+         ((b4 !u8-vec) (raster-agdl-loop b3 640 400 dl2 40 (len dl2) 14 44 298 344 nil))
+         ((b5 !u8-vec) (raster-agdl-loop b4 640 400 dl3 40 (len dl3) 328 44 298 344 nil))
+         ((b6 !u8-vec) (draw-border b5 640 400 14 44 298 344 52 211 153))
+         ((b7 !u8-vec) (draw-border b6 640 400 328 44 298 344 56 189 248))
+         ((b8 !u8-vec) (fill-rect b7 640 400 14 44 312 64 6 12 26 215 nil))
+         ((b9 !u8-vec) (fill-rect b8 640 400 328 44 626 64 6 12 26 215 nil))
+         ((b10 !u8-vec) (draw-text b9 640 400 "PLASMA RIFT 2D" 0 22 49 2 52 211 153))
+         ((b11 !u8-vec) (draw-text b10 640 400 "HYPERION 3D" 0 336 49 2 56 189 248))
+         ((b12 !u8-vec) (draw-reload-overlay b11 640 400 14 44 298 344 phase
+                          "(SET-PARAM 2 5.0) (SET-PARAM 1 2.0)"
+                          "(SET-PARAM 8 3.4) (SET-PARAM 13 6.5)" nil))
+         ((b13 !u8-vec) (draw-reload-overlay b12 640 400 328 44 298 344 phase
+                          "(SET-PARAM 0 40.0) (SET-PARAM 2 155)"
+                          "(SET-PARAM 5 2.5) (SET-PARAM 13 3.2)" nil)))
+    (match (img/image-make 640 400 3 8 b13)
       ((r/Ok im) im)
       ((r/Err _) (error "image-make failed")))))
 
-(def- build-frames ((s1 sb/SbState) (s2 sg/SgState) (s3 td/TdState) (i i64) (n i64) (tick i64)
-                    (acc-im (list img/Image)) (acc-d (list i64))) -> (pair (list img/Image) (list i64))
-  (if (fx>= i n)
-    (cons (reverse acc-im) (reverse acc-d))
-    (let* ((ns1 (step-sb-n s1 6 tick))
-           (ns2 (step-sg-n s2 6 tick))
-           (ns3 (step-td-n s3 6 tick))
-           (im (render-frame ns1 ns2 ns3 i)))
-      (build-frames ns1 ns2 ns3 (fx+ i 1) n (fx+ tick 6) (cons im acc-im) (cons 10 acc-d)))))
+;; Render dedicated 360x440 single-game frame with live reload overlay
+(def- render-solo-frame ((dl str) (title str) (r0 i64) (g0 i64) (b0 i64)
+                         (phase i64) (line1 str) (line2 str)) -> img/Image
+  (let* (((bf0 !u8-vec) (fill-rect (u8-vec-make 475200 0) 360 440 0 0 360 440 6 10 22 255 nil))
+         ((bf1 !u8-vec) (fill-rect bf0 360 440 0 0 360 32 10 18 38 255 nil))
+         ((bf2 !u8-vec) (fill-rect bf1 360 440 0 31 360 33 (if (fx= phase 2) 110 r0) (if (fx= phase 2) 255 g0) (if (fx= phase 2) 190 b0) 255 nil))
+         ((bf3 !u8-vec) (draw-text bf2 360 440 (if (fx= phase 2) "HOT RELOAD GEN 1 - 2.1MS" title) 0 14 10 2
+                          (if (fx= phase 2) 110 r0) (if (fx= phase 2) 255 g0) (if (fx= phase 2) 190 b0)))
+         ((bf4 !u8-vec) (raster-agdl-loop bf3 360 440 dl 40 (len dl) 10 40 340 390 nil))
+         ((bf5 !u8-vec) (draw-border bf4 360 440 10 40 340 390 r0 g0 b0))
+         ((bf6 !u8-vec) (draw-reload-overlay bf5 360 440 10 40 340 390 phase line1 line2 t)))
+    (match (img/image-make 360 440 3 8 bf6)
+      ((r/Ok im) im)
+      ((r/Err _) (error "image-make solo failed")))))
 
-(def- has-flag? ((args (list str)) (f str)) -> bool
-  (cond ((null args) nil)
-        ((equal (car args) f) t)
-        (t (has-flag? (cdr args) f))))
+(def- build-dual ((s2 pr/PlasmaState) (s3 h3/HyperionState) (ov2 str) (ov3 str)
+                  (i i64) (n i64) (tick i64)
+                  (acc-im (list img/Image)) (acc-d (list i64))) -> (pair (list img/Image) (list i64))
+  (if (fx>= i n) (cons (reverse acc-im) (reverse acc-d))
+    (let* ((ph (phase-for-frame i))
+           (use-ov (fx>= ph 2))
+           (t2-prev (pr/pr-state-tick s2))
+           (t3-prev (h3/h3-state-tick s3))
+           (ns2 (step-pr-n s2 4 tick (if use-ov ov2 "")))
+           (ns3 (step-h3-n s3 4 tick (if use-ov ov3 "")))
+           (_ (if (or (fx<= (pr/pr-state-tick ns2) t2-prev) (fx<= (h3/h3-state-tick ns3) t3-prev))
+                (error "tick continuity violated across live reload") 0))
+           (_ (if use-ov
+                (let ((g2 (bytes-u32-at (pr/pr-render ns2) 36))
+                      (g3 (bytes-u32-at (h3/h3-render ns3) 36)))
+                  (if (or (not (fx= g2 1)) (not (fx= g3 1)))
+                    (error "active_mutator_gen did not transition to 1") 0))
+                0))
+           (im (render-dual-frame ns2 ns3 ph)))
+      (build-dual ns2 ns3 ov2 ov3 (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons (delay-for-frame i) acc-d)))))
 
-(def- run-gif ((chk bool)) -> i64 (!io !fs !fs-ro)
-  (let* ((out-path "docs/assets/alien-games-showcase.gif")
-         (s1 (step-sb-n (sb/sb-init 7 360 640) 20 0))
-         (s2 (step-sg-n (sg/sg-init 11 360 640) 30 0))
-         (s3 (step-td-n (td/td-init 42 360 640) 40 0))
-         (fd (build-frames s1 s2 s3 0 24 40 nil nil)))
-    (match (gife/encode (car fd) (cdr fd) 0 nil (ic/codec-default-limits))
-      ((r/Err e) (progn (print (cat "[FAIL] render_showcase_gif: " e)) 1))
-      ((r/Ok bytes)
-        (cond
-          ((fx> (len bytes) 1572864)
-           (progn (print (cat "[FAIL] render_showcase_gif: exceeds 1.5 MiB cap (" (str (len bytes)) " B)")) 1))
-          (chk
-           (if (and (sh/file-p out-path) (gcore/ag-bytes-eq? (read-file out-path) bytes))
-             (progn (print (cat "[PASS] render_showcase_gif --check: fresh (" (str (len bytes)) " B, 24 frames, 640x400)")) 0)
-             (progn (print "[FAIL] render_showcase_gif --check: stale or missing GIF") 1)))
-          (t
-           (progn
-             (write-file out-path bytes)
-             (print (cat "[PASS] render_showcase_gif: wrote " out-path " (" (str (len bytes)) " B, 24 frames, 640x400)"))
-             0)))))))
+(def- build-solo-2d ((s2 pr/PlasmaState) (ov2 str) (i i64) (n i64) (tick i64)
+                     (acc-im (list img/Image)) (acc-d (list i64))) -> (pair (list img/Image) (list i64))
+  (if (fx>= i n) (cons (reverse acc-im) (reverse acc-d))
+    (let* ((ph (phase-for-frame i))
+           (ns2 (step-pr-n s2 4 tick (if (fx>= ph 2) ov2 "")))
+           (im (render-solo-frame (pr/pr-render ns2) "PLASMA RIFT 2D  WASM32" 52 211 153 ph
+                 "(SET-PARAM 2 5.0) 5-BEAM"
+                 "(SET-PARAM 1 2.0) RAPID")))
+      (build-solo-2d ns2 ov2 (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons (delay-for-frame i) acc-d)))))
 
-(def main-gen () -> i64 (!io !fs !fs-ro) (run-gif nil))
-(def main-check () -> i64 (!io !fs !fs-ro) (run-gif t))
+(def- build-solo-3d ((s3 h3/HyperionState) (ov3 str) (i i64) (n i64) (tick i64)
+                     (acc-im (list img/Image)) (acc-d (list i64))) -> (pair (list img/Image) (list i64))
+  (if (fx>= i n) (cons (reverse acc-im) (reverse acc-d))
+    (let* ((ph (phase-for-frame i))
+           (ns3 (step-h3-n s3 4 tick (if (fx>= ph 2) ov3 "")))
+           (im (render-solo-frame (h3/h3-render ns3) "HYPERION 3D  WASM32" 56 189 248 ph
+                 "(SET-PARAM 0 40) 2.2X WARP"
+                 "(SET-PARAM 2 155) WIDE FOV")))
+      (build-solo-3d ns3 ov3 (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons (delay-for-frame i) acc-d)))))
+
+(def- emit-or-check ((out-path str) (fd (pair (list img/Image) (list i64))) (label str) (chk bool)) -> i64 (!io !fs !fs-ro)
+  (match (gife/encode (car fd) (cdr fd) 0 nil (ic/codec-default-limits))
+    ((r/Err e) (progn (print (cat "[FAIL] " label ": " e "\n")) 1))
+    ((r/Ok bytes)
+      (cond
+        ((fx> (len bytes) 1572864)
+         (progn (print (cat "[FAIL] " label ": exceeds 1.5 MiB cap (" (str (len bytes)) " B)\n")) 1))
+        (chk
+         (if (and (sh/file-p out-path) (gcore/ag-bytes-eq? (read-file out-path) bytes))
+           (progn (print (cat "[PASS] " label " --check: fresh (" (str (len bytes)) " B)\n")) 0)
+           (progn (print (cat "[FAIL] " label " --check: stale or missing " out-path "\n")) 1)))
+        (t
+         (progn
+           (write-file out-path bytes)
+           (print (cat "[PASS] " label ": wrote " out-path " (" (str (len bytes)) " B)\n"))
+           0))))))
+
+(def- run-all ((chk bool)) -> i64 (!io !fs !fs-ro)
+  (let* ((ov2 (compile-audit-eval-agmp
+                "(mutate (set-param 1 2.0) (set-param 2 5.0) (set-param 6 2.4) (set-param 8 3.4) (set-param 13 6.5))"
+                (pr/pr-param-contract) 1))
+         (ov3 (compile-audit-eval-agmp
+                "(mutate (set-param 0 40.0) (set-param 1 0.68) (set-param 2 155.0) (set-param 5 2.5) (set-param 13 3.2))"
+                (h3/h3-param-contract) 1))
+         (s2 (step-pr-n (pr/pr-init 20261210 360 640) 24 0 ""))
+         (s3 (step-h3-n (h3/h3-init 20263000 360 640) 20 0 ""))
+         (rc0 (emit-or-check "docs/assets/alien-games-showcase.gif" (build-dual s2 s3 ov2 ov3 0 32 24 nil nil) "showcase-dual" chk))
+         (rc1 (emit-or-check "docs/assets/alien-games-2d-plasma-rift.gif" (build-solo-2d s2 ov2 0 30 24 nil nil) "showcase-2d" chk))
+         (rc2 (emit-or-check "docs/assets/alien-games-3d-hyperion.gif" (build-solo-3d s3 ov3 0 30 20 nil nil) "showcase-3d" chk)))
+    (if (and (fx= rc0 0) (fx= rc1 0) (fx= rc2 0)) 0 1)))
+
+(def main-gen () -> i64 (!io !fs !fs-ro) (run-all nil))
+(def main-check () -> i64 (!io !fs !fs-ro) (run-all t))

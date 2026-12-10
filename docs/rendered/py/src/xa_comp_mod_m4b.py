@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 216 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 217 fns, 0 structs | 21 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1648,15 +1648,15 @@ def xa_air_m4b_inline_blocks(blocks, i, n, caller, candidates, ctx):
             )
         ])
 
-# Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
-# exported definitions.
-def xa_air_m4b_inline_air_fns(fns, candidates, thin, acc):
-    if (fns is None):
-        return reverse(acc)
+# Rewrite one caller with a small per-function expansion budget (`thin` names thin callees) and jump merging,
+# skipping callers with zero matching `call` sites before allocating block-name maps.
+def xa_air_m4b_inline_air_one(fn, candidates, thin):
+    blocks = xa_air_fn_blocks(fn)
+    nb = al_len(blocks)
+    if ((nb <= 0) or
+        (not al_truthy(xa_air_opt_h_inline_has_site_p(blocks, 0, nb, candidates, xa_air_fn_name(fn))))):
+        return fn
     else:
-        fn = head(fns)
-        blocks = xa_air_fn_blocks(fn)
-        nb = al_len(blocks)
         nf = xa_air_m4b_inline_blocks(blocks, 0, nb, fn, candidates, [
             xa_air_fn_valtbl(fn),
             0,
@@ -1666,9 +1666,20 @@ def xa_air_m4b_inline_air_fns(fns, candidates, thin, acc):
             0,
             thin,
             0,
-            (xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(blocks, 0)), "cold") if (nb > 0) else None)
+            xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(blocks, 0)), "cold")
         ])
-        return xa_air_m4b_inline_air_fns(tail(fns), candidates, thin, cons((fn if al_eq(nf, fn) else xa_air_m4b_merge_jumps(nf)), acc))
+        if al_eq(nf, fn):
+            return fn
+        else:
+            return xa_air_m4b_merge_jumps(nf)
+
+# Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
+# exported definitions.
+def xa_air_m4b_inline_air_fns(fns, candidates, thin, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        return xa_air_m4b_inline_air_fns(tail(fns), candidates, thin, cons(xa_air_m4b_inline_air_one(head(fns), candidates, thin), acc))
 
 # Count each terminator edge into a block (`blk-ref`, also inside `sw-arm`) in `cnt`.
 # local
@@ -2091,11 +2102,11 @@ def xa_air_choose_nchunks(n, unified_jit_p):
     else:
         return 8
 
-# Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks only when `>= 160` defs justify CFG marshaling.
+# Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks from 64 defs on.
 def xa_air_m4b_lower_defs_par(defs, sigs, top_fn, pure_clo):
     n = xa_list_len(defs)
-    if (n >= 160):
-        k = 16
+    if (n >= 64):
+        k = (16 if (n >= 160) else 8)
         chunks = xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), k)
         tasks = xa_air_mk_lower_tasks(chunks, 0, sigs, top_fn, pure_clo, None)
         return xa_air_merge_lower_chunks(pmap_vec(xa_air_par_lower_chunk, tasks), 0, None, None)
@@ -3863,7 +3874,7 @@ def xa_air_m4b_o2_inline_single_pass(cmod, plan0, chk):
     final_cmod = nth(0, pk)
     final_fns = nth(1, pk)
     data = nth(2, pk)
-    if (xa_list_len(final_fns) >= 128):
+    if (xa_list_len(final_fns) >= 64):
         return xa_air_m4b_finish_hmod_par(final_cmod, top_fn, None, final_fns, data, chk)
     else:
         _c = xa_air_run_deferred_chk(chk)

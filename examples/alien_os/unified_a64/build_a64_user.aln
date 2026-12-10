@@ -1,0 +1,216 @@
+#!/usr/bin/env alien-run
+;; examples/alien_os/unified_a64/build_a64_user.aln -- Compiles, links, and audits the 4 freestanding
+;; EM_AARCH64 EL0 Capstone services (cap_init_a64.elf, cap_blk_a64.elf, cap_files_a64.elf,
+;; cap_nic_a64.elf) using clang + pure-Alien a64_elf_linker.aln (zero ld.lld / libc required).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Reads a 16-bit little-endian unsigned integer from bytes b at offset off.
+(def- rd-u16 ((b str) (off i64)) -> i64
+  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+;; Reads a 32-bit little-endian unsigned integer from bytes b at offset off.
+(def- rd-u32 ((b str) (off i64)) -> i64
+  (fxor (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8))
+        (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24))))
+
+;; Reads a 64-bit little-endian signed integer from bytes b at offset off.
+(def- rd-i64 ((b str) (off i64)) -> i64
+  (fxor (rd-u32 b off) (fxshl (rd-u32 b (fx+ off 4)) 32)))
+
+;; Returns true iff 32-bit AArch64 instruction w is FP/SIMD/SVE (ARMv8 C4.1) or MRS/MSR FPCR/FPSR.
+(def- a64-insn-fp-p ((w i64)) -> bool
+  (let ((op0 (fxand (fxshr w 25) 15)))
+    (or (fx= op0 2) (fx= op0 6) (fx= op0 7) (fx= op0 14) (fx= op0 15)
+        (fx= (fxand w 4292870080) 3575333888))))
+
+;; Counts FP/SIMD/FPCR/FPSR instructions in byte range [pos, end).
+(def- count-fp-range ((b str) (pos i64) (end i64) (acc i64)) -> i64
+  (if (fx> (fx+ pos 4) end) acc
+    (let ((hit (if (a64-insn-fp-p (rd-u32 b pos)) 1 0)))
+      (count-fp-range b (fx+ pos 4) end (fx+ acc hit)))))
+
+;; Counts all FP/SIMD/FPCR/FPSR instructions across SHF_EXECINSTR sections of ELF64 bytes b.
+(def- elf-count-fp ((b str)) -> i64
+  (let ((shoff (rd-i64 b 40))
+        (shent (rd-u16 b 58))
+        (shnum (rd-u16 b 60)))
+    (elf-count-fp-loop b shoff shent shnum 0 0)))
+
+;; Iterates section headers to accumulate executable FP/SIMD instruction counts.
+(def- elf-count-fp-loop ((b str) (shoff i64) (shent i64) (shnum i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i shnum) acc
+    (let* ((sh (fx+ shoff (fx* i shent)))
+           (ty (rd-u32 b (fx+ sh 4)))
+           (fl (rd-i64 b (fx+ sh 8)))
+           (off (rd-i64 b (fx+ sh 24)))
+           (sz (rd-i64 b (fx+ sh 32)))
+           (hits (if (and (fx= ty 1) (not (fx= (fxand fl 4) 0)) (fx> sz 0))
+                   (count-fp-range b off (fx+ off sz) 0) 0)))
+      (elf-count-fp-loop b shoff shent shnum (fx+ i 1) (fx+ acc hits)))))
+
+;; Audits one PT_LOAD segment against strict W^X, [0x00400000, 0x00500000), page congruence, and entry inclusion.
+;; Returns (err-msg . (pages . entry-ok)).
+(def- audit-phdrs ((b str) (phoff i64) (phnum i64) (entry i64) (i i64)
+                   (pages i64) (entry-ok bool)) -> (pair str (pair i64 bool))
+  (if (fx>= i phnum)
+    (cons "" (cons pages entry-ok))
+    (let* ((poff (fx+ phoff (fx* i 56)))
+           (ptype (rd-u32 b poff))
+           (pflags (rd-u32 b (fx+ poff 4)))
+           (foff (rd-i64 b (fx+ poff 8)))
+           (vaddr (rd-i64 b (fx+ poff 16)))
+           (filesz (rd-i64 b (fx+ poff 32)))
+           (memsz (rd-i64 b (fx+ poff 40))))
+      (cond
+        ((not (fx= ptype 1))
+         (audit-phdrs b phoff phnum entry (fx+ i 1) pages entry-ok))
+        ((fx= (fxand pflags 3) 3) (cons "W+X PT_LOAD segment forbidden" (cons 0 nil)))
+        ((fx> filesz memsz) (cons "PT_LOAD filesz > memsz" (cons 0 nil)))
+        ((or (fx< foff 0) (fx> (fx+ foff filesz) (len b))) (cons "PT_LOAD truncated" (cons 0 nil)))
+        ((not (fx= (fxand foff 4095) (fxand vaddr 4095))) (cons "PT_LOAD offset/vaddr not page-congruent" (cons 0 nil)))
+        (t
+         (let* ((lo (fxand vaddr -4096))
+                (hi (fxand (fx+ (fx+ vaddr memsz) 4095) -4096))
+                (seg-pgs (if (fx> memsz 0) (fxshr (fx- hi lo) 12) 0))
+                (e-hit (and (not (fx= (fxand pflags 1) 0)) (fx> filesz 0)
+                            (fx>= entry vaddr) (fx< entry (fx+ vaddr filesz)))))
+           (if (and (fx> memsz 0) (or (fx< lo 4194304) (fx> hi 5242880)))
+             (cons "PT_LOAD outside [0x00400000, 0x00500000)" (cons 0 nil))
+             (audit-phdrs b phoff phnum entry (fx+ i 1) (fx+ pages seg-pgs) (or entry-ok e-hit)))))))))
+
+;; Audits one linked EL0 EM_AARCH64 ELF; prints summary line and returns 0 on pass, 1 on fail.
+(def- audit-el0-elf ((path str) (name str)) -> i64 (!fs-ro !io)
+  (let* ((b (read-file path))
+         (n (len b)))
+    (cond
+      ((fx< n 64) (progn (print-err (cat "FAIL " name ": truncated ELF")) 1))
+      ((or (not (fx= (byte b 0) 127)) (not (equal (sub b 1 4) "ELF"))
+           (not (fx= (byte b 4) 2)) (not (fx= (byte b 5) 1))
+           (not (fx= (rd-u16 b 16) 2)) (not (fx= (rd-u16 b 18) 183)))
+       (progn (print-err (cat "FAIL " name ": not EM_AARCH64 ET_EXEC ELF64")) 1))
+      (t
+       (let* ((entry (rd-i64 b 24))
+              (phoff (rd-i64 b 32))
+              (phnum (rd-u16 b 56))
+              (pr (audit-phdrs b phoff phnum entry 0 0 nil))
+              (fp-cnt (elf-count-fp b)))
+         (cond
+           ((not (equal (car pr) ""))
+            (progn (print-err (cat "FAIL " name ": " (car pr))) 1))
+           ((not (cdr (cdr pr)))
+            (progn (print-err (cat "FAIL " name ": e_entry not inside PF_X PT_LOAD")) 1))
+           ((fx> (car (cdr pr)) 64)
+            (progn (print-err (cat "FAIL " name ": mapped pages > 64 (" (str (car (cdr pr))) ")")) 1))
+           ((fx> fp-cnt 0)
+            (progn (print-err (cat "FAIL " name ": contains " (str fp-cnt) " FP/SIMD insn(s)")) 1))
+           (t
+            (print (cat "PASS EL0 " name ": bytes=" (str n) " pages=" (str (car (cdr pr)))
+                        " phnum=" (str phnum) " e_machine=183 entry=" (str entry)
+                        " wx_pages=0 fp_insns=0"))
+            0)))))))
+
+;; Compiles one freestanding AArch64 EL0 C or assembly file with clang (-mgeneral-regs-only, 0 FP/SIMD).
+(def- compile-a64-obj ((clang str) (src str) (obj str) (extra (list str))) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((argv (append (list clang "--target=aarch64-linux-gnu" "-march=armv8.1-a"
+                             "-ffreestanding" "-mgeneral-regs-only" "-O2" "-fno-pic"
+                             "-fno-builtin" "-fno-asynchronous-unwind-tables" "-fno-unwind-tables"
+                             "-Wall" "-Wextra" "-Werror")
+                       (append extra (list "-c" src "-o" obj))))
+         (r (sh/exec-timeout 60 nil argv "")))
+    (if (fx= (at r 0) 0) 0
+      (progn (print-err (cat "FAIL clang " src ":\n" (at r 2))) 1))))
+
+;; Builds and audits all 4 freestanding EL0 services into out-dir.
+(def- build-el0-services ((clang str) (out-dir str) (svcs (list str)) (start-o str)) -> i64 (!fs-ro !fs !io !exec)
+  (if (null svcs) 0
+    (let* ((svc (car svcs))
+           (src (cat "examples/alien_os/unified_a64/user_a64_" svc ".c"))
+           (obj (cat out-dir "/user_a64_" svc ".c.o"))
+           (elf (cat out-dir "/cap_" svc "_a64.elf"))
+           (rc-cc (compile-a64-obj clang src obj nil)))
+      (if (not (fx= rc-cc 0))
+        rc-cc
+        (let ((r-ld (sh/exec-timeout 60 nil
+                      (list "./build/alien-run" "--lib-dir" "lib"
+                            "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                            "--mode" "el0" "-o" elf start-o obj) "")))
+          (if (not (fx= (at r-ld 0) 0))
+            (progn (print-err (cat "FAIL link cap_" svc "_a64.elf:\n" (at r-ld 2))) 1)
+            (let ((rc-a (audit-el0-elf elf (cat "cap_" svc "_a64.elf"))))
+              (if (not (fx= rc-a 0)) rc-a
+                (build-el0-services clang out-dir (cdr svcs) start-o)))))))))
+
+;; Finds qemu-aarch64 via PATH or $HOME/.local/bin/qemu-aarch64.
+(def- find-qemu-user () -> (list str) (!fs-ro !exec)
+  (let ((q (sh/which "qemu-aarch64")))
+    (if (not (null q)) (list q)
+      (let* ((home (sh/getenv "HOME"))
+             (cand (if (or (null home) (equal home "")) "" (cat home "/.local/bin/qemu-aarch64"))))
+        (if (and (not (equal cand "")) (sh/exists-p cand)) (list cand) nil)))))
+
+;; Compiles, links, audits, and runs the live qemu-aarch64 EL0 services unit test binary.
+(def- run-el0-unit-test ((clang str) (out-dir str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((u-dir (cat out-dir "/el0_unit"))
+         (_ (sh/mkdir-p u-dir))
+         (srcs (list "user_a64_unit_test.c" "user_a64_init.c" "user_a64_blk.c"
+                     "user_a64_files.c" "user_a64_nic.c"))
+         (rc-cc (compile-unit-objs clang u-dir srcs)))
+    (if (not (fx= rc-cc 0))
+      rc-cc
+      (let* ((u-elf (cat u-dir "/user_a64_unit_test.elf"))
+             (r-ld (sh/exec-timeout 60 nil
+                     (list "./build/alien-run" "--lib-dir" "lib"
+                           "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                           "--mode" "el0" "-o" u-elf
+                           (cat u-dir "/user_a64_unit_test.c.o")
+                           (cat u-dir "/user_a64_init.c.o")
+                           (cat u-dir "/user_a64_blk.c.o")
+                           (cat u-dir "/user_a64_files.c.o")
+                           (cat u-dir "/user_a64_nic.c.o")) "")))
+        (if (not (fx= (at r-ld 0) 0))
+          (progn (print-err (cat "FAIL link user_a64_unit_test.elf:\n" (at r-ld 2))) 1)
+          (let ((rc-a (audit-el0-elf u-elf "user_a64_unit_test.elf")))
+            (if (not (fx= rc-a 0))
+              rc-a
+              (let ((q (find-qemu-user)))
+                (if (null q)
+                  (progn (print "[SKIP] qemu-aarch64 EL0 services unit test: qemu-aarch64 not found") 0)
+                  (let* ((_ (sh/exec-timeout 15 nil (list "chmod" "+x" u-elf) ""))
+                         (rr (sh/exec-timeout 60 nil (list (car q) u-elf) "")))
+                    (if (fx= (at rr 0) 0)
+                      (progn (print (s/trim (at rr 1))) 0)
+                      (progn (print-err (cat "FAIL qemu-aarch64 user_a64_unit_test rc="
+                                             (str (at rr 0)) "\n" (at rr 1) (at rr 2))) 1))))))))))))
+
+;; Compiles each source in srcs with -DA64_USER_UNIT_TEST into u-dir.
+(def- compile-unit-objs ((clang str) (u-dir str) (srcs (list str))) -> i64 (!fs-ro !fs !io !exec)
+  (if (null srcs) 0
+    (let* ((f (car srcs))
+           (rc (compile-a64-obj clang (cat "examples/alien_os/unified_a64/" f)
+                                (cat u-dir "/" f ".o") (list "-DA64_USER_UNIT_TEST"))))
+      (if (not (fx= rc 0)) rc (compile-unit-objs clang u-dir (cdr srcs))))))
+
+;; CLI entrypoint: build_a64_user.aln --build <out_dir> [--unit-test]
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((raw (cdr (sys-argv)))
+         (args (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw))
+         (clang (sh/which "clang")))
+    (cond
+      ((or (fx< (len args) 2) (not (equal (nth 0 args) "--build")))
+       (progn (print-err "Usage: build_a64_user.aln --build <out_dir> [--unit-test]") 2))
+      ((null clang)
+       (progn (print-err "FAIL build_a64_user: clang not found") 1))
+      (t
+       (let* ((out-dir (nth 1 args))
+              (do-unit (and (fx>= (len args) 3) (equal (nth 2 args) "--unit-test")))
+              (_ (sh/mkdir-p out-dir))
+              (start-o (cat out-dir "/user_a64_start.S.o"))
+              (rc-s (compile-a64-obj clang "examples/alien_os/unified_a64/user_a64_start.S" start-o nil)))
+         (if (not (fx= rc-s 0))
+           rc-s
+           (let ((rc-b (build-el0-services clang out-dir (list "init" "blk" "files" "nic") start-o)))
+             (if (or (not (fx= rc-b 0)) (not do-unit))
+               rc-b
+               (run-el0-unit-test clang out-dir)))))))))

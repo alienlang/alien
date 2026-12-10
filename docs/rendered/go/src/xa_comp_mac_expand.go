@@ -3963,18 +3963,18 @@ func xaFevTypeDeclP(hhd any) any {
 		alEqual(hhd, "type"))
 }
 
-// Collect eligible helper names and exact arities into `harity`, skipping unused type declarations and
-// returning `nil` on duplicate or malformed def helpers.
+// Collect eligible helper names and exact arities into `harity`, recording struct/data generated ops as `-1`
+// (so any call fails closed to sandbox) and returning `nil` on duplicate or malformed helpers.
 // local
 func xaFevCollectHnames(helpers any, harity any) any {
-	if (helpers == nil) {
+	if ((helpers == nil) || (harity == nil)) {
 		return harity
 	} else {
 		hf := alHead(helpers)
 		if (pairp(hf) && symbolp(alHead(hf))) {
 			hhd := stringDowncase(alStr(alHead(hf)))
 			if alTruthy(xaFevTypeDeclP(hhd)) {
-				return xaFevCollectHnames(alTail(helpers), harity)
+				return xaFevCollectHnames(alTail(helpers), xaUmacFevAddTdecl(hhd, hf, harity))
 			} else if ((xaFevPlen(hf, 0) >= 4) &&
 				symbolp(nth(1, hf)) &&
 				(!(nth(1, hf) == nil)) &&

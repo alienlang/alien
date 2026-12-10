@@ -19,10 +19,10 @@
   <rect x="16.0" y="139.0" width="113.8" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="148.5" width="126.5" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="176.0" font-size="14.5" font-weight="700" fill="#f0f6fc">DCN-V2 L4 BF16</text>
-  <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">328.4</tspan> vs <tspan font-weight="600" fill="#fbbf24">260.1 us</tspan></text>
+  <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">293.7</tspan> vs <tspan font-weight="600" fill="#fbbf24">260.5 us</tspan></text>
   <rect x="16.0" y="182.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="192.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="182.5" width="30.9" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="182.5" width="27.7" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="192.0" width="24.5" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="219.5" font-size="14.5" font-weight="700" fill="#f0f6fc">MMoE E8 T4 BF16</text>
   <text x="370.0" y="219.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">802.9</tspan> vs <tspan font-weight="600" fill="#fbbf24">809.4 us</tspan></text>
@@ -43,6 +43,6 @@
   <rect x="16.0" y="313.0" width="110.0" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="322.5" width="118.0" height="7.5" rx="3.5" fill="#fbbf24"/>
   <rect x="16.0" y="352.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
-  <text x="193.0" y="371.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">0.79x-8.77x (4W / 1T / 1L)</text>
+  <text x="193.0" y="371.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">0.89x-8.77x (4W / 1T / 1L)</text>
   <text x="193.0" y="389.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">*DLRM B=256 Adagrad vs PyTorch eager</text>
 </svg>
