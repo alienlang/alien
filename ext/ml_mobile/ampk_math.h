@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "ampk_numerics.h"
+#include "ampk_speech_abi.h"
 
 static inline uint64_t ampk_f64_bits(double d) {
     uint64_t u;
@@ -129,6 +130,60 @@ static inline float ampk_expdiff_f32(float a, float b) {
     float d = a - b;
     if (!ampk_is_finite(d) || d <= -103.972076f) return 0.0f;
     return ampk_exp_f32(d);
+}
+
+/* Binary32 ReLU matching Section 5.2 (+0.0f for x <= 0 including -0.0f). */
+static inline float ampk_relu_f32(float x) {
+    return ampk_relu(x);
+}
+
+/* Exact binary32 natural logarithm matching ext/ml_mobile/ampk_speech_abi.h and
+ * lib/ml_mobile/ref_speech.aln bit-for-bit (zero libm, zero FMA, handles subnormals).
+ * Returns -inf for +0/-0, +inf for +inf, canonical 0x7FC00000u qNaN for < 0 or NaN. */
+static inline float ampk_log_f32(float x) {
+    uint32_t ux = ampk_f32_bits(x);
+    if ((ux & 0x7FFFFFFFu) == 0u) return ampk_bits_f32(0xFF800000u);
+    if ((ux & 0x80000000u) != 0u || ux > 0x7F800000u) return ampk_bits_f32(0x7FC00000u);
+    if (ux == 0x7F800000u) return ampk_bits_f32(0x7F800000u);
+    int32_t e = (int32_t)((ux >> 23) & 0xFFu) - 127;
+    uint32_t m = ux & 0x7FFFFFu;
+    if (e == -127) {
+        e = -126;
+        while ((m & 0x800000u) == 0u) {
+            m <<= 1;
+            e--;
+        }
+    } else {
+        m |= 0x800000u;
+    }
+    float f;
+    if (m >= AMPK_LOG_SQRT2_MANT) {
+        e++;
+        f = ampk_bits_f32((126u << 23) | (m & 0x7FFFFFu));
+    } else {
+        f = ampk_bits_f32((127u << 23) | (m & 0x7FFFFFu));
+    }
+    float t = (f - 1.0f) / (f + 1.0f);
+    float t2 = t * t;
+    float c9 = ampk_bits_f32(AMPK_LOG_C9_BITS);
+    float c7 = ampk_bits_f32(AMPK_LOG_C7_BITS);
+    float c5 = ampk_bits_f32(AMPK_LOG_C5_BITS);
+    float c3 = ampk_bits_f32(AMPK_LOG_C3_BITS);
+    float poly = 1.0f + t2 * (c3 + t2 * (c5 + t2 * (c7 + t2 * c9)));
+    float ln_f = (2.0f * t) * poly;
+    float ef = (float)e;
+    float ln2_hi = ampk_bits_f32(AMPK_LOG_LN2_HI_BITS);
+    float ln2_lo = ampk_bits_f32(AMPK_LOG_LN2_LO_BITS);
+    return ((ef * ln2_hi) + ln_f) + (ef * ln2_lo);
+}
+
+/* Exact binary32 base-10 logarithm: ln(x) * log10(e), canonical special-value handling. */
+static inline float ampk_log10_f32(float x) {
+    uint32_t ux = ampk_f32_bits(x);
+    if ((ux & 0x7FFFFFFFu) == 0u) return ampk_bits_f32(0xFF800000u);
+    if ((ux & 0x80000000u) != 0u || ux > 0x7F800000u) return ampk_bits_f32(0x7FC00000u);
+    if (ux == 0x7F800000u) return ampk_bits_f32(0x7F800000u);
+    return ampk_log_f32(x) * ampk_bits_f32(AMPK_LOG10_E_BITS);
 }
 
 /* Binary32 sigmoid: total over all binary32 inputs, overflow-free for negative inputs. */
