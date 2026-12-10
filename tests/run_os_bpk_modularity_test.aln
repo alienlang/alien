@@ -214,23 +214,24 @@
 ;; Spec row: (rel-path loc-cap (allowed-direct-imports ...)) reconciled with Design Section 2.1.
 (def- bpk-module-specs () -> (list any)
   '(("lib/os_boot_access.aln" 1400 ())
+    ("lib/os_boot_sm.aln" 260 ())
     ("lib/os_boot_codec.aln" 1900 ("result" "os_sys" "os_boot_access"))
     ("lib/os_boot_blob.aln" 700 ("result" "os_boot_codec"))
     ("lib/os_boot_sig.aln" 600 ("result" "crypto" "crypto_mldsa" "os_boot_codec"))
     ("lib/os_boot_kdf.aln" 300 ("result" "os_sys" "crypto" "os_boot_codec"))
     ("lib/os_boot_policy_wire.aln" 1400 ("result" "os_sys" "os_boot_codec"))
     ("lib/os_boot_policy.aln" 900 ("result" "os_sys" "os_boot_codec" "os_boot_policy_wire"))
-    ("lib/os_boot_ctl.aln" 1400 ("result" "os_sys" "os_boot_access"))
-    ("lib/os_boot_commit.aln" 2000 ("result" "os_sys" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_ctl"))
+    ("lib/os_boot_ctl.aln" 1400 ("result" "os_sys" "os_boot_access" "os_boot_sm"))
+    ("lib/os_boot_commit.aln" 2000 ("result" "os_sys" "os_boot_access" "os_boot_sm" "os_boot_codec" "os_boot_blob" "os_boot_ctl"))
     ("lib/os_boot_cert.aln" 800 ("result" "str" "os_boot_access" "os_boot_codec"))
     ("lib/os_keystore_be.aln" 1200 ("result" "os_sys"))
     ("lib/os_keystore_sim.aln" 900 ("result" "os_sys" "os_keystore_be"))
     ("lib/os_keystore_tpm_wire.aln" 600 ("result" "crypto" "os_boot_codec"))
     ("lib/os_keystore_tpm_s1.aln" 1500 ("result" "os_sys" "crypto" "os_boot_codec" "os_keystore_be" "os_keystore_tpm_wire"))
     ("lib/os_keystore_tpm.aln" 1200 ("result" "os_sys" "crypto" "os_boot_access" "os_boot_codec" "os_keystore_be" "os_keystore_tpm_wire" "os_hal_types" "os_hal_core" "os_hal_tpm" "os_hal_rot_drv"))
-    ("lib/os_keystore.aln" 1700 ("result" "os_sys" "os_boot_access" "os_boot_codec" "os_boot_kdf" "os_keystore_be" "crypto_safe"))
+    ("lib/os_keystore.aln" 1700 ("result" "os_sys" "os_boot_access" "os_boot_sm" "os_boot_codec" "os_boot_kdf" "os_keystore_be" "crypto_safe"))
     ("lib/os_keystore_fs_bridge.aln" 160 ("result" "os_sys" "os_keystore_be" "os_keystore" "os_fs_flash_hal"))
-    ("lib/os_init.aln" 1600 ("result" "os_sys" "os_boot_access"))
+    ("lib/os_init.aln" 1600 ("result" "os_sys" "os_boot_access" "os_boot_sm"))
     ("lib/os_init_pkg.aln" 1300 ("result" "os_sys" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_policy" "os_boot_commit" "os_init"))
     ("lib/os_init_ui_bridge.aln" 160 ("result" "os_sys" "os_boot_codec" "os_boot_policy_wire" "os_ui_svc_state" "os_ui_svc_ops" "os_input" "os_consent"))
     ("examples/alien_os/boot_stage1/stage1.aln" 1400
@@ -973,7 +974,8 @@
   (any-pat-p p (list "lib/os_boot_*" "lib/os_keystore*" "lib/os_init*" "examples/alien_os/boot_stage1/*"
                      "examples/alien_os/bpk_wasm.aln" "tests/os_bpk_tpm_sim.c" "tests/run_os_boot_*" "tests/run_os_bpk_*"
                      "tests/run_os_vboot_*" "tests/run_os_keystore*" "tests/run_os_stage1_*" "tests/run_os_init_*"
-                     "bench/alien_os/bpk_*" "bench/alien_os/run_bpk_bench.aln" "bench/verify/os/OsBootAccess*"
+                     "bench/alien_os/bpk_*" "bench/alien_os/run_bpk_bench.aln" "bench/verify/os/OsBoot*"
+                     "bench/verify/os/OsKeystoreSafety.lean" "bench/verify/os/OsInitSafety.lean"
                      "bench/verify/os/AlienOsBootCert.lean" "tools/scripts/alien-pkg.aln"
                      "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md")))
 

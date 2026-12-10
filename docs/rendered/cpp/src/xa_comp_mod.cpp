@@ -3102,7 +3102,7 @@ using XaCompPred = std::function<bool(A)>;
       res_vec,
       al_fx_add(idx, int64_t{1}),
       end_idx,
-      mod1b,
+      xa_dws_merge_dbg_cmod(mod1b, cres, int64_t{11}),
       vbase,
       al_fx_add(pos, cpos),
       gtbl1,

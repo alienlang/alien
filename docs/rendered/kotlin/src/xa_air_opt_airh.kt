@@ -3282,14 +3282,7 @@ fun xaAirOptHInlineCloneInsts(cinsts: Any?, i: Any?, n: Any?, callSrc: Any?, use
         val cnt1 = nth(3L, dr)
         val sub1 = nth(4L, dr)
         val nfacts = xaAirOptHInlineRenameFacts(cfacts, sub1, null)
-        val csrc = run {
-            val s = xaAirInstSrc(cins)
-            if (s == null) {
-                callSrc
-            } else {
-                s
-            }
-        }
+        val csrc = xaDwsInlMerge(xaAirInstSrc(cins), callSrc)
         val nins = xaAirMkInst(ndsts, op, nargs, nfacts, csrc, xaAirInstAttrs(cins))
         return xaAirOptHInlineCloneInsts(cinsts, i + 1L, n, callSrc, u1, vt1, cnt1, sub1, Pair(nins, acc))
     }
@@ -3446,14 +3439,7 @@ fun xaAirOptHInlineRewriteTermOps(ops: Any?, inlSubst: Any?, bnameMap: Any?, acc
 fun xaAirOptHInlineCloneTerm(term: Any?, postBname: Any?, callSrc: Any?, inlSubst: Any?, bnameMap: Any?): Any? {
     val opstr = xaAirTermOp(term).toString()
     val targs = xaAirTermArgs(term)
-    val tsrc = run {
-        val s = xaAirTermSrc(term)
-        if (s == null) {
-            callSrc
-        } else {
-            s
-        }
-    }
+    val tsrc = xaDwsInlMerge(xaAirTermSrc(term), callSrc)
     if (opstr == "ret") {
         val srets = xaAirOptHInlineSubstOps(targs, inlSubst, null)
         return xaAirMkTerm("jump", listOf(listOf("blk-ref", postBname, srets)), tsrc, null)
@@ -3499,14 +3485,7 @@ fun xaAirOptHInlineTcFreshDsts(frets: Any?, i: Any?, n: Any?, usedNames: Any?, c
 fun xaAirOptHInlineCloneTermTc(term: Any?, postBname: Any?, callSrc: Any?, inlSubst: Any?, bnameMap: Any?, frets: Any?, usedNames: Any?, curVt: Any?, cnt: Any?): Any? {
     val opstr = xaAirTermOp(term).toString()
     val targs = xaAirTermArgs(term)
-    val tsrc = run {
-        val s = xaAirTermSrc(term)
-        if (s == null) {
-            callSrc
-        } else {
-            s
-        }
-    }
+    val tsrc = xaDwsInlMerge(xaAirTermSrc(term), callSrc)
     when {
         opstr == "ret" -> {
             val srets = xaAirOptHInlineSubstOps(targs, inlSubst, null)
@@ -4045,12 +4024,13 @@ fun xaAirOptHInlineInsts(insts: Any?, i: Any?, n: Any?, callerName: Any?, caller
                     val cni = cinsts.size
                     val retArgs = xaAirTermArgs(xaAirBlkTerm(cblk0))
                     val csrc = xaAirInstSrc(ins)
+                    val isrc = xaDwsInlCtx(csrc, xaAirFnName(callee), listOf(curBid, i, cnt))
                     val bp = xaAirOptHInlineBindParams(cparams, cargs, csrc, usedNames, curVt, cnt, emptyMap(), acc, 0L)
                     val cl = xaAirOptHInlineCloneInsts(
                         cinsts,
                         0L,
                         cni,
-                        csrc,
+                        isrc,
                         nth(0L, bp),
                         nth(1L, bp),
                         nth(2L, bp),
@@ -4115,7 +4095,7 @@ fun xaAirOptHInlineInsts(insts: Any?, i: Any?, n: Any?, callerName: Any?, caller
                         cblocks,
                         bnameMap,
                         postBn,
-                        csrc,
+                        xaDwsInlCtx(csrc, xaAirFnName(callee), listOf(curBid, i, cnt)),
                         xaAirFnRets(callee),
                         u1,
                         vt1,

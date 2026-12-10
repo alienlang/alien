@@ -1399,7 +1399,7 @@ fun xaBeA64PeepFoldCselOp(ins: Any?, ins1: Any?): Any? {
                 }
             }
         }
-        if (cop == null || !(nth(2L, ins) < 31L)) {
+        if (cop == null || !(nth(1L, ins) < 31L) || !(nth(2L, ins) < 31L)) {
             return null
         } else {
             val d = nth(1L, ins)
@@ -1843,6 +1843,17 @@ private fun xaBeA64ScalarPeepAdvSelftest(): Any? {
         emptyMap(),
         null
     )
+    val irC16 = xaBeA64PeepPairLdst(
+        xaBeA64ParseIr("((lbl \"xfn_c16\") (ldur-x 16 29 -24) (str-x 16 28 216) (ldur-x 16 29 -16) (str-x 16 28 224) (ret))"),
+        null
+    )
+    val irOv = xaBeA64PeepPairLdst(
+        xaBeA64ParseIr("((lbl \"xfn_ov\") (movz 16 7 0) (stp-off 16 16 29 -4) (ldur-x 1 29 -28) (stur-x 0 29 -32) (ret))"),
+        null
+    )
+    val irBlr = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (blr 2) (brk 0) (lbl 11) (blr 2) (brk 0))"))
+    val irBlx = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0))"))
+    val irCtu = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((stur-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))"))
     return (xaBeA64IrHasExactOpP(irJtb, listOf("add-i", 16L, 0L, 16L)) != null &&
         xaBeA64IrHasExactOpP(irX16, listOf("add-i", 16L, 0L, 16L)) != null &&
         xaBeA64IrHasExactOpP(irX16, listOf("ldr-rx", 3L, 16L, 4L, 3L)) != null &&
@@ -1860,7 +1871,15 @@ private fun xaBeA64ScalarPeepAdvSelftest(): Any? {
         xaBeA64IrHasExactOpP(irFpInit3, listOf("stp-off", 16L, 16L, 29L, -4L)) != null &&
         xaBeA64IrHasExactOpP(irFpInit4, listOf("stp-off", 16L, 16L, 29L, -4L)) != null &&
         xaBeA64IrHasOpP(irNilRef1, "tbnz") != null &&
-        xaBeA64IrHasOpP(irNilRef2, "cmp-i") != null)
+        xaBeA64IrHasOpP(irNilRef2, "cmp-i") != null &&
+        !(xaBeA64IrHasOpP(irC16, "stp-off") != null) &&
+        xaBeA64IrHasExactOpP(irOv, listOf("stp-off", 16L, 16L, 29L, -4L)) != null &&
+        xaBeA64IrHasExactOpP(irBlr, listOf("lbl", 11L)) != null &&
+        xaBeA64IrHasExactOpP(irBlx, listOf("lbl", 11L)) != null &&
+        xaBeA64IrHasExactOpP(irCtu, listOf("lbl", 11L)) != null &&
+        (xaBeA64PeepFoldCselOp(listOf("add-i", 31L, 0L, 1L), listOf("csel", 1L, 31L, 2L, "eq"))) == null &&
+        (xaBeA64PeepFoldCselOp(listOf("neg-r", 31L, 0L), listOf("csel", 1L, 31L, 2L, "eq"))) == null &&
+        (xaBeA64PeepFoldCselOp(listOf("mvn-r", 31L, 0L), listOf("csel", 1L, 2L, 31L, "eq"))) == null)
 }
 
 // Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.

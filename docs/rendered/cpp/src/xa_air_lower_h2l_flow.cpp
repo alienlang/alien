@@ -6853,7 +6853,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_nth(int64_t{1}, bi),
       al_nth(int64_t{2}, bi),
       al_nth(int64_t{3}, bi),
-      xa_air_fn_attrs(fn)
+      xa_dws_h2l_remap_locals(xa_air_fn_attrs(fn), xa_air_h2l_st_f64map(st2))
     )
   );
 }

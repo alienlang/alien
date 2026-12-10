@@ -834,9 +834,9 @@ xat_check_p17d_rejects(CliBin, Comp, Td) ->
             "Phase17D-rej-autoxao-shake"
         ),
         a__fail(
-            CliBin("--compiler", Comp, "--file", xat_path_join(Rentry, "main.aln"), "--auto-xao", "--target", "aarch64-linux", "-O2", "--bin", BadOut),
-            ("does not support -O2")(),
-            "Phase17D-rej-autoxao-a64-o2"
+            CliBin("--compiler", Comp, "--file", xat_path_join(Rentry, "main.aln"), "--auto-xao", "--target", "aarch64-linux", "--acr", "--bin", BadOut),
+            ("--acr")("x86-64-linux only"),
+            "Phase17D-rej-autoxao-a64-acr"
         ),
         a__fail(
             CliBin("--compiler", Comp, "--file", xat_path_join(Rentry, "main.aln"), "--auto-xao", "--trace", "*", "--bin", BadOut),

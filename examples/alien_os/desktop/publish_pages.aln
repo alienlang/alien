@@ -21,10 +21,11 @@
   (list "index.html" "desktop.css" "alien-os-icon-dark.svg" "desktop_host.mjs" "desktop_wm_input.mjs"
         "desktop_media_bridge.mjs" "desktop_core.mjs" "desktop_fs_bridge.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
+        "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_worker.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"
-        "alien_os_desktop.wasm" "alien_browser_v16.wasm"
+        "alien_os_desktop.wasm" "alien_browser_v16.wasm" "vaultd.wasm"
         "alien_files.wasm" "alien_browser.wasm"
-        "alien_pic.wasm" "sec_inspector.wasm" "ui_decode.wasm"
+        "alien_pic.wasm" "sec_inspector.wasm" "ui_decode.wasm" "alien_key.wasm"
         "desktop_manifest.json" "manifest.json"))
 
 ;; Ordered list of the 13 static web assets pinned in desktop_manifest.json.
@@ -32,6 +33,7 @@
   (list "index.html" "desktop.css" "alien-os-icon-dark.svg" "desktop_host.mjs" "desktop_wm_input.mjs"
         "desktop_media_bridge.mjs" "desktop_core.mjs" "desktop_fs_bridge.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
+        "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_worker.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"))
 
 ;; Ordered list of the 5 certified TC1 worker keys pinned in desktop_manifest.json.
@@ -253,7 +255,7 @@
              (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
         (cat "invalid wasm 1.0 magic/version in " fname))
   (let ((sc (scan-wasm-secs raw 8 0 0)))
-    (if (or (equal fname "alien_os_desktop.wasm") (equal fname "alien_browser_v16.wasm"))
+    (if (or (equal fname "alien_os_desktop.wasm") (equal fname "alien_browser_v16.wasm") (equal fname "vaultd.wasm"))
       (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
             (cat fname " must have 0 import sections and 1 defined memory"))
       (need (and (fx= (at sc 0) 1) (fx= (at sc 1) 0))
@@ -414,6 +416,16 @@
          (_kb (need (equal (get kern "bytes") (get krec "bytes")) "desktop_manifest.json kernel.bytes mismatch"))
          (bv16 (get dman "browser_v16"))
          (_bm (need (mapp bv16) "desktop_manifest.json missing browser_v16 object"))
+         (vlt (get dman "vaultd"))
+         (_vm (need (mapp vlt) "desktop_manifest.json missing vaultd object"))
+         (vrec (get files "vaultd.wasm"))
+         (_vf (need (equal (get vlt "file") "vaultd.wasm") "desktop_manifest.json vaultd.file mismatch"))
+         (_vc (need (equal (get vlt "cid") (get vrec "sha256")) "desktop_manifest.json vaultd.cid mismatch"))
+         (_vb (need (equal (get vlt "bytes") (get vrec "bytes")) "desktop_manifest.json vaultd.bytes mismatch"))
+         (akw (get dman "alien_key_worker"))
+         (_am (need (mapp akw) "desktop_manifest.json missing alien_key_worker object"))
+         (arec (get files "alien_key.wasm"))
+         (_ac (need (equal (get akw "cid") (get arec "sha256")) "desktop_manifest.json alien_key_worker.cid mismatch"))
          (brec (get files "alien_browser_v16.wasm"))
          (_bf (need (equal (get bv16 "file") "alien_browser_v16.wasm") "desktop_manifest.json browser_v16.file mismatch"))
          (_bc (need (equal (get bv16 "cid") (get brec "sha256")) "desktop_manifest.json browser_v16.cid mismatch"))

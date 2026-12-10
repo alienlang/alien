@@ -5583,7 +5583,7 @@ fun xaAirH2lFnWithData(fn0: Any?, dataMap: Any?): Any? {
             nth(1L, bi),
             nth(2L, bi),
             nth(3L, bi),
-            xaAirFnAttrs(fn)
+            xaDwsH2lRemapLocals(xaAirFnAttrs(fn), xaAirH2lStF64map(st2))
         )
     )
 }

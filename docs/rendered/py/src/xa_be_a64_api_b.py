@@ -3460,18 +3460,27 @@ def xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0, fn_lbl_map, data_map, cmod, fast
             if al_truthy(check_p)
             else cons(True, None)
         )
+        dfin = xa_dws_a64_finish_fn(
+            ir_list,
+            tail(em),
+            xa_be_a64_fn_lbl(fname, fn_lbl_map),
+            air_l_fn,
+            loc_map,
+            vmap,
+            fr,
+            al_bool((not al_eq(ir_rcs, ir_tco))),
+            al_bool((not al_eq(ir_list, ir_pp))),
+            new_cmod,
+            ev_p
+        )
         if (head(chk) is None):
             return xa_air_err(("Post-emission A64 IR check failed in " + (fname + (": " + xa_be_a64_join_errs(tail(chk))))))
         else:
             return xa_air_ok(
                 xa_be_a64_ev_payload(
                     ev_p,
-                    (
-                        ir_list
-                        if al_truthy(ev_p)
-                        else xa_dws_a64_label(ir_list, tail(em), xa_be_a64_fn_lbl(fname, fn_lbl_map))
-                    ),
-                    xa_dws_x64_reset(new_cmod),
+                    head(dfin),
+                    tail(dfin),
                     [n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)],
                     [
                         air_l_fn,
@@ -3573,7 +3582,7 @@ def xa_be_a64_compile_mod_loop(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, acc
 # Fork a clean per-worker `cmod` with a disjoint label-id base and empty local intern logs for parallel compilation.
 def xa_be_a64_cmod_chunk_init(mod, base_id):
     v = tail(tail(tail(mod)))
-    nv = map_put(map_put(map_put(map_put(map_put(map_put(v, 5, None), 7, None), 9, None), 11, None), 12, None), 13, None)
+    nv = map_put(map_put(map_put(map_put(map_put(map_put(map_put(v, 5, None), 7, None), 9, None), 11, None), 12, None), 13, None), 23, xa_dws_dbg_worker(al_at(v, 23), base_id))
     return cons(None, cons(None, cons(base_id, nv)))
 
 # Write merged symbol/string/bigint/quote/data intern tables and advanced id counter back into `cmod`.
@@ -3650,7 +3659,7 @@ def xa_be_a64_par_merge_res(res_vec, idx, nchunks, cmod, new_id, irs_rev, syms, 
             cbigord = xa_cmod_xcmbigord(cm)
             cquos = xa_cmod_xcmquos(cm)
             cdata = xa_cmod_xcmdata(cm)
-            return xa_be_a64_par_merge_res(res_vec, al_wrap((idx + 1)), nchunks, cmod, new_id, xa_rev_prepend(cirs, irs_rev), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
+            return xa_be_a64_par_merge_res(res_vec, al_wrap((idx + 1)), nchunks, xa_dws_merge_dbg_cm(cmod, cm), new_id, xa_rev_prepend(cirs, irs_rev), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
 
 # Compile AIR-L functions on 8 `pmap-vec` workers when `nfuncs >= 32` (quote labels pre-registered), else sequentially.
 def xa_be_a64_compile_mod_par(funcs, fn_lbl_map, data_map, cmod0, fast_ra_p, check_p):
@@ -3728,7 +3737,7 @@ def xa_be_a64_par_merge_packed_res(res_vec, idx, nchunks, cmod, new_id, chunks_r
             cbigord = xa_cmod_xcmbigord(cm)
             cquos = xa_cmod_xcmquos(cm)
             cdata = xa_cmod_xcmdata(cm)
-            return xa_be_a64_par_merge_packed_res(res_vec, al_wrap((idx + 1)), nchunks, cmod, new_id, cons(ch, chunks_rev), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
+            return xa_be_a64_par_merge_packed_res(res_vec, al_wrap((idx + 1)), nchunks, xa_dws_merge_dbg_cm(cmod, cm), new_id, cons(ch, chunks_rev), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
 
 # Compile and stream-assemble a module into packed code chunks using 8 parallel workers for `nfuncs >= 32`.
 def xa_be_a64_compile_mod_packed_par(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p):
@@ -4523,7 +4532,7 @@ def xa_be_a64_par_merge_fused_res(res_vec, idx, nchunks, cmod, new_id, chunks_re
             cbigord = xa_cmod_xcmbigord(cm)
             cquos = xa_cmod_xcmquos(cm)
             cdata = xa_cmod_xcmdata(cm)
-            return xa_be_a64_par_merge_fused_res(res_vec, al_wrap((idx + 1)), nchunks, cmod, new_id, cons(ch, chunks_rev), xa_rev_prepend(curefs, urefs_rev), xa_be_a64_merge_bclos(bclo_refs, cbclos), (uses_jit_p if al_truthy(uses_jit_p) else cjit), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
+            return xa_be_a64_par_merge_fused_res(res_vec, al_wrap((idx + 1)), nchunks, xa_dws_merge_dbg_cm(cmod, cm), new_id, cons(ch, chunks_rev), xa_rev_prepend(curefs, urefs_rev), xa_be_a64_merge_bclos(bclo_refs, cbclos), (uses_jit_p if al_truthy(uses_jit_p) else cjit), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
 
 # Verify and parallel-compile an AIR-L module to AArch64 IR lists with explicit privilege/check flags.
 def xa_be_a64_compile_mod_par_opts(air_l_mod, fn_lbl_map, cmod, fast_ra_p, allow_priv_p, verify_p, check_p):

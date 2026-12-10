@@ -136,9 +136,9 @@ function-level lines ([section 10](#10-scope-limits--next-steps)).
    `xa-dwarf-finish-elf`, and the AArch64 linker through `xa-dwarf-a64-link`: for a flagged module they return the
    packed image together with the final label table and layout instead of the image alone.
 3. `xa-dwarf-elf-from-capture` flattens the image, groups code labels by address into functions (skipping dot
-   labels, the `xjta_`/`xjtd_` jump-table landing labels and the `xdbg_*` statement labels, which sit inside their
-   function), names and lines them, computes CFI by decoding the final code ([section 4](#4-cfi-model-for-alien-frames))
-   and parameter locations ([section 5](#5-formal-parameters)), and appends the sections.
+   labels, the `xjta_`/`xjtb_`/`xjtd_` jump-table landing labels and the `xdbg_*` statement labels, which sit inside
+   their function), names and lines them, computes CFI by decoding the final code ([section 4](#4-cfi-model-for-alien-frames))
+   and parameter/local locations ([section 5](#5-formal-parameters)), and appends the sections.
 
 This keeps the code bytes untouched, so the ordinary output cannot drift, and makes the debug info describe the
 bytes that actually run (peephole rewrites, shrink-wrapped prologues, tail calls and runtime templates included).
@@ -249,7 +249,32 @@ word.
 
 gdb stops at a function's first instruction (it does no prologue skipping for an unknown producer), so
 `break f` then `info args` or `print x` shows the arguments; outside the proven region gdb says `<optimized out>`
-rather than show a stale register. Let-bound locals and frame-slot homes are not described yet.
+rather than show a stale register.
+
+### Local Variables & Inlined Subroutines
+
+Under `-g`, named lexical bindings (`let`, `let*`, `cond-let`, `cond-let*`, `mv-let`) record their source name,
+declaration file/line, and SSA value without altering optimization or register allocation. After register allocation
+and frame layout on x86-64 and AArch64 (including Apple Silicon Mach-O 64), each live local resolves to its GPR,
+XMM/FPR, or frame-slot (`DW_OP_fbreg` against `DW_AT_frame_base = DW_OP_call_frame_cfa`) home, typed with the
+program CU's `aln_value`, `i64`, `f64`, or `b1` base types (unboxing `f64`/`i64` locals via H2L's `f64map` and AIR-L
+box/tag recovery). A zero-size `xdbg_vs_*` start label marks the post-definition address after fall-through
+instructions. Before emitting a register-homed local, the post-layout pass verifies against the final machine bytes
+that the immediately preceding instruction actually writes that register (falling back to the boxed `aln_value`
+location when an unboxed candidate was fused or elided, or dropping the range otherwise). The final machine-code walk
+then ends each `.debug_loc` range at the first GPR/FPR overwrite (including AArch64 `fmov`/`fneg`/`fabs`/`fsqrt`
+writes and excluding only `fcmp`/`fccmp`), overlapping frame-slot store (including AArch64 large-frame stores through
+`x16`/`x17`, failing closed on untracked `x16`/`x17` base stores), caller-saved call clobber, frame teardown,
+terminator, unknown instruction, or internal/jump-table branch target across the full function symbol (failing closed
+when instruction decoding fails), clipped strictly to `[low_pc, high_pc)`. Shadowed inner bindings clip the outer
+binding's range and emit `DW_TAG_lexical_block` when disjoint from sibling scopes.
+
+When AIR-H inlining clones a callee into a caller under `-g`, the cloned instructions carry the caller's per-call-site
+inline chain transparently through AIR-L, RA, and codegen. Contiguous inlined address spans emit distinct
+`DW_TAG_inlined_subroutine` children (including nested inlining and multiple calls to the same callee on one line)
+referencing compact abstract `DW_TAG_subprogram` (`DW_AT_inline = DW_INL_inlined`) DIEs with `DW_AT_abstract_origin`,
+`DW_AT_low_pc`/`DW_AT_high_pc`, `DW_AT_call_file`, and `DW_AT_call_line`, so `gdb`/`lldb` `bt` unwinds through
+inlined frames and `info locals` / `frame variable` prints live local values.
 
 ## 6. Relocatable Objects (`--out-obj -g`, `--link-* -g`)
 
@@ -279,16 +304,16 @@ for Apple Silicon ARM64 Mach-O 64), so object code generation is untouched as we
     and `objdump` see real function sizes; x86-64 symbols already carry exact sizes and `.L*` block labels stay unsized.
 - **Apple Silicon Mach-O 64 relocatable objects (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`)**:
   - **Single `LC_SEGMENT_64` layout**: keeps `__TEXT,__text`, `__DATA,__data`, `LC_BUILD_VERSION`, `LC_DYSYMTAB`,
-    `MH_SUBSECTIONS_VIA_SYMBOLS`, and all existing `__text`/`__data` bytes and relocations untouched, appending six
+    `MH_SUBSECTIONS_VIA_SYMBOLS`, and all existing `__text`/`__data` bytes and relocations untouched, appending seven
     `S_ATTR_DEBUG` (`0x02000000`) sections inside the single `MH_OBJECT` `LC_SEGMENT_64` (`__DWARF,__debug_abbrev`,
-    `__DWARF,__debug_info`, `__DWARF,__debug_line`, `__DWARF,__debug_ranges`, `__DWARF,__debug_aranges`, and
-    `__DWARF,__debug_frame` with AArch64 callee-saved `x19`..`x28` CFI) and placing zerofill `__DATA,__bss` last in
-    `vmaddr` (matching `llvm-mc`, with `__bss` symbol `n_value` entries shifted accordingly).
+    `__DWARF,__debug_info`, `__DWARF,__debug_line`, `__DWARF,__debug_ranges`, `__DWARF,__debug_aranges`,
+    `__DWARF,__debug_frame` with AArch64 callee-saved `x19`..`x28` CFI, and `__DWARF,__debug_loc`) and placing zerofill
+    `__DATA,__bss` last in `vmaddr` (matching `llvm-mc`, with `__bss` symbol `n_value` entries shifted accordingly).
   - **Mach-O ARM64 relocations**: emits descending section-relative `ARM64_RELOC_UNSIGNED` (type `0`, `r_length=3`
     8-byte, `r_extern=0`, `r_pcrel=0`, `r_symbolnum=1` targeting `__TEXT,__text`, matching `llvm-mc`) with
-    `__text`-relative addresses in place on `__debug_info`, `__debug_line`, `__debug_ranges`, `__debug_aranges`, and
-    `__debug_frame`, so `llvm-dwarfdump --verify`, `dwarfdump`, `dsymutil`, `lldb`, and GNU `objdump` all map every
-    atom address accurately.
+    `__text`-relative addresses in place on `__debug_info` (subprogram and `DW_TAG_inlined_subroutine` `low_pc`),
+    `__debug_line`, `__debug_ranges`, `__debug_aranges`, `__debug_frame`, and `__debug_loc`, so `llvm-dwarfdump --verify`,
+    `dwarfdump`, `dsymutil`, `lldb`, and GNU `objdump` all map every atom address accurately.
   - **Darwin `LC_SYMTAB` renaming**: renames local `xfn_*` user function symbols in place to `_<source-name>` (leading
     `_` per Darwin ABI) whenever that name does not collide with any existing symbol (skipping collisions with `_main`,
     `export-c` globals, libc undefs, or earlier renames) without altering `nsyms`, `LC_DYSYMTAB` partitions, or any
@@ -491,10 +516,10 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   `worker-sum (lo=1, hi=50, acc=0)`, `worker-loop (parent=..., scale=2)`, `rt_acr_apply_list_entry`,
   `rt_acr_actor_entry`, `rt_acr_ctx_trampoline` ([`tests/acr/t64_acr_dwarf_caps.aln`](../tests/acr/t64_acr_dwarf_caps.aln)).
   `--acr --lib` and Apple / Android ACR objects reject `-g`.
-- **Statement-level lines** on x86-64 and AArch64 static ELF; relocatable objects carry function-level lines.
-- **Parameters** on x86-64 and AArch64 static ELF, over the straight-line entry region (tracking callee-saved copies
-  across calls); none for functions with `f64`/`f32`/SIMD parameters; no let-bound locals, frame-slot homes or types
-  beyond `aln_value`.
+- **Statement-level lines, parameters, locals, and inlined frames** on x86-64 static/relocatable ELF, AArch64
+  static/relocatable ELF, and Apple Silicon Mach-O 64 objects (`DW_TAG_formal_parameter`, `DW_TAG_variable` with
+  GPR/FPR/frame-slot `.debug_loc` lists and `aln_value`/`i64`/`f64`/`b1` types, and nested `DW_TAG_inlined_subroutine`
+  with abstract `DW_TAG_subprogram` DIEs).
 - **Callee-saved CFI** for x86-64 root registers (`rbx`, `r14`, `r15`) and AArch64 callee-saved GPRs (`x19`..`x28`,
   `x29`, `x30`); not yet for the C callee-saved registers the FFI wrappers save ([section 4](#4-cfi-model-for-alien-frames)).
 - **Rejected with a clear message**: `--target` outside Linux ELF (`x86-64-linux`, `aarch64-linux`), Apple Silicon
@@ -506,5 +531,5 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   `-g`).
 - In a `--link-exe` build whose program defines `main`, both that function and the C entry the link adds are named
   `main` (in `.symtab` and in the debug info), so `break main` stops at both.
-- **Next**: statement lines for relocatable objects, parameter locations that follow the register allocator's homes
-  across blocks, and `DW_TAG_variable` for let-bound values.
+- **Next**: multi-block register-allocator home tracking for formal parameters across loop back-edges, and structured
+  compound-type DIEs for structs and ADTs.

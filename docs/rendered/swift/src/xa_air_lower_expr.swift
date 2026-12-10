@@ -3117,7 +3117,10 @@ func xaAirLLowerDef(_ defItem: Any?, _ st: Any?) -> Any? {
                 nth(1, bi),
                 nth(2, bi),
                 nth(3, bi),
-                xaAirW13bDefAttrs(fname, xaAirLStFnsigs(st), xaAirLDefFnAttrs(defItem, retcnt))
+                xaDwsLAttachLocals(
+                    st2,
+                    xaAirW13bDefAttrs(fname, xaAirLStFnsigs(st), xaAirLDefFnAttrs(defItem, retcnt))
+                )
             )
             return (xaAirOk(fn), st2)
         }

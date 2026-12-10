@@ -3181,7 +3181,19 @@ def xa_obj_chunks_str(xs):
 
 # Return true when label string starts with '.' (compiler-internal basic-block label).
 def xa_obj_dot_lbl_p(s):
-    return (stringp(s) and (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 46))))
+    return (
+        (
+            (
+                True
+                if al_num_eq(al_at(s, 0), 46)
+                else (string_eq_at(s, 0, "xdbg_") if (al_len(s) >= 5) else None)
+            )
+            if (al_len(s) > 0)
+            else None
+        )
+        if stringp(s)
+        else None
+    )
 
 # Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;
 # a label defined twice is a hard error (it would silently alias two symbols, e.g. an export and a trampoline).

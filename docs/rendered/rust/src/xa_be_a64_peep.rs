@@ -1198,7 +1198,7 @@ pub fn xa_be_a64_peep_fold_csel_op(ins: Val, ins1: Val) -> Val {
         None
     } else {
         let cop = (if (al_eq(op, sym("add-i")) && (nth(3, ins) == 1)) { sym("csinc") } else { (if al_eq(op, sym("neg-r")) { sym("csneg") } else { (if al_eq(op, sym("mvn-r")) { sym("csinv") } else { None }) }) });
-        if (cop.is_none() || (!(nth(2, ins) < 31))) {
+        if (cop.is_none() || (!(nth(1, ins) < 31)) || (!(nth(2, ins) < 31))) {
             None
         } else {
             let d = nth(1, ins);
@@ -1733,6 +1733,17 @@ fn xa_be_a64_scalar_peep_adv_selftest() -> Val {
     );
     let ir_nil_ref1 = xa_be_a64_peep_post_loop(xa_be_a64_parse_ir("((tbz 0 63 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"), HashMap::new(), None);
     let ir_nil_ref2 = xa_be_a64_peep_post_loop(xa_be_a64_parse_ir("((cmp-i 0 5) (bcond \"ge\" 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"), HashMap::new(), None);
+    let ir_c16 = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((lbl \"xfn_c16\") (ldur-x 16 29 -24) (str-x 16 28 216) (ldur-x 16 29 -16) (str-x 16 28 224) (ret))"),
+        None
+    );
+    let ir_ov = xa_be_a64_peep_pair_ldst(
+        xa_be_a64_parse_ir("((lbl \"xfn_ov\") (movz 16 7 0) (stp-off 16 16 29 -4) (ldur-x 1 29 -28) (stur-x 0 29 -32) (ret))"),
+        None
+    );
+    let ir_blr = xa_be_a64_peep_dedup_traps(xa_be_a64_parse_ir("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (blr 2) (brk 0) (lbl 11) (blr 2) (brk 0))"));
+    let ir_blx = xa_be_a64_peep_dedup_traps(xa_be_a64_parse_ir("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0))"));
+    let ir_ctu = xa_be_a64_peep_dedup_traps(xa_be_a64_parse_ir("((stur-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))"));
     if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_jtb, vec![sym("add-i"), 16, 0, 16]))) {
         if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_x16, vec![sym("add-i"), 16, 0, 16]))) {
             if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_x16, vec![sym("ldr-rx"), 3, 16, 4, 3]))) {
@@ -1750,7 +1761,37 @@ fn xa_be_a64_scalar_peep_adv_selftest() -> Val {
                                                             if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_fp_init3, vec![sym("stp-off"), 16, 16, 29, -4]))) {
                                                                 if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_fp_init4, vec![sym("stp-off"), 16, 16, 29, -4]))) {
                                                                     if al_truthy(&(xa_be_a64_ir_has_op_p(ir_nil_ref1, sym("tbnz")))) {
-                                                                        xa_be_a64_ir_has_op_p(ir_nil_ref2, sym("cmp-i"))
+                                                                        if al_truthy(&(xa_be_a64_ir_has_op_p(ir_nil_ref2, sym("cmp-i")))) {
+                                                                            if (!(al_truthy(&(xa_be_a64_ir_has_op_p(ir_c16, sym("stp-off")))))) {
+                                                                                if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_ov, vec![sym("stp-off"), 16, 16, 29, -4]))) {
+                                                                                    if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_blr, vec![sym("lbl"), 11]))) {
+                                                                                        if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_blx, vec![sym("lbl"), 11]))) {
+                                                                                            if al_truthy(&(xa_be_a64_ir_has_exact_op_p(ir_ctu, vec![sym("lbl"), 11]))) {
+                                                                                                (
+                                                                                                    (xa_be_a64_peep_fold_csel_op(vec![sym("add-i"), 31, 0, 1], vec![sym("csel"), 1, 31, 2, "eq"])).is_none() &&
+                                                                                                    (
+                                                                                                        (xa_be_a64_peep_fold_csel_op(vec![sym("neg-r"), 31, 0], vec![sym("csel"), 1, 31, 2, "eq"])).is_none() &&
+                                                                                                        (xa_be_a64_peep_fold_csel_op(vec![sym("mvn-r"), 31, 0], vec![sym("csel"), 1, 2, 31, "eq"])).is_none()
+                                                                                                    )
+                                                                                                )
+                                                                                            } else {
+                                                                                                None
+                                                                                            }
+                                                                                        } else {
+                                                                                            None
+                                                                                        }
+                                                                                    } else {
+                                                                                        None
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        } else {
+                                                                            None
+                                                                        }
                                                                     } else {
                                                                         None
                                                                     }

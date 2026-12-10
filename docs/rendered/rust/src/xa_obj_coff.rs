@@ -857,9 +857,9 @@ fn xa_obj_coff_build_dwarf(text_s: Val, data_s: Val, locals: Val, globals: Val, 
     };
     let pm = head(ppr);
     let loc_s = tail(ppr);
-    let l1 = xa_dwo_line(ufs, al_at(disp, 1), 0);
+    let l1 = xa_dwo_line(ufs, al_at(disp, 1), None, 0);
     let l1b = xa_dwo_bytes(l1);
-    let l2 = xa_dwo_line(rfs, append(al_at(disp, 3), vec!["<alien-runtime>"]), l1b.len());
+    let l2 = xa_dwo_line(rfs, append(al_at(disp, 3), vec!["<alien-runtime>"]), None, l1b.len());
     let rg1 = xa_dw_ranges(xa_dwo_rel_runs(ufs), None);
     let rg_s = concat(rg1, xa_dw_ranges(xa_dwo_rel_runs(rfs), None));
     let i1 = xa_dwo_cu_info_pm(

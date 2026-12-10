@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 20 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 23 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -13,6 +13,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// The 32-bit word at offset `i` of `s`.
@@ -111,30 +112,88 @@ pub fn xa_dwa_ldst_wb_p(w: Val, pair: Val) -> Val {
     }
 }
 
-/// Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
-/// write-back to sp (kind 13), or nil (plain).
+/// True when AArch64 load/store word `w` (`pair` for paired forms) writes GPR `x29` (excludes FP/SIMD `V=1`
+/// accesses, covers unsigned/signed single-reg loads, PC-relative literals, `ldraa`/`ldrab`, and exclusive/atomic ops).
+pub fn xa_dwa_ldst_writes_x29_p(w: Val, pair: Val) -> Val {
+    let rt = (w & 31);
+    let rt2 = ((w >> 10) & 31);
+    let rs = ((w >> 16) & 31);
+    let v = (!((w & 67108864) == 0));
+    let load = (!((w & 4194304) == 0));
+    if al_truthy(&(v)) {
+        None
+    } else if al_truthy(&(pair)) {
+        (if al_truthy(&(load)) { ((rt == 29) || (rt2 == 29)) } else { None })
+    } else if ((w & 1056964608) == 134217728) {
+        if ((w & 10485760) == 10485760) {
+            (rs == 29)
+        } else if ((w & 2157969408) == 2097152) {
+            ((rs & 30) == 28)
+        } else if al_truthy(&(load)) {
+            ((rt == 29) || ((!((w & 2097152) == 0)) && (rt2 == 29)))
+        } else {
+            (rs == 29)
+        }
+    } else if (!(rt == 29)) {
+        None
+    } else if ((w & 1006632960) == 939524096) {
+        ((!((w & 12582912) == 0)) || (((w & 991955968) == 941621248) || ((w & 991953920) == 941622272)))
+    } else if ((w & 1056964608) == 419430400) {
+        (!((w & 12582912) == 0))
+    } else if ((w & 1006632960) == 402653184) {
+        (!((w >> 30) == 3))
+    } else {
+        None
+    }
+}
+
+/// True when FP/SIMD data-processing word `w` writes a general register: FP-to-integer and FP-to-fixed-point
+/// conversions, `fmov` to a general register, `fjcvtzs`, and Advanced SIMD `smov`/`umov` (all other forms write V regs).
+pub fn xa_dwa_fp_writes_gpr_p(w: Val) -> Val {
+    let opc = ((w >> 16) & 7);
+    if ((w & 1595997184) == 505413632) {
+        ((opc < 2) || ((opc == 4) || ((opc == 5) || (opc == 6))))
+    } else if ((w & 1595932672) == 503316480) {
+        (opc < 2)
+    } else {
+        (((w & 3219192832) == 234892288) || ((w & 3219192832) == 234896384))
+    }
+}
+
+/// Classify a load/store word: the frame-record pair forms, simultaneous x29 + sp writes (kind 15), any load or
+/// write-back into x29 (kind 14), any write-back to sp (kind 13), or nil (plain).
 pub fn xa_dwa_cls_ldst(w: Val) -> Val {
     let rt = (w & 31);
     let rn = ((w >> 5) & 31);
     let rt2 = ((w >> 10) & 31);
-    let pair = ((w & 973078528) == 671088640);
-    let load = (!((w & 4194304) == 0));
-    if ((w & 4290805759) == 2843769853) {
-        xa_dwc_pk(4, 19, al_wrap((-8 * xa_dwa_sext(((w >> 15) & 127), 7))))
-    } else if ((w & 4290805759) == 2831186941) {
-        xa_dwc_pk(4, 20, al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7))))
-    } else if (al_truthy(&(pair)) && al_truthy(&(load)) && ((rt == 29) || (rt2 == 29))) {
-        xa_dwc_pk(4, 14, 0)
-    } else if ((!al_truthy(&(pair))) &&
-        (rt == 29) &&
-        ((al_truthy(&(load)) && ((w & 1006632960) == 939524096)) || ((w & 991953920) == 941622272))) {
-        xa_dwc_pk(4, 14, 0)
-    } else if ((rn == 29) && al_truthy(&(xa_dwa_ldst_wb_p(w, pair)))) {
-        xa_dwc_pk(4, 14, 0)
-    } else if ((rn == 31) && al_truthy(&(xa_dwa_ldst_wb_p(w, pair)))) {
-        xa_dwc_pk(4, 13, 0)
-    } else {
+    let rs = ((w >> 16) & 31);
+    if ((!(rn == 31)) && (!(rn == 29)) && (!(rt == 29)) && (!(rt2 == 29)) && (!((rs & 30) == 28))) {
         None
+    } else {
+        let pair = ((w & 973078528) == 671088640);
+        let wb = (if ((rn == 29) || (rn == 31)) { xa_dwa_ldst_wb_p(w, pair) } else { None });
+        let w_fp = al_or(
+            (if (rn == 29) { wb } else { None }),
+            || if ((rt == 29) || (rt2 == 29) || ((rs & 30) == 28)) {
+                xa_dwa_ldst_writes_x29_p(w, pair)
+            } else {
+                None
+            }
+        );
+        let w_sp = (if (rn == 31) { wb } else { None });
+        if ((w & 4290805759) == 2843769853) {
+            xa_dwc_pk(4, 19, al_wrap((-8 * xa_dwa_sext(((w >> 15) & 127), 7))))
+        } else if ((w & 4290805759) == 2831186941) {
+            xa_dwc_pk(4, 20, al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7))))
+        } else if (al_truthy(&(w_fp)) && al_truthy(&(w_sp))) {
+            xa_dwc_pk(4, 15, 0)
+        } else if al_truthy(&(w_fp)) {
+            xa_dwc_pk(4, 14, 0)
+        } else if al_truthy(&(w_sp)) {
+            xa_dwc_pk(4, 13, 0)
+        } else {
+            None
+        }
     }
 }
 
@@ -168,12 +227,47 @@ pub fn xa_dwa_decode(s: Val, i: Val, end: Val) -> Val {
             }
         } else if (((op0 & 7) == 5) && ((w & 31) == 29)) {
             xa_dwc_pk(4, 14, 0)
+        } else if (((op0 & 7) == 7) && ((w & 31) == 29) && al_truthy(&(xa_dwa_fp_writes_gpr_p(w)))) {
+            xa_dwc_pk(4, 14, 0)
         } else {
             if ((w >> 16) == 0) {
                 xa_dwc_pk(4, 12, 0)
             } else {
                 xa_dwc_pk(4, 0, 0)
             }
+        }
+    }
+}
+
+/// Rewrite `ldp x29, x30, [sp], #16` (kind 20) to kind 22 when it immediately closes a straight-line
+/// `stp x29, x30, [sp, #-16]!; bl <ext>; ldp x29, x30, [sp], #16` call bracket (such as `qs-chk`) with no internal
+/// branch landing on the `bl` or `ldp`.
+pub fn xa_dwa_mark_call_brackets(evs: Val, fnlen: Val, tgts: Val, acc: Val) -> Val {
+    if evs.is_none() {
+        reverse(acc)
+    } else {
+        let e0 = head(evs);
+        let r1 = tail(evs);
+        let e1 = (if pairp(r1) { head(r1) } else { None });
+        let r2 = (if pairp(r1) { tail(r1) } else { None });
+        let e2 = (if pairp(r2) { head(r2) } else { None });
+        let p0 = head(e0);
+        let pk0 = tail(e0);
+        if (pairp(e1) &&
+            pairp(e2) &&
+            (xa_dwc_pk_kind(pk0) == 19) &&
+            (xa_dwc_pk_arg(pk0) == 16) &&
+            (head(e1) == al_wrap((p0 + 4))) &&
+            (xa_dwc_pk_kind(tail(e1)) == 18) &&
+            (xa_dwc_ev_target(e1, fnlen, true) < 0) &&
+            (!(al_truthy(&(xa_dwc_cs_target_in_p(tgts, al_wrap((p0 + 4))))))) &&
+            (head(e2) == al_wrap((p0 + 8))) &&
+            (xa_dwc_pk_kind(tail(e2)) == 20) &&
+            (xa_dwc_pk_arg(tail(e2)) == 16) &&
+            (!(al_truthy(&(xa_dwc_cs_target_in_p(tgts, al_wrap((p0 + 8)))))))) {
+            xa_dwa_mark_call_brackets(tail(r2), fnlen, tgts, cons(cons(head(e2), xa_dwc_pk(4, 22, 16)), cons(e1, cons(e0, acc))))
+        } else {
+            xa_dwa_mark_call_brackets(r1, fnlen, tgts, cons(e0, acc))
         }
     }
 }
@@ -203,7 +297,8 @@ pub fn xa_dwa_pre_clean_p(s: Val, off: Val, i: Val, end: Val) -> Val {
     }
 }
 
-/// First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil.
+/// First prologue `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`
+/// (skipping closed `stp; bl; ldp` call brackets marked with kind 22), or nil.
 pub fn xa_dwa_find_stp(evs: Val) -> Val {
     if evs.is_none() {
         None
@@ -211,7 +306,15 @@ pub fn xa_dwa_find_stp(evs: Val) -> Val {
         let pk = tail(head(evs));
         ((xa_dwc_pk_kind(pk) == 19) && ((xa_dwc_pk_arg(pk) > 0) && ((xa_dwc_pk_arg(pk) & 7) == 0)))
     })) {
-        head(evs)
+        let r1 = tail(evs);
+        let r2 = (if pairp(r1) { tail(r1) } else { None });
+        if (pairp(r2) &&
+            (xa_dwc_pk_kind(tail(head(r2))) == 22) &&
+            (head(head(r2)) == al_wrap((head(head(evs)) + 8)))) {
+            xa_dwa_find_stp(tail(r2))
+        } else {
+            head(evs)
+        }
     } else {
         xa_dwa_find_stp(tail(evs))
     }
@@ -362,7 +465,7 @@ pub fn xa_dwa_cs_mark(evs: Val, p: Val, acc: Val) -> Val {
 }
 
 /// Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-/// flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
+/// flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.
 pub fn xa_dwarf_a64_link(cmod: Val, code_chunks: Val, rt_data: Val, udata: Val, jit_note_p: Val) -> Val {
     if xa_cmod_xcmdbg(cmod).is_none() {
         xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p)
@@ -378,7 +481,8 @@ pub fn xa_dwarf_a64_link(cmod: Val, code_chunks: Val, rt_data: Val, udata: Val, 
                 } else {
                     None
                 }
-            }
+            },
+            xa_cmod_xcmdbg(cmod)
         ]
     }
 }

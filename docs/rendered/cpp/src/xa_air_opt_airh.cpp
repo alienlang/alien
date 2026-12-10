@@ -4176,14 +4176,7 @@ inline std::string al_string_downcase(std::string s) {
     const auto cnt1 = al_nth(int64_t{3}, dr);
     const auto sub1 = al_nth(int64_t{4}, dr);
     const auto nfacts = xa_air_opt_h_inline_rename_facts(cfacts, sub1, nullptr);
-    const auto csrc = [&]() -> AlVal {
-      const auto s = xa_air_inst_src(cins);
-      if (al_is_null(s)) {
-        return call_src;
-      } else {
-        return s;
-      }
-    }();
+    const auto csrc = xa_dws_inl_merge(xa_air_inst_src(cins), call_src);
     const auto nins = xa_air_mk_inst(ndsts, op, nargs, nfacts, csrc, xa_air_inst_attrs(cins));
     return xa_air_opt_h_inline_clone_insts(
       cinsts,
@@ -4385,14 +4378,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_opt_h_inline_clone_term(auto term, auto post_bname, auto call_src, auto inl_subst, auto bname_map) {
   const auto opstr = al_str(xa_air_term_op(term));
   const auto targs = xa_air_term_args(term);
-  const auto tsrc = [&]() -> AlVal {
-    const auto s = xa_air_term_src(term);
-    if (al_is_null(s)) {
-      return call_src;
-    } else {
-      return s;
-    }
-  }();
+  const auto tsrc = xa_dws_inl_merge(xa_air_term_src(term), call_src);
   if (al_equal(opstr, "ret")) {
     const auto srets = xa_air_opt_h_inline_subst_ops(targs, inl_subst, nullptr);
     return xa_air_mk_term(
@@ -4443,14 +4429,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_air_opt_h_inline_clone_term_tc(auto term, auto post_bname, auto call_src, auto inl_subst, auto bname_map, auto frets, auto used_names, auto cur_vt, auto cnt) {
   const auto opstr = al_str(xa_air_term_op(term));
   const auto targs = xa_air_term_args(term);
-  const auto tsrc = [&]() -> AlVal {
-    const auto s = xa_air_term_src(term);
-    if (al_is_null(s)) {
-      return call_src;
-    } else {
-      return s;
-    }
-  }();
+  const auto tsrc = xa_dws_inl_merge(xa_air_term_src(term), call_src);
   if (al_equal(opstr, "ret")) {
     const auto srets = xa_air_opt_h_inline_subst_ops(targs, inl_subst, nullptr);
     return al_list(
@@ -5057,6 +5036,7 @@ inline std::string al_string_downcase(std::string s) {
         const auto cni = al_len(cinsts);
         const auto ret_args = xa_air_term_args(xa_air_blk_term(cblk0));
         const auto csrc = xa_air_inst_src(ins);
+        const auto isrc = xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), al_list(cur_bid, i, cnt));
         const auto bp = xa_air_opt_h_inline_bind_params(
           cparams,
           cargs,
@@ -5072,7 +5052,7 @@ inline std::string al_string_downcase(std::string s) {
           cinsts,
           int64_t{0},
           cni,
-          csrc,
+          isrc,
           al_nth(int64_t{0}, bp),
           al_nth(int64_t{1}, bp),
           al_nth(int64_t{2}, bp),
@@ -5165,7 +5145,7 @@ inline std::string al_string_downcase(std::string s) {
           cblocks,
           bname_map,
           post_bn,
-          csrc,
+          xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), al_list(cur_bid, i, cnt)),
           xa_air_fn_rets(callee),
           u1,
           vt1,

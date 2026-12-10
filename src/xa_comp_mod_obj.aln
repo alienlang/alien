@@ -980,9 +980,21 @@
       (xa-append-fast tb0 (xa-rt-ffi-bmi2-x64-ir))
       tb0)))
 
+;; Emit ELF64 object bytes from `bundle`, enriching with DWARF 4 debug info (locals, params, statement lines,
+;; inlined subroutines) when `td` carries a `-g` source description in slot 8.
+(def- xa-obj-emit-elf-with-dbg (bundle cmod td) (!fs-ro !try)
+  (let ((dbg (if (and (pairp td) (not (xa-tgt-wasm-p td))) (nth 8 td) nil)))
+    (if (null dbg)
+      (xa-obj-elf-emit bundle)
+      (let* ((sp (xa-dwo-split-xdbg-bundle bundle))
+             (obj (xa-obj-elf-emit (car sp)))
+             (tt (xa-cmod-typtbl cmod))
+             (extra (vec (cdr sp) (xa-cmod-xcmdbg cmod) (xa-cmod-xcmfuns cmod) (if (pairp tt) (car tt) nil))))
+        (xa-dwarf-obj-add-ext obj dbg extra)))))
+
 ;; Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 (def- xa-obj-finish-x64-tmpl (cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-                              has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode)
+                              has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode) (!fs-ro !try)
   (let* ((_chk-chain (if (equal (xa-air-rt-target-chain "x86-64") (cons "static" (xa-air-rt-target-chain "x86-64-linux"))) nil (error "xa-obj-finish-x64-tmpl: x86-64 impl chain diverged")))
          (hyb (xa-obj-x64-compile-rt-hybrid tgt-desc u-refs0 extra-roots link-mode bclo-refs0 bclo-tbl cmod0 cmod2 ra-tgt))
          (cmod3 (nth 0 hyb))
@@ -1047,7 +1059,7 @@
                       (cons 'rt-bss-labels rt-bss-labels)
                       (cons 'target tgt-desc)))
          (bundle (xa-obj-x64-emit-bundle-with-tmpl ncode ndata (cadr rt-split) gdefs ext-syms bopts rt-pos rt-sdefs rt-cacc)))
-    (xa-obj-elf-emit bundle)))
+    (xa-obj-emit-elf-with-dbg bundle modf tgt-desc)))
 
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes check-p) (!fs-ro !try)
@@ -1076,7 +1088,8 @@
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil
                     (xa-obj-x64-irs-rt-refs (cons entry-ir (cons cb-enter-ir (cons exp-ir (cons cb-ir u-irs)))) (map) nil)))
-         (extra-roots (xa-obj-rt-roots-for-opts cmod2 lib-p has-ffi exact-p t ir-refs bclo-flbls))
+         (eb-roots (if (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)) (xa-ffi-eb-rt-roots) nil))
+         (extra-roots (xa-append-fast eb-roots (xa-obj-rt-roots-for-opts cmod2 lib-p has-ffi exact-p t ir-refs bclo-flbls)))
          (u-refs0 (if uses-jit-p nil (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil)))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2)))
@@ -1167,7 +1180,7 @@
               (xa-obj-coff-emit bundle)
               (let ((tt (xa-cmod-typtbl cmod0)))
                 (xa-obj-coff-emit-dbg bundle dbg (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil)))))
-          (xa-obj-elf-emit bundle))))))
+          (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))))
 
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 ;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
@@ -1316,9 +1329,11 @@
                      (t main-ir0)))
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil (xa-obj-a64-irs-rt-refs (cons entry-ir (cons exp-ir (cons cb-ir u-irs))) (map) nil)))
-         (extra-roots (xa-obj-a64-jit-roots uses-jit-p
-                        (xa-obj-a64-darwin-main-roots apple-p lib-p
-                          (xa-obj-rt-roots-for-opts cmod2 lib-p has-ffi exact-p nil ir-refs bclo-flbls))))
+         (eb-roots (if (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)) (xa-ffi-eb-rt-roots) nil))
+         (extra-roots (xa-append-fast eb-roots
+                        (xa-obj-a64-jit-roots uses-jit-p
+                          (xa-obj-a64-darwin-main-roots apple-p lib-p
+                            (xa-obj-rt-roots-for-opts cmod2 lib-p has-ffi exact-p nil ir-refs bclo-flbls)))))
          (u-refs0 (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2)))
@@ -1391,7 +1406,7 @@
          (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map))))
          (_xcol (xa-obj-check-extern-collisions exts
                   (xa-obj-a64-label-set data-all (xa-obj-a64-label-set code-all (xa-obj-pair-key-set (cddr rt-split) (map)))))))
-    (list code-all data-all (cadr rt-split) gdefs (cddr rt-split))))
+    (list code-all data-all (cadr rt-split) gdefs (cddr rt-split) (xa-cmod-xcmdbg modf))))
 
 ;; Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
 (def xa-obj-a64-build-bundle (ir lib-p lib-pfx minos sdk exts tgt-desc)
@@ -1406,15 +1421,27 @@
 
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes check-p) (!fs-ro !try)
-  (let ((bundle (xa-obj-a64-build-bundle
-                  (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p)
-                  lib-p lib-pfx minos sdk exts tgt-desc)))
-    (if (xa-tgt-apple-p tgt-desc)
-      (let* ((pb (xa-obj-prune-bss-bundle bundle))
-             (obj (xa-obj-macho-emit pb))
-             (dbg (nth 8 tgt-desc)))
-        (if (null dbg) obj (xa-dwarf-obj-macho-add obj dbg (cons (xa-obj-b-locals pb) (xa-obj-b-globals pb)))))
-      (xa-obj-elf-emit bundle))))
+  (let* ((ir (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p))
+         (dctx (nth 5 ir))
+         (bundle (xa-obj-a64-build-bundle ir lib-p lib-pfx minos sdk exts tgt-desc))
+         (dbg (if (and (pairp tgt-desc) (not (xa-tgt-wasm-p tgt-desc))) (nth 8 tgt-desc) nil)))
+    (cond
+      ((xa-tgt-apple-p tgt-desc)
+       (let* ((sp (if (null dbg) (cons bundle nil) (xa-dwo-split-xdbg-bundle bundle)))
+              (pb (xa-obj-prune-bss-bundle (car sp)))
+              (obj (xa-obj-macho-emit pb)))
+         (if (null dbg)
+           obj
+           (let* ((tt (xa-cmod-typtbl cmod0))
+                  (extra (vec (cdr sp) dctx (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil))))
+             (xa-dwarf-obj-macho-add-ext obj dbg (cons (xa-obj-b-locals pb) (xa-obj-b-globals pb)) extra)))))
+      ((null dbg) (xa-obj-elf-emit bundle))
+      (t
+       (let* ((sp (xa-dwo-split-xdbg-bundle bundle))
+              (obj (xa-obj-elf-emit (car sp)))
+              (tt (xa-cmod-typtbl cmod0))
+              (extra (vec (cdr sp) dctx (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil))))
+         (xa-dwarf-obj-add-ext obj dbg extra))))))
 
 ;; Find the last '/' index in path string s, or -1 if none.
 (def xa-obj-last-slash-loop (s i last)
@@ -1590,7 +1617,11 @@
                    (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash)
                    fp-contract))
          (wdbg (if (and (xa-tgt-wasm-p td) (not (null (nth 8 td)))) (get (nth 8 td) "dbg") nil))
-         (cmod0 (if (null wdbg) cmod0a (xa-cmod-upd cmod0a :dbg (xa-dws-ctx (nth 1 wdbg)))))
+         (odbg (if (and (pairp td) (not (xa-tgt-wasm-p td))) (nth 8 td) nil))
+         (dctx (cond ((not (null wdbg)) (xa-dws-ctx (nth 1 wdbg)))
+                     ((and (pairp odbg) (fx> (xa-list-len odbg) 5)) (nth 5 odbg))
+                     (t nil)))
+         (cmod0 (if (null dctx) cmod0a (xa-cmod-upd cmod0a :dbg dctx)))
          (ffi (xa-cmod-ffi cmod0))
          (exts (if (pairp ffi) (car ffi) nil))
          (exps (if (pairp ffi) (cdr ffi) nil))
@@ -1926,8 +1957,15 @@
                     (if (fx> mn mx)
                       (error (cat "--wasm-min-pages (" (str mn) ") exceeds --wasm-max-pages (" (str mx) ")")) t))
                   t))
-         ;; Descriptor slot 8 carries the --wasm-* map (wasm32, with optional "dbg") or `-g` source description (Apple Mach-O / Win64 COFF); unset keeps 8 slots.
-         (adbg (if (and (or (xa-tgt-apple-p td0) (xa-tgt-coff-p td0)) (not (null (get opts "debug-comp-dir")))) (xa-dwarf-obj-cli-dbg opts) nil))
+         ;; Descriptor slot 8 carries the --wasm-* map (wasm32, with optional "dbg") or `-g` source description
+         ;; (+ prebuilt ctx for ELF64/Mach-O 64, plain spec for Win64 COFF); unset keeps 8 slots.
+         (tname (xa-tgt-name td0))
+         (adbg (cond
+                 ((null (get opts "debug-comp-dir")) nil)
+                 ((or (xa-tgt-apple-p td0) (equal tname "x86-64-linux") (equal tname "aarch64-linux"))
+                  (let ((d0 (xa-dwarf-obj-cli-dbg opts))) (append d0 (list (xa-dws-ctx (nth 1 d0))))))
+                 ((xa-tgt-coff-p td0) (xa-dwarf-obj-cli-dbg opts))
+                 (t nil)))
          (wdbg (if (and (xa-tgt-wasm-p td0) (not (null (get opts "debug-comp-dir")))) (xa-dwarf-obj-cli-dbg opts) nil))
          (wo1 (if (null wdbg) wo (put (if (null wo) (map) wo) "dbg" wdbg)))
          (td (cond ((not (null wo1)) (xa-append-fast td0 (list wo1)))

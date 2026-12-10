@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 169 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2334,6 +2334,17 @@ export function xaAirFmtAttrsClauses(attrs: unknown, acc: unknown): unknown {
   }
 }
 
+/** Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag. */
+export function xaAirFmtSrcPos(src: unknown): unknown {
+  if (numberp(src)) {
+    return src;
+  } else if ((vecp(src) && (al_len(src) >= 2n) && al_eq(al_vec_ref(src, 0n), sym("inl")))) {
+    return al_vec_ref(src, 1n);
+  } else {
+    return null;
+  }
+}
+
 /** Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing. */
 export function xaAirFmtTailClauses(facts: unknown, src: unknown, attrs: unknown): unknown {
   const c1 = (
@@ -2341,7 +2352,8 @@ export function xaAirFmtTailClauses(facts: unknown, src: unknown, attrs: unknown
       ? null
       : [xaCat3("(facts ", xaAirJoinSp(xaAirFmtFactsLoop(facts, null)), ")")]
   );
-  const c2 = ((src === null) ? c1 : xaAppendFast(c1, [xaCat3("(src ", numberToString(src), ")")]));
+  const spos = xaAirFmtSrcPos(src);
+  const c2 = ((spos === null) ? c1 : xaAppendFast(c1, [xaCat3("(src ", numberToString(spos), ")")]));
   const c3 = ((attrs === null) ? c2 : xaAppendFast(c2, xaAirFmtAttrsClauses(attrs, null)));
   return c3;
 }

@@ -1539,9 +1539,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }();
   const auto pm = al_head(ppr);
   const auto loc_s = al_tail(ppr);
-  const auto l1 = xa_dwo_line(ufs, al_at_c<1>(disp), int64_t{0});
+  const auto l1 = xa_dwo_line(ufs, al_at_c<1>(disp), nullptr, int64_t{0});
   const auto l1b = xa_dwo_bytes(l1);
-  const auto l2 = xa_dwo_line(rfs, al_append(al_at_c<3>(disp), al_list("<alien-runtime>")), al_len(l1b));
+  const auto l2 = xa_dwo_line(
+    rfs,
+    al_append(al_at_c<3>(disp), al_list("<alien-runtime>")),
+    nullptr,
+    al_len(l1b)
+  );
   const auto rg1 = xa_dw_ranges(xa_dwo_rel_runs(ufs), nullptr);
   const auto rg_s = al_cat(rg1, xa_dw_ranges(xa_dwo_rel_runs(rfs), nullptr));
   const auto i1 = xa_dwo_cu_info_pm(

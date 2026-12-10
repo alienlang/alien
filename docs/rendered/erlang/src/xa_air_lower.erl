@@ -4150,9 +4150,13 @@ xa_air_l_lookup_var(Vh, St) ->
 %% Bind a lexical variable in the environment, allocating a threaded `(mut key)` slot when the name is
 %% mutated by `__xa_setq`.
 xa_air_l_bind_lex(Nm, SsaVar, Env, St0) ->
-    St = case al_null(xa_air_l_st_fbip(St0)) of
+    StD = case al_null(xa_air_l_st_dbg(St0)) of
         true -> St0;
-        false -> xa_air_l_uniq_bind(St0, Nm, SsaVar)
+        false -> xa_dws_l_record_local(St0, Nm, SsaVar)
+    end,
+    St = case al_null(xa_air_l_st_fbip(StD)) of
+        true -> StD;
+        false -> xa_air_l_uniq_bind(StD, Nm, SsaVar)
     end,
     Sq = xa_air_l_st_setqnames(St),
     case ((Sq =:= nil orelse Sq =:= []) orelse al_null(xa_sb_has_p(Nm, Sq))) of

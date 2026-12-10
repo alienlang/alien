@@ -3538,7 +3538,11 @@ function xaBeA64PeepPairCopy16(xs, x17Ok) {
         const dlo = (al_truthy(dfwd) ? d0 : d1);
         const sq = ((al_mod(slo, 8n) === 0n) ? al_div(slo, 8n) : 999n);
         const dq = ((al_mod(dlo, 8n) === 0n) ? al_div(dlo, 8n) : 999n);
-        if (((sq >= -64n) && (sq <= 63n) && (dq >= -64n) && (dq <= 63n))) {
+        if (((sq >= -64n) &&
+          (sq <= 63n) &&
+          (dq >= -64n) &&
+          (dq <= 63n) &&
+          ((!(nth(3n, m1) === 28n)) || (dlo >= 232n)))) {
           const lr0 = (al_truthy(sfwd) ? 16n : 17n);
           const lr1 = (al_truthy(sfwd) ? 17n : 16n);
           const sr0 = (al_truthy(dfwd) ? 16n : 17n);
@@ -3960,7 +3964,7 @@ function xaBeA64PeepFpinitFind(xs, off, fuel, writtenM, prefRev) {
 }
 
 /**
- * Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off != -8`) directly with a subsequent
+ * Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off < -8`) directly with a subsequent
  * `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
  */
 // local
@@ -3999,18 +4003,10 @@ function xaBeA64PeepFoldDeadFpInit(xs, acc) {
       const q = nth(4n, ins);
       const o1 = al_wrap((q * 8n));
       const o2 = al_wrap((o1 + 8n));
-      const h1 = (
-        ((rt1 === 16n) && (!(o1 === -8n)))
-          ? xaBeA64PeepFpinitFind(r1, o1, 16n, new Map(), null)
-          : null
-      );
+      const h1 = (((rt1 === 16n) && (o1 < -8n)) ? xaBeA64PeepFpinitFind(r1, o1, 16n, new Map(), null) : null);
       const rt1n = ((h1 === null) ? rt1 : head(h1));
       const r1a = ((h1 === null) ? r1 : tail(h1));
-      const h2 = (
-        ((rt2 === 16n) && (!(o2 === -8n)))
-          ? xaBeA64PeepFpinitFind(r1a, o2, 16n, new Map(), null)
-          : null
-      );
+      const h2 = (((rt2 === 16n) && (o2 < -8n)) ? xaBeA64PeepFpinitFind(r1a, o2, 16n, new Map(), null) : null);
       const rt2n = ((h2 === null) ? rt2 : head(h2));
       const r1b = ((h2 === null) ? r1a : tail(h2));
       if (((h1 === null) && (h2 === null))) {

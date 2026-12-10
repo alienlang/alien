@@ -1969,7 +1969,11 @@ def xa_be_a64_peep_pair_copy16(xs, x17_ok):
                 dlo = (d0 if al_truthy(dfwd) else d1)
                 sq = (al_div(slo, 8) if al_num_eq((slo % 8), 0) else 999)
                 dq = (al_div(dlo, 8) if al_num_eq((dlo % 8), 0) else 999)
-                if ((sq >= -64) and (sq <= 63) and (dq >= -64) and (dq <= 63)):
+                if ((sq >= -64) and
+                    (sq <= 63) and
+                    (dq >= -64) and
+                    (dq <= 63) and
+                    ((not al_num_eq(nth(3, m1), 28)) or (dlo >= 232))):
                     lr0 = (16 if al_truthy(sfwd) else 17)
                     lr1 = (17 if al_truthy(sfwd) else 16)
                     sr0 = (16 if al_truthy(dfwd) else 17)
@@ -2263,7 +2267,7 @@ def xa_be_a64_peep_fpinit_find(xs, off, fuel, written_m, pref_rev):
         else:
             return None
 
-# Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off != -8`) directly with a subsequent
+# Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off < -8`) directly with a subsequent
 # `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
 # local
 def xa_be_a64_peep_fold_dead_fp_init(xs, acc):
@@ -2303,14 +2307,14 @@ def xa_be_a64_peep_fold_dead_fp_init(xs, acc):
             o2 = al_wrap((o1 + 8))
             h1 = (
                 xa_be_a64_peep_fpinit_find(r1, o1, 16, {}, None)
-                if (al_num_eq(rt1, 16) and (not al_num_eq(o1, -8)))
+                if (al_num_eq(rt1, 16) and (o1 < -8))
                 else None
             )
             rt1n = (rt1 if (h1 is None) else head(h1))
             r1a = (r1 if (h1 is None) else tail(h1))
             h2 = (
                 xa_be_a64_peep_fpinit_find(r1a, o2, 16, {}, None)
-                if (al_num_eq(rt2, 16) and (not al_num_eq(o2, -8)))
+                if (al_num_eq(rt2, 16) and (o2 < -8))
                 else None
             )
             rt2n = (rt2 if (h2 is None) else head(h2))

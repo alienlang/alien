@@ -4395,14 +4395,27 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 		irList := func() any { if alTruthy(isrP) { return irPp }; return xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM) }()
 		minGuard := func() any { if alTruthy(xaBeA64FrFramelessP(fr)) { return 0 }; return alWrap((totBytes + 16)) }()
 		chk := func() any { if alTruthy(checkP) { return xaBeA64CheckIrFull(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP, minGuard) }; return alCons(true, nil) }()
+		dfin := xaDwsA64FinishFn(
+			irList,
+			alTail(em),
+			xaBeA64FnLbl(fname, fnLblMap),
+			airLFn,
+			locMap,
+			vmap,
+			fr,
+			(!(alEq(irRcs, irTco))),
+			(!(alEq(irList, irPp))),
+			newCmod,
+			evP,
+		)
 		if (alHead(chk) == nil) {
 			return xaAirErr(alCat("Post-emission A64 IR check failed in ", alCat(fname, alCat(": ", xaBeA64JoinErrs(alTail(chk))))))
 		} else {
 			return xaAirOk(
 				xaBeA64EvPayload(
 					evP,
-					func() any { if alTruthy(evP) { return irList }; return xaDwsA64Label(irList, alTail(em), xaBeA64FnLbl(fname, fnLblMap)) }(),
-					xaDwsX64Reset(newCmod),
+					alHead(dfin),
+					alTail(dfin),
 					[]any{nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)},
 					[]any{
 						airLFn,
@@ -4547,7 +4560,7 @@ func xaBeA64CompileModLoop(funcs any, fnLblMap any, dataMap any, cmod any, fastR
 // Fork a clean per-worker `cmod` with a disjoint label-id base and empty local intern logs for parallel compilation.
 func xaBeA64CmodChunkInit(mod any, baseId any) any {
 	v := alTail(alTail(alTail(mod)))
-	nv := alPut(alPut(alPut(alPut(alPut(alPut(v, 5, nil), 7, nil), 9, nil), 11, nil), 12, nil), 13, nil)
+	nv := alPut(alPut(alPut(alPut(alPut(alPut(alPut(v, 5, nil), 7, nil), 9, nil), 11, nil), 12, nil), 13, nil), 23, xaDwsDbgWorker(alAt(v, 23), baseId))
 	return alCons(nil, alCons(nil, alCons(baseId, nv)))
 }
 
@@ -4669,7 +4682,7 @@ func xaBeA64ParMergeRes(resVec any, idx any, nchunks any, cmod any, newId any, i
 				resVec,
 				alWrap((idx + 1)),
 				nchunks,
-				cmod,
+				xaDwsMergeDbgCm(cmod, cm),
 				newId,
 				xaRevPrepend(cirs, irsRev),
 				xaBeA64ParMergeIntern(csymord, syms),
@@ -4845,7 +4858,7 @@ func xaBeA64ParMergePackedRes(resVec any, idx any, nchunks any, cmod any, newId 
 				resVec,
 				alWrap((idx + 1)),
 				nchunks,
-				cmod,
+				xaDwsMergeDbgCm(cmod, cm),
 				newId,
 				alCons(ch, chunksRev),
 				xaBeA64ParMergeIntern(csymord, syms),
@@ -5704,7 +5717,7 @@ func xaBeA64ParMergeFusedRes(resVec any, idx any, nchunks any, cmod any, newId a
 				resVec,
 				alWrap((idx + 1)),
 				nchunks,
-				cmod,
+				xaDwsMergeDbgCm(cmod, cm),
 				newId,
 				alCons(ch, chunksRev),
 				xaRevPrepend(curefs, urefsRev),

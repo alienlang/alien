@@ -3045,14 +3045,7 @@ pub fn xa_air_opt_h_inline_clone_insts(cinsts: Val, i: Val, n: Val, call_src: Va
         let cnt1 = nth(3, dr);
         let sub1 = nth(4, dr);
         let nfacts = xa_air_opt_h_inline_rename_facts(cfacts, sub1, None);
-        let csrc = {
-            let s = xa_air_inst_src(cins);
-            if s.is_none() {
-                call_src
-            } else {
-                s
-            }
-        };
+        let csrc = xa_dws_inl_merge(xa_air_inst_src(cins), call_src);
         let nins = xa_air_mk_inst(ndsts, op, nargs, nfacts, csrc, xa_air_inst_attrs(cins));
         xa_air_opt_h_inline_clone_insts(cinsts, al_wrap((i + 1)), n, call_src, u1, vt1, cnt1, sub1, cons(nins, acc))
     }
@@ -3184,14 +3177,7 @@ pub fn xa_air_opt_h_inline_rewrite_term_ops(ops: Val, inl_subst: Val, bname_map:
 pub fn xa_air_opt_h_inline_clone_term(term: Val, post_bname: Val, call_src: Val, inl_subst: Val, bname_map: Val) -> Val {
     let opstr = xa_air_term_op(term).to_string();
     let targs = xa_air_term_args(term);
-    let tsrc = {
-        let s = xa_air_term_src(term);
-        if s.is_none() {
-            call_src
-        } else {
-            s
-        }
-    };
+    let tsrc = xa_dws_inl_merge(xa_air_term_src(term), call_src);
     if (opstr == "ret") {
         let srets = xa_air_opt_h_inline_subst_ops(targs, inl_subst, None);
         xa_air_mk_term("jump", vec![vec![sym("blk-ref"), post_bname, srets]], tsrc, None)
@@ -3228,14 +3214,7 @@ pub fn xa_air_opt_h_inline_tc_fresh_dsts(frets: Val, i: Val, n: Val, used_names:
 pub fn xa_air_opt_h_inline_clone_term_tc(term: Val, post_bname: Val, call_src: Val, inl_subst: Val, bname_map: Val, frets: Val, used_names: Val, cur_vt: Val, cnt: Val) -> Val {
     let opstr = xa_air_term_op(term).to_string();
     let targs = xa_air_term_args(term);
-    let tsrc = {
-        let s = xa_air_term_src(term);
-        if s.is_none() {
-            call_src
-        } else {
-            s
-        }
-    };
+    let tsrc = xa_dws_inl_merge(xa_air_term_src(term), call_src);
     if (opstr == "ret") {
         let srets = xa_air_opt_h_inline_subst_ops(targs, inl_subst, None);
         vec![
@@ -3648,8 +3627,9 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 let cni = cinsts.len();
                 let ret_args = xa_air_term_args(xa_air_blk_term(cblk0));
                 let csrc = xa_air_inst_src(ins);
+                let isrc = xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), vec![cur_bid, i, cnt]);
                 let bp = xa_air_opt_h_inline_bind_params(cparams, cargs, csrc, used_names, cur_vt, cnt, HashMap::new(), acc, 0);
-                let cl = xa_air_opt_h_inline_clone_insts(cinsts, 0, cni, csrc, nth(0, bp), nth(1, bp), nth(2, bp), nth(3, bp), nth(4, bp));
+                let cl = xa_air_opt_h_inline_clone_insts(cinsts, 0, cni, isrc, nth(0, bp), nth(1, bp), nth(2, bp), nth(3, bp), nth(4, bp));
                 let srets = xa_air_opt_h_inline_subst_ops(ret_args, nth(3, cl), None);
                 let br = xa_air_opt_h_inline_bind_rets(dsts, srets, csrc, ret_subst, nth(4, cl), 0);
                 let net_added = al_wrap((al_wrap((cni + al_wrap((nth(5, bp) + nth(2, br))))) - 1));
@@ -3684,7 +3664,7 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 let blks_m1 = (if (cur_bid < orig_nb) { map_put(blks_m, cur_bid, pre_blk) } else { blks_m });
                 let ex1 = (if (cur_bid >= orig_nb) { map_put(extra_blks_m, cur_bid, pre_blk) } else { extra_blks_m });
                 let crpo = head(xa_air_opt_blks_rpo(cblocks, xa_air_fn_blkidx(callee)));
-                let clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, csrc, xa_air_fn_rets(callee), u1, vt1, cnt1, inl_sub1, next_bid, ex1);
+                let clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), vec![cur_bid, i, cnt]), xa_air_fn_rets(callee), u1, vt1, cnt1, inl_sub1, next_bid, ex1);
                 let u2 = nth(0, clb);
                 let vt2 = nth(1, clb);
                 let cnt2 = nth(2, clb);

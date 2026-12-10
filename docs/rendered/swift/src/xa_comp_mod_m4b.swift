@@ -1622,7 +1622,7 @@ func xaAirM4bInlineBlock(_ ins: Any?, _ i: Any?, _ n: Any?, _ curName: Any?, _ p
                 blocks,
                 bmap,
                 post.0,
-                src,
+                xaDwsInlCtx(src, xaAirFnName(cand), post.0),
                 nth(0, bp),
                 nth(1, bp),
                 nth(2, bp),
@@ -2488,7 +2488,9 @@ func xaAirM4bParFusedChunk(_ task: Any?) -> Any? {
             _quos,
             nil,
             _data,
-            xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, nil)
+            xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, nil),
+            _dbg,
+            xaDwsDbgWorker(xaCmodXcmdbg(cmodp), baseId)
         )
         let bcloTbl = ({
             if initJitP != nil {
@@ -2548,7 +2550,8 @@ func xaAirM4bParFusedChunk(_ task: Any?) -> Any? {
             xaCmodXcmstrord(mf),
             xaCmodXcmbigord(mf),
             mfq,
-            mfd
+            mfd,
+            xaCmodXcmdbg(mf)
         ]
         return [pchunk, jitF, bclos, (jitF != nil ? nil : rtRefs)]
     }
@@ -3417,7 +3420,9 @@ func xaAirM4bParFusedHfuncChunk(_ task: Any?) -> Any? {
         _quos,
         nil,
         _data,
-        nil
+        nil,
+        _dbg,
+        xaDwsDbgWorker(xaCmodXcmdbg(cmodw), baseId)
     )
     let bcloTbl = ({
         if initJitP != nil {
@@ -3476,7 +3481,8 @@ func xaAirM4bParFusedHfuncChunk(_ task: Any?) -> Any? {
         xaCmodXcmstrord(mf),
         xaCmodXcmbigord(mf),
         mfq,
-        mfd
+        mfd,
+        xaCmodXcmdbg(mf)
     ]
     return [pchunk, jitF, bclos, (jitF != nil ? nil : rtRefs)]
 }

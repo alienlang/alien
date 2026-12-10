@@ -2795,7 +2795,7 @@ def xa_air_opt_h_inline_clone_insts(cinsts, i, n, call_src, used_names, cur_vt, 
         cnt1 = nth(3, dr)
         sub1 = nth(4, dr)
         nfacts = xa_air_opt_h_inline_rename_facts(cfacts, sub1, None)
-        csrc = (lambda s: (call_src if (s is None) else s))(xa_air_inst_src(cins))
+        csrc = xa_dws_inl_merge(xa_air_inst_src(cins), call_src)
         nins = xa_air_mk_inst(ndsts, op, nargs, nfacts, csrc, xa_air_inst_attrs(cins))
         return xa_air_opt_h_inline_clone_insts(cinsts, al_wrap((i + 1)), n, call_src, u1, vt1, cnt1, sub1, cons(nins, acc))
 
@@ -2908,7 +2908,7 @@ def xa_air_opt_h_inline_rewrite_term_ops(ops, inl_subst, bname_map, acc):
 def xa_air_opt_h_inline_clone_term(term, post_bname, call_src, inl_subst, bname_map):
     opstr = str(xa_air_term_op(term))
     targs = xa_air_term_args(term)
-    tsrc = (lambda s: (call_src if (s is None) else s))(xa_air_term_src(term))
+    tsrc = xa_dws_inl_merge(xa_air_term_src(term), call_src)
     if al_equal(opstr, "ret"):
         srets = xa_air_opt_h_inline_subst_ops(targs, inl_subst, None)
         return xa_air_mk_term("jump", [[sym("blk-ref"), post_bname, srets]], tsrc, None)
@@ -2941,7 +2941,7 @@ def xa_air_opt_h_inline_tc_fresh_dsts(frets, i, n, used_names, cur_vt, cnt, dsts
 def xa_air_opt_h_inline_clone_term_tc(term, post_bname, call_src, inl_subst, bname_map, frets, used_names, cur_vt, cnt):
     opstr = str(xa_air_term_op(term))
     targs = xa_air_term_args(term)
-    tsrc = (lambda s: (call_src if (s is None) else s))(xa_air_term_src(term))
+    tsrc = xa_dws_inl_merge(xa_air_term_src(term), call_src)
     if al_equal(opstr, "ret"):
         srets = xa_air_opt_h_inline_subst_ops(targs, inl_subst, None)
         return [
@@ -3303,8 +3303,9 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, f
                 cni = al_len(cinsts)
                 ret_args = xa_air_term_args(xa_air_blk_term(cblk0))
                 csrc = xa_air_inst_src(ins)
+                isrc = xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), [cur_bid, i, cnt])
                 bp = xa_air_opt_h_inline_bind_params(cparams, cargs, csrc, used_names, cur_vt, cnt, {}, acc, 0)
-                cl = xa_air_opt_h_inline_clone_insts(cinsts, 0, cni, csrc, nth(0, bp), nth(1, bp), nth(2, bp), nth(3, bp), nth(4, bp))
+                cl = xa_air_opt_h_inline_clone_insts(cinsts, 0, cni, isrc, nth(0, bp), nth(1, bp), nth(2, bp), nth(3, bp), nth(4, bp))
                 srets = xa_air_opt_h_inline_subst_ops(ret_args, nth(3, cl), None)
                 br = xa_air_opt_h_inline_bind_rets(dsts, srets, csrc, ret_subst, nth(4, cl), 0)
                 net_added = al_wrap((al_wrap((cni + al_wrap((nth(5, bp) + nth(2, br))))) - 1))
@@ -3339,7 +3340,7 @@ def xa_air_opt_h_inline_insts(insts, i, n, caller_name, caller_caps, cand_map, f
                 blks_m1 = (map_put(blks_m, cur_bid, pre_blk) if (cur_bid < orig_nb) else blks_m)
                 ex1 = (map_put(extra_blks_m, cur_bid, pre_blk) if (cur_bid >= orig_nb) else extra_blks_m)
                 crpo = head(xa_air_opt_blks_rpo(cblocks, xa_air_fn_blkidx(callee)))
-                clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, csrc, xa_air_fn_rets(callee), u1, vt1, cnt1, inl_sub1, next_bid, ex1)
+                clb = xa_air_opt_h_inline_clone_blks_rpo_tc(crpo, cblocks, bname_map, post_bn, xa_dws_inl_ctx(csrc, xa_air_fn_name(callee), [cur_bid, i, cnt]), xa_air_fn_rets(callee), u1, vt1, cnt1, inl_sub1, next_bid, ex1)
                 u2 = nth(0, clb)
                 vt2 = nth(1, clb)
                 cnt2 = nth(2, clb)

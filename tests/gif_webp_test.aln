@@ -1323,8 +1323,34 @@
                  (t (wp/pack-argb 127 40 50 220)))))
       (fill-meta-quad-toks! (i32-vec-set ta i px) (fx+ i 1) n))))
 
-;; Verifies consolidate-clusters! debits rem and fails closed when streaming leaves tiny remaining budget,
-;; and sim-cc-loop! debits full match pixel span on a 4096x1 flat image.
+;; Finds k ARGB colors hashing to the same Fibonacci palette bucket b for collision budget regressions.
+(def- find-fib-colliding ((b i64) (x i64) (need i64) (acc (list i64))) -> (list i64)
+  (if (fx<= need 0)
+    (reverse acc)
+    (let ((argb (fxor -16777216 x)))
+      (if (fx= (we/fib-hash-bucket argb) b)
+        (find-fib-colliding b (fx+ x 1) (fx- need 1) (cons argb acc))
+        (find-fib-colliding b (fx+ x 1) need acc)))))
+
+;; Converts packed ARGB word to little-endian RGBA u32 for u8-vec-set-u32.
+(def- argb->rgba-u32 ((argb i64)) -> i64
+  (fxor (fxand (fxshr argb 16) 255)
+        (fxor (fxshl (fxand (fxshr argb 8) 255) 8)
+              (fxor (fxshl (fxand argb 255) 16) 4278190080))))
+
+;; Fills an n-pixel RGBA8 image with 3 colliding palette colors (optional 254 unique tail colors to force Branch B abort).
+(def- fill-collide-rgba! ((c0 i64) (c1 i64) (c2 i64) (abort? bool) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let ((px (cond
+                ((fx= i 0) c0)
+                ((fx= i 1) c1)
+                ((or (not abort?) (fx< i (fx- n 254))) c2)
+                (t (argb->rgba-u32 (fxor -16777216 (fx+ 1000000 (fx- i (fx- n 254)))))))))
+      (fill-collide-rgba! c0 c1 c2 abort? (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Verifies consolidate-clusters! and meta-flush-tx! fail closed before work on tight budgets,
+;; sim-cc-loop! debits full match pixel span, and palette/Branch-B/pred-tiles fail closed before post-exhaustion allocs.
 (def- check-w4b-budget-regressions () -> bool
   (let* ((lut (weh/log2-mant-lut))
          (ta (fill-meta-quad-toks! (i32-vec-make 4096 0) 0 4096))
@@ -1332,20 +1358,86 @@
          ;; Streaming 64x64 (tw=2, th=2, 4 distinct tiles): 2*2688 + 4096 + (1+1+2+3)*1344 = 18880.
          ;; Tight budget 19380 leaves 500 after streaming -> consolidate-clusters! must fail closed (< 1344).
          (mr-tight (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 19380))
+         ;; Budget 6081 exhausts inside meta-flush-tx! on band 0 tile 1 (rem1 = 1 - 1344 = -1343) before best-cluster!.
+         ;; An empty log2 LUT makes any best-cluster! call (the old post-exhaustion work) raise Index out of bounds.
+         (mr-flush (weh/build-meta-huff-opts "" ta tb 4096 64 64 0 5 1 6081))
          (mr-full (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 10000000))
          ;; 4096x1 flat image (n=4096, 1 literal + 1 match of len=4095) with preset=1, palette=nil:
          ;; budget 37000 passes preflight and LZ77 (would pass under old token-only accounting), then exhausts during sim-cc-loop! match span!
          (flat-im (ok (img/image-make 4096 1 4 8 (u8-vec-make 16384 77))))
          (flat-opts (webp/webp-encode-opts 1 nil t 0 37000))
          (flat-lim (c/codec-limits 16384 16384 16777216 67108864 67108864 2048 524288))
-         (flat-res (webp/webp-lossless-encode-with-opts flat-im flat-opts flat-lim)))
+         (flat-res (webp/webp-lossless-encode-with-opts flat-im flat-opts flat-lim))
+         ;; Colliding-palette 64x64 (n=4096) tight budgets exercising encode-palette, run-validated/run-branch-b-transforms, and pred-tiles!.
+         (cols (apply vec (find-fib-colliding 0 1 3 nil)))
+         (c0 (argb->rgba-u32 (at cols 0)))
+         (c1 (argb->rgba-u32 (at cols 1)))
+         (c2 (argb->rgba-u32 (at cols 2)))
+         (im-pal3 (ok (img/image-make 64 64 4 8 (fill-collide-rgba! c0 c1 c2 nil 0 4096 (u8-vec-make 16384 0)))))
+         (im-abort (ok (img/image-make 64 64 4 8 (fill-collide-rgba! c0 c1 c2 t 0 4096 (u8-vec-make 16384 0)))))
+         (res-pal-tight (webp/webp-lossless-encode-with-opts im-pal3 (webp/webp-encode-opts 2 t t 0 20480) flat-lim))
+         (res-branch-b-tight (webp/webp-lossless-encode-with-opts im-abort (webp/webp-encode-opts 1 t t 0 20480) flat-lim))
+         (res-pred-tight (webp/webp-lossless-encode-with-opts im-abort (webp/webp-encode-opts 3 nil t 0 77824) flat-lim)))
     (and (fx= (weh/metares-k mr-tight) -1)
          (fx<= (weh/metares-rem mr-tight) 0)
+         (fx= (weh/metares-k mr-flush) -1)
+         (fx= (weh/metares-rem mr-flush) -1343)
          (fx>= (weh/metares-k mr-full) 1)
          (fx< (weh/metares-rem mr-full) (fx- 10000000 18880))
          (match flat-res
            ((res/Err e) (equal e "webp: encode work budget exceeded"))
+           ((res/Ok _) nil))
+         (match res-pal-tight
+           ((res/Err e) (equal e "webp: encode work budget exceeded"))
+           ((res/Ok _) nil))
+         (match res-branch-b-tight
+           ((res/Err e) (equal e "webp: encode work budget exceeded"))
+           ((res/Ok _) nil))
+         (match res-pred-tight
+           ((res/Err e) (equal e "webp: encode work budget exceeded"))
            ((res/Ok _) nil)))))
+
+;; Fills an n-pixel RGBA8 photo-like image: gradient plus LCG noise and repeated blocks (predictor, LZ77, color cache).
+(def- fill-photo-rgba! ((i i64) (w i64) (n i64) (s i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n)
+    out
+    (let* ((s1 (fxand (fx+ (fx* s 69069) 1) 4294967295))
+           (x (fxmod i w))
+           (y (fx/ i w))
+           (nz (fxand (fxshr s1 13) 7))
+           (blk (fx= (fxand (fxshr x 4) 3) (fxand (fxshr y 4) 3)))
+           (r (fxand (fx+ (fx* x 2) (if blk 0 nz)) 255))
+           (g (fxand (fx+ (fx* y 3) (if blk 0 (fxand nz 3))) 255))
+           (b (fxand (fx+ x y) 255)))
+      (fill-photo-rgba! (fx+ i 1) w n s1 (u8-vec-set-u32 out (fxshl i 2) (fxor 4278190080 (fxor r (fxor (fxshl g 8) (fxshl b 16)))))))))
+
+;; Runs one encode that must fail closed with the work-budget error (allocation probes for tests/run_pkg_test.aln).
+(def- alloc-case ((im img/Image) (preset i64) (pal bool) (mw i64)) -> str
+  (match (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts preset pal t 0 mw)
+                                              (c/codec-limits 16384 16384 16777216 67108864 67108864 2048 524288))
+    ((res/Err e) (if (equal e "webp: encode work budget exceeded") "WEBP_ALLOC_CASE_OK" e))
+    ((res/Ok _) "WEBP_ALLOC_CASE_UNEXPECTED_OK")))
+
+;; 512x512 colliding-palette image, optionally with the 254-color unique tail that aborts the palette scan.
+(def- collide-512 ((abort? bool)) -> img/Image
+  (let ((cols (apply vec (find-fib-colliding 0 1 3 nil))))
+    (ok (img/image-make 512 512 4 8 (fill-collide-rgba! (argb->rgba-u32 (at cols 0)) (argb->rgba-u32 (at cols 1))
+                                                        (argb->rgba-u32 (at cols 2)) abort? 0 262144
+                                                        (u8-vec-make 1048576 0))))))
+
+;; 256x256 photo-like image.
+(def- photo-256 () -> img/Image
+  (ok (img/image-make 256 256 4 8 (fill-photo-rgba! 0 256 65536 99 (u8-vec-make 262144 0)))))
+
+;; Allocation cases (each run in its own process under --gc-stats; a control is the same image refused by the
+;; preflight at max-work 1): encode-palette at mw = 5n, the palette-abort Branch-B handoff (run-validated) at mw = 5n,
+;; and encode-branch-b's color-cache rewrite at a budget inside its rem3 window (tests/run_pkg_test.aln bounds each).
+(def webp-alloc-ctl-pal () -> str (alloc-case (collide-512 nil) 2 t 1))
+(def webp-alloc-pal () -> str (alloc-case (collide-512 nil) 2 t 1310720))
+(def webp-alloc-ctl-abort () -> str (alloc-case (collide-512 t) 1 t 1))
+(def webp-alloc-abort () -> str (alloc-case (collide-512 t) 1 t 1310720))
+(def webp-alloc-ctl-cc () -> str (alloc-case (photo-256) 3 nil 1))
+(def webp-alloc-cc () -> str (alloc-case (photo-256) 3 nil 1895207))
 
 ;; Runs all W4B-D targeted regressions: 4x match copy (dist 1..5 x len 1..17 x cache), cache-hit 2-token tile boundary
 ;; (kind 0/1/2) + bit-30 tag clearing, predictor width sweep 1..17, and consolidation/sim-cc budget regressions.

@@ -1,0 +1,234 @@
+#!/usr/bin/env node
+// tests/web/desktop_vault_e2e_test.mjs -- End-to-end T3-Wasm AlienKey Credential Vault &
+// Blind Agent Auth verification (Node v24 against real dist/alien-os-desktop/vaultd.wasm
+// and DesktopHostShim, plus static CSP/zero-innerHTML/budget/manifest invariants).
+// Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 1.2, 4, 5.2, 7, 8, 9 (Wave av-3).
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+
+import { AlienVaultBridge } from '../../examples/alien_os/desktop/web/desktop_vault_bridge.mjs';
+import { DesktopHostShim, WasmDesktopKernel } from '../../examples/alien_os/desktop/web/desktop_host.mjs';
+
+const REPO = process.cwd();
+const DIST_DIR = process.env.ALIEN_DESKTOP_DIST || path.join(REPO, 'dist', 'alien-os-desktop');
+
+let passed = 0;
+async function test(name, fn) {
+  await fn();
+  passed++;
+  console.log(`  [PASS] ${name}`);
+}
+
+const manifestPath = path.join(DIST_DIR, 'desktop_manifest.json');
+assert.ok(fs.existsSync(manifestPath), `missing ${manifestPath}; run build_desktop.aln first`);
+const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+
+const vaultdPath = path.join(DIST_DIR, 'vaultd.wasm');
+const vaultdBytes = fs.readFileSync(vaultdPath);
+const akPath = path.join(DIST_DIR, 'alien_key.wasm');
+const akBytes = fs.readFileSync(akPath);
+
+function makeLocalFetch(overrideBytes = null) {
+  return async (url) => {
+    if (url === './vaultd.wasm') {
+      const b = overrideBytes || vaultdBytes;
+      return { ok: true, status: 200, arrayBuffer: async () => b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) };
+    }
+    return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+}
+
+await test('1. Manifest, budgets, 0-import vaultd.wasm, slim alien_key.wasm & preserved AOSD1', async () => {
+  assert.equal(manifest.aosd1_digest, 'a7a2cdab9c62b4309ab039a16e5541c587d29e4e13209cf27117991d26b4deb4');
+  assert.equal(manifest.kernel.exports.length, 18);
+  assert.ok(manifest.kernel.gzip_bytes <= 600000, `kernel gz=${manifest.kernel.gzip_bytes}`);
+  assert.equal(Object.keys(manifest.workers).length, 5);
+
+  const vSpec = manifest.vaultd;
+  assert.equal(vSpec.file, 'vaultd.wasm');
+  assert.equal(vSpec.max_pages, 1024);
+  assert.equal(vSpec.lazy, true);
+  const vSha = crypto.createHash('sha256').update(vaultdBytes).digest('hex');
+  assert.equal(vSpec.cid, vSha);
+  const vGz = zlib.gzipSync(vaultdBytes, { level: 9 }).length;
+  assert.ok(vGz <= 174080, `vaultd.wasm gz9 ${vGz} > 174080 (170 KiB)`);
+  const vMod = new WebAssembly.Module(vaultdBytes);
+  assert.equal(WebAssembly.Module.imports(vMod).length, 0, 'vaultd.wasm must have 0 Wasm imports');
+
+  const akSpec = manifest.alien_key_worker;
+  assert.equal(akSpec.file, 'alien_key.wasm');
+  const akGz = zlib.gzipSync(akBytes, { level: 9 }).length;
+  assert.ok(akGz <= 32768, `alien_key.wasm gz9 ${akGz} > 32768 (32 KiB)`);
+
+  for (const asset of ['desktop_vault_bridge.mjs', 'desktop_vault_worker.mjs']) {
+    const src = fs.readFileSync(path.join(DIST_DIR, asset), 'utf8').replace(/\/\/.*$/gm, '');
+    assert.ok(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), `forbidden HTML sink in ${asset}`);
+    assert.ok(!/\b(eval|new\s+Function)\s*\(/.test(src), `forbidden eval/Function in ${asset}`);
+  }
+});
+
+await test('2. Cold desktop boot performs ZERO vaultd.wasm fetches; tampered SHA-256 fails closed', async () => {
+  const kBytes = fs.readFileSync(path.join(DIST_DIR, 'alien_os_desktop.wasm'));
+  const kern = new WasmDesktopKernel(new WebAssembly.Instance(new WebAssembly.Module(kBytes), {}));
+  const shim = new DesktopHostShim(kern, { manifest });
+  shim.bootDesktop(1280, 800, 1000);
+  assert.equal(shim.alienVault.fetchCount, 0, 'cold boot must not fetch vaultd.wasm');
+
+  const badBytes = Uint8Array.from(vaultdBytes);
+  badBytes[badBytes.length - 1] ^= 1;
+  const badVault = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch(badBytes) });
+  await assert.rejects(() => badVault.ensureLoaded(), /ERR_CORRUPT: vaultd\.wasm SHA-256 mismatch/);
+});
+
+await test('3. Real vaultd.wasm Argon2id(19456,2,1) production KDF genesis + unlock + wrong-pass reject', async () => {
+  const vProd = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch() });
+  const r0 = await vProd.unlockVault('Prod-Vault-Pass#42', { prodKdf: true, freshDemo: true });
+  assert.equal(r0.ok, true, `prod unlock failed: ${r0.error}`);
+  assert.equal(r0.entries.length, 6);
+  assert.equal(vProd.fetchCount, 1);
+
+  const savedHex = vProd.vaultHex;
+  const savedAnc = vProd.anchorSha256;
+  await vProd.onLockFence();
+  assert.equal(vProd.locked, true);
+
+  // Wrong passphrase MUST fail ERR_AUTH; right passphrase unlocks persisted AOSVLT1!
+  vProd.vaultHex = savedHex; vProd.anchorSha256 = savedAnc;
+  const bad = await vProd.unlockVault('Wrong-Passphrase!', { prodKdf: true });
+  assert.equal(bad.ok, false);
+  const ok2 = await vProd.unlockVault('Prod-Vault-Pass#42', { prodKdf: true });
+  assert.equal(ok2.ok, true);
+  assert.equal(ok2.entries.length, 6);
+  await vProd.onLockFence();
+});
+
+await test('4. Root 8 reveal rules (dom=19 OK + TOTP; dom=13 agent, OS Wi-Fi & Passkey BLOCKED)', async () => {
+  const v = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch() });
+  const u = await v.unlockVault('AlienKey-Demo-2026!', { prodKdf: false, freshDemo: true });
+  assert.equal(u.ok, true);
+  // Entry 3 = GitHub Demo password, Entry 4 = GitHub 2FA TOTP, Entry 1 = OS Wi-Fi, Entry 6 = Bank Passkey
+  const revSite = await v.revealOrTotp(3, 19);
+  assert.equal(revSite.ok, true);
+  assert.equal(revSite.value, 'Synth!Demo#2026');
+
+  const revTotp = await v.revealOrTotp(4, 19);
+  assert.equal(revTotp.ok, true);
+  assert.match(revTotp.value, /^\d{6}$/);
+
+  const revAgent = await v.revealOrTotp(3, 13);
+  assert.equal(revAgent.ok, false, 'agent dom=13 must NEVER reveal password');
+
+  const revOs = await v.revealOrTotp(1, 19);
+  assert.equal(revOs.ok, false, 'OS Wi-Fi must NEVER reveal via Root 8');
+
+  const revPk = await v.revealOrTotp(6, 19);
+  assert.equal(revPk.ok, false, 'Passkey private key must NEVER reveal via Root 8');
+  await v.onLockFence();
+});
+
+await test('5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext leak, Passkey sign_count+1, Lock/SAK fence)', async () => {
+  const kBytes = fs.readFileSync(path.join(DIST_DIR, 'alien_os_desktop.wasm'));
+  const kern = new WasmDesktopKernel(new WebAssembly.Instance(new WebAssembly.Module(kBytes), {}));
+  const shim = new DesktopHostShim(kern, { manifest });
+  shim.alienVault = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch() });
+  shim.bootDesktop(1280, 800, 1000);
+  shim.unlockWithFixture('alien-demo-unlock', 1050);
+
+  const v = shim.alienVault;
+  await v.unlockVault('AlienKey-Demo-2026!', { prodKdf: false, freshDemo: true });
+
+  // CAT-OS delegation MUST fail closed
+  const osDel = v.openBlindConsent(1);
+  assert.equal(osDel.ok, false);
+
+  // Site password delegation: pre-400ms blocked, Deny blocked, >= 400ms Allow 15m -> INJECTED_BLIND (0 secrets!)
+  const m1 = v.openBlindConsent(3);
+  assert.equal(m1.ok, true);
+  const early = await v.decideBlindConsent(1, 2, { forceElapsedMs: 120 });
+  assert.equal(early.ok, false);
+  const denied = await v.decideBlindConsent(2, 1, { forceElapsedMs: 500 });
+  assert.equal(denied.ok, false);
+
+  v.openBlindConsent(3);
+  const okForm = await v.decideBlindConsent(1, 2, { forceElapsedMs: 500 });
+  assert.equal(okForm.ok, true);
+  assert.equal(okForm.exec.status, 'INJECTED_BLIND');
+  assert.equal(okForm.exec.mode, 'BROWSER_FORM');
+  assert.ok(!JSON.stringify(okForm).includes('Synth!Demo#2026'), 'SECRET MUST NEVER LEAK TO AGENT');
+
+  // Iframe hijack (topFrame = 0) blocked by Lean Root 12!
+  const hij = await v.executeBlindLease(okForm.lease.id, { topFrame: 0 });
+  assert.equal(hij.ok, false);
+
+  // Passkey delegation: Allow Once ONLY + durable sign_count=1 + updated anchor_sha256!
+  const mPk = v.openBlindConsent(6);
+  assert.equal(mPk.ok, true);
+  assert.equal(mPk.modal.passkeyOnlyOnce, true);
+  const prevAnc = v.anchorSha256;
+  const okPk = await v.decideBlindConsent(1, 1, { forceElapsedMs: 500 });
+  assert.equal(okPk.ok, true);
+  assert.equal(okPk.exec.mode, 'PASSKEY_ED25519');
+  assert.equal(okPk.exec.sign_count, 1);
+  assert.notEqual(v.anchorSha256, prevAnc, 'Passkey sign_count+1 must advance AOSVLT1 anchor');
+
+  // Path-2 HTTP header injection fails closed ERR_NOSYS on T3-Wasm!
+  const mApi = v.openBlindConsent(5);
+  assert.equal(mApi.ok, true);
+  const resApi = await v.decideBlindConsent(1, 1, { forceElapsedMs: 500 });
+  assert.equal(resApi.ok, false);
+  assert.match(resApi.exec.error, /ERR_NOSYS/);
+
+  // Desktop Lock / SAK immediately fences AlienKey (wipeAcked=true, locked=true, leases revoked!)
+  shim.triggerSak(1);
+  // Allow async onLockFence microtask to finish
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(v.locked, true);
+  assert.equal(v.wipeAcked, true);
+  assert.equal(v.entries.length, 0);
+  assert.equal(v.leases.filter((l) => l.active).length, 0);
+  const postLock = await v.executeBlindLease(okForm.lease.id);
+  assert.equal(postLock.ok, false);
+});
+
+await test('6. Responsive AlienKey FMT-COMPACT frame budgets (<=48 cmds, <=3900 B across 1280x800 & 390x844)', async () => {
+  const probe = `
+(import os_vault_ui_abi :as vui)
+(import alien_key_app :as ak)
+(def main () -> i64
+  (let* ((e1 (vui/make-vaultentrysummary 1 1 0 1 3 "Studio-5G" "" "os://wifi/studio-5g" "" nil 0 1000 0))
+         (e2 (vui/make-vaultentrysummary 2 1 0 3 8 "GitHub" "octocat" "https://github.com" "/session" t 0 1001 1))
+         (l1 (vui/make-vaultleasesummary 1 13 "alien-ai" 2 "GitHub" "https://github.com/session" 1 0 3 900000 t))
+         (d0 (ak/alien-key-app-new 1280 800))
+         (d1 (ak/alien-key-app-set-data d0 (list e1 e2) (list l1) nil 2))
+         (d2 (ak/alien-key-app-set-screen d1 (ak/SCREEN-LEASES)))
+         (d3 (ak/alien-key-app-set-consent d1 t "alien-ai (dom=13)" "https://github.com/session"))
+         (m0 (ak/alien-key-app-new 390 844))
+         (m1 (ak/alien-key-app-set-data m0 (list e1 e2) (list l1) nil 2))
+         (m3 (ak/alien-key-app-set-consent m1 nil "alien-ai (dom=13)" "https://github.com/session"))
+         (ok (and (fx<= (ak/alien-key-app-cmd-count d0) 48) (fx<= (len (ak/alien-key-app-build-frame d0)) 3900)
+                  (fx<= (ak/alien-key-app-cmd-count d1) 48) (fx<= (len (ak/alien-key-app-build-frame d1)) 3900)
+                  (fx<= (ak/alien-key-app-cmd-count d2) 48) (fx<= (len (ak/alien-key-app-build-frame d2)) 3900)
+                  (fx<= (ak/alien-key-app-cmd-count d3) 48) (fx<= (len (ak/alien-key-app-build-frame d3)) 3900)
+                  (fx<= (ak/alien-key-app-cmd-count m0) 48) (fx<= (len (ak/alien-key-app-build-frame m0)) 3900)
+                  (fx<= (ak/alien-key-app-cmd-count m1) 48) (fx<= (len (ak/alien-key-app-build-frame m1)) 3900)
+                  (fx<= (ak/alien-key-app-cmd-count m3) 48) (fx<= (len (ak/alien-key-app-build-frame m3)) 3900))))
+    (if ok 42 1)))
+`;
+  const tmp = path.join(REPO, 'examples', 'alien_os', 'desktop', 'apps', `_ak_ui_probe_${process.pid}.aln`);
+  fs.writeFileSync(tmp, probe);
+  try {
+    const out = execFileSync('./build/alien', ['--lib-dir', 'lib', '--file', tmp, '--run', 'main'], {
+      cwd: REPO, encoding: 'utf8',
+    });
+    assert.ok(out.trim().endsWith('42'), `FMT-COMPACT budget check failed: ${out}`);
+  } finally {
+    try { fs.unlinkSync(tmp); } catch (_) {}
+  }
+});
+
+console.log(`[PASS] desktop_vault_e2e_test: ${passed}/${passed} checks passed`);

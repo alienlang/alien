@@ -1106,6 +1106,7 @@ function xaBeWasmMayGrowP(ins, ng) {
     return true;
   } else if ((al_equal(op, "call.ext.raw") ||
     al_equal(op, "l.sys") ||
+    al_equal(op, "l.store.wb") ||
     al_equal(op, "call") ||
     al_equal(op, "call.u") ||
     al_equal(op, "call.clo"))) {

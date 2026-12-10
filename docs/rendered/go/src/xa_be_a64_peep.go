@@ -1513,7 +1513,7 @@ func xaBeA64PeepFoldCselOp(ins any, ins1 any) any {
 				return nil
 			}
 		}()
-		if ((cop == nil) || (!(nth(2, ins) < 31))) {
+		if ((cop == nil) || (!(nth(1, ins) < 31)) || (!(nth(2, ins) < 31))) {
 			return nil
 		} else {
 			d := nth(1, ins)
@@ -2060,6 +2060,17 @@ func xaBeA64ScalarPeepAdvSelftest() any {
 		map[any]any{},
 		nil,
 	)
+	irC16 := xaBeA64PeepPairLdst(
+		xaBeA64ParseIr("((lbl \"xfn_c16\") (ldur-x 16 29 -24) (str-x 16 28 216) (ldur-x 16 29 -16) (str-x 16 28 224) (ret))"),
+		nil,
+	)
+	irOv := xaBeA64PeepPairLdst(
+		xaBeA64ParseIr("((lbl \"xfn_ov\") (movz 16 7 0) (stp-off 16 16 29 -4) (ldur-x 1 29 -28) (stur-x 0 29 -32) (ret))"),
+		nil,
+	)
+	irBlr := xaBeA64PeepDedupTraps(xaBeA64ParseIr("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (blr 2) (brk 0) (lbl 11) (blr 2) (brk 0))"))
+	irBlx := xaBeA64PeepDedupTraps(xaBeA64ParseIr("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0))"))
+	irCtu := xaBeA64PeepDedupTraps(xaBeA64ParseIr("((stur-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))"))
 	return alAnd(
 		xaBeA64IrHasExactOpP(irJtb, []any{alSym("add-i"), 16, 0, 16}),
 		func() any {
@@ -2111,7 +2122,39 @@ func xaBeA64ScalarPeepAdvSelftest() any {
 																																	return alAnd(
 																																		xaBeA64IrHasOpP(irNilRef1, alSym("tbnz")),
 																																		func() any {
-																																			return xaBeA64IrHasOpP(irNilRef2, alSym("cmp-i"))
+																																			return alAnd(
+																																				xaBeA64IrHasOpP(irNilRef2, alSym("cmp-i")),
+																																				func() any {
+																																					return alAnd(
+																																						(!(alTruthy(xaBeA64IrHasOpP(irC16, alSym("stp-off"))))),
+																																						func() any {
+																																							return alAnd(
+																																								xaBeA64IrHasExactOpP(irOv, []any{alSym("stp-off"), 16, 16, 29, -4}),
+																																								func() any {
+																																									return alAnd(
+																																										xaBeA64IrHasExactOpP(irBlr, []any{alSym("lbl"), 11}),
+																																										func() any {
+																																											return alAnd(
+																																												xaBeA64IrHasExactOpP(irBlx, []any{alSym("lbl"), 11}),
+																																												func() any {
+																																													return alAnd(
+																																														xaBeA64IrHasExactOpP(irCtu, []any{alSym("lbl"), 11}),
+																																														func() any {
+																																															return ((xaBeA64PeepFoldCselOp([]any{alSym("add-i"), 31, 0, 1}, []any{alSym("csel"), 1, 31, 2, "eq"}) == nil) &&
+																																																(xaBeA64PeepFoldCselOp([]any{alSym("neg-r"), 31, 0}, []any{alSym("csel"), 1, 31, 2, "eq"}) == nil) &&
+																																																(xaBeA64PeepFoldCselOp([]any{alSym("mvn-r"), 31, 0}, []any{alSym("csel"), 1, 2, 31, "eq"}) == nil))
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
 																																		},
 																																	)
 																																},

@@ -1092,7 +1092,8 @@
                (jmp (xa-air-mk-term "jump" (list (list 'blk-ref entry nil)) src nil))
                (pre (xa-air-mk-blk 0 cur-name params (xa-air-list-to-vec (reverse (nth 4 bp))) jmp attrs))
                (crpo (car (xa-air-opt-blks-rpo blocks (xa-air-fn-blkidx cand))))
-               (cl (xa-air-opt-h-inline-clone-blks-rpo crpo blocks bmap (car post) src
+               (cl (xa-air-opt-h-inline-clone-blks-rpo crpo blocks bmap (car post)
+                     (xa-dws-inl-ctx src (xa-air-fn-name cand) (car post))
                      (nth 0 bp) (nth 1 bp) (nth 2 bp) (nth 3 bp) 0 (map)))
                (out (xa-air-m4b-inline-clones (nth 5 cl) 0 (nth 4 cl) (cons pre (nth 4 ctx))))
                (post-params (xa-air-m4b-inline-post-params (xa-air-inst-dsts site) (xa-air-inst-facts site) nil))
@@ -1564,7 +1565,8 @@
              (fn-lbl-map (xa-air-reg-lifted-lams-pfx-loop hfuncs1 fn-lbl-map0 objpfx 0))
              (m0 (xa-cmod-upd cmodp :code nil :cold nil :id base-id :lams nil
                    :symord nil :strord nil :bigord nil :quos nil
-                   :data (xa-air-emit-lam-clos-loop hfuncs1 fn-lbl-map top-fn fn-lbl-map0 nil)))
+                   :data (xa-air-emit-lam-clos-loop hfuncs1 fn-lbl-map top-fn fn-lbl-map0 nil)
+                   :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg cmodp) base-id)))
              (bclo-tbl (cond (init-jit-p (map)) ((not (null hoist-bclo)) hoist-bclo) (t (xa-air-rt-bclo-table))))
              (target (if (null hoist-tgt) (xa-air-ra-target-x64) hoist-tgt))
              (pctx (if (null prof) nil (cons (xa-cmod-xcmfuns m0) top-fn)))
@@ -1599,7 +1601,8 @@
                            (xa-cmod-xcmstrord mf)
                            (xa-cmod-xcmbigord mf)
                            mfq
-                           mfd)))
+                           mfd
+                           (xa-cmod-xcmdbg mf))))
         (list pchunk jit-f bclos (if jit-f nil rt-refs))))))
 
 ;; Sum cons-cell counts of all static quote images (`>= xa-qs-min-cells` cells) in `(qid . qv)` list `quos`.
@@ -2158,7 +2161,8 @@
          (hoist-bclo (if (pairp wt2) (car wt2) nil))
          (hoist-tgt (if (and (pairp wt2) (pairp (cdr wt2))) (car (cdr wt2)) nil))
          (m0 (xa-cmod-upd cmodw :code nil :cold nil :id base-id :lams nil
-               :symord nil :strord nil :bigord nil :quos nil :data nil))
+               :symord nil :strord nil :bigord nil :quos nil :data nil
+               :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg cmodw) base-id)))
          (bclo-tbl (cond (init-jit-p (map)) ((not (null hoist-bclo)) hoist-bclo) (t (xa-air-rt-bclo-table))))
          (target (if (null hoist-tgt) (xa-air-ra-target-x64) hoist-tgt))
          (pctx (if (null prof) nil (cons (xa-cmod-xcmfuns m0) top-fn)))
@@ -2192,7 +2196,8 @@
                        (xa-cmod-xcmstrord mf)
                        (xa-cmod-xcmbigord mf)
                        mfq
-                       mfd)))
+                       mfd
+                       (xa-cmod-xcmdbg mf))))
     (list pchunk jit-f bclos (if jit-f nil rt-refs))))
 
 ;; Single-worker full-JIT RT compiler running inside the unified `pmap-vec` wave: loads raw RT forms, pre-interns

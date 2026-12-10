@@ -1,0 +1,294 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_boot_sm_test.aln -- Stateful AlienOS Boot/Commit/Keystore/Init Lean 4.36.0 Gate
+;;;
+;;; Verifies all 5 extracted & stateful safety Lean 4.36.0 modules:
+;;;   1. Gate 1 (Runtime Witness Parity): checks all 21 roots in lib/os_boot_sm.aln (Families 1..4),
+;;;      including final-try PENDING(0) C2 confirmation, Section 7.4 FREE/MATCH/RESERVED anchor copy,
+;;;      Root-8 nc=nr=1025..4096 boundary, live os_init state IDs (3=BACKOFF, 6=STOPPING, ev=6 RELEASE),
+;;;      and X19-M13 hydration cut.
+;;;   2. Gate 2 (Production Caller Link): verifies lib/os_boot_ctl.aln, lib/os_boot_commit.aln, lib/os_keystore.aln,
+;;;      and lib/os_init.aln import os_boot_sm and invoke its extracted transition/guard functions directly.
+;;;   3. Gate 3 (Zero-Drift Mechanical Extraction): re-extracts OsBootSmExtracted.lean from lib/os_boot_sm.aln via
+;;;      build/alien --expand-macros + build/alien-lean and requires byte-for-byte identity with
+;;;      bench/verify/os/OsBootSmExtracted.lean.
+;;;   4. Gate 4 (Official Repo Verifier run_verify.aln --verify-acr-file): verifies exact Lean 4.36.0, 100% public
+;;;      theorem #print axioms coverage against {propext, Quot.sound, Classical.choice}, strict local-only imports,
+;;;      and full static denylist across OsBootSmExtracted.lean, OsBootCtlSafety.lean (19 thms),
+;;;      OsBootCommitSafety.lean (17 thms), OsKeystoreSafety.lean (17 thms), and OsInitSafety.lean (15 thms)
+;;;      = 68 public theorems (0 sorry, 0 axiom, 0 native_decide, 0 warnings).
+;;;   5. Gate 5 (4 Negative Semantic Mutation Tests): mutates one transition per family in scratch copies and verifies
+;;;      Lean 4.36.0 rejects each mutated safety module with diagnostics citing that module.
+
+(import str :as s)
+(import sh :as sh)
+(import os_boot_sm :as sm)
+
+(def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
+  (if ok prev (progn (print-err (cat "[FAIL] boot_sm: " msg)) nil)))
+
+;; Comma-separated list of all 21 extracted state-machine roots in lib/os_boot_sm.aln.
+(def- sm-roots () -> str
+  (cat "os_boot_sm/sm-ctl-mirror-winner,"
+       "os_boot_sm/sm-ctl-trial-next-state,"
+       "os_boot_sm/sm-ctl-trial-next-tries,"
+       "os_boot_sm/sm-ctl-seq-next,"
+       "os_boot_sm/sm-ctl-anchor-copy-safe,"
+       "os_boot_sm/sm-com-claim-admit,"
+       "os_boot_sm/sm-com-c3-next-latch,"
+       "os_boot_sm/sm-com-c2-confirm-ok,"
+       "os_boot_sm/sm-com-c6-ram-ok,"
+       "os_boot_sm/sm-com-unit-precedence,"
+       "os_boot_sm/sm-ks-freeze-next,"
+       "os_boot_sm/sm-ks-prepare-ok,"
+       "os_boot_sm/sm-ks-commit-ok,"
+       "os_boot_sm/sm-ks-abort-next-reconciled,"
+       "os_boot_sm/sm-ks-oneshot-next-active,"
+       "os_boot_sm/sm-ks-cap-live,"
+       "os_boot_sm/sm-init-svc-next,"
+       "os_boot_sm/sm-init-health-ok,"
+       "os_boot_sm/sm-init-launch-cut-ok,"
+       "os_boot_sm/sm-init-kahn-step-ok,"
+       "os_boot_sm/sm-init-kahn-next-rem"))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Runtime Witness Parity Over All 21 State-Machine Roots
+;; ---------------------------------------------------------------------------
+
+(def- test-runtime-parity () -> bool !io
+  (let* ((mx (sm/SM-MAX-ID))
+         ;; Family 1: os_boot_ctl (exact Step-7 PENDING(1)->PENDING(0), exhausted PENDING(0)->BAD(3), Sec 7.4 FREE/MATCH/RESERVED)
+         (f1 (and (fx= (sm/sm-ctl-mirror-winner 0 1 0 2 0) 0)
+                  (fx= (sm/sm-ctl-mirror-winner 1 5 0 9 0) 1)
+                  (fx= (sm/sm-ctl-mirror-winner 0 9 1 5 0) 2)
+                  (fx= (sm/sm-ctl-mirror-winner 1 7 1 6 0) 1)
+                  (fx= (sm/sm-ctl-mirror-winner 1 6 1 7 0) 2)
+                  (fx= (sm/sm-ctl-mirror-winner 1 7 1 7 0) -1)
+                  (fx= (sm/sm-ctl-mirror-winner 1 7 1 7 1) 1)
+                  (fx= (sm/sm-ctl-trial-next-state 1 1 0) 1)
+                  (fx= (sm/sm-ctl-trial-next-tries 1 1 0) 0)
+                  (fx= (sm/sm-ctl-trial-next-state 1 0 0) 3)
+                  (fx= (sm/sm-ctl-trial-next-tries 1 0 0) 0)
+                  (fx= (sm/sm-ctl-trial-next-state 1 3 0) 1)
+                  (fx= (sm/sm-ctl-trial-next-tries 1 3 0) 2)
+                  (fx= (sm/sm-ctl-trial-next-state 1 0 1) 1)
+                  (fx= (sm/sm-ctl-trial-next-tries 1 1 1) 1)
+                  (fx= (sm/sm-ctl-seq-next 10 0) 11)
+                  (fx= (sm/sm-ctl-seq-next 10 1) 10)
+                  (fx= (sm/sm-ctl-seq-next mx 0) -1)
+                  (fx= (sm/sm-ctl-anchor-copy-safe 0) 1)
+                  (fx= (sm/sm-ctl-anchor-copy-safe 1) 0)
+                  (fx= (sm/sm-ctl-anchor-copy-safe 2) 0)))
+         ;; Family 2: os_boot_commit (including C2 confirming final post-decrement PENDING tries=0!)
+         (f2 (and (fx= (sm/sm-com-claim-admit 0 0 0 1) 1)
+                  (fx= (sm/sm-com-claim-admit 1 0 0 0) 0)
+                  (fx= (sm/sm-com-claim-admit 0 1 0 0) 0)
+                  (fx= (sm/sm-com-claim-admit 0 0 1 1) 0)
+                  (fx= (sm/sm-com-claim-admit 0 0 1 0) 1)
+                  (fx= (sm/sm-com-c3-next-latch 0 0) 0)
+                  (fx= (sm/sm-com-c3-next-latch 0 1) 1)
+                  (fx= (sm/sm-com-c3-next-latch 1 0) 1)
+                  (fx= (sm/sm-com-c2-confirm-ok 1 0 1 0 5000 3000) 1)
+                  (fx= (sm/sm-com-c2-confirm-ok 1 2 1 0 5000 3000) 1)
+                  (fx= (sm/sm-com-c2-confirm-ok 1 2 1 1 5000 3000) 0)
+                  (fx= (sm/sm-com-c2-confirm-ok 1 2 1 0 2000 3000) 0)
+                  (fx= (sm/sm-com-c6-ram-ok 1 0 1) 1)
+                  (fx= (sm/sm-com-c6-ram-ok 1 1 0) 0)
+                  (fx= (sm/sm-com-unit-precedence 4 5) 1)
+                  (fx= (sm/sm-com-unit-precedence 6 7) 1)
+                  (fx= (sm/sm-com-unit-precedence 7 6) 0)))
+         ;; Family 3: os_keystore
+         (f3 (and (fx= (sm/sm-ks-freeze-next 0 0) 0)
+                  (fx= (sm/sm-ks-freeze-next 0 2) 1)
+                  (fx= (sm/sm-ks-freeze-next 1 0) 1)
+                  (fx= (sm/sm-ks-prepare-ok 0 1 0 2 1) 1)
+                  (fx= (sm/sm-ks-prepare-ok 1 1 0 2 1) 0)
+                  (fx= (sm/sm-ks-prepare-ok 0 0 0 2 1) 0)
+                  (fx= (sm/sm-ks-prepare-ok 0 1 1 2 1) 0)
+                  (fx= (sm/sm-ks-prepare-ok 0 1 0 3 1) 0)
+                  (fx= (sm/sm-ks-commit-ok 0 1 2 2 1) 1)
+                  (fx= (sm/sm-ks-commit-ok 1 1 2 2 1) 0)
+                  (fx= (sm/sm-ks-commit-ok 0 0 2 2 1) 0)
+                  (fx= (sm/sm-ks-commit-ok 0 1 3 2 1) 0)
+                  (fx= (sm/sm-ks-commit-ok 0 1 2 2 0) 0)
+                  (fx= (sm/sm-ks-abort-next-reconciled 1 1 1) 0)
+                  (fx= (sm/sm-ks-oneshot-next-active 1 1 1) 0)
+                  (fx= (sm/sm-ks-oneshot-next-active 0 1 0) 0)
+                  (fx= (sm/sm-ks-cap-live 1 0) 1)
+                  (fx= (sm/sm-ks-cap-live 1 1) 0)
+                  (fx= (sm/sm-ks-cap-live 0 0) 0)))
+         ;; Family 4: os_init (exact Root-16 events 1=START, 2=READY, 3=EXIT, 4=TIMER, 5=STOP, 6=RELEASE, 7=KFAILED!)
+         (f4 (and (fx= (sm/sm-init-svc-next 0 1 0 3) 1)
+                  (fx= (sm/sm-init-svc-next 1 2 0 3) 2)
+                  (fx= (sm/sm-init-svc-next 2 3 1 3) 3)
+                  (fx= (sm/sm-init-svc-next 3 4 1 3) 1)
+                  (fx= (sm/sm-init-svc-next 3 5 1 3) 0)
+                  (fx= (sm/sm-init-svc-next 2 5 0 3) 6)
+                  (fx= (sm/sm-init-svc-next 6 3 0 3) 0)
+                  (fx= (sm/sm-init-svc-next 2 3 3 3) 4)
+                  (fx= (sm/sm-init-svc-next 4 1 0 3) 4)
+                  (fx= (sm/sm-init-svc-next 4 6 0 3) 0)
+                  (fx= (sm/sm-init-svc-next 4 7 0 3) 5)
+                  (fx= (sm/sm-init-health-ok 2 2 0 5000 1000 3000) 1)
+                  (fx= (sm/sm-init-health-ok 1025 1025 0 5000 1000 3000) 1)
+                  (fx= (sm/sm-init-health-ok 4096 4096 0 5000 1000 3000) 1)
+                  (fx= (sm/sm-init-health-ok 2 2 1 5000 1000 3000) 0)
+                  (fx= (sm/sm-init-health-ok 2 1 0 5000 1000 3000) 0)
+                  (fx= (sm/sm-init-health-ok 2 2 0 3500 1000 3000) 0)
+                  (fx= (sm/sm-init-launch-cut-ok 1 1 0 1) 1)
+                  (fx= (sm/sm-init-launch-cut-ok 0 1 0 1) 0)
+                  (fx= (sm/sm-init-launch-cut-ok 1 0 0 1) 0)
+                  (fx= (sm/sm-init-launch-cut-ok 1 1 1 1) 0)
+                  (fx= (sm/sm-init-launch-cut-ok 1 1 0 4) 0)
+                  (fx= (sm/sm-init-kahn-step-ok 5 0) 1)
+                  (fx= (sm/sm-init-kahn-step-ok 5 1) 0)
+                  (fx= (sm/sm-init-kahn-next-rem 5 0) 4)))
+         (ok t)
+         (ok (chk f1 "Gate 1a: Family 1 (os_boot_ctl) runtime witness parity" ok))
+         (ok (chk f2 "Gate 1b: Family 2 (os_boot_commit) runtime witness parity" ok))
+         (ok (chk f3 "Gate 1c: Family 3 (os_keystore) runtime witness parity" ok))
+         (ok (chk f4 "Gate 1d: Family 4 (os_init) runtime witness parity" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Production Caller-Link Audit
+;; ---------------------------------------------------------------------------
+
+(def- test-caller-links ((root str)) -> bool (!io !fs-ro)
+  (let* ((ctl-src (read-file (sh/path-join root "lib/os_boot_ctl.aln")))
+         (com-src (read-file (sh/path-join root "lib/os_boot_commit.aln")))
+         (ks-src (read-file (sh/path-join root "lib/os_keystore.aln")))
+         (ini-src (read-file (sh/path-join root "lib/os_init.aln")))
+         (ok t)
+         (ok (chk (and (s/contains ctl-src "(import os_boot_sm :as sm)")
+                       (s/contains ctl-src "sm/sm-ctl-mirror-winner")
+                       (s/contains ctl-src "sm/sm-ctl-anchor-copy-safe"))
+                  "Gate 2a: lib/os_boot_ctl.aln imports os_boot_sm and calls mirror-winner & anchor-copy-safe" ok))
+         (ok (chk (and (s/contains com-src "(import os_boot_sm :as sm)")
+                       (s/contains com-src "sm/sm-com-claim-admit")
+                       (s/contains com-src "sm/sm-com-c6-ram-ok"))
+                  "Gate 2b: lib/os_boot_commit.aln imports os_boot_sm and calls claim-admit & c6-ram-ok" ok))
+         (ok (chk (and (s/contains ks-src "(import os_boot_sm :as sm)")
+                       (s/contains ks-src "sm/sm-ks-freeze-next")
+                       (s/contains ks-src "sm/sm-ks-abort-next-reconciled"))
+                  "Gate 2c: lib/os_keystore.aln imports os_boot_sm and calls freeze-next & abort-next-reconciled" ok))
+         (ok (chk (and (s/contains ini-src "(import os_boot_sm :as sm)")
+                       (s/contains ini-src "sm/sm-init-health-ok"))
+                  "Gate 2d: lib/os_init.aln imports os_boot_sm and calls sm/sm-init-health-ok" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: Zero-Drift Re-Extraction via build/alien-lean
+;; ---------------------------------------------------------------------------
+
+(def- extract-into ((root str) (src str) (td str) (out-lean str)) -> bool (!fs !fs-ro !exec)
+  (let* ((mod (sh/path-join td "os_boot_sm.aln"))
+         (exp (sh/path-join td "os_boot_sm.expanded.aln"))
+         (_w (write-file mod src))
+         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod
+                                "--lib-dir" (sh/path-join root "lib") "--out" exp) "")))
+    (if (not (fx= (at r1 0) 0)) nil
+      (let ((r2 (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" exp "--roots" (sm-roots)
+                                   "--module" "OsBootSmExtracted" "--import-prelude" "--out" out-lean) "")))
+        (fx= (at r2 0) 0)))))
+
+(def- test-zero-drift-extract ((root str) (td str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((src (read-file (sh/path-join root "lib/os_boot_sm.aln")))
+         (gen (sh/path-join td "OsBootSmExtracted.gen.lean"))
+         (chk-in (read-file (sh/path-join root "bench/verify/os/OsBootSmExtracted.lean")))
+         (ex-ok (extract-into root src td gen))
+         (got (if (and ex-ok (sh/file-p gen)) (read-file gen) "")))
+    (chk (and ex-ok (equal got chk-in))
+         "Gate 3: byte-exact zero-drift re-extraction of bench/verify/os/OsBootSmExtracted.lean" t)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4 & 5: Official Repo Verifier (--verify-acr-file) & Negative Mutations
+;; ---------------------------------------------------------------------------
+
+;; All 5 Lean 4 modules audited under run_verify.aln --verify-acr-file (exact Lean 4.36.0, 100% #print axioms, Init-only).
+(def- sm-lean-modules () -> (list str)
+  (list "OsBootSmExtracted.lean" "OsBootCtlSafety.lean" "OsBootCommitSafety.lean"
+        "OsKeystoreSafety.lean" "OsInitSafety.lean"))
+
+(def- verify-lean-mods ((ar str) (ld str) (rv str) (root str) (lean-bin str) (mods (list str))) -> bool (!io !exec)
+  (if (null mods) t
+    (let* ((p (sh/path-join root (cat "bench/verify/os/" (car mods))))
+           (r (sh/exec-cmd (list ar "--lib-dir" ld rv "--verify-acr-file" p "--lean" lean-bin) "")))
+      (if (fx= (at r 0) 0)
+          (progn (print (s/trim (at r 1))) (verify-lean-mods ar ld rv root lean-bin (cdr mods)))
+        (progn (print-err (cat "[FAIL] verify-alienboot: " (car mods) " failed:\n" (at r 1) (at r 2))) nil)))))
+
+;; Negative semantic mutation test: mutate lib/os_boot_sm.aln, re-extract, compile mutated olean, verify safety module FAILS with error inside mod-name.
+(def- neg-mutant-rejected-p ((root str) (lean-bin str) (td str) (tag str) (old-s str) (new-s str) (mod-file str))
+    -> bool (!io !fs !fs-ro !exec)
+  (let* ((mtd (sh/path-join td (cat "mut_" tag)))
+         (_mk (sh/mkdir-p mtd))
+         (src (read-file (sh/path-join root "lib/os_boot_sm.aln")))
+         (mut-src (s/replace-all src old-s new-s))
+         (changed (not (equal src mut-src)))
+         (m-lean (sh/path-join mtd "OsBootSmExtracted.lean"))
+         (m-olean (sh/path-join mtd "OsBootSmExtracted.olean"))
+         (ex-ok (and changed (extract-into root mut-src mtd m-lean)))
+         (r1 (if ex-ok
+                 (sh/exec-cmd (list "/bin/sh" "-c"
+                                    "LEAN_PATH=\"$1:$2\" \"$3\" -j 4 -DwarningAsError=true --root \"$1\" -o \"$4\" \"$5\""
+                                    "sh" mtd td lean-bin m-olean m-lean) "")
+               (vec 1 "" "extract fail")))
+         (sf (sh/path-join root (cat "bench/verify/os/" mod-file)))
+         (r2 (if (fx= (at r1 0) 0)
+                 (sh/exec-cmd (list "/bin/sh" "-c"
+                                    "LEAN_PATH=\"$1:$2\" \"$3\" -j 4 -DwarningAsError=true \"$4\""
+                                    "sh" mtd td lean-bin sf) "")
+               (vec 0 "" "skip")))
+         (diag (cat (at r2 1) (at r2 2))))
+    (chk (and changed ex-ok (fx= (at r1 0) 0) (not (fx= (at r2 0) 0))
+              (s/contains diag mod-file) (s/contains diag "error"))
+         (cat "Gate 5 negative mutant [" tag "] MUST fail proof inside " mod-file " (chg=" (str changed)
+              " r1=" (str (at r1 0)) " r2=" (str (at r2 0)) ")") t)))
+
+(def- test-lean-gates ((root str) (td str) (req-lean bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((lean-bin (sh/which "lean")))
+    (if (null lean-bin)
+      (if req-lean (progn (print-err "[FAIL] run_os_boot_sm_test: --require-lean set but lean not found") -1)
+        (progn (print "[SKIP] run_os_boot_sm_test: lean not found in PATH") 0))
+      (let* ((ar (sh/path-join root "build/alien-run"))
+             (ld (sh/path-join root "lib"))
+             (rv (sh/path-join root "bench/verify/run_verify.aln"))
+             (vr (sh/exec-cmd (list lean-bin "--version") ""))
+             (ver-ok (and (fx= (at vr 0) 0) (s/contains (at vr 1) "4.36.0")))
+             (v-ok (and ver-ok (verify-lean-mods ar ld rv root lean-bin (sm-lean-modules)))))
+        (cond
+          ((not ver-ok)
+           (progn (print-err (cat "[FAIL] run_os_boot_sm_test: exact Lean 4.36.0 required (got " (at vr 1) ")")) -1))
+          ((not v-ok) -1)
+          (t
+           (let* ((pre-ol (sh/path-join td "AlienPrelude.olean"))
+                  (r0 (sh/exec-cmd (list lean-bin "-j" "4" "-DwarningAsError=true" "-o" pre-ol
+                                         (sh/path-join root "bench/verify/AlienPrelude.lean")) ""))
+                  (n1 (and (fx= (at r0 0) 0)
+                           (neg-mutant-rejected-p root lean-bin td "ctl" "((fx= eq-bytes 1) 1)" "((fx= eq-bytes 1) -1)" "OsBootCtlSafety.lean")))
+                  (n2 (and (fx= (at r0 0) 0)
+                           (neg-mutant-rejected-p root lean-bin td "com" "(if (or (fx= c3-latched 1) (fx= do-c3 1)) 1 0)" "(if (fx= do-c3 1) 1 0)" "OsBootCommitSafety.lean")))
+                  (n3 (and (fx= (at r0 0) 0)
+                           (neg-mutant-rejected-p root lean-bin td "ks" "(if (or (fx= frozen 1) (fx= be-status 2)) 1 0)" "(if (fx= be-status 2) 1 0)" "OsKeystoreSafety.lean")))
+                  (n4 (and (fx= (at r0 0) 0)
+                           (neg-mutant-rejected-p root lean-bin td "init" "((fx= st 4) 4)" "((fx= st 4) 0)" "OsInitSafety.lean"))))
+             (if (and n1 n2 n3 n4) 1 -1))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (td0 (sh/mktemp-dir "bpk-boot-sm")) (td (if (null td0) nil (sh/realpath-existing td0))))
+    (if (null td) (progn (print-err "[FAIL] run_os_boot_sm_test: mktemp-dir failed") 1)
+      (let* ((g1 (test-runtime-parity))
+             (g2 (test-caller-links root))
+             (g3 (test-zero-drift-extract root td))
+             (lg (test-lean-gates root td req-lean))
+             (_rm (sh/rm-rf td)))
+        (if (and g1 g2 g3 (fx>= lg 0))
+            (progn
+              (print (if (fx= lg 1)
+                         "[PASS] run_os_boot_sm_test: 21 roots, 4 production caller links, zero-drift OsBootSmExtracted, 68 public Lean 4.36.0 theorems (--verify-acr-file) & 4 negative mutants OK"
+                       "[PASS-WITH-SKIPS] run_os_boot_sm_test: runtime, caller-links & zero-drift extraction OK (Lean gate SKIPPED)"))
+              0)
+          1)))))
