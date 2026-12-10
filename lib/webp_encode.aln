@@ -1473,7 +1473,8 @@
                    (t 65536)))
            (hlen (if (fx> np hcap) hcap np))
            (rlen (if (fx> np win-ring) win-ring np))
-           (rem1 (fx- rem (fx+ hlen (if (fx= chain 1) 0 rlen)))))
+           (no-ring (and (fx= chain 1) (fx<= n 33554431)))
+           (rem1 (fx- rem (fx+ hlen (if no-ring 0 rlen)))))
       (if (fx<= rem1 0)
         (make-lzres (i32-vec-make 0 0) (i32-vec-make 0 0) -1 rem1)
         (let ((cfg (make-lzcfg src w n chain max-rej max-d (fx- hlen 1) (fx- rlen 1) cb is-pal lazy dlut dmap)))
@@ -1524,36 +1525,45 @@
                                     (count-active hist 1304 1344 0)))))))
       (fx+ data (fx* (fxshl act 10) hdr-mult))))
 
-  ;; Simulates one candidate cache_bits over the base token stream, returning total_cost_q8(cb).
+  ;; Simulates one candidate cache_bits over the base token stream, debiting actual pixels processed from rem.
   (def- sim-cc-loop! ((src i32-vec) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (cb i64) (hdr-mult i64) (scale i64) (lut str)
                       (t i64) (pos i64) (tg i64) (tr0 i64) (td i64)
-                      (cache !i32-vec) (hist !i32-vec)) -> i64
-    (if (fx>= t ntok)
-      (sim-cc-finish lut hist cb hdr-mult scale tg tr0 td)
-      (let ((tb (i32-vec-ref tok-b t)))
-        (if (fx= tb 0)
-          (let* ((px (i32-vec-ref tok-a t))
-                 (cidx (if (fx> cb 0) (cc-hash px cb) 0)))
-            (if (and (fx> cb 0) (fx= (i32-vec-ref cache cidx) px))
-              (let ((gs (fx+ 280 cidx)))
-                (sim-cc-loop! src tok-a tok-b ntok cb hdr-mult scale lut (fx+ t 1) (fx+ pos 1) (fx+ tg 1) tr0 td
-                              cache (i32-vec-set hist gs (fx+ (i32-vec-ref hist gs) 1))))
-              (let* ((g (fxand (fxshr px 8) 255))
-                     (r (fx+ 536 (fxand (fxshr px 16) 255)))
-                     (b (fx+ 792 (fxand px 255)))
-                     (a (fx+ 1048 (fxand (fxshr px 24) 255)))
-                     ((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache cidx px) cache))
-                     ((h1 !i32-vec) (i32-vec-set hist g (fx+ (i32-vec-ref hist g) 1)))
-                     ((h2 !i32-vec) (i32-vec-set h1 r (fx+ (i32-vec-ref h1 r) 1)))
-                     ((h3 !i32-vec) (i32-vec-set h2 b (fx+ (i32-vec-ref h2 b) 1))))
-                (sim-cc-loop! src tok-a tok-b ntok cb hdr-mult scale lut (fx+ t 1) (fx+ pos 1) (fx+ tg 1) (fx+ tr0 1) td
-                              c1 (i32-vec-set h3 a (fx+ (i32-vec-ref h3 a) 1))))))
-          (let* ((ls (fx+ 256 (eh/prefix-sym tb)))
-                 (ds (fx+ 1304 (eh/prefix-sym (i32-vec-ref tok-a t))))
-                 ((c1 !i32-vec) (if (fx> cb 0) (cc-update-span! src pos (fx+ pos tb) cb cache) cache))
-                 ((h1 !i32-vec) (i32-vec-set hist ls (fx+ (i32-vec-ref hist ls) 1))))
-            (sim-cc-loop! src tok-a tok-b ntok cb hdr-mult scale lut (fx+ t 1) (fx+ pos tb) (fx+ tg 1) tr0 (fx+ td 1)
-                          c1 (i32-vec-set h1 ds (fx+ (i32-vec-ref h1 ds) 1))))))))
+                      (cache !i32-vec) (hist !i32-vec) (rem i64)) -> (pair i64 i64)
+    (cond
+      ((fx<= rem 0) (cons 1152921504606846975 rem))
+      ((fx>= t ntok) (cons (sim-cc-finish lut hist cb hdr-mult scale tg tr0 td) rem))
+      (t
+       (let ((tb (i32-vec-ref tok-b t)))
+         (if (fx= tb 0)
+           (let ((rem1 (fx- rem 1)))
+             (if (fx< rem1 0)
+               (cons 1152921504606846975 rem1)
+               (let* ((px (i32-vec-ref tok-a t))
+                      (cidx (if (fx> cb 0) (cc-hash px cb) 0)))
+                 (if (and (fx> cb 0) (fx= (i32-vec-ref cache cidx) px))
+                   (let ((gs (fx+ 280 cidx)))
+                     (sim-cc-loop! src tok-a tok-b ntok cb hdr-mult scale lut (fx+ t 1) (fx+ pos 1) (fx+ tg 1) tr0 td
+                                   cache (i32-vec-set hist gs (fx+ (i32-vec-ref hist gs) 1)) rem1))
+                   (let* ((g (fxand (fxshr px 8) 255))
+                          (r (fx+ 536 (fxand (fxshr px 16) 255)))
+                          (b (fx+ 792 (fxand px 255)))
+                          (a (fx+ 1048 (fxand (fxshr px 24) 255)))
+                          ((c1 !i32-vec) (if (fx> cb 0) (i32-vec-set cache cidx px) cache))
+                          ((h1 !i32-vec) (i32-vec-set hist g (fx+ (i32-vec-ref hist g) 1)))
+                          ((h2 !i32-vec) (i32-vec-set h1 r (fx+ (i32-vec-ref h1 r) 1)))
+                          ((h3 !i32-vec) (i32-vec-set h2 b (fx+ (i32-vec-ref h2 b) 1))))
+                     (sim-cc-loop! src tok-a tok-b ntok cb hdr-mult scale lut (fx+ t 1) (fx+ pos 1) (fx+ tg 1) (fx+ tr0 1) td
+                                   c1 (i32-vec-set h3 a (fx+ (i32-vec-ref h3 a) 1)) rem1))))))
+           (let* ((span (if (fx> cb 0) tb 1))
+                  (rem1 (fx- rem span)))
+             (if (fx< rem1 0)
+               (cons 1152921504606846975 rem1)
+               (let* ((ls (fx+ 256 (eh/prefix-sym tb)))
+                      (ds (fx+ 1304 (eh/prefix-sym (i32-vec-ref tok-a t))))
+                      ((c1 !i32-vec) (if (fx> cb 0) (cc-update-span! src pos (fx+ pos tb) cb cache) cache))
+                      ((h1 !i32-vec) (i32-vec-set hist ls (fx+ (i32-vec-ref hist ls) 1))))
+                 (sim-cc-loop! src tok-a tok-b ntok cb hdr-mult scale lut (fx+ t 1) (fx+ pos tb) (fx+ tg 1) tr0 (fx+ td 1)
+                               c1 (i32-vec-set h1 ds (fx+ (i32-vec-ref h1 ds) 1)) rem1)))))))))
 
   ;; Selects best cache_bits from ascending candidate list (sampling up to 262144 tokens for speed), returning (pair best-cb rem).
   (def- pick-cc-bits ((src i32-vec) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (n i64) (hdr-mult i64)
@@ -1564,12 +1574,16 @@
        (let* ((cb (car cands))
               (slim (if (fx> ntok 262144) 262144 ntok))
               (scale (if (fx> slim 0) (let ((q (fx/ ntok slim))) (if (fx< q 1) 1 q)) 1))
-              (cost (sim-cc-loop! src tok-a tok-b slim cb hdr-mult scale lut 0 0 0 0 0
-                                  (i32-vec-make (if (fx> cb 0) (fxshl 1 cb) 1) 0) (i32-vec-make 1344 0)))
-              (rem1 (fx- rem slim)))
-         (if (fx< cost best-cost)
-           (pick-cc-bits src tok-a tok-b ntok n hdr-mult (cdr cands) lut cb cost rem1)
-           (pick-cc-bits src tok-a tok-b ntok n hdr-mult (cdr cands) lut best-cb best-cost rem1))))))
+              (res (sim-cc-loop! src tok-a tok-b slim cb hdr-mult scale lut 0 0 0 0 0
+                                 (i32-vec-make (if (fx> cb 0) (fxshl 1 cb) 1) 0) (i32-vec-make 1344 0) rem))
+              (cost (car res))
+              (rem1 (cdr res)))
+         (cond
+           ((fx<= rem1 0) (cons best-cb rem1))
+           ((fx< cost best-cost)
+            (pick-cc-bits src tok-a tok-b ntok n hdr-mult (cdr cands) lut cb cost rem1))
+           (t
+            (pick-cc-bits src tok-a tok-b ntok n hdr-mult (cdr cands) lut best-cb best-cost rem1)))))))
 
   ;; Rewrites literal tokens hitting the winning color cache into cache-index tokens (-1 - idx) in exact scan order.
   (def- rewrite-cc! ((src i32-vec) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (cb i64)
