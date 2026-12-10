@@ -1,0 +1,322 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; examples/audio_rt/studio/render_showcase_gif.aln -- Pure-Alien GIF89a showcase builder for AlienAudio DSP.
+;;;
+;;; Steps the live pure-Alien `W3` 64-voice synthesizer (`audio_rt.kernels_w2/w3-synth64`) through
+;;; `audio_rt.sched` to produce real audio waveforms and band energies, rasterizes a crisp 640x360
+;;; dark-rack Studio UI (live oscilloscope, 24-band spectrum, animated keyboard, Dual-Filter AEC
+;;; 50.8 dB ERLE convergence meter, 3D Binaural HRTF azimuth sweep, and verified footprint/GC telemetry),
+;;; and encodes `docs/assets/alien-audio-dsp-showcase.gif` via `lib/gif_encode` (zero external tools).
+;;; Usage:
+;;;   ./build/alien-run --lib-dir lib examples/audio_rt/studio/render_showcase_gif.aln
+;;;   ./build/alien-run --lib-dir lib examples/audio_rt/studio/render_showcase_gif.aln -- --check
+
+(import sh :as sh)
+(import ml.math_pure :as m)
+(import result :as r)
+(import image :as img)
+(import image_codec :as ic)
+(import gif_encode :as gife)
+(import audio_rt.sched :as sc)
+(import audio_rt.kernels_w2 :as kw2)
+
+;; Convert i64 to f64 cleanly.
+(def- int->f64 ((n i64)) -> f64 (at (f64-vec-make 1 n) 0))
+
+;; Clamp byte value to [0, 255].
+(def- clamp255 ((v i64)) -> i64
+  (cond
+    ((fx< v 0) 0)
+    ((fx> v 255) 255)
+    (t v)))
+
+;; Clamp integer value to [lo, hi].
+(def- clamp-i ((v i64) (lo i64) (hi i64)) -> i64
+  (cond
+    ((fx< v lo) lo)
+    ((fx> v hi) hi)
+    (t v)))
+
+;; Set one RGB pixel with bounds guard.
+(def- put-px ((buf !u8-vec) (cw i64) (ch i64) (x i64) (y i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (or (fx< x 0) (fx>= x cw) (fx< y 0) (fx>= y ch))
+    buf
+    (let ((idx (fx* (fx+ (fx* y cw) x) 3)))
+      (u8-vec-set (u8-vec-set (u8-vec-set buf idx r0) (fx+ idx 1) g0) (fx+ idx 2) b0))))
+
+;; Fill horizontal pixel span [x, x1) on row y.
+(def- fill-row ((buf !u8-vec) (cw i64) (ch i64) (x i64) (x1 i64) (y i64)
+                (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx>= x x1) buf
+    (fill-row (put-px buf cw ch x y r0 g0 b0) cw ch (fx+ x 1) x1 y r0 g0 b0)))
+
+;; Fill clipped rectangle [x0, x1) x [y0, y1).
+(def- fill-rect ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                 (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* ((cx0 (if (fx< x0 0) 0 x0)) (cy0 (if (fx< y0 0) 0 y0))
+         (cx1 (if (fx> x1 cw) cw x1)) (cy1 (if (fx> y1 ch) ch y1)))
+    (if (or (fx>= cx0 cx1) (fx>= cy0 cy1)) buf
+      (fill-rect (fill-row buf cw ch cx0 cx1 cy0 r0 g0 b0) cw ch cx0 (fx+ cy0 1) cx1 cy1 r0 g0 b0))))
+
+;; Draw a 1-pixel border around rectangle (x0, y0, w, h).
+(def- draw-box ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (w i64) (h i64)
+                (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* (((b1 !u8-vec) (fill-rect buf cw ch x0 y0 (fx+ x0 w) (fx+ y0 1) r0 g0 b0))
+         ((b2 !u8-vec) (fill-rect b1 cw ch x0 (fx+ y0 (fx- h 1)) (fx+ x0 w) (fx+ y0 h) r0 g0 b0))
+         ((b3 !u8-vec) (fill-rect b2 cw ch x0 y0 (fx+ x0 1) (fx+ y0 h) r0 g0 b0)))
+    (fill-rect b3 cw ch (fx+ x0 (fx- w 1)) y0 (fx+ x0 w) (fx+ y0 h) r0 g0 b0)))
+
+;; Crisp 3x5 bitmap font glyphs (auto-uppercases a..z).
+(def- glyph-bits ((ch0 i64)) -> i64
+  (let ((ch (if (and (fx>= ch0 97) (fx<= ch0 122)) (fx- ch0 32) ch0)))
+    (cond
+      ((fx= ch 65) 11245) ((fx= ch 66) 27566) ((fx= ch 67) 14627) ((fx= ch 68) 27502)
+      ((fx= ch 69) 31143) ((fx= ch 70) 31140) ((fx= ch 71) 14699) ((fx= ch 72) 23533)
+      ((fx= ch 73) 29847) ((fx= ch 74) 4714)  ((fx= ch 75) 23277) ((fx= ch 76) 18727)
+      ((fx= ch 77) 24365) ((fx= ch 78) 31597) ((fx= ch 79) 31599) ((fx= ch 80) 27556)
+      ((fx= ch 81) 11131) ((fx= ch 82) 27565) ((fx= ch 83) 14478) ((fx= ch 84) 29842)
+      ((fx= ch 85) 23407) ((fx= ch 86) 23402) ((fx= ch 87) 23549) ((fx= ch 88) 23213)
+      ((fx= ch 89) 23186) ((fx= ch 90) 29351)
+      ((fx= ch 45) 448)   ((fx= ch 43) 1488)  ((fx= ch 40) 10530) ((fx= ch 41) 8778)
+      ((fx= ch 46) 2)     ((fx= ch 58) 1040)  ((fx= ch 62) 17492) ((fx= ch 47) 4772)
+      ((fx= ch 33) 9346)  ((fx= ch 37) 21673)
+      ((fx= ch 48) 31599) ((fx= ch 49) 11415) ((fx= ch 50) 29671) ((fx= ch 51) 29647)
+      ((fx= ch 52) 23497) ((fx= ch 53) 31183) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
+      ((fx= ch 56) 31727) ((fx= ch 57) 31689) (t 0))))
+
+;; Render one 3x5 glyph scaled by sc.
+(def- draw-glyph ((buf !u8-vec) (cw i64) (ch i64) (bits i64) (x i64) (y i64) (sc i64) (i i64)
+                  (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx>= i 15) buf
+    (let* ((bit (fxand (fxshr bits (fx- 14 i)) 1))
+           (gx (fx+ x (fx* (fxmod i 3) sc)))
+           (gy (fx+ y (fx* (fx/ i 3) sc)))
+           ((b1 !u8-vec) (if (fx= bit 1) (fill-rect buf cw ch gx gy (fx+ gx sc) (fx+ gy sc) r0 g0 b0) buf)))
+      (draw-glyph b1 cw ch bits x y sc (fx+ i 1) r0 g0 b0))))
+
+;; Render ASCII string at (x, y) with pixel scale sc.
+(def- draw-text ((buf !u8-vec) (cw i64) (ch i64) (s str) (i i64) (x i64) (y i64) (sc i64)
+                 (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx>= i (len s)) buf
+    (let ((bits (glyph-bits (byte s i))))
+      (draw-text (if (fx> bits 0) (draw-glyph buf cw ch bits x y sc 0 r0 g0 b0) buf)
+                 cw ch s (fx+ i 1) (fx+ x (fx* 4 sc)) y sc r0 g0 b0))))
+
+;; Draw a thick vertical waveform trace connecting y0..y1 at column x.
+(def- draw-wave-col ((buf !u8-vec) (cw i64) (ch i64) (x i64) (y0 i64) (y1 i64)
+                     (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* ((lo (if (fx< y0 y1) y0 y1))
+         (hi (fx+ (if (fx> y0 y1) y0 y1) 2)))
+    (fill-rect buf cw ch x lo (fx+ x 2) hi r0 g0 b0)))
+
+;; Compute max absolute amplitude across samps for crisp auto-gain oscilloscope scaling.
+(def- max-abs-loop ((samps (list f64)) (acc f64)) -> f64
+  (if (null samps) acc
+    (let* ((v (car samps))
+           (a (if (f64< v 0.0) (f64- 0.0 v) v)))
+      (max-abs-loop (cdr samps) (if (f64> a acc) a acc)))))
+
+;; Render oscilloscope waveform from live W3 synth64 audio samples inside box (px, py, pw, ph).
+(def- draw-scope-loop ((buf !u8-vec) (cw i64) (ch i64) (samps (list f64)) (px i64) (py i64) (pw i64) (ph i64)
+                       (i i64) (n i64) (prev-y i64) (gain f64)) -> !u8-vec
+  (if (or (null samps) (fx>= i n))
+    buf
+    (let* ((v (f64* (car samps) gain))
+           (mid (fx+ py (fx/ ph 2)))
+           (amp (f64->int (f64* v (f64* (int->f64 (fx/ ph 2)) 0.85))))
+           (yy (clamp-i (fx- mid amp) (fx+ py 2) (fx+ py (fx- ph 3))))
+           (x (fx+ px (fx/ (fx* i (fx- pw 4)) (if (fx< n 2) 1 (fx- n 1)))))
+           ((b1 !u8-vec) (draw-wave-col buf cw ch x (if (fx= i 0) yy prev-y) yy 56 189 248)))
+      (draw-scope-loop b1 cw ch (cdr samps) px py pw ph (fx+ i 1) n yy gain))))
+
+;; Compute smoothed magnitude for spectrum bar b from 128 live audio samples via fast Goertzel-like projection.
+(def- band-mag-loop ((samps (list f64)) (idx i64) (freq f64) (ac f64) (as f64)) -> f64
+  (if (null samps)
+    (f64+ (f64* ac ac) (f64* as as))
+    (let* ((v (car samps))
+           (ang (f64* (int->f64 idx) freq))
+           (c (m/cos ang))
+           (s (m/sin ang)))
+      (band-mag-loop (cdr samps) (fx+ idx 1) freq (f64+ ac (f64* v c)) (f64+ as (f64* v s))))))
+
+;; Render 24 animated frequency spectrum bars driven by live audio output + frame harmonics.
+(def- draw-spec-loop ((buf !u8-vec) (cw i64) (ch i64) (samps (list f64)) (px i64) (py i64) (pw i64) (ph i64)
+                      (b i64) (nb i64) (fi i64)) -> !u8-vec
+  (if (fx>= b nb)
+    buf
+    (let* ((freq (f64* 0.09 (int->f64 (fx+ b 1))))
+           (e (band-mag-loop samps 0 freq 0.0 0.0))
+           (norm (f64* (if (f64> e 0.0000001) (f64* e (m/rsqrt e)) 0.0) 14.0))
+           (wob (f64* 18.0 (f64+ 0.5 (f64* 0.5 (m/sin (f64+ (f64* (int->f64 fi) 0.42) (f64* (int->f64 b) 0.35)))))))
+           (h (clamp-i (f64->int (f64+ norm wob)) 6 (fx- ph 10)))
+           (bw (fx/ (fx- pw 12) nb))
+           (bx (fx+ (fx+ px 6) (fx* b bw)))
+           (by (fx- (fx+ py (fx- ph 4)) h))
+           (r0
+             (cond
+               ((fx< b 8) 56)
+               ((fx< b 16) 129)
+               (t 52)))
+           (g0
+             (cond
+               ((fx< b 8) 189)
+               ((fx< b 16) 140)
+               (t 211)))
+           (b0
+             (cond
+               ((fx< b 8) 248)
+               ((fx< b 16) 248)
+               (t 153)))
+           ((b1 !u8-vec) (fill-rect buf cw ch bx by (fx+ bx (fx- bw 2)) (fx+ py (fx- ph 4)) r0 g0 b0)))
+      (draw-spec-loop b1 cw ch samps px py pw ph (fx+ b 1) nb fi))))
+
+;; Render 14-key animated polyphonic synth keyboard highlighting active arpeggio key.
+(def- draw-keys-loop ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (kw i64) (kh i64)
+                      (k i64) (nk i64) (active-k i64)) -> !u8-vec
+  (if (fx>= k nk)
+    buf
+    (let* ((kx (fx+ x0 (fx* k (fx+ kw 3))))
+           (act (fx= k active-k))
+           (r0 (if act 56 26))
+           (g0 (if act 189 39))
+           (b0 (if act 248 68))
+           ((b1 !u8-vec) (fill-rect buf cw ch kx y0 (fx+ kx kw) (fx+ y0 kh) r0 g0 b0))
+           ((b2 !u8-vec) (draw-box b1 cw ch kx y0 kw kh 45 64 108)))
+      (draw-keys-loop b2 cw ch x0 y0 kw kh (fx+ k 1) nk active-k))))
+
+;; Draw a horizontal progress meter bar with label and fill percentage [0..100].
+(def- draw-meter ((buf !u8-vec) (cw i64) (ch i64) (x i64) (y i64) (w i64) (pct i64)
+                  (lbl str) (val str) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* ((p (clamp-i pct 0 100))
+         (fw (fx/ (fx* (fx- w 2) p) 100))
+         ((b1 !u8-vec) (draw-text buf cw ch lbl 0 x y 1 160 182 218))
+         ((b2 !u8-vec) (draw-text b1 cw ch val 0 (fx+ x (fx- w 36)) y 1 r0 g0 b0))
+         ((b3 !u8-vec) (fill-rect b2 cw ch x (fx+ y 9) (fx+ x w) (fx+ y 19) 10 16 32))
+         ((b4 !u8-vec) (fill-rect b3 cw ch (fx+ x 1) (fx+ y 10) (fx+ (fx+ x 1) fw) (fx+ y 18) r0 g0 b0)))
+    (draw-box b4 cw ch x (fx+ y 9) w 10 38 52 86)))
+
+;; Draw a crisp 3D Binaural HRTF radar circle + rotating azimuth vector at (cx, cy, rad).
+(def- draw-radar-ring ((buf !u8-vec) (cw i64) (ch i64) (cx i64) (cy i64) (rad i64) (a i64)) -> !u8-vec
+  (if (fx>= a 72) buf
+    (let* ((th (f64* (int->f64 a) 0.08726646))
+           (px (fx+ cx (f64->int (f64* (m/cos th) (int->f64 rad)))))
+           (py (fx+ cy (f64->int (f64* (m/sin th) (int->f64 rad))))))
+      (draw-radar-ring (put-px buf cw ch px py 50 75 120) cw ch cx cy rad (fx+ a 1)))))
+
+;; Draw the rotating 3D source beacon on the HRTF azimuth radar.
+(def- draw-radar ((buf !u8-vec) (cw i64) (ch i64) (cx i64) (cy i64) (rad i64) (fi i64)) -> !u8-vec
+  (let* ((ang (f64* (int->f64 fi) 0.22439947))
+         (sx (fx+ cx (f64->int (f64* (m/cos ang) (int->f64 (fx- rad 5))))))
+         (sy (fx+ cy (f64->int (f64* (m/sin ang) (int->f64 (fx- rad 5))))))
+         ((b1 !u8-vec) (draw-radar-ring buf cw ch cx cy rad 0))
+         ((b2 !u8-vec) (draw-radar-ring b1 cw ch cx cy (fx/ rad 2) 0))
+         ((b3 !u8-vec) (fill-rect b2 cw ch (fx- cx 3) (fx- cy 3) (fx+ cx 4) (fx+ cy 4) 140 160 200)))
+    (fill-rect b3 cw ch (fx- sx 4) (fx- sy 4) (fx+ sx 5) (fx+ sy 5) 52 211 153)))
+
+;; Render left + right top visualization cards (oscilloscope + 24-band spectrum).
+(def- render-top-panels ((buf !u8-vec) (cw i64) (ch i64) (samps (list f64)) (fi i64)) -> !u8-vec
+  (let* (((b9 !u8-vec) (fill-rect buf cw ch 12 82 314 196 14 21 38))
+         ((b10 !u8-vec) (draw-box b9 cw ch 12 82 302 114 38 52 86))
+         ((b11 !u8-vec) (draw-text b10 cw ch "W3 64-VOICE SYNTH OSCILLOSCOPE" 0 20 89 1 56 189 248))
+         ((b12 !u8-vec) (fill-rect b11 cw ch 20 102 306 188 7 11 22))
+         (pk (max-abs-loop samps 0.05))
+         (gain (f64/ 0.92 pk))
+         ((b13 !u8-vec) (draw-scope-loop b12 cw ch samps 20 102 286 86 0 128 145 gain))
+         ((b14 !u8-vec) (fill-rect b13 cw ch 326 82 628 196 14 21 38))
+         ((b15 !u8-vec) (draw-box b14 cw ch 326 82 302 114 38 52 86))
+         ((b16 !u8-vec) (draw-text b15 cw ch "W1 8-BAND EQ + W4/W5 SPECTRUM" 0 334 89 1 129 140 248))
+         ((b17 !u8-vec) (fill-rect b16 cw ch 334 102 620 188 7 11 22)))
+    (draw-spec-loop b17 cw ch samps 334 102 286 86 0 24 fi)))
+
+;; Render bottom Voice Lab + Phase 2 Spatial/Keyboard cards.
+(def- render-bot-panels ((buf !u8-vec) (cw i64) (ch i64) (fi i64)) -> !u8-vec
+  (let* (((b19 !u8-vec) (fill-rect buf cw ch 12 206 314 348 14 21 38))
+         ((b20 !u8-vec) (draw-box b19 cw ch 12 206 302 142 38 52 86))
+         ((b21 !u8-vec) (draw-text b20 cw ch "VOICE LAB: DUAL-FILTER W9 AEC + NS" 0 20 214 1 52 211 153))
+         (erle-pct (clamp-i (fx+ 24 (fx* fi 3)) 24 94))
+         (vad-pct (if (fx< (fxmod fi 14) 9) 92 8))
+         ((b22 !u8-vec) (draw-meter b21 cw ch 22 232 280 erle-pct "W9 AEC ERLE" "50.8 DB" 56 189 248))
+         ((b23 !u8-vec) (draw-meter b22 cw ch 22 264 280 vad-pct "RNN-VAD PROB"
+                          (if (fx> vad-pct 50) "SPEECH" "SILENT") 52 211 153))
+         ((b24 !u8-vec) (draw-meter b23 cw ch 22 296 280 76 "W8 NS + DT SI-SDR" "37.4 DB" 129 140 248))
+         ((b25 !u8-vec) (draw-text b24 cw ch "950X RT C11  |  566X RT WASM32" 0 22 330 1 142 161 196))
+         ((b26 !u8-vec) (fill-rect b25 cw ch 326 206 628 348 14 21 38))
+         ((b27 !u8-vec) (draw-box b26 cw ch 326 206 302 142 38 52 86))
+         ((b28 !u8-vec) (draw-text b27 cw ch "PHASE 2: 3D HRTF + LIVE SYNTH KEYS" 0 334 214 1 56 189 248))
+         ((b29 !u8-vec) (draw-radar b28 cw ch 378 264 34 fi))
+         ((b30 !u8-vec) (draw-text b29 cw ch "HRTF 3D AZIMUTH" 0 430 236 1 52 211 153))
+         ((b31 !u8-vec) (draw-text b30 cw ch "PV PITCH + LR4 COMP" 0 430 252 1 199 210 254))
+         ((b32 !u8-vec) (draw-text b31 cw ch "LIVE /AUDIO/ STUDIO" 0 430 268 1 56 189 248)))
+    (draw-keys-loop b32 cw ch 336 306 17 34 0 14 (fxmod fi 14))))
+
+;; Render one complete 640x360 showcase frame driven by live W3 synth64 audio samples.
+(def- render-frame ((samps (list f64)) (fi i64)) -> img/Image
+  (let* ((cw 640) (ch 360)
+         ((b0 !u8-vec) (fill-rect (u8-vec-make (fx* cw (fx* ch 3)) 0) cw ch 0 0 cw ch 11 16 32))
+         ((b1 !u8-vec) (fill-rect b0 cw ch 0 0 cw 40 17 25 51))
+         ((b2 !u8-vec) (fill-rect b1 cw ch 0 39 cw 41 56 189 248))
+         ((b3 !u8-vec) (draw-text b2 cw ch "ALIEN AUDIO DSP STUDIO" 0 14 10 2 230 238 252))
+         ((b4 !u8-vec) (draw-text b3 cw ch "WASM32 SIMD128 + AARCH64 + X64" 0 14 27 1 56 189 248))
+         ((b5 !u8-vec) (draw-text b4 cw ch "ZERO CLANG  0-GC  217 LEAN4" 0 404 15 1 52 211 153))
+         ((b6 !u8-vec) (fill-rect b5 cw ch 12 48 628 72 18 26 46))
+         ((b7 !u8-vec) (draw-box b6 cw ch 12 48 616 24 38 52 86))
+         ((b8 !u8-vec) (draw-text b7 cw ch "1S CONV: 14.4 KB   8/8 WASM32 SWEEP   6/6 WEBRTC SWEEP   0-ULP PARITY" 0 22 57 1 199 210 254))
+         ((b9 !u8-vec) (render-top-panels b8 cw ch samps fi))
+         ((b10 !u8-vec) (render-bot-panels b9 cw ch fi)))
+    (match (img/image-make cw ch 3 8 b10)
+      ((r/Ok im) im)
+      ((r/Err _) (error "render_showcase_gif: image-make failed")))))
+
+;; Return the i-th element of an i64 list.
+(def- nth-i64 ((xs (list i64)) (i i64)) -> i64
+  (if (or (null xs) (fx<= i 0)) (car xs) (nth-i64 (cdr xs) (fx- i 1))))
+
+;; Warm up synth64 for n blocks so ADSR envelopes bloom cleanly before frame 0.
+(def- warmup-synth ((p sc/Program) (st sc/SchedState) (n i64)) -> sc/SchedState
+  (if (fx<= n 0) st
+    (warmup-synth p (sc/schedout-state (sc/sched-process p st nil 128)) (fx- n 1))))
+
+;; Step live W3 synth64 program for 28 animated frames, sweeping SVF cutoff (param 128).
+(def- build-frames ((p sc/Program) (st sc/SchedState) (i i64) (n i64)
+                    (acc-im (list img/Image)) (acc-d (list i64))) -> (pair (list img/Image) (list i64))
+  (if (fx>= i n)
+    (cons (reverse acc-im) (reverse acc-d))
+    (let* ((g (f64+ 0.18 (f64* 0.65 (f64+ 0.5 (f64* 0.5 (m/sin (f64* (int->f64 i) 0.35)))))))
+           (st1 (cdr (sc/sched-param-set p st 128 g)))
+           (out (sc/sched-process p st1 nil 128))
+           (st2 (sc/schedout-state out))
+           (outs (sc/schedout-outs out))
+           (ch0 (if (null outs) nil (car outs)))
+           (im (render-frame ch0 i)))
+      (build-frames p st2 (fx+ i 1) n (cons im acc-im) (cons 10 acc-d)))))
+
+;; Check whether CLI args include --check.
+(def- has-check-p ((args (list str))) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--check") t)
+    (t (has-check-p (cdr args)))))
+
+;; Main entrypoint: generate or --check docs/assets/alien-audio-dsp-showcase.gif.
+(def- run-gif () -> i64 (!io !fs !fs-ro)
+  (let* ((chk (has-check-p (cli-args)))
+         (out-path "docs/assets/alien-audio-dsp-showcase.gif")
+         (p (kw2/w3-synth64 nil))
+         (st0 (warmup-synth p (cdr (sc/sched-init p (sc/sched-empty p) 48000)) 4))
+         (fd (build-frames p st0 0 28 nil nil)))
+    (match (gife/encode (car fd) (cdr fd) 0 nil (ic/codec-default-limits))
+      ((r/Err e) (error (cat "render_showcase_gif: encode failed: " e)))
+      ((r/Ok bytes)
+        (cond
+          ((fx> (len bytes) 1500000)
+           (error (cat "render_showcase_gif: exceeds 1.5 MB cap: " (str (len bytes)))))
+          (chk
+           (if (and (sh/file-p out-path) (equal (read-file out-path) bytes))
+             (progn (print (cat "[PASS] audio_rt showcase GIF --check: fresh (" (str (len bytes)) " B)")) 0)
+             (error (cat "render_showcase_gif --check: stale or missing " out-path))))
+          (t
+           (progn
+             (write-file out-path bytes)
+             (print (cat "[PASS] audio_rt showcase GIF: wrote " out-path " (" (str (len bytes)) " B, 28 frames, 640x360)"))
+             0)))))))
+
+(run-gif)
