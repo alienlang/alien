@@ -2569,22 +2569,25 @@
 ;; under --wasm-no-simd they strip to 128-bit, scalarize 128-bit copies, and reject any remaining v128 value.
 (def xa-be-wasm-compile-fn (fn00 dm flm rt-p mc)
   (let* ((ns (xa-be-wasm-o mc "no-simd"))
-         (fn0 (if ns (xa-air-opt-lv-avx2-strip-fn fn00) (xa-be-wasm-w256-fn fn00 mc)))
-         (fn1 (if ns (xa-be-wasm-nosimd-fn fn0) fn0))
-         (fn (xa-be-wasm-prune-fn fn1))
-         (nm (xa-air-fn-name fn))
-         (pv (xa-be-wasm-param-vts (xa-air-fn-params fn) nil))
-         (msg (xa-be-wasm-fn-unsup fn mc)))
-    (cond
-      ((not (null msg))
-       (error (cat "unsupported on wasm32: " msg " in " (str nm))))
-      (t
-       (let* ((fx (xa-be-wasm-mk-fx fn dm flm rt-p mc))
-              (_ (if (and ns (or (xa-air-v-in-list-p 123 pv) (xa-air-v-in-list-p 123 (get fx "res"))
-                                 (xa-air-v-in-list-p 123 (get fx "ltypes"))))
-                   (error (cat "unsupported on wasm32 with --wasm-no-simd: v128 value in " (str nm))) t))
-              (r (xa-be-wasm-emit-body fn fx mc)))
-         (cons (list nm pv (get fx "res") (reverse (get fx "ltypes")) (car r)) (cdr r)))))))
+         (leaf (if rt-p (xa-be-wasm-media-leaf-rec (xa-air-fn-name fn00) ns) nil)))
+    (if (not (null leaf))
+      (cons leaf mc)
+      (let* ((fn0 (if ns (xa-air-opt-lv-avx2-strip-fn fn00) (xa-be-wasm-w256-fn fn00 mc)))
+             (fn1 (if ns (xa-be-wasm-nosimd-fn fn0) fn0))
+             (fn (xa-be-wasm-prune-fn fn1))
+             (nm (xa-air-fn-name fn))
+             (pv (xa-be-wasm-param-vts (xa-air-fn-params fn) nil))
+             (msg (xa-be-wasm-fn-unsup fn mc)))
+        (cond
+          ((not (null msg))
+           (error (cat "unsupported on wasm32: " msg " in " (str nm))))
+          (t
+           (let* ((fx (xa-be-wasm-mk-fx fn dm flm rt-p mc))
+                  (_ (if (and ns (or (xa-air-v-in-list-p 123 pv) (xa-air-v-in-list-p 123 (get fx "res"))
+                                     (xa-air-v-in-list-p 123 (get fx "ltypes"))))
+                       (error (cat "unsupported on wasm32 with --wasm-no-simd: v128 value in " (str nm))) t))
+                  (r (xa-be-wasm-emit-body fn fx mc)))
+             (cons (list nm pv (get fx "res") (reverse (get fx "ltypes")) (car r)) (cdr r)))))))))
 
 ;; Add one reference to each of names in the count map m.
 (def xa-be-wasm-ns-bump (names m)
