@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 207 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -970,34 +970,64 @@ export function xaAirOptGvnSandboxKey(args: unknown, attrs: unknown): unknown {
  * rarely runs.
  */
 // local
-function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: unknown, cold: unknown, subst: unknown, tests: unknown, acc: unknown, chg: unknown, hi: unknown, valtbl: unknown): unknown {
+function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: unknown, cold: unknown, subst: unknown, tests: unknown, acc: unknown, chg: unknown, hi: unknown, valtbl: unknown, vctx: unknown): unknown {
   if ((i >= n)) {
-    return [(al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts), av, subst, tests, chg];
+    return [(al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts), av, subst, tests, chg, vctx];
   } else {
     const orig = al_vec_ref(insts, i);
     const ins = ((al_len(subst) === 0n) ? orig : xaAirOptSubstInst(orig, subst));
-    const dsts0 = xaAirInstDsts(ins);
     const op0 = xaAirInstOp(ins);
-    const iargs = xaAirInstArgs(ins);
     const op = (stringp(op0) ? op0 : al_str(op0));
     const sbLoad = (al_bool((!al_truthy(hi))) && al_equal(op, "l.tc.load"));
     const eligible = (al_truthy(sbLoad) ? sbLoad : xaAirOptGvnOpP(op, hi));
-    const dsts = (al_truthy(eligible) ? dsts0 : null);
+    const dsts = (al_truthy(eligible) ? xaAirInstDsts(ins) : null);
     const one = (pairp(dsts) && al_bool((tail(dsts) === null)));
-    const facts = (al_truthy(one) ? xaAirInstFacts(ins) : null);
+    const vctx1 = (
+      ((!(vctx === null)) &&
+        al_truthy((() => {
+          const n_2 = al_len(op);
+          return (
+            (al_bool((n_2 === 10n)) && al_bool((al_at(op, 2n) === 118n))) ||
+            (
+              (al_bool((n_2 === 8n)) && al_bool((al_at(op, 2n) === 114n))) ||
+              (
+                al_bool((n_2 === 5n)) &&
+                (
+                  al_bool((al_at(op, 2n) === 97n)) &&
+                  (al_bool((al_at(op, 3n) === 110n)) && al_bool((al_len(nth(1n, vctx)) > 0n)))
+                )
+              )
+            )
+          );
+        })()))
+        ? (() => {
+          const ds = (al_truthy(eligible) ? dsts : xaAirInstDsts(ins));
+          if ((pairp(ds) && (tail(ds) === null))) {
+            return xaAirOptGvnTrackVdef(
+              op,
+              xaAirInstArgs(ins),
+              xaAirVDstName(head(ds)),
+              xaAirInstFacts(ins),
+              valtbl,
+              vctx
+            );
+          } else {
+            return vctx;
+          }
+        })()
+        : vctx
+    );
     const avM = al_vec_ref(av, 0n);
     const avNonempty = al_bool((al_len(avM) > 0n));
+    const facts = (al_truthy(one) ? xaAirInstFacts(ins) : null);
     const attrs = ((al_truthy(one) || al_truthy(avNonempty)) ? xaAirInstAttrs(ins) : null);
+    const iargs = (al_truthy(one) ? xaAirInstArgs(ins) : null);
     const key0 = (
       (al_truthy(one) &&
         ((facts === null) ||
           (!(al_truthy(xaAirOptTagsHasP(facts, "unique")) || al_truthy(xaAirOptTagsHasP(facts, "young"))))) &&
         (!al_truthy(xaAirOptGvnSpecialAttrsP(attrs))))
-        ? (
-          al_truthy(sbLoad)
-            ? xaAirOptGvnSandboxKey(iargs, attrs)
-            : xaAirOptGvnKey(op, iargs, attrs, hi, valtbl)
-        )
+        ? (al_truthy(sbLoad) ? xaAirOptGvnSandboxKey(iargs, attrs) : (((vctx1 === null) || (al_len(nth(0n, vctx1)) === 0n)) ? xaAirOptGvnKey(op, iargs, attrs, hi, valtbl) : xaAirOptGvnKeyRef(op, iargs, attrs, hi, valtbl, nth(0n, vctx1))))
         : null
     );
     const key = ((al_truthy(cold) && al_truthy(xaAirOptGvnArithKeyP(key0))) ? null : key0);
@@ -1005,7 +1035,7 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
     if ((key === null)) {
       const next = ((!al_truthy(avNonempty)) ? av : (al_equal(op, "h.arena.exit") ? xaAirOptGvnAvEmpty() : (al_truthy(xaAirOptGvnBarrierP(op, attrs)) ? xaAirOptGvnFilterPure(av) : av)));
       const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
-      return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl);
+      return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl, vctx1);
     } else {
       const dst = head(dsts);
       const name = xaAirVDstName(dst);
@@ -1015,7 +1045,25 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
           ? (al_equal(op, "h.is") ? true : (al_equal(op, "h.null?") ? true : xaAirOptHFix2CmpP(op)))
           : xaAirOptLCmpOpP(op)
       );
-      const known = ((al_truthy(pred) && al_truthy(avNonempty)) ? nth(3n, (avM.get(("?" + key)) ?? null)) : null);
+      const vinfo = (
+        ((!(vctx1 === null)) &&
+          al_truthy(pred) &&
+          (attrs === null) &&
+          (al_len(op) === 4n) &&
+          al_truthy((() => {
+            const c2 = al_at(op, 2n);
+            return (al_bool((c2 === 101n)) || al_bool((c2 === 110n)));
+          })()) &&
+          ((al_len(nth(1n, vctx1)) > 0n) || (al_len(nth(2n, vctx1)) > 0n)))
+          ? xaAirOptGvnVpredInfo(op, iargs, attrs, vctx1)
+          : null
+      );
+      const known0 = ((al_truthy(pred) && al_truthy(avNonempty)) ? nth(3n, (avM.get(("?" + key)) ?? null)) : null);
+      const known = (
+        ((known0 === null) && (!(vinfo === null)) && al_truthy(avNonempty))
+          ? xaAirOptGvnVpredLookup(vinfo, avM)
+          : known0
+      );
       if (((!(known === null)) && (al_truthy(hi) || al_truthy(xaAirVTypeIsP(xaAirVDstType(dst), "b1"))))) {
         const src = xaAirInstSrc(ins);
         const truth = al_eq(known, sym("true"));
@@ -1027,14 +1075,19 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
               : xaAirOptLB1FoldInst(dsts, src, attrs, truth)
           ),
           prefix
-        ), true, hi, valtbl);
+        ), true, hi, valtbl, vctx1);
       } else if ((pairp(hit) &&
         al_truthy(xaAirTypeEqP(xaAirVDstType(dst), nth(1n, hit))) &&
         ((facts === null) || al_equal(facts, nth(2n, hit))))) {
-        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, av, cold, mapPut(subst, name, [sym("var"), head(hit)]), tests, (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null)), true, hi, valtbl);
+        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, av, cold, mapPut(subst, name, [sym("var"), head(hit)]), tests, (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null)), true, hi, valtbl, vctx1);
       } else {
         const nacc = (al_truthy(chg) ? cons(ins, acc) : (al_truthy(subChg) ? cons(ins, xaAirOptGvnPrefix(insts, 0n, i, null)) : null));
-        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, ((hit === null) ? xaAirOptGvnAvAdd(av, key, xaAirOptGvnDef(dst, facts)) : av), cold, subst, (al_truthy(pred) ? mapPut(tests, name, key) : tests), nacc, subChg, hi, valtbl);
+        const vctx2 = (
+          (vinfo === null)
+            ? vctx1
+            : [nth(0n, vctx1), nth(1n, vctx1), nth(2n, vctx1), mapPut(nth(3n, vctx1), name, vinfo)]
+        );
+        return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, ((hit === null) ? xaAirOptGvnAvAdd(av, key, xaAirOptGvnDef(dst, facts)) : av), cold, subst, (al_truthy(pred) ? mapPut(tests, name, key) : tests), nacc, subChg, hi, valtbl, vctx2);
       }
     }
   }
@@ -1044,7 +1097,7 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
 export function xaAirOptGvnInEdge(state: unknown, bname: unknown): unknown {
   const av = head(state);
   const br = tail(state);
-  if ((br === null)) {
+  if (((!pairp(br)) || al_eq(head(br), sym("only")))) {
     return av;
   } else {
     const key = nth(0n, br);
@@ -1055,59 +1108,32 @@ export function xaAirOptGvnInEdge(state: unknown, bname: unknown): unknown {
       const def = ((al_vec_ref(av, 0n)).get(key) ?? null);
       const av1 = xaAirOptGvnAvPut(av, ("?" + key), [head(def), nth(1n, def), nth(2n, def), truth]);
       const nkey = xaAirOptGvnNegKey(key);
-      if ((nkey === null)) {
-        return av1;
+      const av2 = (
+        (nkey === null)
+          ? av1
+          : (() => {
+            const ndef = ((al_vec_ref(av, 0n)).get(nkey) ?? null);
+            const origin = ((ndef === null) ? def : ndef);
+            return xaAirOptGvnAvPut(av1, ("?" + nkey), [
+              head(origin),
+              nth(1n, origin),
+              nth(2n, origin),
+              (al_eq(truth, sym("true")) ? sym("false") : sym("true"))
+            ]);
+          })()
+      );
+      if (pairp(tail(tail(tail(br))))) {
+        return xaAirOptGvnVpredEdge(av2, nth(3n, br), al_eq(truth, sym("true")));
       } else {
-        const ndef = ((al_vec_ref(av, 0n)).get(nkey) ?? null);
-        const origin = ((ndef === null) ? def : ndef);
-        return xaAirOptGvnAvPut(av1, ("?" + nkey), [
-          head(origin),
-          nth(1n, origin),
-          nth(2n, origin),
-          (al_eq(truth, sym("true")) ? sym("false") : sym("true"))
-        ]);
+        return av2;
       }
     }
   }
 }
 
-/**
- * Intersects available definitions at a CFG join. An unvisited predecessor (including a backedge)
- * supplies no facts. Equality of the defining SSA name ensures every retained value dominates.
- */
-export function xaAirOptGvnInRest(preds: unknown, exitM: unknown, bname: unknown, av: unknown): unknown {
-  if (((preds === null) || (al_len(al_vec_ref(av, 0n)) === 0n))) {
-    return av;
-  } else {
-    const state = (exitM.get(head(preds)) ?? null);
-    if ((state === null)) {
-      return xaAirOptGvnAvEmpty();
-    } else {
-      return xaAirOptGvnInRest(tail(preds), exitM, bname, xaAirOptGvnAvInter(av, xaAirOptGvnInEdge(state, bname)));
-    }
-  }
-}
-
-/**
- * Fast zero-alloc pre-check for multi-predecessor GVN joins: nil if any predecessor is unvisited or carries an empty
- * exit state with no branch-edge fact (in which case the join is guaranteed empty, skipping all LCA/HAMT intersections).
- */
+/** Fast GVN join with dead-edge skipping enabled only after a branch fold (`has-dead-p`). */
 // local
-function xaAirOptGvnPredsOkP(preds: unknown, exitM: unknown): boolean {
-  if ((preds === null)) {
-    return true;
-  } else {
-    const st = (exitM.get(head(preds)) ?? null);
-    if (((st === null) || ((tail(st) === null) && (al_vec_ref(head(st), 2n) === 0n)))) {
-      return null;
-    } else {
-      return xaAirOptGvnPredsOkP(tail(preds), exitM);
-    }
-  }
-}
-
-/** Starts handler or loop-entry paths without facts not proven on each incoming edge. */
-export function xaAirOptGvnIn(preds: unknown, exitM: unknown, bname: unknown): unknown {
+function xaAirOptGvnInOpt(preds: unknown, exitM: unknown, bname: unknown, hasDeadP: unknown): unknown {
   if ((!pairp(preds))) {
     return xaAirOptGvnAvEmpty();
   } else {
@@ -1115,8 +1141,16 @@ export function xaAirOptGvnIn(preds: unknown, exitM: unknown, bname: unknown): u
     if ((state === null)) {
       return xaAirOptGvnAvEmpty();
     } else if ((tail(preds) === null)) {
-      return xaAirOptGvnInEdge(state, bname);
-    } else if (((tail(state) === null) && (al_vec_ref(head(state), 2n) === 0n))) {
+      if ((tail(state) === null)) {
+        return head(state);
+      } else if ((al_truthy(hasDeadP) && al_truthy(xaAirOptGvnEdgeDeadP(state, bname)))) {
+        return sym("dead");
+      } else {
+        return xaAirOptGvnInEdge(state, bname);
+      }
+    } else if (al_truthy(hasDeadP)) {
+      return xaAirOptGvnInMulti(preds, exitM, bname);
+    } else if (((!pairp(tail(state))) && (al_vec_ref(head(state), 2n) === 0n))) {
       return xaAirOptGvnAvEmpty();
     } else if ((!(al_truthy(xaAirOptGvnPredsOkP(tail(preds), exitM))))) {
       return xaAirOptGvnAvEmpty();
@@ -1124,6 +1158,11 @@ export function xaAirOptGvnIn(preds: unknown, exitM: unknown, bname: unknown): u
       return xaAirOptGvnInRest(tail(preds), exitM, bname, xaAirOptGvnInEdge(state, bname));
     }
   }
+}
+
+/** Starts handler or loop-entry paths without facts not proven on each incoming edge; skips dead edges folded away in RPO. */
+export function xaAirOptGvnIn(preds: unknown, exitM: unknown, bname: unknown): unknown {
+  return xaAirOptGvnInOpt(preds, exitM, bname, true);
 }
 
 /** Describes a branch only if its defining test is still available after walking the block. */
@@ -1197,7 +1236,7 @@ export function xaAirOptGvnNoBlkrefP(args: unknown): unknown {
  */
 // local
 /** @unique edits: !map */
-function xaAirOptGvnRpoOpt(rpo: unknown, blocks: readonly unknown[], predM: unknown, exitM: unknown, subst: unknown, tests: unknown, edits: ReadonlyMap<unknown, unknown>, cfgChg: unknown, hi: unknown, valtbl: unknown, hasHnd: unknown): unknown {
+function xaAirOptGvnRpoOpt(rpo: unknown, blocks: readonly unknown[], predM: unknown, exitM: unknown, subst: unknown, tests: unknown, edits: ReadonlyMap<unknown, unknown>, cfgChg: unknown, hi: unknown, valtbl: unknown, hasHnd: unknown, vctx: unknown): unknown {
   if ((rpo === null)) {
     return [subst, edits, cfgChg, exitM, tests];
   } else {
@@ -1211,34 +1250,58 @@ function xaAirOptGvnRpoOpt(rpo: unknown, blocks: readonly unknown[], predM: unkn
     const battrs = xaAirBlkAttrs(blk);
     if (((ni === 0n) && al_truthy(xaAirOptGvnNoSuccP(term0)))) {
       const nt = ((al_len(subst) === 0n) ? term0 : xaAirOptSubstTerm(term0, subst));
-      return xaAirOptGvnRpoOpt(tail(rpo), blocks, predM, exitM, subst, tests, (al_eq(nt, term0) ? edits : mapPut(edits, b, xaAirMkBlk(b, bname, bparams, insts, nt, battrs))), cfgChg, hi, valtbl, hasHnd);
+      return xaAirOptGvnRpoOpt(tail(rpo), blocks, predM, exitM, subst, tests, (al_eq(nt, term0) ? edits : mapPut(edits, b, xaAirMkBlk(b, bname, bparams, insts, nt, battrs))), cfgChg, hi, valtbl, hasHnd, vctx);
     } else {
       const preds = (
         ((b === 0n) || (al_truthy(hasHnd) && al_truthy(xaAirOptTagsHasP(battrs, "handler"))))
           ? null
           : (predM.get(b) ?? null)
       );
-      const in_ = xaAirOptGvnIn(preds, exitM, bname);
-      const ir = xaAirOptGvnInsts(insts, 0n, ni, in_, ((!al_truthy(hi)) ? xaAirOptTagsHasP(battrs, "cold") : null), subst, tests, null, null, hi, valtbl);
-      const av = nth(1n, ir);
-      const nsubst = nth(2n, ir);
-      const ntests = nth(3n, ir);
-      const term = ((al_len(nsubst) === 0n) ? term0 : xaAirOptSubstTerm(term0, nsubst));
-      const nterm = xaAirOptGvnTerm(term, av, ntests);
-      const edP = al_or(head(tail(tail(tail(tail(ir))))), () => al_bool((!(al_eq(nterm, term0)))));
-      const noS = xaAirOptGvnNoSuccP(nterm);
-      return xaAirOptGvnRpoOpt(tail(rpo), blocks, predM, (al_truthy(noS) ? exitM : mapPut(exitM, b, cons(av, xaAirOptGvnBranch(nterm, av, ntests)))), nsubst, ntests, (
-        al_truthy(edP)
-          ? mapPut(edits, b, xaAirMkBlk(b, bname, bparams, nth(0n, ir), nterm, battrs))
-          : edits
-      ), (al_truthy(cfgChg) ? cfgChg : al_bool((!(al_eq(nterm, term))))), hi, valtbl, hasHnd);
+      const in_ = xaAirOptGvnInOpt(preds, exitM, bname, cfgChg);
+      if (al_eq(in_, sym("dead"))) {
+        const ni2 = ((al_len(subst) === 0n) ? insts : xaAirOptSubstInstsIfChanged(insts, 0n, ni, subst));
+        const nt2 = ((al_len(subst) === 0n) ? term0 : xaAirOptSubstTerm(term0, subst));
+        return xaAirOptGvnRpoOpt(tail(rpo), blocks, predM, mapPut(exitM, b, cons(xaAirOptGvnAvEmpty(), sym("dead"))), subst, tests, (
+          (al_eq(ni2, insts) && al_eq(nt2, term0))
+            ? edits
+            : mapPut(edits, b, xaAirMkBlk(b, bname, bparams, ni2, nt2, battrs))
+        ), cfgChg, hi, valtbl, hasHnd, vctx);
+      } else {
+        const ir = xaAirOptGvnInsts(insts, 0n, ni, in_, ((!al_truthy(hi)) ? xaAirOptTagsHasP(battrs, "cold") : null), subst, tests, null, null, hi, valtbl, vctx);
+        const av = nth(1n, ir);
+        const nsubst = nth(2n, ir);
+        const ntests = nth(3n, ir);
+        const nvctx = nth(5n, ir);
+        const term = ((al_len(nsubst) === 0n) ? term0 : xaAirOptSubstTerm(term0, nsubst));
+        const nterm = xaAirOptGvnTerm(term, av, ntests);
+        const edP = al_or(nth(4n, ir), () => al_bool((!(al_eq(nterm, term0)))));
+        const noS = xaAirOptGvnNoSuccP(nterm);
+        const foldedJ = (
+          al_bool((!al_truthy(noS))) &&
+          (al_bool((!(al_eq(nterm, term)))) && al_equal(al_str(xaAirTermOp(nterm)), "jump"))
+        );
+        const br0 = ((al_truthy(noS) || al_truthy(foldedJ)) ? null : xaAirOptGvnBranch(nterm, av, ntests));
+        const br1 = (al_truthy(foldedJ) ? cons(sym("only"), xaAirVOpArg1(head(xaAirTermArgs(nterm)))) : (((br0 === null) || (nvctx === null) || (al_len(nth(3n, nvctx)) === 0n)) ? br0 : (() => {
+          const vi = ((nth(3n, nvctx)).get(xaAirVOpArg1(head(xaAirTermArgs(nterm)))) ?? null);
+          if ((vi === null)) {
+            return br0;
+          } else {
+            return [nth(0n, br0), nth(1n, br0), nth(2n, br0), vi];
+          }
+        })()));
+        return xaAirOptGvnRpoOpt(tail(rpo), blocks, predM, (al_truthy(noS) ? exitM : mapPut(exitM, b, cons(av, br1))), nsubst, ntests, (
+          al_truthy(edP)
+            ? mapPut(edits, b, xaAirMkBlk(b, bname, bparams, nth(0n, ir), nterm, battrs))
+            : edits
+        ), (al_truthy(cfgChg) ? cfgChg : al_bool((!(al_eq(nterm, term))))), hi, valtbl, hasHnd, nvctx);
+      }
     }
   }
 }
 
 /** Compatibility wrapper running GVN RPO walk with handler checks enabled. */
 export function xaAirOptGvnRpo(rpo: unknown, blocks: unknown, predM: unknown, exitM: unknown, subst: unknown, tests: unknown, edits: unknown, cfgChg: unknown, hi: unknown, valtbl: unknown): unknown {
-  return xaAirOptGvnRpoOpt(rpo, blocks, predM, exitM, subst, tests, ((al_len(edits) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(edits), edits, new Map())), cfgChg, hi, valtbl, true);
+  return xaAirOptGvnRpoOpt(rpo, blocks, predM, exitM, subst, tests, ((al_len(edits) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(edits), edits, new Map())), cfgChg, hi, valtbl, true, (al_truthy(hi) ? null : [new Map(), new Map(), new Map(), new Map()]));
 }
 
 /** In-place `!map` predecessor-edge builder for `xa-air-opt-gvn-preds-opt`; returns `nil` on `h.case`. */
@@ -1297,12 +1360,9 @@ export function xaAirOptGvnPredsOpt(rpo: unknown, blocks: unknown, blkidx: unkno
   }
 }
 
-/**
- * Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
- * cfg-changed rpo-pair aux), preserving any RPO rebuilt here when edges did not change. aux is the
- * (exit-m tests pred-m rpo-pair cfg-changed) dataflow state for the jump threader whenever the RPO walk ran, else nil.
- */
-export function xaAirOptGvnOptAux(blocks: unknown, blkidx: unknown, rrOpt: unknown, hi: unknown, valtbl: unknown, hasHnd: unknown, scanBodyP: unknown): unknown {
+/** Runs availability-driven GVN and branch folding; tracks `h.refine` / `vtag` predicates only when `vtrack-p` is true. */
+// local
+function xaAirOptGvnOptAuxV(blocks: unknown, blkidx: unknown, rrOpt: unknown, hi: unknown, valtbl: unknown, hasHnd: unknown, scanBodyP: unknown, vtrackP: unknown): unknown {
   const nb = al_len(blocks);
   if ((!(al_truthy(xaAirOptGvnCandsBlksP(blocks, 0n, nb, 0n, hi))))) {
     return [blocks, null, null, rrOpt, null];
@@ -1315,10 +1375,10 @@ export function xaAirOptGvnOptAux(blocks: unknown, blkidx: unknown, rrOpt: unkno
     const insts = xaAirBlkInsts(blk);
     const term0 = xaAirBlkTerm(blk);
     const battrs = xaAirBlkAttrs(blk);
-    const ir = xaAirOptGvnInsts(insts, 0n, al_len(insts), xaAirOptGvnAvEmpty(), xaAirOptTagsHasP(battrs, "cold"), new Map(), new Map(), null, null, null, valtbl);
+    const ir = xaAirOptGvnInsts(insts, 0n, al_len(insts), xaAirOptGvnAvEmpty(), xaAirOptTagsHasP(battrs, "cold"), new Map(), new Map(), null, null, null, valtbl, (al_truthy(vtrackP) ? [new Map(), new Map(), new Map(), new Map()] : null));
     const nsubst = nth(2n, ir);
     const term = ((al_len(nsubst) === 0n) ? term0 : xaAirOptSubstTerm(term0, nsubst));
-    if ((al_truthy(head(tail(tail(tail(tail(ir)))))) || (!(al_eq(term, term0))))) {
+    if ((al_truthy(nth(4n, ir)) || (!(al_eq(term, term0))))) {
       return [
         [xaAirMkBlk(0n, xaAirBlkName(blk), xaAirBlkParams(blk), nth(0n, ir), term, battrs)],
         true,
@@ -1336,7 +1396,7 @@ export function xaAirOptGvnOptAux(blocks: unknown, blkidx: unknown, rrOpt: unkno
     if ((predM === null)) {
       return [blocks, null, null, rrIn, null];
     } else {
-      const rr = xaAirOptGvnRpoOpt(rpo, blocks, predM, new Map(), new Map(), new Map(), new Map(), null, hi, valtbl, hasHnd);
+      const rr = xaAirOptGvnRpoOpt(rpo, blocks, predM, new Map(), new Map(), new Map(), new Map(), null, hi, valtbl, hasHnd, (al_truthy(vtrackP) ? [new Map(), new Map(), new Map(), new Map()] : null));
       const subst = nth(0n, rr);
       const edits = nth(1n, rr);
       const aux = [nth(3n, rr), nth(4n, rr), predM, rrIn, nth(2n, rr)];
@@ -1360,6 +1420,14 @@ export function xaAirOptGvnOptAux(blocks: unknown, blkidx: unknown, rrOpt: unkno
       }
     }
   }
+}
+
+/**
+ * Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
+ * cfg-changed rpo-pair aux), preserving any RPO rebuilt here when edges did not change.
+ */
+export function xaAirOptGvnOptAux(blocks: unknown, blkidx: unknown, rrOpt: unknown, hi: unknown, valtbl: unknown, hasHnd: unknown, scanBodyP: unknown): unknown {
+  return xaAirOptGvnOptAuxV(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP, al_bool((!al_truthy(hi))));
 }
 
 /**
@@ -1829,7 +1897,7 @@ export function xaAirOptJtKeyTruth(st: unknown, bname: unknown, key: unknown): u
   const br = tail(st);
   if ((!(tr === null))) {
     return tr;
-  } else if (((br === null) || al_equal(nth(1n, br), nth(2n, br)))) {
+  } else if (((!pairp(br)) || al_eq(head(br), sym("only")) || al_equal(nth(1n, br), nth(2n, br)))) {
     return null;
   } else if (al_equal(nth(0n, br), key)) {
     if (al_equal(bname, nth(1n, br))) {
@@ -1989,8 +2057,9 @@ export function xaAirOptJtDecidePreds(preds: unknown, cand: unknown, blk: unknow
     const st = (exitM.get(p) ?? null);
     const pref = (
       ((st === null) ||
+        al_truthy(xaAirOptGvnEdgeDeadP(st, xaAirBlkName(blk))) ||
         ((xaAirBlkParams(blk) === null) &&
-          (tail(st) === null) &&
+          ((!pairp(tail(st))) || al_eq(head(tail(st)), sym("only"))) &&
           (al_len(al_vec_ref(head(st), 0n)) === 0n)))
         ? null
         : xaAirOptJtEdgeRef(al_vec_ref(blocks, p), xaAirBlkName(blk))
@@ -2540,11 +2609,13 @@ export function xaAirOptJtApply(blocks: unknown, b: unknown, nb: unknown, grp: u
       const ninsts = xaAirOptJtSubstInstsVec(insts, 0n, al_len(insts), sm, null);
       const term0 = xaAirBlkTerm(blk);
       const reps1 = cons(cons(sname, [sym("blk-ref"), sname, vargs]), reps);
-      const term1 = xaAirMkTerm(
-        xaAirTermOp(term0),
-        xaAirOptJtRewriteArgs(xaAirTermArgs(term0), reps1, null),
-        xaAirTermSrc(term0),
-        xaAirTermAttrs(term0)
+      const term1 = xaAirOptCollapseSameBr(
+        xaAirMkTerm(
+          xaAirTermOp(term0),
+          xaAirOptJtRewriteArgs(xaAirTermArgs(term0), reps1, null),
+          xaAirTermSrc(term0),
+          xaAirTermAttrs(term0)
+        )
       );
       const nterm = xaAirOptSubstTerm(term1, sm);
       return xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), nparams, ninsts, nterm, xaAirBlkAttrs(blk));
@@ -2553,11 +2624,13 @@ export function xaAirOptJtApply(blocks: unknown, b: unknown, nb: unknown, grp: u
       const nterm = (
         (reps === null)
           ? term
-          : xaAirMkTerm(
-            xaAirTermOp(term),
-            xaAirOptJtRewriteArgs(xaAirTermArgs(term), reps, null),
-            xaAirTermSrc(term),
-            xaAirTermAttrs(term)
+          : xaAirOptCollapseSameBr(
+            xaAirMkTerm(
+              xaAirTermOp(term),
+              xaAirOptJtRewriteArgs(xaAirTermArgs(term), reps, null),
+              xaAirTermSrc(term),
+              xaAirTermAttrs(term)
+            )
           )
       );
       const nparams = ((lpar === null) ? xaAirBlkParams(blk) : lpar);
@@ -2643,7 +2716,11 @@ export function xaAirOptHPreClassify(preds: unknown, sname: unknown, sparams: un
   } else {
     const p = head(preds);
     const st = (exitM.get(p) ?? null);
-    const pref = ((st === null) ? null : xaAirOptJtEdgeRef(al_vec_ref(blocks, p), sname));
+    const pref = (
+      ((st === null) || al_truthy(xaAirOptGvnEdgeDeadP(st, sname)))
+        ? null
+        : xaAirOptJtEdgeRef(al_vec_ref(blocks, p), sname)
+    );
     if ((pref === null)) {
       return null;
     } else {
@@ -2849,13 +2926,10 @@ export function xaAirOptHPreAfterJt(blocks: unknown, blkidx: unknown, valtbl: un
   }
 }
 
-/**
- * GVN followed by one jump-threading pass over its dataflow facts; returns (blocks changed cfg-changed rpo-pair) like
- * xa-air-opt-gvn-opt, with no RPO once edges were threaded. AIR-H reports the CFG change; AIR-L reports only GVN's
- * own, so its callers skip re-running jump-thread cleanup (which finds nothing new there) yet still re-walk for pruning.
- */
-export function xaAirOptGvnJt(blocks: unknown, blkidx: unknown, rrOpt: unknown, hi: unknown, valtbl: unknown, hasHnd: unknown, scanBodyP: unknown): unknown {
-  const g = xaAirOptGvnOptAux(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP);
+/** GVN + jump-threading with explicit `vtrack-p` control (disabled on `-O1` to keep fast-compile overhead zero). */
+// local
+function xaAirOptGvnJtV(blocks: unknown, blkidx: unknown, rrOpt: unknown, hi: unknown, valtbl: unknown, hasHnd: unknown, scanBodyP: unknown, vtrackP: unknown): unknown {
+  const g = xaAirOptGvnOptAuxV(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP, vtrackP);
   const gb = nth(0n, g);
   const aux = nth(4n, g);
   const jb = ((aux === null) ? null : xaAirOptJt(gb, blkidx, aux, hi, valtbl));
@@ -2864,6 +2938,11 @@ export function xaAirOptGvnJt(blocks: unknown, blkidx: unknown, rrOpt: unknown, 
   } else {
     return [jb, true, true, null];
   }
+}
+
+/** GVN followed by one jump-threading pass over its dataflow facts; returns (blocks changed cfg-changed rpo-pair). */
+export function xaAirOptGvnJt(blocks: unknown, blkidx: unknown, rrOpt: unknown, hi: unknown, valtbl: unknown, hasHnd: unknown, scanBodyP: unknown): unknown {
+  return xaAirOptGvnJtV(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP, al_bool((!al_truthy(hi))));
 }
 
 /** Runs availability-driven GVN and branch folding; returns (blocks changed cfg-changed rpo-pair). */
@@ -4432,7 +4511,8 @@ export function xaAirOptLFnCore(fn0: unknown): unknown {
   const scBlkidx = nth(1n, sc);
   const scChg = nth(2n, sc);
   const scRr = nth(3n, sc);
-  const gv = xaAirOptGvnJt(scBlks, scBlkidx, scRr, null, valtbl2, hasHnd, hasHcase);
+  const o2P = xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt");
+  const gv = xaAirOptGvnJtV(scBlks, scBlkidx, scRr, null, valtbl2, hasHnd, hasHcase, o2P);
   const tr1 = (al_truthy(nth(2n, gv)) ? xaAirOptLJumpThreadCoreOpt(head(gv), hasHcase) : cons(head(gv), null));
   const fd = xaAirOptLFuseDiamondsCore(head(tr1), scBlkidx, hasHnd, hasHcase);
   const pr = xaAirOptPruneUnreachableWithRpo(
@@ -4441,7 +4521,15 @@ export function xaAirOptLFnCore(fn0: unknown): unknown {
     ((al_truthy(tail(tr1)) || al_truthy(tail(fd))) ? null : nth(3n, gv))
   );
   const dr = xaAirOptDceAfterPrune(pr, (al_truthy(hasHnd) ? hasHnd : hasHcase));
-  const cr = xaAirOptLCoalesceBlks(head(dr), 0n, al_len(head(dr)), null, null);
+  const pc = (
+    (al_truthy(o2P) &&
+      al_truthy(nth(2n, gv)) &&
+      al_truthy(tail(dr)) &&
+      al_truthy(xaAirOptLCanCascadeP(head(dr), 1n, al_len(head(dr)))))
+      ? xaAirOptLPostDceCascade(head(dr), nth(1n, pr), null, hasHnd, hasHcase, 2n)
+      : [head(dr), nth(1n, pr), null]
+  );
+  const cr = xaAirOptLCoalesceBlks(nth(0n, pc), 0n, al_len(nth(0n, pc)), null, null);
   if ((al_truthy(srChg) ||
     al_truthy(tail(tr)) ||
     al_truthy(tail(sp)) ||
@@ -4451,10 +4539,16 @@ export function xaAirOptLFnCore(fn0: unknown): unknown {
     al_truthy(tail(tr1)) ||
     al_truthy(tail(fd)) ||
     al_truthy(nth(2n, pr)) ||
-    al_truthy(tail(dr)))) {
-    const nfn = xaAirOptRebuildFnBi(fn, head(cr), nth(1n, pr));
-    if (al_truthy(nth(2n, gv))) {
-      return xaAirOptLDomPropFn(nfn);
+    al_truthy(tail(dr)) ||
+    al_truthy(nth(2n, pc)))) {
+    const nfn = xaAirOptRebuildFnBi(fn, head(cr), nth(1n, pc));
+    if ((al_truthy(o2P) && (al_truthy(nth(2n, gv)) || al_truthy(nth(2n, pc))))) {
+      const dfn = xaAirOptLDomPropFn(nfn);
+      if (al_eq(dfn, nfn)) {
+        return nfn;
+      } else {
+        return xaAirOptLCfgDce(dfn);
+      }
     } else {
       return nfn;
     }

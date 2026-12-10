@@ -1592,6 +1592,8 @@ def xa_builtin_info_i32(name):
         return [4, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"]
     elif al_equal(name, "i32-vec-mask-range"):
         return [5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"]
+    elif al_equal(name, "i32-vec-argon2-fill-block"):
+        return [7, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"]
     else:
         return None
 
@@ -3579,7 +3581,8 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 4) and al_equal(hname, "i32-vec-filter-sel")) or
                 (al_equal(argc, 5) and
                     al_truthy(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) or
-                (al_equal(argc, 7) and al_equal(hname, "i32-vec-pack-cond")) or
+                (al_equal(argc, 7) and
+                    al_truthy(xa_str_in(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block"))) or
                 (al_equal(argc, 8) and al_equal(hname, "u8-vec-resample-h")) or
                 (al_equal(argc, 10) and al_equal(hname, "f32-vec-rng-select"))):
                 return "i32-vec"

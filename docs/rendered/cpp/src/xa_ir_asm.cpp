@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 221 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5496,7 +5496,14 @@ template <typename A = AlVal>
               st
             );
           } else {
-            return xa_gcd_fwd(al_tail(xs), al_fx_add(i, int64_t{1}), gen, kill, evs, st);
+            return xa_gcd_fwd(
+              al_tail(xs),
+              al_fx_add(i, int64_t{1}),
+              int64_t{0},
+              int64_t{0},
+              al_cons(std::vector<AlVal>{int64_t{8}}, xa_gcd_flush(gen, kill, evs)),
+              st
+            );
           }
         }
         case int64_t{7}:
@@ -5818,11 +5825,32 @@ template <typename A = AlVal>
   }
 }
 
+/// Mask of GC slots unconditionally written (and never read before written) in the entry straight-line prefix
+/// before the first label, branch, exit, or safepoint. `evs` is in reverse program order, so the entry prefix
+/// is the final contiguous run of tag-0 `(vec 0 gen kill)` events.
+[[nodiscard]] AlVal xa_gcd_entry_kill(auto evs, auto gen, auto kill) {
+  if (al_is_null(evs)) {
+    return (kill & (gen ^ int64_t{-1}));
+  } else {
+    const auto e = al_head(evs);
+    if (al_at_c<0>(e) == int64_t{0}) {
+      return xa_gcd_entry_kill(
+        al_tail(evs),
+        (al_at_c<1>(e) | (gen & (al_at_c<2>(e) ^ int64_t{-1}))),
+        (kill | al_at_c<2>(e))
+      );
+    } else {
+      return xa_gcd_entry_kill(al_tail(evs), int64_t{0}, int64_t{0});
+    }
+  }
+}
+
 /// Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
-/// count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
-/// count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
-/// safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
-/// every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+/// count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue or entry prefix, always
+/// scanned). The count known to be in [rbp-8] is F at every block region start (label) and the stored need after each
+/// store; a safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after
+/// nil-filling every dead slot between `l1` and `nd` (slots < `l1` were already scanned at every earlier safepoint in
+/// this straight-line region, while slots >= `l1` may hold stale pointers from an earlier GC and must be nil-filled).
 [[nodiscard]] AlVal xa_gcd_decide(auto recs, auto l, auto rg, auto base, auto acc) {
   if (al_is_null(recs)) {
     return al_reverse(acc);
@@ -5842,7 +5870,7 @@ template <typename A = AlVal>
         base,
         al_cons(al_list(
           al_at_c<3>(rc),
-          (xa_gcd_lowmask(nd) & ((le | xa_gcd_lowmask(base)) ^ int64_t{-1})),
+          (xa_gcd_lowmask(nd) & ((le | xa_gcd_lowmask(l1)) ^ int64_t{-1})),
           nd
         ), acc)
       );
@@ -6052,7 +6080,9 @@ template <typename A = AlVal>
 /// raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
 /// materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
 /// enter every such label.
-[[nodiscard]] AlVal xa_gcd_run(auto chunks, auto ns, auto base, auto dnew, auto dold, auto nogc, auto cold) {
+/// Extended entry point returning `(initmask plan count ekill)` or nil when the pass declines (`ekill` is the entry
+/// straight-line unconditionally-written slot mask, valid only for suppressing prologue nil-fills below the floor).
+[[nodiscard]] AlVal xa_gcd_run_ex(auto chunks, auto ns, auto base, auto dnew, auto dold, auto nogc, auto cold) {
   if ((ns <= base) || (ns > int64_t{50}) || al_is_null(chunks)) {
     return nullptr;
   } else {
@@ -6093,32 +6123,48 @@ template <typename A = AlVal>
         al_vec_from_list(xa_gcd_zeros(nl, nullptr)),
         int64_t{0}
       );
-      const auto fl = [&]() -> AlVal {
-        if (al_is_null(sol)) {
-          return ns;
-        } else if (!(al_truthy(xa_gcd_needs_above_p(al_tail(sol), base)))) {
-          return base;
-        } else {
-          const auto pos = al_vec_from_list(xa_gcd_label_pos(al_head(fw), nullptr));
-          return xa_gcd_loop_floor(
-            al_tail(sol),
-            cold,
-            xa_gcd_back_edges(al_head(fw), pos, hids, xa_gcd_iota(nl, nullptr), nullptr),
-            pos,
-            base
-          );
-        }
-      }();
-      if (fl >= ns) {
+      if (al_is_null(sol)) {
         return nullptr;
       } else {
-        return al_list(
-          ((xa_gcd_lowmask(fl) | al_head(sol)) & (xa_gcd_lowmask(base) ^ int64_t{-1})),
-          xa_gcd_decide(al_tail(sol), fl, int64_t{-1}, fl, nullptr),
-          fl
-        );
+        const auto fl = [&]() -> AlVal {
+          if (!(al_truthy(xa_gcd_needs_above_p(al_tail(sol), base)))) {
+            return base;
+          } else {
+            const auto pos = al_vec_from_list(xa_gcd_label_pos(al_head(fw), nullptr));
+            return xa_gcd_loop_floor(
+              al_tail(sol),
+              cold,
+              xa_gcd_back_edges(al_head(fw), pos, hids, xa_gcd_iota(nl, nullptr), nullptr),
+              pos,
+              base
+            );
+          }
+        }();
+        const auto ekill = al_if((fl <= base), [&]() { return int64_t{0}; }, [&]() { return xa_gcd_entry_kill(al_head(fw), int64_t{0}, int64_t{0}); });
+        const auto initm = (((xa_gcd_lowmask(fl) & (ekill ^ int64_t{-1})) | al_head(sol)) & (xa_gcd_lowmask(base) ^ int64_t{-1}));
+        const auto fullm = (xa_gcd_lowmask(ns) & (xa_gcd_lowmask(base) ^ int64_t{-1}));
+        if ((fl >= ns) && (initm == fullm)) {
+          return nullptr;
+        } else {
+          return al_list(
+            initm,
+            al_if((fl >= ns), [&]() { return nullptr; }, [&]() { return xa_gcd_decide(al_tail(sol), fl, int64_t{-1}, fl, nullptr); }),
+            fl,
+            ekill
+          );
+        }
       }
     }
+  }
+}
+
+/// Public 3-tuple entry point returning `(initmask plan count)` or nil (see `xa-gcd-run-ex`).
+[[nodiscard]] AlVal xa_gcd_run(auto chunks, auto ns, auto base, auto dnew, auto dold, auto nogc, auto cold) {
+  const auto r = xa_gcd_run_ex(chunks, ns, base, dnew, dold, nogc, cold);
+  if (al_is_null(r)) {
+    return nullptr;
+  } else {
+    return al_list(al_nth(int64_t{0}, r), al_nth(int64_t{1}, r), al_nth(int64_t{2}, r));
   }
 }
 

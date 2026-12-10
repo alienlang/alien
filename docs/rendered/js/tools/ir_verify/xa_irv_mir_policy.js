@@ -1670,7 +1670,7 @@ function xavAmirRtArityBLo(nm, c5) {
         return 4n;
       } else if ((al_equal(nm, "rt_b_i32_vec_mask_range") || al_equal(nm, "rt_b_i32_vec_filter_range"))) {
         return 5n;
-      } else if (al_equal(nm, "rt_b_i32_vec_pack_cond")) {
+      } else if ((al_equal(nm, "rt_b_i32_vec_pack_cond") || al_equal(nm, "rt_b_i32_vec_argon2_fill_block"))) {
         return 6n;
       } else if ((al_truthy(xavStrStartsWithP(nm, "rt_b_i64_vec_")) ||
         al_truthy(xavStrStartsWithP(nm, "rt_b_i32_vec_")))) {

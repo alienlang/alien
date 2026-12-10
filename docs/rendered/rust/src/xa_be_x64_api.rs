@@ -2739,7 +2739,7 @@ pub fn xa_be_x64_gcd(ir: Val, fr: Val, cmod_in: Val, cmod_out: Val, cold_first: 
         let dyn_ = if sp.is_none() {
             None
         } else {
-            xa_gcd_run(
+            xa_gcd_run_ex(
                 vec![body_gcd],
                 n_tot,
                 k,
@@ -2754,17 +2754,19 @@ pub fn xa_be_x64_gcd(ir: Val, fr: Val, cmod_in: Val, cmod_out: Val, cold_first: 
         } else {
             let fl0 = nth(2, dyn_);
             let plan0 = nth(1, dyn_);
+            let ekill = nth(3, dyn_);
             let fl = xa_be_x64_gcd_safe_floor(body_gcd, cold_idx, plan0, fl0, n_tot);
-            if (fl >= n_tot) {
+            let init0 = head(dyn_);
+            let initm = if (fl == fl0) {
+                init0
+            } else {
+                (((xa_gcd_lowmask(fl) & (ekill ^ -1)) | init0) & (xa_gcd_lowmask(k) ^ -1))
+            };
+            let fullm = (xa_gcd_lowmask(n_tot) & (xa_gcd_lowmask(k) ^ -1));
+            if ((fl >= n_tot) && (initm == fullm)) {
                 ir
             } else {
-                let init0 = head(dyn_);
-                let initm = (if (fl == fl0) { init0 } else { ((xa_gcd_lowmask(fl) | init0) & (xa_gcd_lowmask(k) ^ -1)) });
-                let plan = if (fl == fl0) {
-                    plan0
-                } else {
-                    xa_be_x64_gcd_filter_plan(plan0, fl, (xa_gcd_lowmask(fl) ^ -1), None)
-                };
+                let plan = (if (fl >= n_tot) { None } else { (if (fl == fl0) { plan0 } else { xa_be_x64_gcd_filter_plan(plan0, fl, (xa_gcd_lowmask(fl) ^ -1), None) }) });
                 let sub = al_wrap((al_wrap((8 * al_wrap((n_tot - k)))) + nth(1, sp)));
                 let pre = xa_be_x64_gcd_set_count(nth(0, sp), k, fl, None);
                 let acc = (if (sub > 0) { cons(vec![12, 4, sub], pre) } else { pre });

@@ -1153,6 +1153,28 @@ func xaAirOptLSrInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl: Any?, _ 
                     fit61M,
                     fstore1
                 )
+            } else if (c2 == 108 &&
+                opstr == "l.load" &&
+                xaAirVTypeIsP(xaAirVDstType(dsts.0), "i64") != nil &&
+                pairp(cddr(args)) &&
+                xaAirOptLSrLenLoadFit61P(args, valtbl) != nil) {
+                return xaAirOptLSrInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    valtbl,
+                    blocks,
+                    tag0M,
+                    ci64M,
+                    cb1M,
+                    notB1M,
+                    defM,
+                    subst,
+                    [fit61M.merging([d0: true]) { _, new in new }, allocM, fstore1],
+                    tmpId,
+                    accKeep,
+                    nchgKeep
+                )
             } else if (c2 == 108 && opstr == "l.loadx" && pairp(args)) {
                 let lxf = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
                 return xaAirOptLSrInsts(
@@ -2089,7 +2111,12 @@ private func xaAirOptLSrBinopFacts(_ insts: [Any], _ i: Int64, _ n: Int64, _ val
     let ntag0 = (isT0 != nil ? tag0M.merging([d0: true]) { _, new in new } : tag0M)
     let ndef = ({
         if (opstr == "l.shl" && cb != nil && xaAirLFixnumFits(cb.1) != nil) {
-            return defM.merging([d0: ["shl", a0, cb.1 & 63]]) { _, new in new }
+            let sh = cb.1 & 63
+            if sh == 3 {
+                return (defM.merging([d0: ["shl", a0, sh]]) { _, new in new }).merging(["!s3!": true]) { _, new in new }
+            } else {
+                return defM.merging([d0: ["shl", a0, sh]]) { _, new in new }
+            }
         } else if (opstr == "l.add" &&
             xaAirVOpTag(a0) == "var" &&
             cb != nil &&
@@ -2650,6 +2677,9 @@ private func xaAirOptLSrCompare(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl
         let eq7v = (zb == nil ? xaAirOptMatchEq7Var(opstr, args) : nil)
         let vb = (eq7v == nil ? nil : defM[eq7v])
         let selOp = ((vb != nil && vb.0 == "val-bits" && xaAirVOpTag(nth(1, vb)) == "var") ? defM[xaAirVOpArg1(nth(1, vb))] : nil)
+        let shl3R = ((zb == nil && selOp == nil && Int64(opstr.count) == 4 && (defM.index(forKey: "!s3!") != nil)) ? xaAirOptLSrCmpShl3(opstr, a0, a1, ca, cb, attrs, defM, fit61M, valtbl, blocks) : nil)
+        let defM1 = (pairp(shl3R) ? shl3R.0 : defM)
+        let shl3 = (pairp(shl3R) ? shl3R.1 : nil)
         if (pairp(zb) && zb.1 != nil) {
             return xaAirOptLSrInsts(
                 insts,
@@ -2728,6 +2758,49 @@ private func xaAirOptLSrCompare(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl
                     nchgKeep
                 )
             }
+        } else if (pairp(shl3) && shl3.0 == "const") {
+            return xaAirOptLSrInsts(
+                insts,
+                i + 1,
+                n,
+                valtbl,
+                blocks,
+                tag0M,
+                ci64M,
+                cb1M.merging([d0: (shl3.1 != nil ? "true" : "false")]) { _, new in new },
+                notB1M,
+                defM1,
+                subst,
+                ext1,
+                tmpId,
+                xaAirOptLSrAcc(insts, i, xaAirOptLB1FoldInst(dsts, isrc, nil, shl3.1), acc, chg, true),
+                true
+            )
+        } else if (pairp(shl3) && shl3.0 == "cmp") {
+            return xaAirOptLSrInsts(
+                insts,
+                i + 1,
+                n,
+                valtbl,
+                blocks,
+                tag0M,
+                ci64M,
+                cb1M,
+                notB1M,
+                defM1,
+                subst,
+                ext1,
+                tmpId,
+                xaAirOptLSrAcc(
+                    insts,
+                    i,
+                    xaAirMkInst(dsts, nth(1, shl3), [nth(2, shl3), nth(3, shl3)], nil, isrc, nil),
+                    acc,
+                    chg,
+                    true
+                ),
+                true
+            )
         } else {
             return xaAirOptLSrInsts(
                 insts,
@@ -2739,7 +2812,7 @@ private func xaAirOptLSrCompare(_ insts: [Any], _ i: Int64, _ n: Int64, _ valtbl
                 ci64M,
                 cb1M,
                 notB1M,
-                defM,
+                defM1,
                 subst,
                 ext1,
                 tmpId,
@@ -3746,7 +3819,7 @@ func xaAirOptLThreadTerm(_ term: Any?, _ insts: Any?, _ ptM: Any?, _ cbrM: Any?)
         let t1 = cr.0
         let cchg = cr.1
         if cchg != nil {
-            return cr
+            return (xaAirOptCollapseSameBr(t1), true)
         } else {
             let opstr = String(xaAirTermOp(t1))
             if (Int64(ptM.count) > 0 && (opstr == "jump" || opstr == "br" || opstr == "switch")) {
@@ -3754,7 +3827,8 @@ func xaAirOptLThreadTerm(_ term: Any?, _ insts: Any?, _ ptM: Any?, _ cbrM: Any?)
                 if r.1 == nil {
                     return (t1, nil)
                 } else {
-                    return (xaAirMkTerm(xaAirTermOp(t1), r.0, xaAirTermSrc(t1), xaAirTermAttrs(t1)), true)
+                    let nt = xaAirMkTerm(xaAirTermOp(t1), r.0, xaAirTermSrc(t1), xaAirTermAttrs(t1))
+                    return ((opstr == "br" ? xaAirOptCollapseSameBr(nt) : nt), true)
                 }
             } else {
                 return (t1, nil)

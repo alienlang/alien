@@ -2140,6 +2140,8 @@ func xavFpKnownStubP(nm string) bool {
 		alEqual(nm, "rt_aead_aes256_gcm_hw") ||
 		alEqual(nm, "rt_adler32_hw") ||
 		alEqual(nm, "rt_aead_aes256_gcm_siv_hw") ||
+		alEqual(nm, "rt_argon2_fill_block_avx512") ||
+		alEqual(nm, "rt_argon2_fill_block_avx2") ||
 		alEqual(nm, "rt_cg3_probe") ||
 		alEqual(nm, "rt_crc32_ieee_hw") ||
 		alEqual(nm, "rt_media_hw_probe") ||

@@ -2906,7 +2906,13 @@ def xa_rt_aead_needed_p(rt_names):
                                                                                                 al_bool((not (xa_sb_has_p("rt_b_bytes_sha512", rt_names) is None))) or
                                                                                                 (
                                                                                                     al_bool((not (xa_sb_has_p("rt_b_bytes_sha384", rt_names) is None))) or
-                                                                                                    al_bool((not (xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names) is None)))
+                                                                                                    (
+                                                                                                        al_bool((not (xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names) is None))) or
+                                                                                                        (
+                                                                                                            al_bool((not (xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names) is None))) or
+                                                                                                            al_bool((not (xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names) is None)))
+                                                                                                        )
+                                                                                                    )
                                                                                                 )
                                                                                             )
                                                                                         )

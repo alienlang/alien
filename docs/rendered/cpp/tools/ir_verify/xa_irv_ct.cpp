@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 158 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -407,6 +407,11 @@ template <typename C> inline auto al_vec_from_list(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;
   else { (void)xs; return std::vector<AlVal>{}; }
+}
+template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
+  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
+  else { (void)b; }
+  return a;
 }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -2958,13 +2963,30 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
+/// True when a runtime helper takes a 7th argument spilled to x86-64 TCB extra-arg slot gs:[512].
+[[nodiscard]] bool xcb_rt_extra_arg_p(std::string name) {
+  const auto kind = xct_rt_kind(name);
+  return (al_equal(kind, "argon2-fill") ||
+    al_equal(kind, "sslot-seal-into") ||
+    al_equal(kind, "sslot-open-into"));
+}
+
 /// Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
 /// Level B (no blind whitelist), whatever the apparent register taint.
 [[nodiscard]] std::tuple<AlVal, AlVal> xcb_rt_call(XaiCfgMap c, auto st, std::string name, int64_t idx) {
   const auto where = xcb_where(c, idx);
-  const auto args = xcb_arg_avs(st);
+  const auto c0 = xcb_rt_self_check(c, st, name, idx);
+  const auto base_args = xcb_arg_avs(st);
   const auto site = al_cat(al_get(c, "fn"), "@", al_str(idx));
-  const auto [c2, r, handled] = xct_rt_apply(xcb_rt_self_check(c, st, name, idx), name, args, site, where);
+  const auto [c1, args] = [&]() -> std::tuple<AlVal, AlVal> {
+    if (xcb_rt_extra_arg_p(name)) {
+      const auto [ce, a6] = xcb_tc_path_load(c0, st, int64_t{512}, where);
+      return std::make_tuple(ce, al_append(base_args, al_list(a6)));
+    } else {
+      return std::make_tuple(c0, base_args);
+    }
+  }();
+  const auto [c2, r, handled] = xct_rt_apply(c1, name, args, site, where);
   if (!al_truthy(handled)) {
     return std::make_tuple(xct_viol(
       c2,
@@ -3013,7 +3035,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
     (al_equal(kind, "vntt") ||
       al_equal(kind, "vpqmul") ||
       al_equal(kind, "vecc") ||
-      al_equal(kind, "sbstr"))) {
+      al_equal(kind, "sbstr") ||
+      al_equal(kind, "argon2-fill") ||
+      al_equal(kind, "sslot-seal-into") ||
+      al_equal(kind, "sslot-open-into"))) {
     return xct_sec();
   } else {
     return nullptr;

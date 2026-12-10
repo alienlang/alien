@@ -1996,6 +1996,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
         sexp("rt_aead_chacha20_avx2", int64_t{1}, int64_t{1}),
         sexp("rt_aead_chacha20_avx512", int64_t{1}, int64_t{1}),
         sexp("rt_aead_aes256_gcm_siv_hw", int64_t{1}, int64_t{1}),
+        sexp("rt_argon2_fill_block_avx512", int64_t{2}, int64_t{0}),
+        sexp("rt_argon2_fill_block_avx2", int64_t{2}, int64_t{0}),
         sexp("rt_sha512_blocks_hw", int64_t{2}, int64_t{0}),
         sexp("rt_sha512_blocks_avx512", int64_t{2}, int64_t{0}),
         sexp("rt_keccak1x_hw", int64_t{2}, int64_t{0}),
@@ -2065,6 +2067,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
         "rt_aead_chacha20_avx2",
         "rt_aead_chacha20_avx512",
         "rt_aead_aes256_gcm_siv_hw",
+        "rt_argon2_fill_block_avx512",
+        "rt_argon2_fill_block_avx2",
         "rt_sha512_blocks_hw",
         "rt_sha512_blocks_avx512",
         "rt_keccak1x_hw",
@@ -4298,6 +4302,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
   } else if ((mm == int64_t{3}) && (pp == int64_t{1})) {
     if (al_truthy(al_member(o, sexp(int64_t{68}, int64_t{37}, int64_t{67}, int64_t{3}, int64_t{15})))) {
       return std::pair<int64_t, int64_t>{int64_t{1}, fv};
+    } else if ((o == int64_t{0}) && (ll > int64_t{0}) && al_truthy(w1)) {
+      return std::pair<int64_t, int64_t>{int64_t{2}, fv};
     } else if (o == int64_t{56}) {
       return std::pair<int64_t, int64_t>{int64_t{1}, int64_t{16}};
     } else if (o == int64_t{58}) {

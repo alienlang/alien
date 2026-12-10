@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 206 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -829,30 +829,60 @@ def xa_air_opt_gvn_sandbox_key(args, attrs):
 # stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
 # rarely runs.
 # local
-def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, tests, acc, chg, hi, valtbl):
+def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, tests, acc, chg, hi, valtbl, vctx):
     if (i >= n):
-        return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), av, subst, tests, chg]
+        return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), av, subst, tests, chg, vctx]
     else:
         orig = al_vec_ref(insts, i)
         ins = (orig if al_num_eq(al_len(subst), 0) else xa_air_opt_subst_inst(orig, subst))
-        dsts0 = xa_air_inst_dsts(ins)
         op0 = xa_air_inst_op(ins)
-        iargs = xa_air_inst_args(ins)
         op = (op0 if stringp(op0) else str(op0))
         sb_load = (al_bool((not al_truthy(hi))) and al_equal(op, "l.tc.load"))
         eligible = (sb_load if al_truthy(sb_load) else xa_air_opt_gvn_op_p(op, hi))
-        dsts = (dsts0 if al_truthy(eligible) else None)
+        dsts = (xa_air_inst_dsts(ins) if al_truthy(eligible) else None)
         one = (pairp(dsts) and al_bool((tail(dsts) is None)))
-        facts = (xa_air_inst_facts(ins) if al_truthy(one) else None)
+        vctx1 = (
+            (
+                lambda ds:
+                    (
+                        xa_air_opt_gvn_track_vdef(
+                            op,
+                            xa_air_inst_args(ins),
+                            xa_air_v_dst_name(head(ds)),
+                            xa_air_inst_facts(ins),
+                            valtbl,
+                            vctx
+                        )
+                        if (pairp(ds) and (tail(ds) is None))
+                        else vctx
+                    )
+            )((dsts if al_truthy(eligible) else xa_air_inst_dsts(ins)))
+            if ((not (vctx is None)) and
+                al_truthy((
+                    lambda n_2:
+                        (
+                            (al_bool(al_num_eq(n_2, 10)) and al_bool(al_num_eq(al_at(op, 2), 118))) or
+                            (
+                                (al_bool(al_num_eq(n_2, 8)) and al_bool(al_num_eq(al_at(op, 2), 114))) or
+                                (
+                                    al_bool(al_num_eq(n_2, 5)) and
+                                    (
+                                        al_bool(al_num_eq(al_at(op, 2), 97)) and
+                                        (al_bool(al_num_eq(al_at(op, 3), 110)) and al_bool((al_len(nth(1, vctx)) > 0)))
+                                    )
+                                )
+                            )
+                        )
+                )(al_len(op))))
+            else vctx
+        )
         av_m = av[0]
         av_nonempty = al_bool((al_len(av_m) > 0))
+        facts = (xa_air_inst_facts(ins) if al_truthy(one) else None)
         attrs = (xa_air_inst_attrs(ins) if (al_truthy(one) or al_truthy(av_nonempty)) else None)
+        iargs = (xa_air_inst_args(ins) if al_truthy(one) else None)
         key0 = (
-            (
-                xa_air_opt_gvn_sandbox_key(iargs, attrs)
-                if al_truthy(sb_load)
-                else xa_air_opt_gvn_key(op, iargs, attrs, hi, valtbl)
-            )
+            (xa_air_opt_gvn_sandbox_key(iargs, attrs) if al_truthy(sb_load) else (xa_air_opt_gvn_key(op, iargs, attrs, hi, valtbl) if ((vctx1 is None) or al_num_eq(al_len(nth(0, vctx1)), 0)) else xa_air_opt_gvn_key_ref(op, iargs, attrs, hi, valtbl, nth(0, vctx1))))
             if (al_truthy(one) and
                 ((facts is None) or
                     (not (al_truthy(xa_air_opt_tags_has_p(facts, "unique")) or
@@ -865,7 +895,7 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, test
         if (key is None):
             next = (av if (not al_truthy(av_nonempty)) else (xa_air_opt_gvn_av_empty() if al_equal(op, "h.arena.exit") else (xa_air_opt_gvn_filter_pure(av) if al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)) else av)))
             nacc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
-            return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl)
+            return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl, vctx1)
         else:
             dst = head(dsts)
             name = xa_air_v_dst_name(dst)
@@ -879,7 +909,22 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, test
                 if al_truthy(hi)
                 else xa_air_opt_l_cmp_op_p(op)
             )
-            known = (nth(3, av_m.get(("?" + key))) if (al_truthy(pred) and al_truthy(av_nonempty)) else None)
+            vinfo = (
+                xa_air_opt_gvn_vpred_info(op, iargs, attrs, vctx1)
+                if ((not (vctx1 is None)) and
+                    al_truthy(pred) and
+                    (attrs is None) and
+                    al_num_eq(al_len(op), 4) and
+                    al_truthy((lambda c2: (al_bool(al_num_eq(c2, 101)) or al_bool(al_num_eq(c2, 110))))(al_at(op, 2))) and
+                    ((al_len(nth(1, vctx1)) > 0) or (al_len(nth(2, vctx1)) > 0)))
+                else None
+            )
+            known0 = (nth(3, av_m.get(("?" + key))) if (al_truthy(pred) and al_truthy(av_nonempty)) else None)
+            known = (
+                xa_air_opt_gvn_vpred_lookup(vinfo, av_m)
+                if ((known0 is None) and (not (vinfo is None)) and al_truthy(av_nonempty))
+                else known0
+            )
             if ((not (known is None)) and
                 (al_truthy(hi) or al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(dst), "b1")))):
                 src = xa_air_inst_src(ins)
@@ -892,20 +937,25 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, test
                         else xa_air_opt_l_b1_fold_inst(dsts, src, attrs, truth)
                     ),
                     prefix
-                ), True, hi, valtbl)
+                ), True, hi, valtbl, vctx1)
             elif (pairp(hit) and
                 al_truthy(xa_air_type_eq_p(xa_air_v_dst_type(dst), nth(1, hit))) and
                 ((facts is None) or al_equal(facts, nth(2, hit)))):
-                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, cold, map_put(subst, name, [sym("var"), head(hit)]), tests, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True, hi, valtbl)
+                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, cold, map_put(subst, name, [sym("var"), head(hit)]), tests, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True, hi, valtbl, vctx1)
             else:
                 nacc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
-                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, (xa_air_opt_gvn_av_add(av, key, xa_air_opt_gvn_def(dst, facts)) if (hit is None) else av), cold, subst, (map_put(tests, name, key) if al_truthy(pred) else tests), nacc, sub_chg, hi, valtbl)
+                vctx2 = (
+                    vctx1
+                    if (vinfo is None)
+                    else [nth(0, vctx1), nth(1, vctx1), nth(2, vctx1), map_put(nth(3, vctx1), name, vinfo)]
+                )
+                return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, (xa_air_opt_gvn_av_add(av, key, xa_air_opt_gvn_def(dst, facts)) if (hit is None) else av), cold, subst, (map_put(tests, name, key) if al_truthy(pred) else tests), nacc, sub_chg, hi, valtbl, vctx2)
 
 # Applies branch outcome (and logical complement for proven-fixnum AIR-H comparisons) on just the corresponding edge.
 def xa_air_opt_gvn_in_edge(state, bname):
     av = head(state)
     br = tail(state)
-    if (br is None):
+    if ((not pairp(br)) or al_eq(head(br), sym("only"))):
         return av
     else:
         key = nth(0, br)
@@ -916,45 +966,30 @@ def xa_air_opt_gvn_in_edge(state, bname):
             def_ = av[0].get(key)
             av1 = xa_air_opt_gvn_av_put(av, ("?" + key), [head(def_), nth(1, def_), nth(2, def_), truth])
             nkey = xa_air_opt_gvn_neg_key(key)
-            if (nkey is None):
-                return av1
+            av2 = (
+                av1
+                if (nkey is None)
+                else (
+                    lambda ndef:
+                        (
+                            lambda origin:
+                                xa_air_opt_gvn_av_put(av1, ("?" + nkey), [
+                                    head(origin),
+                                    nth(1, origin),
+                                    nth(2, origin),
+                                    (sym("false") if al_eq(truth, sym("true")) else sym("true"))
+                                ])
+                        )((def_ if (ndef is None) else ndef))
+                )(av[0].get(nkey))
+            )
+            if pairp(tail(tail(tail(br)))):
+                return xa_air_opt_gvn_vpred_edge(av2, nth(3, br), al_eq(truth, sym("true")))
             else:
-                ndef = av[0].get(nkey)
-                origin = (def_ if (ndef is None) else ndef)
-                return xa_air_opt_gvn_av_put(av1, ("?" + nkey), [
-                    head(origin),
-                    nth(1, origin),
-                    nth(2, origin),
-                    (sym("false") if al_eq(truth, sym("true")) else sym("true"))
-                ])
+                return av2
 
-# Intersects available definitions at a CFG join. An unvisited predecessor (including a backedge)
-# supplies no facts. Equality of the defining SSA name ensures every retained value dominates.
-def xa_air_opt_gvn_in_rest(preds, exit_m, bname, av):
-    if ((preds is None) or al_num_eq(al_len(av[0]), 0)):
-        return av
-    else:
-        state = exit_m.get(head(preds))
-        if (state is None):
-            return xa_air_opt_gvn_av_empty()
-        else:
-            return xa_air_opt_gvn_in_rest(tail(preds), exit_m, bname, xa_air_opt_gvn_av_inter(av, xa_air_opt_gvn_in_edge(state, bname)))
-
-# Fast zero-alloc pre-check for multi-predecessor GVN joins: nil if any predecessor is unvisited or carries an empty
-# exit state with no branch-edge fact (in which case the join is guaranteed empty, skipping all LCA/HAMT intersections).
+# Fast GVN join with dead-edge skipping enabled only after a branch fold (`has-dead-p`).
 # local
-def xa_air_opt_gvn_preds_ok_p(preds, exit_m) -> bool:
-    if (preds is None):
-        return True
-    else:
-        st = exit_m.get(head(preds))
-        if ((st is None) or ((tail(st) is None) and al_num_eq(head(st)[2], 0))):
-            return None
-        else:
-            return xa_air_opt_gvn_preds_ok_p(tail(preds), exit_m)
-
-# Starts handler or loop-entry paths without facts not proven on each incoming edge.
-def xa_air_opt_gvn_in(preds, exit_m, bname):
+def xa_air_opt_gvn_in_opt(preds, exit_m, bname, has_dead_p):
     if (not pairp(preds)):
         return xa_air_opt_gvn_av_empty()
     else:
@@ -962,13 +997,24 @@ def xa_air_opt_gvn_in(preds, exit_m, bname):
         if (state is None):
             return xa_air_opt_gvn_av_empty()
         elif (tail(preds) is None):
-            return xa_air_opt_gvn_in_edge(state, bname)
-        elif ((tail(state) is None) and al_num_eq(head(state)[2], 0)):
+            if (tail(state) is None):
+                return head(state)
+            elif (al_truthy(has_dead_p) and al_truthy(xa_air_opt_gvn_edge_dead_p(state, bname))):
+                return sym("dead")
+            else:
+                return xa_air_opt_gvn_in_edge(state, bname)
+        elif al_truthy(has_dead_p):
+            return xa_air_opt_gvn_in_multi(preds, exit_m, bname)
+        elif ((not pairp(tail(state))) and al_num_eq(head(state)[2], 0)):
             return xa_air_opt_gvn_av_empty()
         elif (not al_truthy(xa_air_opt_gvn_preds_ok_p(tail(preds), exit_m))):
             return xa_air_opt_gvn_av_empty()
         else:
             return xa_air_opt_gvn_in_rest(tail(preds), exit_m, bname, xa_air_opt_gvn_in_edge(state, bname))
+
+# Starts handler or loop-entry paths without facts not proven on each incoming edge; skips dead edges folded away in RPO.
+def xa_air_opt_gvn_in(preds, exit_m, bname):
+    return xa_air_opt_gvn_in_opt(preds, exit_m, bname, True)
 
 # Describes a branch only if its defining test is still available after walking the block.
 def xa_air_opt_gvn_branch(term, av, tests):
@@ -1026,7 +1072,7 @@ def xa_air_opt_gvn_no_blkref_p(args):
 # skip its potentially quadratic predecessor intersection, instruction walk, and unused exit-state insertion.
 # local
 # !unique: edits: !map
-def xa_air_opt_gvn_rpo_opt(rpo, blocks: list[Any], pred_m, exit_m, subst, tests, edits: dict[Any, Any], cfg_chg, hi, valtbl, has_hnd):
+def xa_air_opt_gvn_rpo_opt(rpo, blocks: list[Any], pred_m, exit_m, subst, tests, edits: dict[Any, Any], cfg_chg, hi, valtbl, has_hnd, vctx):
     if (rpo is None):
         return [subst, edits, cfg_chg, exit_m, tests]
     else:
@@ -1044,7 +1090,7 @@ def xa_air_opt_gvn_rpo_opt(rpo, blocks: list[Any], pred_m, exit_m, subst, tests,
                 edits
                 if al_eq(nt, term0)
                 else map_put(edits, b, xa_air_mk_blk(b, bname, bparams, insts, nt, battrs))
-            ), cfg_chg, hi, valtbl, has_hnd)
+            ), cfg_chg, hi, valtbl, has_hnd, vctx)
         else:
             preds = (
                 None
@@ -1052,28 +1098,47 @@ def xa_air_opt_gvn_rpo_opt(rpo, blocks: list[Any], pred_m, exit_m, subst, tests,
                     (al_truthy(has_hnd) and al_truthy(xa_air_opt_tags_has_p(battrs, "handler"))))
                 else pred_m.get(b)
             )
-            in_ = xa_air_opt_gvn_in(preds, exit_m, bname)
-            ir = xa_air_opt_gvn_insts(insts, 0, ni, in_, (xa_air_opt_tags_has_p(battrs, "cold") if (not al_truthy(hi)) else None), subst, tests, None, None, hi, valtbl)
-            av = nth(1, ir)
-            nsubst = nth(2, ir)
-            ntests = nth(3, ir)
-            term = (term0 if al_num_eq(al_len(nsubst), 0) else xa_air_opt_subst_term(term0, nsubst))
-            nterm = xa_air_opt_gvn_term(term, av, ntests)
-            ed_p = al_or(head(tail(tail(tail(tail(ir))))), lambda: al_bool((not al_eq(nterm, term0))))
-            no_s = xa_air_opt_gvn_no_succ_p(nterm)
-            return xa_air_opt_gvn_rpo_opt(tail(rpo), blocks, pred_m, (
-                exit_m
-                if al_truthy(no_s)
-                else map_put(exit_m, b, cons(av, xa_air_opt_gvn_branch(nterm, av, ntests)))
-            ), nsubst, ntests, (
-                map_put(edits, b, xa_air_mk_blk(b, bname, bparams, nth(0, ir), nterm, battrs))
-                if al_truthy(ed_p)
-                else edits
-            ), (cfg_chg if al_truthy(cfg_chg) else al_bool((not al_eq(nterm, term)))), hi, valtbl, has_hnd)
+            in_ = xa_air_opt_gvn_in_opt(preds, exit_m, bname, cfg_chg)
+            if al_eq(in_, sym("dead")):
+                ni2 = (
+                    insts
+                    if al_num_eq(al_len(subst), 0)
+                    else xa_air_opt_subst_insts_if_changed(insts, 0, ni, subst)
+                )
+                nt2 = (term0 if al_num_eq(al_len(subst), 0) else xa_air_opt_subst_term(term0, subst))
+                return xa_air_opt_gvn_rpo_opt(tail(rpo), blocks, pred_m, map_put(exit_m, b, cons(xa_air_opt_gvn_av_empty(), sym("dead"))), subst, tests, (
+                    edits
+                    if (al_eq(ni2, insts) and al_eq(nt2, term0))
+                    else map_put(edits, b, xa_air_mk_blk(b, bname, bparams, ni2, nt2, battrs))
+                ), cfg_chg, hi, valtbl, has_hnd, vctx)
+            else:
+                ir = xa_air_opt_gvn_insts(insts, 0, ni, in_, (xa_air_opt_tags_has_p(battrs, "cold") if (not al_truthy(hi)) else None), subst, tests, None, None, hi, valtbl, vctx)
+                av = nth(1, ir)
+                nsubst = nth(2, ir)
+                ntests = nth(3, ir)
+                nvctx = nth(5, ir)
+                term = (term0 if al_num_eq(al_len(nsubst), 0) else xa_air_opt_subst_term(term0, nsubst))
+                nterm = xa_air_opt_gvn_term(term, av, ntests)
+                ed_p = al_or(nth(4, ir), lambda: al_bool((not al_eq(nterm, term0))))
+                no_s = xa_air_opt_gvn_no_succ_p(nterm)
+                folded_j = (
+                    al_bool((not al_truthy(no_s))) and
+                    (al_bool((not al_eq(nterm, term))) and al_equal(str(xa_air_term_op(nterm)), "jump"))
+                )
+                br0 = (None if (al_truthy(no_s) or al_truthy(folded_j)) else xa_air_opt_gvn_branch(nterm, av, ntests))
+                br1 = (cons(sym("only"), xa_air_v_op_arg1(head(xa_air_term_args(nterm)))) if al_truthy(folded_j) else (br0 if ((br0 is None) or (nvctx is None) or al_num_eq(al_len(nth(3, nvctx)), 0)) else (
+                    lambda vi:
+                        (br0 if (vi is None) else [nth(0, br0), nth(1, br0), nth(2, br0), vi])
+                )((nth(3, nvctx)).get(xa_air_v_op_arg1(head(xa_air_term_args(nterm)))))))
+                return xa_air_opt_gvn_rpo_opt(tail(rpo), blocks, pred_m, (exit_m if al_truthy(no_s) else map_put(exit_m, b, cons(av, br1))), nsubst, ntests, (
+                    map_put(edits, b, xa_air_mk_blk(b, bname, bparams, nth(0, ir), nterm, battrs))
+                    if al_truthy(ed_p)
+                    else edits
+                ), (cfg_chg if al_truthy(cfg_chg) else al_bool((not al_eq(nterm, term)))), hi, valtbl, has_hnd, nvctx)
 
 # Compatibility wrapper running GVN RPO walk with handler checks enabled.
 def xa_air_opt_gvn_rpo(rpo, blocks, pred_m, exit_m, subst, tests, edits, cfg_chg, hi, valtbl):
-    return xa_air_opt_gvn_rpo_opt(rpo, blocks, pred_m, exit_m, subst, tests, ({} if al_num_eq(al_len(edits), 0) else xa_air_copy_to_umap(map_keys(edits), edits, {})), cfg_chg, hi, valtbl, True)
+    return xa_air_opt_gvn_rpo_opt(rpo, blocks, pred_m, exit_m, subst, tests, ({} if al_num_eq(al_len(edits), 0) else xa_air_copy_to_umap(map_keys(edits), edits, {})), cfg_chg, hi, valtbl, True, (None if al_truthy(hi) else [{}, {}, {}, {}]))
 
 # In-place `!map` predecessor-edge builder for `xa-air-opt-gvn-preds-opt`; returns `nil` on `h.case`.
 # local
@@ -1122,10 +1187,9 @@ def xa_air_opt_gvn_preds_opt(rpo, blocks, blkidx, preds, scan_insts_p):
     else:
         return xa_air_opt_gvn_preds_u(rpo, blocks, blkidx, scan_insts_p, 0, None, None, 0, 0, None, ({} if al_num_eq(al_len(preds), 0) else xa_air_copy_to_umap(map_keys(preds), preds, {})))
 
-# Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
-# cfg-changed rpo-pair aux), preserving any RPO rebuilt here when edges did not change. aux is the
-# (exit-m tests pred-m rpo-pair cfg-changed) dataflow state for the jump threader whenever the RPO walk ran, else nil.
-def xa_air_opt_gvn_opt_aux(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p):
+# Runs availability-driven GVN and branch folding; tracks `h.refine` / `vtag` predicates only when `vtrack-p` is true.
+# local
+def xa_air_opt_gvn_opt_aux_v(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p, vtrack_p):
     nb = al_len(blocks)
     if (not al_truthy(xa_air_opt_gvn_cands_blks_p(blocks, 0, nb, 0, hi))):
         return [blocks, None, None, rr_opt, None]
@@ -1138,10 +1202,10 @@ def xa_air_opt_gvn_opt_aux(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_bod
         insts = xa_air_blk_insts(blk)
         term0 = xa_air_blk_term(blk)
         battrs = xa_air_blk_attrs(blk)
-        ir = xa_air_opt_gvn_insts(insts, 0, al_len(insts), xa_air_opt_gvn_av_empty(), xa_air_opt_tags_has_p(battrs, "cold"), {}, {}, None, None, None, valtbl)
+        ir = xa_air_opt_gvn_insts(insts, 0, al_len(insts), xa_air_opt_gvn_av_empty(), xa_air_opt_tags_has_p(battrs, "cold"), {}, {}, None, None, None, valtbl, ([{}, {}, {}, {}] if al_truthy(vtrack_p) else None))
         nsubst = nth(2, ir)
         term = (term0 if al_num_eq(al_len(nsubst), 0) else xa_air_opt_subst_term(term0, nsubst))
-        if (al_truthy(head(tail(tail(tail(tail(ir)))))) or (not al_eq(term, term0))):
+        if (al_truthy(nth(4, ir)) or (not al_eq(term, term0))):
             return [
                 [xa_air_mk_blk(0, xa_air_blk_name(blk), xa_air_blk_params(blk), nth(0, ir), term, battrs)],
                 True,
@@ -1158,7 +1222,7 @@ def xa_air_opt_gvn_opt_aux(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_bod
         if (pred_m is None):
             return [blocks, None, None, rr_in, None]
         else:
-            rr = xa_air_opt_gvn_rpo_opt(rpo, blocks, pred_m, {}, {}, {}, {}, None, hi, valtbl, has_hnd)
+            rr = xa_air_opt_gvn_rpo_opt(rpo, blocks, pred_m, {}, {}, {}, {}, None, hi, valtbl, has_hnd, ([{}, {}, {}, {}] if al_truthy(vtrack_p) else None))
             subst = nth(0, rr)
             edits = nth(1, rr)
             aux = [nth(3, rr), nth(4, rr), pred_m, rr_in, nth(2, rr)]
@@ -1179,6 +1243,11 @@ def xa_air_opt_gvn_opt_aux(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_bod
                     (None if al_truthy(cfg_chg) else rr_in),
                     aux
                 ]
+
+# Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
+# cfg-changed rpo-pair aux), preserving any RPO rebuilt here when edges did not change.
+def xa_air_opt_gvn_opt_aux(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p):
+    return xa_air_opt_gvn_opt_aux_v(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p, al_bool((not al_truthy(hi))))
 
 # Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p;
 # returns (blocks changed cfg-changed rpo-pair) preserving any RPO rebuilt here when edges did not change.
@@ -1575,7 +1644,7 @@ def xa_air_opt_jt_key_truth(st, bname, key):
     br = tail(st)
     if (not (tr is None)):
         return tr
-    elif ((br is None) or al_equal(nth(1, br), nth(2, br))):
+    elif ((not pairp(br)) or al_eq(head(br), sym("only")) or al_equal(nth(1, br), nth(2, br))):
         return None
     elif al_equal(nth(0, br), key):
         if al_equal(bname, nth(1, br)):
@@ -1710,7 +1779,10 @@ def xa_air_opt_jt_decide_preds(preds, cand, blk, blocks, exit_m, tests, cst, hi,
         pref = (
             None
             if ((st is None) or
-                ((xa_air_blk_params(blk) is None) and (tail(st) is None) and al_num_eq(al_len(head(st)[0]), 0)))
+                al_truthy(xa_air_opt_gvn_edge_dead_p(st, xa_air_blk_name(blk))) or
+                ((xa_air_blk_params(blk) is None) and
+                    ((not pairp(tail(st))) or al_eq(head(tail(st)), sym("only"))) and
+                    al_num_eq(al_len(head(st)[0]), 0)))
             else xa_air_opt_jt_edge_ref(al_vec_ref(blocks, p), xa_air_blk_name(blk))
         )
         dec = (
@@ -2198,11 +2270,13 @@ def xa_air_opt_jt_apply(blocks, b, nb, grp, lifts_m, ltgt_m, acc):
                                                                                             xa_air_blk_attrs(blk)
                                                                                         )
                                                                                 )(xa_air_opt_subst_term(term1, sm))
-                                                                        )(xa_air_mk_term(
-                                                                                xa_air_term_op(term0),
-                                                                                xa_air_opt_jt_rewrite_args(xa_air_term_args(term0), reps1, None),
-                                                                                xa_air_term_src(term0),
-                                                                                xa_air_term_attrs(term0)
+                                                                        )(xa_air_opt_collapse_same_br(
+                                                                                xa_air_mk_term(
+                                                                                    xa_air_term_op(term0),
+                                                                                    xa_air_opt_jt_rewrite_args(xa_air_term_args(term0), reps1, None),
+                                                                                    xa_air_term_src(term0),
+                                                                                    xa_air_term_attrs(term0)
+                                                                                )
                                                                             ))
                                                                 )(cons(cons(sname, [sym("blk-ref"), sname, vargs]), reps))
                                                         )(xa_air_blk_term(blk))
@@ -2229,11 +2303,13 @@ def xa_air_opt_jt_apply(blocks, b, nb, grp, lifts_m, ltgt_m, acc):
                 )((
                         term
                         if (reps is None)
-                        else xa_air_mk_term(
-                            xa_air_term_op(term),
-                            xa_air_opt_jt_rewrite_args(xa_air_term_args(term), reps, None),
-                            xa_air_term_src(term),
-                            xa_air_term_attrs(term)
+                        else xa_air_opt_collapse_same_br(
+                            xa_air_mk_term(
+                                xa_air_term_op(term),
+                                xa_air_opt_jt_rewrite_args(xa_air_term_args(term), reps, None),
+                                xa_air_term_src(term),
+                                xa_air_term_attrs(term)
+                            )
                         )
                     ))
         )(xa_air_blk_term(blk))))
@@ -2299,7 +2375,11 @@ def xa_air_opt_h_pre_classify(preds, sname, sparams, npar, op, iargs0, dty, f0, 
     else:
         p = head(preds)
         st = exit_m.get(p)
-        pref = (None if (st is None) else xa_air_opt_jt_edge_ref(al_vec_ref(blocks, p), sname))
+        pref = (
+            None
+            if ((st is None) or al_truthy(xa_air_opt_gvn_edge_dead_p(st, sname)))
+            else xa_air_opt_jt_edge_ref(al_vec_ref(blocks, p), sname)
+        )
         if (pref is None):
             return None
         else:
@@ -2477,11 +2557,10 @@ def xa_air_opt_h_pre_after_jt(blocks, blkidx, valtbl, has_hnd):
         else:
             return cons(xa_air_opt_h_pre_apply(gb, 0, nb, nth(0, pr), nth(1, pr), nth(2, pr), None), True)
 
-# GVN followed by one jump-threading pass over its dataflow facts; returns (blocks changed cfg-changed rpo-pair) like
-# xa-air-opt-gvn-opt, with no RPO once edges were threaded. AIR-H reports the CFG change; AIR-L reports only GVN's
-# own, so its callers skip re-running jump-thread cleanup (which finds nothing new there) yet still re-walk for pruning.
-def xa_air_opt_gvn_jt(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p):
-    g = xa_air_opt_gvn_opt_aux(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p)
+# GVN + jump-threading with explicit `vtrack-p` control (disabled on `-O1` to keep fast-compile overhead zero).
+# local
+def xa_air_opt_gvn_jt_v(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p, vtrack_p):
+    g = xa_air_opt_gvn_opt_aux_v(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p, vtrack_p)
     gb = nth(0, g)
     aux = nth(4, g)
     jb = (None if (aux is None) else xa_air_opt_jt(gb, blkidx, aux, hi, valtbl))
@@ -2489,6 +2568,10 @@ def xa_air_opt_gvn_jt(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p):
         return [gb, nth(1, g), nth(2, g), nth(3, g)]
     else:
         return [jb, True, True, None]
+
+# GVN followed by one jump-threading pass over its dataflow facts; returns (blocks changed cfg-changed rpo-pair).
+def xa_air_opt_gvn_jt(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p):
+    return xa_air_opt_gvn_jt_v(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_body_p, al_bool((not al_truthy(hi))))
 
 # Runs availability-driven GVN and branch folding; returns (blocks changed cfg-changed rpo-pair).
 def xa_air_opt_gvn(blocks, blkidx, rr_opt, hi, valtbl):
@@ -3849,7 +3932,8 @@ def xa_air_opt_l_fn_core(fn0):
     sc_blkidx = nth(1, sc)
     sc_chg = nth(2, sc)
     sc_rr = nth(3, sc)
-    gv = xa_air_opt_gvn_jt(sc_blks, sc_blkidx, sc_rr, None, valtbl2, has_hnd, has_hcase)
+    o2_p = xa_air_v_has_attr_p(xa_air_fn_attrs(fn), "loop-opt")
+    gv = xa_air_opt_gvn_jt_v(sc_blks, sc_blkidx, sc_rr, None, valtbl2, has_hnd, has_hcase, o2_p)
     tr1 = (
         xa_air_opt_l_jump_thread_core_opt(head(gv), has_hcase)
         if al_truthy(nth(2, gv))
@@ -3862,7 +3946,15 @@ def xa_air_opt_l_fn_core(fn0):
         (None if (al_truthy(tail(tr1)) or al_truthy(tail(fd))) else nth(3, gv))
     )
     dr = xa_air_opt_dce_after_prune(pr, (has_hnd if al_truthy(has_hnd) else has_hcase))
-    cr = xa_air_opt_l_coalesce_blks(head(dr), 0, al_len(head(dr)), None, None)
+    pc = (
+        xa_air_opt_l_post_dce_cascade(head(dr), nth(1, pr), None, has_hnd, has_hcase, 2)
+        if (al_truthy(o2_p) and
+            al_truthy(nth(2, gv)) and
+            al_truthy(tail(dr)) and
+            al_truthy(xa_air_opt_l_can_cascade_p(head(dr), 1, al_len(head(dr)))))
+        else [head(dr), nth(1, pr), None]
+    )
+    cr = xa_air_opt_l_coalesce_blks(nth(0, pc), 0, al_len(nth(0, pc)), None, None)
     if (al_truthy(sr_chg) or
         al_truthy(tail(tr)) or
         al_truthy(tail(sp)) or
@@ -3872,10 +3964,15 @@ def xa_air_opt_l_fn_core(fn0):
         al_truthy(tail(tr1)) or
         al_truthy(tail(fd)) or
         al_truthy(nth(2, pr)) or
-        al_truthy(tail(dr))):
-        nfn = xa_air_opt_rebuild_fn_bi(fn, head(cr), nth(1, pr))
-        if al_truthy(nth(2, gv)):
-            return xa_air_opt_l_dom_prop_fn(nfn)
+        al_truthy(tail(dr)) or
+        al_truthy(nth(2, pc))):
+        nfn = xa_air_opt_rebuild_fn_bi(fn, head(cr), nth(1, pc))
+        if (al_truthy(o2_p) and (al_truthy(nth(2, gv)) or al_truthy(nth(2, pc)))):
+            dfn = xa_air_opt_l_dom_prop_fn(nfn)
+            if al_eq(dfn, nfn):
+                return nfn
+            else:
+                return xa_air_opt_l_cfg_dce(dfn)
         else:
             return nfn
     elif al_truthy(tail(cr)):

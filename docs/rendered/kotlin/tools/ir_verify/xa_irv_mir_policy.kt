@@ -1402,7 +1402,7 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                 (nm == "rt_b_i32_vec_mask_range" || nm == "rt_b_i32_vec_filter_range") -> {
                     return 5L
                 }
-                nm == "rt_b_i32_vec_pack_cond" -> {
+                (nm == "rt_b_i32_vec_pack_cond" || nm == "rt_b_i32_vec_argon2_fill_block") -> {
                     return 6L
                 }
                 (xavStrStartsWithP(nm, "rt_b_i64_vec_") != null ||

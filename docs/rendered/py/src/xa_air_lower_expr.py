@@ -767,7 +767,8 @@ def xa_air_l_ro_upd_idx(bn, argc):
             (al_equal(bn, "u8-vec-deinterleave") or
                 al_equal(bn, "u8-vec-interleave") or
                 al_equal(bn, "secret-slot-aead-seal-into") or
-                al_equal(bn, "secret-slot-aead-open-into"))) or
+                al_equal(bn, "secret-slot-aead-open-into") or
+                al_equal(bn, "i32-vec-argon2-fill-block"))) or
         (al_num_eq(argc, 6) and (al_equal(bn, "u8-vec-lut256") or al_equal(bn, "u8-vec-swizzle4"))) or
         (al_num_eq(argc, 5) and al_equal(bn, "u8-vec-copy"))):
         return 0
@@ -792,7 +793,9 @@ def xa_air_l_ro_upd_idx(bn, argc):
 # Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 # `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 def xa_air_l_ro_upd_base(bn):
-    if (al_equal(bn, "f32-vec-rng-select") or al_equal(bn, "u8-vec-resample-h")):
+    if (al_equal(bn, "f32-vec-rng-select") or
+        al_equal(bn, "u8-vec-resample-h") or
+        al_equal(bn, "i32-vec-argon2-fill-block")):
         return "i32-vec"
     elif (al_equal(bn, "u8-vec-blit-2d") or
         al_equal(bn, "u8-vec-copy") or

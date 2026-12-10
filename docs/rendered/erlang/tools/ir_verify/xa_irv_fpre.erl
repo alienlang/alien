@@ -2153,6 +2153,8 @@ xav_fp_known_stub_p(Nm) ->
         (Nm =:= "rt_aead_aes256_gcm_hw") orelse
         (Nm =:= "rt_adler32_hw") orelse
         (Nm =:= "rt_aead_aes256_gcm_siv_hw") orelse
+        (Nm =:= "rt_argon2_fill_block_avx512") orelse
+        (Nm =:= "rt_argon2_fill_block_avx2") orelse
         (Nm =:= "rt_cg3_probe") orelse
         (Nm =:= "rt_crc32_ieee_hw") orelse
         (Nm =:= "rt_media_hw_probe") orelse

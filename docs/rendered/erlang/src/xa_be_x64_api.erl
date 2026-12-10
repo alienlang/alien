@@ -3075,25 +3075,30 @@ xa_be_x64_gcd(Ir, Fr, CmodIn, CmodOut, ColdFirst) ->
             end,
             Dyn = case (Sp =:= nil orelse Sp =:= []) of
                 true -> nil;
-                false -> xa_gcd_run([BodyGcd], NTot, K, xa_cmod_xcmdata(CmodOut), xa_cmod_xcmdata(CmodIn), #{}, ColdIdx)
+                false -> xa_gcd_run_ex([BodyGcd], NTot, K, xa_cmod_xcmdata(CmodOut), xa_cmod_xcmdata(CmodIn), #{}, ColdIdx)
             end,
             case (Dyn =:= nil orelse Dyn =:= []) of
                 true -> Ir;
                 false ->
                     Fl0 = al_nth(2, Dyn),
                     Plan0 = al_nth(1, Dyn),
+                    Ekill = al_nth(3, Dyn),
                     Fl = xa_be_x64_gcd_safe_floor(BodyGcd, ColdIdx, Plan0, Fl0, NTot),
-                    case (Fl >= NTot) of
+                    Init0 = al_car(Dyn),
+                    Initm = case (Fl =:= Fl0) of
+                        true -> Init0;
+                        false -> (((xa_gcd_lowmask(Fl) band (Ekill bxor -1)) bor Init0) band (xa_gcd_lowmask(K) bxor -1))
+                    end,
+                    Fullm = (xa_gcd_lowmask(NTot) band (xa_gcd_lowmask(K) bxor -1)),
+                    case ((Fl >= NTot) andalso (Initm =:= Fullm)) of
                         true -> Ir;
                         false ->
-                            Init0 = al_car(Dyn),
-                            Initm = case (Fl =:= Fl0) of
-                                true -> Init0;
-                                false -> ((xa_gcd_lowmask(Fl) bor Init0) band (xa_gcd_lowmask(K) bxor -1))
-                            end,
-                            Plan = case (Fl =:= Fl0) of
-                                true -> Plan0;
-                                false -> xa_be_x64_gcd_filter_plan(Plan0, Fl, (xa_gcd_lowmask(Fl) bxor -1), nil)
+                            Plan = case (Fl >= NTot) of
+                                true -> nil;
+                                false -> case (Fl =:= Fl0) of
+                                    true -> Plan0;
+                                    false -> xa_be_x64_gcd_filter_plan(Plan0, Fl, (xa_gcd_lowmask(Fl) bxor -1), nil)
+                                end
                             end,
                             Sub = al_wrap((al_wrap((8 * al_wrap((NTot - K)))) + al_nth(1, Sp))),
                             Pre = xa_be_x64_gcd_set_count(al_nth(0, Sp), K, Fl, nil),
