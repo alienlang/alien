@@ -1,0 +1,1125 @@
+;;; lib/jpeg_enc.aln -- Opt-in pure-Alien Baseline DCT (SOF0) JPEG encoder
+;;; Usage:
+;;;   (import jpeg_enc :as jenc)
+;;;   (jenc/jpeg-encode im 75)              ; -> (res/Result str str)
+;;;   (jenc/jpeg-encode-fast im 75)         ; -> (res/Result str str)
+;;;   (jenc/jpeg-encode-opts im opts)       ; -> (res/Result str str)
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`), strictly isolated from decode-only roots. Supports Gray8 and RGB8
+;;; contiguous or row-chunked img/Image without flattening, 'auto/'y420/'y444/'gray subsampling, exact IJG
+;;; jpeg_fdct_islow + rgb_ycc_convert + h2v2_downsample, 1-pass Annex K or 2-pass streaming ITU-T T.81 Annex K.2
+;;; Huffman optimization, DRI/RST0..RST7 restart intervals, and bounded output emission up to max-output-bytes.
+
+(module jpeg_enc
+  (export JpegEncOpts jpegencopts-p jpeg-enc-default-opts jpeg-enc-opts
+          jpegencopts-quality jpegencopts-subsampling jpegencopts-optimize-huffman
+          jpegencopts-restart-interval jpegencopts-max-output-bytes
+          jpegencopts-with-quality jpegencopts-with-subsampling
+          jpegencopts-with-optimize-huffman jpegencopts-with-restart-interval
+          jpegencopts-with-max-output-bytes
+          jpeg-encode jpeg-encode-fast jpeg-encode-opts
+          HuffTbl hufftbl-p hufftbl-bits hufftbl-huffval hufftbl-codes hufftbl-lens
+          jpeg-enc-build-dqt jpeg-enc-validate-dht)
+
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_enc_geom :as eg)
+  (import jpeg_fdct :as fdct)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public options struct, constructors, updaters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Baseline DCT JPEG encoding options.
+  (struct JpegEncOpts
+    (quality i64)
+    (subsampling sym)
+    (optimize-huffman bool)
+    (restart-interval i64)
+    (max-output-bytes i64))
+
+  ;; Validated canonical Huffman table ready for DHT emission and entropy coding.
+  (struct HuffTbl
+    (bits i64-vec)
+    (huffval i64-vec)
+    (codes i64-vec)
+    (lens i64-vec))
+
+  ;; Bundle of the four Huffman tables (luma DC/AC, chroma DC/AC) for a scan.
+  (struct HuffSet
+    (dc0 HuffTbl)
+    (ac0 HuffTbl)
+    (dc1 HuffTbl)
+    (ac1 HuffTbl))
+
+  ;; Internal immutable encoding configuration derived from validated image and options.
+  (struct EncCfg
+    (im img/Image)
+    (w i64)
+    (h i64)
+    (ncomp i64)
+    (sub sym)
+    (row-b i64)
+    (mcu-w i64)
+    (mcu-h i64)
+    (mcu-cols i64)
+    (mcu-rows i64)
+    (pad-w i64)
+    (dri i64)
+    (max-out i64)
+    (zz-nat i64-vec)
+    (cat-lut i64-vec)
+    (q0 i64-vec)
+    (r0 i64-vec)
+    (q1 i64-vec)
+    (r1 i64-vec))
+
+  ;; Default encoder options: quality 75, 'auto subsampling, 2-pass Huffman on, no restart markers, 64 MiB cap.
+  (def jpeg-enc-default-opts () -> JpegEncOpts
+    (make-jpegencopts 75 'auto t 0 67108864))
+
+  ;; Constructs JpegEncOpts from explicit quality, subsampling, optimize-huffman, restart-interval, and max-output-bytes.
+  (def jpeg-enc-opts ((quality i64) (subsampling sym) (optimize-huffman bool)
+                      (restart-interval i64) (max-output-bytes i64)) -> JpegEncOpts
+    (make-jpegencopts quality subsampling optimize-huffman restart-interval max-output-bytes))
+
+  ;; Returns a copy of opts with quality replaced.
+  (def jpegencopts-with-quality ((opts JpegEncOpts) (q i64)) -> JpegEncOpts
+    (make-jpegencopts q (jpegencopts-subsampling opts) (jpegencopts-optimize-huffman opts)
+                      (jpegencopts-restart-interval opts) (jpegencopts-max-output-bytes opts)))
+
+  ;; Returns a copy of opts with subsampling replaced.
+  (def jpegencopts-with-subsampling ((opts JpegEncOpts) (sub sym)) -> JpegEncOpts
+    (make-jpegencopts (jpegencopts-quality opts) sub (jpegencopts-optimize-huffman opts)
+                      (jpegencopts-restart-interval opts) (jpegencopts-max-output-bytes opts)))
+
+  ;; Returns a copy of opts with optimize-huffman replaced.
+  (def jpegencopts-with-optimize-huffman ((opts JpegEncOpts) (opt bool)) -> JpegEncOpts
+    (make-jpegencopts (jpegencopts-quality opts) (jpegencopts-subsampling opts) opt
+                      (jpegencopts-restart-interval opts) (jpegencopts-max-output-bytes opts)))
+
+  ;; Returns a copy of opts with restart-interval replaced.
+  (def jpegencopts-with-restart-interval ((opts JpegEncOpts) (dri i64)) -> JpegEncOpts
+    (make-jpegencopts (jpegencopts-quality opts) (jpegencopts-subsampling opts)
+                      (jpegencopts-optimize-huffman opts) dri (jpegencopts-max-output-bytes opts)))
+
+  ;; Returns a copy of opts with max-output-bytes replaced.
+  (def jpegencopts-with-max-output-bytes ((opts JpegEncOpts) (cap i64)) -> JpegEncOpts
+    (make-jpegencopts (jpegencopts-quality opts) (jpegencopts-subsampling opts)
+                      (jpegencopts-optimize-huffman opts) (jpegencopts-restart-interval opts) cap))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Annex K tables, category LUT, and DQT construction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copies a boxed integer vector literal into a packed i64-vec.
+  (def- vec-to-i64 ((src (vec i64)) (dst !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) dst (vec-to-i64 src (i64-vec-set dst i (vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Annex K.1 standard luminance quantization table in natural 8x8 row-major order.
+  (def- std-luma-nat () -> (vec i64)
+    #(16 11 10 16 24 40 51 61
+      12 12 14 19 26 58 60 55
+      14 13 16 24 40 57 69 56
+      14 17 22 29 51 87 80 62
+      18 22 37 56 68 109 103 77
+      24 35 55 64 81 104 113 92
+      49 64 78 87 103 121 120 101
+      72 92 95 98 112 100 103 99))
+
+  ;; Annex K.1 standard chrominance quantization table in natural 8x8 row-major order.
+  (def- std-chroma-nat () -> (vec i64)
+    #(17 18 24 47 99 99 99 99
+      18 21 26 66 99 99 99 99
+      24 26 56 99 99 99 99 99
+      47 66 99 99 99 99 99 99
+      99 99 99 99 99 99 99 99
+      99 99 99 99 99 99 99 99
+      99 99 99 99 99 99 99 99
+      99 99 99 99 99 99 99 99))
+
+  ;; Builds a 64-entry zigzag-ordered scaled DQT table from a natural-order base table and quality.
+  (def- build-dqt-loop ((base (vec i64)) (zz-nat i64-vec) (q i64) (dst !i64-vec) (k i64)) -> i64-vec
+    (if (fx>= k 64)
+      dst
+      (let ((bv (vec-ref base (i64-vec-ref zz-nat k))))
+        (build-dqt-loop base zz-nat q (i64-vec-set dst k (eg/jpeg-enc-qscale bv q)) (fx+ k 1)))))
+
+  ;; Builds a 64-entry Figure A.6 zigzag-ordered scaled quantization table from natural-order base and quality.
+  (def jpeg-enc-build-dqt ((base (vec i64)) (q i64)) -> i64-vec
+    (build-dqt-loop base (fdct/zz-to-nat-vec) q (i64-vec-make 64 0) 0))
+
+  ;; Computes bit-length category (0..11) for non-negative magnitude v in 0..2047.
+  (def- mag-cat ((v i64) (c i64)) -> i64
+    (if (fx= v 0) c (mag-cat (fxshr v 1) (fx+ c 1))))
+
+  ;; Builds a 2048-entry lookup table mapping |val| in 0..2047 to JPEG magnitude category 0..11.
+  (def- build-cat-lut-loop ((dst !i64-vec) (i i64)) -> i64-vec
+    (if (fx>= i 2048) dst (build-cat-lut-loop (i64-vec-set dst i (mag-cat i 0)) (fx+ i 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical Huffman validation, standard Annex K tables, and Annex K.2 optimizer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks HUFFVAL uniqueness and legal DC/AC symbol domain across indices 0..n-1.
+  (def- check-huffval-loop ((hv i64-vec) (i i64) (n i64) (is-ac bool) (seen !u8-vec)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((s (i64-vec-ref hv i)))
+        (cond
+          ((not (if is-ac (eg/jpeg-enc-ac-sym-ok s) (eg/jpeg-enc-dc-sym-ok s))) nil)
+          ((not (fx= (u8-vec-ref seen s) 0)) nil)
+          (t (check-huffval-loop hv (fx+ i 1) n is-ac (u8-vec-set seen s 1)))))))
+
+  ;; Assigns canonical codes for length bl into packed cl[0..255]=codes, cl[256..511]=lens, cl[512]=idx, cl[513]=code, cl[514]=err.
+  (def- assign-len-codes! ((hv i64-vec) (rem i64) (bl i64) (max-code i64) (cl !i64-vec)) -> !i64-vec
+    (cond
+      ((fx<= rem 0) cl)
+      ((fx>= (i64-vec-ref cl 513) max-code) (i64-vec-set cl 514 1))
+      (t (let* ((idx (i64-vec-ref cl 512))
+                (code (i64-vec-ref cl 513))
+                (s (i64-vec-ref hv idx))
+                ((c1 !i64-vec) (i64-vec-set (i64-vec-set cl s code) (fx+ 256 s) bl))
+                ((c2 !i64-vec) (i64-vec-set (i64-vec-set c1 512 (fx+ idx 1)) 513 (fx+ code 1))))
+           (assign-len-codes! hv (fx- rem 1) bl max-code c2)))))
+
+  ;; Copies slice src[off .. off+n) into a fresh i64-vec.
+  (def- slice-i64-loop ((src &i64-vec) (off i64) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i n) dst (slice-i64-loop src off (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src (fx+ off i))))))
+
+  ;; Walks lengths 1..16 deriving canonical (codes, lens) directly from serialized BITS and HUFFVAL.
+  (def- assign-all-codes! ((bits i64-vec) (hv i64-vec) (bl i64) (cl !i64-vec)) -> (res/Result HuffTbl str)
+    (cond
+      ((not (fx= (i64-vec-ref cl 514) 0)) (res/Err "jpeg: canonical Huffman codeword reached all-1s"))
+      ((fx> bl 16)
+       (res/Ok (make-hufftbl bits hv
+                             (slice-i64-loop cl 0 0 256 (i64-vec-make 256 0))
+                             (slice-i64-loop cl 256 0 256 (i64-vec-make 256 0)))))
+      (t (let* ((cnt (i64-vec-ref bits bl))
+                (max-code (fx- (fxshl 1 bl) 1))
+                ((c1 !i64-vec) (assign-len-codes! hv cnt bl max-code cl))
+                (nc (fxshl (i64-vec-ref c1 513) 1)))
+           (assign-all-codes! bits hv (fx+ bl 1) (i64-vec-set c1 513 nc))))))
+
+  ;; Sums bits[1..16].
+  (def- sum-bits16 ((bits i64-vec) (i i64) (acc i64)) -> i64
+    (if (fx> i 16) acc (sum-bits16 bits (fx+ i 1) (fx+ acc (i64-vec-ref bits i)))))
+
+  ;; Fail-closed DHT validator (P14 Kraft check + legal symbol alphabet + uniqueness) and canonical code builder.
+  (def jpeg-enc-validate-dht ((bits i64-vec) (hv i64-vec) (is-ac bool)) -> (res/Result HuffTbl str)
+    (cond
+      ((fx< (i64-vec-len bits) 17) (res/Err "jpeg: Huffman BITS array too short"))
+      ((not (eg/jpeg-enc-huff-kraft-ok
+              (i64-vec-ref bits 1) (i64-vec-ref bits 2) (i64-vec-ref bits 3) (i64-vec-ref bits 4)
+              (i64-vec-ref bits 5) (i64-vec-ref bits 6) (i64-vec-ref bits 7) (i64-vec-ref bits 8)
+              (i64-vec-ref bits 9) (i64-vec-ref bits 10) (i64-vec-ref bits 11) (i64-vec-ref bits 12)
+              (i64-vec-ref bits 13) (i64-vec-ref bits 14) (i64-vec-ref bits 15) (i64-vec-ref bits 16)))
+       (res/Err "jpeg: Huffman table failed Kraft postcondition"))
+      ((not (fx= (sum-bits16 bits 1 0) (i64-vec-len hv)))
+       (res/Err "jpeg: Huffman HUFFVAL length does not match BITS sum"))
+      ((not (check-huffval-loop hv 0 (i64-vec-len hv) is-ac (u8-vec-make 256 0)))
+       (res/Err "jpeg: illegal or duplicate Huffman symbol"))
+      (t (assign-all-codes! bits hv 1 (i64-vec-make 515 0)))))
+
+  ;; Builds a validated standard Annex K Huffman table from literal BITS and HUFFVAL vectors.
+  (def- build-std-huff ((bv (vec i64)) (vv (vec i64)) (is-ac bool)) -> (res/Result HuffTbl str)
+    (let ((bits (vec-to-i64 bv (i64-vec-make 17 0) 0 17))
+          (hv (vec-to-i64 vv (i64-vec-make (vec-len vv) 0) 0 (vec-len vv))))
+      (jpeg-enc-validate-dht bits hv is-ac)))
+
+  ;; Standard Annex K.3 luminance DC Huffman table.
+  (def- std-dc-luma () -> (res/Result HuffTbl str)
+    (build-std-huff #(0 0 1 5 1 1 1 1 1 1 0 0 0 0 0 0 0)
+                    #(0 1 2 3 4 5 6 7 8 9 10 11) nil))
+
+  ;; Standard Annex K.3 chrominance DC Huffman table.
+  (def- std-dc-chroma () -> (res/Result HuffTbl str)
+    (build-std-huff #(0 0 3 1 1 1 1 1 1 1 1 1 0 0 0 0 0)
+                    #(0 1 2 3 4 5 6 7 8 9 10 11) nil))
+
+  ;; Standard Annex K.3 luminance AC Huffman table.
+  (def- std-ac-luma () -> (res/Result HuffTbl str)
+    (build-std-huff
+      #(0 0 2 1 3 3 2 4 3 5 5 4 4 0 0 1 125)
+      #(1 2 3 0 4 17 5 18 33 49 65 6 19 81 97 7
+        34 113 20 50 129 145 161 8 35 66 177 193 21 82 209 240
+        36 51 98 114 130 9 10 22 23 24 25 26 37 38 39 40
+        41 42 52 53 54 55 56 57 58 67 68 69 70 71 72 73
+        74 83 84 85 86 87 88 89 90 99 100 101 102 103 104 105
+        106 115 116 117 118 119 120 121 122 131 132 133 134 135 136 137
+        138 146 147 148 149 150 151 152 153 154 162 163 164 165 166 167
+        168 169 170 178 179 180 181 182 183 184 185 186 194 195 196 197
+        198 199 200 201 202 210 211 212 213 214 215 216 217 218 225 226
+        227 228 229 230 231 232 233 234 241 242 243 244 245 246 247 248
+        249 250)
+      t))
+
+  ;; Standard Annex K.3 chrominance AC Huffman table.
+  (def- std-ac-chroma () -> (res/Result HuffTbl str)
+    (build-std-huff
+      #(0 0 2 1 2 4 4 3 4 7 5 4 4 0 1 2 119)
+      #(0 1 2 3 17 4 5 33 49 6 18 65 81 7 97 113
+        19 34 50 129 8 20 66 145 161 177 193 9 35 51 82 240
+        21 98 114 209 10 22 36 52 225 37 241 23 24 25 26 38
+        39 40 41 42 53 54 55 56 57 58 67 68 69 70 71 72
+        73 74 83 84 85 86 87 88 89 90 99 100 101 102 103 104
+        105 106 115 116 117 118 119 120 121 122 130 131 132 133 134 135
+        136 137 138 146 147 148 149 150 151 152 153 154 162 163 164 165
+        166 167 168 169 170 178 179 180 181 182 183 184 185 186 194 195
+        196 197 198 199 200 201 202 210 211 212 213 214 215 216 217 218
+        226 227 228 229 230 231 232 233 234 242 243 244 245 246 247 248
+        249 250)
+      t))
+
+  ;; Annex K.2 workspace `kw` (length 1156):
+  ;;   0..256: nz-sym, 257..513: nz-freq, 514..770: codesize, 771..1027: others (-1 init),
+  ;;   1028..1091: bits64, 1092..1155: bit-pos
+
+  ;; Compacts non-zero frequencies from hst[foff .. foff+255] into kw, appending pseudo-symbol 256 (freq=1).
+  (def- compact-freqs! ((hst &i64-vec) (foff i64) (s i64) (cnt i64) (kw !i64-vec)) -> !i64-vec
+    (if (fx>= s 256)
+      (let* (((k1 !i64-vec) (i64-vec-set (i64-vec-set kw cnt 256) (fx+ 257 cnt) 1))
+             ((k2 !i64-vec) (i64-vec-set (i64-vec-set k1 (fx+ 771 cnt) -1) 1157 (fx+ cnt 1))))
+        k2)
+      (let ((f (i64-vec-ref hst (fx+ foff s))))
+        (if (fx> f 0)
+          (let* (((k1 !i64-vec) (i64-vec-set (i64-vec-set kw cnt s) (fx+ 257 cnt) f)))
+            (compact-freqs! hst foff (fx+ s 1) (fx+ cnt 1) (i64-vec-set k1 (fx+ 771 cnt) -1)))
+          (compact-freqs! hst foff (fx+ s 1) cnt kw)))))
+
+  ;; Finds the two lowest-frequency active nodes (c1, c2) in kw[257..257+n-1] matching IJG tie-breaking.
+  (def- find-two-min ((kw &i64-vec) (i i64) (n i64) (c1 i64) (v1 i64) (c2 i64) (v2 i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values c1 c2)
+      (let ((f (i64-vec-ref kw (fx+ 257 i))))
+        (if (fx<= f v2)
+          (if (fx<= f v1)
+            (find-two-min kw (fx+ i 1) n i f c1 v1)
+            (find-two-min kw (fx+ i 1) n c1 v1 i f))
+          (find-two-min kw (fx+ i 1) n c1 v1 c2 v2)))))
+
+  ;; Increments codesize along the linked chain starting at k, storing tail index into kw[1156].
+  (def- inc-chain! ((kw !i64-vec) (k i64)) -> !i64-vec
+    (let* ((nv (fx+ (i64-vec-ref kw (fx+ 514 k)) 1))
+           (nxt (i64-vec-ref kw (fx+ 771 k)))
+           ((k1 !i64-vec) (i64-vec-set kw (fx+ 514 k) nv)))
+      (if (fx< nxt 0) (i64-vec-set k1 1156 k) (inc-chain! k1 nxt))))
+
+  ;; Builds Huffman tree code lengths in-place in kw via ITU-T T.81 Figure K.1.
+  (def- huff-merge-loop! ((n i64) (kw !i64-vec)) -> !i64-vec
+    (let ((inf 1000000000000000))
+      (bind ((c1 i64) (c2 i64)) (find-two-min kw 0 n -1 inf -1 inf)
+        (if (fx< c2 0)
+          kw
+          (let* ((sum-f (fx+ (i64-vec-ref kw (fx+ 257 c1)) (i64-vec-ref kw (fx+ 257 c2))))
+                 ((k1 !i64-vec) (i64-vec-set (i64-vec-set kw (fx+ 257 c1) sum-f) (fx+ 257 c2) (fx+ inf 1)))
+                 ((k2 !i64-vec) (inc-chain! k1 c1))
+                 (tail1 (i64-vec-ref k2 1156))
+                 ((k3 !i64-vec) (i64-vec-set k2 (fx+ 771 tail1) c2)))
+            (huff-merge-loop! n (inc-chain! k3 c2)))))))
+
+  ;; Counts leaf depths from kw[514..514+n-1] into 64-entry kw[1028..1091], setting kw[1156]=1 on overflow.
+  (def- count-depths! ((kw !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n)
+      (i64-vec-set kw 1156 0)
+      (let ((d (i64-vec-ref kw (fx+ 514 i))))
+        (if (or (fx<= d 0) (fx> d 63))
+          (i64-vec-set kw 1156 1)
+          (let ((nv (fx+ (i64-vec-ref kw (fx+ 1028 d)) 1)))
+            (count-depths! (i64-vec-set kw (fx+ 1028 d) nv) (fx+ i 1) n))))))
+
+  ;; Computes prefix offsets kw[1092+i] for i=1..63 from unadjusted bits64 for sorting HUFFVAL by depth.
+  (def- build-bit-pos! ((kw !i64-vec) (i i64) (p i64)) -> !i64-vec
+    (if (fx> i 63)
+      kw
+      (let ((c (i64-vec-ref kw (fx+ 1028 i))))
+        (build-bit-pos! (i64-vec-set kw (fx+ 1092 i) p) (fx+ i 1) (fx+ p c)))))
+
+  ;; Finds the largest j <= start with kw[1028+j] > 0.
+  (def- find-donor ((kw &i64-vec) (j i64)) -> i64
+    (if (or (fx<= j 0) (fx> (i64-vec-ref kw (fx+ 1028 j)) 0)) j (find-donor kw (fx- j 1))))
+
+  ;; ITU-T T.81 Figure K.3 Adjust_BITS: pulls all leaf depths > 16 down to <= 16 while preserving Kraft equality.
+  (def- adjust-bits! ((kw !i64-vec) (i i64)) -> !i64-vec
+    (cond
+      ((fx<= i 16) kw)
+      ((fx<= (i64-vec-ref kw (fx+ 1028 i)) 0) (adjust-bits! kw (fx- i 1)))
+      (t (let* ((j (find-donor kw (fx- i 2)))
+                (vi (fx- (i64-vec-ref kw (fx+ 1028 i)) 2))
+                ((k1 !i64-vec) (i64-vec-set kw (fx+ 1028 i) vi))
+                (vi1 (fx+ (i64-vec-ref k1 (fx+ 1027 i)) 1))
+                ((k2 !i64-vec) (i64-vec-set k1 (fx+ 1027 i) vi1))
+                (vj1 (fx+ (i64-vec-ref k2 (fx+ 1029 j)) 2))
+                ((k3 !i64-vec) (i64-vec-set k2 (fx+ 1029 j) vj1))
+                (vj (fx- (i64-vec-ref k3 (fx+ 1028 j)) 1))
+                ((k4 !i64-vec) (i64-vec-set k3 (fx+ 1028 j) vj)))
+           (adjust-bits! k4 i)))))
+
+  ;; Fills HUFFVAL in ascending (codesize, symbol) order for the m real symbols (excluding pseudo-symbol 256).
+  (def- fill-huffval! ((kw !i64-vec) (i i64) (m i64) (hv !i64-vec)) -> i64-vec
+    (if (fx>= i m)
+      hv
+      (let* ((d (i64-vec-ref kw (fx+ 514 i)))
+             (p (i64-vec-ref kw (fx+ 1092 d)))
+             (sv (i64-vec-ref kw i))
+             ((k1 !i64-vec) (i64-vec-set kw (fx+ 1092 d) (fx+ p 1))))
+        (fill-huffval! k1 (fx+ i 1) m (i64-vec-set hv p sv)))))
+
+  ;; Builds an optimal length-limited (<= 16 bit) canonical Huffman table from Pass 1 frequencies via Annex K.2.
+  (def- build-opt-huff ((hst &i64-vec) (foff i64) (is-ac bool)) -> (res/Result HuffTbl str)
+    (let* (((k0 !i64-vec) (compact-freqs! hst foff 0 0 (i64-vec-make 1160 0)))
+           (n (i64-vec-ref k0 1157))
+           (m (fx- n 1)))
+      (if (fx<= m 0)
+        (res/Err "jpeg: empty Huffman frequency histogram")
+        (let* (((k1 !i64-vec) (huff-merge-loop! n k0))
+               ((k2 !i64-vec) (count-depths! k1 0 n)))
+          (if (not (fx= (i64-vec-ref k2 1156) 0))
+            (res/Err "jpeg: Huffman code depth exceeded 63")
+            (let* (((k3 !i64-vec) (build-bit-pos! k2 1 0))
+                   ((k4 !i64-vec) (adjust-bits! k3 63))
+                   (deep (find-donor k4 16)))
+              (if (fx<= deep 0)
+                (res/Err "jpeg: Huffman Adjust_BITS produced empty table")
+                (let* ((nd (fx- (i64-vec-ref k4 (fx+ 1028 deep)) 1))
+                       ((k5 !i64-vec) (i64-vec-set k4 (fx+ 1028 deep) nd))
+                       (bits (slice-i64-loop k5 1028 0 17 (i64-vec-make 17 0)))
+                       (hv (fill-huffval! k5 0 m (i64-vec-make m 0))))
+                  (jpeg-enc-validate-dht bits hv is-ac)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounded output buffer and MSB-first entropy bit writer (header in out[0..63])
+  ;; ---------------------------------------------------------------------------
+  ;; Header u32 slots in out[0..63]:
+  ;;   0: pos (>= 64), 4: cap, 8: max-off (64 + max-out), 12: bb-lo, 16: bb-hi,
+  ;;   20: bc (0..56), 24: err (0=ok, 1=cap, 2=coef), 28: dc0+2048, 32: dc1+2048,
+  ;;   36: dc2+2048, 40: rst-rem, 44: rst-idx, 48: total-mcus
+
+  ;; Allocates the bounded output buffer with 64-byte state header initialized.
+  (def- make-out-buf ((init-cap i64) (max-out i64) (dri i64) (total-mcus i64)) -> !u8-vec
+    (let* ((cap (fx+ 64 init-cap))
+           ((o0 !u8-vec) (u8-vec-make cap 0))
+           ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o0 0 64) 4 cap) 8 (fx+ 64 max-out)))
+           ((o2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o1 28 2048) 32 2048) 36 2048)))
+      (u8-vec-set-u32 (u8-vec-set-u32 o2 40 dri) 48 total-mcus)))
+
+  ;; Ensures out has room for `need` additional bytes, growing up to max-off or setting err=1.
+  (def- ensure-cap! ((out !u8-vec) (need i64)) -> !u8-vec
+    (let ((pos (u8-vec-u32-at out 0))
+          (cap (u8-vec-u32-at out 4))
+          (max-off (u8-vec-u32-at out 8)))
+      (cond
+        ((not (fx= (u8-vec-u32-at out 24) 0)) out)
+        ((fx<= (fx+ pos need) cap) out)
+        ((fx> (fx+ pos need) max-off) (u8-vec-set-u32 out 24 1))
+        (t (let* ((dcap (fxshl cap 1))
+                  (req (fx+ pos need))
+                  (nc1 (if (fx> dcap req) dcap req))
+                  (ncap (if (fx> nc1 max-off) max-off nc1))
+                  ((nbuf !u8-vec) (u8-vec-copy (u8-vec-make ncap 0) 0 out 0 pos)))
+             (u8-vec-set-u32 nbuf 4 ncap))))))
+
+  ;; Appends one raw (unstuffed) byte to out.
+  (def- put-raw! ((out !u8-vec) (b i64)) -> !u8-vec
+    (let ((pos (u8-vec-u32-at out 0))
+          (cap (u8-vec-u32-at out 4)))
+      (if (and (fx= (u8-vec-u32-at out 24) 0) (fx< pos cap))
+        (u8-vec-set-u32 (u8-vec-set out pos b) 0 (fx+ pos 1))
+        (let (((o1 !u8-vec) (ensure-cap! out 1)))
+          (if (not (fx= (u8-vec-u32-at o1 24) 0))
+            o1
+            (let ((p1 (u8-vec-u32-at o1 0)))
+              (u8-vec-set-u32 (u8-vec-set o1 p1 b) 0 (fx+ p1 1))))))))
+
+  ;; Appends a big-endian 16-bit integer to out.
+  (def- put-be16! ((out !u8-vec) (v i64)) -> !u8-vec
+    (put-raw! (put-raw! out (fxand (fxshr v 8) 255)) (fxand v 255)))
+
+  ;; Appends a 2-byte JPEG marker FF <m> to out.
+  (def- put-marker! ((out !u8-vec) (m i64)) -> !u8-vec
+    (put-raw! (put-raw! out 255) m))
+
+  ;; Appends one entropy-coded byte, inserting 0x00 immediately after any 0xFF byte.
+  (def- put-ent-byte! ((out !u8-vec) (b i64)) -> !u8-vec
+    (let ((pos (u8-vec-u32-at out 0))
+          (cap (u8-vec-u32-at out 4)))
+      (if (and (fx= (u8-vec-u32-at out 24) 0) (fx<= (fx+ pos 2) cap))
+        (if (fx= b 255)
+          (u8-vec-set-u32 (u8-vec-set (u8-vec-set out pos 255) (fx+ pos 1) 0) 0 (fx+ pos 2))
+          (u8-vec-set-u32 (u8-vec-set out pos b) 0 (fx+ pos 1)))
+        (let (((o1 !u8-vec) (ensure-cap! out 2)))
+          (if (not (fx= (u8-vec-u32-at o1 24) 0))
+            o1
+            (let ((p1 (u8-vec-u32-at o1 0)))
+              (if (fx= b 255)
+                (u8-vec-set-u32 (u8-vec-set (u8-vec-set o1 p1 255) (fx+ p1 1) 0) 0 (fx+ p1 2))
+                (u8-vec-set-u32 (u8-vec-set o1 p1 b) 0 (fx+ p1 1)))))))))
+
+  ;; Stores (bb, bc) back into out[12..23] using 56-bit u56 store for bitbuf.
+  (def- set-bb-bc! ((out !u8-vec) (bb i64) (bc i64)) -> !u8-vec
+    (let* ((mask (if (fx= bc 0) 0 (fx- (fxshl 1 bc) 1)))
+           (bm (fxand bb mask)))
+      (u8-vec-set-u32 (u8-vec-set-u56 out 12 bm) 20 bc)))
+
+  ;; Drains all complete bytes (>= 8 bits) from (bb, bc) into out with FF 00 stuffing.
+  (def- drain-bits! ((out !u8-vec) (bb i64) (bc i64)) -> !u8-vec
+    (if (fx< bc 8)
+      (set-bb-bc! out bb bc)
+      (let* ((nbc (fx- bc 8))
+             (b (fxand (fxshr bb nbc) 255))
+             ((o1 !u8-vec) (put-ent-byte! out b)))
+        (if (not (fx= (u8-vec-u32-at o1 24) 0))
+          o1
+          (drain-bits! o1 bb nbc)))))
+
+  ;; Appends `nbits` (1..26) of `bits` MSB-first into the entropy bit writer.
+  (def- emit-bits! ((out !u8-vec) (bits i64) (nbits i64)) -> !u8-vec
+    (let* ((bb (fxor (fxshl (u8-vec-u56-at out 12) nbits) bits))
+           (bc (fx+ (u8-vec-u32-at out 20) nbits)))
+      (if (fx>= bc 8) (drain-bits! out bb bc) (set-bb-bc! out bb bc))))
+
+  ;; Flushes partial entropy bits padded with 1-bits (stuffing 0xFF -> FF 00 before RSTm or EOI).
+  (def- flush-bits! ((out !u8-vec)) -> !u8-vec
+    (let ((bc (u8-vec-u32-at out 20)))
+      (if (fx= bc 0)
+        out
+        (let* ((pad (fx- 8 bc))
+               (b (fxand (fxor (fxshl (u8-vec-u56-at out 12) pad) (fx- (fxshl 1 pad) 1)) 255))
+               ((o1 !u8-vec) (set-bb-bc! out 0 0)))
+          (put-ent-byte! o1 b)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Marker emission (SOI, APP0, DQT, SOF0, DRI, DHT, SOS, EOI)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Writes bytes from an i64-vec[i..n-1] into out.
+  (def- put-i64-bytes! ((out !u8-vec) (v i64-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) out (put-i64-bytes! (put-raw! out (i64-vec-ref v i)) v (fx+ i 1) n)))
+
+  ;; Emits APP0 JFIF 1.01 header (18 bytes).
+  (def- emit-app0! ((out !u8-vec)) -> !u8-vec
+    (let ((hdr (vec-to-i64 #(255 224 0 16 74 70 73 70 0 1 1 0 0 1 0 1 0 0) (i64-vec-make 18 0) 0 18)))
+      (put-i64-bytes! out hdr 0 18)))
+
+  ;; Emits one 8-bit precision DQT segment (table id tq, 64 zigzag entries).
+  (def- emit-dqt! ((out !u8-vec) (tq i64) (qtab i64-vec)) -> !u8-vec
+    (put-i64-bytes! (put-raw! (put-be16! (put-marker! out 219) 67) tq) qtab 0 64))
+
+  ;; Emits SOF0 (Baseline DCT) frame header for Gray8, Y420, or Y444.
+  (def- emit-sof0! ((out !u8-vec) (cfg EncCfg)) -> !u8-vec
+    (let* ((nc (enccfg-ncomp cfg))
+           ((o1 !u8-vec) (put-raw! (put-be16! (put-be16! (put-raw! (put-be16! (put-marker! out 192)
+                                                                              (fx+ 8 (fx* 3 nc)))
+                                                                   8)
+                                                         (enccfg-h cfg))
+                                              (enccfg-w cfg))
+                                   nc)))
+      (if (fx= nc 1)
+        (put-raw! (put-raw! (put-raw! o1 1) 17) 0)
+        (let* ((y-hv (if (eq (enccfg-sub cfg) 'y420) 34 17))
+               ((o2 !u8-vec) (put-raw! (put-raw! (put-raw! o1 1) y-hv) 0))
+               ((o3 !u8-vec) (put-raw! (put-raw! (put-raw! o2 2) 17) 1)))
+          (put-raw! (put-raw! (put-raw! o3 3) 17) 1)))))
+
+  ;; Emits DRI segment when restart-interval > 0.
+  (def- emit-dri! ((out !u8-vec) (dri i64)) -> !u8-vec
+    (if (fx<= dri 0) out (put-be16! (put-be16! (put-marker! out 221) 4) dri)))
+
+  ;; Emits one DHT segment for table class/id byte tc-th.
+  (def- emit-dht! ((out !u8-vec) (tc-th i64) (ht HuffTbl)) -> !u8-vec
+    (let* ((hv (hufftbl-huffval ht))
+           (nv (i64-vec-len hv))
+           ((o1 !u8-vec) (put-raw! (put-be16! (put-marker! out 196) (fx+ 19 nv)) tc-th))
+           ((o2 !u8-vec) (put-i64-bytes! o1 (hufftbl-bits ht) 1 17)))
+      (put-i64-bytes! o2 hv 0 nv)))
+
+  ;; Emits SOS scan header for Baseline 1-component or 3-component interleaved scan.
+  (def- emit-sos! ((out !u8-vec) (nc i64)) -> !u8-vec
+    (let* (((o1 !u8-vec) (put-raw! (put-be16! (put-marker! out 218) (fx+ 6 (fx* 2 nc))) nc))
+           ((o2 !u8-vec) (if (fx= nc 1)
+                           (put-raw! (put-raw! o1 1) 0)
+                           (put-raw! (put-raw! (put-raw! (put-raw! (put-raw! (put-raw! o1 1) 0) 2) 17) 3) 17))))
+      (put-raw! (put-raw! (put-raw! o2 0) 63) 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Strip preparation (chunked or contiguous img/Image, zero flattening)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns (src-u8-vec . byte-offset) for row y, clamping y >= h to bottom row h - 1.
+  (def- row-slice ((im img/Image) (y i64) (h i64) (row-b i64)) -> (pair u8-vec i64)
+    (let ((ry (if (fx< y h) y (fx- h 1))))
+      (if (not (img/image-chunked-p im))
+        (cons (img/image-bytes im) (fx* ry row-b))
+        (let* ((cr (img/image-chunk-rows im))
+               (ci (fx/ ry cr))
+               (ly (fx- ry (fx* ci cr))))
+          (cons (vec-ref (img/image-chunks im) ci) (fx* ly row-b))))))
+
+  ;; Fills 8-row Gray8 MCU strip at strip[0 .. 8*pad-w).
+  (def- prep-gray-strip! ((cfg EncCfg) (y0 i64) (r i64) (strip !u8-vec)) -> !u8-vec
+    (if (fx>= r 8)
+      strip
+      (let ((sl (row-slice (enccfg-im cfg) (fx+ y0 r) (enccfg-h cfg) (enccfg-row-b cfg)))
+            (pw (enccfg-pad-w cfg)))
+        (prep-gray-strip! cfg y0 (fx+ r 1)
+                          (fdct/copy-row-padded! strip (fx* r pw) (car sl) (cdr sl) (enccfg-w cfg) pw)))))
+
+  ;; Fills 8-row Y444 MCU strip (Y at 0, Cb at 8*pad-w, Cr at 16*pad-w).
+  (def- prep-y444-strip! ((cfg EncCfg) (y0 i64) (r i64) (strip !u8-vec)) -> !u8-vec
+    (if (fx>= r 8)
+      strip
+      (let* ((sl (row-slice (enccfg-im cfg) (fx+ y0 r) (enccfg-h cfg) (enccfg-row-b cfg)))
+             (pw (enccfg-pad-w cfg))
+             (yoff (fx* r pw))
+             (cboff (fx+ (fx* 8 pw) yoff))
+             (croff (fx+ (fx* 16 pw) yoff)))
+        (prep-y444-strip! cfg y0 (fx+ r 1)
+                          (fdct/rgb-row-to-ycc! (car sl) (cdr sl) (enccfg-w cfg) pw strip yoff cboff croff)))))
+
+  ;; Fills 16-row Y420 MCU strip: Y at 0 (16*pw), Cb_ds at 16*pw (8*cw), Cr_ds at 20*pw (8*cw), tmp at 24*pw (4*pw).
+  (def- prep-y420-strip! ((cfg EncCfg) (y0 i64) (cr i64) (strip !u8-vec)) -> !u8-vec
+    (if (fx>= cr 8)
+      strip
+      (let* ((pw (enccfg-pad-w cfg))
+             (cw (fxshr pw 1))
+             (r0 (fxshl cr 1))
+             (r1 (fx+ r0 1))
+             (sl0 (row-slice (enccfg-im cfg) (fx+ y0 r0) (enccfg-h cfg) (enccfg-row-b cfg)))
+             (sl1 (row-slice (enccfg-im cfg) (fx+ y0 r1) (enccfg-h cfg) (enccfg-row-b cfg)))
+             (cb-ds (fx+ (fx* 16 pw) (fx* cr cw)))
+             (cr-ds (fx+ (fx* 20 pw) (fx* cr cw)))
+             (t-cb0 (fx* 24 pw))
+             (t-cb1 (fx* 25 pw))
+             (t-cr0 (fx* 26 pw))
+             (t-cr1 (fx* 27 pw))
+             ((s1 !u8-vec) (fdct/rgb-row-to-ycc! (car sl0) (cdr sl0) (enccfg-w cfg) pw
+                                                 strip (fx* r0 pw) t-cb0 t-cr0))
+             ((s2 !u8-vec) (fdct/rgb-row-to-ycc! (car sl1) (cdr sl1) (enccfg-w cfg) pw
+                                                 s1 (fx* r1 pw) t-cb1 t-cr1))
+             ((s3 !u8-vec) (fdct/h2v2-downsample-row! s2 t-cb0 t-cb1 cb-ds cw)))
+        (prep-y420-strip! cfg y0 (fx+ cr 1) (fdct/h2v2-downsample-row! s3 t-cr0 t-cr1 cr-ds cw)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pass 1: Frequency histogram counting (single flat !i64-vec hst, len 1168)
+  ;; ---------------------------------------------------------------------------
+  ;; hst layout:
+  ;;   0..63: fdct ws, 64..127: quantized zz, 128: err, 129..131: dc0..dc2,
+  ;;   132: rst-rem, 133: total-mcus, 144..399: df0, 400..655: af0,
+  ;;   656..911: df1, 912..1167: af1
+
+  ;; Counts AC symbols for quantized zigzag block hst[64..127] into histogram at hst[aoff..aoff+255].
+  (def- count-ac-loop! ((hst !i64-vec) (k i64) (run i64) (cat-lut i64-vec) (aoff i64)) -> !i64-vec
+    (if (fx>= k 64)
+      (if (fx> run 0)
+        (let ((nv (fx+ (i64-vec-ref hst aoff) 1)))
+          (i64-vec-set hst aoff nv))
+        hst)
+      (let ((v (i64-vec-ref hst (fx+ 64 k))))
+        (if (fx= v 0)
+          (count-ac-loop! hst (fx+ k 1) (fx+ run 1) cat-lut aoff)
+          (let ((av (if (fx< v 0) (fx- 0 v) v)))
+            (if (fx> av 1023)
+              (i64-vec-set hst 128 2)
+              (let* ((zrl-cnt (fxshr run 4))
+                     (rem-run (fxand run 15))
+                     ((h1 !i64-vec) (if (fx> zrl-cnt 0)
+                                      (let* ((zidx (fx+ aoff 240))
+                                             (zv (fx+ (i64-vec-ref hst zidx) zrl-cnt)))
+                                        (i64-vec-set hst zidx zv))
+                                      hst))
+                     (sidx (fx+ aoff (fxor (fxshl rem-run 4) (i64-vec-ref cat-lut av))))
+                     (sv (fx+ (i64-vec-ref h1 sidx) 1)))
+                (count-ac-loop! (i64-vec-set h1 sidx sv) (fx+ k 1) 0 cat-lut aoff))))))))
+
+  ;; Runs FDCT + quantize + DC/AC histogram count on one 8x8 block at plane[base..].
+  (def- count-plane-blk! ((cfg EncCfg) (plane &u8-vec) (base i64) (stride i64) (comp i64)
+                          (qtab i64-vec) (recip i64-vec) (doff i64) (aoff i64) (hst !i64-vec)) -> !i64-vec
+    (let* (((h1 !i64-vec) (fdct/fdct-load-block! hst plane base stride))
+           ((h2 !i64-vec) (fdct/fdct-islow! h1))
+           ((h3 !i64-vec) (fdct/fdct-quantize-zz! h2 qtab recip (enccfg-zz-nat cfg)))
+           (dc-slot (fx+ 129 comp))
+           (dc (i64-vec-ref h3 64))
+           (diff (fx- dc (i64-vec-ref h3 dc-slot)))
+           (adiff (if (fx< diff 0) (fx- 0 diff) diff)))
+      (if (fx> adiff 2047)
+        (i64-vec-set h3 128 2)
+        (let* ((didx (fx+ doff (i64-vec-ref (enccfg-cat-lut cfg) adiff)))
+               (dv (fx+ (i64-vec-ref h3 didx) 1))
+               ((h4 !i64-vec) (i64-vec-set (i64-vec-set h3 dc-slot dc) didx dv)))
+          (count-ac-loop! h4 1 0 (enccfg-cat-lut cfg) aoff)))))
+
+  ;; Counts a dummy out-of-image luma block (DC diff = 0 -> cat 0, AC = EOB 0x00).
+  (def- count-dummy! ((hst !i64-vec)) -> !i64-vec
+    (let* ((dv (fx+ (i64-vec-ref hst 144) 1))
+           (av (fx+ (i64-vec-ref hst 400) 1)))
+      (i64-vec-set (i64-vec-set hst 144 dv) 400 av)))
+
+  ;; Applies DRI predictor reset after an MCU in Pass 1 (matching Pass 2 boundaries exactly).
+  (def- count-step-dri! ((dri i64) (mcu-rem i64) (hst !i64-vec)) -> !i64-vec
+    (if (or (fx<= dri 0) (fx<= mcu-rem 0))
+      hst
+      (let ((nr (fx- (i64-vec-ref hst 132) 1)))
+        (if (fx> nr 0)
+          (i64-vec-set hst 132 nr)
+          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set hst 132 dri) 129 0) 130 0) 131 0)))))
+
+  ;; Counts one MCU row for Gray8 or Y444 in Pass 1.
+  (def- count-row-1x1! ((cfg EncCfg) (strip &u8-vec) (mx i64) (mcu-idx i64) (hst !i64-vec)) -> !i64-vec
+    (if (or (fx>= mx (enccfg-mcu-cols cfg)) (not (fx= (i64-vec-ref hst 128) 0)))
+      hst
+      (let* ((pw (enccfg-pad-w cfg))
+             (x0 (fxshl mx 3))
+             ((h1 !i64-vec) (count-plane-blk! cfg strip x0 pw 0 (enccfg-q0 cfg) (enccfg-r0 cfg) 144 400 hst))
+             (mrem (fx- (fx- (i64-vec-ref h1 133) 1) mcu-idx)))
+        (if (fx= (enccfg-ncomp cfg) 1)
+          (count-row-1x1! cfg strip (fx+ mx 1) (fx+ mcu-idx 1) (count-step-dri! (enccfg-dri cfg) mrem h1))
+          (let* (((h2 !i64-vec) (count-plane-blk! cfg strip (fx+ (fx* 8 pw) x0) pw 1
+                                                  (enccfg-q1 cfg) (enccfg-r1 cfg) 656 912 h1))
+                 ((h3 !i64-vec) (count-plane-blk! cfg strip (fx+ (fx* 16 pw) x0) pw 2
+                                                  (enccfg-q1 cfg) (enccfg-r1 cfg) 656 912 h2)))
+            (count-row-1x1! cfg strip (fx+ mx 1) (fx+ mcu-idx 1) (count-step-dri! (enccfg-dri cfg) mrem h3)))))))
+
+  ;; Counts one luma sub-block in a Y420 MCU (dummy if entirely out of image).
+  (def- count-y420-luma! ((cfg EncCfg) (strip &u8-vec) (x i64) (y i64) (base i64) (hst !i64-vec)) -> !i64-vec
+    (if (or (fx>= x (enccfg-w cfg)) (fx>= y (enccfg-h cfg)))
+      (count-dummy! hst)
+      (count-plane-blk! cfg strip base (enccfg-pad-w cfg) 0 (enccfg-q0 cfg) (enccfg-r0 cfg) 144 400 hst)))
+
+  ;; Counts one MCU row for Y420 in Pass 1.
+  (def- count-row-y420! ((cfg EncCfg) (strip &u8-vec) (my i64) (mx i64) (mcu-idx i64) (hst !i64-vec)) -> !i64-vec
+    (if (or (fx>= mx (enccfg-mcu-cols cfg)) (not (fx= (i64-vec-ref hst 128) 0)))
+      hst
+      (let* ((pw (enccfg-pad-w cfg))
+             (cw (fxshr pw 1))
+             (x0 (fxshl mx 4))
+             (y0 (fxshl my 4))
+             ((h0 !i64-vec) (count-y420-luma! cfg strip x0 y0 x0 hst))
+             ((h1 !i64-vec) (count-y420-luma! cfg strip (fx+ x0 8) y0 (fx+ x0 8) h0))
+             ((h2 !i64-vec) (count-y420-luma! cfg strip x0 (fx+ y0 8) (fx+ (fx* 8 pw) x0) h1))
+             ((h3 !i64-vec) (count-y420-luma! cfg strip (fx+ x0 8) (fx+ y0 8) (fx+ (fx* 8 pw) (fx+ x0 8)) h2))
+             (cx (fxshl mx 3))
+             ((h4 !i64-vec) (count-plane-blk! cfg strip (fx+ (fx* 16 pw) cx) cw 1
+                                              (enccfg-q1 cfg) (enccfg-r1 cfg) 656 912 h3))
+             ((h5 !i64-vec) (count-plane-blk! cfg strip (fx+ (fx* 20 pw) cx) cw 2
+                                              (enccfg-q1 cfg) (enccfg-r1 cfg) 656 912 h4))
+             (mrem (fx- (fx- (i64-vec-ref h5 133) 1) mcu-idx)))
+        (count-row-y420! cfg strip my (fx+ mx 1) (fx+ mcu-idx 1) (count-step-dri! (enccfg-dri cfg) mrem h5)))))
+
+  ;; Runs Pass 1 strip-by-strip over the image to collect exact DC/AC frequency histograms.
+  (def- pass1-loop! ((cfg EncCfg) (my i64) (mcu-idx i64) (strip !u8-vec) (hst !i64-vec)) -> i64-vec
+    (if (or (fx>= my (enccfg-mcu-rows cfg)) (not (fx= (i64-vec-ref hst 128) 0)))
+      hst
+      (let* ((sub (enccfg-sub cfg))
+             ((s1 !u8-vec) (cond
+                             ((eq sub 'gray) (prep-gray-strip! cfg (fxshl my 3) 0 strip))
+                             ((eq sub 'y444) (prep-y444-strip! cfg (fxshl my 3) 0 strip))
+                             (t (prep-y420-strip! cfg (fxshl my 4) 0 strip))))
+             ((h1 !i64-vec) (if (eq sub 'y420)
+                              (count-row-y420! cfg s1 my 0 mcu-idx hst)
+                              (count-row-1x1! cfg s1 0 mcu-idx hst))))
+        (pass1-loop! cfg (fx+ my 1) (fx+ mcu-idx (enccfg-mcu-cols cfg)) s1 h1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pass 2 (and 1-pass fast): Entropy emission
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one Huffman symbol plus optional amplitude bits (0..11) in a single bit-writer update.
+  (def- emit-sym-val! ((out !u8-vec) (ht HuffTbl) (sym-v i64) (val i64) (cat i64)) -> !u8-vec
+    (let* ((hc (i64-vec-ref (hufftbl-codes ht) sym-v))
+           (hl (i64-vec-ref (hufftbl-lens ht) sym-v)))
+      (if (fx= cat 0)
+        (emit-bits! out hc hl)
+        (let ((amp (if (fx< val 0) (fx+ val (fx- (fxshl 1 cat) 1)) val)))
+          (emit-bits! out (fxor (fxshl hc cat) amp) (fx+ hl cat))))))
+
+  ;; Emits `n` ZRL (0xF0) symbols.
+  (def- emit-zrls! ((out !u8-vec) (ac-ht HuffTbl) (n i64)) -> !u8-vec
+    (if (or (fx<= n 0) (not (fx= (u8-vec-u32-at out 24) 0)))
+      out
+      (emit-zrls! (emit-sym-val! out ac-ht 240 0 0) ac-ht (fx- n 1))))
+
+  ;; Emits AC coefficients for quantized zigzag block ws[64..127].
+  (def- emit-ac-loop! ((ws &i64-vec) (k i64) (run i64) (cat-lut i64-vec) (ac-ht HuffTbl) (out !u8-vec)) -> !u8-vec
+    (cond
+      ((not (fx= (u8-vec-u32-at out 24) 0)) out)
+      ((fx>= k 64)
+       (if (fx> run 0) (emit-sym-val! out ac-ht 0 0 0) out))
+      (t (let ((v (i64-vec-ref ws (fx+ 64 k))))
+           (if (fx= v 0)
+             (emit-ac-loop! ws (fx+ k 1) (fx+ run 1) cat-lut ac-ht out)
+             (let ((av (if (fx< v 0) (fx- 0 v) v)))
+               (if (fx> av 1023)
+                 (u8-vec-set-u32 out 24 2)
+                 (let* ((zrl-cnt (fxshr run 4))
+                        (rem-run (fxand run 15))
+                        ((o1 !u8-vec) (if (fx> zrl-cnt 0) (emit-zrls! out ac-ht zrl-cnt) out))
+                        (cat (i64-vec-ref cat-lut av))
+                        (sym-v (fxor (fxshl rem-run 4) cat)))
+                   (emit-ac-loop! ws (fx+ k 1) 0 cat-lut ac-ht (emit-sym-val! o1 ac-ht sym-v v cat))))))))))
+
+  ;; Fast register-carried drain writing bytes directly into out[pos..], then resuming emit-ac-fast!.
+  (def- emit-bits-fast! ((ws &i64-vec) (k i64) (run i64) (cat-lut i64-vec)
+                         (ac-c i64-vec) (ac-l i64-vec) (out !u8-vec) (pos i64) (bb i64) (bc i64)) -> !u8-vec
+    (if (fx>= bc 8)
+      (let* ((nbc (fx- bc 8))
+             (b (fxand (fxshr bb nbc) 255)))
+        (if (fx= b 255)
+          (emit-bits-fast! ws k run cat-lut ac-c ac-l
+                           (u8-vec-set (u8-vec-set out pos 255) (fx+ pos 1) 0) (fx+ pos 2) bb nbc)
+          (emit-bits-fast! ws k run cat-lut ac-c ac-l
+                           (u8-vec-set out pos b) (fx+ pos 1) bb nbc)))
+      (emit-ac-fast! ws k run cat-lut ac-c ac-l out pos bb bc)))
+
+  ;; Fast register-carried ZRL (0xF0) emission for n >= 1 before resuming emit-ac-fast! with pending symbol.
+  (def- emit-zrls-fast! ((ws &i64-vec) (k i64) (cat-lut i64-vec) (ac-c i64-vec) (ac-l i64-vec)
+                         (n i64) (sym-v i64) (v i64) (cat i64)
+                         (out !u8-vec) (pos i64) (bb i64) (bc i64)) -> !u8-vec
+    (cond
+      ((fx>= bc 8)
+       (let* ((nbc (fx- bc 8))
+              (b (fxand (fxshr bb nbc) 255)))
+         (if (fx= b 255)
+           (emit-zrls-fast! ws k cat-lut ac-c ac-l n sym-v v cat
+                            (u8-vec-set (u8-vec-set out pos 255) (fx+ pos 1) 0) (fx+ pos 2) bb nbc)
+           (emit-zrls-fast! ws k cat-lut ac-c ac-l n sym-v v cat
+                            (u8-vec-set out pos b) (fx+ pos 1) bb nbc))))
+      ((fx> n 0)
+       (let ((hc (i64-vec-ref ac-c 240))
+             (hl (i64-vec-ref ac-l 240)))
+         (emit-zrls-fast! ws k cat-lut ac-c ac-l (fx- n 1) sym-v v cat
+                          out pos (fxor (fxshl bb hl) hc) (fx+ bc hl))))
+      (t
+       (let* ((hc (i64-vec-ref ac-c sym-v))
+              (hl (i64-vec-ref ac-l sym-v))
+              (amp (if (fx< v 0) (fx+ v (fx- (fxshl 1 cat) 1)) v))
+              (tot (fx+ hl cat))
+              (nbb (fxor (fxshl bb tot) (fxor (fxshl hc cat) amp))))
+         (emit-bits-fast! ws k 0 cat-lut ac-c ac-l out pos nbb (fx+ bc tot))))))
+
+  ;; Finalizes register-carried (pos, bb, bc) back into out header after emitting EOB if needed.
+  (def- finish-ac-fast! ((out !u8-vec) (pos i64) (bb i64) (bc i64)) -> !u8-vec
+    (if (fx>= bc 8)
+      (let* ((nbc (fx- bc 8))
+             (b (fxand (fxshr bb nbc) 255)))
+        (if (fx= b 255)
+          (finish-ac-fast! (u8-vec-set (u8-vec-set out pos 255) (fx+ pos 1) 0) (fx+ pos 2) bb nbc)
+          (finish-ac-fast! (u8-vec-set out pos b) (fx+ pos 1) bb nbc)))
+      (set-bb-bc! (u8-vec-set-u32 out 0 pos) bb bc)))
+
+  ;; Register-carried AC encoder loop (requires >= 512 bytes headroom in out; zero per-symbol header traffic).
+  (def- emit-ac-fast! ((ws &i64-vec) (k i64) (run i64) (cat-lut i64-vec)
+                       (ac-c i64-vec) (ac-l i64-vec) (out !u8-vec) (pos i64) (bb i64) (bc i64)) -> !u8-vec
+    (if (fx>= k 64)
+      (if (fx> run 0)
+        (let ((hc (i64-vec-ref ac-c 0))
+              (hl (i64-vec-ref ac-l 0)))
+          (finish-ac-fast! out pos (fxor (fxshl bb hl) hc) (fx+ bc hl)))
+        (finish-ac-fast! out pos bb bc))
+      (let ((v (i64-vec-ref ws (fx+ 64 k))))
+        (if (fx= v 0)
+          (emit-ac-fast! ws (fx+ k 1) (fx+ run 1) cat-lut ac-c ac-l out pos bb bc)
+          (let ((av (if (fx< v 0) (fx- 0 v) v)))
+            (if (fx> av 1023)
+              (u8-vec-set-u32 out 24 2)
+              (let* ((zrl-cnt (fxshr run 4))
+                     (rem-run (fxand run 15))
+                     (cat (i64-vec-ref cat-lut av))
+                     (sym-v (fxor (fxshl rem-run 4) cat)))
+                (if (fx> zrl-cnt 0)
+                  (emit-zrls-fast! ws (fx+ k 1) cat-lut ac-c ac-l zrl-cnt sym-v v cat out pos bb bc)
+                  (let* ((hc (i64-vec-ref ac-c sym-v))
+                         (hl (i64-vec-ref ac-l sym-v))
+                         (amp (if (fx< v 0) (fx+ v (fx- (fxshl 1 cat) 1)) v))
+                         (tot (fx+ hl cat))
+                         (nbb (fxor (fxshl bb tot) (fxor (fxshl hc cat) amp))))
+                    (emit-bits-fast! ws (fx+ k 1) 0 cat-lut ac-c ac-l out pos nbb (fx+ bc tot)))))))))))
+
+  ;; Emits DC + AC entropy bits for quantized block ws[64..127] and updates DC predictor in out header.
+  (def- emit-block! ((ws &i64-vec) (comp i64) (cat-lut i64-vec) (dc-ht HuffTbl) (ac-ht HuffTbl)
+                     (out !u8-vec)) -> !u8-vec
+    (let* ((dc-off (fx+ 28 (fxshl comp 2)))
+           (dc (i64-vec-ref ws 64))
+           (prev-dc (fx- (u8-vec-u32-at out dc-off) 2048))
+           (diff (fx- dc prev-dc))
+           (adiff (if (fx< diff 0) (fx- 0 diff) diff)))
+      (if (fx> adiff 2047)
+        (u8-vec-set-u32 out 24 2)
+        (let* ((dcat (i64-vec-ref cat-lut adiff))
+               ((o1 !u8-vec) (u8-vec-set-u32 out dc-off (fx+ dc 2048)))
+               (pos (u8-vec-u32-at o1 0))
+               (cap (u8-vec-u32-at o1 4)))
+          (if (fx<= (fx+ pos 512) cap)
+            (let* ((hc (i64-vec-ref (hufftbl-codes dc-ht) dcat))
+                   (hl (i64-vec-ref (hufftbl-lens dc-ht) dcat))
+                   (bb0 (u8-vec-u56-at o1 12))
+                   (bc0 (u8-vec-u32-at o1 20))
+                   (amp (if (fx< diff 0) (fx+ diff (fx- (fxshl 1 dcat) 1)) diff))
+                   (tot (fx+ hl dcat))
+                   (nbb (if (fx= dcat 0)
+                          (fxor (fxshl bb0 hl) hc)
+                          (fxor (fxshl bb0 tot) (fxor (fxshl hc dcat) amp)))))
+              (emit-bits-fast! ws 1 0 cat-lut (hufftbl-codes ac-ht) (hufftbl-lens ac-ht) o1 pos nbb (fx+ bc0 tot)))
+            (let (((o2 !u8-vec) (if (fx<= (fx+ pos 512) (u8-vec-u32-at o1 8)) (ensure-cap! o1 512) o1)))
+              (if (and (fx= (u8-vec-u32-at o2 24) 0) (fx<= (fx+ (u8-vec-u32-at o2 0) 512) (u8-vec-u32-at o2 4)))
+                (let* ((p2 (u8-vec-u32-at o2 0))
+                       (hc (i64-vec-ref (hufftbl-codes dc-ht) dcat))
+                       (hl (i64-vec-ref (hufftbl-lens dc-ht) dcat))
+                       (bb0 (u8-vec-u56-at o2 12))
+                       (bc0 (u8-vec-u32-at o2 20))
+                       (amp (if (fx< diff 0) (fx+ diff (fx- (fxshl 1 dcat) 1)) diff))
+                       (tot (fx+ hl dcat))
+                       (nbb (if (fx= dcat 0)
+                              (fxor (fxshl bb0 hl) hc)
+                              (fxor (fxshl bb0 tot) (fxor (fxshl hc dcat) amp)))))
+                  (emit-bits-fast! ws 1 0 cat-lut (hufftbl-codes ac-ht) (hufftbl-lens ac-ht) o2 p2 nbb (fx+ bc0 tot)))
+                (emit-ac-loop! ws 1 0 cat-lut ac-ht (emit-sym-val! o2 dc-ht dcat diff dcat)))))))))
+
+  ;; Emits a dummy out-of-image luma block (DC diff = 0 -> cat 0, AC = EOB 0x00).
+  (def- emit-dummy! ((dc-ht HuffTbl) (ac-ht HuffTbl) (out !u8-vec)) -> !u8-vec
+    (emit-sym-val! (emit-sym-val! out dc-ht 0 0 0) ac-ht 0 0 0))
+
+  ;; Emits unstuffed FF D0..D7 restart marker strictly between MCU intervals (never after the final MCU).
+  (def- emit-step-dri! ((dri i64) (mcu-rem i64) (out !u8-vec)) -> !u8-vec
+    (if (or (fx<= dri 0) (fx<= mcu-rem 0) (not (fx= (u8-vec-u32-at out 24) 0)))
+      out
+      (let ((nr (fx- (u8-vec-u32-at out 40) 1)))
+        (if (fx> nr 0)
+          (u8-vec-set-u32 out 40 nr)
+          (let* (((o1 !u8-vec) (flush-bits! out))
+                 (m (u8-vec-u32-at o1 44))
+                 ((o2 !u8-vec) (put-marker! o1 (fx+ 208 m)))
+                 ((o3 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 o2 40 dri) 44 (fxand (fx+ m 1) 7))))
+            (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o3 28 2048) 32 2048) 36 2048))))))
+
+  ;; Runs FDCT + quantize on ws and returns updated ws for reuse across the MCU row.
+  (def- fdct-quant-blk! ((cfg EncCfg) (plane &u8-vec) (base i64) (stride i64)
+                        (qtab i64-vec) (recip i64-vec) (ws !i64-vec)) -> !i64-vec
+    (fdct/fdct-quantize-zz! (fdct/fdct-islow! (fdct/fdct-load-block! ws plane base stride))
+                            qtab recip (enccfg-zz-nat cfg)))
+
+  ;; Emits one MCU row for Gray8 or Y444 reusing ws across all columns.
+  (def- emit-row-1x1! ((cfg EncCfg) (strip &u8-vec) (mx i64) (mcu-idx i64)
+                       (dc0 HuffTbl) (ac0 HuffTbl) (dc1 HuffTbl) (ac1 HuffTbl)
+                       (ws !i64-vec) (out !u8-vec)) -> !u8-vec
+    (if (or (fx>= mx (enccfg-mcu-cols cfg)) (not (fx= (u8-vec-u32-at out 24) 0)))
+      out
+      (let* ((pw (enccfg-pad-w cfg))
+             (x0 (fxshl mx 3))
+             ((w1 !i64-vec) (fdct-quant-blk! cfg strip x0 pw (enccfg-q0 cfg) (enccfg-r0 cfg) ws))
+             ((o1 !u8-vec) (emit-block! w1 0 (enccfg-cat-lut cfg) dc0 ac0 out))
+             (mrem (fx- (fx- (u8-vec-u32-at o1 48) 1) mcu-idx)))
+        (if (fx= (enccfg-ncomp cfg) 1)
+          (emit-row-1x1! cfg strip (fx+ mx 1) (fx+ mcu-idx 1) dc0 ac0 dc1 ac1 w1
+                         (emit-step-dri! (enccfg-dri cfg) mrem o1))
+          (let* (((w2 !i64-vec) (fdct-quant-blk! cfg strip (fx+ (fx* 8 pw) x0) pw (enccfg-q1 cfg) (enccfg-r1 cfg) w1))
+                 ((o2 !u8-vec) (emit-block! w2 1 (enccfg-cat-lut cfg) dc1 ac1 o1))
+                 ((w3 !i64-vec) (fdct-quant-blk! cfg strip (fx+ (fx* 16 pw) x0) pw (enccfg-q1 cfg) (enccfg-r1 cfg) w2))
+                 ((o3 !u8-vec) (emit-block! w3 2 (enccfg-cat-lut cfg) dc1 ac1 o2)))
+            (emit-row-1x1! cfg strip (fx+ mx 1) (fx+ mcu-idx 1) dc0 ac0 dc1 ac1 w3
+                           (emit-step-dri! (enccfg-dri cfg) mrem o3)))))))
+
+  ;; Emits one MCU row for Y420 reusing ws across all columns (dummy blocks for out-of-image luma).
+  (def- emit-row-y420! ((cfg EncCfg) (strip &u8-vec) (my i64) (mx i64) (mcu-idx i64)
+                        (dc0 HuffTbl) (ac0 HuffTbl) (dc1 HuffTbl) (ac1 HuffTbl)
+                        (ws !i64-vec) (out !u8-vec)) -> !u8-vec
+    (if (or (fx>= mx (enccfg-mcu-cols cfg)) (not (fx= (u8-vec-u32-at out 24) 0)))
+      out
+      (let* ((pw (enccfg-pad-w cfg))
+             (cw (fxshr pw 1))
+             (w (enccfg-w cfg))
+             (h (enccfg-h cfg))
+             (x0 (fxshl mx 4))
+             (y0 (fxshl my 4))
+             (cat (enccfg-cat-lut cfg))
+             ((w0 !i64-vec) (fdct-quant-blk! cfg strip x0 pw (enccfg-q0 cfg) (enccfg-r0 cfg) ws))
+             ((o0 !u8-vec) (emit-block! w0 0 cat dc0 ac0 out))
+             (in1 (fx< (fx+ x0 8) w))
+             ((w1 !i64-vec) (if in1 (fdct-quant-blk! cfg strip (fx+ x0 8) pw (enccfg-q0 cfg) (enccfg-r0 cfg) w0) w0))
+             ((o1 !u8-vec) (if in1 (emit-block! w1 0 cat dc0 ac0 o0) (emit-dummy! dc0 ac0 o0)))
+             (in2 (fx< (fx+ y0 8) h))
+             ((w2 !i64-vec) (if in2
+                              (fdct-quant-blk! cfg strip (fx+ (fx* 8 pw) x0) pw (enccfg-q0 cfg) (enccfg-r0 cfg) w1)
+                              w1))
+             ((o2 !u8-vec) (if in2 (emit-block! w2 0 cat dc0 ac0 o1) (emit-dummy! dc0 ac0 o1)))
+             (in3 (and in1 in2))
+             ((w3 !i64-vec) (if in3
+                              (fdct-quant-blk! cfg strip (fx+ (fx* 8 pw) (fx+ x0 8)) pw
+                                               (enccfg-q0 cfg) (enccfg-r0 cfg) w2)
+                              w2))
+             ((o3 !u8-vec) (if in3 (emit-block! w3 0 cat dc0 ac0 o2) (emit-dummy! dc0 ac0 o2)))
+             (cx (fxshl mx 3))
+             ((w4 !i64-vec) (fdct-quant-blk! cfg strip (fx+ (fx* 16 pw) cx) cw (enccfg-q1 cfg) (enccfg-r1 cfg) w3))
+             ((o4 !u8-vec) (emit-block! w4 1 cat dc1 ac1 o3))
+             ((w5 !i64-vec) (fdct-quant-blk! cfg strip (fx+ (fx* 20 pw) cx) cw (enccfg-q1 cfg) (enccfg-r1 cfg) w4))
+             ((o5 !u8-vec) (emit-block! w5 2 cat dc1 ac1 o4))
+             (mrem (fx- (fx- (u8-vec-u32-at o5 48) 1) mcu-idx)))
+        (emit-row-y420! cfg strip my (fx+ mx 1) (fx+ mcu-idx 1) dc0 ac0 dc1 ac1 w5
+                        (emit-step-dri! (enccfg-dri cfg) mrem o5)))))
+
+  ;; Runs Pass 2 (or 1-pass) strip-by-strip entropy emission over all MCU rows.
+  (def- pass2-loop! ((cfg EncCfg) (my i64) (mcu-idx i64)
+                     (dc0 HuffTbl) (ac0 HuffTbl) (dc1 HuffTbl) (ac1 HuffTbl)
+                     (strip !u8-vec) (out !u8-vec)) -> !u8-vec
+    (if (or (fx>= my (enccfg-mcu-rows cfg)) (not (fx= (u8-vec-u32-at out 24) 0)))
+      out
+      (let* ((sub (enccfg-sub cfg))
+             ((s1 !u8-vec) (cond
+                             ((eq sub 'gray) (prep-gray-strip! cfg (fxshl my 3) 0 strip))
+                             ((eq sub 'y444) (prep-y444-strip! cfg (fxshl my 3) 0 strip))
+                             (t (prep-y420-strip! cfg (fxshl my 4) 0 strip))))
+             ((o1 !u8-vec) (if (eq sub 'y420)
+                             (emit-row-y420! cfg s1 my 0 mcu-idx dc0 ac0 dc1 ac1 (i64-vec-make 128 0) out)
+                             (emit-row-1x1! cfg s1 0 mcu-idx dc0 ac0 dc1 ac1 (i64-vec-make 128 0) out))))
+        (pass2-loop! cfg (fx+ my 1) (fx+ mcu-idx (enccfg-mcu-cols cfg)) dc0 ac0 dc1 ac1 s1 o1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Input validation and top-level orchestration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verifies row-aligned chunked Image backing lengths match height and row-bytes.
+  (def- check-chunks ((chunks (vec u8-vec)) (i i64) (n i64) (rem i64) (crows i64) (row-b i64)) -> bool
+    (cond
+      ((fx= i n) (fx= rem 0))
+      ((fx<= rem 0) nil)
+      (t (let ((nr (if (fx< rem crows) rem crows)))
+           (if (fx= (u8-vec-len (vec-ref chunks i)) (fx* nr row-b))
+             (check-chunks chunks (fx+ i 1) n (fx- rem nr) crows row-b)
+             nil)))))
+
+  ;; Validates img/Image storage backing (contiguous or chunked).
+  (def- backing-ok? ((im img/Image) (h i64) (row-b i64)) -> bool
+    (if (img/image-chunked-p im)
+      (let ((cr (img/image-chunk-rows im))
+            (chs (img/image-chunks im)))
+        (and (fx> cr 0) (fx> (vec-len chs) 0) (check-chunks chs 0 (vec-len chs) h cr row-b)))
+      (fx= (u8-vec-len (img/image-bytes im)) (fx* h row-b))))
+
+  ;; Allocates the single-MCU-row strip scratch buffer for subsampling mode sub.
+  (def- make-strip-buf ((sub sym) (pw i64)) -> !u8-vec
+    (cond
+      ((eq sub 'gray) (u8-vec-make (fx* 8 pw) 0))
+      ((eq sub 'y444) (u8-vec-make (fx* 24 pw) 0))
+      (t (u8-vec-make (fx* 28 pw) 0))))
+
+  ;; Resolves Huffman tables (standard Annex K or 2-pass Annex K.2 optimized) for cfg.
+  (def- resolve-huff-tables ((cfg EncCfg) (opt bool)) -> (res/Result HuffSet str)
+    (if (not opt)
+      (match (std-dc-luma)
+        ((res/Err e) (res/Err e))
+        ((res/Ok dc0)
+         (match (std-ac-luma)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ac0)
+            (if (fx= (enccfg-ncomp cfg) 1)
+              (res/Ok (make-huffset dc0 ac0 dc0 ac0))
+              (match (std-dc-chroma)
+                ((res/Err e) (res/Err e))
+                ((res/Ok dc1)
+                 (match (std-ac-chroma)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok ac1) (res/Ok (make-huffset dc0 ac0 dc1 ac1)))))))))))
+      (let* ((tot (fx* (enccfg-mcu-cols cfg) (enccfg-mcu-rows cfg)))
+             ((h0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 1168 0) 132 (enccfg-dri cfg)) 133 tot))
+             (hst (pass1-loop! cfg 0 0 (make-strip-buf (enccfg-sub cfg) (enccfg-pad-w cfg)) h0)))
+        (if (fx= (i64-vec-ref hst 128) 2)
+          (res/Err "jpeg: internal coefficient range invariant violated")
+          (match (build-opt-huff hst 144 nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok dc0)
+             (match (build-opt-huff hst 400 t)
+               ((res/Err e) (res/Err e))
+               ((res/Ok ac0)
+                (if (fx= (enccfg-ncomp cfg) 1)
+                  (res/Ok (make-huffset dc0 ac0 dc0 ac0))
+                  (match (build-opt-huff hst 656 nil)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok dc1)
+                     (match (build-opt-huff hst 912 t)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok ac1) (res/Ok (make-huffset dc0 ac0 dc1 ac1)))))))))))))))
+
+  ;; Emits full JFIF Baseline DCT bitstream using validated cfg and Huffman tables.
+  (def- emit-jpeg ((cfg EncCfg) (dc0 HuffTbl) (ac0 HuffTbl) (dc1 HuffTbl) (ac1 HuffTbl)) -> (res/Result str str)
+    (let* ((max-out (enccfg-max-out cfg))
+           (est (fxshr (fx* (enccfg-h cfg) (enccfg-row-b cfg)) 2))
+           (cap1 (if (fx< est 4096) 4096 est))
+           (init-cap (if (fx> cap1 max-out) max-out cap1))
+           (tot (fx* (enccfg-mcu-cols cfg) (enccfg-mcu-rows cfg)))
+           ((o0 !u8-vec) (put-marker! (make-out-buf init-cap max-out (enccfg-dri cfg) tot) 216))
+           ((o1 !u8-vec) (emit-dqt! (emit-app0! o0) 0 (enccfg-q0 cfg)))
+           ((o2 !u8-vec) (if (fx= (enccfg-ncomp cfg) 3) (emit-dqt! o1 1 (enccfg-q1 cfg)) o1))
+           ((o3 !u8-vec) (emit-dri! (emit-sof0! o2 cfg) (enccfg-dri cfg)))
+           ((o4 !u8-vec) (emit-dht! (emit-dht! o3 0 dc0) 16 ac0))
+           ((o5 !u8-vec) (if (fx= (enccfg-ncomp cfg) 3) (emit-dht! (emit-dht! o4 1 dc1) 17 ac1) o4))
+           ((o6 !u8-vec) (emit-sos! o5 (enccfg-ncomp cfg)))
+           ((o7 !u8-vec) (pass2-loop! cfg 0 0 dc0 ac0 dc1 ac1
+                                      (make-strip-buf (enccfg-sub cfg) (enccfg-pad-w cfg)) o6))
+           ((o8 !u8-vec) (put-marker! (flush-bits! o7) 217))
+           (err (u8-vec-u32-at o8 24))
+           (nbytes (fx- (u8-vec-u32-at o8 0) 64)))
+      (cond
+        ((fx= err 1) (res/Err "jpeg: encoded output exceeds max-output-bytes"))
+        ((fx= err 2) (res/Err "jpeg: internal coefficient range invariant violated"))
+        (t (res/Ok (bytes-from-tvec o8 64 nbytes))))))
+
+  ;; Builds validated EncCfg from image and options, returning exact spec diagnostics on any rejection.
+  (def- validate-cfg ((im img/Image) (opts JpegEncOpts)) -> (res/Result EncCfg str)
+    (let ((q (jpegencopts-quality opts))
+          (sub-in (jpegencopts-subsampling opts))
+          (dri (jpegencopts-restart-interval opts))
+          (max-out (jpegencopts-max-output-bytes opts))
+          (w (img/image-width im))
+          (h (img/image-height im))
+          (ch (img/image-channels im))
+          (depth (img/image-depth im))
+          (cs (img/image-colorspace im)))
+      (cond
+        ((or (fx< q 1) (fx> q 100)) (res/Err "jpeg: quality out of range (1..100)"))
+        ((not (or (eq sub-in 'auto) (eq sub-in 'y420) (eq sub-in 'y444) (eq sub-in 'gray)))
+         (res/Err "jpeg: unknown subsampling mode"))
+        ((or (fx< dri 0) (fx> dri 65535)) (res/Err "jpeg: restart interval out of range (0..65535)"))
+        ((or (fx< max-out 1024) (fx> max-out 67108864))
+         (res/Err "jpeg: max-output-bytes out of range (1024..67108864)"))
+        ((not (eg/jpeg-enc-opts-ok q dri max-out)) (res/Err "jpeg: encoder options out of range"))
+        ((not (fx= depth 8)) (res/Err "jpeg: only 8-bit samples supported"))
+        ((and (fx= ch 4) (eq cs 'rgba)) (res/Err "jpeg: alpha channel unsupported in JPEG; convert to RGB8 first"))
+        ((not (or (and (fx= ch 1) (eq cs 'gray)) (and (fx= ch 3) (eq cs 'rgb))))
+         (res/Err "jpeg: unsupported colorspace or channel count"))
+        ((not (eg/jpeg-enc-dims-ok w h)) (res/Err "jpeg: image dimensions out of range"))
+        ((not (backing-ok? im h (fx* w ch))) (res/Err "jpeg: image buffer length does not match dimensions"))
+        (t (let ((sub (if (eq sub-in 'auto) (if (fx= ch 1) 'gray 'y420) sub-in)))
+             (if (or (and (fx= ch 1) (not (eq sub 'gray)))
+                     (and (fx= ch 3) (eq sub 'gray)))
+               (res/Err "jpeg: subsampling incompatible with image channels")
+               (let* ((mw (if (eq sub 'y420) 16 8))
+                      (mh (if (eq sub 'y420) 16 8))
+                      (mcols (fx/ (fx+ w (fx- mw 1)) mw))
+                      (mrows (fx/ (fx+ h (fx- mh 1)) mh))
+                      (zz (fdct/zz-to-nat-vec))
+                      (q0 (build-dqt-loop (std-luma-nat) zz q (i64-vec-make 64 0) 0))
+                      (r0 (fdct/build-q-recip q0))
+                      (q1 (if (fx= ch 3) (build-dqt-loop (std-chroma-nat) zz q (i64-vec-make 64 0) 0) q0))
+                      (r1 (if (fx= ch 3) (fdct/build-q-recip q1) r0)))
+                 (res/Ok (make-enccfg im w h ch sub (fx* w ch) mw mh mcols mrows (fx* mcols mw)
+                                      dri max-out zz (build-cat-lut-loop (i64-vec-make 2048 0) 0)
+                                      q0 r0 q1 r1)))))))))
+
+  ;; Encodes an 8-bit Gray8 or RGB8 Image into a Baseline DCT JPEG bitstream with explicit JpegEncOpts.
+  (def jpeg-encode-opts ((im img/Image) (opts JpegEncOpts)) -> (res/Result str str)
+    (match (validate-cfg im opts)
+      ((res/Err e) (res/Err e))
+      ((res/Ok cfg)
+       (match (resolve-huff-tables cfg (jpegencopts-optimize-huffman opts))
+         ((res/Err e) (res/Err e))
+         ((res/Ok hts)
+          (emit-jpeg cfg (huffset-dc0 hts) (huffset-ac0 hts) (huffset-dc1 hts) (huffset-ac1 hts)))))))
+
+  ;; Encodes an 8-bit Gray8 or RGB8 Image using quality (1..100), 'auto subsampling, and 2-pass Huffman optimization.
+  (def jpeg-encode ((im img/Image) (quality i64)) -> (res/Result str str)
+    (jpeg-encode-opts im (jpegencopts-with-quality (jpeg-enc-default-opts) quality)))
+
+  ;; Encodes an 8-bit Gray8 or RGB8 Image using quality (1..100), 'auto subsampling, and 1-pass Annex K Huffman tables.
+  (def jpeg-encode-fast ((im img/Image) (quality i64)) -> (res/Result str str)
+    (jpeg-encode-opts im (jpegencopts-with-optimize-huffman
+                           (jpegencopts-with-quality (jpeg-enc-default-opts) quality) nil))))
