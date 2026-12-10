@@ -52,6 +52,11 @@
   (list "OsNetAccessExtracted" "OsNetAccessSafety" "OsNetAccessObligations" "AlienOsNetCert" "OsNetAccessBridge"
         "OsNetTcpExtracted" "OsNetTcpSafety"))
 
+;; The Whole-OS composed access Lean modules audited by `make verify-os-whole-access`
+;; (tests/run_os_whole_access_test.aln, docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 2.3).
+(def- whole-os-lean-modules () -> (list str)
+  (list "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsWholeSystemObligations" "AlienOsWholeSystemCert"))
+
 ;; AlienOS Capstone compositional bridge Lean 4 module audited separately by `make verify-os-capstone`
 ;; (tests/run_os_capstone_verify_test.aln, docs/ALIEN-OS-CAPSTONE-DESIGN.md Section 5.2).
 (def- capstone-lean-modules () -> (list str)
@@ -723,7 +728,7 @@
          (lines (s/split-lines (at res 1))))
     (if (not (fx= (at res 0) 0))
       (progn (print-err "[FAIL] cannot enumerate bench/verify/os/*.lean") nil)
-      (all-paths-covered-p lines (append (os-lean-modules) (alienfs-lean-modules) (alienboot-lean-modules) (alienhal-lean-modules) (desktop-lean-modules) (aliennet-lean-modules) (capstone-lean-modules))))))
+      (all-paths-covered-p lines (append (os-lean-modules) (alienfs-lean-modules) (alienboot-lean-modules) (alienhal-lean-modules) (desktop-lean-modules) (aliennet-lean-modules) (capstone-lean-modules) (whole-os-lean-modules))))))
 
 ;; Check that each non-blank discovered path corresponds to a registered module name.
 (def- all-paths-covered-p ((lines (list str)) (mods (list str))) -> bool !io
