@@ -753,7 +753,7 @@
                   "Path B net-ifc-on-resume fails closed ERR_NOSYS in v2" ok))
          ;; Path A automatic fault recovery: default interlock=nil fails closed; with mock interlock=t,
          ;; one-shot CAS DOWN(fault) -> STARTING(fault) rejects second claimant with ERR_STATE.
-         (i-pa (ifc/net-ifc-with-interlock-present (ifc/net-ifc-lifecycle-new 1 1 t) t))
+         (i-pa (ifc/net-ifc-test-with-interlock-present (ifc/net-ifc-lifecycle-new 1 1 t) t))
          (f-pa (ifc/net-ifc-on-fault st0 i-pa tt0))
          (dn-pa (ifc/net-ifc-complete-fence (ifc/ifcfsmresult-broker f-pa) (ifc/ifcfsmresult-ifc f-pa)
                                             (ifc/ifcfsmresult-tuple-tbl f-pa)
@@ -1475,7 +1475,7 @@
          (pol-v6 (prof/make-netpolicy 3 1 10 (prof/netpolicy-aosp1-digest t1p) (prof/os-net-zero-digest32)
                                       (list (prof/make-netdomainspec 9 nil t)) (list ifc-spec) nil nil nil nil))
          (st0 (res/ok-val (cs/net-broker-boot 1 1000 pol-v6 nil nil (cs/net-boot-prereqs-ok))))
-         (i0 (ifc/net-ifc-with-interlock-present (ifc/net-ifc-lifecycle-new 1 1 t) t))
+         (i0 (ifc/net-ifc-test-with-interlock-present (ifc/net-ifc-lifecycle-new 1 1 t) t))
          (tt0 (ifc/net-tuple-table-new 1))
          (f1 (ifc/net-ifc-on-fault st0 i0 tt0))
          (dn1 (ifc/net-ifc-complete-fence (ifc/ifcfsmresult-broker f1) (ifc/ifcfsmresult-ifc f1)

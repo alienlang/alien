@@ -30,6 +30,7 @@
 (import os_net_hal_link :as hlink)
 (import os_net_tcp :as tcp)
 (import os_net_timed :as tmd)
+(import os_time_auth :as ota)
 
 ;; Assert condition with message and thread boolean accumulator.
 (def- chk ((condp bool) (msg str) (ok bool)) -> bool !io
@@ -90,7 +91,8 @@
                        (not (hlink/hallinkstate-link-up l-none))
                        (not (hlink/hallinkstate-qualified l-bad)))
                   "unqualified LinkQual stays permanently DOWN" ok))
-         ;; Qualified link + valid HalReg -> TX post zero-pads to >= 60 B, syncs DMA-TO-DEVICE, releases reserve.
+         ;; Qualified link + valid HalReg -> TX post executes on-ring-post INSIDE active hal-reserve,
+         ;; zero-pads to >= 60 B, syncs DMA-TO-DEVICE, decrements tx-credits, and releases reserve (M1).
          (bt (boot-t2-hal))
          (br (car bt))
          (reg (cdr bt))
@@ -98,16 +100,25 @@
          (ifc0 (ifc/net-ifc-lifecycle-new 1 1 t))
          (tbl0 (ifc/net-tuple-table-new 1))
          (raw (res/ok-val (l2/l2l3-udp-build-eth-frame-unpadded pmac mac sip dip 49152 9000 1 "hi" 1500)))
+         ;; on-ring-post verifies hal-reserve is actively held (reservations non-empty) during ring write!
          (p1 (hlink/hal-link-tx-post l-ok reg br ifc0 tbl0 raw
-                                     (lambda ((rg hc/HalReg) (gid i64) (eg i64)) t)))
+                                     (lambda ((rg hc/HalReg) (gid i64) (eg i64)) t)
+                                     (lambda ((rg hc/HalReg) (pkt str))
+                                       (and (not (null (hc/halgroup-reservations (hc/hal-group rg 1))))
+                                            (fx>= (len pkt) (l2/ETH-MIN-TX-LEN))))))
+         (l-after-tx (hlink/hallinkstepout-link p1))
+         (l-refund (hlink/hal-link-tx-complete l-after-tx))
          (ok (chk (and (hlink/hallinkstepout-ok p1)
                        (fx>= (len (hlink/hallinkstepout-frame p1)) (l2/ETH-MIN-TX-LEN))
-                       (fx= (hlink/hallinkstate-dma-sync-dev (hlink/hallinkstepout-link p1)) 1)
+                       (fx= (hlink/hallinkstate-dma-sync-dev l-after-tx) 1)
+                       (fx= (hlink/hallinkstate-tx-credits l-after-tx) 3)
+                       (fx= (hlink/hallinkstate-tx-credits l-refund) 4)
                        (null (hc/halgroup-reservations (hc/hal-group (hlink/hallinkstepout-reg p1) 1))))
-                  "qualified TX post zero-pads >= 60 B, syncs DMA-TO-DEVICE, releases short-lived hal-reserve" ok))
+                  "M1: TX post runs ring callback INSIDE active hal-reserve, decrements & refunds tx-credits" ok))
          ;; Invalidation AFTER hal-reserve at first device-post cut -> rejects post, emits 0 B, moves to FENCING.
          (p-fail (hlink/hal-link-tx-post l-ok reg br ifc0 tbl0 raw
-                                         (lambda ((rg hc/HalReg) (gid i64) (eg i64)) nil)))
+                                         (lambda ((rg hc/HalReg) (gid i64) (eg i64)) nil)
+                                         (lambda ((rg hc/HalReg) (pkt str)) t)))
          (ok (chk (and (not (hlink/hallinkstepout-ok p-fail))
                        (equal (hlink/hallinkstepout-frame p-fail) "")
                        (fx= (ifc/ifclifecycle-fsm-state (hlink/hallinkstepout-ifc p-fail)) (ifc/IFC-FSM-FENCING)))
@@ -115,7 +126,8 @@
          ;; hal-power-latch != 0 before TX post -> delivers net-ifc-on-hal-latch (FENCING planned, hal-latched=t).
          (reg-lat (hc/halres-reg (hc/hal-power-latch reg 1)))
          (p-lat (hlink/hal-link-tx-post l-ok reg-lat br ifc0 tbl0 raw
-                                        (lambda ((rg hc/HalReg) (gid i64) (eg i64)) t)))
+                                        (lambda ((rg hc/HalReg) (gid i64) (eg i64)) t)
+                                        (lambda ((rg hc/HalReg) (pkt str)) t)))
          (ok (chk (and (not (hlink/hallinkstepout-ok p-lat))
                        (ifc/ifclifecycle-hal-latched (hlink/hallinkstepout-ifc p-lat))
                        (fx= (ifc/ifclifecycle-fsm-state (hlink/hallinkstepout-ifc p-lat)) (ifc/IFC-FSM-FENCING)))
@@ -134,7 +146,7 @@
                                          (prof/netpolicy-aosp1-digest pol-t1) (prof/os-net-zero-digest32)
                                          nil nil nil nil nil nil))
          (i-def (ifc/net-ifc-lifecycle-new 1 1 t))
-         (i-il (ifc/net-ifc-with-interlock-present i-def t))
+         (i-il (ifc/net-ifc-test-with-interlock-present i-def t))
          (ok (chk (and (not (ifc/net-ifc-supports-resume-p pol-t2 i-def))
                        (ifc/net-ifc-supports-resume-p pol-t2 i-il)
                        (not (ifc/net-ifc-supports-resume-p pol-t1 i-il))
@@ -186,8 +198,8 @@
          (br0 (car bt))
          (reg0 (cdr bt))
          (mac (l2/l2l3-mac-bytes 2 0 0 0 1 1))
-         (l0 (hlink/hal-link-with-interlock (hlink/hal-link-init 1 1 1 1 (valid-qual) t mac 4 4) t))
-         (ifc0 (ifc/net-ifc-with-interlock-present (ifc/net-ifc-lifecycle-new 1 1 t) t))
+         (l0 (hlink/hal-link-test-with-interlock (hlink/hal-link-init 1 1 1 1 (valid-qual) t mac 4 4) t))
+         (ifc0 (ifc/net-ifc-test-with-interlock-present (ifc/net-ifc-lifecycle-new 1 1 t) t))
          (tbl0 (ifc/net-tuple-table-new 1))
          ;; Fault fence in broker + real 4-step HW-HAL teardown -> GS-FENCED && PH-SWEPT.
          (f1 (ifc/net-ifc-on-fault br0 ifc0 tbl0))
@@ -208,10 +220,26 @@
          (ok (chk (and (not (hlink/hallinkstepout-ok r-fack))
                        (not (hlink/hal-link-all-fenced-and-released-p l-fack)))
                   "ACT-FENCED-ACK (17) without ACT-RELEASE-FRAMES (14) refuses recovery" ok))
-         ;; ACT-LOST (15) marks buffer permanently lost -> recovery refused ERR_STATE!
+         ;; ACT-LOST (15) marks buffer permanently lost -> transitions interface directly to DEAD (M2)!
          (l-lost (hlink/hal-link-apply-hal-acts l0 (list (hc/make-halact (hc/ACT-LOST) 1 1 100 1 0))))
-         (ok (chk (not (hlink/hal-link-all-fenced-and-released-p l-lost))
-                  "ACT-LOST (15) fails closed with zero relaxation" ok))
+         (r-lost (hlink/hal-link-attempt-recovery l-lost reg-fenced (ifc/ifcfsmresult-broker dn1)
+                                                 (ifc/ifcfsmresult-ifc dn1) (ifc/ifcfsmresult-tuple-tbl dn1)
+                                                 1 t (lambda ((rg hc/HalReg) (gid i64) (eg i64)) t)))
+         (ok (chk (and (not (hlink/hal-link-all-fenced-and-released-p l-lost))
+                       (not (hlink/hallinkstepout-ok r-lost))
+                       (fx= (ifc/ifclifecycle-fsm-state (hlink/hallinkstepout-ifc r-lost)) (ifc/IFC-FSM-DEAD)))
+                  "M2: ACT-LOST (15) transitions interface directly to DEAD without relaxation" ok))
+         ;; Fewer than 4 healthy RX buffers -> transitions interface directly to DEAD (M2)!
+         (l-few0 (hlink/hal-link-test-with-interlock (hlink/hal-link-init 1 1 1 1 (valid-qual) t mac 3 4) t))
+         (l-few (hlink/hal-link-scrub-and-release-bufs
+                  (hlink/hal-link-mark-cpu-ipc-retired
+                    (hlink/hal-link-apply-hal-acts l-few0 (release-acts 1)))))
+         (r-few (hlink/hal-link-attempt-recovery l-few reg-fenced (ifc/ifcfsmresult-broker dn1)
+                                                (ifc/ifcfsmresult-ifc dn1) (ifc/ifcfsmresult-tuple-tbl dn1)
+                                                1 t (lambda ((rg hc/HalReg) (gid i64) (eg i64)) t)))
+         (ok (chk (and (not (hlink/hallinkstepout-ok r-few))
+                       (fx= (ifc/ifclifecycle-fsm-state (hlink/hallinkstepout-ifc r-few)) (ifc/IFC-FSM-DEAD)))
+                  "M2: < 4 healthy buffers transitions interface directly to DEAD" ok))
          ;; Per-buffer ACT-RELEASE-FRAMES (14) + CPU/IPC retire + zero-scrub -> buf_gen++ (1 -> 2).
          (l-rel (hlink/hal-link-scrub-and-release-bufs
                   (hlink/hal-link-mark-cpu-ipc-retired
@@ -227,63 +255,92 @@
                        (fx= (ifc/ifclifecycle-fsm-state (hlink/hallinkstepout-ifc r-il-fail)) (ifc/IFC-FSM-FENCING))
                        (not (ifc/ifclifecycle-partial-start-pending (hlink/hallinkstepout-ifc r-il-fail))))
                   "invalidation AFTER hal-reserve at UP cut delivers fault BEFORE relinquish -> FENCING" ok))
-         ;; Clean mock-interlock Path A recovery -> UP, expected-group-gen bumped, TcpTwTable survives!
+         ;; Clean mock-interlock Path A recovery -> UP, expected-group-gen bumped, buffers re-lent for cycle 2,
+         ;; and TcpTwTable survives!
          (tw0 (tcp/os-net-tcp-tw-table-new 8))
          (lip (l2/l2l3-ipv4-bytes 192 168 1 10))
          (pip (l2/l2l3-ipv4-bytes 192 168 1 20))
-         (tw-ent (tcp/make-tcptwentry 1 1 2 1 4 lip 50000 pip 443 100 200 70000 0 nil t))
+         (tw-ent (tcp/make-tcptwentry 1 1 2 1 4 lip 50000 pip 443 100 200 70000 130000 0 nil t))
          (tw1 (tcp/make-tcptwtable 8 0 (list tw-ent)))
          (r-up (hlink/hal-link-attempt-recovery l-rel reg-fenced (ifc/ifcfsmresult-broker dn1)
                                                 (ifc/ifcfsmresult-ifc dn1) (ifc/ifcfsmresult-tuple-tbl dn1)
                                                 1 t (lambda ((rg hc/HalReg) (gid i64) (eg i64)) t)))
+         (l-up (hlink/hallinkstepout-link r-up))
+         ;; M2 2-cycle fault recovery: after recovery to UP (epoch 2), buffers are re-lent with flags cleared!
+         ;; Stale epoch-1 ACT-RELEASE-FRAMES does NOT release cycle 2; ONLY fresh epoch-2 release passes (buf-gen 2->3)!
+         (l-c2-stale (hlink/hal-link-scrub-and-release-bufs
+                       (hlink/hal-link-mark-cpu-ipc-retired
+                         (hlink/hal-link-apply-hal-acts l-up (release-acts 1)))))
+         (l-c2-fresh (hlink/hal-link-scrub-and-release-bufs
+                       (hlink/hal-link-mark-cpu-ipc-retired
+                         (hlink/hal-link-apply-hal-acts l-up (release-acts (hlink/hallinkstate-ifc-epoch l-up))))))
          (ok (chk (and (hlink/hallinkstepout-ok r-up)
                        (fx= (ifc/ifclifecycle-fsm-state (hlink/hallinkstepout-ifc r-up)) (ifc/IFC-FSM-UP))
-                       (fx= (hlink/hallinkstate-expected-group-gen (hlink/hallinkstepout-link r-up)) 2)
+                       (fx= (hlink/hallinkstate-expected-group-gen l-up) 2)
+                       (not (hlink/hal-link-all-fenced-and-released-p l-up))
+                       (not (hlink/hal-link-all-fenced-and-released-p l-c2-stale))
+                       (hlink/hal-link-all-fenced-and-released-p l-c2-fresh)
+                       (fx= (hlink/halbufslot-buf-gen (car (hlink/hallinkstate-rx-bufs l-c2-fresh))) 3)
                        (tcp/os-net-tcp-tw-busy-p tw1 1 4 lip 50000 pip 443 5000))
-                  "clean mock-interlock Path A recovery reaches UP (gen 1->2) while TcpTwTable survives" ok)))
+                  "M2: 2-cycle recovery re-lends buffers at new epoch (rejecting stale ep-1 acts, bumping buf_gen 2->3)" ok)))
     ok))
 
-;; Group 4: os_net_timed HW-HAL Section 5.2 IETF Roughtime draft-12 verifier & r - f quorum hull.
+;; Group 4: os_net_timed HW-HAL Section 5.2 IETF Roughtime draft-12 verifier, verbatim os_time_auth interop & r - f hull.
 (def- test-timed-roughtime () -> bool !io
   (let* ((ok t)
          (nonc (seed32 7 0 (strbuf-new 32)))
          (bad-req (tmd/timed-build-request "short"))
          (ok-req (tmd/timed-build-request nonc))
+         (ref-req (ota/rt-build-request nonc))
+         (req-pkt (res/ok-val ok-req))
+         ;; H4: Byte-for-byte wire agreement with lib/os_time_auth.aln (ZZZZ tag, 1024 B inner / 1036 B framed, Merkle leaf)!
          (ok (chk (and (res/err-p bad-req)
                        (res/ok-p ok-req)
-                       (fx>= (len (res/ok-val ok-req)) (tmd/ROUGHTIME-MIN-REQ-LEN)))
-                  "timed-build-request enforces 32-byte NONC and pads to >= 1024 B" ok))
-         ;; Real Ed25519 + 2-level SHA-512 Merkle inclusion proof verification.
+                       (fx= (len req-pkt) (tmd/ROUGHTIME-MIN-REQ-FRAME-LEN))
+                       (equal req-pkt (res/ok-val ref-req))
+                       (equal (tmd/timed-merkle-leaf req-pkt) (ota/rt-merkle-leaf req-pkt)))
+                  "H4: timed-build-request & Merkle leaf match lib/os_time_auth.aln draft-12 byte-for-byte" ok))
+         ;; Real Ed25519 + 2-level SHA-512 Merkle inclusion proof verification (MIDP/RADI/MINT/MAXT in seconds!).
          (rseed1 (seed32 10 0 (strbuf-new 32)))
          (oseed1 (seed32 20 0 (strbuf-new 32)))
          (rpub1 (res/ok-val (cr/ed25519-public-key rseed1)))
          (sib1 (seed32 30 0 (strbuf-new 32)))
          (sib2 (seed32 40 0 (strbuf-new 32)))
          (path (cat sib1 sib2))
-         (pkt1 (res/ok-val (tmd/timed-build-signed-reply rseed1 oseed1 nonc
-                                                         1000000000 2000000000 1500000500 5000 path 2)))
-         (ver1 (tmd/timed-verify-reply pkt1 nonc rpub1 1 100000 102000 100 50))
-         ;; Delegation lifetime violation (MIDP > MAXT) must be rejected ERR_NET_PROTO.
-         (pkt-exp (res/ok-val (tmd/timed-build-signed-reply rseed1 oseed1 nonc
-                                                            1000000000 1400000000 1500000500 5000 path 2)))
-         (ver-exp (tmd/timed-verify-reply pkt-exp nonc rpub1 1 100000 102000 100 50))
+         (pkt1 (res/ok-val (tmd/timed-build-signed-reply rseed1 oseed1 req-pkt
+                                                         1700000000 1800000000 1750000000 5 path 2)))
+         (ver1 (tmd/timed-verify-reply pkt1 req-pkt rpub1 1 100000 102000 100 50))
+         ;; Cross-verify the EXACT same wire reply with lib/os_time_auth.aln/rt-verify-reply!
+         (ref-src (ota/make-rtsource 1 1 (ota/RT-VER-DRAFT12) rpub1))
+         (ref-ver (ota/rt-verify-reply ref-src req-pkt pkt1 100000 102000 100 50))
+         ;; Delegation lifetime violation (MIDP > MAXT) & out-of-range INDX >= 2^depth must be rejected!
+         (pkt-exp (res/ok-val (tmd/timed-build-signed-reply rseed1 oseed1 req-pkt
+                                                            1700000000 1740000000 1750000000 5 path 2)))
+         (ver-exp (tmd/timed-verify-reply pkt-exp req-pkt rpub1 1 100000 102000 100 50))
+         (pkt-bad-idx (res/ok-val (tmd/timed-build-signed-reply rseed1 oseed1 req-pkt
+                                                                1700000000 1800000000 1750000000 5 path 4)))
+         (ver-bad-idx (tmd/timed-verify-reply pkt-bad-idx req-pkt rpub1 1 100000 102000 100 50))
          (ok (chk (and (res/ok-p ver1)
+                       (res/ok-p ref-ver)
+                       (fx= (tmd/roughtimereply-midp-us (res/ok-val ver1))
+                            (fx* (ota/rtsample-midp-s (res/ok-val ref-ver)) 1000000))
                        (res/err-p ver-exp)
+                       (res/err-p ver-bad-idx)
                        (fx= (tmd/roughtimereply-t-recv-us (res/ok-val ver1)) 102000))
-                  "draft-12 Ed25519 + SHA-512 Merkle proof verified; MINT <= MIDP <= MAXT enforced" ok))
+                  "H4: draft-12 reply cross-verifies under both os_net_timed & os_time_auth; MINT/MAXT & INDX<2^depth enforced" ok))
          ;; Single-operator quorum: quorum_ok = 1, anchor_distinct_ops_ok = 0, sample_mono_us preserved,
-         ;; sub-ms endpoints rounded outward [floor, ceil], and TQ-AUTH=3 accepted by os-time-cert-ok!
+         ;; outward ms rounding, and TQ-AUTH=3 accepted by os-time-cert-ok!
          (rep1 (res/ok-val ver1))
          (q1 (res/ok-val (tmd/timed-compute-quorum (list rep1) 1 100 50)))
          (cert-ok (dacc/os-time-cert-ok (tmd/roughtimesample-src-q q1)
                                         (tmd/roughtimesample-s-lo-ms q1)
                                         (tmd/roughtimesample-s-hi-ms q1)
-                                        1400000 1600000 3))
+                                        1740000000000 1760000000000 3))
          (ok (chk (and (fx= (tmd/roughtimesample-sample-mono-us q1) 102000)
                        (fx= (tmd/roughtimesample-quorum-ok q1) 1)
                        (fx= (tmd/roughtimesample-anchor-distinct-ops-ok q1) 0)
-                       (fx<= (tmd/roughtimesample-s-lo-ms q1) 1499995)
-                       (fx>= (tmd/roughtimesample-s-hi-ms q1) 1500008)
+                       (fx<= (tmd/roughtimesample-s-lo-ms q1) 1749999995000)
+                       (fx>= (tmd/roughtimesample-s-hi-ms q1) 1750000005003)
                        cert-ok)
                   "single-op quorum preserves sample_mono_us, outward ms rounding, anchor_distinct_ops_ok=0, os-time-cert-ok" ok))
          ;; 3-operator fault-tolerant (r - f = 2) coverage hull with 1 faulty overlapping interval:
