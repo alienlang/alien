@@ -7,12 +7,13 @@
 ;;;
 ;;; C ABI summary (every (slice u8 [mut]) flattens to 2 ABI words: ptr, len):
 ;;;   s1_crc32c(buf, buf_len, blen)                         [3 words]
-;;;   s1_aosc_valid(buf, buf_len)                           [2 words, len >= 128]
-;;;   s1_aosc_select(ma, ma_len, mb, mb_len)                [4 words, returns 1=A, 2=B, 0=none]
+;;;   s1_aosc_valid(buf, buf_len)                           [2 words, exact len == 128]
+;;;   s1_aosc_select(ma, ma_len, mb, mb_len)                [4 words, returns 1=A, 2=B, 0=none, -1=conflict]
 ;;;   s1_ba_slot_bootable(st, tr, ok)                       [3 words, Root 5 exact match]
 ;;;   s1_ba_slot_choice(args, args_len)                     [2 words, 11 x i64 = 88 B, Root 6 exact match]
 ;;;   s1_ba_release_admit(args, args_len)                   [2 words, 18 x i64 = 144 B, Root 3 exact match]
-;;;   s1_handoff_b13_check(buf, buf_len)                    [2 words, SPINE-9 (k) B.13 BootHandoff >= 256 B]
+;;;   s1_handoff_b13_check(buf, buf_len)                    [2 words, B.13 header + KVM fixture prefix >= 80 B]
+;;;   s1_secret_page_b13_check(buf, buf_len)                [2 words, B.13 secret page matching bpk-secret-page-decode]
 ;;;   s1_scrub_allowlist_ok(tbl, tbl_len)                   [2 words, SPINE-9 (m) 4-region allowlist >= 80 B]
 
 (def xa-bpk-s1-mod-src ()
@@ -165,10 +166,10 @@
           (return 0))
         (return 1)))
 
-    ;; Appendix B.13 BootHandoff wire header + fixed scalar prefix validator (matching lib/os_boot_codec.aln):
-    ;;   0..4  : u32_le(version == 1)
-    ;;   4..8  : u32_le(total_len) with 80 <= total_len <= 262144 and total_len == len(buf)
-    ;;   8..16 : u64_le(choice in 0..3)
+    ;; Appendix B.13 BootHandoff 8-byte wire header (u32 version=1 || u32 total_len <= 262144) + KVM fixture scalar prefix:
+    ;;   0..4  : u32_le(version == 1)                [canonical Appendix B.13 header]
+    ;;   4..8  : u32_le(total_len) == len(buf)       [canonical Appendix B.13 header]
+    ;;   8..16 : u64_le(choice in 0..3)              [KVM fixture prefix]
     ;;  16..24 : u64_le(mode in 1..2)
     ;;  24..32 : u64_le(boot_count >= 1)
     ;;  32..40 : u64_le(kernel_entry, non-zero page-aligned)
@@ -195,20 +196,22 @@
           (if (!= (bit-and flags 3) 3) (return 0))
           (return 1))))
 
-    ;; Appendix B.13 Secret Page wire framing validator (matching lib/os_boot_codec.aln bpk-secret-page-decode):
+    ;; Appendix B.13 Secret Page wire framing validator matching lib/os_boot_codec.aln bpk-secret-page-decode verbatim:
     ;;   u32_le(count) || count * (u32_le(kind in 1..6) || 32 B key material)
-    ;; Verifies count in 1..6, exact length == 4 + count * 36, each kind in 1..6, and non-zero 32-byte payload.
+    ;; Enforces count in 1..6, exact length == 4 + count * 36, strictly ascending kinds (kind > prev), and non-zero 32-byte payloads.
     (def s1_secret_page_b13_check ((buf (slice u8))) -> i64
       (if (< (len buf) 40) (return 0))
       (let ((cnt i64 (load-u32 buf 0)))
         (if (or (< cnt 1) (> cnt 6) (!= (len buf) (+ 4 (* cnt 36)))) (return 0))
-        (let ((i i64 0))
+        (let ((i i64 0)
+              (prev i64 0))
           (while (< i cnt)
             (let* ((off i64 (+ 4 (* i 36)))
                    (kind i64 (load-u32 buf off))
                    (or32 i64 (bit-or (bit-or (load-u64 buf (+ off 4)) (load-u64 buf (+ off 12)))
                                      (bit-or (load-u64 buf (+ off 20)) (load-u64 buf (+ off 28))))))
-              (if (or (< kind 1) (> kind 6) (= or32 0)) (return 0)))
+              (if (or (< kind 1) (> kind 6) (<= kind prev) (= or32 0)) (return 0))
+              (set! prev kind))
             (set! i (+ i 1))))
         (return 1)))
 
