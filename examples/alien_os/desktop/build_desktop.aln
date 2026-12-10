@@ -150,6 +150,25 @@
          (gzb (int (s/trim (at gz 1)))))
     (map "file" "alien_browser_v16.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "lazy" t)))
 
+
+;; Compile the opt-in lazy-loaded AlienKey vaultd.wasm broker (0 imports, 1 memory, max 1024 pages, <= 170 KiB gz9).
+(def- build-vaultd ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join out-dir "vaultd.wasm"))
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                               "--wasm-strip" "--wasm-no-eh" "--wasm-max-pages" "1024" "--lib-dir" "lib"
+                               "--file" "examples/alien_os/desktop/vaultd_wasm.aln" "--out-obj" out) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "compile failed for vaultd.wasm: " (at r 2))))
+         (wb (read-file out))
+         (sc (check-wasm-magic wb))
+         (_sc (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
+                    "vaultd.wasm must have 0 imports and 1 defined memory"))
+         (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
+         (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -9 -c \"$1\" | wc -c" "--" out) ""))
+         (_gzok (need (fx= (at gz 0) 0) "gzip failed for vaultd.wasm"))
+         (gzb (int (s/trim (at gz 1))))
+         (_gcap (need (fx<= gzb 174080) (cat "vaultd.wasm gz9 exceeds 170 KiB budget: " (str gzb)))))
+    (map "file" "vaultd.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" 1024 "lazy" t)))
+
 ;; Copy one static web asset into dist/ and return its SHA-256 hex digest.
 (def- copy-web-asset ((src-dir str) (dst-dir str) (name str)) -> str (!fs !fs-ro)
   (let* ((raw (read-file (sh/path-join src-dir name)))
@@ -191,9 +210,15 @@
                  "sec_inspector" (build-worker tdir out-dir "sec_inspector" "examples/alien_os/desktop/apps" "app_ui" 11 512)
                  "ui_decode" (build-worker tdir out-dir "ui_decode" "lib" "os_ui_decode" 17 512)))))
          (v16-map (build-browser-v16 out-dir))
+         (vlt-map (build-vaultd out-dir))
+         (ak-map (sh/with-temp-dir "osh5_ak_" (lambda ((td str)) -> (map str any)
+                   (build-worker td out-dir "alien_key" "examples/alien_os/desktop/apps" "app_ui" 19 512))))
          (h-idx (copy-web-asset web-dir out-dir "index.html"))
          (h-css (copy-web-asset web-dir out-dir "desktop.css"))
          (h-icon (copy-web-asset "docs/assets" out-dir "alien-os-icon-dark.svg"))
+         (h-ak-icon (copy-web-asset "docs/assets" out-dir "alien-key-icon-dark.svg"))
+         (h-vbr (copy-web-asset web-dir out-dir "desktop_vault_bridge.mjs"))
+         (h-vwrk (copy-web-asset web-dir out-dir "desktop_vault_worker.mjs"))
          (h-host (copy-web-asset web-dir out-dir "desktop_host.mjs"))
          (h-wm (copy-web-asset web-dir out-dir "desktop_wm_input.mjs"))
          (h-med (copy-web-asset web-dir out-dir "desktop_media_bridge.mjs"))
@@ -212,6 +237,7 @@
                       "desktop_core.mjs" h-core "desktop_fs_bridge.mjs" h-br
                       "web_fs_persist.mjs" h-pers
                       "desktop_attack_lab.mjs" h-lab "desktop_browser_v16_bridge.mjs" h-v16
+                      "alien-key-icon-dark.svg" h-ak-icon "desktop_vault_bridge.mjs" h-vbr "desktop_vault_worker.mjs" h-vwrk
                       "desktop_worker.mjs" h-wrk "desktop_worklet.mjs" h-wkl))
          (aosd1-dg (prof/os-ui-prof-bytes-to-hex
                      (sha256 (res/ok-val (prof/os-ui-aosd1-bytes
@@ -224,6 +250,8 @@
                                  "peak_linear_memory_bytes" (if (fx< k-peak 0) (json/json-null) k-peak)
                                  "peak_probe" "1 MiB seed + persist, unlock, 40 KiB durable put (null when node is unavailable)")
                    "browser_v16" v16-map
+                   "vaultd" vlt-map
+                   "alien_key_worker" ak-map
                    "workers" w-map
                    "assets_sha256" assets
                    "web_digests" assets))
