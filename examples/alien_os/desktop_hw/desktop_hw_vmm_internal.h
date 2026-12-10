@@ -70,6 +70,8 @@ typedef struct {
 
 typedef struct {
     const char *image_path;
+    int dirfd;
+    char base_name[256];
     uint8_t *disk_buf;
     uint32_t capacity;
     uint32_t cur_sector;
@@ -105,9 +107,10 @@ typedef struct {
 typedef struct {
     char magic[8];
     uint32_t version;
-    uint32_t reserved;
+    uint32_t digest_written;
     uint64_t anchor_nv_gen;
     uint64_t anchor_wctr;
+    uint8_t anchor_digest[32];
     uint32_t crc32c;
     uint32_t crc_pad;
 } TpmAnchorImage;
@@ -135,6 +138,7 @@ int save_floor_file(const char *path, uint32_t wctr);
 void init_empty_tpm_nv(TpmNvImage *img);
 int load_tpm_nv_file(const char *path, TpmNvImage *out);
 uint64_t tpm_nv_get_wctr(const TpmNvImage *img);
+int tpm_nv_get_digest(const TpmNvImage *img, uint8_t out[32]);
 int load_tpm_anchor_file(const char *path, TpmAnchorImage *out);
 int handle_tpm_crb_mmio(TpmCrbState *t, uint64_t off, int is_write, uint32_t *val);
 
