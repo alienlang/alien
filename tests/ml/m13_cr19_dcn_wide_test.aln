@@ -166,14 +166,23 @@
     (check (cat name ": static 36K smem") (s/contains ptx "smem[36864]"))
     t))
 
-;; Compiles one PTX file with ptxas -v on arch and verifies 0 stack, 0 spills, 0 warnings.
+;; Parses "Used N registers" from ptxas -v output, or -1 if absent.
+(def- parse-ptxas-regs ((txt str)) -> i64
+  (let ((i (string-find txt "Used " 0)))
+    (if (fx< i 0) -1
+      (let* ((s (fx+ i 5)) (e (string-find txt " " s)))
+        (if (fx<= e s) -1 (int (sub txt s e)))))))
+
+;; Compiles one PTX file with ptxas -v on arch and verifies <= 128 regs, 0 stack, 0 spills, 0 warnings.
 (def- check-ptxas-one! ((ptxas str) (dir str) (tag str) (arch str) (ptx str)) -> bool (!fs !exec !try)
   (let* ((pf (cat dir "/" tag "_" arch ".ptx"))
          (cf (cat dir "/" tag "_" arch ".cubin"))
          (_w (write-file pf ptx))
          (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) pf "-o" cf) ""))
-         (txt (cat (at r 1) "\n" (at r 2))))
+         (txt (cat (at r 1) "\n" (at r 2)))
+         (regs (parse-ptxas-regs txt)))
     (check (cat tag "@" arch ": ptxas rc==0") (fx= (at r 0) 0))
+    (check (cat tag "@" arch ": regs <= 128 (got " (str regs) ")") (and (fx> regs 0) (fx<= regs 128)))
     (check (cat tag "@" arch ": 0 stack") (s/contains txt "0 bytes stack frame"))
     (check (cat tag "@" arch ": 0 spill stores") (s/contains txt "0 bytes spill stores"))
     (check (cat tag "@" arch ": 0 spill loads") (s/contains txt "0 bytes spill loads"))
@@ -803,12 +812,163 @@
     (rt/rt-stop sess)
     (if (eq (at res 0) 'err) (error (str (at res 1))) t)))
 
+;; Parses operand token into an i64 value from register map or decimal literal.
+(def- g-val ((regs (map str i64)) (tok str)) -> i64
+  (let ((t0 (s/trim tok)))
+    (cond
+      ((has regs t0) (get regs t0))
+      ((s/starts-with t0 "%") 0)
+      (t (int t0)))))
+
+;; Trims a list of strings in order.
+(def- g-trim-all ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (g-trim-all (cdr xs) (cons (s/trim (car xs)) acc))))
+
+;; Splits comma-separated operand list and trims each token.
+(def- g-ops ((s str)) -> (list str)
+  (g-trim-all (s/split-str s ",") nil))
+
+;; Strips brackets "[name]" -> "name".
+(def- g-unbrack ((tok str)) -> str
+  (let ((t0 (s/trim tok))) (sub t0 1 (fx- (len t0) 1))))
+
+;; Evaluates one guard-prologue PTX instruction, returning ('trap), ('done . p15), or ('cont . (regs . preds)).
+(def- g-step ((line str) (params (map str i64)) (regs (map str i64)) (preds (map str bool))) -> any
+  (let* ((tr (s/trim line))
+         (st (if (s/ends-with tr ";") (sub tr 0 (fx- (len tr) 1)) tr)))
+    (cond
+      ((or (equal st "") (s/starts-with st "//") (s/starts-with st ".") (equal st "{") (equal st "}"))
+       (cons 'cont (cons regs preds)))
+      ((s/starts-with st "@")
+       (let* ((sp (string-find st " " 0))
+              (p0 (s/trim (sub st 1 sp)))
+              (rest (s/trim (sub st (fx+ sp 1) (len st))))
+              (pnm (if (equal p0 "") (let ((sp2 (string-find rest " " 0))) (s/trim (sub rest 0 sp2))) p0))
+              (act (if (equal p0 "") (let ((sp2 (string-find rest " " 0))) (s/trim (sub rest (fx+ sp2 1) (len rest)))) rest))
+              (taken (and (has preds pnm) (get preds pnm))))
+         (cond
+           ((equal act "trap") (if taken (list 'trap) (cons 'cont (cons regs preds))))
+           ((s/starts-with act "bra L_tc_scalar") (cons 'done taken))
+           (t (cons 'cont (cons regs preds))))))
+      (t
+       (let* ((sp (string-find st " " 0))
+              (op (if (fx< sp 0) st (sub st 0 sp)))
+              (ops (if (fx< sp 0) nil (g-ops (sub st (fx+ sp 1) (len st))))))
+         (cond
+           ((or (equal op "ld.param.u32") (equal op "ld.param.u64"))
+            (cons 'cont (cons (put regs (at ops 0) (get params (g-unbrack (at ops 1)))) preds)))
+           ((or (equal op "mov.u32") (equal op "cvt.u64.u32"))
+            (cons 'cont (cons (put regs (at ops 0) (g-val regs (at ops 1))) preds)))
+           ((or (equal op "add.u32") (equal op "add.u64"))
+            (cons 'cont (cons (put regs (at ops 0) (fx+ (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
+           ((equal op "shr.u32")
+            (cons 'cont (cons (put regs (at ops 0) (fxshr (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
+           ((equal op "mul.wide.u32")
+            (cons 'cont (cons (put regs (at ops 0) (fx* (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
+           ((or (equal op "and.b32") (equal op "and.b64"))
+            (cons 'cont (cons (put regs (at ops 0) (fxand (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
+           ((or (equal op "or.b32") (equal op "or.b64"))
+            (cons 'cont (cons (put regs (at ops 0) (fxor (g-val regs (at ops 1)) (g-val regs (at ops 2)))) preds)))
+           ((equal op "or.pred")
+            (cons 'cont (cons regs (put preds (at ops 0) (or (get preds (at ops 1)) (get preds (at ops 2)))))))
+           ((or (equal op "setp.eq.u32") (equal op "setp.eq.u64"))
+            (cons 'cont (cons regs (put preds (at ops 0) (fx= (g-val regs (at ops 1)) (g-val regs (at ops 2)))))))
+           ((or (equal op "setp.ne.u32") (equal op "setp.ne.u64"))
+            (cons 'cont (cons regs (put preds (at ops 0) (not (fx= (g-val regs (at ops 1)) (g-val regs (at ops 2))))))))
+           ((or (equal op "setp.gt.u32") (equal op "setp.gt.u64"))
+            (cons 'cont (cons regs (put preds (at ops 0) (fx> (g-val regs (at ops 1)) (g-val regs (at ops 2)))))))
+           ((or (equal op "setp.lt.u32") (equal op "setp.lt.u64"))
+            (cons 'cont (cons regs (put preds (at ops 0) (fx< (g-val regs (at ops 1)) (g-val regs (at ops 2)))))))
+           (t (cons 'cont (cons regs preds)))))))))
+
+;; Recursively steps guard-prologue PTX lines until trap or @%p15 bra L_tc_scalar.
+(def- eval-guards-go ((ls (list str)) (params (map str i64)) (rg (map str i64)) (pr (map str bool))) -> sym
+  (if (null ls) 'err
+    (let ((r (g-step (car ls) params rg pr)))
+      (cond
+        ((eq (car r) 'trap) 'trap)
+        ((eq (car r) 'done) (if (cdr r) 'scalar 'vec))
+        (t (eval-guards-go (cdr ls) params (car (cdr r)) (cdr (cdr r))))))))
+
+;; Runs emitted wide-kernel guard PTX to trap or @%p15 bra L_tc_scalar; returns 'trap, 'vec, or 'scalar.
+(def- eval-wide-guards ((ptx str) (params (map str i64)) (regs (map str i64))) -> sym
+  (eval-guards-go (s/split-lines ptx) params regs (map)))
+
+;; Default valid launch environment (M=128, N=128, K=128, gx=2, bx=128, all pointers 16B aligned).
+(def- base-guard-regs () -> (map str i64)
+  (put (put (put (put (put (put (put (put (map) "%ntid.x" 128) "%ntid.y" 1) "%ntid.z" 1)
+                           "%nctaid.x" 2) "%nctaid.y" 1) "%nctaid.z" 1) "%ctaid.x" 0) "%tid.x" 0))
+
+;; Default valid parameter map covering both fwd/fwd_train and bwd_dx_prep pointer/length names.
+(def- base-guard-params () -> (map str i64)
+  (let* ((p0 (put (put (put (put (put (put (map) "p_m" 128) "p_n" 128) "p_k" 128) "p_a" 4096) "p_a_len" 16384) "p_b" 8192))
+         (p1 (put (put (put (put (put (put p0 "p_b_len" 16384) "p_bias" 12288) "p_bias_len" 128) "p_x0" 16384) "p_x0_len" 16384) "p_res" 20480))
+         (p2 (put (put (put (put (put (put p1 "p_res_len" 16384) "p_out" 24576) "p_out_len" 16384) "p_yb" 28672) "p_yb_len" 16384) "p_gprev" 32768))
+         (p3 (put (put (put (put (put p2 "p_gprev_len" 16384) "p_dyprev" 36864) "p_dyprev_len" 16384) "p_db" 40960) "p_db_len" 128)))
+    p3))
+
+;; Verifies each pointer in xs traps when set to NULL (0).
+(def- check-null-ptrs! ((tag str) (ptx str) (bp (map str i64)) (rp (map str i64)) (xs (list str))) -> bool
+  (if (null xs) t
+    (progn
+      (check (cat tag ": NULL " (car xs) " -> trap")
+             (eq (eval-wide-guards ptx (put bp (car xs) 0) rp) 'trap))
+      (check-null-ptrs! tag ptx bp rp (cdr xs)))))
+
+;; Verifies each slice length in xs traps when short by 1.
+(def- check-short-lens! ((tag str) (ptx str) (bp (map str i64)) (rp (map str i64)) (xs (list str))) -> bool
+  (if (null xs) t
+    (let ((cur (get bp (car xs))))
+      (check (cat tag ": short " (car xs) " -> trap")
+             (eq (eval-wide-guards ptx (put bp (car xs) (fx- cur 1)) rp) 'trap))
+      (check-short-lens! tag ptx bp rp (cdr xs)))))
+
+;; Checks every pointer NULL trap, short-len trap, dim/grid trap, vec & scalar paths for one wide PTX kernel.
+(def- verify-kernel-guards! ((tag str) (ptx str) (ptrs (list str)) (lens (list str))) -> bool
+  (let ((rp (base-guard-regs)) (bp (base-guard-params)))
+    (check (cat tag ": valid -> vec") (eq (eval-wide-guards ptx bp rp) 'vec))
+    (check (cat tag ": +2B p_a -> scalar") (eq (eval-wide-guards ptx (put bp "p_a" 4098) rp) 'scalar))
+    (check (cat tag ": bad ntid.x -> trap") (eq (eval-wide-guards ptx bp (put rp "%ntid.x" 64)) 'trap))
+    (check (cat tag ": bad nctaid.x -> trap") (eq (eval-wide-guards ptx bp (put rp "%nctaid.x" 3)) 'trap))
+    (check (cat tag ": bad nctaid.y -> trap") (eq (eval-wide-guards ptx bp (put rp "%nctaid.y" 2)) 'trap))
+    (check (cat tag ": M=0 -> trap") (eq (eval-wide-guards ptx (put bp "p_m" 0) rp) 'trap))
+    (check (cat tag ": odd p_a -> trap") (eq (eval-wide-guards ptx (put bp "p_a" 4097) rp) 'trap))
+    (check-null-ptrs! tag ptx bp rp ptrs)
+    (check-short-lens! tag ptx bp rp lens)))
+
+;; Runs guard evaluation across all 6 wide variants for one (dt, tb) pair.
+(def- guard-eval-dt-tb! ((dt sym) (tb bool)) -> bool
+  (let ((fp-inf (list "p_a" "p_b" "p_bias" "p_x0" "p_res" "p_out"))
+        (fl-inf (list "p_a_len" "p_b_len" "p_bias_len" "p_x0_len" "p_res_len" "p_out_len"))
+        (fp-tr (list "p_a" "p_b" "p_bias" "p_x0" "p_res" "p_out" "p_yb"))
+        (fl-tr (list "p_a_len" "p_b_len" "p_bias_len" "p_x0_len" "p_res_len" "p_out_len" "p_yb_len"))
+        (bp-g (list "p_a" "p_b" "p_res" "p_x0" "p_gprev" "p_dyprev" "p_db"))
+        (bl-g (list "p_a_len" "p_b_len" "p_res_len" "p_x0_len" "p_gprev_len" "p_dyprev_len" "p_db_len"))
+        (bp-n (list "p_a" "p_b" "p_res" "p_x0" "p_dyprev" "p_db"))
+        (bl-n (list "p_a_len" "p_b_len" "p_res_len" "p_x0_len" "p_dyprev_len" "p_db_len")))
+    (verify-kernel-guards! (w/dcn-tc-wide-fwd-name dt tb 'f32) (w/dcn-tc-wide-fwd-ptx dt tb 'f32) fp-inf fl-inf)
+    (verify-kernel-guards! (w/dcn-tc-wide-fwd-name dt tb dt) (w/dcn-tc-wide-fwd-ptx dt tb dt) fp-inf fl-inf)
+    (verify-kernel-guards! (w/dcn-tc-wide-fwd-train-name dt tb 'f32) (w/dcn-tc-wide-fwd-train-ptx dt tb 'f32) fp-tr fl-tr)
+    (verify-kernel-guards! (w/dcn-tc-wide-fwd-train-name dt tb dt) (w/dcn-tc-wide-fwd-train-ptx dt tb dt) fp-tr fl-tr)
+    (verify-kernel-guards! (w/dcn-tc-wide-bwd-dx-prep-name dt tb t) (w/dcn-tc-wide-bwd-dx-prep-ptx dt tb t) bp-g bl-g)
+    (verify-kernel-guards! (w/dcn-tc-wide-bwd-dx-prep-name dt tb nil) (w/dcn-tc-wide-bwd-dx-prep-ptx dt tb nil) bp-n bl-n)))
+
+;; Runs GPU-free guard-prologue PTX evaluation across all 24 wide kernels (16 fwd/train + 8 bwd_dx_prep).
+(def- gate-guard-eval! () -> bool !io
+  (guard-eval-dt-tb! 'bf16 t)
+  (guard-eval-dt-tb! 'bf16 nil)
+  (guard-eval-dt-tb! 'f16 t)
+  (guard-eval-dt-tb! 'f16 nil)
+  (print "[OK] cr19_guard_eval (24/24 wide kernels: vec/scalar + every NULL ptr + short len + dim/grid traps)")
+  t)
+
 ;; Main test entrypoint with sh/with-temp-dir cleanup.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (sh/with-temp-dir "cr19_dcn_wide"
     (lambda ((dir str))
       (gate-caps! dir)
       (gate-contracts!)
+      (gate-guard-eval!)
       (gate-ptx-matrix! dir)
       (if (cuda-enabled-p)
         (if (gate-gpu-driver! dir) (gate-gpu-aba!) nil)

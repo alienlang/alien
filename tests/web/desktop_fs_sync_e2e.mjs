@@ -825,8 +825,48 @@ async function testBridgeAndBackendHardening() {
   await idb2.save(new Uint8Array(8), 1, { expectedWriteGen: 0, storeUuid: uuid, clearIntent: true });
   midb2.stores.get('iv').get('s').get('k').writeGen = 'x';
   await assert.rejects(() => idb2.beginWriteIntent({ expectedWriteGen: 0, storeUuid: uuid }), /ERR_CORRUPT/, 'invalid IDB writeGen is never generation 0');
+  await testPersistenceHardening();
   await testPagehideDuringSaveAndProductionCallers();
   console.log('[PASS] Node E2E 5: automatic fence double write vs slot loss, fail-stop writer queue, gesture-gated export-before-discard, Web Lock ERR_BUSY, exact-UUID CAS, sidecar conflict, partial delete, legacy oversize, IDB onabort');
+}
+
+// Regression test for non-corrupt slot anti-rollback in DesktopFsBridge.
+async function testPersistenceHardening() {
+  const U = 'c'.repeat(32);
+  // DesktopFsBridge must NOT fall back to older slot on non-ERR_CORRUPT (ERR_STATE, ERR_LIMIT, ERR_ARG, ERR_IO).
+  let mCalls = 0;
+  const fKern = {
+    execHostCtrl(ctrl) {
+      if (ctrl.op === 'host_fs_status') return { ok: true, mount_phase: 'awaiting_restore', fence_seq: 0 };
+      if (ctrl.op === 'host_fs_load_begin' || ctrl.op === 'host_fs_load_chunk') return { ok: true };
+      if (ctrl.op === 'host_fs_mount') { mCalls++; return { ok: false, code: 'ERR_STATE', detail: 'non-corrupt' }; }
+      return { ok: true };
+    },
+  };
+  const fBe = {
+    async loadCandidates() {
+      return {
+        status: 'ok',
+        candidates: [
+          { slot: 'b', gen: 2, bootId: 5, bytes: new Uint8Array(64).fill(2), storeUuid: U },
+          { slot: 'a', gen: 1, bootId: 4, bytes: new Uint8Array(64).fill(1), storeUuid: U },
+        ],
+        meta: { storeUuid: U, writeGen: 2, highestBootId: 5, intentActive: false, quarantined: false },
+      };
+    },
+  };
+  const brNoFb = new DesktopFsBridge(fKern, { backend: fBe, locksApi: null, requireWebLock: false });
+  await assert.rejects(() => brNoFb.restoreOrSeedPersist(1000), /ERR_STATE/, 'must fail closed on non-corrupt newest slot');
+  assert.equal(mCalls, 1, 'must not roll back to older slot on ERR_STATE');
+  await brNoFb.close();
+  for (const code of ['ERR_LIMIT', 'ERR_ARG', 'ERR_IO']) {
+    let n = 0;
+    const k2 = { execHostCtrl(ctrl) { if (ctrl.op === 'host_fs_mount') { n++; return { ok: false, code, detail: 'non-corrupt' }; } return fKern.execHostCtrl(ctrl); } };
+    const br2 = new DesktopFsBridge(k2, { backend: fBe, locksApi: null, requireWebLock: false });
+    await assert.rejects(() => br2.restoreOrSeedPersist(1000), new RegExp(code), `must fail closed on ${code} newest slot`);
+    assert.equal(n, 1, `must not roll back to older slot on ${code}`);
+    await br2.close();
+  }
 }
 
 // E2E 5b (Sol H2 / M4): pagehide while a save is in flight keeps the recovery intent; production mutateFs callers (note save,
