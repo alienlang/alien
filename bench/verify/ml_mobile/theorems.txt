@@ -1,4 +1,4 @@
-# bench/verify/ml_mobile/theorems.txt -- Wave 1 + Wave 2 + Wave 3 + Wave 4 formal-verification manifest (Appendix B W1 + W2 + W3 + W4)
+# bench/verify/ml_mobile/theorems.txt -- Wave 1 + Wave 2 + Wave 3 + Wave 4 + Wave 5 formal-verification manifest (Appendix B W1..W5)
 # Verified by bench/verify/ml_mobile/check_manifest.aln (make verify-ml-mobile).
 # Format: <file> <fully_qualified_lean_name> <obligation_closure_sha256>
 
@@ -10,12 +10,13 @@ bench/verify/ml_mobile/MlMobileQuantContracts.lean MlMobileQuantContracts.ml_mob
 # B17 [E] W1
 bench/verify/ml_mobile/MlMobileLayoutContracts.lean MlMobileLayoutContracts.ml_mobile_verify_layout_scale_index_bound_spec 4a68d3402d85cb98604f29fa201c20eab4f916c55d402fa1cdee874196c368d9
 
-# B27, B28, B29, B31, B34 [E] W1
+# B27, B28, B29, B31, B34 [E] W1 + B35 [E] W5
 bench/verify/ml_mobile/MlMobilePlanContracts.lean MlMobilePlanContracts.ml_mobile_verify_plan_bounds_check_no_overflow_spec 0b1623bd6d7c8bec75552b60cd6f285dd619a2611a1cdcf2fd903957e250a10e
 bench/verify/ml_mobile/MlMobilePlanContracts.lean MlMobilePlanContracts.ml_mobile_verify_plan_align_up_correct_spec d6fe258a5331eee65984a3a8efbf989fd4c3d113de6ee39e5551e378e109de88
 bench/verify/ml_mobile/MlMobilePlanContracts.lean MlMobilePlanContracts.ml_mobile_verify_plan_regions_fit_spec 477929ab3305d52983c3b4814ce8a1f44c597ebaeb2f052ddc4ff3ccd94c2c6c
 bench/verify/ml_mobile/MlMobilePlanContracts.lean MlMobilePlanContracts.ml_mobile_verify_plan_context_guard_spec 80ce7f17d457d7c470ebc0d6318aa7afebe5d0ff4a35efab5dcccc86f16cc433
 bench/verify/ml_mobile/MlMobilePlanContracts.lean MlMobilePlanContracts.ml_mobile_verify_plan_scratch_fits_spec d85d5743de8e5ba5e1243853e1a3ff4b15e17ef204ed672847f69b5e4bb22793
+bench/verify/ml_mobile/MlMobilePlanContracts.lean MlMobilePlanContracts.ml_mobile_verify_plan_encoder_kv_index_bound_spec fffdd399baa5da5db1b78fe2b14a785ea9cf6c9cc899987f69f1c37c607f3aaa
 
 # B1..B4 [M] W1 + B5..B10, B12 [M] W2 + B11 [M] W3
 bench/verify/ml_mobile/MlMobileQuantProofs.lean MlMobileQuantProofs.q8_0_block_dot_bound c32f0c906a77224819b10dad3cf297db68c7d44f78cf7145df4d73cdcd05e978
