@@ -1799,7 +1799,8 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
             )
         }
     }
-    val extraRoots = xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls)
+    val ebRoots = if (libP != null && xaFfiTgtHasEbHostP(tgtDesc) != null) xaFfiEbRtRoots() else null
+    val extraRoots = xaAppendFast(ebRoots, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls))
     val uRefs0 = if (usesJitP != null) null else xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)
     val ffiFl = if (usesJitP != null) Pair(true, true) else xaObjFfiTyFlags(exps, exts, cbs)
     val objAlts = if (usesJitP != null) null else xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, ffiFl.first, ffiFl.second, cmod2)
@@ -2197,12 +2198,16 @@ fun xaObjA64BuildIr(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMa
     }
     val exactP = !(usesJitP != null)
     val irRefs = if (usesJitP != null) null else xaObjA64IrsRtRefs(Pair(entryIr, Pair(expIr, Pair(cbIr, uIrs))), emptyMap(), null)
-    val extraRoots = xaObjA64JitRoots(
-        usesJitP,
-        xaObjA64DarwinMainRoots(
-            appleP,
-            libP,
-            xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, null, irRefs, bcloFlbls)
+    val ebRoots = if (libP != null && xaFfiTgtHasEbHostP(tgtDesc) != null) xaFfiEbRtRoots() else null
+    val extraRoots = xaAppendFast(
+        ebRoots,
+        xaObjA64JitRoots(
+            usesJitP,
+            xaObjA64DarwinMainRoots(
+                appleP,
+                libP,
+                xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, null, irRefs, bcloFlbls)
+            )
         )
     )
     val uRefs0 = xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null)
