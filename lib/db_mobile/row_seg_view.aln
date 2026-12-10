@@ -7,12 +7,13 @@
   (export ADRS-V2-VERSION ADRS-V2-HEADER-BYTES ADRS-V2-DIR-ENTRY-BYTES
     RowSegTableDir make-rowsegtabledir rowsegtabledir-tid rowsegtabledir-nrows rowsegtabledir-pk-off
     rowsegtabledir-row-offs-off rowsegtabledir-rows-end-off rowsegtabledir-data-start rowsegtabledir-data-end
+    rowsegtabledir-table rowsegtabledir-pk-idx
     RowSegView make-rowsegview rowsegview-payload rowsegview-schema-bytes rowsegview-schema rowsegview-tables
     RowSegSrc make-rowsegsrc rowsegsrc-tid rowsegsrc-seg-view rowsegsrc-delta-rows rowsegsrc-tombstones
     adrs-v2-payload-p row-seg-encode-v2 row-seg-encode-merged
     row-seg-open-view row-seg-open-adms row-seg-find-table row-seg-table-live-bytes
     row-seg-has row-seg-get row-seg-range row-seg-materialize-table
-    row-seg-materialize-overlay row-seg-range-overlay)
+    row-seg-materialize-overlay row-seg-range-overlay row-seg-range-overlay-budgeted)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -29,7 +30,10 @@
   ;; ADRS v2 table directory entry size in bytes: tid(8) nrows(4) pk-off(4) row-offs-off(4) rows-end-off(4).
   (def ADRS-V2-DIR-ENTRY-BYTES () -> i64 24)
 
-  ;; Validated table directory entry inside an opened ADRS v2 RowSegView.
+  ;; Maximum representable unsigned 32-bit offset in ADRS v2 headers, directories, and row-offset tables.
+  (def- ADRS-U32-MAX () -> i64 4294967295)
+
+  ;; Validated table directory entry inside an opened ADRS v2 RowSegView (carries validated MobileTable + pk-idx).
   (struct RowSegTableDir
     (tid i64)
     (nrows i64)
@@ -37,7 +41,9 @@
     (row-offs-off i64)
     (rows-end-off i64)
     (data-start i64)
-    (data-end i64))
+    (data-end i64)
+    (table val/MobileTable)
+    (pk-idx i64))
 
   ;; Zero-copy lazy view over an ADRS v2 row-checkpoint payload (opened in O(tables), zero row decode).
   (struct RowSegView
@@ -166,7 +172,7 @@
               (values o0 o1 t)
               (values 0 0 nil)))))))
 
-  ;; Decode one row at index idx of td with full P5 bounds and canonical DbVal validation.
+  ;; Decode one row at index idx of td with full P5 bounds, canonical DbVal, and MobileTable schema validation.
   (def- decode-row-at ((raw str) (td RowSegTableDir) (idx i64)) -> (res/Result dbt/DbRow cd/CodecErr)
     (bind (pk pk-ok) (read-pk-at raw td idx)
       (if (not pk-ok)
@@ -176,7 +182,11 @@
             (res/Err (cd/CodecBadPayload))
             (match (cd/dec-row-vals raw o0 o1)
               ((res/Err e) (res/Err e))
-              ((res/Ok vs) (res/Ok (dbt/make-dbrow pk vs)))))))))
+              ((res/Ok vs)
+               (match (val/validate-row-checked (rowsegtabledir-table td) (rowsegtabledir-pk-idx td)
+                                                (dbt/make-dbrow pk vs))
+                 ((res/Err _) (res/Err (cd/CodecBadPayload)))
+                 ((res/Ok crow) (res/Ok crow))))))))))
 
   ;; Binary search tables vector for exact tid (100% tail-recursive).
   (def- find-table-loop ((tbls (vec RowSegTableDir)) (tid i64) (lo i64) (hi i64)) -> (? RowSegTableDir)
@@ -210,15 +220,41 @@
       (if (or (fx< fixed-tot 0) (fx< data-bytes 0)) -1 (cd/add-u60 fixed-tot data-bytes))))
 
   ;; ---------------------------------------------------------------------------
-  ;; O(tables) Fail-Closed ADRS v2 Open & Validation (Zero Row Decoding)
+  ;; Fail-Closed ADRS v2 Open & Validation (Canonical Packing + PK/Offset Monotonicity)
   ;; ---------------------------------------------------------------------------
 
-  ;; Parse and P5-validate table directory entries [i..nt) in O(tables) time (100% tail-recursive).
+  ;; Look up MobileTable by tid in mts, or nil if absent (100% tail-recursive).
+  (def- find-mt-by-tid ((tid i64) (mts (list val/MobileTable))) -> (? val/MobileTable)
+    (cond
+      ((null mts) nil)
+      ((fx= (dbt/tableschema-id (val/mobiletable-schema (car mts))) tid) (car mts))
+      (t (find-mt-by-tid tid (cdr mts)))))
+
+  ;; Verify every PK in [i..nrows) is a valid canonical i61 and strictly ascending (100% tail-recursive).
+  (def- scan-pks-strict-asc ((raw str) (pk-off i64) (i i64) (nrows i64) (has-prev bool) (prev-pk i64)) -> bool
+    (if (fx>= i nrows)
+      t
+      (bind (pk ok) (cd/read-i61 raw (fx+ pk-off (fx* i 8)))
+        (if (or (not ok) (and has-prev (fx<= pk prev-pk)))
+          nil
+          (scan-pks-strict-asc raw pk-off (fx+ i 1) nrows t pk)))))
+
+  ;; Verify row offset array [i..nrows] is monotonically non-decreasing, <= end-off, and ends at end-off (tail-rec).
+  (def- scan-offs-mono ((raw str) (offs-off i64) (i i64) (nrows i64) (prev-o i64) (end-off i64)) -> bool
+    (if (fx> i nrows)
+      (fx= prev-o end-off)
+      (let ((oi (bytes-u32-at raw (fx+ offs-off (fx* i 4)))))
+        (if (or (fx< oi prev-o) (fx> oi end-off))
+          nil
+          (scan-offs-mono raw offs-off (fx+ i 1) nrows oi end-off)))))
+
+  ;; Parse and P5-validate table directory entries [i..nt) enforcing contiguous packing, strict PK order,
+  ;; and monotonic row offsets (100% tail-recursive).
   (def- parse-dir-loop ((raw str) (dir-off i64) (rows-off i64) (tot-len i64) (i i64) (nt i64)
                         (prev-tid i64) (prev-end i64) (mts (list val/MobileTable))
                         (out (!vec RowSegTableDir))) -> (res/Result (vec RowSegTableDir) cd/CodecErr)
     (if (fx>= i nt)
-      (res/Ok out)
+      (if (fx= prev-end tot-len) (res/Ok out) (res/Err (cd/CodecBadPayload)))
       (let* ((eoff (fx+ dir-off (fx* i (ADRS-V2-DIR-ENTRY-BYTES))))
              (tid-lo (bytes-u32-at raw eoff))
              (tid-hi (bytes-u32-at raw (fx+ eoff 4)))
@@ -229,27 +265,33 @@
              (pk-bytes (cd/mul-u60 nrows 8))
              (offs-bytes (cd/mul-u60 (fx+ nrows 1) 4))
              (pk-end (if (fx< pk-bytes 0) -1 (cd/add-u60 pk-off pk-bytes)))
-             (dstart (if (fx< offs-bytes 0) -1 (cd/add-u60 offs-off offs-bytes))))
+             (dstart (if (fx< offs-bytes 0) -1 (cd/add-u60 offs-off offs-bytes)))
+             (mt (find-mt-by-tid tid-lo mts)))
         (cond
           ((or (not (fx= tid-hi 0)) (fx<= tid-lo prev-tid) (fx> tid-lo 2147483647)
-               (not (cd/tid-in-mts-p tid-lo mts)) (fx> nrows (val/MAX-TABLE-ROWS)))
+               (null mt) (fx> nrows (val/MAX-TABLE-ROWS)))
            (res/Err (cd/CodecBadPayload)))
           ((or (fx< pk-bytes 0) (fx< offs-bytes 0) (fx< pk-end 0) (fx< dstart 0)
-               (fx< pk-off rows-off) (fx< pk-off prev-end) (not (fx= pk-end offs-off))
+               (fx< pk-off rows-off) (not (fx= pk-off prev-end)) (not (fx= pk-end offs-off))
                (fx> dstart end-off) (fx> end-off tot-len))
            (res/Err (cd/CodecBadPayload)))
           (t
-           (let* ((o0 (bytes-u32-at raw offs-off))
-                  (oN (bytes-u32-at raw (fx+ offs-off (fx* nrows 4))))
-                  (min-data (cd/mul-u60 nrows 2)))
-             (if (or (fx< min-data 0) (fx< o0 dstart) (fx> o0 oN) (fx> oN end-off)
-                     (fx< (fx- oN o0) min-data))
-               (res/Err (cd/CodecBadPayload))
-               (let ((td (make-rowsegtabledir tid-lo nrows pk-off offs-off end-off o0 oN)))
-                 (parse-dir-loop raw dir-off rows-off tot-len (fx+ i 1) nt tid-lo end-off mts
-                                 (vec-set out i td))))))))))
+           (match (val/validate-table mt)
+             ((res/Err _) (res/Err (cd/CodecSchemaErr)))
+             ((res/Ok pk-idx)
+              (let* ((o0 (bytes-u32-at raw offs-off))
+                     (oN (bytes-u32-at raw (fx+ offs-off (fx* nrows 4))))
+                     (min-data (cd/mul-u60 nrows 2)))
+                (if (or (fx< min-data 0) (not (fx= o0 dstart)) (not (fx= oN end-off))
+                        (fx< (fx- oN o0) min-data)
+                        (not (scan-pks-strict-asc raw pk-off 0 nrows nil 0))
+                        (not (scan-offs-mono raw offs-off 1 nrows o0 end-off)))
+                  (res/Err (cd/CodecBadPayload))
+                  (let ((td (make-rowsegtabledir tid-lo nrows pk-off offs-off end-off o0 oN mt pk-idx)))
+                    (parse-dir-loop raw dir-off rows-off tot-len (fx+ i 1) nt tid-lo end-off mts
+                                    (vec-set out i td))))))))))))
 
-  ;; Open an ADRS v2 row-segment payload in O(tables) time with zero row decoding and strict P5 bounds checks.
+  ;; Open an ADRS v2 row-segment payload with strict P5 bounds, contiguous packing, and PK/offset monotonicity checks.
   (def row-seg-open-view ((adrs-bytes str)) -> (res/Result RowSegView cd/CodecErr)
     (let ((n (len adrs-bytes)))
       (cond
@@ -271,9 +313,9 @@
                (match (cd/adsc-decode sb)
                  ((res/Err e) (res/Err e))
                  ((res/Ok sc)
-                  (let ((dummy (make-rowsegtabledir 0 0 0 0 0 0 0)))
-                    (match (parse-dir-loop adrs-bytes dir-off rows-off n 0 nt 0 rows-off
-                                           (cd/adscpayload-tables sc) (vec-make nt dummy))
+                  (let* ((mts (cd/adscpayload-tables sc))
+                         (dummy (make-rowsegtabledir 0 0 0 0 0 0 0 (car mts) 0)))
+                    (match (parse-dir-loop adrs-bytes dir-off rows-off n 0 nt 0 rows-off mts (vec-make nt dummy))
                       ((res/Err e) (res/Err e))
                       ((res/Ok tbls) (res/Ok (make-rowsegview adrs-bytes sb sc tbls))))))))))))))
 
@@ -432,52 +474,66 @@
       (take-delta-rows (cdr dks) delta limit (fx+ cnt 1) (cons (get delta (car dks)) acc))))
 
   ;; Two-pointer sorted merge of RowSegView[idx..nrows) and sorted delta keys dks in [lo-pk, hi-pk],
-  ;; skipping tombstones, overriding matching PKs with delta, and stopping at limit (100% tail-recursive).
+  ;; skipping tombstones (charging up to max-skips; returns `(nil . -1)` on skip-budget exceeded),
+  ;; overriding matching PKs with delta, and stopping at limit (100% tail-recursive).
   (def- merge-range-loop ((raw str) (td RowSegTableDir) (idx i64) (dks (list i64)) (delta (map i64 dbt/DbRow))
-                          (tombs (map i64 bool)) (hi-pk i64) (limit i64) (cnt i64) (has-prev bool) (prev-pk i64)
-                          (acc (list dbt/DbRow))) -> (res/Result (list dbt/DbRow) cd/CodecErr)
+                          (tombs (map i64 bool)) (hi-pk i64) (limit i64) (cnt i64) (max-skips i64) (skips i64)
+                          (has-prev bool) (prev-pk i64) (acc (list dbt/DbRow)))
+      -> (res/Result (pair (list dbt/DbRow) i64) cd/CodecErr)
     (cond
-      ((fx>= cnt limit) (res/Ok (reverse acc)))
-      ((fx>= idx (rowsegtabledir-nrows td)) (res/Ok (take-delta-rows dks delta limit cnt acc)))
+      ((fx>= cnt limit) (res/Ok (cons (reverse acc) skips)))
+      ((fx>= idx (rowsegtabledir-nrows td)) (res/Ok (cons (take-delta-rows dks delta limit cnt acc) skips)))
       (t
        (bind (spk ok) (read-pk-at raw td idx)
          (cond
            ((or (not ok) (and has-prev (fx<= spk prev-pk))) (res/Err (cd/CodecBadPayload)))
-           ((fx> spk hi-pk) (res/Ok (take-delta-rows dks delta limit cnt acc)))
+           ((fx> spk hi-pk) (res/Ok (cons (take-delta-rows dks delta limit cnt acc) skips)))
            ((has tombs spk)
-            (merge-range-loop raw td (fx+ idx 1) dks delta tombs hi-pk limit cnt t spk acc))
+            (let ((ns (fx+ skips 1)))
+              (if (fx> ns max-skips)
+                (res/Ok (cons nil -1))
+                (merge-range-loop raw td (fx+ idx 1) dks delta tombs hi-pk limit cnt max-skips ns t spk acc))))
            ((and (not (null dks)) (fx< (car dks) spk))
             (let ((dk (car dks)))
-              (merge-range-loop raw td idx (cdr dks) delta tombs hi-pk limit (fx+ cnt 1) has-prev prev-pk
-                                (cons (get delta dk) acc))))
+              (merge-range-loop raw td idx (cdr dks) delta tombs hi-pk limit (fx+ cnt 1) max-skips skips
+                                has-prev prev-pk (cons (get delta dk) acc))))
            ((and (not (null dks)) (fx= (car dks) spk))
             (let ((dk (car dks)))
-              (merge-range-loop raw td (fx+ idx 1) (cdr dks) delta tombs hi-pk limit (fx+ cnt 1) t spk
-                                (cons (get delta dk) acc))))
+              (merge-range-loop raw td (fx+ idx 1) (cdr dks) delta tombs hi-pk limit (fx+ cnt 1) max-skips skips
+                                t spk (cons (get delta dk) acc))))
            (t
             (match (decode-row-at raw td idx)
               ((res/Err e) (res/Err e))
               ((res/Ok r)
-               (merge-range-loop raw td (fx+ idx 1) dks delta tombs hi-pk limit (fx+ cnt 1) t spk
-                                 (cons r acc))))))))))
+               (merge-range-loop raw td (fx+ idx 1) dks delta tombs hi-pk limit (fx+ cnt 1) max-skips skips
+                                 t spk (cons r acc))))))))))
 
-  ;; Query up to limit live rows in [lo-pk, hi-pk] merging optional RowSegView + delta + tombstones in ascending order.
-  (def row-seg-range-overlay ((view (? RowSegView)) (tid i64) (delta (map i64 dbt/DbRow)) (tombs (map i64 bool))
-                              (lo-pk i64) (hi-pk i64) (limit i64)) -> (res/Result (list dbt/DbRow) cd/CodecErr)
+  ;; Query up to limit live rows in [lo-pk, hi-pk] merging RowSegView + delta + tombstones with a tombstone-skip cap;
+  ;; returns `(rows . skips)` where `skips == -1` indicates `max-skips` was exceeded.
+  (def row-seg-range-overlay-budgeted ((view (? RowSegView)) (tid i64) (delta (map i64 dbt/DbRow))
+                                       (tombs (map i64 bool)) (lo-pk i64) (hi-pk i64) (limit i64) (max-skips i64))
+      -> (res/Result (pair (list dbt/DbRow) i64) cd/CodecErr)
     (if (or (fx> lo-pk hi-pk) (fx<= limit 0))
-      (res/Ok nil)
+      (res/Ok (cons nil 0))
       (let ((dks (sort-i64-fast (filter-keys-in-range (map-keys delta) lo-pk hi-pk nil))))
         (if (null view)
-          (res/Ok (take-delta-rows dks delta limit 0 nil))
+          (res/Ok (cons (take-delta-rows dks delta limit 0 nil) 0))
           (let ((td (row-seg-find-table view tid)))
             (if (null td)
-              (res/Ok (take-delta-rows dks delta limit 0 nil))
+              (res/Ok (cons (take-delta-rows dks delta limit 0 nil) 0))
               (let ((raw (rowsegview-payload view))
                     (nr (rowsegtabledir-nrows td)))
                 (match (bsearch-lower raw td lo-pk 0 nr nil 0 nil 0)
                   ((res/Err e) (res/Err e))
                   ((res/Ok start)
-                   (merge-range-loop raw td start dks delta tombs hi-pk limit 0 nil 0 nil))))))))))
+                   (merge-range-loop raw td start dks delta tombs hi-pk limit 0 max-skips 0 nil 0 nil))))))))))
+
+  ;; Query up to limit live rows in [lo-pk, hi-pk] merging optional RowSegView + delta + tombstones in ascending order.
+  (def row-seg-range-overlay ((view (? RowSegView)) (tid i64) (delta (map i64 dbt/DbRow)) (tombs (map i64 bool))
+                              (lo-pk i64) (hi-pk i64) (limit i64)) -> (res/Result (list dbt/DbRow) cd/CodecErr)
+    (match (row-seg-range-overlay-budgeted view tid delta tombs lo-pk hi-pk limit (val/MAX-TABLE-ROWS))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
 
   ;; ---------------------------------------------------------------------------
   ;; ADRS v2 Encoders (From Sorted Table Rows OR Streaming Merged RowSegView)
@@ -562,37 +618,47 @@
              ((s3 !strbuf) (strbuf-push-str! s2 (enctableblk-data-bytes b))))
         (push-table-bodies! s3 (cdr blks) end-off))))
 
-  ;; Compute total byte size of all pre-encoded table blocks (100% tail-recursive).
+  ;; Compute total byte size of all pre-encoded table blocks using checked u60 math (returns -1 on overflow).
   (def- sum-blks-bytes ((blks (list EncTableBlk)) (acc i64)) -> i64
     (if (null blks)
       acc
-      (let* ((b (car blks)) (nr (enctableblk-nrows b)))
-        (sum-blks-bytes (cdr blks)
-                        (fx+ acc (fx+ (fx* nr 8) (fx+ (fx* (fx+ nr 1) 4) (len (enctableblk-data-bytes b)))))))))
+      (let* ((b (car blks))
+             (nr (enctableblk-nrows b))
+             (pk-b (cd/mul-u60 nr 8))
+             (of-b (cd/mul-u60 (fx+ nr 1) 4))
+             (b1 (if (or (fx< pk-b 0) (fx< of-b 0)) -1 (cd/add-u60 pk-b of-b)))
+             (b2 (if (fx< b1 0) -1 (cd/add-u60 b1 (len (enctableblk-data-bytes b)))))
+             (nxt (if (fx< b2 0) -1 (cd/add-u60 acc b2))))
+        (if (fx< nxt 0) -1 (sum-blks-bytes (cdr blks) nxt)))))
 
-  ;; Assemble final ADRS v2 byte string from validated adsc-bytes and pre-encoded table blocks.
-  (def- assemble-adrs-v2 ((adsc-bytes str) (blks (list EncTableBlk))) -> str
+  ;; Assemble final ADRS v2 byte string from validated adsc-bytes and pre-encoded table blocks, enforcing that
+  ;; every emitted u32 header, directory, and row offset fits <= 4294967295 (zero u32 truncation).
+  (def- assemble-adrs-v2 ((adsc-bytes str) (blks (list EncTableBlk))) -> (res/Result str cd/CodecErr)
     (let* ((slen (len adsc-bytes))
            (nt (len blks))
-           (dir-off (fx+ (ADRS-V2-HEADER-BYTES) slen))
-           (rows-off (fx+ dir-off (fx* nt (ADRS-V2-DIR-ENTRY-BYTES))))
-           (tot (fx+ rows-off (sum-blks-bytes blks 0)))
-           ((s0 !strbuf) (strbuf-push-u32!
-                           (strbuf-push-u32!
-                             (strbuf-push-u32!
+           (dir-off (cd/add-u60 (ADRS-V2-HEADER-BYTES) slen))
+           (dir-bytes (cd/mul-u60 nt (ADRS-V2-DIR-ENTRY-BYTES)))
+           (rows-off (if (or (fx< dir-off 0) (fx< dir-bytes 0)) -1 (cd/add-u60 dir-off dir-bytes)))
+           (blks-bytes (sum-blks-bytes blks 0))
+           (tot (if (or (fx< rows-off 0) (fx< blks-bytes 0)) -1 (cd/add-u60 rows-off blks-bytes))))
+      (if (or (fx< tot 0) (fx> tot (ADRS-U32-MAX)))
+        (res/Err (cd/CodecBadArg))
+        (let* (((s0 !strbuf) (strbuf-push-u32!
                                (strbuf-push-u32!
                                  (strbuf-push-u32!
-                                   (strbuf-push-str! (strbuf-new tot) "ADRS")
-                                   (ADRS-V2-VERSION))
-                                 nt)
-                               dir-off)
-                             rows-off)
-                           slen))
-           ((s1 !strbuf) (strbuf-push-str! s0 adsc-bytes))
-           ((s2 !strbuf) (push-dir-entries! s1 blks rows-off)))
-      (strbuf-to-str (push-table-bodies! s2 blks rows-off))))
+                                   (strbuf-push-u32!
+                                     (strbuf-push-u32!
+                                       (strbuf-push-str! (strbuf-new tot) "ADRS")
+                                       (ADRS-V2-VERSION))
+                                     nt)
+                                   dir-off)
+                                 rows-off)
+                               slen))
+               ((s1 !strbuf) (strbuf-push-str! s0 adsc-bytes))
+               ((s2 !strbuf) (push-dir-entries! s1 blks rows-off)))
+          (res/Ok (strbuf-to-str (push-table-bodies! s2 blks rows-off)))))))
 
-  ;; Encode sorted table rows into canonical ADRS v2 bytes (validates embedded ADSC schema and strict ordering).
+  ;; Encode sorted table rows into canonical ADRS v2 bytes (validates embedded ADSC schema, ordering, and u32 bounds).
   (def row-seg-encode-v2 ((adsc-bytes str) (table-rows (list cd/AdrsTableRows))) -> (res/Result str cd/CodecErr)
     (if (fx> (len table-rows) (val/MAX-TABLES))
       (res/Err (cd/CodecBadArg))
@@ -601,40 +667,59 @@
         ((res/Ok sc)
          (match (enc-all-v2-tables table-rows 0 (cd/adscpayload-tables sc) nil)
            ((res/Err e) (res/Err e))
-           ((res/Ok blks) (res/Ok (assemble-adrs-v2 adsc-bytes blks))))))))
+           ((res/Ok blks) (assemble-adrs-v2 adsc-bytes blks)))))))
 
-  ;; Count live merged rows and total row-data bytes for streaming merge of td + sorted dks + tombs (tail-rec).
+  ;; Validate one delta row against td's MobileTable schema before merging into a checkpoint.
+  (def- delta-row-valid-p ((td RowSegTableDir) (r dbt/DbRow)) -> bool
+    (match (val/validate-row-checked (rowsegtabledir-table td) (rowsegtabledir-pk-idx td) r)
+      ((res/Ok _) t)
+      ((res/Err _) nil)))
+
+  ;; Count live merged rows and total row-data bytes for streaming merge of td + sorted dks + tombs,
+  ;; enforcing strict segment PK monotonicity and delta row validity (tail-rec).
   (def- count-merged-table ((raw str) (td RowSegTableDir) (idx i64) (dks (list i64)) (delta (map i64 dbt/DbRow))
-                            (tombs (map i64 bool)) (nr-acc i64) (db-acc i64))
+                            (tombs (map i64 bool)) (has-prev bool) (prev-pk i64) (nr-acc i64) (db-acc i64))
       -> (res/Result (pair i64 i64) cd/CodecErr)
     (cond
       ((fx>= idx (rowsegtabledir-nrows td))
        (if (null dks)
          (res/Ok (cons nr-acc db-acc))
-         (let ((sz (row-vals-enc-size (get delta (car dks)))))
-           (count-merged-table raw td idx (cdr dks) delta tombs (fx+ nr-acc 1) (fx+ db-acc sz)))))
+         (let ((r (get delta (car dks))))
+           (if (not (delta-row-valid-p td r))
+             (res/Err (cd/CodecBadArg))
+             (count-merged-table raw td idx (cdr dks) delta tombs has-prev prev-pk
+                                 (fx+ nr-acc 1) (fx+ db-acc (row-vals-enc-size r)))))))
       (t
        (bind (spk ok) (read-pk-at raw td idx)
          (cond
-           ((not ok) (res/Err (cd/CodecBadPayload)))
-           ((has tombs spk) (count-merged-table raw td (fx+ idx 1) dks delta tombs nr-acc db-acc))
+           ((or (not ok) (and has-prev (fx<= spk prev-pk))) (res/Err (cd/CodecBadPayload)))
+           ((has tombs spk)
+            (count-merged-table raw td (fx+ idx 1) dks delta tombs t spk nr-acc db-acc))
            ((and (not (null dks)) (fx< (car dks) spk))
-            (let ((sz (row-vals-enc-size (get delta (car dks)))))
-              (count-merged-table raw td idx (cdr dks) delta tombs (fx+ nr-acc 1) (fx+ db-acc sz))))
+            (let ((r (get delta (car dks))))
+              (if (not (delta-row-valid-p td r))
+                (res/Err (cd/CodecBadArg))
+                (count-merged-table raw td idx (cdr dks) delta tombs has-prev prev-pk
+                                    (fx+ nr-acc 1) (fx+ db-acc (row-vals-enc-size r))))))
            ((and (not (null dks)) (fx= (car dks) spk))
-            (let ((sz (row-vals-enc-size (get delta (car dks)))))
-              (count-merged-table raw td (fx+ idx 1) (cdr dks) delta tombs (fx+ nr-acc 1) (fx+ db-acc sz))))
+            (let ((r (get delta (car dks))))
+              (if (not (delta-row-valid-p td r))
+                (res/Err (cd/CodecBadArg))
+                (count-merged-table raw td (fx+ idx 1) (cdr dks) delta tombs t spk
+                                    (fx+ nr-acc 1) (fx+ db-acc (row-vals-enc-size r))))))
            (t
             (bind (o0 o1 sp-ok) (read-row-span raw td idx)
               (if (not sp-ok)
                 (res/Err (cd/CodecBadPayload))
-                (count-merged-table raw td (fx+ idx 1) dks delta tombs (fx+ nr-acc 1)
+                (count-merged-table raw td (fx+ idx 1) dks delta tombs t spk (fx+ nr-acc 1)
                                     (fx+ db-acc (fx- o1 o0)))))))))))
 
-  ;; Stream-merge td + sorted dks + tombs into EncTableBlk, raw-copying unchanged row payload slices (tail-rec).
+  ;; Stream-merge td + sorted dks + tombs into EncTableBlk, schema-validating every segment row before copying
+  ;; and enforcing strict segment PK monotonicity (100% tail-recursive).
   (def- enc-merged-loop ((raw str) (td RowSegTableDir) (idx i64) (dks (list i64)) (delta (map i64 dbt/DbRow))
-                         (tombs (map i64 bool)) (out-i i64) (rel-off i64) (pk-sb !strbuf) (offs (!vec i64))
-                         (dat-sb !strbuf)) -> (res/Result (pair str (pair (vec i64) str)) cd/CodecErr)
+                         (tombs (map i64 bool)) (has-prev bool) (prev-pk i64) (out-i i64) (rel-off i64)
+                         (pk-sb !strbuf) (offs (!vec i64)) (dat-sb !strbuf))
+      -> (res/Result (pair str (pair (vec i64) str)) cd/CodecErr)
     (cond
       ((fx>= idx (rowsegtabledir-nrows td))
        (if (null dks)
@@ -642,35 +727,38 @@
          (let* ((dk (car dks)) (r (get delta dk)) (sz (row-vals-enc-size r))
                 ((pk1 !strbuf) (cd/push-i61! pk-sb dk))
                 ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
-           (enc-merged-loop raw td idx (cdr dks) delta tombs (fx+ out-i 1) (fx+ rel-off sz)
+           (enc-merged-loop raw td idx (cdr dks) delta tombs has-prev prev-pk (fx+ out-i 1) (fx+ rel-off sz)
                             pk1 (vec-set offs out-i rel-off) dat1))))
       (t
        (bind (spk ok) (read-pk-at raw td idx)
          (cond
-           ((not ok) (res/Err (cd/CodecBadPayload)))
+           ((or (not ok) (and has-prev (fx<= spk prev-pk))) (res/Err (cd/CodecBadPayload)))
            ((has tombs spk)
-            (enc-merged-loop raw td (fx+ idx 1) dks delta tombs out-i rel-off pk-sb offs dat-sb))
+            (enc-merged-loop raw td (fx+ idx 1) dks delta tombs t spk out-i rel-off pk-sb offs dat-sb))
            ((and (not (null dks)) (fx< (car dks) spk))
             (let* ((dk (car dks)) (r (get delta dk)) (sz (row-vals-enc-size r))
                    ((pk1 !strbuf) (cd/push-i61! pk-sb dk))
                    ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
-              (enc-merged-loop raw td idx (cdr dks) delta tombs (fx+ out-i 1) (fx+ rel-off sz)
+              (enc-merged-loop raw td idx (cdr dks) delta tombs has-prev prev-pk (fx+ out-i 1) (fx+ rel-off sz)
                                pk1 (vec-set offs out-i rel-off) dat1)))
            ((and (not (null dks)) (fx= (car dks) spk))
             (let* ((dk (car dks)) (r (get delta dk)) (sz (row-vals-enc-size r))
                    ((pk1 !strbuf) (cd/push-i61! pk-sb dk))
                    ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
-              (enc-merged-loop raw td (fx+ idx 1) (cdr dks) delta tombs (fx+ out-i 1) (fx+ rel-off sz)
+              (enc-merged-loop raw td (fx+ idx 1) (cdr dks) delta tombs t spk (fx+ out-i 1) (fx+ rel-off sz)
                                pk1 (vec-set offs out-i rel-off) dat1)))
            (t
-            (bind (o0 o1 sp-ok) (read-row-span raw td idx)
-              (if (not sp-ok)
-                (res/Err (cd/CodecBadPayload))
-                (let* ((sz (fx- o1 o0))
-                       ((pk1 !strbuf) (cd/push-i61! pk-sb spk))
-                       ((dat1 !strbuf) (strbuf-push-str! dat-sb (sub raw o0 o1))))
-                  (enc-merged-loop raw td (fx+ idx 1) dks delta tombs (fx+ out-i 1) (fx+ rel-off sz)
-                                   pk1 (vec-set offs out-i rel-off) dat1))))))))))
+            (match (decode-row-at raw td idx)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (bind (o0 o1 sp-ok) (read-row-span raw td idx)
+                 (if (not sp-ok)
+                   (res/Err (cd/CodecBadPayload))
+                   (let* ((sz (fx- o1 o0))
+                          ((pk1 !strbuf) (cd/push-i61! pk-sb spk))
+                          ((dat1 !strbuf) (strbuf-push-str! dat-sb (sub raw o0 o1))))
+                     (enc-merged-loop raw td (fx+ idx 1) dks delta tombs t spk (fx+ out-i 1) (fx+ rel-off sz)
+                                      pk1 (vec-set offs out-i rel-off) dat1))))))))))))
 
   ;; Collect sorted rows from delta map using sorted key list dks (100% tail-recursive).
   (def- delta-rows-by-pks ((dks (list i64)) (delta (map i64 dbt/DbRow)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
@@ -687,7 +775,7 @@
                 (enc-table-rows-loop rs 0 0 (strbuf-new (fx* nr 8)) (vec-make (fx+ nr 1) 0) (strbuf-new dbytes))
             (res/Ok (make-enctableblk tid nr pk-b roffs dat-b)))))))
 
-  ;; Pre-encode one RowSegSrc table (raw-copying unchanged rows from seg-view when present).
+  ;; Pre-encode one RowSegSrc table (schema-validating unchanged rows from seg-view when present).
   (def- enc-one-src ((src RowSegSrc)) -> (res/Result EncTableBlk cd/CodecErr)
     (let* ((tid (rowsegsrc-tid src))
            (sv (rowsegsrc-seg-view src))
@@ -700,13 +788,13 @@
           (if (null td)
             (enc-one-src-delta tid dks delta)
             (let ((raw (rowsegview-payload sv)))
-              (match (count-merged-table raw td 0 dks delta tombs 0 0)
+              (match (count-merged-table raw td 0 dks delta tombs nil 0 0 0)
                 ((res/Err e) (res/Err e))
                 ((res/Ok pr)
                  (let ((nr (car pr)) (dbytes (cdr pr)))
                    (if (fx> nr (val/MAX-TABLE-ROWS))
                      (res/Err (cd/CodecBadArg))
-                     (match (enc-merged-loop raw td 0 dks delta tombs 0 0 (strbuf-new (fx* nr 8))
+                     (match (enc-merged-loop raw td 0 dks delta tombs nil 0 0 0 (strbuf-new (fx* nr 8))
                                              (vec-make (fx+ nr 1) 0) (strbuf-new dbytes))
                        ((res/Err e) (res/Err e))
                        ((res/Ok res-p)
@@ -725,7 +813,7 @@
             ((res/Ok blk) (enc-all-srcs (cdr srcs) tid mts (cons blk acc))))))))
 
   ;; Encode canonical ADRS v2 directly from RowSegSrc list (merging optional RowSegView + delta + tombstones
-  ;; without decoding unchanged segment rows).
+  ;; with schema validation and u32 offset bounds enforcement).
   (def row-seg-encode-merged ((adsc-bytes str) (srcs (list RowSegSrc))) -> (res/Result str cd/CodecErr)
     (if (fx> (len srcs) (val/MAX-TABLES))
       (res/Err (cd/CodecBadArg))
@@ -734,4 +822,4 @@
         ((res/Ok sc)
          (match (enc-all-srcs srcs 0 (cd/adscpayload-tables sc) nil)
            ((res/Err e) (res/Err e))
-           ((res/Ok blks) (res/Ok (assemble-adrs-v2 adsc-bytes blks)))))))))
+           ((res/Ok blks) (assemble-adrs-v2 adsc-bytes blks))))))))
