@@ -290,8 +290,48 @@
                 (t (scan-chain-pass1 evs (fx+ i 1) n (res/Some esha) files fresh-rep (put by-sha esha e) repaired)))))))
         (_ (res/Err (cat "domain1[e" (str i) "]: log entry must be object"))))))
 
-  ;; Pass 2 over log entries: verify every non-repaired archive/sidecar hash and every intact quality_archived 37-field key.
-  (def- scan-archives-pass2 ((evs bj/JArrVec) (i i64) (n i64) (files (map str str)) (repaired (map str i64)))
+  ;; Validate a cohort's replay_bundle_file snapshot (BP-22): MUST exist, parse as object, contain both
+  ;; validated non-placeholder `corpus` matching pinned corpus.json AND `models` matching pinned models.json
+  ;; (zero silent fallback, zero unvalidated bundle override!).
+  (def- validate-bundle-snapshot ((bf str) (files (map str str))
+                                  (live-corpus bj/JObjMap) (live-models bj/JObjMap)) -> (res/Result (pair (pair bj/JObjMap bj/JObjMap) bj/JArrVec) str)
+    (if (not (has files bf))
+      (res/Err (cat "replay_bundle_file missing: " bf))
+      (match (bj/parse-jval (get files bf))
+        ((res/Err err) (res/Err (cat "replay_bundle_file bad JSON: " err)))
+        ((res/Ok bv)
+          (match (bj/jobj-val bv)
+            ((res/None) (res/Err "replay_bundle_file must be JSON object"))
+            ((res/Some bm)
+              (match (bj/obj-obj bm "corpus")
+                ((res/None) (res/Err "replay_bundle_file missing required corpus snapshot"))
+                ((res/Some bc)
+                  (match (bq/validate-corpus bc)
+                    ((res/Err err) (res/Err (cat "replay_bundle_file invalid corpus snapshot: " err)))
+                    ((res/Ok _)
+                      (cond
+                        ((not (equal (bj/obj-str bc "status" "") "verified"))
+                         (res/Err "replay_bundle_file corpus snapshot must have status=verified"))
+                        ((not (bj/jcs-equal? (bj/JObj bc) (bj/JObj live-corpus)))
+                         (res/Err "replay_bundle_file corpus snapshot diverges from pinned corpus.json"))
+                        (t
+                         (match (bj/obj-obj bm "models")
+                           ((res/None) (res/Err "replay_bundle_file missing required models snapshot"))
+                           ((res/Some bm-mod)
+                             (cond
+                               ((not (bj/jcs-equal? (bj/JObj bm-mod) (bj/JObj live-models)))
+                                (res/Err "replay_bundle_file models snapshot diverges from pinned models.json"))
+                               ((and (bj/obj-has bm "delegate_probes") (not (bj/obj-null? bm "delegate_probes")))
+                                (match (bj/obj-arr bm "delegate_probes")
+                                  ((res/None) (res/Err "replay_bundle_file delegate_probes must be array"))
+                                  ((res/Some dp) (res/Ok (cons (cons live-corpus live-models) dp)))))
+                               (t
+                                (res/Ok (cons (cons live-corpus live-models) (vec)))))))))))))))))))
+
+  ;; Pass 2 over log entries: verify every non-repaired archive/sidecar hash, every intact quality_archived 37-field key,
+  ;; and every intact cohort_registered replay_bundle_file corpus/models snapshot binding (BP-22).
+  (def- scan-archives-pass2 ((evs bj/JArrVec) (i i64) (n i64) (files (map str str)) (repaired (map str i64))
+                             (corpus bj/JObjMap) (models bj/JObjMap))
     -> (res/Result bool str)
     (if (fx>= i n)
       (res/Ok t)
@@ -300,10 +340,14 @@
          (let ((et (bj/obj-str e "event_type" ""))
                (esha (bj/obj-str e "entry_sha256" "")))
            (cond
-             ((has repaired esha) (scan-archives-pass2 evs (fx+ i 1) n files repaired))
-             ((not (repair-target-type? et)) (scan-archives-pass2 evs (fx+ i 1) n files repaired))
+             ((has repaired esha) (scan-archives-pass2 evs (fx+ i 1) n files repaired corpus models))
+             ((not (repair-target-type? et)) (scan-archives-pass2 evs (fx+ i 1) n files repaired corpus models))
              ((not (entry-archive-intact? e files))
               (res/Err (cat "domain1[e" (str i) "]: missing or hash-mismatched immutable archive/sidecar for " et)))
+             ((equal et "cohort_registered")
+              (match (validate-bundle-snapshot (bj/obj-str e "replay_bundle_file" "") files corpus models)
+                ((res/Err err) (res/Err (cat "domain1[e" (str i) "]: " err)))
+                ((res/Ok _) (scan-archives-pass2 evs (fx+ i 1) n files repaired corpus models))))
              ((equal et "quality_archived")
               (match (bj/obj-obj e "quality_key_fields")
                 ((res/None) (res/Err (cat "domain1[e" (str i) "]: quality_archived missing quality_key_fields")))
@@ -318,9 +362,9 @@
                          ((res/Err err) (res/Err (cat "domain1[e" (str i) "]: " err)))
                          ((res/Ok dk)
                           (if (bj/jcs-equal? (bj/JObj kf) (bj/JObj dk))
-                            (scan-archives-pass2 evs (fx+ i 1) n files repaired)
+                            (scan-archives-pass2 evs (fx+ i 1) n files repaired corpus models)
                             (res/Err (cat "domain1[e" (str i) "]: quality_key_fields diverges from archived row Q"))))))))))))
-             (t (scan-archives-pass2 evs (fx+ i 1) n files repaired)))))
+             (t (scan-archives-pass2 evs (fx+ i 1) n files repaired corpus models)))))
         (_ (res/Err "domain1: entry must be object")))))
 
   ;; ---- Forward Prefix Replay & Absorbing 1 -> 2 -> 3 -> 4 Sweep ----
@@ -816,22 +860,10 @@
       ((res/Ok xs) xs)
       ((res/Err _) nil)))
 
-  ;; Load frozen corpus, models, and delegate_probes[] from cohort's replay_bundle_file (falling back to live pins).
+  ;; Load validated corpus, models, and delegate_probes[] from cohort's replay_bundle_file (fail-closed, BP-22).
   (def- load-bundle-context ((c CohortState) (files (map str str)) (live-corpus bj/JObjMap) (live-models bj/JObjMap))
-    -> (pair (pair bj/JObjMap bj/JObjMap) bj/JArrVec)
-    (let ((bf (cohortstate-bundle-file c)))
-      (if (not (has files bf))
-        (cons (cons live-corpus live-models) (vec))
-        (match (bj/parse-jval (get files bf))
-          ((res/Err _) (cons (cons live-corpus live-models) (vec)))
-          ((res/Ok bv)
-           (match (bj/jobj-val bv)
-             ((res/None) (cons (cons live-corpus live-models) (vec)))
-             ((res/Some bm)
-              (let ((fc (match (bj/obj-obj bm "corpus") ((res/Some m) m) ((res/None) live-corpus)))
-                    (fm (match (bj/obj-obj bm "models") ((res/Some m) m) ((res/None) live-models)))
-                    (dp (match (bj/obj-arr bm "delegate_probes") ((res/Some a) a) ((res/None) (vec)))))
-                (cons (cons fc fm) dp)))))))))
+    -> (res/Result (pair (pair bj/JObjMap bj/JObjMap) bj/JArrVec) str)
+    (validate-bundle-snapshot (cohortstate-bundle-file c) files live-corpus live-models))
 
   ;; Full replay output for an intact session_terminal.
   (struct TermReplayOut
@@ -842,7 +874,7 @@
     (cited-shas (list str))
     (jobj (res/Option bj/JObjMap)))
 
-  ;; Evaluate intact session_terminal archive via REAL Step 0..3 quality, delegate, K/K_base, and manifest replay (BP-01/BP-03).
+  ;; Evaluate intact session_terminal archive via REAL Step 0..3 quality, delegate, K/K_base, and manifest replay (BP-01/BP-03/BP-22).
   (def- replay-intact-terminal ((c CohortState) (sid str) (tkind str) (arch bj/JObjMap)
                                 (st LogState) (evs bj/JArrVec) (files (map str str))
                                 (t-idx i64) (corpus bj/JObjMap) (models bj/JObjMap)) -> TermReplayOut
@@ -852,42 +884,44 @@
        (match (bj/obj-obj arch "comparator_row")
          ((res/None) (make-termreplayout nil (res/None) "" "" nil (res/None)))
          ((res/Some crow)
-          (let* ((met (cohortstate-metric c))
-                 (da (match (bj/obj-obj arow "device") ((res/Some m) m) ((res/None) (map))))
-                 (osb (bj/obj-str da "os_build" ""))
-                 (brb (bj/obj-str da "browser_build" "n/a"))
-                 (os-const (or (fx= (len (cohortstate-obs-os-build c)) 0)
-                               (equal (cohortstate-obs-os-build c) osb)))
-                 (br-const (or (fx= (len (cohortstate-obs-browser-build c)) 0)
-                               (equal (cohortstate-obs-browser-build c) brb)))
-                 (ps (get (cohortstate-planned-map c) sid))
-                 (rp-ok (= (bj/obj-int arow "r_planned" -1) (bj/obj-int ps "r_planned" -2)))
-                 (pids-ok (bj/jcs-equal? (bj/obj-get arow "pair_ids") (bj/obj-get ps "planned_pair_ids")))
-                 ;; BP-03: re-derive K and K_base from archived rows and require exact match + all static keys present!
-                 (k-ok (and (equal (derive-claim-key arow crow met) (cohortstate-ckey c))
-                            (equal (derive-claim-key-base arow crow met) (cohortstate-ckey-base c))))
-                 (stat-ok (and k-ok
-                               (row-matches-reg-static? arow (cohortstate-reg-a c))
-                               (row-matches-reg-static? crow (cohortstate-reg-c c))))
-                 (plm (bs/placement-mismatched? arow crow))
-                 (bctx (load-bundle-context c files corpus models))
-                 (eff-corpus (car (car bctx)))
-                 (eff-models (cdr (car bctx)))
-                 (probes (cdr bctx))
-                 ;; BP-01: REAL end-to-end Steps 0..3 replay with governing quality_archived (< t-idx), delegates (< reg-idx), manifests!
-                 (fr (br/eval-full-verdict arow crow met (res/Some (cohortstate-cid c))
-                                           evs files eff-corpus eff-models probes
-                                           (fx- t-idx 1) (fx- (cohortstate-reg-idx c) 1) arch t))
-                 (vr (br/fullreplay-verdict fr))
-                 (shead-a (bj/obj-str arow "start_registry_head_sha256" ""))
-                 (batch-ok (if (or (fx= (len shead-a) 0) (not (has (logstate-batches st) sid)))
-                             t
-                             (let ((b (get (logstate-batches st) sid)))
-                               (and (equal shead-a (startbatch-last-sha b)) (fx> t-idx (startbatch-last-idx b))))))
-                 (elig (and (equal tkind "completed") batch-ok os-const br-const rp-ok pids-ok stat-ok
-                            (not plm) (equal (bs/verdictresult-verdict vr) "win"))))
-            (make-termreplayout elig (bs/verdictresult-win-ratio vr) osb brb
-                                (br/fullreplay-cited-shas fr) (res/Some (br/fullreplay-jobj fr)))))))))
+          (match (load-bundle-context c files corpus models)
+            ((res/Err _) (make-termreplayout nil (res/None) "" "" nil (res/None)))
+            ((res/Ok bctx)
+             (let* ((met (cohortstate-metric c))
+                    (da (match (bj/obj-obj arow "device") ((res/Some m) m) ((res/None) (map))))
+                    (osb (bj/obj-str da "os_build" ""))
+                    (brb (bj/obj-str da "browser_build" "n/a"))
+                    (os-const (or (fx= (len (cohortstate-obs-os-build c)) 0)
+                                  (equal (cohortstate-obs-os-build c) osb)))
+                    (br-const (or (fx= (len (cohortstate-obs-browser-build c)) 0)
+                                  (equal (cohortstate-obs-browser-build c) brb)))
+                    (ps (get (cohortstate-planned-map c) sid))
+                    (rp-ok (= (bj/obj-int arow "r_planned" -1) (bj/obj-int ps "r_planned" -2)))
+                    (pids-ok (bj/jcs-equal? (bj/obj-get arow "pair_ids") (bj/obj-get ps "planned_pair_ids")))
+                    ;; BP-03: re-derive K and K_base from archived rows and require exact match + all static keys present!
+                    (k-ok (and (equal (derive-claim-key arow crow met) (cohortstate-ckey c))
+                               (equal (derive-claim-key-base arow crow met) (cohortstate-ckey-base c))))
+                    (stat-ok (and k-ok
+                                  (row-matches-reg-static? arow (cohortstate-reg-a c))
+                                  (row-matches-reg-static? crow (cohortstate-reg-c c))))
+                    (plm (bs/placement-mismatched? arow crow))
+                    (eff-corpus (car (car bctx)))
+                    (eff-models (cdr (car bctx)))
+                    (probes (cdr bctx))
+                    ;; BP-01: REAL end-to-end Steps 0..3 replay with governing quality_archived (< t-idx), delegates (< reg-idx), manifests!
+                    (fr (br/eval-full-verdict arow crow met (res/Some (cohortstate-cid c))
+                                              evs files eff-corpus eff-models probes
+                                              (fx- t-idx 1) (fx- (cohortstate-reg-idx c) 1) arch t))
+                    (vr (br/fullreplay-verdict fr))
+                    (shead-a (bj/obj-str arow "start_registry_head_sha256" ""))
+                    (batch-ok (if (or (fx= (len shead-a) 0) (not (has (logstate-batches st) sid)))
+                                t
+                                (let ((b (get (logstate-batches st) sid)))
+                                  (and (equal shead-a (startbatch-last-sha b)) (fx> t-idx (startbatch-last-idx b))))))
+                    (elig (and (equal tkind "completed") batch-ok os-const br-const rp-ok pids-ok stat-ok
+                               (not plm) (equal (bs/verdictresult-verdict vr) "win"))))
+               (make-termreplayout elig (bs/verdictresult-win-ratio vr) osb brb
+                                   (br/fullreplay-cited-shas fr) (res/Some (br/fullreplay-jobj fr)))))))))))
 
   ;; Apply session_terminal event e[t], verifying Domain 1(e) archived_session_eligible when dependencies are intact.
   (def- apply-session-terminal ((st LogState) (e bj/JObjMap) (t-idx i64) (evs bj/JArrVec) (files (map str str))
@@ -1498,13 +1532,14 @@
                  (cond
                    ((not has-tr) (res/Err (cat "domain2: verdicts[] references non-terminated session " id "/" sid)))
                    (dep-rep
-                    (let ((null-fields (list "top1_nnt_diff" "delta_nll" "max_excerpt_delta_nll"
-                                             "max_pos_nll_diff" "max_prompt_nll_diff"
-                                             "win_band" "loss_band" "unadjusted_ratio" "paging_triggered_arm")))
-                      (if (and (equal (bj/obj-str v "verdict" "") "insufficient")
-                               (equal (bj/obj-str v "verdict_qualifier" "") "repair-invalidated")
-                               (all-null-in-obj? v null-fields))
-                        (check-d2-verdicts vs (fx+ i 1) n cohorts rows-by-id evs files corpus models res-probes (cons v acc))
+                    ;; BP-26: Require exact RFC 8785 JCS equality against canonical repair-invalidated projection
+                    ;; (ALL numeric/derived fields null, zero extra keys!) and pass ONLY canonical want-ri to SVG!
+                    (let* ((aid (bj/obj-str v "ampk_row_id" ""))
+                           (crid (bj/obj-str v "comparator_row_id" ""))
+                           (want-ri (br/build-repair-invalidated-verdict-jobj aid crid met sid cid)))
+                      (if (and (fx> (len aid) 0) (fx> (len crid) 0) (bj/jcs-equal? (bj/JObj v) (bj/JObj want-ri)))
+                        (check-d2-verdicts vs (fx+ i 1) n cohorts rows-by-id evs files corpus models res-probes
+                                           (cons want-ri acc))
                         (res/Err (cat "domain2: repair-invalidated verdict projection mismatch for " id "/" sid)))))
                    (t (let ((tr (get (cohortstate-terminated c) sid)))
                         (match (termrec-replayed-jobj tr)
@@ -1529,10 +1564,6 @@
                      (res/Err (cat "domain2: non-cohort verdicts[] entry diverges from Step 0..3 replay for " aid "/" crid)))))))))
         (_ (res/Err "domain2: verdicts[] element must be object")))))
 
-  ;; True iff every key in ks is absent or JNull in m.
-  (def- all-null-in-obj? ((m bj/JObjMap) (ks (list str))) -> bool
-    (cond ((null ks) t) ((bj/obj-null? m (car ks)) (all-null-in-obj? m (cdr ks))) (t nil)))
-
   ;; Find first quality_archived entry governing qkey-hash within e[0..max-idx] (inclusive for non-cohort verdicts!),
   ;; returning Ok quality_row_id or Err if missing or repaired.
   (def lookup-governing-quality ((cohorts-doc bj/JObjMap) (qkey-hash str) (max-idx i64)) -> (res/Result str str)
@@ -1550,7 +1581,7 @@
         ((res/Err e) (make-replayout nil e nil "" "" (map) nil (map) 0 nil nil))
         ((res/Ok p1)
          (let ((head-sha (car p1)) (repaired (cdr p1)))
-           (match (scan-archives-pass2 evs 0 (len evs) files repaired)
+           (match (scan-archives-pass2 evs 0 (len evs) files repaired corpus models)
              ((res/Err e) (make-replayout nil e nil "" head-sha (map) nil (map) 0 nil nil))
              ((res/Ok _)
               (let* ((st0 (make-logstate (map) nil (map) (map) 0 (map) (map) (map) (map) repaired nil ""))
