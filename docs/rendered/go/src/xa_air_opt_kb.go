@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 243 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -58,6 +58,7 @@ func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { r
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -256,19 +257,29 @@ func xaAirOptKbShl(w any, k int64) any {
 	}
 }
 
-// Arithmetic right shift by k in 0..63: floor division replicates the sign bit.
+// Arithmetic right shift by k in 0..63: fixnum shift fast path avoids BigInt division on 61-bit words.
 func xaAirOptKbSar(w any, k int64) any {
 	if (k == 0) {
 		return w
+	} else if alTruthy(xaAirLFixnumFits(w)) {
+		return alShr(w, func() any { if (k > 60) { return 60 }; return k }())
 	} else {
 		return alDiv(w, xaAirOptKbPow2(k))
 	}
 }
 
-// Logical right shift by k in 0..63 of the unsigned view.
+// Logical right shift by k in 0..63 of the unsigned view, avoiding BigInt divmod whenever the result fits a fixnum.
 func xaAirOptKbShr(w any, k int64) any {
 	if (k == 0) {
 		return w
+	} else if (alTruthy(xaAirLFixnumFits(w)) && (w >= 0)) {
+		if (k >= 60) {
+			return 0
+		} else {
+			return alShr(w, k)
+		}
+	} else if (alTruthy(xaAirLFixnumFits(w)) && (k >= 5)) {
+		return alWrap((alWrap(alShl(1, alWrap((64 - k)))) + alShr(w, k)))
 	} else {
 		return alDiv(xaAirOptKbU64(w), xaAirOptKbPow2(k))
 	}
@@ -288,10 +299,22 @@ func xaAirOptKbCoverLoop(n any, acc any) any {
 	}
 }
 
+// Fixnum trailing-zero counter avoiding BigInt mod/div on 61-bit words.
+// local
+func xaAirOptKbTzFx(w int64, k int64) int64 {
+	if (!((w & 1) == 0)) {
+		return k
+	} else {
+		return xaAirOptKbTzFx(alShr(w, 1), alWrap((k + 1)))
+	}
+}
+
 // Number of trailing zero bits of a signed word (64 for zero).
 func xaAirOptKbTz(w any) any {
 	if (w == 0) {
 		return 64
+	} else if alTruthy(xaAirLFixnumFits(w)) {
+		return xaAirOptKbTzFx(w, 0)
 	} else {
 		return xaAirOptKbTzLoop(w, 0)
 	}

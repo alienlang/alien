@@ -2270,6 +2270,12 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{4}, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel");
   } else if (al_equal(name, "i32-vec-mask-range")) {
     return al_list(int64_t{5}, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range");
+  } else if (al_equal(name, "i32-vec-argon2-fill-block")) {
+    return al_list(
+      int64_t{7},
+      "rt_b_i32_vec_argon2_fill_block",
+      "rt_clo_i32_vec_argon2_fill_block"
+    );
   } else {
     return nullptr;
   }
@@ -5174,7 +5180,8 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
         (al_equal(argc, int64_t{4}) && al_equal(hname, "i32-vec-filter-sel")) ||
         (al_equal(argc, int64_t{5}) &&
           al_truthy(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) ||
-        (al_equal(argc, int64_t{7}) && al_equal(hname, "i32-vec-pack-cond")) ||
+        (al_equal(argc, int64_t{7}) &&
+          al_truthy(xa_str_in(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block"))) ||
         (al_equal(argc, int64_t{8}) && al_equal(hname, "u8-vec-resample-h")) ||
         (al_equal(argc, int64_t{10}) && al_equal(hname, "f32-vec-rng-select"))) {
         return "i32-vec";

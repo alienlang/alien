@@ -2771,6 +2771,7 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
     "i32-vec-hist",
     "i32-vec-mask-range",
     "i32-vec-pack-cond",
+    "i32-vec-argon2-fill-block",
     "i64-vec-count-distinct-sel",
     "i64-vec-ecc",
     "i64-vec-hash-sum",

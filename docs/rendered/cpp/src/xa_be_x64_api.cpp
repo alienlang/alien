@@ -4266,7 +4266,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       if (al_is_null(sp)) {
         return nullptr;
       } else {
-        return xa_gcd_run(
+        return xa_gcd_run_ex(
           al_list(body_gcd),
           n_tot,
           k,
@@ -4282,13 +4282,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     } else {
       const auto fl0 = al_nth(int64_t{2}, dyn);
       const auto plan0 = al_nth(int64_t{1}, dyn);
+      const auto ekill = al_nth(int64_t{3}, dyn);
       const auto fl = xa_be_x64_gcd_safe_floor(body_gcd, cold_idx, plan0, fl0, n_tot);
-      if (fl >= n_tot) {
+      const auto init0 = al_head(dyn);
+      const auto initm = al_if((fl == fl0), [&]() { return init0; }, [&]() { return (((xa_gcd_lowmask(fl) & (ekill ^ int64_t{-1})) | init0) & (xa_gcd_lowmask(k) ^ int64_t{-1})); });
+      const auto fullm = (xa_gcd_lowmask(n_tot) & (xa_gcd_lowmask(k) ^ int64_t{-1}));
+      if ((fl >= n_tot) && (initm == fullm)) {
         return ir;
       } else {
-        const auto init0 = al_head(dyn);
-        const auto initm = al_if((fl == fl0), [&]() { return init0; }, [&]() { return ((xa_gcd_lowmask(fl) | init0) & (xa_gcd_lowmask(k) ^ int64_t{-1})); });
-        const auto plan = al_if((fl == fl0), [&]() { return plan0; }, [&]() { return xa_be_x64_gcd_filter_plan(plan0, fl, (xa_gcd_lowmask(fl) ^ int64_t{-1}), nullptr); });
+        const auto plan = [&]() -> AlVal {
+          if (fl >= n_tot) {
+            return nullptr;
+          } else if (fl == fl0) {
+            return plan0;
+          } else {
+            return xa_be_x64_gcd_filter_plan(plan0, fl, (xa_gcd_lowmask(fl) ^ int64_t{-1}), nullptr);
+          }
+        }();
         const auto sub = al_fx_add(al_fx_mul(int64_t{8}, al_fx_sub(n_tot, k)), al_nth(int64_t{1}, sp));
         const auto pre = xa_be_x64_gcd_set_count(al_nth(int64_t{0}, sp), k, fl, nullptr);
         const auto acc = al_if((sub > int64_t{0}), [&]() { return al_cons(al_list(int64_t{12}, int64_t{4}, sub), pre); }, [&]() { return pre; });

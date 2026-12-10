@@ -4213,6 +4213,8 @@ func xaRtAeadNeededP(rtNames any) any {
 		(!(xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_sha512", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_b_bytes_sha384", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_b_i32_vec_argon2_fill_block", rtNames) == nil)) ||
+		(!(xaSbHasP("rt_fbip_i32_vec_argon2_fill_block", rtNames) == nil)) ||
 		(!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) == nil)))
 }
 

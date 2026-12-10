@@ -3426,6 +3426,18 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
         ),
         xrtMkJob(
             "temp-cmd",
+            "o2-gvn-shl3-gcd-opt",
+            "",
+            [
+                repo,
+                needCd,
+                "o2gvnshl3",
+                xrtAlnScript(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "x64-uarch-codegen",
             "",
             [

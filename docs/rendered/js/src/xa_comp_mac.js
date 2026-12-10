@@ -1809,6 +1809,8 @@ function xaBuiltinInfoI32(name) {
     return [4n, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"];
   } else if (al_equal(name, "i32-vec-mask-range")) {
     return [5n, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"];
+  } else if (al_equal(name, "i32-vec-argon2-fill-block")) {
+    return [7n, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"];
   } else {
     return null;
   }
@@ -4183,7 +4185,8 @@ function xaTypBuiltinRet(hname, argc) {
           al_truthy(xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"))) ||
         (al_equal(argc, 4n) && al_equal(hname, "i32-vec-filter-sel")) ||
         (al_equal(argc, 5n) && al_truthy(xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) ||
-        (al_equal(argc, 7n) && al_equal(hname, "i32-vec-pack-cond")) ||
+        (al_equal(argc, 7n) &&
+          al_truthy(xaStrIn(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block"))) ||
         (al_equal(argc, 8n) && al_equal(hname, "u8-vec-resample-h")) ||
         (al_equal(argc, 10n) && al_equal(hname, "f32-vec-rng-select")))) {
         return "i32-vec";

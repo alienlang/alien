@@ -4472,7 +4472,7 @@ func xaAirRtW1dKeccakAvx512() any {
 	}
 }
 
-// Portable fallback stubs for the five x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
+// Portable fallback stubs for the seven x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
 func xaAirRtW1dSimdX64Stubs() any {
 	return []any{
 		[]any{
@@ -4525,6 +4525,34 @@ func xaAirRtW1dSimdX64Stubs() any {
 				[]any{alSym("nblk"), alSym("i64")},
 				[]any{alSym("rate"), alSym("i64")},
 				[]any{alSym("rcp"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), 0},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_argon2_fill_block_avx512",
+			[]any{
+				[]any{alSym("dstp"), alSym("i64")},
+				[]any{alSym("prevp"), alSym("i64")},
+				[]any{alSym("refp"), alSym("i64")},
+				[]any{alSym("xorp"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("ret"), 0},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_argon2_fill_block_avx2",
+			[]any{
+				[]any{alSym("dstp"), alSym("i64")},
+				[]any{alSym("prevp"), alSym("i64")},
+				[]any{alSym("refp"), alSym("i64")},
+				[]any{alSym("xorp"), alSym("i64")},
 			},
 			alSym("->"),
 			[]any{alSym("i64")},

@@ -1038,7 +1038,8 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
                     "u8-vec-deinterleave",
                     "u8-vec-interleave",
                     "secret-slot-aead-seal-into",
-                    "secret-slot-aead-open-into"
+                    "secret-slot-aead-open-into",
+                    "i32-vec-argon2-fill-block"
                 ) != null) ||
             (argc == 6L && xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4") != null) ||
             (argc == 5L && hn == "u8-vec-copy")) -> {
@@ -1112,7 +1113,8 @@ fun xaUqRoUpdBorrows(hn: Any?, ro: Any?, targ: Any?, env: Any?): Any? {
             "u8-vec-interleave",
             "u8-vec-macc-u8",
             "secret-slot-aead-seal-into",
-            "secret-slot-aead-open-into"
+            "secret-slot-aead-open-into",
+            "i32-vec-argon2-fill-block"
         ) != null &&
         symbolp(targ) &&
         targ != null) {

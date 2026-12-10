@@ -3032,20 +3032,26 @@ function xaBeX64Gcd(ir, fr, cmodIn, cmodOut, coldFirst) {
     const dyn = (
       (sp === null)
         ? null
-        : xaGcdRun([bodyGcd], nTot, k, xaCmodXcmdata(cmodOut), xaCmodXcmdata(cmodIn), new Map(), coldIdx)
+        : xaGcdRunEx([bodyGcd], nTot, k, xaCmodXcmdata(cmodOut), xaCmodXcmdata(cmodIn), new Map(), coldIdx)
     );
     if ((dyn === null)) {
       return ir;
     } else {
       const fl0 = nth(2n, dyn);
       const plan0 = nth(1n, dyn);
+      const ekill = nth(3n, dyn);
       const fl = xaBeX64GcdSafeFloor(bodyGcd, coldIdx, plan0, fl0, nTot);
-      if ((fl >= nTot)) {
+      const init0 = head(dyn);
+      const initm = (
+        (fl === fl0)
+          ? init0
+          : (((xaGcdLowmask(fl) & (ekill ^ -1n)) | init0) & (xaGcdLowmask(k) ^ -1n))
+      );
+      const fullm = (xaGcdLowmask(nTot) & (xaGcdLowmask(k) ^ -1n));
+      if (((fl >= nTot) && (initm === fullm))) {
         return ir;
       } else {
-        const init0 = head(dyn);
-        const initm = ((fl === fl0) ? init0 : ((xaGcdLowmask(fl) | init0) & (xaGcdLowmask(k) ^ -1n)));
-        const plan = ((fl === fl0) ? plan0 : xaBeX64GcdFilterPlan(plan0, fl, (xaGcdLowmask(fl) ^ -1n), null));
+        const plan = ((fl >= nTot) ? null : ((fl === fl0) ? plan0 : xaBeX64GcdFilterPlan(plan0, fl, (xaGcdLowmask(fl) ^ -1n), null)));
         const sub = al_wrap((al_wrap((8n * al_wrap((nTot - k)))) + nth(1n, sp)));
         const pre = xaBeX64GcdSetCount(nth(0n, sp), k, fl, null);
         const acc = ((sub > 0n) ? cons([12n, 4n, sub], pre) : pre);

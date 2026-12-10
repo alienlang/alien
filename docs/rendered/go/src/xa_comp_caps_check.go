@@ -1236,6 +1236,7 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 				"u8-vec-interleave",
 				"secret-slot-aead-seal-into",
 				"secret-slot-aead-open-into",
+				"i32-vec-argon2-fill-block",
 			))) ||
 		(alEqual(argc, 6) && alTruthy(xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
 		(alEqual(argc, 5) && alEqual(hn, "u8-vec-copy"))) {
@@ -1297,6 +1298,7 @@ func xaUqRoUpdBorrows(hn any, ro any, targ any, env any) any {
 			"u8-vec-macc-u8",
 			"secret-slot-aead-seal-into",
 			"secret-slot-aead-open-into",
+			"i32-vec-argon2-fill-block",
 		)) &&
 		symbolp(targ) &&
 		(!(targ == nil))) {

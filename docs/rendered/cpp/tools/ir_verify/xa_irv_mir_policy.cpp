@@ -2068,7 +2068,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return int64_t{4};
       } else if (al_equal(nm, "rt_b_i32_vec_mask_range") || al_equal(nm, "rt_b_i32_vec_filter_range")) {
         return int64_t{5};
-      } else if (al_equal(nm, "rt_b_i32_vec_pack_cond")) {
+      } else if (al_equal(nm, "rt_b_i32_vec_pack_cond") || al_equal(nm, "rt_b_i32_vec_argon2_fill_block")) {
         return int64_t{6};
       } else if (al_truthy(xav_str_starts_with_p(nm, "rt_b_i64_vec_")) ||
         al_truthy(xav_str_starts_with_p(nm, "rt_b_i32_vec_"))) {

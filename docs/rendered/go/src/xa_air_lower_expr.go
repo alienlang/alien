@@ -1088,7 +1088,8 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 			(alEqual(bn, "u8-vec-deinterleave") ||
 				alEqual(bn, "u8-vec-interleave") ||
 				alEqual(bn, "secret-slot-aead-seal-into") ||
-				alEqual(bn, "secret-slot-aead-open-into"))) ||
+				alEqual(bn, "secret-slot-aead-open-into") ||
+				alEqual(bn, "i32-vec-argon2-fill-block"))) ||
 		((argc == 6) && (alEqual(bn, "u8-vec-lut256") || alEqual(bn, "u8-vec-swizzle4"))) ||
 		((argc == 5) && alEqual(bn, "u8-vec-copy"))) {
 		return 0
@@ -1114,7 +1115,9 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 // Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 // `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 func xaAirLRoUpdBase(bn any) any {
-	if (alEqual(bn, "f32-vec-rng-select") || alEqual(bn, "u8-vec-resample-h")) {
+	if (alEqual(bn, "f32-vec-rng-select") ||
+		alEqual(bn, "u8-vec-resample-h") ||
+		alEqual(bn, "i32-vec-argon2-fill-block")) {
 		return "i32-vec"
 	} else if (alEqual(bn, "u8-vec-blit-2d") ||
 		alEqual(bn, "u8-vec-copy") ||

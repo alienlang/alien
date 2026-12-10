@@ -1258,6 +1258,29 @@ fun xaAirOptLSrInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, blocks: 
                         tmpId, acc, chg, accKeep, nchgKeep, d0, args, ins_2, fit61M, fstore1
                     )
                 }
+                (c2 == 108L &&
+                    opstr == "l.load" &&
+                    xaAirVTypeIsP(xaAirVDstType(dsts.first), "i64") != null &&
+                    pairp(cddr(args)) &&
+                    xaAirOptLSrLenLoadFit61P(args, valtbl) != null) -> {
+                    return xaAirOptLSrInsts(
+                        insts,
+                        i + 1L,
+                        n,
+                        valtbl,
+                        blocks,
+                        tag0M,
+                        ci64M,
+                        cb1M,
+                        notB1M,
+                        defM,
+                        subst,
+                        listOf((fit61M + (d0 to true)), allocM, fstore1),
+                        tmpId,
+                        accKeep,
+                        nchgKeep
+                    )
+                }
                 (c2 == 108L && opstr == "l.loadx" && pairp(args)) -> {
                     val lxf = xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
                     return xaAirOptLSrInsts(
@@ -2085,7 +2108,12 @@ private fun xaAirOptLSrBinopFacts(insts: List<Any?>, i: Long, n: Long, valtbl: A
     val ndef = run {
         when {
             (opstr == "l.shl" && cb != null && xaAirLFixnumFits(cb.second) != null) -> {
-                (defM + (d0 to listOf("shl", a0, cb.second and 63L)))
+                val sh = cb.second and 63L
+                if (sh == 3L) {
+                    ((defM + (d0 to listOf("shl", a0, sh))) + ("!s3!" to true))
+                } else {
+                    (defM + (d0 to listOf("shl", a0, sh)))
+                }
             }
             (opstr == "l.add" &&
                 xaAirVOpTag(a0) == "var" &&
@@ -2631,6 +2659,9 @@ private fun xaAirOptLSrCompare(insts: List<Any?>, i: Long, n: Long, valtbl: Any?
         val eq7v = if (zb == null) xaAirOptMatchEq7Var(opstr, args) else null
         val vb = if (eq7v == null) null else defM[eq7v]
         val selOp = if (vb != null && vb.first == "val-bits" && xaAirVOpTag(nth(1L, vb)) == "var") defM[xaAirVOpArg1(nth(1L, vb))] else null
+        val shl3R = if (zb == null && selOp == null && opstr.size == 4L && defM.containsKey("!s3!")) xaAirOptLSrCmpShl3(opstr, a0, a1, ca, cb, attrs, defM, fit61M, valtbl, blocks) else null
+        val defM1 = if (pairp(shl3R)) shl3R.first else defM
+        val shl3 = if (pairp(shl3R)) shl3R.second else null
         when {
             (pairp(zb) && zb.second != null) -> {
                 return xaAirOptLSrInsts(
@@ -2713,6 +2744,51 @@ private fun xaAirOptLSrCompare(insts: List<Any?>, i: Long, n: Long, valtbl: Any?
                     )
                 }
             }
+            (pairp(shl3) && shl3.first == "const") -> {
+                return xaAirOptLSrInsts(
+                    insts,
+                    i + 1L,
+                    n,
+                    valtbl,
+                    blocks,
+                    tag0M,
+                    ci64M,
+                    (cb1M + (d0 to if (shl3.second != null) "true" else "false")),
+                    notB1M,
+                    defM1,
+                    subst,
+                    ext1,
+                    tmpId,
+                    xaAirOptLSrAcc(insts, i, xaAirOptLB1FoldInst(dsts, isrc, null, shl3.second), acc, chg, true),
+                    true
+                )
+            }
+            (pairp(shl3) && shl3.first == "cmp") -> {
+                return xaAirOptLSrInsts(
+                    insts,
+                    i + 1L,
+                    n,
+                    valtbl,
+                    blocks,
+                    tag0M,
+                    ci64M,
+                    cb1M,
+                    notB1M,
+                    defM1,
+                    subst,
+                    ext1,
+                    tmpId,
+                    xaAirOptLSrAcc(
+                        insts,
+                        i,
+                        xaAirMkInst(dsts, nth(1L, shl3), listOf(nth(2L, shl3), nth(3L, shl3)), null, isrc, null),
+                        acc,
+                        chg,
+                        true
+                    ),
+                    true
+                )
+            }
             else -> {
                 return xaAirOptLSrInsts(
                     insts,
@@ -2724,7 +2800,7 @@ private fun xaAirOptLSrCompare(insts: List<Any?>, i: Long, n: Long, valtbl: Any?
                     ci64M,
                     cb1M,
                     notB1M,
-                    defM,
+                    defM1,
                     subst,
                     ext1,
                     tmpId,
@@ -3805,7 +3881,7 @@ fun xaAirOptLThreadTerm(term: Any?, insts: Any?, ptM: Any?, cbrM: Any?): Any? {
         val t1 = cr.first
         val cchg = cr.second
         if (cchg != null) {
-            return cr
+            return Pair(xaAirOptCollapseSameBr(t1), true)
         } else {
             val opstr = xaAirTermOp(t1).toString()
             if (ptM.size > 0L && (opstr == "jump" || opstr == "br" || opstr == "switch")) {
@@ -3813,7 +3889,8 @@ fun xaAirOptLThreadTerm(term: Any?, insts: Any?, ptM: Any?, cbrM: Any?): Any? {
                 if (r.second == null) {
                     return Pair(t1, null)
                 } else {
-                    return Pair(xaAirMkTerm(xaAirTermOp(t1), r.first, xaAirTermSrc(t1), xaAirTermAttrs(t1)), true)
+                    val nt = xaAirMkTerm(xaAirTermOp(t1), r.first, xaAirTermSrc(t1), xaAirTermAttrs(t1))
+                    return Pair(if (opstr == "br") xaAirOptCollapseSameBr(nt) else nt, true)
                 }
             } else {
                 return Pair(t1, null)

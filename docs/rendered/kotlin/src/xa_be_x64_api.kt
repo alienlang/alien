@@ -3024,7 +3024,7 @@ fun xaBeX64Gcd(ir: Any?, fr: Any?, cmodIn: Any?, cmodOut: Any?, coldFirst: Any?)
             if (sp == null) {
                 null
             } else {
-                xaGcdRun(
+                xaGcdRunEx(
                     listOf(bodyGcd),
                     nTot,
                     k,
@@ -3040,13 +3040,27 @@ fun xaBeX64Gcd(ir: Any?, fr: Any?, cmodIn: Any?, cmodOut: Any?, coldFirst: Any?)
         } else {
             val fl0 = nth(2L, dyn)
             val plan0 = nth(1L, dyn)
+            val ekill = nth(3L, dyn)
             val fl = xaBeX64GcdSafeFloor(bodyGcd, coldIdx, plan0, fl0, nTot)
-            if (fl >= nTot) {
+            val init0 = dyn.first
+            val initm = if (fl == fl0) init0 else ((xaGcdLowmask(fl) and (ekill xor -1L)) or init0) and (xaGcdLowmask(k) xor -1L)
+            val fullm = xaGcdLowmask(nTot) and (xaGcdLowmask(k) xor -1L)
+            if (fl >= nTot && initm == fullm) {
                 return ir
             } else {
-                val init0 = dyn.first
-                val initm = if (fl == fl0) init0 else (xaGcdLowmask(fl) or init0) and (xaGcdLowmask(k) xor -1L)
-                val plan = if (fl == fl0) plan0 else xaBeX64GcdFilterPlan(plan0, fl, xaGcdLowmask(fl) xor -1L, null)
+                val plan = run {
+                    when {
+                        fl >= nTot -> {
+                            null
+                        }
+                        fl == fl0 -> {
+                            plan0
+                        }
+                        else -> {
+                            xaBeX64GcdFilterPlan(plan0, fl, xaGcdLowmask(fl) xor -1L, null)
+                        }
+                    }
+                }
                 val sub = (8L * (nTot - k)) + nth(1L, sp)
                 val pre = xaBeX64GcdSetCount(nth(0L, sp), k, fl, null)
                 val acc = if (sub > 0L) Pair(listOf(12L, 4L, sub), pre) else pre

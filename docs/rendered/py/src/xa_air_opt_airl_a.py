@@ -1102,6 +1102,12 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
                 al_equal(str(xa_air_v_dst_type(head(dsts))), "f64") and
                 pairp(args)):
                 return xa_air_opt_l_sr_f64_load(insts, i, n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc, chg, acc_keep, nchg_keep, d0, args, ins_2, fit61_m, fstore1)
+            elif (al_num_eq(c2, 108) and
+                al_equal(opstr, "l.load") and
+                al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(head(dsts)), "i64")) and
+                pairp(tail(tail(args))) and
+                al_truthy(xa_air_opt_l_sr_len_load_fit61_p(args, valtbl))):
+                return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, [map_put(fit61_m, d0, True), alloc_m, fstore1], tmp_id, acc_keep, nchg_keep)
             elif (al_num_eq(c2, 108) and al_equal(opstr, "l.loadx") and pairp(args)):
                 lxf = xa_air_opt_l_fold_loadx_inst(dsts, args, facts, isrc, attrs, ci64_m)
                 return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, (acc_keep if (lxf is None) else xa_air_opt_l_sr_acc(insts, i, lxf, acc, chg, True)), (nchg_keep if al_truthy(nchg_keep) else al_bool((not (lxf is None)))))
@@ -1370,7 +1376,14 @@ def xa_air_opt_l_sr_binop_facts(insts: list[Any], i: int, n: int, valtbl, blocks
         al_equal(opstr, "l.or") or
         al_equal(opstr, "l.xor")) else None)))
     ntag0 = (map_put(tag0_m, d0, True) if al_truthy(is_t0) else tag0_m)
-    ndef = (map_put(def_m, d0, [sym("shl"), a0, (tail(cb) & 63)]) if (al_equal(opstr, "l.shl") and (not (cb is None)) and al_truthy(xa_air_l_fixnum_fits(tail(cb)))) else (map_put(def_m, d0, [sym("add-imm"), a0, tail(cb)]) if (al_equal(opstr, "l.add") and
+    ndef = ((
+        lambda sh:
+            (
+                map_put(map_put(def_m, d0, [sym("shl"), a0, sh]), "!s3!", True)
+                if al_num_eq(sh, 3)
+                else map_put(def_m, d0, [sym("shl"), a0, sh])
+            )
+    )((tail(cb) & 63)) if (al_equal(opstr, "l.shl") and (not (cb is None)) and al_truthy(xa_air_l_fixnum_fits(tail(cb)))) else (map_put(def_m, d0, [sym("add-imm"), a0, tail(cb)]) if (al_equal(opstr, "l.add") and
         al_eq(xa_air_v_op_tag(a0), sym("var")) and
         (not (cb is None)) and
         numberp(tail(cb)) and
@@ -1668,6 +1681,13 @@ def xa_air_opt_l_sr_compare(insts: list[Any], i: int, n: int, valtbl, blocks, ta
                 al_eq(xa_air_v_op_tag(nth(1, vb)), sym("var")))
             else None
         )
+        shl3_r = (
+            xa_air_opt_l_sr_cmp_shl3(opstr, a0, a1, ca, cb, attrs, def_m, fit61_m, valtbl, blocks)
+            if ((zb is None) and (sel_op is None) and al_num_eq(al_len(opstr), 4) and ("!s3!" in def_m))
+            else None
+        )
+        def_m1 = (head(shl3_r) if pairp(shl3_r) else def_m)
+        shl3 = (tail(shl3_r) if pairp(shl3_r) else None)
         if (pairp(zb) and al_truthy(tail(zb))):
             return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, map_put(subst, d0, head(zb)), ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, True), True)
         elif pairp(zb):
@@ -1683,8 +1703,12 @@ def xa_air_opt_l_sr_compare(insts: list[Any], i: int, n: int, valtbl, blocks, ta
                 return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, nth(1, cr), nth(2, cr), cb1_m, not_b1_m, nth(3, cr), nth(0, cr), ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, ins, acc, chg, True), True)
             else:
                 return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, map_put(not_b1_m, d0, flag_op), def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
+        elif (pairp(shl3) and al_eq(head(shl3), sym("const"))):
+            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, map_put(cb1_m, d0, (sym("true") if al_truthy(tail(shl3)) else sym("false"))), not_b1_m, def_m1, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, xa_air_opt_l_b1_fold_inst(dsts, isrc, None, tail(shl3)), acc, chg, True), True)
+        elif (pairp(shl3) and al_eq(head(shl3), sym("cmp"))):
+            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m1, subst, ext1, tmp_id, xa_air_opt_l_sr_acc(insts, i, xa_air_mk_inst(dsts, nth(1, shl3), [nth(2, shl3), nth(3, shl3)], None, isrc, None), acc, chg, True), True)
         else:
-            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext1, tmp_id, acc_keep, nchg_keep)
+            return xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m1, subst, ext1, tmp_id, acc_keep, nchg_keep)
 
 # Eliminates constant selects or records boolean and fit61 facts about their arms.
 # local
@@ -2530,7 +2554,7 @@ def xa_air_opt_l_thread_term(term, insts, pt_m, cbr_m):
         t1 = head(cr)
         cchg = tail(cr)
         if (not (cchg is None)):
-            return cr
+            return cons(xa_air_opt_collapse_same_br(t1), True)
         else:
             opstr = str(xa_air_term_op(t1))
             if ((al_len(pt_m) > 0) and
@@ -2539,7 +2563,8 @@ def xa_air_opt_l_thread_term(term, insts, pt_m, cbr_m):
                 if (tail(r) is None):
                     return cons(t1, None)
                 else:
-                    return cons(xa_air_mk_term(xa_air_term_op(t1), head(r), xa_air_term_src(t1), xa_air_term_attrs(t1)), True)
+                    nt = xa_air_mk_term(xa_air_term_op(t1), head(r), xa_air_term_src(t1), xa_air_term_attrs(t1))
+                    return cons((xa_air_opt_collapse_same_br(nt) if al_equal(opstr, "br") else nt), True)
             else:
                 return cons(t1, None)
 

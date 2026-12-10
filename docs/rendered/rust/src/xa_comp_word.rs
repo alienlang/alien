@@ -334,6 +334,8 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
         "u8-vec"
     } else if ((argc == 7) && (hn == "secret-slot-aead-open-into")) {
         "opt:u8-vec"
+    } else if ((argc == 7) && (hn == "i32-vec-argon2-fill-block")) {
+        "i32-vec"
     } else if ((argc == 3) && (hn == "secret-slot-hmac-into")) {
         1
     } else if ((argc == 4) && (hn == "secret-slot-hkdf-expand")) {
@@ -421,6 +423,14 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
             "u8-vec"
         } else if ((idx == 3) || (idx == 4)) {
             "str"
+        } else {
+            1
+        }
+    } else if ((argc == 7) && (hn == "i32-vec-argon2-fill-block")) {
+        if (idx == 0) {
+            "i32-vec"
+        } else if ((idx == 2) || (idx == 4)) {
+            0
         } else {
             1
         }
@@ -627,7 +637,13 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_fbip_u8_vec_resample_v16"
     ))) {
         "u8-vec"
-    } else if al_truthy(&(xa_str_in(rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h"))) {
+    } else if al_truthy(&(xa_str_in(
+        rtn,
+        "rt_b_u8_vec_resample_h",
+        "rt_fbip_u8_vec_resample_h",
+        "rt_b_i32_vec_argon2_fill_block",
+        "rt_fbip_i32_vec_argon2_fill_block"
+    ))) {
         "i32-vec"
     } else if al_truthy(&(xa_word_strbuf_rt_p(rtn))) {
         "strbuf"
@@ -705,6 +721,8 @@ pub fn xa_word_rt_nogc_p(rtn: Val) -> Val {
                     "rt_aead_chacha20_avx2",
                     "rt_aead_chacha20_avx512",
                     "rt_aead_aes256_gcm_siv_hw",
+                    "rt_argon2_fill_block_avx512",
+                    "rt_argon2_fill_block_avx2",
                     "rt_media_hw_probe",
                     "rt_crc32_ieee_hw",
                     "rt_adler32_hw",
@@ -897,7 +915,9 @@ pub fn xa_word_rt_arity7_p(rtn: Val) -> Val {
         "rt_b_u8_vec_deinterleave",
         "rt_fbip_u8_vec_deinterleave",
         "rt_b_u8_vec_interleave",
-        "rt_fbip_u8_vec_interleave"
+        "rt_fbip_u8_vec_interleave",
+        "rt_b_i32_vec_argon2_fill_block",
+        "rt_fbip_i32_vec_argon2_fill_block"
     )
 }
 
@@ -944,6 +964,8 @@ pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
         "rt_fbip_i64_vec_ntt",
         "rt_sha512_blocks_hw",
         "rt_sha512_blocks_avx512",
+        "rt_argon2_fill_block_avx512",
+        "rt_argon2_fill_block_avx2",
         "rt_b_bytes_keccak_xof4x",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 10 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 16 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_blake2b_data/0, xa_air_rt_w1d_blake2b_routines/0]).
 
@@ -31,7 +31,7 @@ xa_air_rt_w1d_b2b_u64_bytes(Hs, Acc) ->
             )
     end.
 
-%% Static BLAKE2b data: 64-byte little-endian IV table and parameter validation error message.
+%% Static BLAKE2b and Argon2 data: 64-byte little-endian IV table and parameter validation error messages.
 xa_air_rt_w1d_blake2b_data() ->
     [
         [data, "rt_d_blake2b_iv", "raw", xa_air_rt_w1d_b2b_u64_bytes(xa_air_rt_w1d_b2b_iv_halves(), nil)],
@@ -40,6 +40,12 @@ xa_air_rt_w1d_blake2b_data() ->
             "rt_d_blake2b_bad",
             "string",
             "bytes-blake2b: invalid out-len (1..64), key (0..64), salt (0..16), or personal (0..16)\n"
+        ],
+        [
+            data,
+            "rt_d_argon2_bad",
+            "string",
+            "i32-vec-argon2-fill-block: invalid block vector, offset, or xor flag\n"
         ]
     ].
 
@@ -365,11 +371,398 @@ xa_air_rt_w1d_blake2b_drivers() ->
         ]
     ].
 
-%% Complete BLAKE2b routine list merged into `xa-air-rt-w1d-routines`.
+%% Emit one RFC 9106 Argon2 GB(va, vb, vc, vd) quarter-round in native 64-bit i64 arithmetic.
+% local
+xa_air_rt_w1d_a2_gb(Va, Vb, Vc, Vd) ->
+    [
+        [
+            'set!',
+            Va,
+            ['+', ['+', Va, Vb], [shl, ['*', ['and', Va, 4294967295], ['and', Vb, 4294967295]], 1]]
+        ],
+        ['set!', Vd, ['xor', Vd, Va]],
+        ['set!', Vd, ['or', [shr, Vd, 32], [shl, Vd, 32]]],
+        [
+            'set!',
+            Vc,
+            ['+', ['+', Vc, Vd], [shl, ['*', ['and', Vc, 4294967295], ['and', Vd, 4294967295]], 1]]
+        ],
+        ['set!', Vb, ['xor', Vb, Vc]],
+        ['set!', Vb, ['or', [shr, Vb, 24], [shl, Vb, 40]]],
+        [
+            'set!',
+            Va,
+            ['+', ['+', Va, Vb], [shl, ['*', ['and', Va, 4294967295], ['and', Vb, 4294967295]], 1]]
+        ],
+        ['set!', Vd, ['xor', Vd, Va]],
+        ['set!', Vd, ['or', [shr, Vd, 16], [shl, Vd, 48]]],
+        [
+            'set!',
+            Vc,
+            ['+', ['+', Vc, Vd], [shl, ['*', ['and', Vc, 4294967295], ['and', Vd, 4294967295]], 1]]
+        ],
+        ['set!', Vb, ['xor', Vb, Vc]],
+        ['set!', Vb, ['or', [shr, Vb, 63], [shl, Vb, 1]]]
+    ].
+
+%% Flatten all eight RFC 9106 Argon2 P quarter-rounds (four column, four diagonal) over v0..v15.
+% local
+xa_air_rt_w1d_a2_p_ops() ->
+    _Th1 = xa_air_rt_w1d_a2_gb(v3, v4, v9, v14),
+    _Th2 = xa_append_fast(xa_air_rt_w1d_a2_gb(v2, v7, v8, v13), _Th1),
+    _Th3 = xa_append_fast(xa_air_rt_w1d_a2_gb(v1, v6, v11, v12), _Th2),
+    _Th4 = xa_append_fast(xa_air_rt_w1d_a2_gb(v0, v5, v10, v15), _Th3),
+    _Th5 = xa_append_fast(xa_air_rt_w1d_a2_gb(v3, v7, v11, v15), _Th4),
+    _Th6 = xa_append_fast(xa_air_rt_w1d_a2_gb(v2, v6, v10, v14), _Th5),
+    _Th7 = xa_append_fast(xa_air_rt_w1d_a2_gb(v1, v5, v9, v13), _Th6),
+    xa_append_fast(xa_air_rt_w1d_a2_gb(v0, v4, v8, v12), _Th7).
+
+%% Build `let*` bindings loading v0..v15 from `base` with 128-bit pair stride `pstep` (16 for row, 128 for col).
+% local
+xa_air_rt_w1d_a2_loads(I, Pstep, Acc) ->
+    case (I == 16) of
+        true -> lists:reverse(Acc);
+        false ->
+            Pair = al_div(I, 2),
+            Word = al_mod(I, 2),
+            Off = ((Pair * Pstep) + (Word * 8)),
+            Nm = al_sym(("v" ++ al_str(I))),
+            xa_air_rt_w1d_a2_loads((I + 1), Pstep, al_cons([Nm, i64, [load, i64, base, Off]], Acc))
+    end.
+
+%% Build stores writing v0..v15 back to `base` with 128-bit pair stride `pstep` (16 for row, 128 for col).
+% local
+xa_air_rt_w1d_a2_stores(I, Pstep, Acc) ->
+    case (I == 16) of
+        true -> lists:reverse(Acc);
+        false ->
+            Pair = al_div(I, 2),
+            Word = al_mod(I, 2),
+            Off = ((Pair * Pstep) + (Word * 8)),
+            Nm = al_sym(("v" ++ al_str(I))),
+            xa_air_rt_w1d_a2_stores((I + 1), Pstep, al_cons([store, i64, base, Off, Nm], Acc))
+    end.
+
+%% Build one portable 64-bit RFC 9106 Argon2 permutation routine (`rt_w1d_argon2_p_row` or `rt_w1d_argon2_p_col`).
+% local
+xa_air_rt_w1d_a2_p_routine(Rname, Pstep) ->
+    [
+        routine,
+        Rname,
+        [[base, ptr]],
+        '->',
+        nil,
+        [attrs, noguard],
+        [
+            'let*',
+            xa_air_rt_w1d_a2_loads(0, Pstep, nil),
+            al_cons(progn, xa_append_fast(xa_air_rt_w1d_a2_p_ops(), xa_air_rt_w1d_a2_stores(0, Pstep, nil)))
+        ]
+    ].
+
+%% Portable 64-bit Argon2 block compression driver, SIMD dispatch, and pure/FBIP `i32-vec-argon2-fill-block` entries.
+% local
+xa_air_rt_w1d_argon2_drivers() ->
+    [
+        [
+            routine,
+            "rt_w1d_argon2_fill_block_sw",
+            [[dstp, i64], [prevp, i64], [refp, i64], [xorp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [[scr, ptr, [alloca, 2048]], [rbuf, ptr, scr], [zbuf, ptr, ['ptr+', scr, 1024]], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, 1024],
+                    [
+                        'let',
+                        [[w, i64, 0]],
+                        ['if', ['!=', prevp, 0], ['set!', w, [load, i64, ['i64->ptr', ['+', prevp, i]], 0]]],
+                        ['if', ['!=', refp, 0], ['set!', w, ['xor', w, [load, i64, ['i64->ptr', ['+', refp, i]], 0]]]],
+                        [store, i64, rbuf, i, w],
+                        [store, i64, zbuf, i, w]
+                    ],
+                    ['set!', i, ['+', i, 8]]
+                ],
+                [
+                    'let',
+                    [[r, i64, 0]],
+                    [
+                        while,
+                        ['<', r, 8],
+                        ['call-void', "rt_w1d_argon2_p_row", ['ptr+', zbuf, [shl, r, 7]]],
+                        ['set!', r, ['+', r, 1]]
+                    ]
+                ],
+                [
+                    'let',
+                    [[c, i64, 0]],
+                    [
+                        while,
+                        ['<', c, 8],
+                        ['call-void', "rt_w1d_argon2_p_col", ['ptr+', zbuf, [shl, c, 4]]],
+                        ['set!', c, ['+', c, 1]]
+                    ]
+                ],
+                ['set!', i, 0],
+                [
+                    while,
+                    ['<', i, 1024],
+                    [
+                        'let',
+                        [[o, i64, ['xor', [load, i64, rbuf, i], [load, i64, zbuf, i]]]],
+                        ['if', ['!=', xorp, 0], ['set!', o, ['xor', o, [load, i64, ['i64->ptr', ['+', dstp, i]], 0]]]],
+                        [store, i64, ['i64->ptr', ['+', dstp, i]], 0, o]
+                    ],
+                    ['set!', i, ['+', i, 8]]
+                ],
+                ['call-void', "rt_w1d_aead_zero_buf", scr, 2048]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_argon2_fill_block_raw",
+            [[dstp, i64], [prevp, i64], [refp, i64], [xorp, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'if',
+                ['and', ['!=', prevp, 0], ['!=', refp, 0]],
+                [
+                    'let',
+                    [[fl, i64, [call, "rt_w1d_aead_hw_flags"]]],
+                    [
+                        'if',
+                        ['!=', ['and', fl, 16], 0],
+                        ['if', ['==', [call, "rt_argon2_fill_block_avx512", dstp, prevp, refp, xorp], 1], [ret]]
+                    ],
+                    [
+                        'if',
+                        ['!=', ['and', fl, 4], 0],
+                        ['if', ['==', [call, "rt_argon2_fill_block_avx2", dstp, prevp, refp, xorp], 1], [ret]]
+                    ]
+                ]
+            ],
+            ['call-void', "rt_w1d_argon2_fill_block_sw", dstp, prevp, refp, xorp]
+        ],
+        [
+            routine,
+            "rt_w1d_argon2_fill_block",
+            [
+                [affine, i64],
+                [dst, val],
+                [doffv, val],
+                [prev, val],
+                [poffv, val],
+                [ref, val],
+                [roffv, val],
+                [xorpv, val]
+            ],
+            '->',
+            [val],
+            [
+                'let',
+                [
+                    [dw, i64, ['val->i64', dst]],
+                    [pw, i64, ['val->i64', prev]],
+                    [rw, i64, ['val->i64', ref]],
+                    [wd, i64, ['val->i64', doffv]],
+                    [wp, i64, ['val->i64', poffv]],
+                    [wr, i64, ['val->i64', roffv]],
+                    [wx, i64, ['val->i64', xorpv]],
+                    [nilw, i64, ['val->i64', [nil]]]
+                ],
+                ['if', ['!=', ['and', dw, 7], 5], [tailcall, "rt_w1d_err_not_i32v_val", dw]],
+                [
+                    'if',
+                    ['!=', ['and', [load, i64, ['i64->ptr', dw], -5], 248], 184],
+                    [tailcall, "rt_w1d_err_not_i32v_val", dw]
+                ],
+                [
+                    'if',
+                    ['!=', ['and', ['or', ['or', wd, wp], ['or', wr, wx]], 7], 0],
+                    [tailcall, "rt_w1d_err_not_num_val"]
+                ],
+                [
+                    'let',
+                    [
+                        [doff, i64, [sar, wd, 3]],
+                        [poff, i64, [sar, wp, 3]],
+                        [roff, i64, [sar, wr, 3]],
+                        [xorp, i64, [sar, wx, 3]],
+                        [dlen, i64, [load, i64, ['i64->ptr', dw], 3]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['<', xorp, 0], ['>', xorp, 1]],
+                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_argon2_bad"]], [ret, [nil]]]
+                    ],
+                    ['if', ['or', ['<', doff, 0], ['>', doff, ['-', dlen, 256]]], [tailcall, "rt_prim_oob_val"]],
+                    [
+                        'if',
+                        ['==', pw, nilw],
+                        [
+                            'if',
+                            ['!=', poff, 0],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_argon2_bad"]], [ret, [nil]]]
+                        ],
+                        [
+                            progn,
+                            ['if', ['!=', ['and', pw, 7], 5], [tailcall, "rt_w1d_err_not_i32v_val", pw]],
+                            [
+                                'if',
+                                ['!=', ['and', [load, i64, ['i64->ptr', pw], -5], 248], 184],
+                                [tailcall, "rt_w1d_err_not_i32v_val", pw]
+                            ],
+                            [
+                                'let',
+                                [[plen, i64, [load, i64, ['i64->ptr', pw], 3]]],
+                                ['if', ['or', ['<', poff, 0], ['>', poff, ['-', plen, 256]]], [tailcall, "rt_prim_oob_val"]]
+                            ]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['==', rw, nilw],
+                        [
+                            'if',
+                            ['!=', roff, 0],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_argon2_bad"]], [ret, [nil]]]
+                        ],
+                        [
+                            progn,
+                            ['if', ['!=', ['and', rw, 7], 5], [tailcall, "rt_w1d_err_not_i32v_val", rw]],
+                            [
+                                'if',
+                                ['!=', ['and', [load, i64, ['i64->ptr', rw], -5], 248], 184],
+                                [tailcall, "rt_w1d_err_not_i32v_val", rw]
+                            ],
+                            [
+                                'let',
+                                [[rlen, i64, [load, i64, ['i64->ptr', rw], 3]]],
+                                ['if', ['or', ['<', roff, 0], ['>', roff, ['-', rlen, 256]]], [tailcall, "rt_prim_oob_val"]]
+                            ]
+                        ]
+                    ],
+                    [
+                        'let',
+                        [[sb, i64, ['tc-load', sandbox]], [reuse, i64, 0], [obj, i64, 0]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['!=', affine, 0],
+                                ['!=', sb, 2],
+                                ['==', [call, "rt_w1d_vec_writable", ['-', ['val->i64', dst], 5]], 1]
+                            ],
+                            ['set!', reuse, 1]
+                        ],
+                        [
+                            'if',
+                            ['==', sb, 2],
+                            [
+                                'call-void',
+                                "rt_w1d_sb_charge",
+                                ['+', 16, ['if', ['==', reuse, 0], [shr, ['and', ['+', [shl, dlen, 2], 23], -8], 6], 0]]
+                            ]
+                        ],
+                        [
+                            'if',
+                            ['==', reuse, 1],
+                            ['set!', obj, ['-', ['val->i64', dst], 5]],
+                            [
+                                'let',
+                                [[total, i64, ['and', ['+', [shl, dlen, 2], 23], -8]]],
+                                ['set!', obj, [call, "rt_alloc", total]],
+                                [
+                                    'let',
+                                    [[dsrc, i64, ['-', ['val->i64', dst], 5]]],
+                                    [memcpy, ['i64->ptr', ['+', obj, 8]], ['i64->ptr', ['+', dsrc, 8]], ['-', total, 8]],
+                                    [store, i64, ['i64->ptr', obj], 0, ['and', [load, i64, ['i64->ptr', dsrc], 0], -5]]
+                                ]
+                            ]
+                        ],
+                        [
+                            'let*',
+                            [
+                                [res, val, ['i64->val', ['or', obj, 5]]],
+                                [dstp, i64, ['+', ['+', obj, 16], [shl, doff, 2]]],
+                                [
+                                    prevp,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['==', ['val->i64', prev], nilw],
+                                        0,
+                                        ['+', ['+', ['-', ['val->i64', prev], 5], 16], [shl, poff, 2]]
+                                    ]
+                                ],
+                                [
+                                    refp,
+                                    i64,
+                                    [
+                                        'if',
+                                        ['==', ['val->i64', ref], nilw],
+                                        0,
+                                        ['+', ['+', ['-', ['val->i64', ref], 5], 16], [shl, roff, 2]]
+                                    ]
+                                ]
+                            ],
+                            ['call-void', "rt_w1d_argon2_fill_block_raw", dstp, prevp, refp, xorp],
+                            [ret, res]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_i32_vec_argon2_fill_block",
+            [[dst, val], [doff, val], [prev, val], [poff, val], [ref, val], [roff, val], [xorp, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_argon2_fill_block", 0, dst, doff, prev, poff, ref, roff, xorp]
+        ],
+        [
+            routine,
+            "rt_fbip_i32_vec_argon2_fill_block",
+            [[dst, val], [doff, val], [prev, val], [poff, val], [ref, val], [roff, val], [xorp, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_argon2_fill_block", 1, dst, doff, prev, poff, ref, roff, xorp]
+        ]
+    ].
+
+%% Complete BLAKE2b and Argon2 routine list merged into `xa-air-rt-w1d-routines`.
 xa_air_rt_w1d_blake2b_routines() ->
-    al_cons(xa_air_rt_w1d_blake2b_compress_routine(), xa_air_rt_w1d_blake2b_drivers()).
+    al_cons(xa_air_rt_w1d_blake2b_compress_routine(), xa_append_fast(
+    xa_air_rt_w1d_blake2b_drivers(),
+    [xa_air_rt_w1d_a2_p_routine("rt_w1d_argon2_p_row", 16) | al_cons(xa_air_rt_w1d_a2_p_routine("rt_w1d_argon2_p_col", 128), xa_air_rt_w1d_argon2_drivers())]
+)).
 
 %% Alien semantics helpers
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
@@ -386,4 +779,13 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 

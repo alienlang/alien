@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 250 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -7276,6 +7276,1216 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
+/// EVEX.512 `vpermq zmm_dst, zmm_src, imm8` (per-256-bit-lane u64 permutation) and memory-folded `vpxorq`.
+// local
+[[nodiscard]] AlVal xa_simd_zpermq(auto acc, auto dst, auto src, auto imm) {
+  return xa_simd_ev(
+    acc,
+    int64_t{2},
+    int64_t{1},
+    int64_t{3},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    dst,
+    src,
+    imm
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_zxormq(auto acc, auto dst, auto a, auto base, auto disp) {
+  return xa_simd_evm(
+    acc,
+    int64_t{2},
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    a,
+    int64_t{239},
+    dst,
+    base,
+    disp,
+    int64_t{64},
+    int64_t{-1}
+  );
+}
+
+/// Half-step of interleaved 2-pair ZMM Argon2 GB: a += b + 2*lo32(a)*lo32(b); d = rotr(d ^ a, rot).
+// local
+[[nodiscard]] AlVal xa_simd_a2z_half(auto acc, auto a0, auto b0, auto d0, auto a1, auto b1, auto d1, auto rot) {
+  const auto a = xa_simd_p5_mulq(
+    xa_simd_p5_mulq(acc, int64_t{2}, int64_t{16}, a0, b0),
+    int64_t{2},
+    int64_t{17},
+    a1,
+    b1
+  );
+  const auto a_2 = xa_simd_p5_addq(xa_simd_p5_addq(a, int64_t{2}, a0, a0, b0), int64_t{2}, a1, a1, b1);
+  const auto a_3 = xa_simd_p5_addq(
+    xa_simd_p5_addq(a_2, int64_t{2}, int64_t{16}, int64_t{16}, int64_t{16}),
+    int64_t{2},
+    int64_t{17},
+    int64_t{17},
+    int64_t{17}
+  );
+  const auto a_4 = xa_simd_p5_addq(
+    xa_simd_p5_addq(a_3, int64_t{2}, a0, a0, int64_t{16}),
+    int64_t{2},
+    a1,
+    a1,
+    int64_t{17}
+  );
+  const auto a_5 = xa_simd_vpxorq(xa_simd_vpxorq(a_4, int64_t{2}, d0, d0, a0), int64_t{2}, d1, d1, a1);
+  return xa_simd_yprorq(xa_simd_yprorq(a_5, int64_t{2}, d0, d0, rot), int64_t{2}, d1, d1, rot);
+}
+
+/// One full interleaved 4-way ZMM GB over two 2-row/2-col pairs (a0..d0) and (a1..d1).
+// local
+[[nodiscard]] AlVal xa_simd_a2z_gb2(auto acc, auto a0, auto b0, auto c0, auto d0, auto a1, auto b1, auto c1, auto d1) {
+  const auto a = xa_simd_a2z_half(acc, a0, b0, d0, a1, b1, d1, int64_t{32});
+  const auto a_2 = xa_simd_a2z_half(a, c0, d0, b0, c1, d1, b1, int64_t{24});
+  const auto a_3 = xa_simd_a2z_half(a_2, a0, b0, d0, a1, b1, d1, int64_t{16});
+  return xa_simd_a2z_half(a_3, c0, d0, b0, c1, d1, b1, int64_t{63});
+}
+
+/// One full interleaved RFC 9106 P permutation over two 2-row/2-col ZMM quads (4 full rows or 4 full columns).
+// local
+[[nodiscard]] AlVal xa_simd_a2z_p2(auto acc, auto a0, auto b0, auto c0, auto d0, auto a1, auto b1, auto c1, auto d1) {
+  const auto a = xa_simd_a2z_gb2(acc, a0, b0, c0, d0, a1, b1, c1, d1);
+  const auto a_2 = xa_simd_zpermq(xa_simd_zpermq(a, b0, b0, int64_t{57}), b1, b1, int64_t{57});
+  const auto a_3 = xa_simd_zpermq(xa_simd_zpermq(a_2, c0, c0, int64_t{78}), c1, c1, int64_t{78});
+  const auto a_4 = xa_simd_zpermq(xa_simd_zpermq(a_3, d0, d0, int64_t{147}), d1, d1, int64_t{147});
+  const auto a_5 = xa_simd_a2z_gb2(a_4, a0, b0, c0, d0, a1, b1, c1, d1);
+  const auto a_6 = xa_simd_zpermq(xa_simd_zpermq(a_5, b0, b0, int64_t{147}), b1, b1, int64_t{147});
+  const auto a_7 = xa_simd_zpermq(xa_simd_zpermq(a_6, c0, c0, int64_t{78}), c1, c1, int64_t{78});
+  return xa_simd_zpermq(xa_simd_zpermq(a_7, d0, d0, int64_t{57}), d1, d1, int64_t{57});
+}
+
+/// Load R = prev ^ ref for row-pairs k..3 into [rsp + 256k] and pack into zmm(4k..4k+3).
+// local
+[[nodiscard]] AlVal xa_simd_a2z_load(auto acc, auto k) {
+  if (k == int64_t{4}) {
+    return acc;
+  } else {
+    const auto off = (k * int64_t{256});
+    const auto z = (k * int64_t{4});
+    const auto a = xa_simd_zst(
+      xa_simd_zxormq(
+        xa_simd_zld(acc, int64_t{16}, int64_t{6}, off),
+        int64_t{16},
+        int64_t{16},
+        int64_t{2},
+        off
+      ),
+      int64_t{4},
+      off,
+      int64_t{16}
+    );
+    const auto a_2 = xa_simd_zst(
+      xa_simd_zxormq(
+        xa_simd_zld(a, int64_t{17}, int64_t{6}, (off + int64_t{64})),
+        int64_t{17},
+        int64_t{17},
+        int64_t{2},
+        (off + int64_t{64})
+      ),
+      int64_t{4},
+      (off + int64_t{64}),
+      int64_t{17}
+    );
+    const auto a_3 = xa_simd_zst(
+      xa_simd_zxormq(
+        xa_simd_zld(a_2, int64_t{18}, int64_t{6}, (off + int64_t{128})),
+        int64_t{18},
+        int64_t{18},
+        int64_t{2},
+        (off + int64_t{128})
+      ),
+      int64_t{4},
+      (off + int64_t{128}),
+      int64_t{18}
+    );
+    const auto a_4 = xa_simd_zst(
+      xa_simd_zxormq(
+        xa_simd_zld(a_3, int64_t{19}, int64_t{6}, (off + int64_t{192})),
+        int64_t{19},
+        int64_t{19},
+        int64_t{2},
+        (off + int64_t{192})
+      ),
+      int64_t{4},
+      (off + int64_t{192}),
+      int64_t{19}
+    );
+    const auto a_5 = xa_simd_zshuf64(
+      xa_simd_zshuf64(a_4, z, int64_t{16}, int64_t{18}, int64_t{68}),
+      (z + int64_t{1}),
+      int64_t{16},
+      int64_t{18},
+      int64_t{238}
+    );
+    const auto a_6 = xa_simd_zshuf64(
+      xa_simd_zshuf64(a_5, (z + int64_t{2}), int64_t{17}, int64_t{19}, int64_t{68}),
+      (z + int64_t{3}),
+      int64_t{17},
+      int64_t{19},
+      int64_t{238}
+    );
+    return xa_simd_a2z_load(a_6, (k + int64_t{1}));
+  }
+}
+
+/// In-register 128-bit lane transpose (0xD8 = 216, self-inverse) over zmm(i..15).
+// local
+[[nodiscard]] AlVal xa_simd_a2z_xpose(auto acc, auto i) {
+  if (i == int64_t{16}) {
+    return acc;
+  } else {
+    return xa_simd_a2z_xpose(xa_simd_zshuf64(acc, i, i, i, int64_t{216}), (i + int64_t{1}));
+  }
+}
+
+/// Unpack zmm(4k..4k+3), XOR with saved R in [rsp + 256k] (and [rdi + 256k] when xorp), and store to [rdi + 256k].
+// local
+[[nodiscard]] AlVal xa_simd_a2z_store(auto acc, auto k, auto xorp) {
+  if (k == int64_t{4}) {
+    return acc;
+  } else {
+    const auto off = (k * int64_t{256});
+    const auto z = (k * int64_t{4});
+    const auto a = xa_simd_zxormq(
+      xa_simd_zshuf64(acc, int64_t{16}, z, (z + int64_t{1}), int64_t{68}),
+      int64_t{16},
+      int64_t{16},
+      int64_t{4},
+      off
+    );
+    const auto a_2 = xa_simd_zxormq(
+      xa_simd_zshuf64(a, int64_t{17}, (z + int64_t{2}), (z + int64_t{3}), int64_t{68}),
+      int64_t{17},
+      int64_t{17},
+      int64_t{4},
+      (off + int64_t{64})
+    );
+    const auto a_3 = xa_simd_zxormq(
+      xa_simd_zshuf64(a_2, int64_t{18}, z, (z + int64_t{1}), int64_t{238}),
+      int64_t{18},
+      int64_t{18},
+      int64_t{4},
+      (off + int64_t{128})
+    );
+    const auto a_4 = xa_simd_zxormq(
+      xa_simd_zshuf64(a_3, int64_t{19}, (z + int64_t{2}), (z + int64_t{3}), int64_t{238}),
+      int64_t{19},
+      int64_t{19},
+      int64_t{4},
+      (off + int64_t{192})
+    );
+    const auto a_5 = [&]() -> AlVal {
+      if (al_truthy(xorp)) {
+        return xa_simd_zxormq(
+          xa_simd_zxormq(
+            xa_simd_zxormq(
+              xa_simd_zxormq(a_4, int64_t{16}, int64_t{16}, int64_t{7}, off),
+              int64_t{17},
+              int64_t{17},
+              int64_t{7},
+              (off + int64_t{64})
+            ),
+            int64_t{18},
+            int64_t{18},
+            int64_t{7},
+            (off + int64_t{128})
+          ),
+          int64_t{19},
+          int64_t{19},
+          int64_t{7},
+          (off + int64_t{192})
+        );
+      } else {
+        return a_4;
+      }
+    }();
+    const auto a_6 = xa_simd_zst(
+      xa_simd_zst(
+        xa_simd_zst(
+          xa_simd_zst(a_5, int64_t{7}, off, int64_t{16}),
+          int64_t{7},
+          (off + int64_t{64}),
+          int64_t{17}
+        ),
+        int64_t{7},
+        (off + int64_t{128}),
+        int64_t{18}
+      ),
+      int64_t{7},
+      (off + int64_t{192}),
+      int64_t{19}
+    );
+    return xa_simd_a2z_store(a_6, (k + int64_t{1}), xorp);
+  }
+}
+
+/// Emit `rt_argon2_fill_block_avx512(rdi = dstp, rsi = prevp, rdx = refp, rcx = xorp) -> rax = 1/0`.
+/// Keeps the entire 1024-byte Argon2 state resident in zmm0..zmm15 across both passes with zero stack spills.
+// local
+[[nodiscard]] AlVal xa_rt_argon2_avx512_onto(auto acc) {
+  const auto a0 = xa_asm(
+    acc,
+    label("rt_argon2_fill_block_avx512"),
+    cmp_ri(int64_t{6}, int64_t{0}),
+    jcc("e", ".La2z_zero"),
+    cmp_ri(int64_t{2}, int64_t{0}),
+    jcc("e", ".La2z_zero"),
+    sub_ri(int64_t{4}, int64_t{1032})
+  );
+  const auto a1 = xa_simd_a2z_load(a0, int64_t{0});
+  const auto a2 = xa_simd_a2z_p2(
+    xa_simd_a2z_p2(
+      a1,
+      int64_t{0},
+      int64_t{1},
+      int64_t{2},
+      int64_t{3},
+      int64_t{4},
+      int64_t{5},
+      int64_t{6},
+      int64_t{7}
+    ),
+    int64_t{8},
+    int64_t{9},
+    int64_t{10},
+    int64_t{11},
+    int64_t{12},
+    int64_t{13},
+    int64_t{14},
+    int64_t{15}
+  );
+  const auto a3 = xa_simd_a2z_xpose(a2, int64_t{0});
+  const auto a4 = xa_simd_a2z_p2(
+    xa_simd_a2z_p2(
+      a3,
+      int64_t{0},
+      int64_t{4},
+      int64_t{8},
+      int64_t{12},
+      int64_t{1},
+      int64_t{5},
+      int64_t{9},
+      int64_t{13}
+    ),
+    int64_t{2},
+    int64_t{6},
+    int64_t{10},
+    int64_t{14},
+    int64_t{3},
+    int64_t{7},
+    int64_t{11},
+    int64_t{15}
+  );
+  const auto a5 = xa_asm(
+    xa_simd_a2z_xpose(a4, int64_t{0}),
+    cmp_ri(int64_t{1}, int64_t{0}),
+    jcc("ne", ".La2z_xor")
+  );
+  const auto a6 = xa_asm(
+    xa_simd_a2z_store(a5, int64_t{0}, nullptr),
+    jmp(".La2z_wipe"),
+    label(".La2z_xor")
+  );
+  const auto a7 = xa_asm(xa_simd_a2z_store(a6, int64_t{0}, true), label(".La2z_wipe"));
+  const auto a8 = xa_simd_zero_hi_zmms(
+    xa_simd_vzeroall(
+      xa_simd_wipe64(
+        xa_simd_xxorq(a7, int64_t{0}, int64_t{0}, int64_t{0}),
+        int64_t{0},
+        int64_t{16}
+      )
+    ),
+    int64_t{16},
+    int64_t{19}
+  );
+  return xa_asm(
+    a8,
+    add_ri(int64_t{4}, int64_t{1032}),
+    mov_ri(int64_t{0}, int64_t{1}),
+    ret(),
+    label(".La2z_zero"),
+    xor_rr(int64_t{0}, int64_t{0}),
+    ret()
+  );
+}
+
+/// Compact 3-byte VEX.128/256 helpers for the non-AVX-512 AVX2 Argon2 fallback leaf (zero EVEX bytes).
+// local
+[[nodiscard]] AlVal xa_simd_vxp(auto l, auto pp, auto mm, auto w, auto v, auto reg, auto rm) {
+  return al_list(
+    int64_t{196},
+    (((reg < int64_t{8}) ? int64_t{128} : int64_t{0}) + int64_t{64} + ((rm < int64_t{8}) ? int64_t{32} : int64_t{0}) + mm),
+    ((w * int64_t{128}) + ((int64_t{15} - v) * int64_t{8}) + (l * int64_t{4}) + pp)
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vx(auto acc, auto l, auto pp, auto mm, auto w, auto v, auto opc, auto reg, auto rm, auto imm) {
+  return xa_simd_emit(
+    acc,
+    al_append(xa_simd_vxp(l, pp, mm, w, v, reg, rm), al_cons(opc, al_cons(xa_simd_modrm(reg, rm), al_if((imm < int64_t{0}), [&]() { return nullptr; }, [&]() { return al_list(imm); }))))
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vxm(auto acc, auto l, auto pp, auto mm, auto w, auto v, auto opc, auto reg, auto base, auto disp, auto imm) {
+  return xa_simd_emit(
+    acc,
+    al_append(xa_simd_vxp(l, pp, mm, w, v, reg, base), al_cons(opc, al_append(xa_simd_memop(reg, base, disp), al_if((imm < int64_t{0}), [&]() { return nullptr; }, [&]() { return al_list(imm); }))))
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_ld(auto acc, auto y, auto base, auto disp) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{1},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{111},
+    y,
+    base,
+    disp,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_st(auto acc, auto base, auto disp, auto y) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{1},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{127},
+    y,
+    base,
+    disp,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_xor(auto acc, auto dst, auto a, auto b) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    a,
+    int64_t{239},
+    dst,
+    b,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_xorm(auto acc, auto dst, auto a, auto base, auto disp) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    a,
+    int64_t{239},
+    dst,
+    base,
+    disp,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_mulq(auto acc, auto dst, auto a, auto b) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    a,
+    int64_t{244},
+    dst,
+    b,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_addq(auto acc, auto dst, auto a, auto b) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    a,
+    int64_t{212},
+    dst,
+    b,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_shufd(auto acc, auto dst, auto src, auto imm) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{112},
+    dst,
+    src,
+    imm
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_shufb(auto acc, auto dst, auto a, auto b) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{2},
+    int64_t{0},
+    a,
+    int64_t{0},
+    dst,
+    b,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_srlq(auto acc, auto dst, auto src, auto imm) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{1},
+    int64_t{0},
+    dst,
+    int64_t{115},
+    int64_t{2},
+    src,
+    imm
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_permq(auto acc, auto dst, auto src, auto imm) {
+  return xa_simd_vx(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{3},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    dst,
+    src,
+    imm
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_xld(auto acc, auto x, auto base, auto disp) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{0},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{111},
+    x,
+    base,
+    disp,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_xst(auto acc, auto base, auto disp, auto x) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{0},
+    int64_t{2},
+    int64_t{1},
+    int64_t{0},
+    int64_t{0},
+    int64_t{127},
+    x,
+    base,
+    disp,
+    int64_t{-1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_ins128m(auto acc, auto dst, auto a, auto base, auto disp) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{3},
+    int64_t{0},
+    a,
+    int64_t{56},
+    dst,
+    base,
+    disp,
+    int64_t{1}
+  );
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_ext128m(auto acc, auto base, auto disp, auto src) {
+  return xa_simd_vxm(
+    acc,
+    int64_t{1},
+    int64_t{1},
+    int64_t{3},
+    int64_t{0},
+    int64_t{0},
+    int64_t{57},
+    src,
+    base,
+    disp,
+    int64_t{1}
+  );
+}
+
+/// Interleaved 2-row/2-col AVX2 GB over (a0..d0) and (a1..d1), temps ymm8/ymm9, masks ymm14 (ROR24) & ymm15 (ROR16).
+// local
+[[nodiscard]] AlVal xa_simd_a2y_add2(auto acc, auto a0, auto b0, auto a1, auto b1) {
+  const auto a = xa_simd_vy_mulq(xa_simd_vy_mulq(acc, int64_t{8}, a0, b0), int64_t{9}, a1, b1);
+  const auto a_2 = xa_simd_vy_addq(xa_simd_vy_addq(a, a0, a0, b0), a1, a1, b1);
+  const auto a_3 = xa_simd_vy_addq(
+    xa_simd_vy_addq(a_2, int64_t{8}, int64_t{8}, int64_t{8}),
+    int64_t{9},
+    int64_t{9},
+    int64_t{9}
+  );
+  return xa_simd_vy_addq(xa_simd_vy_addq(a_3, a0, a0, int64_t{8}), a1, a1, int64_t{9});
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_a2y_gb2(auto acc, auto a0, auto b0, auto c0, auto d0, auto a1, auto b1, auto c1, auto d1) {
+  const auto a = xa_simd_vy_xor(
+    xa_simd_vy_xor(xa_simd_a2y_add2(acc, a0, b0, a1, b1), d0, d0, a0),
+    d1,
+    d1,
+    a1
+  );
+  const auto a_2 = xa_simd_vy_shufd(xa_simd_vy_shufd(a, d0, d0, int64_t{177}), d1, d1, int64_t{177});
+  const auto a_3 = xa_simd_vy_xor(
+    xa_simd_vy_xor(xa_simd_a2y_add2(a_2, c0, d0, c1, d1), b0, b0, c0),
+    b1,
+    b1,
+    c1
+  );
+  const auto a_4 = xa_simd_vy_shufb(xa_simd_vy_shufb(a_3, b0, b0, int64_t{14}), b1, b1, int64_t{14});
+  const auto a_5 = xa_simd_vy_xor(
+    xa_simd_vy_xor(xa_simd_a2y_add2(a_4, a0, b0, a1, b1), d0, d0, a0),
+    d1,
+    d1,
+    a1
+  );
+  const auto a_6 = xa_simd_vy_shufb(xa_simd_vy_shufb(a_5, d0, d0, int64_t{15}), d1, d1, int64_t{15});
+  const auto a_7 = xa_simd_vy_xor(
+    xa_simd_vy_xor(xa_simd_a2y_add2(a_6, c0, d0, c1, d1), b0, b0, c0),
+    b1,
+    b1,
+    c1
+  );
+  const auto a_8 = xa_simd_vy_srlq(
+    xa_simd_vy_srlq(a_7, int64_t{8}, b0, int64_t{63}),
+    int64_t{9},
+    b1,
+    int64_t{63}
+  );
+  const auto a_9 = xa_simd_vy_addq(xa_simd_vy_addq(a_8, b0, b0, b0), b1, b1, b1);
+  return xa_simd_vy_xor(xa_simd_vy_xor(a_9, b0, b0, int64_t{8}), b1, b1, int64_t{9});
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_a2y_p2(auto acc) {
+  const auto a = xa_simd_a2y_gb2(
+    acc,
+    int64_t{0},
+    int64_t{1},
+    int64_t{2},
+    int64_t{3},
+    int64_t{4},
+    int64_t{5},
+    int64_t{6},
+    int64_t{7}
+  );
+  const auto a_2 = xa_simd_vy_permq(
+    xa_simd_vy_permq(a, int64_t{1}, int64_t{1}, int64_t{57}),
+    int64_t{5},
+    int64_t{5},
+    int64_t{57}
+  );
+  const auto a_3 = xa_simd_vy_permq(
+    xa_simd_vy_permq(a_2, int64_t{2}, int64_t{2}, int64_t{78}),
+    int64_t{6},
+    int64_t{6},
+    int64_t{78}
+  );
+  const auto a_4 = xa_simd_vy_permq(
+    xa_simd_vy_permq(a_3, int64_t{3}, int64_t{3}, int64_t{147}),
+    int64_t{7},
+    int64_t{7},
+    int64_t{147}
+  );
+  const auto a_5 = xa_simd_a2y_gb2(
+    a_4,
+    int64_t{0},
+    int64_t{1},
+    int64_t{2},
+    int64_t{3},
+    int64_t{4},
+    int64_t{5},
+    int64_t{6},
+    int64_t{7}
+  );
+  const auto a_6 = xa_simd_vy_permq(
+    xa_simd_vy_permq(a_5, int64_t{1}, int64_t{1}, int64_t{147}),
+    int64_t{5},
+    int64_t{5},
+    int64_t{147}
+  );
+  const auto a_7 = xa_simd_vy_permq(
+    xa_simd_vy_permq(a_6, int64_t{2}, int64_t{2}, int64_t{78}),
+    int64_t{6},
+    int64_t{6},
+    int64_t{78}
+  );
+  return xa_simd_vy_permq(
+    xa_simd_vy_permq(a_7, int64_t{3}, int64_t{3}, int64_t{57}),
+    int64_t{7},
+    int64_t{7},
+    int64_t{57}
+  );
+}
+
+/// Constant-rsp unrolled helpers for rt_argon2_fill_block_avx2 (statically verified by alien-ir-verify --ct-leaf).
+// local
+[[nodiscard]] AlVal xa_simd_a2y_load_lp(auto acc, auto k) {
+  if (k == int64_t{8}) {
+    return acc;
+  } else {
+    const auto off = (k * int64_t{128});
+    const auto a = xa_simd_vy_xorm(
+      xa_simd_vy_ld(acc, int64_t{0}, int64_t{6}, off),
+      int64_t{0},
+      int64_t{0},
+      int64_t{2},
+      off
+    );
+    const auto a_2 = xa_simd_vy_xorm(
+      xa_simd_vy_ld(a, int64_t{1}, int64_t{6}, (off + int64_t{32})),
+      int64_t{1},
+      int64_t{1},
+      int64_t{2},
+      (off + int64_t{32})
+    );
+    const auto a_3 = xa_simd_vy_xorm(
+      xa_simd_vy_ld(a_2, int64_t{2}, int64_t{6}, (off + int64_t{64})),
+      int64_t{2},
+      int64_t{2},
+      int64_t{2},
+      (off + int64_t{64})
+    );
+    const auto a_4 = xa_simd_vy_xorm(
+      xa_simd_vy_ld(a_3, int64_t{3}, int64_t{6}, (off + int64_t{96})),
+      int64_t{3},
+      int64_t{3},
+      int64_t{2},
+      (off + int64_t{96})
+    );
+    const auto a_5 = xa_simd_vy_st(
+      xa_simd_vy_st(
+        xa_simd_vy_st(
+          xa_simd_vy_st(a_4, int64_t{4}, off, int64_t{0}),
+          int64_t{4},
+          (off + int64_t{32}),
+          int64_t{1}
+        ),
+        int64_t{4},
+        (off + int64_t{64}),
+        int64_t{2}
+      ),
+      int64_t{4},
+      (off + int64_t{96}),
+      int64_t{3}
+    );
+    const auto a_6 = xa_simd_vy_st(
+      xa_simd_vy_st(
+        xa_simd_vy_st(
+          xa_simd_vy_st(a_5, int64_t{4}, (off + int64_t{1024}), int64_t{0}),
+          int64_t{4},
+          (off + int64_t{1056}),
+          int64_t{1}
+        ),
+        int64_t{4},
+        (off + int64_t{1088}),
+        int64_t{2}
+      ),
+      int64_t{4},
+      (off + int64_t{1120}),
+      int64_t{3}
+    );
+    return xa_simd_a2y_load_lp(a_6, (k + int64_t{1}));
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_a2y_rows_lp(auto acc, auto k) {
+  if (k == int64_t{4}) {
+    return acc;
+  } else {
+    const auto b = (int64_t{1024} + (k * int64_t{256}));
+    const auto a = xa_simd_a2y_p2(
+      xa_simd_vy_ld(
+        xa_simd_vy_ld(
+          xa_simd_vy_ld(
+            xa_simd_vy_ld(
+              xa_simd_vy_ld(
+                xa_simd_vy_ld(
+                  xa_simd_vy_ld(
+                    xa_simd_vy_ld(acc, int64_t{0}, int64_t{4}, b),
+                    int64_t{1},
+                    int64_t{4},
+                    (b + int64_t{32})
+                  ),
+                  int64_t{2},
+                  int64_t{4},
+                  (b + int64_t{64})
+                ),
+                int64_t{3},
+                int64_t{4},
+                (b + int64_t{96})
+              ),
+              int64_t{4},
+              int64_t{4},
+              (b + int64_t{128})
+            ),
+            int64_t{5},
+            int64_t{4},
+            (b + int64_t{160})
+          ),
+          int64_t{6},
+          int64_t{4},
+          (b + int64_t{192})
+        ),
+        int64_t{7},
+        int64_t{4},
+        (b + int64_t{224})
+      )
+    );
+    const auto a_2 = xa_simd_vy_st(
+      xa_simd_vy_st(
+        xa_simd_vy_st(
+          xa_simd_vy_st(
+            xa_simd_vy_st(
+              xa_simd_vy_st(
+                xa_simd_vy_st(
+                  xa_simd_vy_st(a, int64_t{4}, b, int64_t{0}),
+                  int64_t{4},
+                  (b + int64_t{32}),
+                  int64_t{1}
+                ),
+                int64_t{4},
+                (b + int64_t{64}),
+                int64_t{2}
+              ),
+              int64_t{4},
+              (b + int64_t{96}),
+              int64_t{3}
+            ),
+            int64_t{4},
+            (b + int64_t{128}),
+            int64_t{4}
+          ),
+          int64_t{4},
+          (b + int64_t{160}),
+          int64_t{5}
+        ),
+        int64_t{4},
+        (b + int64_t{192}),
+        int64_t{6}
+      ),
+      int64_t{4},
+      (b + int64_t{224}),
+      int64_t{7}
+    );
+    return xa_simd_a2y_rows_lp(a_2, (k + int64_t{1}));
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_a2y_cols_lp(auto acc, auto k) {
+  if (k == int64_t{4}) {
+    return acc;
+  } else {
+    const auto b = (int64_t{1024} + (k * int64_t{32}));
+    const auto a = xa_simd_a2y_p2(
+      xa_simd_vy_ins128m(
+        xa_simd_vy_xld(
+          xa_simd_vy_ins128m(
+            xa_simd_vy_xld(
+              xa_simd_vy_ins128m(
+                xa_simd_vy_xld(
+                  xa_simd_vy_ins128m(
+                    xa_simd_vy_xld(
+                      xa_simd_vy_ins128m(
+                        xa_simd_vy_xld(
+                          xa_simd_vy_ins128m(
+                            xa_simd_vy_xld(
+                              xa_simd_vy_ins128m(
+                                xa_simd_vy_xld(
+                                  xa_simd_vy_ins128m(
+                                    xa_simd_vy_xld(acc, int64_t{0}, int64_t{4}, b),
+                                    int64_t{0},
+                                    int64_t{0},
+                                    int64_t{4},
+                                    (b + int64_t{128})
+                                  ),
+                                  int64_t{1},
+                                  int64_t{4},
+                                  (b + int64_t{256})
+                                ),
+                                int64_t{1},
+                                int64_t{1},
+                                int64_t{4},
+                                (b + int64_t{384})
+                              ),
+                              int64_t{2},
+                              int64_t{4},
+                              (b + int64_t{512})
+                            ),
+                            int64_t{2},
+                            int64_t{2},
+                            int64_t{4},
+                            (b + int64_t{640})
+                          ),
+                          int64_t{3},
+                          int64_t{4},
+                          (b + int64_t{768})
+                        ),
+                        int64_t{3},
+                        int64_t{3},
+                        int64_t{4},
+                        (b + int64_t{896})
+                      ),
+                      int64_t{4},
+                      int64_t{4},
+                      (b + int64_t{16})
+                    ),
+                    int64_t{4},
+                    int64_t{4},
+                    int64_t{4},
+                    (b + int64_t{144})
+                  ),
+                  int64_t{5},
+                  int64_t{4},
+                  (b + int64_t{272})
+                ),
+                int64_t{5},
+                int64_t{5},
+                int64_t{4},
+                (b + int64_t{400})
+              ),
+              int64_t{6},
+              int64_t{4},
+              (b + int64_t{528})
+            ),
+            int64_t{6},
+            int64_t{6},
+            int64_t{4},
+            (b + int64_t{656})
+          ),
+          int64_t{7},
+          int64_t{4},
+          (b + int64_t{784})
+        ),
+        int64_t{7},
+        int64_t{7},
+        int64_t{4},
+        (b + int64_t{912})
+      )
+    );
+    const auto a_2 = xa_simd_vy_ext128m(
+      xa_simd_vy_xst(
+        xa_simd_vy_ext128m(
+          xa_simd_vy_xst(
+            xa_simd_vy_ext128m(
+              xa_simd_vy_xst(
+                xa_simd_vy_ext128m(
+                  xa_simd_vy_xst(
+                    xa_simd_vy_ext128m(
+                      xa_simd_vy_xst(
+                        xa_simd_vy_ext128m(
+                          xa_simd_vy_xst(
+                            xa_simd_vy_ext128m(
+                              xa_simd_vy_xst(
+                                xa_simd_vy_ext128m(
+                                  xa_simd_vy_xst(a, int64_t{4}, b, int64_t{0}),
+                                  int64_t{4},
+                                  (b + int64_t{128}),
+                                  int64_t{0}
+                                ),
+                                int64_t{4},
+                                (b + int64_t{256}),
+                                int64_t{1}
+                              ),
+                              int64_t{4},
+                              (b + int64_t{384}),
+                              int64_t{1}
+                            ),
+                            int64_t{4},
+                            (b + int64_t{512}),
+                            int64_t{2}
+                          ),
+                          int64_t{4},
+                          (b + int64_t{640}),
+                          int64_t{2}
+                        ),
+                        int64_t{4},
+                        (b + int64_t{768}),
+                        int64_t{3}
+                      ),
+                      int64_t{4},
+                      (b + int64_t{896}),
+                      int64_t{3}
+                    ),
+                    int64_t{4},
+                    (b + int64_t{16}),
+                    int64_t{4}
+                  ),
+                  int64_t{4},
+                  (b + int64_t{144}),
+                  int64_t{4}
+                ),
+                int64_t{4},
+                (b + int64_t{272}),
+                int64_t{5}
+              ),
+              int64_t{4},
+              (b + int64_t{400}),
+              int64_t{5}
+            ),
+            int64_t{4},
+            (b + int64_t{528}),
+            int64_t{6}
+          ),
+          int64_t{4},
+          (b + int64_t{656}),
+          int64_t{6}
+        ),
+        int64_t{4},
+        (b + int64_t{784}),
+        int64_t{7}
+      ),
+      int64_t{4},
+      (b + int64_t{912}),
+      int64_t{7}
+    );
+    return xa_simd_a2y_cols_lp(a_2, (k + int64_t{1}));
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_a2y_store_lp(auto acc, auto k, auto xorp) {
+  if (k == int64_t{8}) {
+    return acc;
+  } else {
+    const auto off = (k * int64_t{128});
+    const auto a = xa_simd_vy_xorm(
+      xa_simd_vy_ld(acc, int64_t{0}, int64_t{4}, off),
+      int64_t{0},
+      int64_t{0},
+      int64_t{4},
+      (off + int64_t{1024})
+    );
+    const auto a_2 = xa_simd_vy_xorm(
+      xa_simd_vy_ld(a, int64_t{1}, int64_t{4}, (off + int64_t{32})),
+      int64_t{1},
+      int64_t{1},
+      int64_t{4},
+      (off + int64_t{1056})
+    );
+    const auto a_3 = xa_simd_vy_xorm(
+      xa_simd_vy_ld(a_2, int64_t{2}, int64_t{4}, (off + int64_t{64})),
+      int64_t{2},
+      int64_t{2},
+      int64_t{4},
+      (off + int64_t{1088})
+    );
+    const auto a_4 = xa_simd_vy_xorm(
+      xa_simd_vy_ld(a_3, int64_t{3}, int64_t{4}, (off + int64_t{96})),
+      int64_t{3},
+      int64_t{3},
+      int64_t{4},
+      (off + int64_t{1120})
+    );
+    const auto a_5 = [&]() -> AlVal {
+      if (al_truthy(xorp)) {
+        return xa_simd_vy_xorm(
+          xa_simd_vy_xorm(
+            xa_simd_vy_xorm(
+              xa_simd_vy_xorm(a_4, int64_t{0}, int64_t{0}, int64_t{7}, off),
+              int64_t{1},
+              int64_t{1},
+              int64_t{7},
+              (off + int64_t{32})
+            ),
+            int64_t{2},
+            int64_t{2},
+            int64_t{7},
+            (off + int64_t{64})
+          ),
+          int64_t{3},
+          int64_t{3},
+          int64_t{7},
+          (off + int64_t{96})
+        );
+      } else {
+        return a_4;
+      }
+    }();
+    const auto a_6 = xa_simd_vy_st(
+      xa_simd_vy_st(
+        xa_simd_vy_st(
+          xa_simd_vy_st(a_5, int64_t{7}, off, int64_t{0}),
+          int64_t{7},
+          (off + int64_t{32}),
+          int64_t{1}
+        ),
+        int64_t{7},
+        (off + int64_t{64}),
+        int64_t{2}
+      ),
+      int64_t{7},
+      (off + int64_t{96}),
+      int64_t{3}
+    );
+    return xa_simd_a2y_store_lp(a_6, (k + int64_t{1}), xorp);
+  }
+}
+
+// local
+[[nodiscard]] AlVal xa_simd_vy_wipe(auto acc, auto off, auto n) {
+  if (n == int64_t{0}) {
+    return acc;
+  } else {
+    return xa_simd_vy_wipe(
+      xa_simd_vy_st(acc, int64_t{4}, off, int64_t{0}),
+      (off + int64_t{32}),
+      (n - int64_t{1})
+    );
+  }
+}
+
+/// Emit `rt_argon2_fill_block_avx2(rdi = dstp, rsi = prevp, rdx = refp, rcx = xorp) -> rax = 1/0`.
+/// Frame 2120 B: [0..1023] R, [1024..2047] Z, [2048..2079] ROR24 mask, [2080..2111] ROR16 mask (wiped on exit).
+// local
+[[nodiscard]] AlVal xa_rt_argon2_avx2_onto(auto acc) {
+  const auto a0 = xa_asm(
+    acc,
+    label("rt_argon2_fill_block_avx2"),
+    cmp_ri(int64_t{6}, int64_t{0}),
+    jcc("e", ".La2y_zero"),
+    cmp_ri(int64_t{2}, int64_t{0}),
+    jcc("e", ".La2y_zero"),
+    sub_ri(int64_t{4}, int64_t{2120})
+  );
+  const auto a1 = xa_simd_vy_ld(
+    xa_simd_vy_ld(
+      xa_simd_store_u32s(
+        xa_simd_store_u32s(
+          a0,
+          int64_t{0},
+          int64_t{2048},
+          sexp(
+            int64_t{100992003},
+            int64_t{33619975},
+            int64_t{235736075},
+            int64_t{168364047},
+            int64_t{100992003},
+            int64_t{33619975},
+            int64_t{235736075},
+            int64_t{168364047}
+          )
+        ),
+        int64_t{0},
+        int64_t{2080},
+        sexp(
+          int64_t{84148994},
+          int64_t{16779014},
+          int64_t{218893066},
+          int64_t{151523086},
+          int64_t{84148994},
+          int64_t{16779014},
+          int64_t{218893066},
+          int64_t{151523086}
+        )
+      ),
+      int64_t{14},
+      int64_t{4},
+      int64_t{2048}
+    ),
+    int64_t{15},
+    int64_t{4},
+    int64_t{2080}
+  );
+  const auto a2 = xa_simd_a2y_cols_lp(
+    xa_simd_a2y_rows_lp(xa_simd_a2y_load_lp(a1, int64_t{0}), int64_t{0}),
+    int64_t{0}
+  );
+  const auto a3 = xa_asm(a2, cmp_ri(int64_t{1}, int64_t{0}), jcc("ne", ".La2y_stx"));
+  const auto a4 = xa_asm(
+    xa_simd_a2y_store_lp(a3, int64_t{0}, nullptr),
+    jmp(".La2y_wipe"),
+    label(".La2y_stx")
+  );
+  const auto a5 = xa_asm(
+    xa_simd_a2y_store_lp(a4, int64_t{0}, true),
+    label(".La2y_wipe"),
+    vpxor_yyy(int64_t{0}, int64_t{0}, int64_t{0})
+  );
+  return xa_asm(
+    xa_simd_vzeroall(xa_simd_vy_wipe(a5, int64_t{0}, int64_t{66})),
+    add_ri(int64_t{4}, int64_t{2120}),
+    mov_ri(int64_t{0}, int64_t{1}),
+    ret(),
+    label(".La2y_zero"),
+    xor_rr(int64_t{0}, int64_t{0}),
+    ret()
+  );
+}
+
 [[nodiscard]] AlVal xa_rt_aead_simd_x64_ir() {
   return al_reverse([&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = nullptr;
@@ -7283,7 +8493,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     [[maybe_unused]] const auto _x_th_3 = xa_rt_sha512_avx512_onto(_x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_rt_aead_siv_onto(_x_th_3);
     [[maybe_unused]] const auto _x_th_5 = xa_rt_keccak1x_avx512_onto(_x_th_4);
-    return xa_rt_keccak1x_absorb_avx512_onto(_x_th_5);
+    [[maybe_unused]] const auto _x_th_6 = xa_rt_keccak1x_absorb_avx512_onto(_x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = xa_rt_argon2_avx512_onto(_x_th_6);
+    return xa_rt_argon2_avx2_onto(_x_th_7);
   }());
 }
 

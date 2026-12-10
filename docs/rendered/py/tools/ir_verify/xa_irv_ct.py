@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 158 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1457,13 +1457,27 @@ def xcb_clobber(st, mask: int, base: int, r: int):
     else:
         return xcb_clobber(st, mask, base, al_wrap((r + 1)))
 
+# True when a runtime helper takes a 7th argument spilled to x86-64 TCB extra-arg slot gs:[512].
+def xcb_rt_extra_arg_p(name: str) -> bool:
+    kind = xct_rt_kind(name)
+    return (
+        al_equal(kind, "argon2-fill") or
+        (al_equal(kind, "sslot-seal-into") or al_equal(kind, "sslot-open-into"))
+    )
+
 # Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
 # Level B (no blind whitelist), whatever the apparent register taint.
 def xcb_rt_call(c: XaiCfgMap, st, name: str, idx: int):
     where = xcb_where(c, idx)
-    args = xcb_arg_avs(st)
+    c0 = xcb_rt_self_check(c, st, name, idx)
+    base_args = xcb_arg_avs(st)
     site = (c.get("fn") + "@" + str(idx))
-    c2, r, handled = xct_rt_apply(xcb_rt_self_check(c, st, name, idx), name, args, site, where)
+    c1, args = (
+    (lambda ce, a6: (ce, append(base_args, [a6])))(*(xcb_tc_path_load(c0, st, 512, where)))
+    if al_truthy(xcb_rt_extra_arg_p(name))
+    else (c0, base_args)
+)
+    c2, r, handled = xct_rt_apply(c1, name, args, site, where)
     if (not al_truthy(handled)):
         return (xct_viol(c2, (where + ": call to unaudited runtime helper " + name + " (fail closed)")), None)
     elif (r is None):
@@ -1500,7 +1514,10 @@ def xcb_rt_write_av(name: str, args: list[Any]):
         (al_equal(kind, "vntt") or
             al_equal(kind, "vpqmul") or
             al_equal(kind, "vecc") or
-            al_equal(kind, "sbstr"))):
+            al_equal(kind, "sbstr") or
+            al_equal(kind, "argon2-fill") or
+            al_equal(kind, "sslot-seal-into") or
+            al_equal(kind, "sslot-open-into"))):
         return xct_sec()
     else:
         return None
