@@ -193,6 +193,7 @@
          (v16-map (build-browser-v16 out-dir))
          (h-idx (copy-web-asset web-dir out-dir "index.html"))
          (h-css (copy-web-asset web-dir out-dir "desktop.css"))
+         (h-icon (copy-web-asset "docs/assets" out-dir "alien-os-icon-dark.svg"))
          (h-host (copy-web-asset web-dir out-dir "desktop_host.mjs"))
          (h-wm (copy-web-asset web-dir out-dir "desktop_wm_input.mjs"))
          (h-med (copy-web-asset web-dir out-dir "desktop_media_bridge.mjs"))
@@ -205,7 +206,8 @@
          (br-raw (s/replace-all (read-file (sh/path-join web-dir "desktop_fs_bridge.mjs")) "../../web_fs_persist.mjs" "./web_fs_persist.mjs"))
          (_wbr (write-file (sh/path-join out-dir "desktop_fs_bridge.mjs") br-raw))
          (h-br (prof/os-ui-prof-bytes-to-hex (sha256 br-raw)))
-         (assets (map "index.html" h-idx "desktop.css" h-css "desktop_host.mjs" h-host
+         (assets (map "index.html" h-idx "desktop.css" h-css "alien-os-icon-dark.svg" h-icon
+                      "desktop_host.mjs" h-host
                       "desktop_wm_input.mjs" h-wm "desktop_media_bridge.mjs" h-med
                       "desktop_core.mjs" h-core "desktop_fs_bridge.mjs" h-br
                       "web_fs_persist.mjs" h-pers

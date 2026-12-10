@@ -158,10 +158,10 @@
              (c (ui/ui-grid-cell pri idx cols gap cell-h))
              (x (ui/uirect-x c)) (y (ui/uirect-y c)) (w (ui/uirect-w c)) (h (ui/uirect-h c)))
         (if (fx> (fx+ y h) (fx+ (ui/uirect-y pri) (ui/uirect-h pri))) acc
-          (let* ((col (if (fx= idx sel) (ui/ui-rgba 56 139 253 255) (ui/ui-rgba 48 54 61 255)))
-                 (card (ui/ui-cmd-rrect x y w h 6 (ui/ui-rgba 22 27 34 255)))
+          (let* ((col (if (fx= idx sel) (ui/ui-rgba 45 212 191 255) (ui/ui-rgba 28 62 77 255)))
+                 (card (ui/ui-cmd-rrect x y w h 6 (ui/ui-rgba 13 30 39 255)))
                  (bdr (ui/ui-cmd-stroke x y w h 2 col))
-                 (lbl (ui/ui-cmd-text (fx+ x 8) (fx+ y (fx- h 18)) 12 (ui/ui-rgba 240 246 252 255) (photometa-label p))))
+                 (lbl (ui/ui-cmd-text (fx+ x 8) (fx+ y (fx- h 18)) 12 (ui/ui-rgba 232 250 246 255) (photometa-label p))))
             (tile-frame-cmds (cdr ps) (fx+ idx 1) sel pri cols gap cell-h (cons lbl (cons bdr (cons card acc)))))))))
 
   ;; Build a form-factor-agnostic CompactDisplayFrame for AlienFiles at its current viewport (w, h).
@@ -174,15 +174,15 @@
            (cell-h (if (ui/uisplit-compact sp) 96 112))
            (bw (ui/ui-max 64 (fx/ (fx- (ui/uirect-w tb) gap) 2)))
            (base (list
-                   (ui/ui-cmd-rect 0 0 w (ui/uirect-h hdr) (ui/ui-rgba 22 27 34 255))
-                   (ui/ui-cmd-text 12 10 14 (ui/ui-rgba 240 246 252 255)
+                   (ui/ui-cmd-rect 0 0 w (ui/uirect-h hdr) (ui/ui-rgba 13 92 82 255))
+                   (ui/ui-cmd-text 12 10 14 (ui/ui-rgba 240 253 250 255)
                                    (cat "AlienFiles (" (str (len (filesapp-photos a))) " photos)"))
-                   (ui/ui-cmd-rrect (ui/uirect-x tb) (ui/uirect-y tb) bw (ui/uirect-h tb) 6 (ui/ui-rgba 33 38 45 255))
-                   (ui/ui-cmd-text (fx+ (ui/uirect-x tb) 12) (fx+ (ui/uirect-y tb) 14) 13 (ui/ui-rgba 240 246 252 255) "Rename")
-                   (ui/ui-cmd-rrect (fx+ (ui/uirect-x tb) (fx+ bw gap)) (ui/uirect-y tb) bw (ui/uirect-h tb) 6 (ui/ui-rgba 185 45 45 255))
-                   (ui/ui-cmd-text (fx+ (ui/uirect-x tb) (fx+ bw (fx+ gap 12))) (fx+ (ui/uirect-y tb) 14) 13 (ui/ui-rgba 255 255 255 255) "Delete")))
+                   (ui/ui-cmd-rrect (ui/uirect-x tb) (ui/uirect-y tb) bw (ui/uirect-h tb) 6 (ui/ui-rgba 14 116 144 255))
+                   (ui/ui-cmd-text (fx+ (ui/uirect-x tb) 12) (fx+ (ui/uirect-y tb) 14) 13 (ui/ui-rgba 240 253 250 255) "Rename")
+                   (ui/ui-cmd-rrect (fx+ (ui/uirect-x tb) (fx+ bw gap)) (ui/uirect-y tb) bw (ui/uirect-h tb) 6 (ui/ui-rgba 159 18 57 255))
+                   (ui/ui-cmd-text (fx+ (ui/uirect-x tb) (fx+ bw (fx+ gap 12))) (fx+ (ui/uirect-y tb) 14) 13 (ui/ui-rgba 240 253 250 255) "Delete")))
            (cmds (reverse (tile-frame-cmds (filesapp-photos a) 0 (filesapp-selected-idx a) pri cols gap cell-h base))))
-      (ui/ui-compact-frame next-seq w h (ui/ui-rgba 13 17 23 255) cmds)))
+      (ui/ui-compact-frame next-seq w h (ui/ui-rgba 7 18 25 255) cmds)))
 
   ;; Submit one ui_object_tile per visible photo clipped strictly inside pri (zero pixels exposed to AlienFiles).
   (def- submit-tiles-loop ((drv y/OsDriver) (kst any) (p y/Principal) (a FilesApp) (ps (list PhotoMeta))

@@ -108,7 +108,7 @@
       (let ((y (fx+ (ui/uirect-y sec) (fx+ 26 (fx* i 18)))))
         (if (fx>= y (fx+ (ui/uirect-y sec) (fx- (ui/uirect-h sec) 10))) acc
           (log-cmds (cdr logs) sec (fx+ i 1)
-                    (cons (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 8) y 11 (ui/ui-rgba 139 148 158 255) (car logs)) acc))))))
+                    (cons (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 8) y 11 (ui/ui-rgba 138 184 178 255) (car logs)) acc))))))
 
   ;; Build form-factor-agnostic CompactDisplayFrame for AlienPic at its live (w, h).
   (def pic-app-build-frame ((a PicApp) (next-seq i64)) -> str
@@ -122,21 +122,21 @@
            (by (ui/uirect-y tb)) (bh (ui/uirect-h tb))
            (cam-lbl (if (fx> (picapp-preview-surf a) 0) "Preview: LIVE" "Camera idle"))
            (base (list
-                   (ui/ui-cmd-rect 0 0 w (ui/uirect-h hdr) (ui/ui-rgba 22 27 34 255))
-                   (ui/ui-cmd-text 12 10 14 (ui/ui-rgba 240 246 252 255)
+                   (ui/ui-cmd-rect 0 0 w (ui/uirect-h hdr) (ui/ui-rgba 12 74 110 255))
+                   (ui/ui-cmd-text 12 10 14 (ui/ui-rgba 240 253 250 255)
                                    (cat "AlienPic  stills:" (str (picapp-stills-saved a))))
-                   (ui/ui-cmd-rrect (ui/uirect-x pri) (ui/uirect-y pri) (ui/uirect-w pri) (ui/uirect-h pri) 8 (ui/ui-rgba 18 22 28 255))
-                   (ui/ui-cmd-text (fx+ (ui/uirect-x pri) 14) (fx+ (ui/uirect-y pri) 14) 13 (ui/ui-rgba 139 148 158 255) cam-lbl)
-                   (ui/ui-cmd-rrect (ui/uirect-x sec) (ui/uirect-y sec) (ui/uirect-w sec) (ui/uirect-h sec) 6 (ui/ui-rgba 22 27 34 255))
-                   (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 8) (fx+ (ui/uirect-y sec) 8) 12 (ui/ui-rgba 240 246 252 255) "Activity Log")
-                   (ui/ui-cmd-rrect bx1 by bw bh 6 (ui/ui-rgba 35 134 54 255))
-                   (ui/ui-cmd-text (fx+ bx1 10) (fx+ by 14) 13 (ui/ui-rgba 255 255 255 255) "Camera")
-                   (ui/ui-cmd-rrect bx2 by bw bh 6 (ui/ui-rgba 31 111 235 255))
-                   (ui/ui-cmd-text (fx+ bx2 10) (fx+ by 14) 13 (ui/ui-rgba 255 255 255 255) "Share")
-                   (ui/ui-cmd-rrect bx3 by bw bh 6 (ui/ui-rgba 48 54 61 255))
-                   (ui/ui-cmd-text (fx+ bx3 10) (fx+ by 14) 13 (ui/ui-rgba 240 246 252 255) "Close")))
+                   (ui/ui-cmd-rrect (ui/uirect-x pri) (ui/uirect-y pri) (ui/uirect-w pri) (ui/uirect-h pri) 8 (ui/ui-rgba 10 28 40 255))
+                   (ui/ui-cmd-text (fx+ (ui/uirect-x pri) 14) (fx+ (ui/uirect-y pri) 14) 13 (ui/ui-rgba 138 184 178 255) cam-lbl)
+                   (ui/ui-cmd-rrect (ui/uirect-x sec) (ui/uirect-y sec) (ui/uirect-w sec) (ui/uirect-h sec) 6 (ui/ui-rgba 13 30 39 255))
+                   (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 8) (fx+ (ui/uirect-y sec) 8) 12 (ui/ui-rgba 232 250 246 255) "Activity Log")
+                   (ui/ui-cmd-rrect bx1 by bw bh 6 (ui/ui-rgba 79 70 229 255))
+                   (ui/ui-cmd-text (fx+ bx1 10) (fx+ by 14) 13 (ui/ui-rgba 240 253 250 255) "Camera")
+                   (ui/ui-cmd-rrect bx2 by bw bh 6 (ui/ui-rgba 14 116 144 255))
+                   (ui/ui-cmd-text (fx+ bx2 10) (fx+ by 14) 13 (ui/ui-rgba 240 253 250 255) "Share")
+                   (ui/ui-cmd-rrect bx3 by bw bh 6 (ui/ui-rgba 19 43 54 255))
+                   (ui/ui-cmd-text (fx+ bx3 10) (fx+ by 14) 13 (ui/ui-rgba 232 250 246 255) "Close")))
            (cmds (reverse (log-cmds (picapp-logs a) sec 0 base))))
-      (ui/ui-compact-frame next-seq w h (ui/ui-rgba 13 17 23 255) cmds)))
+      (ui/ui-compact-frame next-seq w h (ui/ui-rgba 7 18 25 255) cmds)))
 
   ;; Commit an inline CompactDisplayFrame for AlienPic.
   (def pic-app-commit-compact ((drv y/OsDriver) (kst any) (p y/Principal) (a PicApp))

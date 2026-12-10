@@ -15,7 +15,7 @@ const cfRect = (x, y, w, h, rgba) => ['r', (x | 0) * 16, (y | 0) * 16, Math.max(
 const cfStroke = (x, y, w, h, bw, rgba) => ['s', (x | 0) * 16, (y | 0) * 16, Math.max(1, w | 0) * 16, Math.max(1, h | 0) * 16, Math.max(1, bw | 0) * 16, rgba >>> 0];
 const cfText = (x, y, fs, rgba, text) => ['t', (x | 0) * 16, (y | 0) * 16, (fs | 0) * 16, rgba >>> 0, String(text || '').replace(/[^\x20-\x7e]/g, '?').slice(0, 46)];
 const cfResizeGrip = (cmds, w, h) => {
-  cmds.push(cfRect(w - 15, h - 5, 11, 2, 0x6e7681ff), cfRect(w - 11, h - 9, 7, 2, 0x8b949eff), cfRect(w - 7, h - 13, 3, 2, 0x58a6ffff));
+  cmds.push(cfRect(w - 15, h - 5, 11, 2, 0x1c3e4dff), cfRect(w - 11, h - 9, 7, 2, 0x0f766eff), cfRect(w - 7, h - 13, 3, 2, 0x5eead4ff));
 };
 
 // Minimal pure-JS valid PNG encoder (RGB stored-deflate, IEEE CRC-32 + Adler-32) for live camera snapshots.
@@ -78,8 +78,8 @@ export function encodeSyntheticSnapshotPng(w = 16, h = 12, seed = 1) {
 const BUILTIN_BROWSER_PAGES = {
   'alien://os/shell': {
     title: 'AlienOS Zero-Server T3-Wasm Shell',
-    accent: 0x58a6ffff,
-    bg: 0x162236ff,
+    accent: 0x22d3eeff,
+    bg: 0x0c2330ff,
     lines: [
       'Pure Wasm kernel: 0 host imports, 1:1 DPR',
       '5 certified TC1 Workers (pinned SHA-256)',
@@ -88,8 +88,8 @@ const BUILTIN_BROWSER_PAGES = {
   },
   'alien://os/caps': {
     title: 'AlienOS Capability & Domain Matrix',
-    accent: 0x3fb950ff,
-    bg: 0x13261dff,
+    accent: 0x34d399ff,
+    bg: 0x0a2621ff,
     lines: [
       'dom=3 Files | dom=5 Browser | dom=6 Pic',
       'dom=11 RO Inspector | dom=17 PNG Decode',
@@ -98,8 +98,8 @@ const BUILTIN_BROWSER_PAGES = {
   },
   'alien://os/proofs': {
     title: 'Formal Verification (Lean 4 Init-Only)',
-    accent: 0xd2a8ffff,
-    bg: 0x1f1932ff,
+    accent: 0xc084fcff,
+    bg: 0x191834ff,
     lines: [
       '0 sorry / 0 sorryAx across OS proofs',
       'W1 single-settlement | W6 decoder cap',
@@ -108,8 +108,8 @@ const BUILTIN_BROWSER_PAGES = {
   },
   'alien://os/bench': {
     title: 'Runtime & Footprint Telemetry',
-    accent: 0xffd33dff,
-    bg: 0x241f14ff,
+    accent: 0xfbbf24ff,
+    bg: 0x261f0fff,
     lines: [
       'Zero-server offline bundle (CSP strict)',
       'OPFS local persistence + RAM fallback',
@@ -129,30 +129,30 @@ export function buildBrowserSubFrame(seq, w, h, st = {}) {
   const cmds = [];
   if (errMsg) {
     cmds.push(
-      cfRect(8, 18, w - 16, boxH, 0x2b1418ff),
-      cfStroke(8, 18, w - 16, boxH, 2, 0xf85149ff),
-      cfText(16, 26, 12, 0xff7b72ff, 'TabPolicy BLOCKED (Zero Network Fetch)'),
-      cfText(16, 48, 12, 0xf0f6fcff, errMsg.slice(0, 44)),
-      cfText(16, 72, 12, 0xffd33dff, `Active page: ${url}`),
-      cfText(16, 96, 12, 0x8b949eff, 'Allowed: alien://os/{shell,caps,proofs,bench}'),
+      cfRect(8, 18, w - 16, boxH, 0x3d141cff),
+      cfStroke(8, 18, w - 16, boxH, 2, 0xf43f5eff),
+      cfText(16, 26, 12, 0xfda4afff, 'TabPolicy BLOCKED (Zero Network Fetch)'),
+      cfText(16, 48, 12, 0xe8faf6ff, errMsg.slice(0, 44)),
+      cfText(16, 72, 12, 0xfde68aff, `Active page: ${url}`),
+      cfText(16, 96, 12, 0x8ab8b2ff, 'Allowed: alien://os/{shell,caps,proofs,bench}'),
     );
   } else {
     cmds.push(
       cfRect(8, 18, w - 16, boxH, page.bg),
       cfStroke(8, 18, w - 16, boxH, 1, page.accent),
       cfText(16, 26, 12, page.accent, page.title),
-      cfText(16, 48, 12, 0xf0f6fcff, page.lines[0]),
-      cfText(16, 70, 12, 0x7ee787ff, page.lines[1]),
-      cfText(16, 92, 12, 0xffd33dff, page.lines[2]),
+      cfText(16, 48, 12, 0xe8faf6ff, page.lines[0]),
+      cfText(16, 70, 12, 0x5eead4ff, page.lines[1]),
+      cfText(16, 92, 12, 0xfde68aff, page.lines[2]),
     );
     if (h >= 140) {
       cmds.push(
-        cfRect(16, 116, Math.max(40, w - 36), 18, 0x1b2638ff),
-        cfText(22, 119, 12, 0xa5d6ffff, `${url} | Nav #${navCount} | CID:${cidShort}`),
+        cfRect(16, 116, Math.max(40, w - 36), 18, 0x0d1e27ff),
+        cfText(22, 119, 12, 0x99f6e4ff, `${url} | Nav #${navCount} | CID:${cidShort}`),
       );
     }
   }
-  return JSON.stringify({ v: 1, seq, w, h, bg: 0x121826ff, mh: 0, c: cmds });
+  return JSON.stringify({ v: 1, seq, w, h, bg: 0x071219ff, mh: 0, c: cmds });
 }
 
 // Pure CompactDisplayFrame builder executed inside isolated app Workers (or Node fallback).
@@ -165,10 +165,10 @@ export function buildAppCompactFrame(ep, seq, w, h, st = {}) {
     const isPng = Boolean(selItem && String(selItem.name || '').toLowerCase().endsWith('.png'));
     const cols = Math.max(2, Math.min(3, st.cols || 2));
     const cmds = [
-      cfRect(8, 8, w - 16, 32, 0x1b6e35ff),
-      cfText(14, 16, 12, 0xffffffff, `AlienFiles [${st.backend === 'opfs' ? 'OPFS' : 'RAM'}] ${cid}`),
-      cfRect(w - 76, 12, 62, 24, st.filesInputActive ? 0x388bfdff : 0x2ea043ff),
-      cfText(w - 68, 17, 12, 0xffffffff, '+ New'),
+      cfRect(8, 8, w - 16, 32, 0x0d5c52ff),
+      cfText(14, 16, 12, 0xf0fdfaff, `AlienFiles [${st.backend === 'opfs' ? 'OPFS' : 'RAM'}] ${cid}`),
+      cfRect(w - 76, 12, 62, 24, st.filesInputActive ? 0x0e7490ff : 0x0f766eff),
+      cfText(w - 68, 17, 12, 0xf0fdfaff, '+ New'),
     ];
     const cw = Math.floor((w - 20 - (cols - 1) * 8) / cols);
     const ch = Math.max(36, Math.floor((h - 118) / 2));
@@ -178,73 +178,73 @@ export function buildAppCompactFrame(ep, seq, w, h, st = {}) {
       const ty = 46 + Math.floor(i / cols) * (ch + 6);
       const sel = i === selIdx;
       cmds.push(
-        cfRect(tx, ty, cw, ch, 0x1c2432ff),
-        cfRect(tx + 5, ty + 5, Math.max(16, cw - 10), Math.max(10, ch - 24), items[i].rgba || 0x58a6ffff),
-        cfStroke(tx, ty, cw, ch, sel ? 2 : 1, sel ? 0x58a6ffff : 0x30363dff),
-        cfText(tx + 6, ty + ch - 18, 12, 0xf0f6fcff, items[i].name),
+        cfRect(tx, ty, cw, ch, 0x0d1e27ff),
+        cfRect(tx + 5, ty + 5, Math.max(16, cw - 10), Math.max(10, ch - 24), items[i].rgba || 0x22d3eeff),
+        cfStroke(tx, ty, cw, ch, sel ? 2 : 1, sel ? 0x2dd4bfff : 0x1c3e4dff),
+        cfText(tx + 6, ty + ch - 18, 12, 0xe8faf6ff, items[i].name),
       );
     }
     const ay = h - 56;
     const bw = Math.floor((w - 32) / 3);
     cmds.push(
-      cfRect(8, ay, bw, 22, st.filesEditActive ? 0x1f6febff : 0x263244ff),
-      cfText(14, ay + 4, 12, 0xffffffff, st.filesEditActive ? 'Save Note' : 'Edit Note'),
-      cfRect(14 + bw, ay, bw, 22, items.length > 0 ? 0x7a2323ff : 0x30363dff),
-      cfText(22 + bw, ay + 4, 12, 0xffffffff, 'Del File'),
-      cfRect(20 + bw * 2, ay, bw, 22, isPng ? 0x238636ff : 0x30363dff),
-      cfText(24 + bw * 2, ay + 4, 12, 0xffffffff, 'Open Pic'),
+      cfRect(8, ay, bw, 22, st.filesEditActive ? 0x0f766eff : 0x0e7490ff),
+      cfText(14, ay + 4, 12, 0xf0fdfaff, st.filesEditActive ? 'Save Note' : 'Edit Note'),
+      cfRect(14 + bw, ay, bw, 22, items.length > 0 ? 0x9f1239ff : 0x132b36ff),
+      cfText(22 + bw, ay + 4, 12, 0xf0fdfaff, 'Del File'),
+      cfRect(20 + bw * 2, ay, bw, 22, isPng ? 0x0f766eff : 0x132b36ff),
+      cfText(24 + bw * 2, ay + 4, 12, 0xf0fdfaff, 'Open Pic'),
     );
     if (st.filesInputActive) {
       cmds.push(
-        cfRect(8, h - 30, w - 30, 22, 0x0d1522ff),
-        cfStroke(8, h - 30, w - 30, 22, 1, 0x58a6ffff),
-        cfText(14, h - 26, 12, 0x79c0ffff, `New file: ${st.filesNewName || ''}_`),
+        cfRect(8, h - 30, w - 30, 22, 0x071219ff),
+        cfStroke(8, h - 30, w - 30, 22, 1, 0x2dd4bfff),
+        cfText(14, h - 26, 12, 0x5eead4ff, `New file: ${st.filesNewName || ''}_`),
       );
     } else if (st.filesEditActive) {
       cmds.push(
-        cfRect(8, h - 30, w - 30, 22, 0x0d1522ff),
-        cfStroke(8, h - 30, w - 30, 22, 1, 0x3fb950ff),
-        cfText(14, h - 26, 12, 0x7ee787ff, `Edit: ${st.filesEditDraft || ''}_`),
+        cfRect(8, h - 30, w - 30, 22, 0x071219ff),
+        cfStroke(8, h - 30, w - 30, 22, 1, 0x34d399ff),
+        cfText(14, h - 26, 12, 0x34d399ff, `Edit: ${st.filesEditDraft || ''}_`),
       );
     } else {
       const notePrev = selItem?.content ? ` | ${selItem.content.slice(0, 16)}` : '';
       cmds.push(
-        cfRect(8, h - 30, w - 30, 22, 0x161d29ff),
-        cfText(14, h - 26, 12, 0x7ee787ff, `d17:${st.decodedTiles || 0} n:${items.length}${notePrev}`),
+        cfRect(8, h - 30, w - 30, 22, 0x0d1e27ff),
+        cfText(14, h - 26, 12, 0x34d399ff, `d17:${st.decodedTiles || 0} n:${items.length}${notePrev}`),
       );
     }
     cfResizeGrip(cmds, w, h);
-    return JSON.stringify({ v: 1, seq, w, h, bg: 0x111722ff, mh: 0, c: cmds });
+    return JSON.stringify({ v: 1, seq, w, h, bg: 0x071219ff, mh: 0, c: cmds });
   }
   if (ep === 'alien-pic') {
     const gallery = Array.isArray(st.gallery) ? st.gallery : [];
     const activeItem = st.activePhoto || gallery[0] || null;
     const vh = Math.max(54, h - 122);
     const cmds = [
-      cfRect(8, 8, w - 16, 32, 0x1f5ec4ff),
-      cfText(16, 16, 12, 0xffffffff, `AlienPic ${cid} | Gal:${gallery.length}`),
-      cfRect(10, 46, w - 20, vh, st.camLive ? 0x181c26ff : 0x162032ff),
-      cfStroke(10, 46, w - 20, vh, 2, st.camLive ? 0xf85149ff : 0x388bfdff),
+      cfRect(8, 8, w - 16, 32, 0x0c4a6eff),
+      cfText(16, 16, 12, 0xf0fdfaff, `AlienPic ${cid} | Gal:${gallery.length}`),
+      cfRect(10, 46, w - 20, vh, 0x0a1c28ff),
+      cfStroke(10, 46, w - 20, vh, 2, st.camLive ? 0xf43f5eff : 0x22d3eeff),
     ];
     if (st.camLive) {
       cmds.push(
-        cfRect(18, 52, 92, 20, 0xb62324ff), cfText(24, 55, 12, 0xffffffff, 'LIVE CAM'),
-        cfRect(18, 76, w - 36, Math.max(12, vh - 56), 0x263b52ff),
-        cfRect(34, 82, Math.max(20, w - 68), Math.max(8, vh - 68), st.snapRgba || 0x3b6e8cff),
-        cfText(18, 46 + vh - 20, 12, 0xffd7a8ff, st.snapInfo || `Shutter still #${st.camFrames || 1} (CAM active)`),
+        cfRect(18, 52, 92, 20, 0xb91c1cff), cfText(24, 55, 12, 0xf0fdfaff, 'LIVE CAM'),
+        cfRect(18, 76, w - 36, Math.max(12, vh - 56), 0x0d2838ff),
+        cfRect(34, 82, Math.max(20, w - 68), Math.max(8, vh - 68), st.snapRgba || 0x0e7490ff),
+        cfText(18, 46 + vh - 20, 12, 0xfde68aff, st.snapInfo || `Shutter still #${st.camFrames || 1} (CAM active)`),
       );
     } else if (st.photoGranted || activeItem) {
       const hh = Math.max(12, Math.floor((vh - 24) / 2));
       const topCol = activeItem?.rgba || 0xe87e38ff;
       cmds.push(
         cfRect(18, 52, w - 36, hh, topCol),
-        cfRect(18, 52 + hh, w - 36, hh, 0x28688aff),
-        cfText(18, 46 + vh - 20, 12, 0xffffffff, st.photoGranted ? `Granted: ${st.photoGranted}` : `Gallery: ${activeItem.name}`),
+        cfRect(18, 52 + hh, w - 36, hh, 0x0e7490ff),
+        cfText(18, 46 + vh - 20, 12, 0xe8faf6ff, st.photoGranted ? `Granted: ${st.photoGranted}` : `Gallery: ${activeItem.name}`),
       );
     } else {
       cmds.push(
-        cfText(18, 62, 12, 0x8b949eff, 'No photo or camera permit yet'),
-        cfText(18, 82, 12, 0xa5d6ffff, 'Pick Photo, Camera, or Export PNG'),
+        cfText(18, 62, 12, 0x8ab8b2ff, 'No photo or camera permit yet'),
+        cfText(18, 82, 12, 0x99f6e4ff, 'Pick Photo, Camera, or Export PNG'),
       );
     }
     const gy = h - 66;
@@ -256,10 +256,10 @@ export function buildAppCompactFrame(ep, seq, w, h, st = {}) {
         const gx = 10 + i * (gw + 4);
         const isSel = activeItem && g.id === activeItem.id;
         cmds.push(
-          cfRect(gx, gy, gw, 22, 0x1b2434ff),
-          cfRect(gx + 3, gy + 3, 12, 16, g.rgba || 0x58a6ffff),
-          cfStroke(gx, gy, gw, 22, isSel ? 2 : 1, isSel ? 0x58a6ffff : 0x30363dff),
-          cfText(gx + 18, gy + 4, 12, 0xf0f6fcff, g.name.slice(0, 8)),
+          cfRect(gx, gy, gw, 22, 0x0d1e27ff),
+          cfRect(gx + 3, gy + 3, 12, 16, g.rgba || 0x22d3eeff),
+          cfStroke(gx, gy, gw, 22, isSel ? 2 : 1, isSel ? 0x22d3eeff : 0x1c3e4dff),
+          cfText(gx + 18, gy + 4, 12, 0xe8faf6ff, g.name.slice(0, 8)),
         );
       }
     }
@@ -267,39 +267,39 @@ export function buildAppCompactFrame(ep, seq, w, h, st = {}) {
     if (st.camLive) {
       const bw = Math.floor((w - 44) / 4);
       cmds.push(
-        cfRect(10, by, bw, 28, 0x238636ff), cfText(14, by + 6, 12, 0xffffffff, 'Pick'),
-        cfRect(14 + bw, by, bw, 28, 0x1f6febff), cfText(18 + bw, by + 6, 12, 0xffffffff, 'Snap'),
-        cfRect(18 + bw * 2, by, bw, 28, 0x6e40c9ff), cfText(22 + bw * 2, by + 6, 12, 0xffffffff, 'Export'),
-        cfRect(22 + bw * 3, by, bw, 28, 0xb62324ff), cfText(26 + bw * 3, by + 6, 12, 0xffffffff, 'Stop'),
+        cfRect(10, by, bw, 28, 0x0f766eff), cfText(14, by + 6, 12, 0xf0fdfaff, 'Pick'),
+        cfRect(14 + bw, by, bw, 28, 0x0e7490ff), cfText(18 + bw, by + 6, 12, 0xf0fdfaff, 'Snap'),
+        cfRect(18 + bw * 2, by, bw, 28, 0x4f46e5ff), cfText(22 + bw * 2, by + 6, 12, 0xf0fdfaff, 'Export'),
+        cfRect(22 + bw * 3, by, bw, 28, 0x9f1239ff), cfText(26 + bw * 3, by + 6, 12, 0xf0fdfaff, 'Stop'),
       );
     } else {
       const bw = Math.floor((w - 42) / 3);
       cmds.push(
-        cfRect(10, by, bw, 28, 0x238636ff), cfText(14, by + 6, 12, 0xffffffff, 'Pick Photo'),
-        cfRect(15 + bw, by, bw, 28, 0x8957e5ff), cfText(20 + bw, by + 6, 12, 0xffffffff, 'Camera'),
-        cfRect(20 + bw * 2, by, bw, 28, 0x1f6febff), cfText(24 + bw * 2, by + 6, 12, 0xffffffff, 'Export PNG'),
+        cfRect(10, by, bw, 28, 0x0f766eff), cfText(14, by + 6, 12, 0xf0fdfaff, 'Pick Photo'),
+        cfRect(15 + bw, by, bw, 28, 0x4f46e5ff), cfText(20 + bw, by + 6, 12, 0xf0fdfaff, 'Camera'),
+        cfRect(20 + bw * 2, by, bw, 28, 0x0e7490ff), cfText(24 + bw * 2, by + 6, 12, 0xf0fdfaff, 'Export PNG'),
       );
     }
     cfResizeGrip(cmds, w, h);
-    return JSON.stringify({ v: 1, seq, w, h, bg: 0x101624ff, mh: 0, c: cmds });
+    return JSON.stringify({ v: 1, seq, w, h, bg: 0x071219ff, mh: 0, c: cmds });
   }
   if (ep === 'alien-browser') {
     const urlText = `${st.urlDraft || st.url || 'alien://os/shell'}${st.urlEditing ? '_' : ''}`;
     const urlW = Math.max(96, w - 200);
     const curUrl = String(st.url || 'alien://os/shell');
     const cmds = [
-      cfRect(8, 8, w - 16, 36, 0x5c369eff),
-      cfRect(12, 14, 22, 24, st.canBack ? 0x2c4a82ff : 0x2a2442ff),
-      cfText(18, 18, 12, st.canBack ? 0xffffffff : 0x6e7681ff, '<'),
-      cfRect(38, 14, 22, 24, st.canForward ? 0x2c4a82ff : 0x2a2442ff),
-      cfText(44, 18, 12, st.canForward ? 0xffffffff : 0x6e7681ff, '>'),
-      cfRect(64, 14, urlW, 24, 0x161b22ff),
-      cfStroke(64, 14, urlW, 24, 1, st.error ? 0xf85149ff : (st.urlEditing ? 0x58a6ffff : 0x30363dff)),
-      cfText(69, 18, 12, st.error ? 0xff7b72ff : (st.urlEditing ? 0x79c0ffff : 0xf0f6fcff), urlText),
-      cfRect(68 + urlW, 14, 34, 24, 0x1f6febff),
-      cfText(75 + urlW, 18, 12, 0xffffffff, 'Go'),
-      cfRect(w - 92, 14, 78, 24, 0x3b2466ff),
-      cfText(w - 86, 18, 12, 0xffd33dff, 'SUB in=0'),
+      cfRect(8, 8, w - 16, 36, 0x113c54ff),
+      cfRect(12, 14, 22, 24, st.canBack ? 0x0e7490ff : 0x132b36ff),
+      cfText(18, 18, 12, st.canBack ? 0xf0fdfaff : 0x8ab8b2ff, '<'),
+      cfRect(38, 14, 22, 24, st.canForward ? 0x0e7490ff : 0x132b36ff),
+      cfText(44, 18, 12, st.canForward ? 0xf0fdfaff : 0x8ab8b2ff, '>'),
+      cfRect(64, 14, urlW, 24, 0x071219ff),
+      cfStroke(64, 14, urlW, 24, 1, st.error ? 0xf43f5eff : 0x2dd4bfff),
+      cfText(69, 18, 12, st.error ? 0xfda4afff : (st.urlEditing ? 0x5eead4ff : 0xe8faf6ff), urlText),
+      cfRect(68 + urlW, 14, 34, 24, 0x0f766eff),
+      cfText(75 + urlW, 18, 12, 0xf0fdfaff, 'Go'),
+      cfRect(w - 92, 14, 78, 24, 0x3b2408ff),
+      cfText(w - 86, 18, 12, 0xfde68aff, 'SUB in=0'),
     ];
     const quick = ['shell', 'caps', 'proofs', 'bench'];
     const qw = Math.floor((w - 36) / 4);
@@ -307,38 +307,44 @@ export function buildAppCompactFrame(ep, seq, w, h, st = {}) {
       const qx = 10 + i * (qw + 2);
       const active = curUrl === `alien://os/${quick[i]}`;
       cmds.push(
-        cfRect(qx, h - 22, qw, 16, active ? 0x1f4b82ff : 0x1b2030ff),
-        cfText(qx + 6, h - 20, 12, active ? 0xffffffff : 0x8b949eff, quick[i]),
+        cfRect(qx, h - 22, qw, 16, active ? 0x0d5c59ff : 0x0d1e27ff),
+        cfText(qx + 6, h - 20, 12, active ? 0xf0fdfaff : 0x8ab8b2ff, quick[i]),
       );
     }
     cfResizeGrip(cmds, w, h);
-    return JSON.stringify({ v: 1, seq, w, h, bg: 0x141722ff, mh: 0, c: cmds });
+    return JSON.stringify({ v: 1, seq, w, h, bg: 0x071219ff, mh: 0, c: cmds });
   }
   const inspRows = Array.isArray(st.inspRows) ? st.inspRows : [];
   const grants = Array.isArray(st.grants) ? st.grants : [];
   const cmds = [
-    cfRect(8, 8, w - 16, 30, 0x8f5b14ff),
-    cfText(16, 15, 12, 0xffffffff, `Inspector RO | doms:${inspRows.length} grants:${grants.length}`),
+    cfRect(8, 8, w - 16, 30, 0x6b420aff),
+    cfText(16, 15, 12, 0xfde68aff, `Inspector RO | doms:${inspRows.length} grants:${grants.length}`),
   ];
   for (let i = 0; i < Math.min(4, inspRows.length); i++) {
     const row = inspRows[i];
-    cmds.push(cfText(14, 46 + i * 20, 12, 0xd2dce8ff, `d${row.dom_id ?? i} ${row.name || 'dom'} hwm=${row.hwm_cls ?? 0} sink=${row.sinks_ceil ?? 0}`));
+    const hwm = row.hwm_cls ?? 0;
+    const hwmCol = hwm <= 0 ? 0x34d399ff : (hwm === 1 ? 0xf59e0bff : 0xfb7185ff);
+    cmds.push(
+      cfRect(10, 44 + i * 20, w - 20, 18, 0x0d1e27ff),
+      cfRect(12, 47 + i * 20, 4, 12, hwmCol),
+      cfText(20, 46 + i * 20, 12, 0xe8faf6ff, `d${row.dom_id ?? i} ${row.name || 'dom'} hwm=${hwm} sink=${row.sinks_ceil ?? 0}`),
+    );
   }
   const gy = Math.max(130, h - 102);
-  cmds.push(cfRect(10, gy, w - 20, 52, 0x1a2130ff), cfStroke(10, gy, w - 20, 52, 1, 0xd29922ff));
+  cmds.push(cfRect(10, gy, w - 20, 52, 0x0d1e27ff), cfStroke(10, gy, w - 20, 52, 1, 0xf59e0bff));
   if (grants.length > 0) {
     const g0 = grants[grants.length - 1];
-    cmds.push(cfText(16, gy + 6, 12, 0xffd33dff, `Grant #${g0.ref_id}: ${g0.owner} (${g0.kind})`));
-    if (grants.length > 1) cmds.push(cfText(16, gy + 26, 12, 0x8b949eff, `Grant #${grants[0].ref_id}: ${grants[0].owner} (${grants[0].kind})`));
+    cmds.push(cfText(16, gy + 6, 12, 0xfde68aff, `Grant #${g0.ref_id}: ${g0.owner} (${g0.kind})`));
+    if (grants.length > 1) cmds.push(cfText(16, gy + 26, 12, 0x8ab8b2ff, `Grant #${grants[0].ref_id}: ${grants[0].owner} (${grants[0].kind})`));
   } else {
-    cmds.push(cfText(16, gy + 16, 12, 0x7ee787ff, 'No active grants'));
+    cmds.push(cfText(16, gy + 16, 12, 0x34d399ff, 'No active grants'));
   }
   cmds.push(
-    cfRect(10, h - 38, w - 34, 28, grants.length > 0 ? 0xa42828ff : 0x30363dff),
-    cfText(20, h - 32, 12, 0xffffffff, grants.length > 0 ? 'Revoke Selected Grant (TCB)' : 'All Grants Revoked'),
+    cfRect(10, h - 38, w - 34, 28, grants.length > 0 ? 0x9f1239ff : 0x132b36ff),
+    cfText(20, h - 32, 12, 0xf0fdfaff, grants.length > 0 ? 'Revoke Selected Grant (TCB)' : 'All Grants Revoked'),
   );
   cfResizeGrip(cmds, w, h);
-  return JSON.stringify({ v: 1, seq, w, h, bg: 0x13161eff, mh: 0, c: cmds });
+  return JSON.stringify({ v: 1, seq, w, h, bg: 0x071219ff, mh: 0, c: cmds });
 }
 
 function readLebU32(bytes, offset, end) {

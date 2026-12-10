@@ -282,18 +282,18 @@ void draw_tcb_strip(int secure, const char *row1, const char *row2,
     const int lx1 = bw - (3 * slot_w + clock_w);
     const int cx = bw - clock_w;
 
-    uint32_t bg = secure ? rgba_le(118, 36, 22) : rgba_le(18, 24, 34);
-    uint32_t btn_bg = secure ? rgba_le(168, 58, 32) : rgba_le(40, 90, 156);
-    uint32_t r2_fg = secure ? rgba_le(255, 224, 166) : rgba_le(164, 196, 238);
+    uint32_t bg = secure ? rgba_le(74, 15, 24) : rgba_le(10, 26, 35);
+    uint32_t btn_bg = secure ? rgba_le(153, 27, 27) : rgba_le(15, 118, 110);
+    uint32_t r2_fg = secure ? rgba_le(253, 230, 138) : rgba_le(94, 234, 212);
 
     fill_rect(0, 0, bw, sh, bg, 0, 0, bw, sh);
     fill_rect(0, 0, btn_w, sh, btn_bg, 0, 0, bw, sh);
     draw_text(16, 12, "A", rgba_le(255, 255, 255), 0, 0, bw, sh);
-    draw_text(lx + 8, 3, row1, rgba_le(248, 250, 255), lx, 0, lx1, sh);
+    draw_text(lx + 8, 3, row1, rgba_le(240, 253, 250), lx, 0, lx1, sh);
     draw_text(lx + 8, 21, row2, r2_fg, lx, 0, lx1, sh);
 
     static const char *slot_glyphs[3] = {"C", "M", "S"};
-    const uint32_t slot_bgs[3] = {rgba_le(186, 44, 44), rgba_le(196, 112, 24), rgba_le(34, 118, 168)};
+    const uint32_t slot_bgs[3] = {rgba_le(185, 28, 28), rgba_le(194, 65, 12), rgba_le(15, 118, 110)};
     for (int k = 0; k < 3; ++k) {
         int sx = lx1 + k * slot_w;
         int sx1 = sx + slot_w;
@@ -301,12 +301,12 @@ void draw_tcb_strip(int secure, const char *row1, const char *row2,
             fill_rect(sx, 2, slot_w - 2, sh - 4, slot_bgs[k], sx, 0, sx1, sh);
             draw_text(sx + 4, 3, slot_glyphs[k], rgba_le(255, 255, 255), sx, 0, sx1, sh);
             draw_text(sx + 20, 3, slots[k].kind_tag, rgba_le(255, 255, 255), sx, 0, sx1, sh);
-            draw_text(sx + 4, 21, slots[k].owner, rgba_le(255, 245, 224), sx, 0, sx1, sh);
+            draw_text(sx + 4, 21, slots[k].owner, rgba_le(232, 250, 246), sx, 0, sx1, sh);
         } else {
-            fill_rect(sx, 2, slot_w - 2, sh - 4, rgba_le(26, 32, 42), sx, 0, sx1, sh);
+            fill_rect(sx, 2, slot_w - 2, sh - 4, rgba_le(16, 36, 46), sx, 0, sx1, sh);
         }
     }
-    draw_text(cx + 4, 12, clock_str, rgba_le(210, 220, 236), cx, 0, bw, sh);
+    draw_text(cx + 4, 12, clock_str, rgba_le(153, 246, 228), cx, 0, bw, sh);
 }
 
 uint64_t fnv52_strip(void) {
