@@ -5651,7 +5651,7 @@ func xaAirH2lFnWithData(fn0 any, dataMap any) any {
 			nth(1, bi),
 			nth(2, bi),
 			nth(3, bi),
-			xaAirFnAttrs(fn),
+			xaDwsH2lRemapLocals(xaAirFnAttrs(fn), xaAirH2lStF64map(st2)),
 		),
 	)
 }

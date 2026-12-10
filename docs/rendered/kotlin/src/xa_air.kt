@@ -2452,7 +2452,20 @@ fun xaAirOpInfo(op: Any?): Any? {
 fun xaAirVErrFmt(fnName: Any?, blkName: Any?, src: Any?, msg: String): String {
     val p0 = "[AIR verify] " + fnName.toString()
     val p1 = if (blkName == null) p0 else xaCat4(p0, " (", blkName.toString(), ")")
-    val p2 = if (src == null) p1 else xaCat4(p1, " (src ", src.toString(), ")")
+    val spos = run {
+        when {
+            numberp(src) -> {
+                src
+            }
+            (vecp(src) && src.size >= 2L && src[0] == "inl") -> {
+                src[1]
+            }
+            else -> {
+                src
+            }
+        }
+    }
+    val p2 = if (spos == null) p1 else xaCat4(p1, " (src ", spos.toString(), ")")
     return xaCat3(p2, ": ", msg)
 }
 

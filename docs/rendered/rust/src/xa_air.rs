@@ -2162,7 +2162,8 @@ pub fn xa_air_op_info(op: Val) -> Val {
 pub fn xa_air_v_err_fmt(fn_name: Val, blk_name: Val, src: Val, msg: String) -> String {
     let p0 = concat("[AIR verify] ", fn_name.to_string());
     let p1 = (if blk_name.is_none() { p0 } else { xa_cat4(p0, " (", blk_name.to_string(), ")") });
-    let p2 = (if src.is_none() { p1 } else { xa_cat4(p1, " (src ", src.to_string(), ")") });
+    let spos = (if numberp(src) { src } else { (if (vecp(src) && (src.len() >= 2) && al_eq(src[0], sym("inl"))) { src[1] } else { src }) });
+    let p2 = (if spos.is_none() { p1 } else { xa_cat4(p1, " (src ", spos.to_string(), ")") });
     xa_cat3(p2, ": ", msg)
 }
 

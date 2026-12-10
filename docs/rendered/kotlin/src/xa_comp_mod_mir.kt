@@ -227,8 +227,27 @@ fun xaAirParCompileChunk(task: Any?): Any? {
     val nogcFns = if (pairp(facts)) facts.first else null
     val nhrCtx = if (pairp(facts)) facts.second else "local"
     val m0 = xaCmodUpd(
-        mod1b, _code, null, _cold, null, _id, baseId, _lams, null, _symord, null,
-        _strord, null, _bigord, null, _quos, null, _data, null
+        mod1b,
+        _code,
+        null,
+        _cold,
+        null,
+        _id,
+        baseId,
+        _lams,
+        null,
+        _symord,
+        null,
+        _strord,
+        null,
+        _bigord,
+        null,
+        _quos,
+        null,
+        _data,
+        null,
+        _dbg,
+        xaDwsDbgWorker(xaCmodXcmdbg(mod1b), baseId)
     )
     val target = xaAirRaTargetX64()
     val res = xaAirParCompileChunkLoop(
@@ -262,7 +281,8 @@ fun xaAirParCompileChunk(task: Any?): Any? {
         xaCmodXcmstrord(mf),
         xaCmodXcmbigord(mf),
         xaCmodXcmquos(mf),
-        xaCmodXcmdata(mf)
+        xaCmodXcmdata(mf),
+        xaCmodXcmdbg(mf)
     )
 }
 
@@ -2392,7 +2412,9 @@ fun xaAirMergeChunkCmod(cres: Any?, mod: Any?): Any? {
         _quos,
         xaAppendFast(nth(9L, cres), xaCmodXcmquos(mod)),
         _data,
-        xaAppendFast(nth(10L, cres), xaCmodXcmdata(mod))
+        xaAppendFast(nth(10L, cres), xaCmodXcmdata(mod)),
+        _dbg,
+        xaDwsMergeDbg(xaCmodXcmdbg(mod), if (xaListLen(cres) > 11L) nth(11L, cres) else null)
     )
 }
 

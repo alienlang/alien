@@ -1956,7 +1956,7 @@ def xa_par_merge_chunks_range(res_vec, idx, end_idx, mod1b, vbase, pos, gtbl, ac
         bigord1 = xa_append_fast(cbigs, bigord)
         quos1 = xa_append_fast(nth(9, cres), quos)
         data1 = xa_append_fast(nth(10, cres), data)
-        return xa_par_merge_chunks_range(res_vec, al_wrap((idx + 1)), end_idx, mod1b, vbase, al_wrap((pos + cpos)), gtbl1, acc1, cold1, syms1, symord1, strs1, strord1, bigs1, bigord1, quos1, data1, keep_vec_p)
+        return xa_par_merge_chunks_range(res_vec, al_wrap((idx + 1)), end_idx, xa_dws_merge_dbg_cmod(mod1b, cres, 11), vbase, al_wrap((pos + cpos)), gtbl1, acc1, cold1, syms1, symord1, strs1, strord1, bigs1, bigord1, quos1, data1, keep_vec_p)
 
 # Merge all parallel worker chunk outputs in `res-vec` into the master module.
 def xa_par_merge_chunks_opts(res_vec, idx, mod1b, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, keep_vec_p):

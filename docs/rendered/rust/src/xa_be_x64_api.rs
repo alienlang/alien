@@ -2394,9 +2394,17 @@ pub fn xa_be_x64_emit_fn_body_sv_td(air_l_fn: Val, ra_res: Val, loc_map: Val, vm
     } else {
         xa_be_x64_compact_raw_frame(ir_dead, air_l_fn, fr, noguard_p, has_fp_get)
     };
-    cons(
-        xa_dws_x64_label(xa_be_x64_guard_sink(ir_clean, tail(fx_res)), dbg_m, fn_lbl),
-        xa_dws_x64_reset(tail(fx_res))
+    xa_dws_x64_finish_fn(
+        xa_be_x64_guard_sink(ir_clean, tail(fx_res)),
+        dbg_m,
+        fn_lbl,
+        air_l_fn,
+        loc_map,
+        vmap,
+        fr,
+        (!(al_eq(ir_rcs, ir_peep))),
+        (!(al_eq(ir_clean, ir_dead))),
+        tail(fx_res)
     )
 }
 

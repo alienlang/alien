@@ -3742,7 +3742,18 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto fx_res = xa_be_x64_fix_ext_jcc(al_head(sw_res), fr, al_tail(sw_res), (!(al_eq(ir_rcs, ir_peep))));
   const auto ir_dead = xa_be_x64_drop_dead_blks(al_head(fx_res), nullptr);
   const auto ir_clean = al_if(al_truthy(isr_p), [&]() { return ir_dead; }, [&]() { return xa_be_x64_compact_raw_frame(ir_dead, air_l_fn, fr, noguard_p, has_fp_get); });
-  return al_cons(xa_dws_x64_label(xa_be_x64_guard_sink(ir_clean, al_tail(fx_res)), dbg_m, fn_lbl), xa_dws_x64_reset(al_tail(fx_res)));
+  return xa_dws_x64_finish_fn(
+    xa_be_x64_guard_sink(ir_clean, al_tail(fx_res)),
+    dbg_m,
+    fn_lbl,
+    air_l_fn,
+    loc_map,
+    vmap,
+    fr,
+    (!(al_eq(ir_rcs, ir_peep))),
+    (!(al_eq(ir_clean, ir_dead))),
+    al_tail(fx_res)
+  );
 }
 
 /// Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.

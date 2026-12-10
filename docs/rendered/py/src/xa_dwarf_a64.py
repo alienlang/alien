@@ -330,7 +330,7 @@ def xa_dwa_cs_mark(evs, p, acc):
         return xa_dwa_cs_mark(tail(evs), p, cons(head(evs), acc))
 
 # Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-# flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
+# flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.
 def xa_dwarf_a64_link(cmod, code_chunks, rt_data, udata, jit_note_p):
     if (xa_cmod_xcmdbg(cmod) is None):
         return xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p)
@@ -339,7 +339,8 @@ def xa_dwarf_a64_link(cmod, code_chunks, rt_data, udata, jit_note_p):
             sym("xa-dwarf-capture"),
             xa_be_a64_link_runtime_parts(code_chunks, rt_data, udata, jit_note_p),
             xa_cmod_xcmfuns(cmod),
-            (lambda tt: (head(tt) if pairp(tt) else None))(xa_cmod_typtbl(cmod))
+            (lambda tt: (head(tt) if pairp(tt) else None))(xa_cmod_typtbl(cmod)),
+            xa_cmod_xcmdbg(cmod)
         ]
 
 # `-g` twin of `xa-compile-air-a64-to-elf-full-prof`: compiles exactly as it does with the module flagged `:dbg`, then

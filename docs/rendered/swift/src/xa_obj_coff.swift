@@ -812,9 +812,9 @@ private func xaObjCoffBuildDwarf(_ textS: Any?, _ dataS: Any?, _ locals: Any?, _
     let ppr = (funs == nil ? ([:], "") : xaDwlCuParams(ufs, funs, ftypes, textS, 0, [:], 0, nil, nil))
     let pm = ppr.0
     let locS = ppr.1
-    let l1 = xaDwoLine(ufs, disp[1], 0)
+    let l1 = xaDwoLine(ufs, disp[1], nil, 0)
     let l1b = xaDwoBytes(l1)
-    let l2 = xaDwoLine(rfs, append(disp[3], ["<alien-runtime>"]), Int64(l1b.count))
+    let l2 = xaDwoLine(rfs, append(disp[3], ["<alien-runtime>"]), nil, Int64(l1b.count))
     let rg1 = xaDwRanges(xaDwoRelRuns(ufs), nil)
     let rgS = rg1 + xaDwRanges(xaDwoRelRuns(rfs), nil)
     let i1 = xaDwoCuInfoPm(ufs, (disp[1] == nil ? "<unknown>" : disp[1].0), disp[0], 0, 0, 0, pm)

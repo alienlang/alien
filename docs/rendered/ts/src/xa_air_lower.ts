@@ -3675,7 +3675,8 @@ export function xaAirLLookupVar(vh: unknown, st: unknown): unknown {
  * mutated by `__xa_setq`.
  */
 export function xaAirLBindLex(nm: unknown, ssaVar: unknown, env: unknown, st0: unknown): unknown {
-  const st = ((xaAirLStFbip(st0) === null) ? st0 : xaAirLUniqBind(st0, nm, ssaVar));
+  const stD = ((xaAirLStDbg(st0) === null) ? st0 : xaDwsLRecordLocal(st0, nm, ssaVar));
+  const st = ((xaAirLStFbip(stD) === null) ? stD : xaAirLUniqBind(stD, nm, ssaVar));
   const sq = xaAirLStSetqnames(st);
   if (((sq === null) || (xaSbHasP(nm, sq) === null))) {
     return cons(xaSbPut(nm, ssaVar, env), st);
