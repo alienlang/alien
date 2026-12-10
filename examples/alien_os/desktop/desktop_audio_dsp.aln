@@ -1,18 +1,21 @@
 #!/usr/bin/env -S ./build/alien-run --lib-dir lib
 ;;; examples/alien_os/desktop/desktop_audio_dsp.aln -- Compiled lib/audio_rt 1-in -> 18-out
-;;; real-time Audio Monitor DSP meter kernel and audited adsp-wasm32-bundle-v1 builder for
+;;; real-time Audio Monitor DSP meter kernel and audited adsp-wasm32-release-v1 builder for
 ;;; AlienOS Desktop V2.
 ;;;
 ;;; Emits alien_audio_dsp.unshared.wasm (<= 40 KiB gzip, 0 Wasm imports, supporting both
-;;; 44.1 kHz and 48 kHz), alien_audio_dsp.manifest.json, and alien_audio_dsp.cert.lean:
+;;; 44.1 kHz and 48 kHz with rate-matched geometric 16-band TPT-SVF coefficients and smoothing),
+;;; alien_audio_dsp.manifest.json, and alien_audio_dsp.cert.lean:
 ;;;   - io_out[0]:     smoothed RMS energy
-;;;   - io_out[1]:     smoothed energy VAD score in [0, 1]
-;;;   - io_out[2..17]: 16 log-spaced TPT-SVF bandpass envelope followers (80 Hz .. 14 kHz)
+;;;   - io_out[1]:     smoothed energy + spectral-flatness VAD score in [0, 1]
+;;;   - io_out[2..17]: 16 geometric log-spaced TPT-SVF bandpass envelopes (80 Hz .. 14,000 Hz)
+;;;   - param[0]:      rate_sel (0.0 = 48000 Hz, 1.0 = 44100 Hz)
 ;;; Specification: docs/ALIEN-OS-DESKTOP-V2-DESIGN.md Sections 2.4.2 and 4.
 
 (import sh :as sh)
 (import str :as s)
 (import result :as res)
+(import ml.math_pure :as mp)
 (import audio_rt.ir :as ir)
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.eval :as ev)
@@ -35,12 +38,20 @@
 (def- fload ((reg str) (idx ir/IExpr)) -> ir/Expr
   (ir/XLoad (ir/TF32) reg idx))
 
-;; Build the 16 log-spaced TPT-SVF g = tan(pi * fc / 48000) constants (80 Hz .. 14 kHz).
-(def- band-g-list () -> (list f64)
-  (list 0.005236 0.007410 0.010489 0.014848
-        0.021024 0.029778 0.042207 0.059894
-        0.085167 0.121544 0.174533 0.253520
-        0.375580 0.577350 0.942388 1.303225))
+;; Compute exact geometric log-spaced center frequency fc(k) = 80 * (14000 / 80)^(k / 15) Hz.
+(def- band-fc-hz ((k i64)) -> f64
+  (let* ((ratio (f64/ 14000.0 80.0))
+         (expn (f64/ (f64 k) 15.0)))
+    (f64* 80.0 (mp/pow ratio expn))))
+
+;; Compute exact TPT-SVF g = tan(pi * fc(k) / sr) list for k = 0..15 at sample rate sr.
+(def- band-g-for-rate ((sr f64) (k i64) (acc (list f64))) -> (list f64)
+  (if (fx>= k 16)
+    (reverse acc)
+    (let* ((fc (band-fc-hz k))
+           (ang (f64/ (f64* 3.141592653589793 fc) sr))
+           (g (f64/ (mp/sin ang) (mp/cos ang))))
+      (band-g-for-rate sr (fx+ k 1) (cons g acc)))))
 
 ;; Compute precomputed TPT-SVF denominator a1 = 1 / (1 + g * (g + 0.5)) for each band g.
 (def- band-a1-list ((gs (list f64)) (acc (list f64))) -> (list f64)
@@ -49,6 +60,10 @@
     (let* ((g (car gs))
            (a1 (f64/ 1.0 (f64+ 1.0 (f64* g (f64+ g 0.5))))))
       (band-a1-list (cdr gs) (cons a1 acc)))))
+
+;; Compute rate-matched 1-pole smoothing coefficient alpha = 1 - exp(-1 / (tau_s * sr)).
+(def- rate-alpha ((tau-s f64) (sr f64)) -> f64
+  (f64- 1.0 (mp/exp (f64/ -1.0 (f64* tau-s sr)))))
 
 ;; Convert f64 list into exact f32-rounded audio_rt.eval VF constant list.
 (def- f64s-to-vf ((xs (list f64)) (acc (list ev/Val))) -> (list ev/Val)
@@ -61,67 +76,108 @@
     (band-outs (fx+ i 1)
                (cons (ir/SOut (fx+ i 2) (fload "st" (ir/IConst (fx+ 34 i)))) acc))))
 
-;; Build the 1-in -> 18-out Audio Monitor meter Step body (unfused f32, denormal-flushed).
-(def- meter-step-body () -> (list ir/Stmt)
+;; Build the 16-band TPT-SVF loop body with rate-selected coefficients and envelope accumulators.
+(def- band-loop-body () -> (list ir/Stmt)
   (let* ((f32 (ir/TF32))
          (bi (ir/IVar "b"))
          (i-ic1 (ir/IAdd (ir/IConst 2) bi))
          (i-ic2 (ir/IAdd (ir/IConst 18) bi))
          (i-env (ir/IAdd (ir/IConst 34) bi))
-         (i-a1 (ir/IAdd (ir/IConst 16) bi))
+         (zero (f32-c 0.0))
+         (two (f32-c 2.0))
+         (g-sel (ir/XSelect f32 (ir/XVar "is441")
+                            (fload "cfg" (ir/IAdd (ir/IConst 32) bi))
+                            (fload "cfg" bi)))
+         (a1-sel (ir/XSelect f32 (ir/XVar "is441")
+                             (fload "cfg" (ir/IAdd (ir/IConst 48) bi))
+                             (fload "cfg" (ir/IAdd (ir/IConst 16) bi)))))
+    (list
+      (ir/SLet "g" f32 g-sel)
+      (ir/SLet "a1" f32 a1-sel)
+      (ir/SLet "c1" f32 (fload "st" i-ic1))
+      (ir/SLet "c2" f32 (fload "st" i-ic2))
+      (ir/SLet "v3" f32 (fbin (ir/FSub) (ir/XVar "x") (ir/XVar "c2")))
+      (ir/SLet "v1" f32
+        (fbin (ir/FMul) (ir/XVar "a1")
+              (fbin (ir/FAdd) (ir/XVar "c1") (fbin (ir/FMul) (ir/XVar "g") (ir/XVar "v3")))))
+      (ir/SLet "v2" f32
+        (fbin (ir/FAdd) (ir/XVar "c2") (fbin (ir/FMul) (ir/XVar "g") (ir/XVar "v1"))))
+      (ir/SStore f32 "st" i-ic1
+        (ir/XGuard f32 (fun1 (ir/FFlush) (fbin (ir/FSub) (fbin (ir/FMul) two (ir/XVar "v1")) (ir/XVar "c1"))) zero))
+      (ir/SStore f32 "st" i-ic2
+        (ir/XGuard f32 (fun1 (ir/FFlush) (fbin (ir/FSub) (fbin (ir/FMul) two (ir/XVar "v2")) (ir/XVar "c2"))) zero))
+      (ir/SLet "env" f32
+        (ir/XGuard f32
+          (fun1 (ir/FFlush)
+                (fbin (ir/FAdd)
+                      (fbin (ir/FMul) (ir/XVar "oma_rms") (fload "st" i-env))
+                      (fbin (ir/FMul) (ir/XVar "a_rms") (fun1 (ir/FAbs) (ir/XVar "v1")))))
+          zero))
+      (ir/SStore f32 "st" i-env (ir/XVar "env"))
+      (ir/SSet "sum_env" (fbin (ir/FAdd) (ir/XVar "sum_env") (ir/XVar "env")))
+      (ir/SSet "max_env" (fbin (ir/FPmax) (ir/XVar "max_env") (ir/XVar "env")))
+      (ir/SSet "min_env" (fbin (ir/FPmin) (ir/XVar "min_env") (ir/XVar "env"))))))
+
+;; Build the 1-in -> 18-out Audio Monitor meter Step body (unfused f32, rate-matched, spectral-flatness VAD).
+(def- meter-step-body () -> (list ir/Stmt)
+  (let* ((f32 (ir/TF32))
          (zero (f32-c 0.0))
          (one (f32-c 1.0))
-         (two (f32-c 2.0))
-         ;; Guard input sample into [-1.0, 1.0] (also maps NaN -> 0.0).
+         ;; Rate selection mask from KParam prm[0] (> 0.5 -> 44.1 kHz, <= 0.5 -> 48 kHz).
+         (s-rate (ir/SLet "is441" (ir/TMask)
+                   (ir/XFCmp (ir/FLt) f32 (f32-c 0.5) (fload "prm" (ir/IConst 0)))))
+         (s-arms (ir/SLet "a_rms" f32
+                   (ir/XSelect f32 (ir/XVar "is441") (fload "cfg" (ir/IConst 66)) (fload "cfg" (ir/IConst 64)))))
+         (s-omarms (ir/SLet "oma_rms" f32 (fbin (ir/FSub) one (ir/XVar "a_rms"))))
+         (s-avad (ir/SLet "a_vad" f32
+                   (ir/XSelect f32 (ir/XVar "is441") (fload "cfg" (ir/IConst 67)) (fload "cfg" (ir/IConst 65)))))
+         (s-omavad (ir/SLet "oma_vad" f32 (fbin (ir/FSub) one (ir/XVar "a_vad"))))
+         ;; Guard input sample into [-1.0, 1.0] (maps NaN -> 0.0).
          (s-x (ir/SLet "x" f32
                 (fbin (ir/FPmax) (f32-c -1.0)
                       (fbin (ir/FPmin) one (ir/XGuard f32 (ir/XIn 0) zero)))))
-         ;; Smoothed mean-square energy st[0] and RMS.
+         ;; Rate-matched smoothed mean-square energy st[0] and RMS.
          (s-esq (ir/SLet "esq" f32
                   (fun1 (ir/FFlush)
                         (fbin (ir/FAdd)
-                              (fbin (ir/FMul) (f32-c 0.96) (fload "st" (ir/IConst 0)))
-                              (fbin (ir/FMul) (f32-c 0.04) (fbin (ir/FMul) (ir/XVar "x") (ir/XVar "x")))))))
+                              (fbin (ir/FMul) (ir/XVar "oma_rms") (fload "st" (ir/IConst 0)))
+                              (fbin (ir/FMul) (ir/XVar "a_rms") (fbin (ir/FMul) (ir/XVar "x") (ir/XVar "x")))))))
          (s-st-esq (ir/SStore f32 "st" (ir/IConst 0) (ir/XGuard f32 (ir/XVar "esq") zero)))
          (s-rms (ir/SLet "rms" f32 (fun1 (ir/FSqrt) (fbin (ir/FPmax) zero (ir/XVar "esq")))))
-         ;; Smoothed VAD score st[1] clamped strictly to [0.0, 1.0].
+         ;; 16-band TPT-SVF bandpass + envelope loop accumulating sum_env, max_env, min_env for spectral flatness.
+         (s-sum (ir/SLet "sum_env" f32 zero))
+         (s-max (ir/SLet "max_env" f32 zero))
+         (s-min (ir/SLet "min_env" f32 one))
+         (s-loop (ir/SFor "b" 16 (band-loop-body)))
+         ;; Spectral flatness in [0, 1] combining peak-to-mean and floor-to-mean ratios with silence floor.
+         (mean-env (fbin (ir/FMul) (ir/XVar "sum_env") (f32-c 0.0625)))
+         (flat-pk (fbin (ir/FPmax) zero
+                        (fbin (ir/FPmin) one
+                              (fbin (ir/FDiv) mean-env (fbin (ir/FAdd) (ir/XVar "max_env") (f32-c 0.001))))))
+         (flat-fl (fbin (ir/FPmax) zero
+                        (fbin (ir/FPmin) one
+                              (fbin (ir/FDiv) (fbin (ir/FMul) (ir/XVar "min_env") (f32-c 8.0))
+                                    (fbin (ir/FAdd) mean-env (f32-c 0.001))))))
+         (flatness (fbin (ir/FMul) (f32-c 0.5) (fbin (ir/FAdd) flat-pk flat-fl)))
+         (tonality (fbin (ir/FSub) one flatness))
+         (egate (fbin (ir/FPmax) zero
+                      (fbin (ir/FPmin) one
+                            (fbin (ir/FMul) (f32-c 8.0) (fbin (ir/FSub) (ir/XVar "rms") (f32-c 0.01))))))
          (raw-vad (fbin (ir/FPmax) zero
                         (fbin (ir/FPmin) one
-                              (fbin (ir/FMul) (f32-c 8.0) (fbin (ir/FSub) (ir/XVar "rms") (f32-c 0.01))))))
+                              (fbin (ir/FMul) egate
+                                    (fbin (ir/FAdd) (f32-c 0.25) (fbin (ir/FMul) (f32-c 0.75) tonality))))))
          (s-vad (ir/SLet "vad" f32
                   (fun1 (ir/FFlush)
                         (fbin (ir/FAdd)
-                              (fbin (ir/FMul) (f32-c 0.97) (fload "st" (ir/IConst 1)))
-                              (fbin (ir/FMul) (f32-c 0.03) raw-vad)))))
+                              (fbin (ir/FMul) (ir/XVar "oma_vad") (fload "st" (ir/IConst 1)))
+                              (fbin (ir/FMul) (ir/XVar "a_vad") raw-vad)))))
          (s-st-vad (ir/SStore f32 "st" (ir/IConst 1) (ir/XGuard f32 (ir/XVar "vad") zero)))
-         ;; 16-band TPT-SVF bandpass + envelope follower loop.
-         (loop-body
-           (list
-             (ir/SLet "g" f32 (fload "cfg" bi))
-             (ir/SLet "a1" f32 (fload "cfg" i-a1))
-             (ir/SLet "c1" f32 (fload "st" i-ic1))
-             (ir/SLet "c2" f32 (fload "st" i-ic2))
-             (ir/SLet "v3" f32 (fbin (ir/FSub) (ir/XVar "x") (ir/XVar "c2")))
-             (ir/SLet "v1" f32
-               (fbin (ir/FMul) (ir/XVar "a1")
-                     (fbin (ir/FAdd) (ir/XVar "c1") (fbin (ir/FMul) (ir/XVar "g") (ir/XVar "v3")))))
-             (ir/SLet "v2" f32
-               (fbin (ir/FAdd) (ir/XVar "c2") (fbin (ir/FMul) (ir/XVar "g") (ir/XVar "v1"))))
-             (ir/SStore f32 "st" i-ic1
-               (ir/XGuard f32 (fun1 (ir/FFlush) (fbin (ir/FSub) (fbin (ir/FMul) two (ir/XVar "v1")) (ir/XVar "c1"))) zero))
-             (ir/SStore f32 "st" i-ic2
-               (ir/XGuard f32 (fun1 (ir/FFlush) (fbin (ir/FSub) (fbin (ir/FMul) two (ir/XVar "v2")) (ir/XVar "c2"))) zero))
-             (ir/SStore f32 "st" i-env
-               (ir/XGuard f32
-                 (fun1 (ir/FFlush)
-                       (fbin (ir/FAdd)
-                             (fbin (ir/FMul) (f32-c 0.96) (fload "st" i-env))
-                             (fbin (ir/FMul) (f32-c 0.04) (fun1 (ir/FAbs) (ir/XVar "v1")))))
-                 zero))))
-         (s-loop (ir/SFor "b" 16 loop-body))
          (o0 (ir/SOut 0 (ir/XVar "rms")))
          (o1 (ir/SOut 1 (ir/XVar "vad"))))
-    (append (list s-x s-esq s-st-esq s-rms s-vad s-st-vad s-loop o0 o1) (band-outs 0 nil))))
+    (append (list s-rate s-arms s-omarms s-avad s-omavad s-x s-esq s-st-esq s-rms
+                  s-sum s-max s-min s-loop s-vad s-st-vad o0 o1)
+            (band-outs 0 nil))))
 
 ;; Build wire-out list (WireOut 0 0 .. WireOut 0 17).
 (def- make-out-wires ((i i64) (acc (list sc/Wire))) -> (list sc/Wire)
@@ -129,16 +185,23 @@
 
 ;; Construct the validated 1-in -> 18-out AlienOS Desktop Audio Monitor Program (unfused for wasm32).
 (def desktop-audio-dsp-program () -> sc/Program
-  (let* ((gs (band-g-list))
-         (a1s (band-a1-list gs nil))
+  (let* ((g48 (band-g-for-rate 48000.0 0 nil))
+         (a48 (band-a1-list g48 nil))
+         (g441 (band-g-for-rate 44100.0 0 nil))
+         (a441 (band-a1-list g441 nil))
+         (alphas (list (rate-alpha 0.00051 48000.0) (rate-alpha 0.00068 48000.0)
+                       (rate-alpha 0.00051 44100.0) (rate-alpha 0.00068 44100.0)))
+         (cfg-vals (append (append g48 a48) (append (append g441 a441) alphas)))
          (regs (list (ir/make-region "st" (ir/EF32) 52 16 (ir/KState) "meter")
-                     (ir/make-region "cfg" (ir/EF32) 32 16 (ir/KConst) "")))
+                     (ir/make-region "prm" (ir/EF32) 4 16 (ir/KParam) "")
+                     (ir/make-region "cfg" (ir/EF32) 68 16 (ir/KConst) "")))
          (step (ir/make-step "meter" (ir/SKFrame) 1 18 (meter-step-body)))
-         (k (ir/make-kernel "alien_audio_dsp" 128 1 18 (list 44100 48000) 6 16 8 nil 131072 regs (list step)))
-         (consts (list (sc/make-constinit "cfg" (f64s-to-vf (append gs a1s) nil))))
+         (k (ir/make-kernel "alien_audio_dsp" 128 1 18 (list 44100 48000) 6 16 8 nil 262144 regs (list step)))
+         (params (list (sc/make-paramspec 0 "rate_sel" "prm" 0 0.0 1.0 0.0 t 0.0)))
+         (consts (list (sc/make-constinit "cfg" (f64s-to-vf cfg-vals nil))))
          (sws (list (list (sc/WireIn 0))))
          (ows (make-out-wires 0 nil)))
-    (sc/program-build k 0 nil nil nil nil sws ows nil consts nil)))
+    (sc/program-build k 0 params nil nil nil sws ows nil consts nil)))
 
 ;; Parse --out-dir <dir> from CLI arguments, defaulting to build/desktop-dsp.
 (def- parse-out-dir ((args (list str))) -> str
@@ -147,12 +210,38 @@
     ((and (equal (car args) "--out-dir") (not (null (cdr args)))) (car (cdr args)))
     (t (parse-out-dir (cdr args)))))
 
-;; Check gzipped byte size of path via gzip -c | wc -c (returns -1 if gzip unavailable).
+;; Measure gzipped byte size of path failing closed when gzip is missing or exits non-zero.
 (def- measure-gzip-bytes ((path str)) -> i64 (!io !fs-ro !exec)
-  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" path) "")))
+  (let ((r (sh/exec-cmd
+             (list "sh" "-c"
+                   "set -e; command -v gzip >/dev/null 2>&1; tmp=\"$1.gz.tmp\"; trap 'rm -f \"$tmp\"' EXIT; gzip -c \"$1\" > \"$tmp\"; wc -c < \"$tmp\""
+                   "--" path)
+             "")))
     (if (fx= (at r 0) 0) (int (s/trim (at r 1))) -1)))
 
-;; Build and emit alien_audio_dsp.unshared.wasm (<= 40 KiB gzip, 0 imports), manifest, and Lean cert.
+;; Render an honest release manifest binding ONLY the emitted unshared Wasm and Lean certificate.
+(def- render-release-manifest ((u-sha str) (c-sha str) (raw-bytes i64) (gz-bytes i64)) -> str
+  (cat "{\n"
+       "  \"schema\": \"adsp-wasm32-release-v1\",\n"
+       "  \"prefix\": \"alien_audio_dsp\",\n"
+       "  \"target\": \"wasm32\",\n"
+       "  \"fp_profile\": \"unfused\",\n"
+       "  \"abi_version\": 1,\n"
+       "  \"channels_in\": 1,\n"
+       "  \"channels_out\": 18,\n"
+       "  \"max_frames\": 128,\n"
+       "  \"sample_rates\": [44100, 48000],\n"
+       "  \"rate_sel_param_id\": 0,\n"
+       "  \"bands_hz_range\": [80, 14000],\n"
+       "  \"wasm_raw_bytes\": " (str raw-bytes) ",\n"
+       "  \"wasm_gzip_bytes\": " (str gz-bytes) ",\n"
+       "  \"artifacts\": {\n"
+       "    \"wasm_unshared\": { \"file\": \"alien_audio_dsp.unshared.wasm\", \"sha256\": \"" u-sha "\" },\n"
+       "    \"certificate\": { \"file\": \"alien_audio_dsp.cert.lean\", \"sha256\": \"" c-sha "\" }\n"
+       "  }\n"
+       "}\n"))
+
+;; Build and emit alien_audio_dsp.unshared.wasm (<= 40 KiB gzip, 0 imports), release manifest, and Lean cert.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((out-dir (parse-out-dir (cdr (sys-argv))))
          (_mk (sh/mkdir-p out-dir))
@@ -164,18 +253,26 @@
        (if (not (mf/verify-wasm-bundle b))
          (progn (print-err "desktop_audio_dsp: verify-wasm-bundle failed") 1)
          (let* ((ub (mf/wbundle-unshared b))
-                (mb (mf/wbundle-manifest b))
                 (cb (mf/wbundle-cert b))
+                (u-sha (mf/wbundle-unshared-sha b))
+                (c-sha (mf/wbundle-cert-sha b))
                 (u-path (sh/path-join out-dir "alien_audio_dsp.unshared.wasm"))
                 (m-path (sh/path-join out-dir "alien_audio_dsp.manifest.json"))
                 (c-path (sh/path-join out-dir "alien_audio_dsp.cert.lean"))
                 (_1 (write-file u-path ub))
-                (_2 (write-file m-path mb))
-                (_3 (write-file c-path cb))
+                (_2 (write-file c-path cb))
+                (disk-ub (read-file u-path))
+                (disk-sha (mf/sha256-hex disk-ub))
                 (gz (measure-gzip-bytes u-path)))
-           (if (and (fx>= gz 0) (fx> gz 40960))
-             (progn (print-err (cat "desktop_audio_dsp: gzip exceeds 40 KiB budget: " (str gz) " B")) 1)
-             (progn
-               (print (cat "[PASS] emitted alien_audio_dsp.unshared.wasm (" (str (len ub)) " B raw, "
-                           (str gz) " B gzip, sha256=" (mf/wbundle-unshared-sha b) ")"))
-               0))))))))
+           (cond
+             ((not (equal disk-sha u-sha))
+              (progn (print-err "desktop_audio_dsp: emitted .wasm on-disk SHA-256 verification failed") 1))
+             ((fx<= gz 0)
+              (progn (print-err "desktop_audio_dsp: gzip unavailable or failed (fail-closed)") 1))
+             ((fx> gz 40960)
+              (progn (print-err (cat "desktop_audio_dsp: gzip exceeds 40 KiB budget: " (str gz) " B")) 1))
+             (t
+              (let ((_3 (write-file m-path (render-release-manifest u-sha c-sha (len ub) gz))))
+                (print (cat "[PASS] emitted alien_audio_dsp.unshared.wasm (" (str (len ub)) " B raw, "
+                            (str gz) " B gzip, sha256=" u-sha ")"))
+                0)))))))))
