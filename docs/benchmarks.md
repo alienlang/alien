@@ -40,13 +40,13 @@ Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **A
 
 All combined and responsive Light/Dark charts plus auto-generated tables in Sections 2–7 (including built-in cryptography, AlienDB, AlienWeb, TechEmpower, AlienMVC, AlienDW, AlienOS, and Alien-ML A100/H100 GPU) are built by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln).
 
-Pure Alien (zero Python) managing 212 outputs: 12 combined SVGs, 196 responsive Light/Dark per-panel SVGs, and 4 Markdown files:
+Pure Alien (zero Python) managing 216 outputs: 12 combined SVGs, 200 responsive Light/Dark per-panel SVGs, and 4 Markdown files:
 
-- **33 source benchmark JSONs**:
+- **34 source benchmark JSONs**:
   - Core, concurrency & crypto: [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/crypto/results.json`](../bench/crypto/results.json).
   - Alien-ML core & LLM: [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json), [`bench/ml/results_a100_multigpu.json`](../bench/ml/results_a100_multigpu.json), [`bench/ml/results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json).
   - Alien-ML RecSys & tabular: [`bench/ml/results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), [`bench/ml/results_a100_tabular.json`](../bench/ml/results_a100_tabular.json), [`bench/ml/results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json), [`bench/ml/results_a100_gbdt_oblivious.json`](../bench/ml/results_a100_gbdt_oblivious.json), [`bench/ml/results_a100_gbdt_hist_leafwise.json`](../bench/ml/results_a100_gbdt_hist_leafwise.json), [`bench/ml/results_a100_recsys_loss.json`](../bench/ml/results_a100_recsys_loss.json), [`bench/ml/results_a100_listwise_attn.json`](../bench/ml/results_a100_listwise_attn.json), [`bench/ml/results_a100_recsys_hstu.json`](../bench/ml/results_a100_recsys_hstu.json).
-  - Alien-ML pipelines & fused ops: [`bench/ml/results_a100_recsys_e2e.json`](../bench/ml/results_a100_recsys_e2e.json), [`bench/ml/results_a100_recsys_sparse_emb.json`](../bench/ml/results_a100_recsys_sparse_emb.json), [`bench/ml/results_a100_recsys_mmoe.json`](../bench/ml/results_a100_recsys_mmoe.json), [`bench/ml/results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json), [`bench/ml/results_a100_fp8_quant_fused.json`](../bench/ml/results_a100_fp8_quant_fused.json), [`bench/ml/results_a100_recsys_fused_ln.json`](../bench/ml/results_a100_recsys_fused_ln.json).
+  - Alien-ML pipelines & fused ops: [`bench/ml/results_a100_recsys_e2e.json`](../bench/ml/results_a100_recsys_e2e.json), [`bench/ml/results_a100_recsys_sparse_emb.json`](../bench/ml/results_a100_recsys_sparse_emb.json), [`bench/ml/results_a100_recsys_mmoe.json`](../bench/ml/results_a100_recsys_mmoe.json), [`bench/ml/results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json), [`bench/ml/results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json), [`bench/ml/results_a100_fp8_quant_fused.json`](../bench/ml/results_a100_fp8_quant_fused.json), [`bench/ml/results_a100_recsys_fused_ln.json`](../bench/ml/results_a100_recsys_fused_ln.json).
   - Alien-ML optimizer & transformer ops: [`bench/ml/results_a100_recsys_adamw_fused.json`](../bench/ml/results_a100_recsys_adamw_fused.json), [`bench/ml/results_a100_fused_swiglu.json`](../bench/ml/results_a100_fused_swiglu.json), [`bench/ml/results_a100_fused_qkv_rope.json`](../bench/ml/results_a100_fused_qkv_rope.json).
   - Stack suites: [`bench/db/results.json`](../bench/db/results.json), [`bench/web/results.json`](../bench/web/results.json), [`bench/web/techempower/results.json`](../bench/web/techempower/results.json), [`bench/web/mvc/results.json`](../bench/web/mvc/results.json), [`bench/dw/results.json`](../bench/dw/results.json).
   - AlienOS: [`bench/alien_os/results.json`](../bench/alien_os/results.json), [`bench/alien_os/kvm_md_results.json`](../bench/alien_os/kvm_md_results.json), [`bench/alien_os/density_results.json`](../bench/alien_os/density_results.json).
@@ -790,6 +790,9 @@ Overall across `43` cells (`3.0%` tie rule): **17 Alien wins, 8 ties, 18 PyTorch
 - **Single-GPU A100-40GB Fused `QKV-Split` + `QK-Norm` + `RoPE` (CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_fused_qkv_rope.json`](../bench/ml/results_a100_fused_qkv_rope.json)):**
   - Forward (`BF16`): `Llama3-8B N=4096` **221.6 us** (**4.13x** CG), `Qwen3-8B N=4096/8192` QK-Norm **252.3 / 470.8 us** (**6.05x / 6.57x** CG), `RecSys N=8192` QK-Norm **246.9 us** (**6.20x** CG), and `Gemma3 D=256` QK-Norm **176.7 us** (**10.73x** CG, **11.09x** eager).
   - Full training (`BF16`): `Llama3-8B N=4096` **339.1 us** (**6.52x** CG), `Qwen3-8B N=4096/8192` **755.0 / 1,213.2 us** (**6.12x / 7.58x** CG), `RecSys N=8192` **592.1 us** (**7.82x** CG), and `Gemma3 D=256` **514.9 us** (**10.92x** CG, **11.24x** eager; **0** PyTorch wins across all 10 cells).
+- **Single-GPU A100-40GB 9-Module Full-Stack RecSys v2 (`HSTU` + `SwiGLU` + `AdamW` in 1 CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)):**
+  - Serving (`L=64`): `B=16` **218.0 us** (`73.4k req/s`, **1.85x** CG, **5.07x** eager), `B=64` **409.1 us** (`156.4k req/s`, **1.82x** CG, **2.68x** eager), and `B=128` **588.0 us** (`217.7k req/s`, **2.13x** CG, **2.27x** eager).
+  - Full training (`L=64` + fused AdamW): `B=32` **1,235.2 us** (`1.66M cands/s`, **1.43x** CG, **4.27x** eager) and `B=64` **2,033.4 us** (`2.01M cands/s`, **1.35x** CG, **2.80x** eager; **0** PyTorch wins across all 5 cells).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-1-light.svg"><img src="assets/bench/ml-tabular-1-light.svg" alt="A100-40GB: Fused GPU PLE (us)" width="390"></picture>
@@ -812,6 +815,8 @@ Overall across `43` cells (`3.0%` tie rule): **17 Alien wins, 8 ties, 18 PyTorch
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-mmoe-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-mmoe-2-light.svg"><img src="assets/bench/ml-recsys-mmoe-2-light.svg" alt="A100-40GB: MMoE Gate Train (us)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-full-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-full-1-light.svg"><img src="assets/bench/ml-recsys-full-1-light.svg" alt="A100-40GB: 6-Kernel Serve (us)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-full-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-full-2-light.svg"><img src="assets/bench/ml-recsys-full-2-light.svg" alt="A100-40GB: 6-Kernel Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-full2-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-full2-1-light.svg"><img src="assets/bench/ml-recsys-full2-1-light.svg" alt="A100-40GB: 9-Mod Serve (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-full2-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-full2-2-light.svg"><img src="assets/bench/ml-recsys-full2-2-light.svg" alt="A100-40GB: 9-Mod Train (us)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-fp8-quant-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-fp8-quant-1-light.svg"><img src="assets/bench/ml-fp8-quant-1-light.svg" alt="A100-40GB: FP8 Dual Quant (us)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-fp8-quant-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-fp8-quant-2-light.svg"><img src="assets/bench/ml-fp8-quant-2-light.svg" alt="A100-40GB: FP8 Quant/Deq (us)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-ln-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-ln-1-light.svg"><img src="assets/bench/ml-recsys-ln-1-light.svg" alt="A100-40GB: Fused LN Narrow (us)" width="390"></picture>
@@ -1423,7 +1428,7 @@ Interleaved harnesses compare two compiler builds, or Alien against other langua
 
 ## 10. Reproducing & Auto-Updating
 
-Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 212 managed outputs (12 combined SVGs, 196 responsive Light/Dark SVGs, and 4 Markdown files) whenever full results are written (unless `UPDATE_BENCH_DOCS=0`).
+Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 216 managed outputs (12 combined SVGs, 200 responsive Light/Dark SVGs, and 4 Markdown files) whenever full results are written (unless `UPDATE_BENCH_DOCS=0`).
 
 For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
 
@@ -1433,7 +1438,7 @@ make bench                                                             # Workloa
 ./bench/acr/conc_bench/run_conc_bench.sh                               # 6-language ACR concurrency suite (writes bench/acr/conc_bench/results.json + updates charts/docs)
 ./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer # Alien-ML CPU + quantized inference (matched 8-thread CPU run; updates docs if path resolves to <repo>/bench/ml/results.json)
 make verify                                                            # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
-make update-bench-docs                                                 # Regenerate all 212 managed outputs (12 combined SVGs + 196 responsive Light/Dark SVGs + 4 Markdown docs)
+make update-bench-docs                                                 # Regenerate all 216 managed outputs (12 combined SVGs + 200 responsive Light/Dark SVGs + 4 Markdown docs)
 ```
 
 Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):
