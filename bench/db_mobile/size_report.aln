@@ -15,6 +15,7 @@
 (def- sr-options ()
   (list (list "out-json" 'str "-o" "" "Write structured size report JSON to this path")
         (list "opt" 'str "" "-O1" "Compiler optimization level (-O1 or -O2)")
+        (list "with-o2" 'flag "" nil "Also measure -O2 Wasm32 and AArch64 profile sizes")
         (list "help" 'flag "-h" nil "Show usage")))
 
 ;; Locate Alien checkout root containing lib/db_mobile/profile_core.aln.
@@ -326,18 +327,31 @@
         ((res/Err e) (res/Err e))
         ((res/Ok m) (measure-profiles-loop root wd (cdr names) opt has-gzip has-objcopy (put acc p m)))))))
 
-;; Run all four profile measurements (local, core, search, full) inside wd.
-(def- run-all-profiles ((root str) (wd str) (opt str) (out-json str) (has-gzip bool) (has-objcopy bool))
+;; Run all four profile measurements (local, core, search, full) inside wd (optionally also measuring -O2).
+(def- run-all-profiles ((root str) (wd str) (opt str) (with-o2 bool) (out-json str) (has-gzip bool) (has-objcopy bool))
     -> i64 (!io !fs !fs-ro !exec !try)
   (match (measure-profiles-loop root wd (list "local" "core" "search" "full") opt has-gzip has-objcopy (map))
     ((res/Err e) (progn (print-err (cat "[FAIL] " e)) 1))
     ((res/Ok profs)
-     (let ((doc (put (put (map) "opt_level" opt) "profiles" profs)))
-       (if (not (equal out-json ""))
-         (progn (sh/write-atomic out-json (cat (j/encode-pretty doc) "\n") nil)
-                (print (cat "[OK] Wrote " out-json)))
-         0)
-       0))))
+     (let ((doc0 (put (put (map) "opt_level" opt) "profiles" profs)))
+       (if (and with-o2 (not (equal opt "-O2")))
+         (progn
+           (print "[size_report] Measuring AlienDB Mobile profiles (-O2)...")
+           (match (measure-profiles-loop root wd (list "local" "core" "search" "full") "-O2" has-gzip has-objcopy (map))
+             ((res/Err e) (progn (print-err (cat "[FAIL] " e)) 1))
+             ((res/Ok profs2)
+              (let ((doc (put doc0 "profiles_o2" profs2)))
+                (if (not (equal out-json ""))
+                  (progn (sh/write-atomic out-json (cat (j/encode-pretty doc) "\n") nil)
+                         (print (cat "[OK] Wrote " out-json)))
+                  0)
+                0))))
+         (progn
+           (if (not (equal out-json ""))
+             (progn (sh/write-atomic out-json (cat (j/encode-pretty doc0) "\n") nil)
+                    (print (cat "[OK] Wrote " out-json)))
+             0)
+           0))))))
 
 ;; CLI entrypoint: preflight optional tools, validate --opt, measure profiles, and clean temp dir.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -366,7 +380,8 @@
              (if (not has-objcopy) (print "[SKIP] size_report aarch64 section gzip: objcopy not found") 0)
              (print (cat "[size_report] Measuring AlienDB Mobile profiles (" opt ")..."))
              (let* ((tr (xa-try (lambda () -> i64
-                                  (run-all-profiles root wd opt (get opts "out-json") has-gzip has-objcopy))))
+                                  (run-all-profiles root wd opt (not (null (get opts "with-o2")))
+                                                    (get opts "out-json") has-gzip has-objcopy))))
                     (_rm (sh/rm-rf wd)))
                (if (eq (at tr 0) 'ok)
                  (at tr 1)
