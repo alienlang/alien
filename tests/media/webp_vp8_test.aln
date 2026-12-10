@@ -129,13 +129,16 @@
                                       (cat (bytes-u16 w) (bytes-u16 h))))))
     (cat hdr (cat p0 tok))))
 
-;; Encodes a minimal Partition 0 header (no segments, specified filter & quant, 1 token partition, optional skip).
-(def- encode-p0-hdr ((lf-simple i64) (lf-lvl i64) (lf-sharp i64)
-                     (lf-delta-on i64) (ref-d0 i64) (mode-d0 i64)
-                     (base-q i64) (dy1-dc i64) (dy2-dc i64) (dy2-ac i64) (duv-dc i64) (duv-ac i64)
-                     (skip-on i64) (skip-p i64)) -> BoolEnc
+;; Encodes a Partition 0 header with optional segmentation, filter, partition count, quant, and skip.
+(def- encode-p0-hdr-ex ((seg-on i64) (seg-upd-map i64) (seg-upd-data i64)
+                        (lf-simple i64) (lf-lvl i64) (lf-sharp i64)
+                        (lf-delta-on i64) (ref-d0 i64) (mode-d0 i64) (log2-parts i64)
+                        (base-q i64) (dy1-dc i64) (dy2-dc i64) (dy2-ac i64) (duv-dc i64) (duv-ac i64)
+                        (skip-on i64) (skip-p i64)) -> BoolEnc
   (let* ((e0 (be-put (be-put (be-new) 0 128) 0 128))
-         (e1 (be-put e0 0 128))
+         (e1 (if (fx= seg-on 0)
+               (be-put e0 0 128)
+               (be-put (be-put (be-put e0 1 128) seg-upd-map 128) seg-upd-data 128)))
          (e2 (be-put-u (be-put-u (be-put e1 lf-simple 128) lf-lvl 6) lf-sharp 3))
          (e3 (if (fx= lf-delta-on 0)
                (be-put e2 0 128)
@@ -143,7 +146,7 @@
                       (eb (be-put (be-put (be-put (be-put-s (be-put ea 1 128) ref-d0 6) 0 128) 0 128) 0 128))
                       (ec (be-put (be-put (be-put (be-put-s (be-put eb 1 128) mode-d0 6) 0 128) 0 128) 0 128)))
                  ec)))
-         (e4 (be-put-u e3 0 2))
+         (e4 (be-put-u e3 log2-parts 2))
          (e5 (be-put-u e4 base-q 7))
          (e6 (if (fx= dy1-dc 0) (be-put e5 0 128) (be-put-s (be-put e5 1 128) dy1-dc 4)))
          (e7 (if (fx= dy2-dc 0) (be-put e6 0 128) (be-put-s (be-put e6 1 128) dy2-dc 4)))
@@ -155,6 +158,14 @@
     (if (fx= skip-on 0)
       (be-put e12 0 128)
       (be-put-u (be-put e12 1 128) skip-p 8))))
+
+;; Encodes a minimal Partition 0 header (no segments, 1 token partition).
+(def- encode-p0-hdr ((lf-simple i64) (lf-lvl i64) (lf-sharp i64)
+                     (lf-delta-on i64) (ref-d0 i64) (mode-d0 i64)
+                     (base-q i64) (dy1-dc i64) (dy2-dc i64) (dy2-ac i64) (duv-dc i64) (duv-ac i64)
+                     (skip-on i64) (skip-p i64)) -> BoolEnc
+  (encode-p0-hdr-ex 0 0 0 lf-simple lf-lvl lf-sharp lf-delta-on ref-d0 mode-d0 0
+                    base-q dy1-dc dy2-dc dy2-ac duv-dc duv-ac skip-on skip-p))
 
 ;; Encodes a 16x16 DC_PRED / UV DC_PRED macroblock mode (with optional skip bit).
 (def- encode-mb-dc16 ((e BoolEnc) (skip-on bool) (skip-bit i64) (skip-p i64)) -> BoolEnc
@@ -194,17 +205,64 @@
     (let ((b (fxand (fxshr extra (fx- 10 i)) 1)))
       (encode-cat6-bits (be-put e b (u8-vec-ref c6 i)) c6 extra (fx+ i 1)))))
 
+;; Encodes a DCT_CAT6 magnitude (val >= 67) + sign bit after a zero token (omitting p[0] EOB branch).
+(def- encode-cat6-tok-after-zero ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64)
+                                  (val i64) (sgn i64) (c6 u8-vec)) -> BoolEnc
+  (let* ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11))))
+         (e2 (be-put e 1 (u8-vec-ref defp (fx+ pbase 1))))
+         (e3 (be-put e2 1 (u8-vec-ref defp (fx+ pbase 2))))
+         (e4 (be-put e3 1 (u8-vec-ref defp (fx+ pbase 3))))
+         (e5 (be-put e4 1 (u8-vec-ref defp (fx+ pbase 6))))
+         (e6 (be-put e5 1 (u8-vec-ref defp (fx+ pbase 8))))
+         (e7 (be-put e6 1 (u8-vec-ref defp (fx+ pbase 10))))
+         (extra (fx- val 67))
+         (e8 (encode-cat6-bits e7 c6 extra 0)))
+    (be-put e8 sgn 128)))
+
+;; Encodes a single magnitude-1 token (+1 when sgn=0, -1 when sgn=1) at (tp, band, ctx).
+(def- encode-one-tok ((e BoolEnc) (defp u8-vec) (tp i64) (band i64) (ctx i64) (sgn i64)) -> BoolEnc
+  (let* ((pbase (fx+ (fx* tp 264) (fx+ (fx* band 33) (fx* ctx 11))))
+         (e1 (be-put e 1 (u8-vec-ref defp pbase)))
+         (e2 (be-put e1 1 (u8-vec-ref defp (fx+ pbase 1))))
+         (e3 (be-put e2 0 (u8-vec-ref defp (fx+ pbase 2)))))
+    (be-put e3 sgn 128)))
+
+;; Encodes a B_PRED macroblock with all 16 subblocks using B_DC_PRED (mode 0) and UV DC_PRED.
+(def- encode-mb-bpred-dc ((e BoolEnc) (bm-probs u8-vec) (k i64)) -> BoolEnc
+  (cond
+    ((fx= k 0) (encode-mb-bpred-dc (be-put e 0 145) bm-probs 1))
+    ((fx> k 16) (be-put e 0 142))
+    ;; B_DC_PRED is bit 0 at node 0 for top=0, left=0 (pbase = 0)
+    (t
+     (encode-mb-bpred-dc (be-put e 0 (u8-vec-ref bm-probs 0)) bm-probs (fx+ k 1)))))
+
+;; Checks all n bytes of u8-vec v equal expected value val.
+(def- all-u8-eq ((v u8-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond ((fx>= i n) t) ((not (fx= (u8-vec-ref v i) val)) nil) (t (all-u8-eq v (fx+ i 1) n val))))
+
+;; Encodes an arbitrary RGBA u8-vec into a raw VP8L chunk payload (strips 20-byte RIFF/WEBP/VP8L header).
+(def- rgba-vp8l-payload ((w i64) (h i64) (buf u8-vec)) -> str
+  (match (img/image-make w h 4 8 buf)
+    ((res/Err _e) "")
+    ((res/Ok im)
+     (match (wenc/encode im nil (c/codec-default-limits))
+       ((res/Err _e) "")
+       ((res/Ok ws) (sub ws 20 (fx+ 20 (c/u32le ws 16))))))))
+
 ;; Encodes a VP8L RGBA chunk (strips RIFF/WEBP/VP8L 20-byte header) for a solid color (r, g, b, a).
 (def- solid-vp8l-payload ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
-  (let* ((n (fx* w h))
-         (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))
-         (buf (fill-u32-rgba (u8-vec-make (fxshl n 2) 0) 0 n px)))
-    (match (img/image-make w h 4 8 buf)
-      ((res/Err _e) "")
-      ((res/Ok im)
-       (match (wenc/encode im nil (c/codec-default-limits))
-         ((res/Err _e) "")
-         ((res/Ok ws) (sub ws 20 (fx+ 20 (c/u32le ws 16)))))))))
+  (let ((n (fx* w h)))
+    (->> (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))
+      (fill-u32-rgba (u8-vec-make (fxshl n 2) 0) 0 n)
+      (rgba-vp8l-payload w h))))
+
+;; Fills a 32x1 RGBA buffer with 20 distinct green values (triggers 17..256-entry deferred palette in VP8L).
+(def- fill-pal20-green ((v !u8-vec) (i i64)) -> u8-vec
+  (if (fx>= i 32)
+    v
+    (let* ((g (fx* (fxmod i 20) 12))
+           (px (fxor 0 (fxor (fxshl g 8) (fxor 0 (fxshl 255 24))))))
+      (fill-pal20-green (u8-vec-set-u32 v (fxshl i 2) px) (fx+ i 1)))))
 
 ;; Fills n RGBA32 pixels in affine !u8-vec with packed px.
 (def- fill-u32-rgba ((v !u8-vec) (i i64) (n i64) (px i64)) -> u8-vec
@@ -255,7 +313,7 @@
          (p0-y2 (be-finish (encode-mb-dc16 (encode-p0-hdr 0 20 0 0 0 0 16 0 0 0 0 0 0 0) nil 0 0)))
          (tok-y2 (let* ((e0 (be-put (be-new) 1 (u8-vec-ref defp 264)))
                         (e1 (be-put e0 0 (u8-vec-ref defp 265)))
-                        (e2 (encode-cat6-tok e1 defp 1 1 0 2114 0 c6))
+                        (e2 (encode-cat6-tok-after-zero e1 defp 1 1 0 2114 0 c6))
                         (e3 (encode-eob e2 defp 1 2 2))
                         (e4 (encode-eobs e3 defp 0 1 0 16))
                         (e5 (encode-eobs e4 defp 2 0 0 8)))
@@ -263,7 +321,11 @@
          (f-y2 (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-y2 tok-y2) 0 (fx+ 10 (fx+ (len p0-y2) (len tok-y2)))
                                                 16383 16383 8388608 33554432)
                  ((res/Err e) (progn (print (cat "FAIL y2-cancel: " e)) 1))
-                 ((res/Ok yuv) (check (fx= (u8-vec-ref (vd/vp8yuv-y yuv) 0) 128) "y2 s16 cancellation -> DC 128"))))
+                 ((res/Ok yuv)
+                  (check (and (all-u8-eq (vd/vp8yuv-y yuv) 0 256 128)
+                              (all-u8-eq (vd/vp8yuv-u yuv) 0 64 128)
+                              (all-u8-eq (vd/vp8yuv-v yuv) 0 64 128))
+                         "y2 s16 cancellation -> all 384 YUV samples == 128"))))
          ;; 2b. UV DC wrap-to-zero: base_q=69 (kDc[69]=64 -> uv_dc_dq=64), single U DC token 1024 -> s16(65536)=0!
          (p0-uv (be-finish (encode-mb-dc16 (encode-p0-hdr 0 20 0 0 0 0 69 0 0 0 0 0 0 0) nil 0 0)))
          (tok-uv (let* ((e0 (encode-eob (be-new) defp 1 0 0))
@@ -417,8 +479,8 @@
 ;; Group 5: Stage-1 build-work, Stage-2 LUT-work, and LUT-memory-cap rejections
 ;; ---------------------------------------------------------------------------
 
-;; LSB-first bit-writer for constructing adversarial multi-group VP8L payloads.
-(struct BitWr (buf str) (acc i64) (nb i64))
+;; LSB-first bit-writer for constructing adversarial multi-group VP8L payloads (O(1) per byte).
+(struct BitWr (bytes (list i64)) (acc i64) (nb i64))
 
 ;; Pushes n LSB-first bits of val into BitWr.
 (def- bw-put ((w BitWr) (val i64) (n i64)) -> BitWr
@@ -427,12 +489,20 @@
     (let* ((acc1 (fxor (bitwr-acc w) (fxshl (fxand val 1) (bitwr-nb w))))
            (nb1 (fx+ (bitwr-nb w) 1)))
       (if (fx= nb1 8)
-        (bw-put (make-bitwr (cat (bitwr-buf w) (bytes-u8 acc1)) 0 0) (fxshr val 1) (fx- n 1))
-        (bw-put (make-bitwr (bitwr-buf w) acc1 nb1) (fxshr val 1) (fx- n 1))))))
+        (bw-put (make-bitwr (cons acc1 (bitwr-bytes w)) 0 0) (fxshr val 1) (fx- n 1))
+        (bw-put (make-bitwr (bitwr-bytes w) acc1 nb1) (fxshr val 1) (fx- n 1))))))
 
-;; Flushes remaining bits of BitWr to byte boundary.
+;; Appends a list of byte values into affine !strbuf and returns the resulting string.
+(def- push-byte-list ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs)
+    (strbuf-to-str sb)
+    (push-byte-list (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Flushes remaining bits of BitWr to byte boundary in O(N).
 (def- bw-finish ((w BitWr)) -> str
-  (if (fx> (bitwr-nb w) 0) (cat (bitwr-buf w) (bytes-u8 (bitwr-acc w))) (bitwr-buf w)))
+  (let* ((bs (if (fx> (bitwr-nb w) 0) (cons (bitwr-acc w) (bitwr-bytes w)) (bitwr-bytes w)))
+         (rev (reverse bs)))
+    (push-byte-list rev (strbuf-new (len rev)))))
 
 ;; Writes a 1-symbol simple Huffman tree for symbol s (0..255).
 (def- bw-simple1 ((w BitWr) (sym0 i64)) -> BitWr
@@ -488,7 +558,7 @@
 ;; and cache_bits = 11, with real 3,904-entry groups for Stage-1 and Stage-2 budget testing.
 (def- mk-multigroup-anim ((n-groups i64) (n-emit-groups i64)) -> str
   ;; 1x1 VP8L header (w=1, h=1, alpha=0, ver=0)
-  (let* ((w0 (make-bitwr "" 0 0))
+  (let* ((w0 (make-bitwr nil 0 0))
          (w1 (bw-put w0 0 1))
          ;; color cache: flag=1, cache_bits=11
          (w2 (bw-put (bw-put w1 1 1) 11 4))
@@ -526,12 +596,248 @@
          (a2 (webp/webp-anim-limits lim 16 1024 1024 65536 8600000))
          (f2 (check (match (webp/webp-decode-anim s2-anim a2)
                       ((res/Err e) (equal e "webp: animation work limit exceeded"))
-                      ((res/Ok _) nil)) "Stage-2 LUT-work rejection")))
-    (fx+ f1 f2)))
+                      ((res/Ok _) nil)) "Stage-2 LUT-work rejection"))
+         ;; LUT-memory-cap: max-work = 1 << 36, 2,500 groups x 3,840 entries/group = 9,600,000 > rem_lut (8,388,608)!
+         (s3-anim (mk-multigroup-anim 2500 2500))
+         (a3 (webp/webp-anim-limits lim 16 1024 1024 65536 68719476736))
+         (f3 (check (match (webp/webp-decode-anim s3-anim a3)
+                      ((res/Err e) (equal e "webp: Huffman tables exceed memory limit"))
+                      ((res/Ok _) nil)) "LUT-memory-cap rejection")))
+    (fx+ f1 (fx+ f2 f3))))
 
 ;; ---------------------------------------------------------------------------
-;; Group 6: 2,000 seeded presubmit hostile mutants (zero traps, typed Ok/Err)
+;; Group 5b: Segmentation default (H2/W8-01), B_PRED, 2-part, normal filter, wrapped Y AC, terminal zero-run
 ;; ---------------------------------------------------------------------------
+
+;; Encodes a terminal zero-run from coeff index n..15 (each p[1]=0, ctx=0) for block type tp.
+(def- encode-zero-run ((e BoolEnc) (defp u8-vec) (bands u8-vec) (tp i64) (n i64)) -> BoolEnc
+  (if (fx>= n 16)
+    e
+    (let* ((band (u8-vec-ref bands n))
+           (pbase (fx+ (fx* tp 264) (fx* band 33))))
+      (encode-zero-run (be-put e 0 (u8-vec-ref defp (fx+ pbase 1))) defp bands tp (fx+ n 1)))))
+
+;; Tests segmentation update_data=0 absolute default, B_PRED, 2 partitions, normal filter, wrapped Y AC, terminal zero-run.
+(def- test-seg-and-features () -> i64 (!io)
+  (let* ((defp (tbl/vp8-default-coeffs-proba))
+         (c6 (tbl/vp8-cat6-probs))
+         (bm-probs (tbl/vp8-b-mode-probs))
+         ;; 1. Segmentation enabled + update_map=0 + update_data=0, base_q=69, U DC token +1 -> abs q=0 -> kDc[0]=4 -> U=129 (not 136!)
+         (p0-seg (be-finish (encode-mb-dc16 (encode-p0-hdr-ex 1 0 0 0 20 0 0 0 0 0 69 0 0 0 0 0 0 0) nil 0 0)))
+         (tok-u1 (let* ((e0 (encode-eob (be-new) defp 1 0 0))
+                        (e1 (encode-eobs e0 defp 0 1 0 16))
+                        (e2 (encode-one-tok e1 defp 2 0 0 0))
+                        (e3 (encode-eob e2 defp 2 1 1))
+                        (e4 (encode-eobs e3 defp 2 0 1 2))
+                        (e5 (encode-eobs e4 defp 2 0 0 5)))
+                   (be-finish e5)))
+         (f-seg (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-seg tok-u1) 0 (fx+ 10 (fx+ (len p0-seg) (len tok-u1)))
+                                                 16383 16383 8388608 33554432)
+                  ((res/Err e) (progn (print (cat "FAIL seg-no-upd: " e)) 1))
+                  ((res/Ok yuv)
+                   (check (and (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 0) 129)
+                               (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 3) 129)
+                               (fx= (u8-vec-ref (vd/vp8yuv-u yuv) 4) 128))
+                          "seg_on + upd_data=0 -> absolute q=0 -> U=129"))))
+         ;; 2. B_PRED 16x16 with normal loop filter (lf-simple=0, lf-lvl=20, lf-sharp=2)
+         (p0-bp (be-finish (encode-mb-bpred-dc (encode-p0-hdr 0 20 2 0 0 0 20 0 0 0 0 0 0 0) bm-probs 0)))
+         (tok-bp (let* ((e0 (encode-one-tok (be-new) defp 3 0 0 0))
+                        (e1 (encode-eob e0 defp 3 1 1))
+                        (e2 (encode-eobs e1 defp 3 0 1 2))
+                        (e3 (encode-eobs e2 defp 3 0 0 13))
+                        (e4 (encode-eobs e3 defp 2 0 0 8)))
+                   (be-finish e4)))
+         (f-bp (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-bp tok-bp) 0 (fx+ 10 (fx+ (len p0-bp) (len tok-bp)))
+                                                16383 16383 8388608 33554432)
+                 ((res/Err e) (progn (print (cat "FAIL bpred: " e)) 1))
+                 ((res/Ok yuv) (check (fx> (u8-vec-ref (vd/vp8yuv-y yuv) 0) 128) "B_PRED + normal filter"))))
+         ;; 3. 2 token partitions (log2_parts = 1) on 16x32 (2 MB rows)
+         (p0-2p (be-finish (encode-mb-dc16 (encode-mb-dc16 (encode-p0-hdr-ex 0 0 0 0 10 0 0 0 0 1 20 0 0 0 0 0 0 0) nil 0 0) nil 0 0)))
+         (tok-row (be-finish (encode-eobs (encode-eobs (encode-eob (be-new) defp 1 0 0) defp 0 1 0 16) defp 2 0 0 8)))
+         (frm-2p (mk-vp8-frame 16 32 p0-2p (cat (u24-str (len tok-row)) (cat tok-row tok-row))))
+         (f-2p (match (vd/vp8-decode-yuv-limits frm-2p 0 (len frm-2p) 16383 16383 8388608 33554432)
+                 ((res/Err e) (progn (print (cat "FAIL 2-parts: " e)) 1))
+                 ((res/Ok yuv) (check (and (fx= (vd/vp8yuv-height yuv) 32) (all-u8-eq (vd/vp8yuv-y yuv) 0 512 128)) "2 token partitions"))))
+         ;; 4. Wrapped Y AC (base_q=57 -> kAc[57]=64 -> coeff[1]=1024 -> s16(65536)=0) & terminal zero-run
+         (p0-ac (be-finish (encode-mb-dc16 (encode-p0-hdr 0 20 0 0 0 0 57 0 0 0 0 0 0 0) nil 0 0)))
+         (tok-wac (let* ((e0 (encode-eob (be-new) defp 1 0 0))
+                         (e1 (encode-cat6-tok e0 defp 0 1 0 1024 0 c6))
+                         (e2 (encode-eob e1 defp 0 2 2))
+                         (e3 (encode-eob e2 defp 0 1 1))
+                         (e4 (encode-eobs e3 defp 0 1 0 2))
+                         (e5 (encode-eob e4 defp 0 1 1))
+                         (e6 (encode-eobs e5 defp 0 1 0 11))
+                         (e7 (encode-eobs e6 defp 2 0 0 8)))
+                    (be-finish e7)))
+         (tok-tzr (let* ((bands (tbl/vp8-bands))
+                         (e0 (encode-eob (be-new) defp 1 0 0))
+                         ;; Y block 0: non-EOB at coeff 1 (p[0]=1), then 15 zero tokens reaching n=16 (terminal zero-run!)
+                         (e1 (encode-zero-run (be-put e0 1 (u8-vec-ref defp 33)) defp bands 0 1))
+                         (e2 (encode-eob e1 defp 0 1 1))
+                         (e3 (encode-eobs e2 defp 0 1 0 2))
+                         (e4 (encode-eob e3 defp 0 1 1))
+                         (e5 (encode-eobs e4 defp 0 1 0 11))
+                         (e6 (encode-eobs e5 defp 2 0 0 8)))
+                    (be-finish e6)))
+         (f-wac (check (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-ac tok-wac) 0 (fx+ 10 (fx+ (len p0-ac) (len tok-wac)))
+                                                        16383 16383 8388608 33554432)
+                         ((res/Ok yuv) (all-u8-eq (vd/vp8yuv-y yuv) 0 256 128)) ((res/Err _) nil)) "wrapped Y AC"))
+         (f-tzr (check (match (vd/vp8-decode-yuv-limits (mk-vp8-frame 16 16 p0-ac tok-tzr) 0 (fx+ 10 (fx+ (len p0-ac) (len tok-tzr)))
+                                                        16383 16383 8388608 33554432)
+                         ((res/Ok _) t) ((res/Err _) nil)) "terminal zero-run")))
+    (fx+ f-seg (fx+ f-bp (fx+ f-2p (fx+ f-wac f-tzr))))))
+
+;; ---------------------------------------------------------------------------
+;; Group 5c: Opus H1 3-frame non-key blend=0 over dispose=1 & 512x512 O(N) affine canvas
+;; ---------------------------------------------------------------------------
+
+;; Tests Opus H1 FindBlendRangeAtRow semantics and 512x512 2-frame O(N) affine canvas animation.
+(def- test-anim-h1-and-512 () -> i64 (!io)
+  (let* (;; Opus H1: 4x4 canvas, F0 full opaque disp=0, F1 2x2@(0,0) opaque disp=1 blend=0 (non-key),
+         ;; F2 2x2@(0,0) with (255,0,0,3) & (0,0,255,0) blend=0 (non-key!) -> raw copy inside cleared [0..2)x[0..2)!
+         (f0-p (solid-vp8l-payload 4 4 10 20 30 255))
+         (f1-p (solid-vp8l-payload 2 2 40 50 60 255))
+         ((b2 !u8-vec) (u8-vec-make 16 0))
+         ((b2 !u8-vec) (u8-vec-set-u32 b2 0 (fxor 255 (fxshl 3 24))))
+         ((b2 !u8-vec) (u8-vec-set-u32 b2 4 (fxshl 255 16)))
+         ((b2 !u8-vec) (u8-vec-set-u32 b2 8 (fxor 100 (fxor (fxshl 150 8) (fxor (fxshl 200 16) (fxshl 128 24))))))
+         ((b2 !u8-vec) (u8-vec-set-u32 b2 12 4294967295))
+         (f2-p (rgba-vp8l-payload 2 2 b2))
+         (anim-h1 (riff-webp (cat (mk-vp8x 18 4 4)
+                                  (cat (mk-anim 0 2)
+                                       (cat (mk-anmf 0 0 4 4 10 1 0 (riff-chunk "VP8L" f0-p))
+                                            (cat (mk-anmf 0 0 2 2 20 0 1 (riff-chunk "VP8L" f1-p))
+                                                 (mk-anmf 0 0 2 2 30 0 0 (riff-chunk "VP8L" f2-p))))))))
+         (f-h1 (match (webp/webp-decode-anim anim-h1 (webp/webp-anim-default-limits))
+                 ((res/Err e) (progn (print (cat "FAIL anim-h1: " e)) 1))
+                 ((res/Ok an)
+                  (let* ((frs (webp/webpanimation-frames an))
+                         (fr2 (nth 2 frs))
+                         (px2 (img/image-bytes (webp/webpframe-image fr2))))
+                    (check (and (fx= (webp/webpanimation-loop-count an) 2)
+                                (fx= (webp/webpframe-duration-ms (nth 0 frs)) 10)
+                                (fx= (webp/webpframe-duration-ms (nth 1 frs)) 20)
+                                (fx= (webp/webpframe-duration-ms fr2) 30)
+                                ;; (0,0) = (255,0,0,3) verbatim (NOT 254!), (1,0) = (0,0,255,0) verbatim (NOT 0,0,0,0!)
+                                (fx= (u8-vec-ref px2 0) 255) (fx= (u8-vec-ref px2 3) 3)
+                                (fx= (u8-vec-ref px2 6) 255) (fx= (u8-vec-ref px2 7) 0)
+                                ;; (2,0) untouched from F0 = (10,20,30,255)
+                                (fx= (u8-vec-ref px2 8) 10) (fx= (u8-vec-ref px2 11) 255))
+                           "Opus H1 3-frame non-key blend=0 over dispose=1")))))
+         ;; 512x512 2-frame animation verifying O(N) affine !u8-vec canvas (zero per-pixel copy, zero OOM)
+         (s512-0 (solid-vp8l-payload 512 512 10 20 30 255))
+         (s512-1 (solid-vp8l-payload 512 512 200 100 50 128))
+         (anim-512 (riff-webp (cat (mk-vp8x 18 512 512)
+                                   (cat (mk-anim 0 1)
+                                        (cat (mk-anmf 0 0 512 512 16 1 0 (riff-chunk "VP8L" s512-0))
+                                             (mk-anmf 0 0 512 512 16 0 0 (riff-chunk "VP8L" s512-1)))))))
+         (f-512 (match (webp/webp-decode-anim anim-512 (webp/webp-anim-default-limits))
+                  ((res/Err e) (progn (print (cat "FAIL anim-512: " e)) 1))
+                  ((res/Ok an)
+                   (let* ((frs (webp/webpanimation-frames an))
+                          (b0 (img/image-bytes (webp/webpframe-image (nth 0 frs))))
+                          (b1 (img/image-bytes (webp/webpframe-image (nth 1 frs)))))
+                     (check (and (fx= (len frs) 2) (fx= (u8-vec-len b0) 1048576) (fx= (u8-vec-len b1) 1048576)
+                                 (fx= (u8-vec-ref b0 0) 10) (fx= (u8-vec-ref b1 0) 105))
+                            "512x512 2-frame O(N) affine canvas"))))))
+    (fx+ f-h1 f-512)))
+
+;; ---------------------------------------------------------------------------
+;; Group 5d: Pre-alloc VP8 dim/limits check, strict ALPH->VP8 adjacency, VP8L-ALPH palette & filters
+;; ---------------------------------------------------------------------------
+
+;; Tests pre-allocation VP8 dimension/limits rejection, ALPH->VP8 strict adjacency, and VP8L-compressed ALPH.
+(def- test-prealloc-and-alph-adj () -> i64 (!io)
+  (let* ((p0-sk (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)))
+         (vp8-4x4 (mk-vp8-frame 4 4 p0-sk (bytes-u32 0)))
+         ;; Hostile 4096x2048 VP8 frame inside 1x1 ANMF & 1x1 VP8X (rejected pre-allocation!)
+         (vp8-big (mk-vp8-frame 4096 2048 p0-sk (bytes-u32 0)))
+         (hostile-anmf (riff-webp (cat (mk-vp8x 2 1 1)
+                                       (cat (mk-anim 0 0) (mk-anmf 0 0 1 1 10 1 0 (riff-chunk "VP8 " vp8-big))))))
+         (hostile-vp8x (riff-webp (cat (mk-vp8x 0 1 1) (riff-chunk "VP8 " vp8-big))))
+         (lim (c/codec-default-limits))
+         (alim10k (webp/webp-anim-limits lim 16 1024 1024 65536 10000))
+         (f-pre (fx+ (check (match (webp/webp-decode-anim hostile-anmf alim10k)
+                              ((res/Err e) (equal e "webp: VP8X canvas dimension mismatch")) ((res/Ok _) nil))
+                            "hostile 1x1 ANMF + 4096x2048 VP8 pre-alloc reject")
+                     (fx+ (check (match (webp/webp-decode hostile-vp8x)
+                                   ((res/Err e) (equal e "webp: VP8X canvas dimension mismatch")) ((res/Ok _) nil))
+                                 "hostile 1x1 VP8X + 4096x2048 VP8 pre-alloc reject")
+                          (fx+ (check (match (webp/webp-decode-yuv hostile-vp8x lim)
+                                        ((res/Err e) (equal e "webp: VP8X canvas dimension mismatch")) ((res/Ok _) nil))
+                                      "hostile 1x1 VP8X webp-decode-yuv pre-alloc reject")
+                               ;; Simple VP8 interframe rejected by webp-probe (Neon W8-6)
+                               (check (match (webp/webp-probe
+                                               (riff-webp (riff-chunk "VP8 " (cat (u24-str 17) (cat (bytes-u8 157) (cat (bytes-u8 1) (cat (bytes-u8 42) (cat (bytes-u16 4) (bytes-u16 4))))))))
+                                               lim)
+                                        ((res/Err e) (equal e "webp: VP8 interframes are unsupported")) ((res/Ok _) nil))
+                                      "simple VP8 interframe rejected by webp-probe")))))
+         ;; Strict immediate ALPH -> VP8 adjacency (top-level JUNK/EXIF and ANMF JUNK)
+         (raw-a16 (cat (bytes-u64 1157442765409226768) (bytes-u64 1157442765409226768)))
+         (adj-top-junk (riff-webp (cat (mk-vp8x 16 4 4)
+                                       (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16))
+                                            (cat (riff-chunk "JUNK" "") (riff-chunk "VP8 " vp8-4x4))))))
+         (adj-top-exif (riff-webp (cat (mk-vp8x 24 4 4)
+                                       (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16))
+                                            (cat (riff-chunk "EXIF" "ab") (riff-chunk "VP8 " vp8-4x4))))))
+         (adj-anmf (riff-webp (cat (mk-vp8x 18 4 4)
+                                   (cat (mk-anim 0 0)
+                                        (mk-anmf 0 0 4 4 10 1 0
+                                                 (cat (riff-chunk "ALPH" (cat (bytes-u8 0) raw-a16))
+                                                      (cat (riff-chunk "JUNK" "") (riff-chunk "VP8 " vp8-4x4))))))))
+         (f-adj (fx+ (check (match (webp/webp-decode adj-top-junk)
+                              ((res/Err e) (equal e "webp: ALPH must immediately precede VP8")) ((res/Ok _) nil))
+                            "top-level ALPH->JUNK->VP8 reject")
+                     (fx+ (check (match (webp/webp-decode adj-top-exif)
+                                   ((res/Err e) (equal e "webp: ALPH must immediately precede VP8")) ((res/Ok _) nil))
+                                 "top-level ALPH->EXIF->VP8 reject")
+                          (check (match (webp/webp-decode-anim adj-anmf (webp/webp-anim-default-limits))
+                                   ((res/Err e) (equal e "webp: ALPH must immediately precede VP8")) ((res/Ok _) nil))
+                                 "ANMF ALPH->JUNK->VP8 reject"))))
+         ;; VP8L-compressed ALPH with 20-entry deferred palette (32x1) & filters 0..3
+         (pal20-vp8l (rgba-vp8l-payload 32 1 (fill-pal20-green (u8-vec-make 128 0) 0)))
+         (pal20-hdrless (sub pal20-vp8l 5 (len pal20-vp8l)))
+         (p0-2mb (be-finish (encode-mb-dc16 (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128) t 1 128)))
+         (vp8-32x1 (mk-vp8-frame 32 1 p0-2mb (bytes-u32 0)))
+         (w-pal-f0 (riff-webp (cat (mk-vp8x 16 32 1) (cat (riff-chunk "ALPH" (cat (bytes-u8 1) pal20-hdrless))
+                                                          (riff-chunk "VP8 " vp8-32x1)))))
+         (w-pal-f1 (riff-webp (cat (mk-vp8x 16 32 1) (cat (riff-chunk "ALPH" (cat (bytes-u8 5) pal20-hdrless))
+                                                          (riff-chunk "VP8 " vp8-32x1)))))
+         (w-pal-f2 (riff-webp (cat (mk-vp8x 16 32 1) (cat (riff-chunk "ALPH" (cat (bytes-u8 9) pal20-hdrless))
+                                                          (riff-chunk "VP8 " vp8-32x1)))))
+         (w-pal-f3 (riff-webp (cat (mk-vp8x 16 32 1) (cat (riff-chunk "ALPH" (cat (bytes-u8 13) pal20-hdrless))
+                                                          (riff-chunk "VP8 " vp8-32x1)))))
+         (f-pal (fx+ (check (match (webp/webp-decode w-pal-f0)
+                              ((res/Ok im) (and (fx= (u8-vec-ref (img/image-bytes im) 3) 0)
+                                                (fx= (u8-vec-ref (img/image-bytes im) 7) 12)
+                                                (fx= (u8-vec-ref (img/image-bytes im) 79) 228)))
+                              ((res/Err _) nil)) "VP8L-ALPH 20-entry deferred palette filter=0")
+                     (fx+ (check (match (webp/webp-decode w-pal-f1)
+                                   ((res/Ok im) (and (fx= (u8-vec-ref (img/image-bytes im) 3) 0)
+                                                     (fx= (u8-vec-ref (img/image-bytes im) 7) 12)
+                                                     (fx= (u8-vec-ref (img/image-bytes im) 11) 36)))
+                                   ((res/Err _) nil)) "VP8L-ALPH filter=1 horiz")
+                          (fx+ (check (match (webp/webp-decode w-pal-f2)
+                                        ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 11) 36))
+                                        ((res/Err _) nil)) "VP8L-ALPH filter=2 vert")
+                               (check (match (webp/webp-decode w-pal-f3)
+                                        ((res/Ok im) (fx= (u8-vec-ref (img/image-bytes im) 11) 36))
+                                        ((res/Err _) nil)) "VP8L-ALPH filter=3 grad"))))))
+    (fx+ f-pre (fx+ f-adj f-pal))))
+
+;; ---------------------------------------------------------------------------
+;; Group 6: Seeded presubmit (2,000) & full (100,000) hostile mutants with SHA-256 transcript
+;; ---------------------------------------------------------------------------
+
+;; Hex-encodes a 32-byte SHA-256 digest into a 64-char lowercase hex string.
+(def- hex-sha ((d str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32)
+    (strbuf-to-str sb)
+    (let* ((b (byte d i))
+           (hi (fxshr b 4)) (lo (fxand b 15))
+           (c1 (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+           (c2 (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo))))
+      (hex-sha d (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb c1) c2)))))
 
 ;; Deterministic LCG step.
 (def- lcg ((x i64)) -> i64
@@ -550,21 +856,37 @@
       ((fx= op 2) (cat (sub s 0 pos) (cat (bytes-u32 (fxshr rng 4)) (sub s (if (fx< (fx+ pos 4) n) (fx+ pos 4) n) n))))
       (t (cat s (bytes-u8 (fxand rng 255)))))))
 
-;; Runs n seeded mutants across webp-probe, webp-decode-opts, and webp-decode-anim (zero traps).
+;; Encodes one mutant's probe/decode/anim outcome into a compact deterministic digest tag.
+(def- mutant-tag ((m str) (lim c/CodecLimits) (alim webp/WebpAnimLimits)) -> str
+  (let ((tp (match (webp/webp-probe m lim)
+              ((res/Ok p) (cat "P" (str (webp/webpprobe-width p)) "x" (str (webp/webpprobe-height p))))
+              ((res/Err e) (cat "p" (str (len e))))))
+        (td (match (webp/webp-decode-opts m lim)
+              ((res/Ok im) (let ((b (img/image-bytes im)))
+                             (cat "D" (str (u8-vec-len b)) ":" (str (if (fx> (u8-vec-len b) 0) (u8-vec-ref b 0) 0)))))
+              ((res/Err e) (cat "d" (str (len e))))))
+        (ta (match (webp/webp-decode-anim m alim)
+              ((res/Ok an) (cat "A" (str (len (webp/webpanimation-frames an))) ":" (str (webp/webpanimation-loop-count an))))
+              ((res/Err e) (cat "a" (str (len e)))))))
+    (cat tp (cat td ta))))
+
+;; Runs n seeded mutants in 1,000-item rolling SHA-256 chunks to bound memory O(1), returning 64-hex transcript.
 (def- fuzz-loop ((seeds (vec str)) (i i64) (n i64) (rng i64) (lim c/CodecLimits)
-                 (alim webp/WebpAnimLimits)) -> i64
+                 (alim webp/WebpAnimLimits) (sb !strbuf) (chain str)) -> str
   (if (fx>= i n)
-    0
+    (hex-sha (sha256 (cat chain (strbuf-to-str sb))) 0 (strbuf-new 64))
     (let* ((r1 (lcg rng))
            (base (at seeds (fxmod r1 (len seeds))))
            (m (mutate-one base (lcg r1)))
-           (_p (webp/webp-probe m lim))
-           (_d (webp/webp-decode-opts m lim))
-           (_a (webp/webp-decode-anim m alim)))
-      (fuzz-loop seeds (fx+ i 1) n (lcg (lcg r1)) lim alim))))
+           (tag (mutant-tag m lim alim))
+           ((sb1 !strbuf) (strbuf-push-str! sb tag)))
+      (if (fx= (fxmod (fx+ i 1) 1000) 0)
+        (let ((c1 (sha256 (cat chain (strbuf-to-str sb1)))))
+          (fuzz-loop seeds (fx+ i 1) n (lcg (lcg r1)) lim alim (strbuf-new 8192) c1))
+        (fuzz-loop seeds (fx+ i 1) n (lcg (lcg r1)) lim alim sb1 chain)))))
 
-;; Runs 2,000 seeded presubmit hostile mutants over VP8, VP8X+ALPH, and ANIM seeds.
-(def- test-mutants () -> i64 (!io)
+;; Runs n seeded hostile mutants over VP8, VP8X+ALPH, and ANIM seeds, returning 64-hex outcome transcript.
+(def- run-mutants ((n i64)) -> str
   (let* ((p0-sk (be-finish (encode-mb-dc16 (encode-p0-hdr 0 0 0 0 0 0 10 0 0 0 0 0 1 128) t 1 128)))
          (vp8-4x4 (mk-vp8-frame 4 4 p0-sk (bytes-u32 0)))
          (s0 (riff-webp (riff-chunk "VP8 " vp8-4x4)))
@@ -576,15 +898,25 @@
                              (cat (mk-anim 0 0) (mk-anmf 0 0 2 2 10 0 1 (riff-chunk "VP8L" vp8l-2x2))))))
          (lim (c/codec-limits 256 256 65536 262144 65536 16 256))
          (alim (webp/webp-anim-limits lim 16 65536 65536 262144 10000000)))
-    (fuzz-loop (vec s0 s1 s2) 0 2000 20261210 lim alim)))
+    (fuzz-loop (vec s0 s1 s2) 0 n 20261210 lim alim (strbuf-new 8192) "")))
 
-;; Runs all Wave 8 tests and prints MEDIA_WEBP_VP8_OK on zero failures.
-(def main () -> i64 (!io)
+;; Shared test driver for both presubmit (n=2,000) and full (n=100,000) tiers.
+(def- run-suite ((n-mut i64)) -> str (!io)
   (let ((fails (fx+ (test-bool-and-geom)
                     (fx+ (test-vp8-synthetic)
                          (fx+ (test-yuv-upsample)
                               (fx+ (test-vp8x-alph-anim)
-                                   (fx+ (test-budget-rejections) (test-mutants))))))))
+                                   (fx+ (test-budget-rejections)
+                                        (fx+ (test-seg-and-features)
+                                             (fx+ (test-anim-h1-and-512) (test-prealloc-and-alph-adj))))))))))
     (if (fx= fails 0)
-      (progn (print "MEDIA_WEBP_VP8_OK") 0)
-      (progn (print (cat "MEDIA_WEBP_VP8_FAIL count=" (str fails))) 1))))
+      (cat "MEDIA_WEBP_VP8_OK n=" (str n-mut) " transcript=" (run-mutants n-mut))
+      (error (cat "MEDIA_WEBP_VP8_FAIL count=" (str fails))))))
+
+;; Presubmit tier (2,000 seeded mutants).
+(def main () -> str (!io)
+  (run-suite 2000))
+
+;; Full tier (100,000 seeded mutants).
+(def main-full () -> str (!io)
+  (run-suite 100000))
