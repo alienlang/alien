@@ -3813,7 +3813,7 @@ function xaAirRtPalExtBytesCore() {
         sym("impl"),
         [sym("static"), [sym("ret"), 4096n]],
         [
-          sym("portable"),
+          sym("apple"),
           [
             sym("let"),
             [
@@ -3831,6 +3831,110 @@ function xaAirRtPalExtBytesCore() {
                 [sym("=="), [sym("and"), sym("pg"), [sym("-"), sym("pg"), 1n]], 0n]
               ],
               [sym("ret"), sym("pg")],
+              [sym("ret"), 4096n]
+            ]
+          ]
+        ],
+        [
+          sym("android"),
+          [
+            sym("let"),
+            [
+              [
+                sym("pg"),
+                sym("i64"),
+                [sym("sext"), sym("i64"), [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "getpagesize", 0n]]]
+              ]
+            ],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym(">="), sym("pg"), 4096n],
+                [sym("=="), [sym("and"), sym("pg"), [sym("-"), sym("pg"), 1n]], 0n]
+              ],
+              [sym("ret"), sym("pg")],
+              [sym("ret"), 4096n]
+            ]
+          ]
+        ],
+        [sym("windows"), [sym("ret"), 4096n]],
+        [
+          sym("portable"),
+          [
+            sym("let"),
+            [
+              [sym("pth"), sym("ptr"), [sym("alloca"), 16n]],
+              [sym("ent"), sym("ptr"), [sym("alloca"), 16n]],
+              [sym("got"), sym("i64"), 0n],
+              [sym("pg"), sym("i64"), 4096n]
+            ],
+            [sym("store"), sym("i32"), sym("pth"), 0n, [sym("trunc"), sym("i32"), 1869770799n]],
+            [sym("store"), sym("i32"), sym("pth"), 4n, [sym("trunc"), sym("i32"), 1702047587n]],
+            [sym("store"), sym("i32"), sym("pth"), 8n, [sym("trunc"), sym("i32"), 1630496364n]],
+            [sym("store"), sym("i32"), sym("pth"), 12n, [sym("trunc"), sym("i32"), 7764085n]],
+            [
+              sym("let"),
+              [
+                [
+                  sym("afd"),
+                  sym("i64"),
+                  [sym("sys"), sym("openat"), -100n, [sym("ptr->i64"), sym("pth")], 524288n, 0n]
+                ]
+              ],
+              [sym("if"), [sym("<"), sym("afd"), 0n], [sym("ret"), 4096n]],
+              [
+                sym("while"),
+                [sym("<"), sym("got"), 16n],
+                [
+                  sym("let"),
+                  [
+                    [
+                      sym("nr"),
+                      sym("i64"),
+                      [
+                        sym("sys"),
+                        sym("read"),
+                        sym("afd"),
+                        [sym("+"), [sym("ptr->i64"), sym("ent")], sym("got")],
+                        [sym("-"), 16n, sym("got")]
+                      ]
+                    ]
+                  ],
+                  [sym("if"), [sym("=="), sym("nr"), -4n], [sym("continue")]],
+                  [sym("if"), [sym("<="), sym("nr"), 0n], [sym("break")]],
+                  [sym("set!"), sym("got"), [sym("+"), sym("got"), sym("nr")]],
+                  [
+                    sym("if"),
+                    [sym("=="), sym("got"), 16n],
+                    [
+                      sym("let"),
+                      [[sym("at"), sym("i64"), [sym("load"), sym("i64"), sym("ent"), 0n]]],
+                      [
+                        sym("if"),
+                        [sym("=="), sym("at"), 6n],
+                        [sym("set!"), sym("pg"), [sym("load"), sym("i64"), sym("ent"), 8n]]
+                      ],
+                      [
+                        sym("if"),
+                        [sym("and"), [sym("!="), sym("at"), 0n], [sym("!="), sym("at"), 6n]],
+                        [sym("set!"), sym("got"), 0n]
+                      ]
+                    ]
+                  ]
+                ]
+              ],
+              [sym("sys-void"), sym("close"), sym("afd")],
+              [
+                sym("if"),
+                [
+                  sym("and"),
+                  [sym(">="), sym("pg"), 4096n],
+                  [sym("<="), sym("pg"), 65536n],
+                  [sym("=="), [sym("and"), sym("pg"), [sym("-"), sym("pg"), 1n]], 0n]
+                ],
+                [sym("ret"), sym("pg")]
+              ],
               [sym("ret"), 4096n]
             ]
           ]
