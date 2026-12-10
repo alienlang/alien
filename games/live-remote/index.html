@@ -50,6 +50,13 @@
   (set-param 0 420.0)
   (set-param 1 135.0)
   (set-param 6 3.0))</textarea>
+      <div style="margin-top:8px;border:1px solid rgba(56,189,248,.25);border-radius:8px;padding:6px 8px;background:#050a16;">
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:#93c5fd;margin-bottom:4px;">
+          <span>Live Probation &amp; Compile Telemetry Sparkline</span>
+          <span id="probStats">State: running · Rollbacks: 0 · Compile: --</span>
+        </div>
+        <canvas id="probCanvas" width="520" height="54" style="width:100%;height:54px;display:block;border-radius:4px;background:#030712;"></canvas>
+      </div>
       <div id="agmpStatus" style="margin-top:6px;color:#9eb8d8;">Session ready. Ed25519 verified streams enforce monotonic seq &amp; client_session_id before compiling.</div>
     </section>
 
@@ -78,10 +85,45 @@
     const modeBadge = document.getElementById('modeBadge');
 
     const GAMES = [
+      { id: 'plasma_rift', title: 'Plasma Rift (2D)', url: '../plasma_rift/plasma_rift.wasm' },
+      { id: 'hyperion_3d', title: 'Hyperion 3D', url: '../hyperion_3d/hyperion_3d.wasm' },
       { id: 'saucer_breaker', title: 'Saucer Breaker', url: '../saucer_breaker/saucer_breaker.wasm' },
       { id: 'swarm_gliese', title: 'Swarm of Gliese', url: '../swarm_gliese/swarm_gliese.wasm' },
       { id: 'titan_defense', title: 'Titan Defense', url: '../titan_defense/titan_defense.wasm' },
     ];
+    const probCanvas = document.getElementById('probCanvas');
+    const probCtx = probCanvas ? probCanvas.getContext('2d') : null;
+    const probStats = document.getElementById('probStats');
+    const sparkSamples = [];
+    let lastCompileMs = 0, totalCommits = 0;
+    function recordTelemetrySample(val, isEvent = false, color = '#34d399') {
+      sparkSamples.push({ v: val, ev: isEvent, col: color });
+      if (sparkSamples.length > 90) sparkSamples.shift();
+      if (!probCtx) return;
+      const w = probCanvas.width, h = probCanvas.height;
+      probCtx.fillStyle = '#030712';
+      probCtx.fillRect(0, 0, w, h);
+      probCtx.strokeStyle = 'rgba(56,189,248,0.18)';
+      probCtx.beginPath(); probCtx.moveTo(0, h * 0.5); probCtx.lineTo(w, h * 0.5); probCtx.stroke();
+      let maxV = 10;
+      for (const s of sparkSamples) if (s.v > maxV) maxV = s.v;
+      probCtx.strokeStyle = '#22d3ee';
+      probCtx.lineWidth = 1.6;
+      probCtx.beginPath();
+      for (let i = 0; i < sparkSamples.length; i++) {
+        const x = (i / Math.max(1, sparkSamples.length - 1)) * (w - 8) + 4;
+        const y = h - 6 - (Math.min(maxV, sparkSamples[i].v) / maxV) * (h - 14);
+        if (i === 0) probCtx.moveTo(x, y); else probCtx.lineTo(x, y);
+        if (sparkSamples[i].ev) {
+          probCtx.fillStyle = sparkSamples[i].col;
+          probCtx.fillRect(x - 1.5, 4, 3, h - 8);
+        }
+      }
+      probCtx.stroke();
+      if (probStats) {
+        probStats.textContent = `State: ${host.lifecycleState} · Commits: ${totalCommits} · Rollbacks: ${host.rollbackCount} · Compile: ${lastCompileMs > 0 ? lastCompileMs.toFixed(2) + ' ms' : '--'}`;
+      }
+    }
     let gameIdx = 0, loadEpoch = 0, booting = false;
     let aiDmOn = false, aiDmLastMs = 0;
     const host = new AlienGameHost({ canvas, virtualW: 360, virtualH: 640 });
@@ -90,6 +132,16 @@
 
     function promptToAln(prompt, gameId) {
       const p = prompt.toLowerCase();
+      if (gameId === 'plasma_rift') {
+        const streams = p.includes('nova') || p.includes('hyper') ? '5.0' : '4.0';
+        const period = p.includes('fast') || p.includes('turbo') ? '3.0' : '5.0';
+        return `(progn\n  (set-param 1 ${period})\n  (set-param 2 ${streams})\n  (set-param 6 2.0)\n  (set-param 12 15.0))`;
+      }
+      if (gameId === 'hyperion_3d') {
+        const spd = p.includes('fast') || p.includes('warp') || p.includes('light') ? '38.0' : '26.0';
+        const bank = p.includes('roll') || p.includes('bank') ? '0.65' : '0.45';
+        return `(progn\n  (set-param 0 ${spd})\n  (set-param 1 ${bank})\n  (set-param 2 195.0)\n  (set-param 13 2.6))`;
+      }
       if (gameId === 'titan_defense') {
         const rate = p.includes('fast') || p.includes('turbo') ? '8.0' : '5.0';
         const rng = p.includes('sniper') || p.includes('wide') ? '300.0' : '210.0';
@@ -121,10 +173,14 @@
             if (m.id !== latestCompileId) return;
             if (m.ok) {
               mutActive = true;
+              lastCompileMs = m.totalMs || 0;
+              totalCommits++;
               agmpMs.textContent = `${m.totalMs.toFixed(2)} ms`;
               agmpStatus.textContent = `Compiled + audited (${m.wasmBytes} B Wasm) in ${m.compileMs.toFixed(2)} ms!`;
+              recordTelemetrySample(m.totalMs || 1, true, '#34d399');
             } else {
               agmpStatus.textContent = `Rejected: ${m.error}`;
+              recordTelemetrySample(10, true, '#f43f5e');
             }
           } else if (m.type === 'run_res') {
             mutBusy = false;
