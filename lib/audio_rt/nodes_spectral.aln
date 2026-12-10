@@ -9,7 +9,9 @@
 (module audio_rt.nodes_spectral
   (export
     stft-ola-program
+    w4-conv-ir-tables
     w4-conv-reverb-program
+    w4-conv-reverb-table-program
     logmel-program
     make-synth-room-ir)
 
@@ -254,26 +256,57 @@
                    (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "pos") (ir/XInt i32 1))
                              (ir/XInt i32 cap-m1))))))
 
-  ;; Build W4 stereo uniformly partitioned convolution reverb (`B = 128`, `N = 256`, `latency_frames = 128`)
-  ;; from any stereo impulse response `(ir-l, ir-r)` with `n-parts` 128-frame partitions (`375` = 1.0 s @ 48 kHz).
-  (def w4-conv-reverb-program ((kname str) (ir-l f64-vec) (ir-r f64-vec) (n-parts i64) (fused bool)) -> sc/Program
+  ;; Convert `ev/Val` float list to plain `f64` list for `table_set` / `sched-table-set`.
+  (def- ev-vals-to-f64 ((vs (list ev/Val)) (acc (list f64))) -> (list f64)
+    (if (null vs) (reverse acc)
+      (ev-vals-to-f64 (cdr vs) (cons (match (car vs) ((ev/VF x) x) (_ 0.0)) acc))))
+
+  ;; Compute the 4 transposed partitioned stereo IR spectral tables `(h_lr, h_lm, h_rr, h_rm)` for runtime upload
+  ;; into `w4-conv-reverb-table-program` via `table_set` (`table_id = 0, 1, 2, 3`, length `132 * n-parts` each).
+  (def w4-conv-ir-tables ((ir-l f64-vec) (ir-r f64-vec) (n-parts i64)) -> (list (list f64))
+    (let* ((plan (match (fft/fft-plan-create 256) ((res/Ok pl) pl) ((res/Err m) (error m))))
+           (pl (ir-all-parts ir-l 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0)))
+           (pr (ir-all-parts ir-r 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0))))
+      (list (ev-vals-to-f64 (flatten-h-transposed (car pl) n-parts nil 0 0 0 nil) nil)
+            (ev-vals-to-f64 (flatten-h-transposed (cdr pl) n-parts t 0 0 0 nil) nil)
+            (ev-vals-to-f64 (flatten-h-transposed (car pr) n-parts nil 0 0 0 nil) nil)
+            (ev-vals-to-f64 (flatten-h-transposed (cdr pr) n-parts t 0 0 0 nil) nil))))
+
+  ;; Shared builder for W4 stereo uniformly partitioned convolution reverb (`B = 128`, `N = 256`, `latency = 128`).
+  ;; When `use-tables` is `t`, `h_lr..h_rm` are runtime-loadable `KTable`s (`table_id = 0..3`, zero baked IR bytes
+  ;; in `.wasm` / `.o`); when `nil`, `h_lr..h_rm` are compile-time `KConst` tables from `(ir-l, ir-r)`.
+  (def- build-w4-conv-program ((kname str) (ir-l (? f64-vec)) (ir-r (? f64-vec))
+                               (n-parts i64) (use-tables bool) (fused bool)) -> sc/Program
     (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (fdl-cap (next-pow2 n-parts 1))
            (fdl-len (fx* 132 fdl-cap))
            (h-len (fx* 132 n-parts))
-           (plan (match (fft/fft-plan-create 256) ((res/Ok pl) pl) ((res/Err m) (error m))))
-           (pl (ir-all-parts ir-l 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0)))
-           (pr (ir-all-parts ir-r 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0)))
-           (consts (append (nfft/fft-const-inits "w4" 256)
-                           (list (sc/make-constinit "h_lr" (flatten-h-transposed (car pl) n-parts nil 0 0 0 nil))
-                                 (sc/make-constinit "h_lm" (flatten-h-transposed (cdr pl) n-parts t 0 0 0 nil))
-                                 (sc/make-constinit "h_rr" (flatten-h-transposed (car pr) n-parts nil 0 0 0 nil))
-                                 (sc/make-constinit "h_rm" (flatten-h-transposed (cdr pr) n-parts t 0 0 0 nil)))))
+           (hk (if use-tables (ir/KTable) (ir/KConst)))
+           (consts
+             (if use-tables
+               (nfft/fft-const-inits "w4" 256)
+               (let* ((plan (match (fft/fft-plan-create 256) ((res/Ok pl) pl) ((res/Err m) (error m))))
+                      (vl (if-some (x ir-l) x (f64-vec-make 1 0.0)))
+                      (vr (if-some (x ir-r) x (f64-vec-make 1 0.0)))
+                      (pl (ir-all-parts vl 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0)))
+                      (pr (ir-all-parts vr 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0))))
+                 (append (nfft/fft-const-inits "w4" 256)
+                         (list (sc/make-constinit "h_lr" (flatten-h-transposed (car pl) n-parts nil 0 0 0 nil))
+                               (sc/make-constinit "h_lm" (flatten-h-transposed (cdr pl) n-parts t 0 0 0 nil))
+                               (sc/make-constinit "h_rr" (flatten-h-transposed (car pr) n-parts nil 0 0 0 nil))
+                               (sc/make-constinit "h_rm" (flatten-h-transposed (cdr pr) n-parts t 0 0 0 nil)))))))
+           (tables
+             (if use-tables
+               (list (sc/make-tablespec 0 "h_lr" "h_lr" h-len 0 nil)
+                     (sc/make-tablespec 1 "h_lm" "h_lm" h-len 0 nil)
+                     (sc/make-tablespec 2 "h_rr" "h_rr" h-len 0 nil)
+                     (sc/make-tablespec 3 "h_rm" "h_rm" h-len 0 nil))
+               nil))
            (regs (append (nfft/fft-const-regions "w4" 256)
-                         (list (ir/make-region "h_lr" (ir/EF32) h-len 16 (ir/KConst) "")
-                               (ir/make-region "h_lm" (ir/EF32) h-len 16 (ir/KConst) "")
-                               (ir/make-region "h_rr" (ir/EF32) h-len 16 (ir/KConst) "")
-                               (ir/make-region "h_rm" (ir/EF32) h-len 16 (ir/KConst) "")
+                         (list (ir/make-region "h_lr" (ir/EF32) h-len 16 hk "")
+                               (ir/make-region "h_lm" (ir/EF32) h-len 16 hk "")
+                               (ir/make-region "h_rr" (ir/EF32) h-len 16 hk "")
+                               (ir/make-region "h_rm" (ir/EF32) h-len 16 hk "")
                                (ir/make-region "in_l" (ir/EF32) 256 16 (ir/KState) "conv")
                                (ir/make-region "in_r" (ir/EF32) 256 16 (ir/KState) "conv")
                                (ir/make-region "fdl_lr" (ir/EF32) fdl-len 16 (ir/KState) "conv")
@@ -344,10 +377,19 @@
            (st-blk (ir/make-step "conv" (ir/SKBlock 128) 2 0 blk-body))
            (st-fr (ir/make-step "conv" (ir/SKFrame) 0 2 fr-body))
            (kern (ir/make-kernel kname 128 2 2 (list 44100 48000) 6 8 4 fused 67108864 regs (list st-blk st-fr))))
-      (sc/program-build kern 128 nil nil nil nil
+      (sc/program-build kern 128 nil tables nil nil
                         (list (list (sc/WireIn 0) (sc/WireIn 1)) nil)
                         (list (sc/WireOut 1 0) (sc/WireOut 1 1))
                         nil consts nil)))
+
+  ;; Build W4 stereo uniformly partitioned convolution reverb with compile-time `KConst` IR spectra.
+  (def w4-conv-reverb-program ((kname str) (ir-l f64-vec) (ir-r f64-vec) (n-parts i64) (fused bool)) -> sc/Program
+    (build-w4-conv-program kname ir-l ir-r n-parts nil fused))
+
+  ;; Build compact runtime-loadable W4 stereo convolution reverb (`KTable` ids `0..3` for `h_lr, h_lm, h_rr, h_rm`,
+  ;; `< 25 KB` `.wasm` / `.o` for 1.0 s 375-partition stereo reverb; upload any IR via `table_set` + `w4-conv-ir-tables`).
+  (def w4-conv-reverb-table-program ((kname str) (n-parts i64) (fused bool)) -> sc/Program
+    (build-w4-conv-program kname nil nil n-parts t fused))
 
   ;; ---- 3. Log-Mel Filterbank Feature Extractor (`N = 512`, `B = 128`/`256`, `M` mels, matching `dsp_spectral`) ----
 

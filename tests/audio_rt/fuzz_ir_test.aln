@@ -122,14 +122,14 @@
                  (ir/SLet "d0" f32 (ir/XDelayRead "dl" (ir/XInt i32 d-tap)))
                  (ir/SLet "y0" f32 (safe-t f32 e1))
                  (ir/SLet "y1" f32 (safe-t f32 e2))
-                 ;; Exercise `SFor` pinned region pointers + `IMask`/`IClamp` over `c_vec`
+                 ;; Exercise `SFor` pinned region pointers + negative-addend wrap `(k + -1) + 1` + `IMask`/`IClamp`
                  (ir/SLet "lsum" f32 (kf32 0.0))
                  (ir/SFor "k" 4
                    (list (ir/SSet "lsum"
                                   (ir/XFBin (ir/FAdd) f32 (ir/XVar "lsum")
                                             (ir/XFBin (ir/FAdd) f32
                                                       (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "c_vec" (ir/IVar "k"))
-                                                                (ir/XLoad f32 "c_vec" (ir/IVar "k")))
+                                                                (ir/XLoad f32 "c_vec" (ir/IAdd (ir/IAdd (ir/IVar "k") (ir/IConst -1)) (ir/IConst 1))))
                                                       (ir/XLoad f32 "c_vec" (ir/IMask 2 (ir/IClamp 0 3 (ir/IVar "k")))))))))
                  ;; SIMD128 `TF32x4` vector recurrence + horizontal fold
                  (ir/SLet "vs" v4 (ir/XLoad v4 "st" (ir/IConst 4)))
