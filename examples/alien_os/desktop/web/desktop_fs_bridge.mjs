@@ -246,7 +246,7 @@ export class DesktopFsBridge {
           storeUuid: res.cand.storeUuid || meta.storeUuid || '', sha256: md, quarantined: Boolean(meta.quarantined), intentActive: Boolean(meta.intentActive) };
       } else {
         res = await this._mountFirst(candidates.slice(0, 1), ...args, false, false, nowMs);
-        if (!res.cand && candidates.length > 1) {
+        if (!res.cand && res.m?.code === 'ERR_CORRUPT' && candidates.length > 1) {
           res = await this._mountFirst(candidates.slice(1), ...args, false, true, nowMs);
           if (res.cand) { this.#recoveryReason = 'degraded_slot'; this.#degradedInfo = { goodSlot: res.cand.slot, badGen: candidates[0].gen }; }
         }
