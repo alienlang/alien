@@ -1,0 +1,238 @@
+;;; lib/os_boot_sm.aln -- Pure zero-import extracted state-machine kernel for AlienOS Boot, Commit, Keystore & Init
+;;;
+;;; Mechanically extracted to bench/verify/os/OsBootSmExtracted.lean by build/alien-lean and proven in Lean 4.36.0
+;;; (Init-only, 0 sorry, 0 axiom, 0 native_decide, 100% #print axioms) across 4 dedicated safety modules:
+;;;   1. OsBootCtlSafety.lean    (A/B dual-mirror steering, trial countdown, bcb_write_frozen, anchor-copy exclusion)
+;;;   2. OsBootCommitSafety.lean (claim exclusivity, sticky C3 reboot fence, C2/C6 rules, Section 0.20 unit precedence)
+;;;   3. OsKeystoreSafety.lean   (sticky BE-ST-INDET freeze, 2-phase AoskAnchor prepare/commit/abort, ONESHOT & ancestry)
+;;;   4. OsInitSafety.lean       (service FSM & QUARANTINED absorption, health monotonicity, X19-M13 cut, Kahn termination)
+;;;
+;;; Zero imports (pure scalar i64 leaf): adds 0 B of crypto to Stage 1 / T0 / T1 / T2 / T3-Wasm / T3-HW.
+
+(module os_boot_sm
+  (export
+    SM-MAX-ID
+    ;; Family 1: os_boot_ctl
+    sm-ctl-mirror-winner sm-ctl-trial-next-state sm-ctl-trial-next-tries sm-ctl-seq-next sm-ctl-anchor-copy-safe
+    ;; Family 2: os_boot_commit
+    sm-com-claim-admit sm-com-c3-next-latch sm-com-c2-confirm-ok sm-com-c6-ram-ok sm-com-unit-precedence
+    ;; Family 3: os_keystore
+    sm-ks-freeze-next sm-ks-prepare-ok sm-ks-commit-ok sm-ks-abort-next-reconciled
+    sm-ks-oneshot-next-active sm-ks-cap-live
+    ;; Family 4: os_init
+    sm-init-svc-next sm-init-health-ok sm-init-launch-cut-ok sm-init-kahn-step-ok sm-init-kahn-next-rem)
+
+  ;; Maximum 52-bit positive sequence/counter bound matching lib/os_boot_access.aln BA-MAX-ID.
+  (def SM-MAX-ID () -> i64 4503599627370495)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Family 1: os_boot_ctl (A/B Dual-Mirror Steering, Trial Countdown & Anchor Copy)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Dual-mirror AOSC winner selection (va/vb in {0,1}, sa/sb in [1..SM-MAX-ID], eq-bytes in {0,1}):
+  ;; returns 1=Mirror A, 2=Mirror B, 0=both invalid, -1=equal bcb_seq with differing bytes (conflict -> BCB-RESET).
+  (def sm-ctl-mirror-winner ((va i64) (sa i64) (vb i64) (sb i64) (eq-bytes i64)) -> i64
+    (if (and (fx>= va 0) (fx<= va 1) (fx>= vb 0) (fx<= vb 1) (fx>= eq-bytes 0) (fx<= eq-bytes 1)
+             (fx>= sa 0) (fx<= sa 4503599627370495) (fx>= sb 0) (fx<= sb 4503599627370495))
+      (cond
+        ((and (fx= va 0) (fx= vb 0)) 0)
+        ((and (fx= va 1) (fx= vb 0)) 1)
+        ((and (fx= va 0) (fx= vb 1)) 2)
+        ((fx> sa sb) 1)
+        ((fx> sb sa) 2)
+        ((fx= eq-bytes 1) 1)
+        (t -1))
+      -1))
+
+  ;; Next slot state after Stage 1 trial countdown (st in 0..3: EMPTY/PENDING/GOOD/BAD; tr in 0..7; frozen in 0..1).
+  ;; Under bcb_write_frozen=1, state is unchanged; unfrozen PENDING with tr==1 retires strictly to BAD (3).
+  (def sm-ctl-trial-next-state ((st i64) (tr i64) (frozen i64)) -> i64
+    (if (and (fx>= st 0) (fx<= st 3) (fx>= tr 0) (fx<= tr 7) (fx>= frozen 0) (fx<= frozen 1))
+      (cond
+        ((fx= frozen 1) st)
+        ((and (fx= st 1) (fx<= tr 1)) 3)
+        (t st))
+      -1))
+
+  ;; Next slot tries count after Stage 1 trial step (frozen=1 preserves tries; unfrozen PENDING decrements tr by 1).
+  (def sm-ctl-trial-next-tries ((st i64) (tr i64) (frozen i64)) -> i64
+    (if (and (fx>= st 0) (fx<= st 3) (fx>= tr 0) (fx<= tr 7) (fx>= frozen 0) (fx<= frozen 1))
+      (cond
+        ((fx= frozen 1) tr)
+        ((and (fx= st 1) (fx>= tr 1)) (fx- tr 1))
+        (t tr))
+      -1))
+
+  ;; Next monotonic BCB/boot sequence (frozen=1 preserves seq; unfrozen increments strictly up to SM-MAX-ID; -1 on overflow).
+  (def sm-ctl-seq-next ((seq i64) (frozen i64)) -> i64
+    (if (and (fx>= seq 1) (fx<= seq 4503599627370495) (fx>= frozen 0) (fx<= frozen 1))
+      (cond
+        ((fx= frozen 1) seq)
+        ((fx< seq 4503599627370495) (fx+ seq 1))
+        (t -1))
+      -1))
+
+  ;; Anchor-copy planner exclusion (Section 4.2 / 7.4): writing target-slot (0 or 1) is safe iff it does not
+  ;; overwrite an active GOOD(2) or PENDING(1) slot record (returns 1 safe, 0 unsafe).
+  (def sm-ctl-anchor-copy-safe ((target-slot i64) (active-slot i64) (st-a i64) (st-b i64)) -> i64
+    (if (and (fx>= target-slot 0) (fx<= target-slot 1) (fx>= active-slot 0) (fx<= active-slot 1)
+             (fx>= st-a 0) (fx<= st-a 3) (fx>= st-b 0) (fx<= st-b 3))
+      (cond
+        ((fx= target-slot active-slot) 0)
+        ((fx= target-slot 0) (if (or (fx= st-a 1) (fx= st-a 2)) 0 1))
+        ((or (fx= st-b 1) (fx= st-b 2)) 0)
+        (t 1))
+      0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Family 2: os_boot_commit (Claim Ring Exclusivity, Sticky C3 Fence & C2/C6/R0)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Media-mutating claim admission gate: requires 0 active claims, C3 reboot fence unlatched, and if op writes AOSC
+  ;; then bcb-frozen must be 0 (returns 1 admitted, 0 refused).
+  (def sm-com-claim-admit ((active-claims i64) (c3-latched i64) (bcb-frozen i64) (op-writes-aosc i64)) -> i64
+    (if (and (fx>= active-claims 0) (fx<= active-claims 64)
+             (fx>= c3-latched 0) (fx<= c3-latched 1)
+             (fx>= bcb-frozen 0) (fx<= bcb-frozen 1)
+             (fx>= op-writes-aosc 0) (fx<= op-writes-aosc 1)
+             (fx= active-claims 0) (fx= c3-latched 0)
+             (or (fx= op-writes-aosc 0) (fx= bcb-frozen 0)))
+      1 0))
+
+  ;; Sticky C3 reboot-fence transition: once latched (1), stays 1 for the entire boot (returns 0 or 1, -1 invalid).
+  (def sm-com-c3-next-latch ((c3-latched i64) (do-c3 i64)) -> i64
+    (if (and (fx>= c3-latched 0) (fx<= c3-latched 1) (fx>= do-c3 0) (fx<= do-c3 1))
+      (if (or (fx= c3-latched 1) (fx= do-c3 1)) 1 0)
+      -1))
+
+  ;; C2 trial confirmation gate (Section 6.5 / 9.6): requires PENDING slot (1), tries >= 1, health-ok == 1,
+  ;; bcb-frozen == 0, and remaining watchdog margin wdt-rem >= needed-ms (returns 1 allowed, 0 denied).
+  (def sm-com-c2-confirm-ok ((slot-st i64) (tries i64) (health-ok i64) (bcb-frozen i64)
+                             (wdt-rem i64) (needed-ms i64)) -> i64
+    (if (and (fx>= slot-st 0) (fx<= slot-st 3) (fx>= tries 0) (fx<= tries 7)
+             (fx>= health-ok 0) (fx<= health-ok 1) (fx>= bcb-frozen 0) (fx<= bcb-frozen 1)
+             (fx>= wdt-rem 0) (fx<= wdt-rem 4503599627370495)
+             (fx>= needed-ms 1) (fx<= needed-ms 4503599627370495)
+             (fx= slot-st 1) (fx>= tries 1) (fx= health-ok 1) (fx= bcb-frozen 0) (fx>= wdt-rem needed-ms))
+      1 0))
+
+  ;; C6 RAM-only confirmation release gate (Section 0.18 / 9.6): succeeds on any profile with a token when C3
+  ;; is unlatched, independent of bcb-frozen (read-only media included; returns 1 allowed, 0 denied).
+  (def sm-com-c6-ram-ok ((has-token i64) (c3-latched i64) (bcb-frozen i64)) -> i64
+    (if (and (fx>= has-token 0) (fx<= has-token 1) (fx>= c3-latched 0) (fx<= c3-latched 1)
+             (fx>= bcb-frozen 0) (fx<= bcb-frozen 1) (fx= has-token 1) (fx= c3-latched 0))
+      1 0))
+
+  ;; Section 0.20 strict unit precedence (1=C2, 2=C4, 3=C4r, 4=R0, 5=C5, 6=W1, 7=W0, 8=W2, 9=W3):
+  ;; returns 1 iff unit-a strictly precedes unit-b (both in 1..9), 0 otherwise.
+  (def sm-com-unit-precedence ((unit-a i64) (unit-b i64)) -> i64
+    (if (and (fx>= unit-a 1) (fx<= unit-a 9) (fx>= unit-b 1) (fx<= unit-b 9) (fx< unit-a unit-b))
+      1 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Family 3: os_keystore (Sticky Freeze, 2-Phase AoskAnchor & KeystoreCap ONESHOT)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sticky hardware freshness freeze transition (be-status: 0=OK, 1=CLEAN, 2=INDET): once frozen (1) or on
+  ;; BE-ST-INDET (2), stays frozen (1) for the entire boot (-1 on invalid inputs).
+  (def sm-ks-freeze-next ((frozen i64) (be-status i64)) -> i64
+    (if (and (fx>= frozen 0) (fx<= frozen 1) (fx>= be-status 0) (fx<= be-status 2))
+      (if (or (fx= frozen 1) (fx= be-status 2)) 1 0)
+      -1))
+
+  ;; 2-phase AoskAnchor prepare gate (Section 8.6): requires not frozen, boot reconciled, no transition in-flight,
+  ;; and strict monotonic next generation new-gen == cur-gen + 1 <= SM-MAX-ID (returns 1 allowed, 0 refused).
+  (def sm-ks-prepare-ok ((frozen i64) (reconciled i64) (in-flight i64) (new-gen i64) (cur-gen i64)) -> i64
+    (if (and (fx>= frozen 0) (fx<= frozen 1) (fx>= reconciled 0) (fx<= reconciled 1)
+             (fx>= in-flight 0) (fx<= in-flight 1)
+             (fx>= cur-gen 0) (fx< cur-gen 4503599627370495)
+             (fx>= new-gen 1) (fx<= new-gen 4503599627370495)
+             (fx= frozen 0) (fx= reconciled 1) (fx= in-flight 0) (fx= new-gen (fx+ cur-gen 1)))
+      1 0))
+
+  ;; 2-phase AoskAnchor commit gate: requires not frozen, in-flight == 1, exact matching generation & commitment digest.
+  (def sm-ks-commit-ok ((frozen i64) (in-flight i64) (req-gen i64) (inflight-gen i64) (dig-eq i64)) -> i64
+    (if (and (fx>= frozen 0) (fx<= frozen 1) (fx>= in-flight 0) (fx<= in-flight 1)
+             (fx>= req-gen 1) (fx<= req-gen 4503599627370495)
+             (fx>= inflight-gen 1) (fx<= inflight-gen 4503599627370495)
+             (fx>= dig-eq 0) (fx<= dig-eq 1)
+             (fx= frozen 0) (fx= in-flight 1) (fx= req-gen inflight-gen) (fx= dig-eq 1))
+      1 0))
+
+  ;; Abort transition reconciled flag: aborting an in-flight transition ALWAYS clears reconciled to 0 (forcing
+  ;; mandatory re-reconciliation before any subsequent prepare; returns 0 or 1, -1 invalid).
+  (def sm-ks-abort-next-reconciled ((reconciled i64) (in-flight i64) (abort-req i64)) -> i64
+    (if (and (fx>= reconciled 0) (fx<= reconciled 1) (fx>= in-flight 0) (fx<= in-flight 1)
+             (fx>= abort-req 0) (fx<= abort-req 1))
+      (if (and (fx= in-flight 1) (fx= abort-req 1)) 0 reconciled)
+      -1))
+
+  ;; KeystoreCap CAP-FLAG-ONESHOT burn-before-side-effect transition: once active==0 or (oneshot==1 && dispatched==1),
+  ;; next active state is permanently 0 (never re-activates; -1 invalid).
+  (def sm-ks-oneshot-next-active ((active i64) (oneshot i64) (dispatched i64)) -> i64
+    (if (and (fx>= active 0) (fx<= active 1) (fx>= oneshot 0) (fx<= oneshot 1)
+             (fx>= dispatched 0) (fx<= dispatched 1))
+      (if (or (fx= active 0) (and (fx= oneshot 1) (fx= dispatched 1))) 0 1)
+      -1))
+
+  ;; KeystoreCap liveness under ancestry revocation: live iff active == 1 AND no ancestor is revoked (returns 1 or 0).
+  (def sm-ks-cap-live ((active i64) (anc-revoked i64)) -> i64
+    (if (and (fx>= active 0) (fx<= active 1) (fx>= anc-revoked 0) (fx<= anc-revoked 1)
+             (fx= active 1) (fx= anc-revoked 0))
+      1 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Family 4: os_init (Service Lifecycle FSM, Health Monotonicity, X19-M13 Cut & Kahn)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Declarative os_init service lifecycle transition:
+  ;;   states: 0=STOPPED, 1=STARTING, 2=READY, 3=STOPPING, 4=QUARANTINED (absorbing!)
+  ;;   events: 1=launch, 2=ready, 3=crash/exit, 4=stop, 5=stopped
+  ;; Crashing when restarts >= budget transitions strictly to QUARANTINED (4). Returns next state or -1 invalid.
+  (def sm-init-svc-next ((st i64) (ev i64) (restarts i64) (budget i64)) -> i64
+    (if (and (fx>= st 0) (fx<= st 4) (fx>= ev 1) (fx<= ev 5)
+             (fx>= restarts 0) (fx<= restarts 1024) (fx>= budget 0) (fx<= budget 1024))
+      (cond
+        ((fx= st 4) 4)
+        ((fx= ev 1) (if (fx= st 0) 1 st))
+        ((fx= ev 2) (if (fx= st 1) 2 st))
+        ((fx= ev 3)
+         (if (or (fx= st 1) (fx= st 2)) (if (fx>= restarts budget) 4 0) st))
+        ((fx= ev 4) (if (or (fx= st 1) (fx= st 2)) 3 st))
+        ((fx= st 3) 0)
+        (t st))
+      -1))
+
+  ;; Health-set confirmation predicate (matching Root 8 os-ba-confirm-ok): requires at least 1 critical service,
+  ;; all critical services READY, zero exits since ready-since, and monotonic clock settled (now >= ready-since + settle-ms).
+  (def sm-init-health-ok ((n-crit i64) (n-ready i64) (exits-since i64) (now i64)
+                          (ready-since i64) (settle-ms i64)) -> i64
+    (if (and (fx>= n-crit 1) (fx<= n-crit 1024) (fx>= n-ready 0) (fx<= n-ready 1024)
+             (fx>= exits-since 0) (fx<= exits-since 4503599627370495)
+             (fx>= now 0) (fx<= now 4503599627370495)
+             (fx>= ready-since 0) (fx<= ready-since 4503599627370495)
+             (fx>= settle-ms 0) (fx<= settle-ms 4503599627370495)
+             (fx= n-ready n-crit) (fx= exits-since 0)
+             (fx<= ready-since now) (fx>= (fx- now ready-since) settle-ms))
+      1 0))
+
+  ;; X19-M13 joint companion publication cut: a service launch is admitted iff companion policies are published (1),
+  ;; the PrepSlot is not retired (0), and the service is in STOPPED (0) state (returns 1 allowed, 0 refused).
+  (def sm-init-launch-cut-ok ((comp-published i64) (slot-retired i64) (svc-st i64)) -> i64
+    (if (and (fx>= comp-published 0) (fx<= comp-published 1)
+             (fx>= slot-retired 0) (fx<= slot-retired 1)
+             (fx>= svc-st 0) (fx<= svc-st 4)
+             (fx= comp-published 1) (fx= slot-retired 0) (fx= svc-st 0))
+      1 0))
+
+  ;; Kahn DAG start-plan emission step guard: legal iff at least 1 remaining node and selected node has in-degree == 0.
+  (def sm-init-kahn-step-ok ((rem-nodes i64) (ready-indeg i64)) -> i64
+    (if (and (fx>= rem-nodes 1) (fx<= rem-nodes 65535) (fx>= ready-indeg 0) (fx<= ready-indeg 65535)
+             (fx= ready-indeg 0))
+      1 0))
+
+  ;; Kahn DAG remaining-node measure transition: strictly decrements rem-nodes by 1 on every valid step (termination!).
+  (def sm-init-kahn-next-rem ((rem-nodes i64) (ready-indeg i64)) -> i64
+    (if (fx= (sm-init-kahn-step-ok rem-nodes ready-indeg) 1)
+      (fx- rem-nodes 1)
+      rem-nodes)))
