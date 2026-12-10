@@ -29,7 +29,9 @@ export type DbErrorCode =
   | 'schema-too-new'
   | 'schema-older'
   | 'read-only'
-  | 'protocol-error';
+  | 'protocol-error'
+  | 'wrong-key'
+  | 'auth-failed';
 
 export class AlienDBError extends Error {
   readonly code: DbErrorCode;
@@ -116,6 +118,14 @@ export interface PlatformSupportOptions {
   allowInsecureTestHost?: boolean;
 }
 
+export interface SealConfig {
+  dbId: Uint8Array;
+  dekAtRest: Uint8Array;
+  groupId?: bigint;
+  dekSync?: Uint8Array | null;
+  minGeneration?: bigint;
+}
+
 export interface CreateOptions {
   name: string;
   tables: TableSchema[];
@@ -128,6 +138,9 @@ export interface CreateOptions {
   profile?: ProfileName;
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array;
+  seal?: SealConfig;
+  sealWasmUrl?: string | URL;
+  sealWasmBytes?: Uint8Array;
   workerUrl?: string | URL;
   dedicatedWorker?: boolean;
   allowInsecureTestHost?: boolean;
@@ -144,6 +157,9 @@ export interface OpenOptions {
   profile?: ProfileName;
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array;
+  seal?: SealConfig;
+  sealWasmUrl?: string | URL;
+  sealWasmBytes?: Uint8Array;
   workerUrl?: string | URL;
   dedicatedWorker?: boolean;
   allowInsecureTestHost?: boolean;
@@ -302,6 +318,7 @@ export interface PollResult {
 export interface CheckpointResult {
   checkpointId: bigint;
   manifestGen: bigint;
+  manifestGeneration: bigint;
   segmentName: string;
   registerSegmentName: string | null;
   obsoleteFiles: string[];
@@ -326,6 +343,9 @@ export interface SyncStepRequest {
   wire: Uint8Array;
   physicalTimeMs?: bigint;
   maxRespRows?: bigint;
+  sealed?: boolean;
+  inDirection?: 1 | 2;
+  outDirection?: 1 | 2;
 }
 
 export type SyncStepResult =
@@ -360,6 +380,7 @@ export class AlienDBMobile {
   readonly readOnly: boolean;
   readonly durabilityDegraded: boolean;
   readonly persisted: boolean;
+  readonly manifestGeneration: bigint;
   readonly closed: boolean;
 
   static checkPlatformSupport(
@@ -367,7 +388,9 @@ export class AlienDBMobile {
     options?: PlatformSupportOptions,
   ): PlatformSupportResult;
   static disposeSharedWorker(): void;
-  static create(options: CreateOptions): Promise<{ created: true; editionId: string; persisted: boolean }>;
+  static create(
+    options: CreateOptions,
+  ): Promise<{ created: true; editionId: string; manifestGeneration: bigint; persisted: boolean }>;
   static open(options: OpenOptions): Promise<AlienDBMobile>;
   static destroy(name: string, options?: DestroyOptions): Promise<void>;
 
@@ -385,6 +408,8 @@ export class AlienDBMobile {
   syncPass(peerId: string, passId: bigint, budgetRoundTrips?: bigint): Promise<SyncPassResult>;
   syncStep(req: SyncStepRequest): Promise<SyncStepResult>;
   syncAbort(peerId: string): Promise<SyncAbortResult>;
+  syncSeal(direction: 1 | 2, rawAdmc: Uint8Array): Promise<Uint8Array>;
+  syncOpen(expectedDir: 1 | 2, sealedEnv: Uint8Array): Promise<Uint8Array>;
   stats(): Promise<DbStats>;
   poll(): Promise<PollResult>;
   subscribe(spec: SubscribeSpec): AsyncIterable<SubscribeEvent>;
