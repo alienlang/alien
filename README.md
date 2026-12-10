@@ -517,12 +517,10 @@ fun view(s: State): Any? {
   - **1.90x** faster real-weight `GPT-OSS-120B` MXFP4 (`136.1 tok/s` `B=1`) than PyTorch + Triton ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
 - **Multi-GPU 70B live serving, training & RL (4x/8xA100, 2xH100 NV18 & 4xB300):**
   - Live 2xH100 NV18 `sm_90a` vs PyTorch `2.11` (**0** PyTorch wins across all 14 serving/training configs): **1.15x-1.29x** faster 70B TP2 decode (`1,682 tok/s` FP8 `B=32`), **1.04x-1.22x** 8B FSDP2 training, and **665 TF** BF16 / **751 TF** FP8 FA3 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json))
-  - Live 4x NVIDIA B300 277 GiB `sm_103` + Grace aarch64 (NVLink-5) vs PyTorch `2.9.0.dev20250828+cu130` (Inductor + CUDA Graphs) + NCCL `2.27.7` on bit-identical random inputs ([results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):
-    - **1.01x** geomean across **38** scored cells (**20** Alien wins, **18** PyTorch leads, `0` leaked handles)
-    - **1.36x** faster 8B `32L` DP4 training (**203.4 ms** vs `276.9 ms` per step)
-    - **2.50x** faster 70B single-GPU NVFP4 prefill and **2.04x** faster 126-layer 405B single-GPU NVFP4 prefill (`219 GiB` resident on one GPU)
-    - **1.52x-1.66x** faster TP4 70B `BF16` decode at `B=1/8/32` (`12.42 ms` at `B=32`)
-    - PyTorch leads ring-CP4 training (`0.24x-0.48x`), FlashAttention (`0.61x-0.71x`), all-reduce at 256 KiB and above (`0.68x-0.71x`), 405B single-GPU NVFP4 decode `B=8` (`0.68x`), and the small `4096^3` NVFP4 GEMM (`0.79x`)
+  - Live 4x NVIDIA B300 277 GiB `sm_103` + Grace aarch64 (NVLink-5) vs PyTorch `2.9` Inductor + CUDA Graphs ([results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):
+    - **1.52x-1.66x** faster TP4 70B `BF16` decode (`2,576 tok/s` `B=32`) and **1.36x** faster 8B DP4 training (`203.4` vs `276.9 ms`)
+    - **2.50x** faster 70B and **2.04x** faster 405B single-GPU NVFP4 prefill (`405B` resident on one GPU; **1.01x** geomean across 38 cells)
+    - PyTorch leads ring-CP4 training (`0.24x-0.48x`), FlashAttention (`0.61x-0.71x`), `>=256 KiB` all-reduce, 405B `B=8` decode (`0.68x`), and `4096^3` NVFP4 GEMM (`0.79x`)
   - Live 4xA100 HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):
     - **4.69x-6.49x** faster 70B cold start (**19.3 s**, **30%** less VRAM) and **3.71x-4.36x** faster 235B cold start (**43.9 s**, **46%** less VRAM)
     - **1.02x-1.24x** higher `C=1/8` throughput (`64.4`/`288.0 tok/s` 235B; `#1` `C=8` ITL p99 `27.3 ms` 70B / `25.9 ms` 235B)
@@ -535,7 +533,7 @@ fun view(s: State): Any? {
   - **1.65x-1.67x** faster 8xA100 EP=8 Sparse MoE training ([results](bench/ml/results_msl_8gpu_ep8_moe_train_oss.json))
   - **1.29x** faster BF16-matched 4xA100 70B GRPO RL at **1.45x** less peak VRAM (**1.39x** QLoRA; [results](bench/ml/results_msl_4gpu_70b_grpo_oss.json))
   - **1.52x** faster 4xA100 70B Long-CoT Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
-- **End-to-end RecSys, tabular/GBDT & multimodal (A100/H100 · [full 84-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
+- **End-to-end RecSys, tabular/GBDT & multimodal (A100/H100/B300 · [full 88-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
   - **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train) RecSys pipelines ([6-kernel](bench/ml/results_a100_recsys_fullstack.json) · [9-module](bench/ml/results_a100_recsys_fullstack_v2.json))
   - **3.05x-218.22x** faster GPU GBDT training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, and `T=4/8` multi-task) and **11.60x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
   - **11.5x-22.7x** faster Whisper Large v3, **1.13x-1.77x** Qwen3-VL ViT, and **1.07x-1.20x** Flux.1-Schnell ([results](bench/ml/results_a100_multimodal_oss.json))
