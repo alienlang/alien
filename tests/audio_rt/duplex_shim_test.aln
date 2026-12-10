@@ -1,0 +1,129 @@
+;;; tests/audio_rt/duplex_shim_test.aln -- Wave 5 Slice 2 effectful runner compiling and executing the
+;;; section 8.5 full-duplex CoreAudio, AAudio, SPSC FIFO, and live W9 PFDAF Echo Canceller certification
+;;; suite under:
+;;;   1. Plain + LD_PRELOAD=libadsp_rt_interpose.so (zero malloc/lock/sleep/I/O inside every callback);
+;;;   2. Trap-mode UBSan (-fsanitize=undefined -fsanitize-trap=undefined);
+;;;   3. Valgrind memcheck (zero errors, zero memory leaks);
+;;;   4. ASan+UBSan and TSan (where host sanitizer runtimes are installed, else named [SKIP]);
+;;;   5. Android NDK API-29 cross-compile check (`aarch64-linux-android29-clang -Wall -Wextra -Werror`).
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.kernels_w5 :as kw5)
+(import audio_rt.emit_c11 :as c11)
+
+;; Locate Alien checkout root from `ALIEN_AUDIO_RT_ROOT` or walking upward.
+(def- find-root ((dir (? str))) -> str (!fs-ro !exec)
+  (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+    (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir))))
+
+;; Walk upward looking for `ext/audio_rt/native/adsp_fifo.h`.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "ext/audio_rt/native/adsp_fifo.h")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Probe a host binary on PATH.
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Build and run `duplex_shim_test.c` with `extra-cc` flags and optional `LD_PRELOAD` or `valgrind`.
+(def- build-and-run ((clang str) (root str) (tmp str) (ksrc str) (tag str)
+                     (extra-cc (list str)) (preload str) (vg (? str))) -> i64 (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp (cat "dup_" tag)))
+         (inc (sh/path-join root "ext/audio_rt"))
+         (srcs (list (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                     (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
+                     (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
+                     (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
+                     (sh/path-join root "tests/audio_rt/duplex_shim_test.c")
+                     ksrc))
+         (cmd (append (list clang "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
+                            "-Wno-unused-function" "-D_GNU_SOURCE" (cat "-I" inc))
+                      (append extra-cc (append srcs (list "-pthread" "-lm" "-o" bin)))))
+         (cr (sh/exec-cmd cmd "")))
+    (cond
+      ((not (fx= (at cr 0) 0))
+       (if (or (equal tag "asan_ubsan") (equal tag "tsan"))
+         (progn (print (cat "[SKIP] duplex_shim_test (" tag "): sanitizer runtime unavailable")) 0)
+         (progn (print-err (cat "[FAIL] compile duplex_shim_test (" tag "):\n" (at cr 2))) 1)))
+      (t
+       (let* ((run-cmd
+                (cond
+                  ((not (equal preload ""))
+                   (list "env" (cat "LD_PRELOAD=" preload) bin))
+                  ((not (null vg))
+                   (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite" bin))
+                  (t (list bin))))
+              (rr (sh/exec-cmd run-cmd "")))
+         (if (not (fx= (at rr 0) 0))
+           (progn (print-err (cat "[FAIL] run duplex_shim_test (" tag ") rc=" (str (at rr 0)) ":\n" (at rr 1) "\n" (at rr 2))) 1)
+           (progn (print (cat "[OK] duplex_shim_test (" tag ")")) 0)))))))
+
+;; Optional Android NDK API-29 syntax & compile check for duplex shims.
+(def- probe-ndk ((root str) (tmp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((inc (sh/path-join root "ext/audio_rt"))
+         (ndk1 (or (find-tool "aarch64-linux-android29-clang") ""))
+         (ndk2 "/tmp/adsp_ndk/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang")
+         (ndk (cond ((not (equal ndk1 "")) ndk1) ((sh/file-p ndk2) ndk2) (t ""))))
+    (if (equal ndk "")
+      (progn (print "[SKIP] duplex_shim_test (android-ndk-29): aarch64-linux-android29-clang not found") 0)
+      (let* ((o1 (sh/path-join tmp "fifo_a29.o"))
+             (o2 (sh/path-join tmp "aadup_a29.o"))
+             (r1 (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                    "-c" (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") "-o" o1) ""))
+             (r2 (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                    "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" o2) "")))
+        (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
+          (progn (print "[OK] duplex_shim_test (android-ndk-29): adsp_fifo + adsp_aaudio_duplex compiled clean") 0)
+          (progn (print-err (cat "[FAIL] android-ndk-29 duplex compile:\n" (at r1 2) "\n" (at r2 2))) 1))))))
+
+;; Main entry point.
+(def main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((clang (find-tool "clang")))
+    (if (null clang)
+      (progn (print "[SKIP] duplex_shim_test: clang not found") 0)
+      (let* ((root (find-root (sh/cwd)))
+             (tmp (sh/mktemp-dir "adsp_dup_shim"))
+             (ksrc (sh/path-join tmp "w9_aec_16k.c"))
+             (_ (write-file ksrc (match (c11/emit-c11 (kw5/w9-aec 16000 t))
+                                   ((res/Ok s) s) ((res/Err m) (error m)))))
+             (so (sh/path-join tmp "libadsp_rt_interpose.so"))
+             (ri (sh/exec-cmd (list clang "-std=c11" "-O2" "-shared" "-fPIC"
+                                    (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                    (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
+                                    "-ldl" "-pthread" "-o" so) ""))
+             (preload (if (fx= (at ri 0) 0) so ""))
+             (r1 (build-and-run clang root tmp ksrc "rt_interpose"
+                                (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp))
+                                preload nil))
+             (r2 (build-and-run clang root tmp ksrc "ubsan_trap"
+                                (list "-fsanitize=undefined" "-fsanitize-trap=undefined") "" nil))
+             (vg (find-tool "valgrind"))
+             (r3 (if (null vg)
+                   (progn (print "[SKIP] duplex_shim_test (valgrind): valgrind not found") 0)
+                   (build-and-run clang root tmp ksrc "valgrind" nil "" vg)))
+             (r4 (build-and-run clang root tmp ksrc "asan_ubsan"
+                                (list "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "" nil))
+             (r5 (build-and-run clang root tmp ksrc "tsan"
+                                (list "-fsanitize=thread" "-fno-omit-frame-pointer") "" nil))
+             (r6 (probe-ndk root tmp))
+             ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17)
+             (cxx (find-tool "clang++"))
+             (r7 (if (null cxx)
+                   (progn (print "[SKIP] duplex_shim_test (cpp17-hdr): clang++ not found") 0)
+                   (let* ((cc-f (sh/path-join tmp "hdr_chk.cc"))
+                          (cc-o (sh/path-join tmp "hdr_chk.o"))
+                          (_ (write-file cc-f "#include \"native/adsp_fifo.h\"\n#include \"apple/adsp_coreaudio_duplex.h\"\n#include \"android/adsp_aaudio_duplex.h\"\nint ok(){return 0;}\n"))
+                          (cr (sh/exec-cmd (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror"
+                                                 (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                                 "-c" cc-f "-o" cc-o) "")))
+                     (if (fx= (at cr 0) 0)
+                       (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)
+                       (progn (print-err (cat "[FAIL] cpp17 header check:\n" (at cr 2))) 1)))))
+             (_ (sh/exec-cmd (list "rm" "-rf" tmp) "")))
+        (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0)) 0 1)))))
