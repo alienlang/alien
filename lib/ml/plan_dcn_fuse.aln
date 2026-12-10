@@ -905,9 +905,15 @@
   (struct AccMatch (root ten/Tensor) (a ten/Tensor) (b ten/Tensor) (c ten/Tensor) (m i64) (n i64) (k i64) (flat bool)
     (dt sym))
 
-  ;; Product of a shape.
+  ;; Product of a shape, or -1 on negative dimension or 61-bit signed fixnum overflow.
   (def- numel ((sh (list i64)) (acc i64)) -> i64
-    (if (null sh) acc (numel (cdr sh) (fx* acc (car sh)))))
+    (if (null sh)
+      acc
+      (let ((d (car sh)))
+        (if (and (fx>= acc 0) (fx>= d 0) (fx<= (fxor acc d) 1073741823))
+          (numel (cdr sh) (fx* acc d))
+          (let ((p (nel-mul acc d)))
+            (if (fx< p 0) -1 (numel (cdr sh) p)))))))
 
   ;; Last element of a non-empty shape.
   (def- last-dim ((sh (list i64))) -> i64
@@ -1103,9 +1109,15 @@
                  " "))
 
   ;; ALLOC + KERNEL_LAUNCH plan lines transposing the f32 [n, k] weight p:0 into the [k, n] W^T layout of w-kn
-  ;; (output register r:0).
+  ;; (output register r:0). Fails closed on non-positive kid, out-of-i32 dims, or 61-bit element-count overflow.
   (def dcn-prepack-lines ((kid i64) (n i64) (k i64)) -> (list str)
-    (list (cat "ALLOC f32 " (str (fx* n k)) " UNINIT") (dcn-transpose-launch kid n k "p:0" "r:0")))
+    (let ((ne (cond
+                ((not (and (fx> kid 0) (fx> n 0) (fx> k 0) (fx<= n 2147483647) (fx<= k 2147483647))) -1)
+                ((fx<= (fxor n k) 1073741823) (fx* n k))
+                (t (nel-mul n k)))))
+      (if (fx<= ne 0)
+        (error "dcn-prepack-lines: invalid kid or matrix dimensions")
+        (list (cat "ALLOC f32 " (str ne) " UNINIT") (dcn-transpose-launch kid n k "p:0" "r:0")))))
 
   ;; True when a strict-f32 [out, in] plan transposes each weight in-plan so forward and backward GEMMs run in the
   ;; NN layout (enabled for cols < 1024; widths >= 1024 use direct NT without transposes).

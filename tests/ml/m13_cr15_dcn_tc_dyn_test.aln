@@ -516,6 +516,15 @@
       (check (cat name ": short " k " traps (got " (str r) ")") (eq r 'trap))
       (check-short-slices name prog base (cdr lens)))))
 
+;; Verifies every pointer param corresponding to lens triggers a fail-closed trap when NULL (0).
+(def- check-null-ptrs ((name str) (prog PtxProg) (base (map str i64)) (lens (list str))) -> bool
+  (if (null lens) t
+    (let* ((lk (car lens))
+           (pk (sub lk 0 (fx- (len lk) 4)))
+           (r (car (ptx-run prog (put base pk 0) 'dispatch))))
+      (check (cat name ": NULL " pk " traps (got " (str r) ")") (eq r 'trap))
+      (check-null-ptrs name prog base (cdr lens)))))
+
 ;; Verifies 4-stage L_ktail SMEM init, barrier ordering, and exact MMA tile counts over K values.
 (def- check-fast-ktail-ks ((name str) (prog PtxProg) (m i64) (n i64) (ks (list i64))) -> bool
   (if (null ks) t
@@ -564,6 +573,7 @@
     (check (cat name ": N=0xFFFFFFF8 -> trap")
            (eq (car (ptx-run prog (put (put big "p_n" 4294967288) "%nctaid.x" 33554432) 'dispatch)) 'trap))
     (check-short-slices name prog base lens)
+    (check-null-ptrs name prog base lens)
     ;; Semantic 128-row scalar fallback coverage (kills M5) + 4-stage L_ktail SMEM safety (kills M1/M2/M3/M14)
     (let* ((sc-r (ptx-run prog (put (gemm-params 128 1 1 t) "p_a" 4294967298) 'full))
            (exp-st (if is-train 256 128)))
@@ -594,6 +604,7 @@
              (eq (car (ptx-run prog (put base "p_bias" 12884901890) 'dispatch)) 'trap))
       t)
     (check-short-slices name prog base lens)
+    (check-null-ptrs name prog base lens)
     ;; Semantic row-tile stride check for capped grid.y=1 over M=33 rows (kills M8)
     (let* ((st-r (ptx-run prog (put (gemm-params 33 1 1 nil) "%nctaid.y" 1) 'full))
            (exp-st (if is-train 6 3)))
@@ -622,6 +633,7 @@
     (check (cat name ": p_dout+1B -> trap") (eq (car (ptx-run prog (put base "p_dout" 4294967297) 'dispatch)) 'trap))
     (check (cat name ": p_db+2B -> trap") (eq (car (ptx-run prog (put base "p_db" 25769803778) 'dispatch)) 'trap))
     (check-short-slices name prog base lens)
+    (check-null-ptrs name prog base lens)
     (if (fx> vecw 1)
       (let* ((sc-r (ptx-run prog (put (prep-params 1 8 vecw) "p_dout" 4294967298) 'full)))
         (check (cat name ": aligned -> vec") (eq (car (ptx-run prog base 'dispatch)) 'vec))
@@ -700,6 +712,7 @@
     (check (cat name ": p_dout+1B -> trap") (eq (car (ptx-run prog (put base "p_dout" 4294967297) 'dispatch)) 'trap))
     (check (cat name ": p_db+2B -> trap") (eq (car (ptx-run prog (put base "p_db" 25769803778) 'dispatch)) 'trap))
     (check-short-slices name prog base lens)
+    (check-null-ptrs name prog base lens)
     ;; Semantic dispatch & scalar fallback checks (&15 alignment and N%8!=0)
     (check (cat name ": aligned -> vec") (eq (car (ptx-run prog base 'dispatch)) 'vec))
     (check (cat name ": p_dout+2B -> scalar") (eq (car (ptx-run prog (put base "p_dout" 4294967298) 'dispatch)) 'scalar))
@@ -721,18 +734,31 @@
 
 ;; Gate 1d: runs structural and semantic PTX micro-evaluator checks across all 64 dynamic-SMEM DCN-V2 kernels.
 (def- test-gate1d-all-kernels () -> bool !io
-  (let* ((a1 (audit-tb-group 'bf16 t)) (a2 (audit-tb-group 'bf16 nil))
-         (a3 (audit-tb-group 'f16 t)) (a4 (audit-tb-group 'f16 nil))
-         (b1 (audit-prep-dt 'bf16 nil)) (b2 (audit-prep-dt 'bf16 t))
-         (b3 (audit-prep-dt 'f16 nil)) (b4 (audit-prep-dt 'f16 t))
+  (let* ((a1 (audit-tb-group 'bf16 t))
+         (a2 (audit-tb-group 'bf16 nil))
+         (a3 (audit-tb-group 'f16 t))
+         (a4 (audit-tb-group 'f16 nil))
+         (b1 (audit-prep-dt 'bf16 nil))
+         (b2 (audit-prep-dt 'bf16 t))
+         (b3 (audit-prep-dt 'f16 nil))
+         (b4 (audit-prep-dt 'f16 t))
          (nk (fx+ (fx+ (fx+ (car a1) (car a2)) (fx+ (car a3) (car a4)))
                   (fx+ (fx+ (car b1) (car b2)) (fx+ (car b3) (car b4)))))
          (np (fx+ (fx+ (fx+ (cdr a1) (cdr a2)) (fx+ (cdr a3) (cdr a4)))
-                  (fx+ (fx+ (cdr b1) (cdr b2)) (fx+ (cdr b3) (cdr b4))))))
+                  (fx+ (fx+ (cdr b1) (cdr b2)) (fx+ (cdr b3) (cdr b4)))))
+         (p1 (audit-prep8w-kernel (tbwd/dcn-tc-bwd-prep8w-name 'bf16 nil) (tbwd/dcn-tc-bwd-prep8w-ptx 'bf16 nil))))
+    (check "bf16 prep8w_nodx0 NULL ptr traps"
+           (let* ((prog (ptx-parse-entry (tbwd/dcn-tc-bwd-prep8w-nodx0-ptx 'bf16)))
+                  (base (prep8w-params 16 512)))
+             (check-null-ptrs "bf16_prep8w_nodx0" prog base (list "p_dout_len" "p_x0_len" "p_dy_len" "p_db_len"))))
+    (check "f16 prep8w_nodx0 NULL ptr traps"
+           (let* ((prog (ptx-parse-entry (tbwd/dcn-tc-bwd-prep8w-nodx0-ptx 'f16)))
+                  (base (prep8w-params 16 512)))
+             (check-null-ptrs "f16_prep8w_nodx0" prog base (list "p_dout_len" "p_x0_len" "p_dy_len" "p_db_len"))))
     (check "audited all 64 kernel variants" (fx= nk 64))
     (check "verified all 96 header-placed nounroll pragmas" (fx= np 96))
-    (print "[OK] gate1d_semantic_ptx (64/64 kernels: fail-closed traps, 2^30 bounds, scalar coverage, 4-stage SMEM safety, 96 header pragmas)")
-    t))
+    (print "[OK] gate1d_semantic_ptx (64/64 kernels + 2x prep8w_nodx0: fail-closed traps + NULL ptrs, 2^30 bounds, scalar coverage, 4-stage SMEM safety, 96 header pragmas)")
+    (fx>= p1 0)))
 
 ;; Collects all 24 fast TC entries, all 24 general entries, or all 12 bwd-prep entries.
 (def- all-fast-entries ((dt sym) (tb bool)) -> (list (list str))
