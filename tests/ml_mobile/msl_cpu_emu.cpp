@@ -31,8 +31,10 @@ static std::vector<std::string> lex_msl_tokens(const char *s, size_t n) {
             i += 2u; while (i < n && s[i] != '\n') i++; continue;
         }
         if (c == '/' && i + 1u < n && s[i + 1u] == '*') {
-            i += 2u; while (i + 1u < n && !(s[i] == '*' && s[i + 1u] == '/')) i++;
-            if (i + 1u < n) i += 2u; continue;
+            i += 2u;
+            while (i + 1u < n && !(s[i] == '*' && s[i + 1u] == '/')) i++;
+            if (i + 1u < n) i += 2u;
+            continue;
         }
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9')) {
             size_t j = i + 1u;
@@ -174,6 +176,10 @@ static void barrier_wait(TgState *st) {
 }
 
 static void simd_barrier_wait(TgState *st, uint32_t sg) {
+    if (sg >= 8u || st->total < 32u || (st->total & 31u) != 0u) {
+        std::fprintf(stderr, "[FAIL] invalid simdgroup dispatch sg=%u total=%u\n", sg, st->total);
+        std::abort();
+    }
     std::unique_lock<std::mutex> lk(st->mu);
     if (st->diverged) return;
     if (st->simd_exited[sg] > 0u) {
@@ -230,6 +236,10 @@ static float do_simd_sum(float v) {
 
 template <typename Fn>
 static void dispatch_1d(uint32_t gx, uint32_t tx, Fn fn) {
+    if (tx == 0u || tx > 256u) {
+        std::fprintf(stderr, "[FAIL] dispatch_1d tx=%u out of [1, 256]\n", tx);
+        std::abort();
+    }
     for (uint32_t g = 0; g < gx; g++) {
         TgState st;
         st.total = tx;
@@ -249,6 +259,10 @@ static void dispatch_1d(uint32_t gx, uint32_t tx, Fn fn) {
 
 template <typename Fn>
 static void dispatch_2d(uint32_t gx, uint32_t gy, uint32_t tx, Fn fn) {
+    if (tx == 0u || tx > 256u) {
+        std::fprintf(stderr, "[FAIL] dispatch_2d tx=%u out of [1, 256]\n", tx);
+        std::abort();
+    }
     for (uint32_t y = 0; y < gy; y++) {
         for (uint32_t x = 0; x < gx; x++) {
             TgState st;
