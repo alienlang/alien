@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4288,8 +4288,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_list(valtbl, valord_rev, vid);
   } else {
     const auto ins = al_vec_ref(insts, i);
-    const auto ia = al_if(al_is_pair(ins), [&]() { return al_tail(ins); }, [&]() { return nullptr; });
-    const auto dsts = al_if(al_is_pair(ia), [&]() { return al_head(ia); }, [&]() { return nullptr; });
+    const auto dsts = xa_air_inst_dsts(ins);
     if (al_is_null(dsts)) {
       return xa_air_l_reg_insts_vt(
         insts,
@@ -4301,11 +4300,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         vid
       );
     } else {
-      const auto ib = al_if(al_is_pair(ia), [&]() { return al_tail(ia); }, [&]() { return nullptr; });
-      const auto op = al_if(al_is_pair(ib), [&]() { return al_head(ib); }, [&]() { return nullptr; });
-      const auto ic = al_if(al_is_pair(ib), [&]() { return al_tail(ib); }, [&]() { return nullptr; });
-      const auto id = al_if(al_is_pair(ic), [&]() { return al_tail(ic); }, [&]() { return nullptr; });
-      const auto facts = al_if(al_is_pair(id), [&]() { return al_head(id); }, [&]() { return nullptr; });
+      const auto op = xa_air_inst_op(ins);
+      const auto facts = xa_air_inst_facts(ins);
       if (al_is_null(al_tail(dsts))) {
         const auto d = al_head(dsts);
         const auto dname = al_head(d);
@@ -4334,10 +4330,123 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
-/// building `valtbl`, `valord`, and `blkidx`.
-[[nodiscard]] AlVal xa_air_l_build_blks_loop(auto raw_blks, auto blk_id, auto loophdr, auto self_tgt, auto blk_acc, auto valtbl, auto valord_rev, auto vid, auto blkidx) {
-  if (al_is_null(raw_blks)) {
+/// Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: populates `valtbl` and `blkidx` with
+/// `rt_fbip_map_put` and zero per-block helper tuple allocations.
+// local
+// !unique: valtbl: !map, blkidx: !map
+[[nodiscard]] AlVal xa_air_l_build_blks_u(auto raw_blks, int64_t blk_id, auto loophdr, auto self_tgt, auto blk_acc, auto bparams, int64_t cur_b, auto insts, int64_t i, int64_t ni, auto dsts, auto iop, auto ifacts, AlMap valtbl, auto valord_rev, int64_t vid, AlMap blkidx) {
+  if (al_is_pair(dsts)) {
+    const auto d = al_head(dsts);
+    return xa_air_l_build_blks_u(
+      raw_blks,
+      blk_id,
+      loophdr,
+      self_tgt,
+      blk_acc,
+      nullptr,
+      cur_b,
+      insts,
+      i,
+      ni,
+      al_tail(dsts),
+      iop,
+      ifacts,
+      al_put(valtbl, al_head(d), al_list(vid, al_head(al_tail(d)), ifacts, cur_b, al_fx_sub(i, int64_t{1}), iop)),
+      al_cons(al_head(d), valord_rev),
+      al_fx_add(vid, int64_t{1}),
+      blkidx
+    );
+  } else if (al_is_pair(bparams)) {
+    const auto p = al_head(bparams);
+    return xa_air_l_build_blks_u(
+      raw_blks,
+      blk_id,
+      loophdr,
+      self_tgt,
+      blk_acc,
+      al_tail(bparams),
+      cur_b,
+      insts,
+      i,
+      ni,
+      nullptr,
+      nullptr,
+      nullptr,
+      al_put(valtbl, al_head(p), al_list(vid, al_head(al_tail(p)), al_nth(int64_t{2}, p), cur_b, int64_t{-1}, "param")),
+      al_cons(al_head(p), valord_rev),
+      al_fx_add(vid, int64_t{1}),
+      blkidx
+    );
+  } else if (i < ni) {
+    const auto ins = al_vec_ref(insts, i);
+    const auto ds = xa_air_inst_dsts(ins);
+    if (al_is_null(ds)) {
+      return xa_air_l_build_blks_u(
+        raw_blks,
+        blk_id,
+        loophdr,
+        self_tgt,
+        blk_acc,
+        nullptr,
+        cur_b,
+        insts,
+        al_fx_add(i, int64_t{1}),
+        ni,
+        nullptr,
+        nullptr,
+        nullptr,
+        valtbl,
+        valord_rev,
+        vid,
+        blkidx
+      );
+    } else {
+      const auto op = xa_air_inst_op(ins);
+      const auto facts = xa_air_inst_facts(ins);
+      const auto d0 = al_head(ds);
+      if (al_is_null(al_tail(ds))) {
+        return xa_air_l_build_blks_u(
+          raw_blks,
+          blk_id,
+          loophdr,
+          self_tgt,
+          blk_acc,
+          nullptr,
+          cur_b,
+          insts,
+          al_fx_add(i, int64_t{1}),
+          ni,
+          nullptr,
+          nullptr,
+          nullptr,
+          al_put(valtbl, al_head(d0), al_list(vid, al_head(al_tail(d0)), facts, cur_b, i, op)),
+          al_cons(al_head(d0), valord_rev),
+          al_fx_add(vid, int64_t{1}),
+          blkidx
+        );
+      } else {
+        return xa_air_l_build_blks_u(
+          raw_blks,
+          blk_id,
+          loophdr,
+          self_tgt,
+          blk_acc,
+          nullptr,
+          cur_b,
+          insts,
+          al_fx_add(i, int64_t{1}),
+          ni,
+          ds,
+          op,
+          facts,
+          valtbl,
+          valord_rev,
+          vid,
+          blkidx
+        );
+      }
+    }
+  } else if (al_is_null(raw_blks)) {
     return al_list(al_reverse(blk_acc), valtbl, al_reverse(valord_rev), blkidx);
   } else {
     const auto rb = al_head(raw_blks);
@@ -4346,42 +4455,56 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto r3 = al_if(al_is_pair(r2), [&]() { return al_tail(r2); }, [&]() { return nullptr; });
     const auto r4 = al_if(al_is_pair(r3), [&]() { return al_tail(r3); }, [&]() { return nullptr; });
     const auto bname = al_if(al_is_pair(rb), [&]() { return al_head(rb); }, [&]() { return nullptr; });
-    const auto bparams = al_if(al_is_pair(r1), [&]() { return al_head(r1); }, [&]() { return nullptr; });
+    const auto bps = al_if(al_is_pair(r1), [&]() { return al_head(r1); }, [&]() { return nullptr; });
     const auto insts_vec = xa_air_list_to_vec(al_if(al_is_pair(r2), [&]() { return al_head(r2); }, [&]() { return nullptr; }));
     const auto term = al_if(al_is_pair(r3), [&]() { return al_head(r3); }, [&]() { return nullptr; });
     const auto battrs0 = al_head(r4);
     const auto battrs = al_if((al_truthy(loophdr) && al_equal(bname, self_tgt)), [&]() { return al_cons("loop-header", battrs0); }, [&]() { return battrs0; });
-    const auto blk = xa_air_mk_blk(blk_id, bname, bparams, insts_vec, term, battrs);
-    const auto nblkidx = al_put(blkidx, bname, blk_id);
-    const auto inst_n = al_len(insts_vec);
-    const auto sti = [&]() -> AlVal {
-      if (al_is_null(bparams)) {
-        return xa_air_l_reg_insts_vt(insts_vec, int64_t{0}, inst_n, blk_id, valtbl, valord_rev, vid);
-      } else {
-        const auto stp = xa_air_l_reg_params_vt(bparams, blk_id, valtbl, valord_rev, vid);
-        return xa_air_l_reg_insts_vt(
-          insts_vec,
-          int64_t{0},
-          inst_n,
-          blk_id,
-          al_head(stp),
-          al_head(al_tail(stp)),
-          al_nth(int64_t{2}, stp)
-        );
-      }
-    }();
-    return xa_air_l_build_blks_loop(
+    const auto blk = xa_air_mk_blk(blk_id, bname, bps, insts_vec, term, battrs);
+    return xa_air_l_build_blks_u(
       al_tail(raw_blks),
       al_fx_add(blk_id, int64_t{1}),
       loophdr,
       self_tgt,
       al_cons(blk, blk_acc),
-      al_nth(int64_t{0}, sti),
-      al_nth(int64_t{1}, sti),
-      al_nth(int64_t{2}, sti),
-      nblkidx
+      bps,
+      blk_id,
+      insts_vec,
+      int64_t{0},
+      al_len(insts_vec),
+      nullptr,
+      nullptr,
+      nullptr,
+      valtbl,
+      valord_rev,
+      vid,
+      al_put(blkidx, bname, blk_id)
     );
   }
+}
+
+/// Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
+/// building `valtbl`, `valord`, and `blkidx`.
+[[nodiscard]] AlVal xa_air_l_build_blks_loop(auto raw_blks, auto blk_id, auto loophdr, auto self_tgt, auto blk_acc, auto valtbl, auto valord_rev, auto vid, auto blkidx) {
+  return xa_air_l_build_blks_u(
+    raw_blks,
+    al_narrow<int64_t>(blk_id),
+    loophdr,
+    self_tgt,
+    blk_acc,
+    nullptr,
+    al_narrow<int64_t>(blk_id),
+    nullptr,
+    int64_t{0},
+    int64_t{0},
+    nullptr,
+    nullptr,
+    nullptr,
+    al_if((al_len(valtbl) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_air_copy_to_umap(al_map_keys(valtbl), valtbl, AlMap{}); }),
+    valord_rev,
+    al_narrow<int64_t>(vid),
+    al_if((al_len(blkidx) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_air_copy_to_umap(al_map_keys(blkidx), blkidx, AlMap{}); })
+  );
 }
 
 /// Populate an identity lexical environment and reserved-name set from a function's SSA parameter specs.

@@ -2758,7 +2758,7 @@ function xaBeX64WideAbiBlks(blks, b, nb, valtbl) {
     const insts = xaAirBlkInsts(blk);
     const hit = xaBeX64WideAbiInsts(insts, 0n, xaAirVNinsts(insts), valtbl);
     const tm = xaAirBlkTerm(blk);
-    const top = (pairp(tm) ? al_str(xaAirTermOp(tm)) : "");
+    const top = ((!(tm === null)) ? al_str(xaAirTermOp(tm)) : "");
     if ((!(hit === null))) {
       return hit;
     } else if (((al_equal(top, "ret") || al_truthy(xaAirVTailcallOpP(top))) &&

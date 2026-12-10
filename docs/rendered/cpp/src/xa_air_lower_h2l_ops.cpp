@@ -4862,17 +4862,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_equal(xa_sb_get_val(xa_air_v_op_arg1(x_op), kmap), kind));
 }
 
-/// Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
-/// facts or attributes when an unchanged instruction can be forwarded verbatim.
+/// Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 [[nodiscard]] AlVal xa_air_h2l_inst(auto ins, auto valtbl, auto blocks, auto st) {
-  const auto fields = al_tail(ins);
-  const auto op_args = al_tail(fields);
-  const auto arg_meta = al_tail(op_args);
-  const auto meta = al_tail(arg_meta);
-  const auto op0 = al_head(op_args);
+  const auto dsts = xa_air_inst_dsts(ins);
+  const auto op0 = xa_air_inst_op(ins);
   const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
-  const auto dsts = al_head(fields);
-  const auto src = al_head(al_tail(meta));
+  const auto src = xa_air_inst_src(ins);
   const auto st0 = xa_air_h2l_st_set_src(st, src);
   const auto action = xa_air_h2l_vs_action(dsts, xa_air_h2l_st_vs(st0));
   if (al_eq(action, al_sym("skip"))) {
@@ -4890,25 +4885,25 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       st0
     );
   } else {
-    const auto orig_args = al_head(arg_meta);
+    const auto orig_args = xa_air_inst_args(ins);
     const auto subst = xa_air_h2l_st_subst(st0);
     const auto args = al_if((al_is_null(orig_args) || (al_len(subst) == int64_t{0})), [&]() { return orig_args; }, [&]() { return xa_air_h2l_subst_scan(orig_args, orig_args, subst); });
     if (al_equal(op, "h.const")) {
       return xa_air_h2l_f64_const_raw(dsts, args, xa_air_h2l_emit_inst(ins, st0));
     } else if (al_equal(op, "call") &&
-      (!(al_is_null(xa_air_h2l_getor_callee(args, dsts, al_nth(int64_t{2}, meta), valtbl, blocks, st0))))) {
+      (!(al_is_null(xa_air_h2l_getor_callee(args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, st0))))) {
       return xa_air_h2l_lower_get_or(
-        xa_air_h2l_getor_callee(args, dsts, al_nth(int64_t{2}, meta), valtbl, blocks, st0),
+        xa_air_h2l_getor_callee(args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, st0),
         dsts,
         args,
-        al_nth(int64_t{2}, meta),
+        xa_air_inst_attrs(ins),
         st0
       );
     } else if (al_string_eq_at(op, int64_t{0}, "l.") || al_equal(op, "call") || al_equal(op, "call.clo")) {
-      const auto a0 = al_nth(int64_t{2}, meta);
+      const auto a0 = xa_air_inst_attrs(ins);
       const auto a1 = al_if((al_equal(op, "call") && (!(al_is_null(xa_air_v_get_attr(a0, "bmask"))))), [&]() { return xa_air_h2l_drop_attr(a0, "bmask"); }, [&]() { return a0; });
       return xa_air_h2l_emit_inst(
-        al_if((al_eq(args, orig_args) && al_eq(a1, a0)), [&]() { return ins; }, [&]() { return xa_air_mk_inst(dsts, op0, args, al_head(meta), src, a1); }),
+        al_if((al_eq(args, orig_args) && al_eq(a1, a0)), [&]() { return ins; }, [&]() { return xa_air_mk_inst(dsts, op0, args, xa_air_inst_facts(ins), src, a1); }),
         st0
       );
     } else {
@@ -4919,9 +4914,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         dsts,
         orig_args,
         args,
-        al_head(meta),
+        xa_air_inst_facts(ins),
         src,
-        al_nth(int64_t{2}, meta),
+        xa_air_inst_attrs(ins),
         subst,
         valtbl,
         blocks,

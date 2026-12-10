@@ -955,9 +955,210 @@
                   (,dec-fn ,st (fx* ,w nblks) 0 nblks nil)
                   (nth 1 ,res) (nth 2 ,res) (nth 4 ,pre))))))))
 
-;; Top-level liveness entry point dispatching to 60-bit, 120-bit, or 240-bit bitmask solvers before falling back
-;; to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`. A bitmask solver keeps its
-;; in-place state vector within 4000 slots (larger vectors leave the nursery, where every in-place update copies).
+;; ---------------------------------------------------------------------------
+;; General W-word bitmask liveness solver (W >= 5, 60*W bits, capped at `2W*n + n + W <= 4000` so `st` stays in-place)
+;; covering large functions (`nv > 240`) that otherwise fall back to sorted-list union/diff in `xa-air-ra-liveness-general`.
+;; ---------------------------------------------------------------------------
+
+;; Sets bit `v` in `(nw+1)`-word `!i64-vec` `bv` (slot `nw` marks out-of-range); returns updated `bv`.
+(def- xa-air-ra-bmn-set ((bv !i64-vec) v (nw i64) (lim i64)) -> !i64-vec
+  (if (or (not (numberp v)) (fx< v 0) (fx>= v lim))
+    (i64-vec-set bv nw 1)
+    (let* ((w (fx/ v 60))
+           (b (fx- v (fx* w 60))))
+      (i64-vec-set bv w (fxor (i64-vec-ref bv w) (fxshl 1 b))))))
+
+;; Fused single-function `!i64-vec` block use/def scanner (keeps both `uv` and `dv` uniquely owned without borrows).
+(def- xa-air-ra-liv-bmn-blk-ud (minsts (i i64) (n i64) (nw i64) (lim i64) uops dops (uv !i64-vec) (dv !i64-vec) has-a)
+  (cond
+    ((pairp uops)
+     (let ((v (vec-ref (car uops) 1)))
+       (cond
+         ((or (not (numberp v)) (fx< v 0) (fx>= v lim))
+          (xa-air-ra-liv-bmn-blk-ud minsts i n nw lim (cdr uops) dops (i64-vec-set uv nw 1) dv has-a))
+         (t
+          (let* ((w (fx/ v 60))
+                 (bit (fxshl 1 (fx- v (fx* w 60)))))
+            (xa-air-ra-liv-bmn-blk-ud minsts i n nw lim (cdr uops) dops
+              (if (fx= (fxand (i64-vec-ref dv w) bit) 0)
+                (i64-vec-set uv w (fxor (i64-vec-ref uv w) bit))
+                uv)
+              dv has-a))))))
+    ((pairp dops)
+     (xa-air-ra-liv-bmn-blk-ud minsts i n nw lim nil (cdr dops) uv
+       (xa-air-ra-bmn-set dv (vec-ref (car dops) 1) nw lim) has-a))
+    ((fx>= i n)
+     (if (and (fx= (i64-vec-ref uv nw) 0) (fx= (i64-vec-ref dv nw) 0)) (list uv dv has-a) nil))
+    (t
+     (let ((mi (vec-ref minsts i)))
+       (xa-air-ra-liv-bmn-blk-ud minsts (fx+ i 1) n nw lim (vec-ref mi 1) (vec-ref mi 2) uv dv
+         (or has-a (not (fx= (fxand (vec-ref mi 4) 16) 0))))))))
+
+;; Encodes vreg list `xs` into an `(nw+1)`-word `!i64-vec` (slot `nw` flags OOB).
+(def- xa-air-ra-bmn-from-list (xs (nw i64) (lim i64) (bv !i64-vec)) -> !i64-vec
+  (if (null xs)
+    bv
+    (xa-air-ra-bmn-from-list (cdr xs) nw lim (xa-air-ra-bmn-set bv (car xs) nw lim))))
+
+;; Encodes edge-copy source vreg IDs into `(nw+1)`-word `!i64-vec` `bv` (slot `nw` flags OOB).
+(def- xa-air-ra-liv-bmn-ec-srcs (pairs (nw i64) (lim i64) (bv !i64-vec)) -> !i64-vec
+  (if (null pairs)
+    bv
+    (xa-air-ra-liv-bmn-ec-srcs (cdr pairs) nw lim (xa-air-ra-bmn-set bv (cdr (car pairs)) nw lim))))
+
+;; Bitwise-ORs `nw` words of `b` into `!i64-vec` `a`.
+(def- xa-air-ra-bmn-or-into ((w i64) (nw i64) (a !i64-vec) b) -> !i64-vec
+  (if (fx>= w nw)
+    a
+    (xa-air-ra-bmn-or-into (fx+ w 1) nw (i64-vec-set a w (fxor (i64-vec-ref a w) (i64-vec-ref b w))) b)))
+
+;; Builds a per-successor assoc list of `nw`-word edge-copy source `i64-vec`s, or nil on out-of-range.
+(def- xa-air-ra-liv-bmn-ec-map (ecs (nw i64) (lim i64) ec-map)
+  (if (null ecs)
+    (if (null ec-map) (vec) ec-map)
+    (let* ((e (car ecs))
+           (sbid (nth 0 e))
+           ((srcs !i64-vec) (xa-air-ra-liv-bmn-ec-srcs (nth 1 e) nw lim (i64-vec-make (fx+ nw 1) 0))))
+      (if (not (fx= (i64-vec-ref srcs nw) 0))
+        nil
+        (let* ((prev (if (vecp ec-map) nil (xa-air-ra-alist-get-int sbid ec-map)))
+               (merged (if (null prev) srcs (xa-air-ra-bmn-or-into 0 nw srcs prev))))
+          (xa-air-ra-liv-bmn-ec-map (cdr ecs) nw lim
+            (xa-air-ra-alist-put-int sbid merged (if (vecp ec-map) nil ec-map) nil)))))))
+
+;; Precomputes `nw`-word bitmask tables and arena presence across all blocks.
+(def- xa-air-ra-liv-bmn-pre (blks (i i64) (nblks i64) (nw i64) (lim i64) use-acc def-acc param-acc ec-acc has-a)
+  (if (fx>= i nblks)
+    (list (xa-air-list-to-vec (reverse use-acc)) (xa-air-list-to-vec (reverse def-acc))
+          (xa-air-list-to-vec (reverse param-acc)) (xa-air-list-to-vec (reverse ec-acc))
+          has-a)
+    (let* ((blk (vec-ref blks i))
+           (minsts (vec-ref blk 4))
+           (ud (xa-air-ra-liv-bmn-blk-ud minsts 0 (vec-len minsts) nw lim nil nil
+                 (i64-vec-make (fx+ nw 1) 0) (i64-vec-make (fx+ nw 1) 0) has-a)))
+      (if (null ud)
+        nil
+        (let ((p-bm (xa-air-ra-bmn-from-list (vec-ref blk 3) nw lim (i64-vec-make (fx+ nw 1) 0))))
+          (if (not (fx= (i64-vec-ref p-bm nw) 0))
+            nil
+            (let ((ec-map (xa-air-ra-liv-bmn-ec-map (vec-ref blk 6) nw lim nil)))
+              (if (null ec-map)
+                nil
+                (xa-air-ra-liv-bmn-pre blks (fx+ i 1) nblks nw lim
+                  (cons (nth 0 ud) use-acc) (cons (nth 1 ud) def-acc)
+                  (cons p-bm param-acc) (cons ec-map ec-acc)
+                  (nth 2 ud))))))))))
+
+;; Zeros `nw` scratch words starting at `scr` in `!i64-vec` `st`.
+(def- xa-air-ra-liv-bmn-zero ((j i64) (nw i64) (scr i64) (st !i64-vec)) -> !i64-vec
+  (if (fx>= j nw) st (xa-air-ra-liv-bmn-zero (fx+ j 1) nw scr (i64-vec-set st (fx+ scr j) 0))))
+
+;; ORs one successor's `(live-in(s) & ~param(s)) | ec(b->s)` into scratch `[scr, scr + nw)`.
+(def- xa-air-ra-liv-bmn-or-succ ((j i64) (nw i64) (sbase i64) (scr i64) sp ec (st !i64-vec)) -> !i64-vec
+  (if (fx>= j nw)
+    st
+    (let* ((e (fxor (xa-air-ra-bm-andnot (i64-vec-ref st (fx+ sbase j)) (i64-vec-ref sp j))
+                (if (null ec) 0 (i64-vec-ref ec j))))
+           (cur (i64-vec-ref st (fx+ scr j)))
+           (nv (fxor cur e)))
+      (xa-air-ra-liv-bmn-or-succ (fx+ j 1) nw sbase scr sp ec
+        (if (fx= nv cur) st (i64-vec-set st (fx+ scr j) nv))))))
+
+;; Accumulates `nw`-word live-out over successors `succs` into scratch `[scr, scr + nw)`.
+(def- xa-air-ra-liv-bmn-out (succs (n i64) (nw i64) (scr i64) param-vec ec-map (st !i64-vec)) -> !i64-vec
+  (if (null succs)
+    st
+    (let ((s (car succs)))
+      (if (and (fx>= s 0) (fx< s n))
+        (let ((sp (vec-ref param-vec s))
+              (ec (if (vecp ec-map) nil (xa-air-ra-alist-get-int s ec-map))))
+          (xa-air-ra-liv-bmn-out (cdr succs) n nw scr param-vec ec-map
+            (xa-air-ra-liv-bmn-or-succ 0 nw (fx* nw s) scr sp ec st)))
+        (xa-air-ra-liv-bmn-out (cdr succs) n nw scr param-vec ec-map st)))))
+
+;; Commits scratch live-out and recomputes live-in for block `bid`, setting `st[scr]` to 1 iff live-in changed.
+(def- xa-air-ra-liv-bmn-commit ((j i64) (nw i64) (ib i64) (ob i64) (scr i64) uv dv (chg i64) (st !i64-vec)) -> !i64-vec
+  (if (fx>= j nw)
+    (i64-vec-set st scr chg)
+    (let* ((no (i64-vec-ref st (fx+ scr j)))
+           (ni (fxor (i64-vec-ref uv j) (xa-air-ra-bm-andnot no (i64-vec-ref dv j))))
+           (oi (i64-vec-ref st (fx+ ib j)))
+           (oo (i64-vec-ref st (fx+ ob j)))
+           ((st1 !i64-vec) (if (fx= no oo) st (i64-vec-set st (fx+ ob j) no)))
+           ((st2 !i64-vec) (if (fx= ni oi) st1 (i64-vec-set st1 (fx+ ib j) ni))))
+      (xa-air-ra-liv-bmn-commit (fx+ j 1) nw ib ob scr uv dv (if (fx= ni oi) chg 1) st2))))
+
+;; General `nw`-word FIFO worklist liveness solver (same termination/truncation contract as 60/120/240-bit solvers).
+(def- xa-air-ra-liv-bmn-wl (q wl (k i64) (e i64) cx (st !i64-vec) (iters i64))
+  (let ((blks (vec-ref cx 0)) (n (vec-ref cx 1)) (nw (vec-ref cx 2)) (fbase (vec-ref cx 3))
+        (scr (vec-ref cx 4)) (pv (vec-ref cx 9)) (max-iters (vec-ref cx 10)))
+    (cond
+      ((fx< k e)
+       (let ((b (i64-vec-ref pv (fx+ (fx* 2 n) k))))
+         (cond
+           ((fx>= wl 0)
+            (let ((bit (fxshl 1 b)))
+              (if (fx= (fxand wl bit) 0)
+                (xa-air-ra-liv-bmn-wl (xa-air-ra-q-push b q) (fxor wl bit) (fx+ k 1) e cx st iters)
+                (xa-air-ra-liv-bmn-wl q wl (fx+ k 1) e cx st iters))))
+           ((fx= (i64-vec-ref st (fx+ fbase b)) 0)
+            (xa-air-ra-liv-bmn-wl (xa-air-ra-q-push b q) wl (fx+ k 1) e cx (i64-vec-set st (fx+ fbase b) 1) iters))
+           (t (xa-air-ra-liv-bmn-wl q wl (fx+ k 1) e cx st iters)))))
+      ((xa-air-ra-q-empty-p q) (list st iters nil))
+      ((and (fx> max-iters 0) (fx>= iters max-iters)) (list st iters t))
+      (t
+       (let* ((pop (xa-air-ra-q-pop q))
+              (bid (car pop))
+              (q1 (cdr pop))
+              ((st1 !i64-vec) (if (fx< wl 0) (i64-vec-set st (fx+ fbase bid) 0) st))
+              ((st2 !i64-vec) (xa-air-ra-liv-bmn-out (vec-ref (vec-ref blks bid) 5) n nw scr
+                                (vec-ref cx 7) (vec-ref (vec-ref cx 8) bid)
+                                (xa-air-ra-liv-bmn-zero 0 nw scr st1)))
+              (ib (fx* nw bid))
+              (ob (fx+ (fx* nw n) ib))
+              ((st3 !i64-vec) (xa-air-ra-liv-bmn-commit 0 nw ib ob scr
+                                (vec-ref (vec-ref cx 5) bid) (vec-ref (vec-ref cx 6) bid) 0 st2))
+              (chg (i64-vec-ref st3 scr))
+              (wl1 (if (fx< wl 0) wl (xa-air-ra-bm-andnot wl (fxshl 1 bid)))))
+         (if (fx= chg 0)
+           (xa-air-ra-liv-bmn-wl q1 wl1 0 0 cx st3 (fx+ iters 1))
+           (xa-air-ra-liv-bmn-wl q1 wl1 (xa-air-ra-lp-start pv bid) (i64-vec-ref pv bid) cx st3 (fx+ iters 1))))))))
+
+;; Decodes `nw` words at `[k, k + nw)` into a reversed ascending integer list.
+(def- xa-air-ra-liv-bmn-dec-words (st (k i64) (w i64) (nw i64) acc)
+  (if (fx>= w nw)
+    acc
+    (xa-air-ra-liv-bmn-dec-words st k (fx+ w 1) nw
+      (xa-air-ra-bm-to-list-rev (i64-vec-ref st (fx+ k w)) (fx* 60 w) acc))))
+
+;; Decodes `nw`-word sets of blocks `[i, n)` at word base `base` into canonical ascending integer-set lists.
+(def- xa-air-ra-liv-bmn-decode (st (base i64) (nw i64) (i i64) (n i64) acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-air-ra-liv-bmn-decode st base nw (fx+ i 1) n
+      (cons (reverse (xa-air-ra-liv-bmn-dec-words st (fx+ base (fx* nw i)) 0 nw nil)) acc))))
+
+;; General `nw`-word bitmask liveness driver for `240 < nv <= 2400` when state size fits within 4000 slots.
+(def- xa-air-ra-liveness-bmn (mfn blks (nblks i64) (nw i64) order max-iters)
+  (let* ((lim (fx* 60 nw))
+         (pre (xa-air-ra-liv-bmn-pre blks 0 nblks nw lim nil nil nil nil nil)))
+    (if (null pre)
+      (xa-air-ra-liveness-general mfn order max-iters)
+      (let* ((front (reverse order))
+             (wl (xa-air-ra-liv-st-wl front nblks))
+             (eff (if (and (numberp max-iters) (fx> max-iters 0)) max-iters (fx* nblks 32)))
+             (fbase (fx* (fx* 2 nw) nblks))
+             (cx (vec blks nblks nw fbase (fx+ fbase nblks)
+                   (nth 0 pre) (nth 1 pre) (nth 2 pre) (nth 3 pre)
+                   (xa-air-ra-liv-preds-pv blks nblks) eff))
+             (res (xa-air-ra-liv-bmn-wl (cons front nil) wl 0 0 cx (xa-air-ra-liv-st-new front wl nw nblks) 0))
+             (st (nth 0 res)))
+        (list (xa-air-ra-liv-bmn-decode st 0 nw 0 nblks nil)
+              (xa-air-ra-liv-bmn-decode st (fx* nw nblks) nw 0 nblks nil)
+              (nth 1 res) (nth 2 res) (nth 4 pre))))))
+
+;; Top-level liveness entry point dispatching to 60-bit, 120-bit, 240-bit, or general W-word bitmask solvers before
+;; falling back to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`.
 (def xa-air-ra-liveness (mfn order max-iters)
   (let* ((blks (vec-ref mfn 3))
          (nblks (vec-len blks))
@@ -983,6 +1184,11 @@
        (xa-air-ra-liv-bm-dispatch 2 799 xa-air-ra-liv-bm2-precompute xa-air-ra-liv-bm2-wl-loop xa-air-ra-liv-bm2-decode))
       ((and (fx<= nv 240) (xa-air-ra-liv-vregs-lim-ok-p vregs 0 nv 240))
        (xa-air-ra-liv-bm-dispatch 4 443 xa-air-ra-liv-bm4-precompute xa-air-ra-liv-bm4-wl-loop xa-air-ra-liv-bm4-decode))
+      ((and (fx<= nv 2400)
+            (let ((nw (fx/ (fx+ nv 59) 60)))
+              (and (fx<= (fx+ (fx+ (fx* (fx* 2 nw) nblks) nblks) nw) 4000)
+                   (xa-air-ra-liv-vregs-lim-ok-p vregs 0 nv (fx* 60 nw)))))
+       (xa-air-ra-liveness-bmn mfn blks nblks (fx/ (fx+ nv 59) 60) order max-iters))
       (t (xa-air-ra-liveness-general mfn order max-iters)))))
 
 ;;; ============================================================================

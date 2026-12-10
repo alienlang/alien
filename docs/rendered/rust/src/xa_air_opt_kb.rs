@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 242 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2875,8 +2875,36 @@ fn xa_air_opt_ci64_rep_p(ks: Val, cnt_m: Val) -> Val {
     }
 }
 
+/// Zero-alloc pre-check: true when `insts` contains at least 2 non-imm32 `imm-i` operands (needed for intra-block CSE).
+// local
+fn xa_air_opt_ci64_has2_p(insts: Vec<Val>, i: i64, n: i64, seen: i64) -> bool {
+    if (seen >= 2) {
+        true
+    } else if (i >= n) {
+        None
+    } else {
+        let args = xa_air_inst_args(al_vec_ref(insts, i));
+        let s1 = if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
+            al_wrap((seen + al_wrap(((if al_truthy(&(xa_air_opt_ci64_big_imm_p(head(args)))) { 1 } else { 0 }) + (if al_truthy(&(xa_air_opt_ci64_big_imm_p(head(tail(args))))) { 1 } else { 0 })))))
+        } else {
+            seen
+        };
+        xa_air_opt_ci64_has2_p(insts, al_wrap((i + 1)), n, s1)
+    }
+}
+
+/// Copies unchanged blocks `0..end-1` in reverse onto `acc` on the first edited block in `xa-air-opt-ci64-blks`.
+// local
+fn xa_air_opt_ci64_blk_pfx(blocks: Vec<Val>, i: i64, end: i64, acc: Val) -> Val {
+    if (i >= end) {
+        acc
+    } else {
+        xa_air_opt_ci64_blk_pfx(blocks, al_wrap((i + 1)), end, cons(al_vec_ref(blocks, i), acc))
+    }
+}
+
 /// Walks blocks `b..nb-1` materializing the non-imm32 `imm-i` constants repeated within one barrier-free run of a
-/// block (xa-air-opt-ci64-runs), after a whole-block count rules out the blocks without a repeated constant.
+/// block (xa-air-opt-ci64-runs), skipping map/list allocations on blocks without at least two big immediates.
 // local
 fn xa_air_opt_ci64_blks(blocks: Vec<Val>, b: i64, nb: i64, valtbl: Val, id: Val, acc: Val, chg: Val) -> Val {
     if (b >= nb) {
@@ -2885,7 +2913,7 @@ fn xa_air_opt_ci64_blks(blocks: Vec<Val>, b: i64, nb: i64, valtbl: Val, id: Val,
         let blk = al_vec_ref(blocks, b);
         let insts = xa_air_blk_insts(blk);
         let ni = insts.len();
-        let r = if (ni < 2) {
+        let r = if ((ni < 2) || (!(al_truthy(&(xa_air_opt_ci64_has2_p(insts, 0, ni, 0)))))) {
             None
         } else {
             {
@@ -2898,8 +2926,9 @@ fn xa_air_opt_ci64_blks(blocks: Vec<Val>, b: i64, nb: i64, valtbl: Val, id: Val,
             }
         };
         if (r.is_none() || (!(al_truthy(&(nth(2, r)))))) {
-            xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, (if r.is_none() { id } else { nth(1, r) }), cons(blk, acc), chg)
+            xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, (if r.is_none() { id } else { nth(1, r) }), (if al_truthy(&(chg)) { cons(blk, acc) } else { acc }), chg)
         } else {
+            let pfx = (if al_truthy(&(chg)) { acc } else { xa_air_opt_ci64_blk_pfx(blocks, 0, b, None) });
             xa_air_opt_ci64_blks(blocks, al_wrap((b + 1)), nb, valtbl, nth(1, r), cons(
                 xa_air_mk_blk(
                     b,
@@ -2909,7 +2938,7 @@ fn xa_air_opt_ci64_blks(blocks: Vec<Val>, b: i64, nb: i64, valtbl: Val, id: Val,
                     xa_air_blk_term(blk),
                     xa_air_blk_attrs(blk)
                 ),
-                acc
+                pfx
             ), true)
         }
     }
@@ -4250,7 +4279,7 @@ pub fn xa_air_opt_kb_sp_refs1(xs: Val, acc: Val) -> Val {
 /// Successor names of a finished block `(name params insts term attrs)`: its terminator's and instructions' block refs.
 pub fn xa_air_opt_kb_sp_succs(fblk: Val) -> Val {
     let term = nth(3, fblk);
-    xa_air_opt_kb_sp_inst_refs(nth(2, fblk), (if pairp(term) { xa_air_opt_kb_sp_refs(xa_air_term_args(term), None) } else { None }))
+    xa_air_opt_kb_sp_inst_refs(nth(2, fblk), (if (!term.is_none()) { xa_air_opt_kb_sp_refs(xa_air_term_args(term), None) } else { None }))
 }
 
 /// Block refs of every instruction operand list in `insts`, prepended to `acc`.

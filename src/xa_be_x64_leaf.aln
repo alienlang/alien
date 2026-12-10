@@ -1509,6 +1509,24 @@
 ;;; 9d. Pre-RA Vector Address Folding (x86-64 SIB Displacements)
 ;;; ============================================================================
 
+;; Zero-alloc pre-check: true iff `insts[i..n)` contains any `v.load` or `v.store` instruction.
+(def- xa-be-x64-vsf-insts-vmem-p ((insts vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((op0 (xa-air-inst-op (vec-ref insts i)))
+           (op (if (stringp op0) op0 (str op0))))
+      (if (and (fx>= (len op) 6) (fx= (char-code-at op 0) 118)
+               (or (equal op "v.load") (equal op "v.store")))
+        t
+        (xa-be-x64-vsf-insts-vmem-p insts (fx+ i 1) n)))))
+
+;; Zero-alloc pre-check across `blocks[b..nb)`: skips use-count map and pick passes on non-SIMD functions.
+(def- xa-be-x64-vsf-has-vmem-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-be-x64-vsf-insts-vmem-p is 0 (vec-len is))) t)
+    (t (xa-be-x64-vsf-has-vmem-p blocks (fx+ b 1) nb))))
+
 ;; Fold every `o = l.add x (i c)` (either operand order) or `o = l.sub x (i c)`, with o and x i64, into the v.load /
 ;; v.store ops that take o as their byte offset when those are all of o's uses and sit in o's block: each then reads
 ;; `[base + x + c]` (operands `base x (i c)`, a store's value before the tail; xa-be-x64-v-mem-addr) and o's add is
@@ -1516,11 +1534,11 @@
 ;; pressure never rises. Runs right before MIR construction; the rebuilt value table keeps later def positions exact.
 (def xa-be-x64-vsib-fold-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (xa-air-v-nblks blocks))
-         (nbs (if (fx= nb 0)
-                nil
-                (xa-be-x64-vsf-blks blocks 0 nb (xa-air-fn-valtbl fn) (xa-be-x64-count-fn-uses blocks nb nil 0) nil nil))))
-    (if (null nbs) fn (xa-air-opt-rebuild-fn-bi fn nbs (xa-air-fn-blkidx fn)))))
+         (nb (xa-air-v-nblks blocks)))
+    (if (or (fx= nb 0) (not (xa-be-x64-vsf-has-vmem-p blocks 0 nb)))
+      fn
+      (let ((nbs (xa-be-x64-vsf-blks blocks 0 nb (xa-air-fn-valtbl fn) (xa-be-x64-count-fn-uses blocks nb nil 0) nil nil)))
+        (if (null nbs) fn (xa-air-opt-rebuild-fn-bi fn nbs (xa-air-fn-blkidx fn)))))))
 
 ;; Blocks `blocks[b..)` with their vector addresses folded onto `acc`; nil when no block changed.
 (def xa-be-x64-vsf-blks (blocks b nb valtbl ucm acc chg)
@@ -2750,29 +2768,89 @@
   (let ((p (xa-air-m4b-tmpl-fpre-only (xa-air-m4b-tmpl-texts) (map))))
     (if (fx= (map-len p) 0) (xa-air-rt-fpre-table) p)))
 
+;; Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol.
+(def- xa-be-x64-fpx-args-priv-p (args rem) -> bool
+  (cond
+    ((not (pairp args)) (if (null rem) nil (xa-be-x64-fpx-args-priv-p (car rem) (cdr rem))))
+    (t
+     (let* ((o (car args))
+            (tag (if (pairp o) (car o) nil)))
+       (cond
+         ((or (eq tag 'imm-sym) (eq tag 'imm-data))
+          (let ((nm (xa-air-v-op-arg1 o)))
+            (if (xa-be-x64-fpx-private-label-p (if (stringp nm) nm (str nm)))
+              t
+              (xa-be-x64-fpx-args-priv-p (cdr args) rem))))
+         ((eq tag 'blk-ref)
+          (let ((a2 (xa-air-v-op-arg2 o)))
+            (if (pairp a2)
+              (xa-be-x64-fpx-args-priv-p a2 (if (pairp (cdr args)) (cons (cdr args) rem) rem))
+              (xa-be-x64-fpx-args-priv-p (cdr args) rem))))
+         ((eq tag 'sw-arm)
+          (let* ((br (xa-air-v-op-arg2 o))
+                 (a2 (if (and (pairp br) (eq (car br) 'blk-ref)) (xa-air-v-op-arg2 br) nil)))
+            (if (pairp a2)
+              (xa-be-x64-fpx-args-priv-p a2 (if (pairp (cdr args)) (cons (cdr args) rem) rem))
+              (xa-be-x64-fpx-args-priv-p (cdr args) rem))))
+         (t (xa-be-x64-fpx-args-priv-p (cdr args) rem)))))))
+
+;; True when `op` can trigger FP feature legalization or cached-flag folding.
+(def- xa-be-x64-fpx-op-interesting-p (op0)
+  (let ((op (if (stringp op0) op0 (str op0))))
+    (and (fx>= (len op) 5)
+         (let ((c0 (char-code-at op 0)) (c2 (char-code-at op 2)))
+           (or (and (fx= c0 118) (fx= c2 102)
+                    (or (equal op "v.fma") (equal op "v.f16.widen") (equal op "v.f16.narrow")))
+               (and (fx= c0 108)
+                    (or (and (fx= c2 102)
+                             (or (equal op "l.fma") (equal op "l.fmsub") (equal op "l.f16.widen") (equal op "l.f16.narrow")))
+                        (and (fx= c2 99) (equal op "l.cpu.has"))
+                        (and (fx= c2 115) (equal op "l.sym.addr")))))))))
+
+;; One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists.
+(def- xa-be-x64-fpx-user-needs-p (bs (b i64) (nb i64) is (i i64) (ni i64)) -> bool
+  (cond
+    ((fx< i ni)
+     (let* ((in (vec-ref is i))
+            (op (xa-air-inst-op in)))
+       (if (or (xa-be-x64-fpx-op-interesting-p op) (xa-be-x64-fpx-args-priv-p (xa-air-inst-args in) nil))
+         t
+         (xa-be-x64-fpx-user-needs-p bs b nb is (fx+ i 1) ni))))
+    ((fx>= b nb) nil)
+    (t
+     (let* ((blk (vec-ref bs b))
+            (tm (xa-air-blk-term blk)))
+       (if (and (not (null tm)) (xa-be-x64-fpx-args-priv-p (xa-air-term-args tm) nil))
+         t
+         (let ((nis (xa-air-blk-insts blk)))
+           (xa-be-x64-fpx-user-needs-p bs (fx+ b 1) nb nis 0 (vec-len nis))))))))
+
 ;; Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
 (def xa-be-x64-legalize-fpx (orig p runtime)
-  (let* ((fn (xa-be-x64-fpx-fold orig))
-         (bs (xa-air-fn-blocks fn))
-         (d (xa-be-x64-fpx-defs bs 0 0 nil 0))
-         (mask (fxand (cdr d) 3))
-         (r (xa-be-x64-fpx-summary fn d runtime))
-         (nm (xa-air-fn-name fn))
-         (fp
-           (cond
-             ((or p runtime) p)
-             ((or (xa-be-x64-fpx-any-private-p (at r 1)) (xa-be-x64-fpx-any-private-p (at r 2)))
-              (xa-be-x64-fpx-user-table))
-             (t nil)))
-         (own (and runtime fp (xa-sb-get-val nm fp)))
-         (bad (and fp (xa-be-x64-fpx-member (at r 2) fp)))
-         (need (or (at r 0) (and fp (xa-be-x64-fpx-member (at r 1) fp))))
-         (_check (if (or bad (and need (not own))) (error (cat "unproven x64 FP feature in " nm)) t))
-         (marked (if own (xa-air-mk-fn nm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
-                    (xa-air-fn-caps fn) bs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
-                    (cons '("fpre" "avx2-fma") (xa-air-fn-attrs fn))) fn)))
-    (if (fx= mask 0) marked
-      (xa-air-opt-rebuild-fn marked (xa-be-x64-fpx-rewrite-blocks bs 0 fn (vec "avx2-fma" "f16c") 1 nil)))))
+  (let ((bs0 (xa-air-fn-blocks orig)))
+    (if (and (null runtime) (null p) (not (xa-be-x64-fpx-user-needs-p bs0 0 (xa-air-v-nblks bs0) nil 0 0)))
+      orig
+      (let* ((fn (xa-be-x64-fpx-fold orig))
+             (bs (xa-air-fn-blocks fn))
+             (d (xa-be-x64-fpx-defs bs 0 0 nil 0))
+             (mask (fxand (cdr d) 3))
+             (r (xa-be-x64-fpx-summary fn d runtime))
+             (nm (xa-air-fn-name fn))
+             (fp
+               (cond
+                 ((or p runtime) p)
+                 ((or (xa-be-x64-fpx-any-private-p (at r 1)) (xa-be-x64-fpx-any-private-p (at r 2)))
+                  (xa-be-x64-fpx-user-table))
+                 (t nil)))
+             (own (and runtime fp (xa-sb-get-val nm fp)))
+             (bad (and fp (xa-be-x64-fpx-member (at r 2) fp)))
+             (need (or (at r 0) (and fp (xa-be-x64-fpx-member (at r 1) fp))))
+             (_check (if (or bad (and need (not own))) (error (cat "unproven x64 FP feature in " nm)) t))
+             (marked (if own (xa-air-mk-fn nm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                        (xa-air-fn-caps fn) bs (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn)
+                        (cons '("fpre" "avx2-fma") (xa-air-fn-attrs fn))) fn)))
+        (if (fx= mask 0) marked
+          (xa-air-opt-rebuild-fn marked (xa-be-x64-fpx-rewrite-blocks bs 0 fn (vec "avx2-fma" "f16c") 1 nil)))))))
 
 ;; Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
 ;; context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.

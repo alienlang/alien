@@ -3385,17 +3385,12 @@ fun xaAirH2lCheckKnownP(kind: Any?, xOp: Any?, kmap: Any?): Any? {
         xaSbGetVal(xaAirVOpArg1(xOp), kmap) == kind)
 }
 
-// Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
-// facts or attributes when an unchanged instruction can be forwarded verbatim.
+// Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 fun xaAirH2lInst(ins: Any?, valtbl: Any?, blocks: Any?, st: Any?): Any? {
-    val fields = ins.second
-    val opArgs = fields.second
-    val argMeta = opArgs.second
-    val meta = argMeta.second
-    val op0 = opArgs.first
+    val dsts = xaAirInstDsts(ins)
+    val op0 = xaAirInstOp(ins)
     val op = if (stringp(op0)) op0 else op0.toString()
-    val dsts = fields.first
-    val src = cadr(meta)
+    val src = xaAirInstSrc(ins)
     val st0 = xaAirH2lStSetSrc(st, src)
     val action = xaAirH2lVsAction(dsts, xaAirH2lStVs(st0))
     when {
@@ -3413,27 +3408,28 @@ fun xaAirH2lInst(ins: Any?, valtbl: Any?, blocks: Any?, st: Any?): Any? {
             )
         }
         else -> {
-            val origArgs = argMeta.first
+            val origArgs = xaAirInstArgs(ins)
             val subst = xaAirH2lStSubst(st0)
             val args = if (origArgs == null || subst.size == 0L) origArgs else xaAirH2lSubstScan(origArgs, origArgs, subst)
             when {
                 op == "h.const" -> {
                     return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0))
                 }
-                (op == "call" && (xaAirH2lGetorCallee(args, dsts, nth(2L, meta), valtbl, blocks, st0)) != null) -> {
+                (op == "call" &&
+                    (xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0)) != null) -> {
                     return xaAirH2lLowerGetOr(
-                        xaAirH2lGetorCallee(args, dsts, nth(2L, meta), valtbl, blocks, st0),
+                        xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0),
                         dsts,
                         args,
-                        nth(2L, meta),
+                        xaAirInstAttrs(ins),
                         st0
                     )
                 }
                 (stringEqAt(op, 0L, "l.") != null || op == "call" || op == "call.clo") -> {
-                    val a0 = nth(2L, meta)
+                    val a0 = xaAirInstAttrs(ins)
                     val a1 = if (op == "call" && (xaAirVGetAttr(a0, "bmask")) != null) xaAirH2lDropAttr(a0, "bmask") else a0
                     return xaAirH2lEmitInst(
-                        if (args == origArgs && a1 == a0) ins else xaAirMkInst(dsts, op0, args, meta.first, src, a1),
+                        if (args == origArgs && a1 == a0) ins else xaAirMkInst(dsts, op0, args, xaAirInstFacts(ins), src, a1),
                         st0
                     )
                 }
@@ -3445,9 +3441,9 @@ fun xaAirH2lInst(ins: Any?, valtbl: Any?, blocks: Any?, st: Any?): Any? {
                         dsts,
                         origArgs,
                         args,
-                        meta.first,
+                        xaAirInstFacts(ins),
                         src,
-                        nth(2L, meta),
+                        xaAirInstAttrs(ins),
                         subst,
                         valtbl,
                         blocks,

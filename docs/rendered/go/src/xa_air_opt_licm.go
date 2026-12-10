@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1547,7 +1547,8 @@ func xaAirOptLicmLoops(hdrs any, hm any, predsM any, rn any, rpo any, blocks any
 }
 
 // Initial block -> instructions map.
-func xaAirOptLicmBmInit(blocks any, b int64, nb int64, bm any) any {
+// !unique: bm: !map, -> !map
+func xaAirOptLicmBmInit(blocks any, b int64, nb int64, bm map[any]any) map[any]any {
 	if (b >= nb) {
 		return bm
 	} else {
@@ -1686,6 +1687,36 @@ func xaAirOptLicmRun(fn any, blocks any, blkidx any, valtbl any) any {
 	}
 }
 
+// Zero-alloc scan for `h.case` in one block's instruction vector.
+// local
+func xaAirOptLicmInstsHcaseP(insts []any, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else {
+		op := xaAirInstOp(alVecRef(insts, i))
+		if (alEqual(op, "h.case") || alEq(op, alSym("h.case"))) {
+			return true
+		} else {
+			return xaAirOptLicmInstsHcaseP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Zero-alloc scan for `h.case` across blocks `b..nb-1` (avoids allocating `iota` list in `xa-air-opt-licm-fn`).
+// local
+func xaAirOptLicmBlksHcaseP(blocks []any, b int64, nb int64) bool {
+	if (b >= nb) {
+		return nil
+	} else if alTruthy(func() any {
+		is := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirOptLicmInstsHcaseP(is, 0, alLen(is))
+	}()) {
+		return true
+	} else {
+		return xaAirOptLicmBlksHcaseP(blocks, alWrap((b + 1)), nb)
+	}
+}
+
 // Public AIR-L LICM entry point: hoists loop-invariant, speculation-safe instructions into loop preheaders.
 // Returns the input function unchanged when nothing moves; skips handler and `h.case` functions entirely.
 func xaAirOptLicmFn(fn any) any {
@@ -1700,7 +1731,7 @@ func xaAirOptLicmFn(fn any) any {
 		return fn
 	} else if alTruthy(xaAirOptHasHandlerP(blocks, 0, nb)) {
 		return fn
-	} else if alTruthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks)) {
+	} else if alTruthy(xaAirOptLicmBlksHcaseP(blocks, 0, nb)) {
 		return fn
 	} else {
 		return xaAirOptLicmRun(fn, blocks, blkidx, xaAirFnValtbl(fn))

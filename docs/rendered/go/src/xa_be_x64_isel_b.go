@@ -3083,7 +3083,7 @@ func xaBeX64WideAbiBlks(blks any, b any, nb any, valtbl any) any {
 		insts := xaAirBlkInsts(blk)
 		hit := xaBeX64WideAbiInsts(insts, 0, xaAirVNinsts(insts), valtbl)
 		tm := xaAirBlkTerm(blk)
-		top := func() any { if pairp(tm) { return alStr(xaAirTermOp(tm)) }; return "" }()
+		top := func() any { if (!(tm == nil)) { return alStr(xaAirTermOp(tm)) }; return "" }()
 		if (!(hit == nil)) {
 			return hit
 		} else if ((alEqual(top, "ret") || alTruthy(xaAirVTailcallOpP(top))) &&

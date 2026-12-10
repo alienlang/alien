@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 234 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1019,8 +1019,9 @@ def xa_air_opt_bw_after(wl, h: int, cx, rset, seen, zset, n: int):
     else:
         return xa_air_opt_bw_after(xa_append_fast(xa_air_opt_bw_succs(head(wl), cx), tail(wl)), h, cx, rset, map_put(seen, head(wl), True), zset, al_wrap((n - 1)))
 
-# Map of every SSA name the blocks `bs` define (parameters and instruction results) to t.
-def xa_air_opt_bw_defs(bs, cx, acc):
+# Map of every SSA name the blocks `bs` define (parameters and instruction results) to t, built in-place via `!map`.
+# !unique: acc: !map, -> !map
+def xa_air_opt_bw_defs(bs, cx, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (bs is None):
         return acc
     else:
@@ -1028,14 +1029,16 @@ def xa_air_opt_bw_defs(bs, cx, acc):
         return xa_air_opt_bw_defs(tail(bs), cx, xa_air_opt_bw_def_insts(xa_air_blk_insts(blk), 0, xa_air_opt_bw_put_names(xa_air_blk_params(blk), acc)))
 
 # `acc` with the names of the `(name type ...)` entries `ds` mapped to t.
-def xa_air_opt_bw_put_names(ds, acc):
+# !unique: acc: !map, -> !map
+def xa_air_opt_bw_put_names(ds, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (ds is None):
         return acc
     else:
         return xa_air_opt_bw_put_names(tail(ds), map_put(acc, head(head(ds)), True))
 
 # `acc` with the destinations of instructions `insts` from `i` mapped to t.
-def xa_air_opt_bw_def_insts(insts: list[Any], i: int, acc):
+# !unique: acc: !map, -> !map
+def xa_air_opt_bw_def_insts(insts: list[Any], i: int, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (i >= al_len(insts)):
         return acc
     else:
@@ -1316,10 +1319,12 @@ def xa_air_opt_bw_other_groups(gs, k, acc):
 # vector registers are crowded (xa-air-opt-bw-f64-crowded-p).
 def xa_air_opt_bw_plan_region(h: int, hs, inc, m: int, mems, ilim: int, cx):
     w = xa_air_opt_bw_walk([xa_air_opt_bw_rid(nth(2, hs), cx)], h, m, cx, {}, {}, 0)
-    dm = (None if (w is None) else xa_air_opt_bw_defs(map_keys(head(w)), cx, {}))
-    ab = (None if (w is None) else xa_air_opt_bw_absorb(map_keys(tail(w)), cx, head(w), dm, None))
+    wk = (None if (w is None) else map_keys(head(w)))
+    w_ok = (al_bool((not (w is None))) and al_bool((xa_air_opt_bw_ninsts(wk, cx, 0) <= ilim)))
+    dm = (xa_air_opt_bw_defs(wk, cx, {}) if al_truthy(w_ok) else None)
+    ab = (xa_air_opt_bw_absorb(map_keys(tail(w)), cx, head(w), dm, None) if al_truthy(w_ok) else None)
     rset = (None if (ab is None) else head(ab))
-    rl = (None if (ab is None) else map_keys(rset))
+    rl = (None if (ab is None) else (wk if (tail(ab) is None) else map_keys(rset)))
     ok = (
         (
             (
@@ -1332,7 +1337,7 @@ def xa_air_opt_bw_plan_region(h: int, hs, inc, m: int, mems, ilim: int, cx):
                     if al_truthy(xa_air_opt_bw_mems_in_p(mems, rset, h))
                     else None
                 )
-                if (xa_air_opt_bw_ninsts(rl, cx, 0) <= ilim)
+                if ((tail(ab) is None) or (xa_air_opt_bw_ninsts(rl, cx, 0) <= ilim))
                 else None
             )
             if al_truthy(xa_air_opt_bw_preds_in_p(cx[3].get(m), rset))
@@ -1346,7 +1351,7 @@ def xa_air_opt_bw_plan_region(h: int, hs, inc, m: int, mems, ilim: int, cx):
         if al_truthy(ok)
         else None
     )
-    dr = (None if (af is None) else xa_air_opt_bw_defs(rl, cx, {}))
+    dr = (None if (af is None) else (dm if (tail(ab) is None) else xa_air_opt_bw_defs(rl, cx, {})))
     lo = (
         None
         if (af is None)
@@ -4279,6 +4284,52 @@ def xa_air_opt_lh_rw_blks(bids, bm, km):
         nv = xa_air_opt_lh_rw_insts(iv, 0, al_len(iv), km, None, None)
         return xa_air_opt_lh_rw_blks(tail(bids), (bm if (nv is None) else map_put(bm, b, nv)), km)
 
+# Zero-alloc pre-check: true when `insts` contains an `l.mul`/`l.mulh`/`l.umulh` with a non-imm32 `imm-i` operand.
+# local
+def xa_air_opt_lh_insts_cand_p(insts: list[Any], i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        if (al_truthy(xa_air_opt_lh_op_ok_p(op)) and
+            al_truthy((
+                lambda args:
+                    (
+                        (
+                            (
+                                (
+                                    lambda c:
+                                        (numberp(c) and (al_bool((not f64p(c))) and al_bool((not al_truthy(xa_air_opt_kb_imm32_p(c))))))
+                                )(xa_air_v_op_arg1(nth(1, args)))
+                                if al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i"))
+                                else None
+                            )
+                            if pairp(tail(args))
+                            else None
+                        )
+                        if pairp(args)
+                        else None
+                    )
+            )(xa_air_inst_args(ins)))):
+            return True
+        else:
+            return xa_air_opt_lh_insts_cand_p(insts, al_wrap((i + 1)), n)
+
+# Zero-alloc pre-check across blocks `b..nb-1` before running RPO/dominator analysis for imm64 loop hoisting.
+# local
+def xa_air_opt_lh_has_cand_p(blocks: list[Any], b: int, nb: int) -> bool:
+    if (b >= nb):
+        return None
+    elif al_truthy((
+        lambda is_:
+            xa_air_opt_lh_insts_cand_p(is_, 0, al_len(is_))
+    )(xa_air_blk_insts(al_vec_ref(blocks, b)))):
+        return True
+    else:
+        return xa_air_opt_lh_has_cand_p(blocks, al_wrap((b + 1)), nb)
+
 # Hoist up to 2 non-imm32 constants from call-free natural loops into loop preheaders.
 def xa_air_opt_l_hoist_imm64_fn(fn):
     blocks = xa_air_fn_blocks(fn)
@@ -4286,6 +4337,7 @@ def xa_air_opt_l_hoist_imm64_fn(fn):
     blkidx = xa_air_fn_blkidx(fn)
     if ((nb <= 1) or
         (blkidx is None) or
+        (not al_truthy(xa_air_opt_lh_has_cand_p(blocks, 0, nb))) or
         (not al_truthy(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))) or
         al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb)) or
         al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks))):

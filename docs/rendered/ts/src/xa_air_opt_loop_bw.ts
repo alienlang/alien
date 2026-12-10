@@ -1,6 +1,8 @@
-// [Alien pure view (ts) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 234 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -1200,8 +1202,9 @@ export function xaAirOptBwAfter(wl: unknown, h: bigint, cx: unknown, rset: unkno
   }
 }
 
-/** Map of every SSA name the blocks `bs` define (parameters and instruction results) to t. */
-export function xaAirOptBwDefs(bs: unknown, cx: unknown, acc: unknown): unknown {
+/** Map of every SSA name the blocks `bs` define (parameters and instruction results) to t, built in-place via `!map`. */
+/** @unique acc: !map, -> !map */
+export function xaAirOptBwDefs(bs: unknown, cx: unknown, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
   if ((bs === null)) {
     return acc;
   } else {
@@ -1211,7 +1214,8 @@ export function xaAirOptBwDefs(bs: unknown, cx: unknown, acc: unknown): unknown 
 }
 
 /** `acc` with the names of the `(name type ...)` entries `ds` mapped to t. */
-export function xaAirOptBwPutNames(ds: unknown, acc: unknown): unknown {
+/** @unique acc: !map, -> !map */
+export function xaAirOptBwPutNames(ds: unknown, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
   if ((ds === null)) {
     return acc;
   } else {
@@ -1220,7 +1224,8 @@ export function xaAirOptBwPutNames(ds: unknown, acc: unknown): unknown {
 }
 
 /** `acc` with the destinations of instructions `insts` from `i` mapped to t. */
-export function xaAirOptBwDefInsts(insts: readonly unknown[], i: bigint, acc: unknown): unknown {
+/** @unique acc: !map, -> !map */
+export function xaAirOptBwDefInsts(insts: readonly unknown[], i: bigint, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
   if ((i >= al_len(insts))) {
     return acc;
   } else {
@@ -1554,16 +1559,18 @@ export function xaAirOptBwOtherGroups(gs: unknown, k: unknown, acc: unknown): un
  */
 export function xaAirOptBwPlanRegion(h: bigint, hs: unknown, inc: unknown, m: bigint, mems: unknown, ilim: bigint, cx: unknown): unknown {
   const w = xaAirOptBwWalk([xaAirOptBwRid(nth(2n, hs), cx)], h, m, cx, new Map(), new Map(), 0n);
-  const dm = ((w === null) ? null : xaAirOptBwDefs(mapKeys(head(w)), cx, new Map()));
-  const ab = ((w === null) ? null : xaAirOptBwAbsorb(mapKeys(tail(w)), cx, head(w), dm, null));
+  const wk = ((w === null) ? null : mapKeys(head(w)));
+  const wOk = (al_bool((!(w === null))) && al_bool((xaAirOptBwNinsts(wk, cx, 0n) <= ilim)));
+  const dm = (al_truthy(wOk) ? xaAirOptBwDefs(wk, cx, new Map()) : null);
+  const ab = (al_truthy(wOk) ? xaAirOptBwAbsorb(mapKeys(tail(w)), cx, head(w), dm, null) : null);
   const rset = ((ab === null) ? null : head(ab));
-  const rl = ((ab === null) ? null : mapKeys(rset));
+  const rl = ((ab === null) ? null : ((tail(ab) === null) ? wk : mapKeys(rset)));
   const ok = (
     (!(ab === null))
       ? (
         al_truthy(xaAirOptBwPredsInP(((al_vec_ref(cx, 3n)).get(m) ?? null), rset))
           ? (
-            (xaAirOptBwNinsts(rl, cx, 0n) <= ilim)
+            ((tail(ab) === null) || (xaAirOptBwNinsts(rl, cx, 0n) <= ilim))
               ? (
                 al_truthy(xaAirOptBwMemsInP(mems, rset, h))
                   ? (
@@ -1584,7 +1591,7 @@ export function xaAirOptBwPlanRegion(h: bigint, hs: unknown, inc: unknown, m: bi
       ? xaAirOptBwAfter(xaAirOptBwSuccs(m, cx), h, cx, rset, mapPut(new Map(), m, true), new Map(), al_len(al_vec_ref(cx, 0n)))
       : null
   );
-  const dr = ((af === null) ? null : xaAirOptBwDefs(rl, cx, new Map()));
+  const dr = ((af === null) ? null : ((tail(ab) === null) ? dm : xaAirOptBwDefs(rl, cx, new Map())));
   const lo = (
     (af === null)
       ? null
@@ -4804,6 +4811,57 @@ function xaAirOptLhRwBlks(bids: unknown, bm: unknown, km: unknown): unknown {
   }
 }
 
+/** Zero-alloc pre-check: true when `insts` contains an `l.mul`/`l.mulh`/`l.umulh` with a non-imm32 `imm-i` operand. */
+// local
+function xaAirOptLhInstsCandP(insts: readonly unknown[], i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op0 = xaAirInstOp(ins);
+    const op = (stringp(op0) ? op0 : al_str(op0));
+    if ((al_truthy(xaAirOptLhOpOkP(op)) &&
+      al_truthy((() => {
+        const args = xaAirInstArgs(ins);
+        return (
+          pairp(args)
+            ? (
+              pairp(tail(args))
+                ? (
+                  al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i"))
+                    ? (() => {
+                      const c = xaAirVOpArg1(nth(1n, args));
+                      return (numberp(c) && (al_bool((!f64p(c))) && al_bool((!al_truthy(xaAirOptKbImm32P(c))))));
+                    })()
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      })()))) {
+      return true;
+    } else {
+      return xaAirOptLhInstsCandP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Zero-alloc pre-check across blocks `b..nb-1` before running RPO/dominator analysis for imm64 loop hoisting. */
+// local
+function xaAirOptLhHasCandP(blocks: readonly unknown[], b: bigint, nb: bigint): boolean {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy((() => {
+    const is = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirOptLhInstsCandP(is, 0n, al_len(is));
+  })())) {
+    return true;
+  } else {
+    return xaAirOptLhHasCandP(blocks, al_wrap((b + 1n)), nb);
+  }
+}
+
 /** Hoist up to 2 non-imm32 constants from call-free natural loops into loop preheaders. */
 export function xaAirOptLHoistImm64Fn(fn: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
@@ -4811,6 +4869,7 @@ export function xaAirOptLHoistImm64Fn(fn: unknown): unknown {
   const blkidx = xaAirFnBlkidx(fn);
   if (((nb <= 1n) ||
     (blkidx === null) ||
+    (!(al_truthy(xaAirOptLhHasCandP(blocks, 0n, nb)))) ||
     (!(al_truthy(xaAirOptLicmHasRetreatP(blocks, 0n, nb, blkidx)))) ||
     al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb)) ||
     al_truthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0n, nb, null), blocks)))) {

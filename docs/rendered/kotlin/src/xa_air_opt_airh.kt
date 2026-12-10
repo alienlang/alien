@@ -883,18 +883,12 @@ private fun xaAirOptHFactsInsts(insts: List<Any?>, i: Long, n: Long, fm: Any?, c
         val orig = insts[i.toInt()]
         val ins0 = if (subst.size == 0L) orig else xaAirOptSubstInst(orig, subst)
         val subChg = !(ins0 == orig)
-        val ia = if (pairp(ins0)) ins0.second else null
-        val dsts = if (pairp(ia)) ia.first else null
-        val ib = if (pairp(ia)) ia.second else null
-        val op = if (pairp(ib)) ib.first else null
-        val ic = if (pairp(ib)) ib.second else null
-        val args = if (pairp(ic)) ic.first else null
-        val id = if (pairp(ic)) ic.second else null
-        val facts0 = if (pairp(id)) id.first else null
-        val ie = if (pairp(id)) id.second else null
-        val isrc = if (pairp(ie)) ie.first else null
-        val ig = if (pairp(ie)) ie.second else null
-        val attrs = if (pairp(ig)) ig.first else null
+        val dsts = xaAirInstDsts(ins0)
+        val op = xaAirInstOp(ins0)
+        val args = xaAirInstArgs(ins0)
+        val facts0 = xaAirInstFacts(ins0)
+        val isrc = xaAirInstSrc(ins0)
+        val attrs = xaAirInstAttrs(ins0)
         val opstr = if (stringp(op)) op else op.toString()
         val d0 = if (pairp(dsts)) xaAirVDstName(dsts.first) else null
         val isCe = (hasCe == null && opstr == "h.catch.enter")
@@ -1704,23 +1698,18 @@ fun xaAirOptHDecidedSucc(term: Any?, condM: Any?): Any? {
 // only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
 // reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
 // A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
-private fun xaAirOptHFactsRpoLoop(rpo: Any?, blocks: List<Any?>, predsM: Any?, inEdgesM: Any?, rpoNum: Any?, idom: Any?, lhPfacts: Any?, exitM: Any?, condM: Any?, carcdrM: Any?, subst: Any?, blksM: Any?, liveM: Any?): Any? {
+// !unique: blksM: !map
+private fun xaAirOptHFactsRpoLoop(rpo: Any?, blocks: List<Any?>, predsM: Any?, inEdgesM: Any?, rpoNum: Any?, idom: Any?, lhPfacts: Any?, exitM: Any?, condM: Any?, carcdrM: Any?, subst: Any?, blksM: Map<Any?, Any?>, liveM: Any?): Any? {
     if (rpo == null) {
         return listOf(subst, blksM)
     } else {
         val b = rpo.first
         val blk = blocks[b.toInt()]
-        val ba = if (pairp(blk)) blk.second else null
-        val bb = if (pairp(ba)) ba.second else null
-        val bname = if (pairp(bb)) bb.first else null
-        val bc = if (pairp(bb)) bb.second else null
-        val bparams0 = if (pairp(bc)) bc.first else null
-        val bd = if (pairp(bc)) bc.second else null
-        val insts = if (pairp(bd)) bd.first else null
-        val be = if (pairp(bd)) bd.second else null
-        val term0 = if (pairp(be)) be.first else null
-        val bf = if (pairp(be)) be.second else null
-        val battrs = if (pairp(bf)) bf.first else null
+        val bname = xaAirBlkName(blk)
+        val bparams0 = xaAirBlkParams(blk)
+        val insts = xaAirBlkInsts(blk)
+        val term0 = xaAirBlkTerm(blk)
+        val battrs = xaAirBlkAttrs(blk)
         val lpm = if (lhPfacts == null) null else lhPfacts[b]
         val ap = if (lpm == null || bparams0 == null) Pair(bparams0, null) else xaAirOptHAttachParamFacts(bparams0, lpm, null, null)
         val bparams = ap.first
@@ -1837,7 +1826,6 @@ private fun xaAirOptHFactsRpoLoop(rpo: Any?, blocks: List<Any?>, predsM: Any?, i
         val ncarcdr = ir10.second.first
         val nterm = xaAirOptSubstTerm(term0, nsubst)
         val bchg = (pchg != null || ichg != null || !(nterm == term0))
-        val nblksM = if (bchg != null) (blksM + (b to xaAirMkBlk(b, bname, bparams, ninsts, nterm, battrs))) else blksM
         val nlive = run {
             if (deadP != null) {
                 (liveM + (b to "none"))
@@ -1868,7 +1856,7 @@ private fun xaAirOptHFactsRpoLoop(rpo: Any?, blocks: List<Any?>, predsM: Any?, i
             ncond,
             ncarcdr,
             nsubst,
-            nblksM,
+            if (bchg != null) (blksM + (b to xaAirMkBlk(b, bname, bparams, ninsts, nterm, battrs))) else blksM,
             nlive
         )
     }
@@ -1890,8 +1878,9 @@ fun xaAirOptHMergeBlks(blocks: Any?, b: Any?, nb: Any?, blksM: Any?, acc: Any?):
     }
 }
 
-// Builds succs, preds, and in-edges for AIR-H facts, skipping instruction scans when no handler block exists.
-fun xaAirOptHCfgLoop(blocks: Any?, b: Any?, nb: Any?, blkidx: Any?, hasHnd: Any?, succsM: Any?, predsM: Any?, inEdgesM: Any?): Any? {
+// Builds succs, preds, and in-edges for AIR-H facts using in-place `!map`s, skipping instruction scans without handlers.
+// !unique: succsM: !map, predsM: !map, inEdgesM: !map
+fun xaAirOptHCfgLoop(blocks: Any?, b: Any?, nb: Any?, blkidx: Any?, hasHnd: Any?, succsM: Map<Any?, Any?>, predsM: Map<Any?, Any?>, inEdgesM: Map<Any?, Any?>): Any? {
     if (b >= nb) {
         return listOf(succsM, predsM, inEdgesM)
     } else {
@@ -1915,8 +1904,8 @@ fun xaAirOptHCfgLoop(blocks: Any?, b: Any?, nb: Any?, blkidx: Any?, hasHnd: Any?
             blkidx,
             hasHnd,
             (succsM + (b to succs)),
-            xaAirVAddPreds(b, succs, predsM),
-            xaAirVAddInEdges(b, alledges, inEdgesM)
+            xaAirOptAddPredsU(b, succs, predsM),
+            xaAirOptAddInEdgesU(b, alledges, inEdgesM)
         )
     }
 }
@@ -1998,7 +1987,7 @@ private fun xaAirOptHFactsMulti(blocks: Any?, blkidx: Any?, nb: Long): Any? {
     val predsM = nth(1L, hcfg)
     val inEdgesM = nth(2L, hcfg)
     val hasLoop = xaAirOptHAnyBackedgeP(rpo, predsM, rpoNum)
-    val idom = if (hasLoop != null) xaAirVComputeIdomLoop(rpo, predsM, (emptyMap() + (0L to 0L)), xaAirOptRnMap(rpo, rpoNum)) else emptyMap()
+    val idom = if (hasLoop != null) if (i64Vecp(rpoNum)) xaAirOptIdomDense(rpo, predsM, nb, rpoNum) else xaAirVComputeIdomLoop(rpo, predsM, (emptyMap() + (0L to 0L)), xaAirOptRnMap(rpo, rpoNum)) else emptyMap()
     val lhs = if (hasLoop != null) xaAirOptHFindLhBparams(rpo, blocks, predsM, inEdgesM, rpoNum, null) else null
     val lhPfacts = if (lhs == null) null else xaAirOptHLhFixpoint(lhs, rpo, blocks, predsM, inEdgesM, rpoNum, idom, emptyMap(), 3L)
     val allVis = xaAirOptRnCount(rpoNum) == nb
@@ -2250,18 +2239,12 @@ fun xaAirOptHCfoldInsts(insts: Any?, i: Any?, n: Any?, cvalM: Any?, cb1M: Any?, 
         return listOf(if (chg != null) xaAirListToVec(reverse(acc)) else insts, cvalM, cb1M, chg)
     } else {
         val ins = insts[i.toInt()]
-        val ia = if (pairp(ins)) ins.second else null
-        val dsts = if (pairp(ia)) ia.first else null
-        val ib = if (pairp(ia)) ia.second else null
-        val op = if (pairp(ib)) ib.first else null
-        val ic = if (pairp(ib)) ib.second else null
-        val args = if (pairp(ic)) ic.first else null
-        val id = if (pairp(ic)) ic.second else null
-        val facts = if (pairp(id)) id.first else null
-        val ie = if (pairp(id)) id.second else null
-        val src = if (pairp(ie)) ie.first else null
-        val ig = if (pairp(ie)) ie.second else null
-        val attrs = if (pairp(ig)) ig.first else null
+        val dsts = xaAirInstDsts(ins)
+        val op = xaAirInstOp(ins)
+        val args = xaAirInstArgs(ins)
+        val facts = xaAirInstFacts(ins)
+        val src = xaAirInstSrc(ins)
+        val attrs = xaAirInstAttrs(ins)
         val opstr = if (stringp(op)) op else op.toString()
         val d0 = if (pairp(dsts)) xaAirVDstName(dsts.first) else null
         when {
@@ -3815,7 +3798,8 @@ fun xaAirOptHFnSlotFixVisitBlks(blocks: Any?, b: Any?, nb: Any?, valtbl: Any?, f
 }
 
 // Seeds GFP with all-true booleans for every local fn with at least one return.
-fun xaAirOptHFnSlotFixInit(funcs: Any?, acc: Any?): Any? {
+// !unique: acc: !map, -> !map
+fun xaAirOptHFnSlotFixInit(funcs: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     if (funcs == null) {
         return acc
     } else {
@@ -3829,7 +3813,8 @@ fun xaAirOptHFnSlotFixInit(funcs: Any?, acc: Any?): Any? {
 }
 
 // One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
-fun xaAirOptHFnSlotFixIter(funcs: Any?, acc: Any?, chg: Any?, prevMap: Any?): Any? {
+// !unique: acc: !map
+fun xaAirOptHFnSlotFixIter(funcs: Any?, acc: Map<Any?, Any?>, chg: Any?, prevMap: Any?): Any? {
     if (funcs == null) {
         return Pair(acc, chg)
     } else {
@@ -4584,7 +4569,7 @@ fun xaAirOptHInlineLocalFns(funcs: Any?, dataKinds: Any?): Any? {
     } else {
         val devirtFns = xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, null, null)
         val candMap2 = if (devirtFns == funcs) candMap else xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap)
-        val fixM1 = xaAirOptHFnSlotFixBuild(devirtFns)
+        val fixM1 = if (xaAirOptHMvCandsP(mapKeys(candMap2), candMap2) != null) xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, null)) else emptyMap()
         val pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, null, null)
         if (pass1 == devirtFns) {
             return pass1
@@ -4592,7 +4577,7 @@ fun xaAirOptHInlineLocalFns(funcs: Any?, dataKinds: Any?): Any? {
             val candP1 = xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2)
             val devirt2 = if (candP1.size == 0L) pass1 else xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, null, null)
             val candMap3 = if (devirt2 == pass1) candP1 else xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1)
-            val fixM2 = xaAirOptHFnSlotFixBuild(devirt2)
+            val fixM2 = if (xaAirOptHMvCandsP(mapKeys(candMap3), candMap3) != null) xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirt2, null)) else emptyMap()
             if (candMap3.size == 0L) {
                 return devirt2
             } else {

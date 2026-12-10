@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1325,7 +1325,7 @@ function xaAirOptLicmLoops(hdrs, hm, predsM, rn, rpo, blocks, blkidx, valtbl, gs
 }
 
 /** Initial block -> instructions map. */
-/** @param {bigint} b @param {bigint} nb */
+/** @param {bigint} b @param {bigint} nb @param {ReadonlyMap<unknown, unknown>} bm @unique bm: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirOptLicmBmInit(blocks, b, nb, bm) {
   if ((b >= nb)) {
     return bm;
@@ -1450,6 +1450,38 @@ function xaAirOptLicmRun(fn, blocks, blkidx, valtbl) {
   }
 }
 
+/** Zero-alloc scan for `h.case` in one block's instruction vector. */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @returns {boolean} */
+function xaAirOptLicmInstsHcaseP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const op = xaAirInstOp(al_vec_ref(insts, i));
+    if ((al_equal(op, "h.case") || al_eq(op, sym("h.case")))) {
+      return true;
+    } else {
+      return xaAirOptLicmInstsHcaseP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Zero-alloc scan for `h.case` across blocks `b..nb-1` (avoids allocating `iota` list in `xa-air-opt-licm-fn`). */
+// local
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @returns {boolean} */
+function xaAirOptLicmBlksHcaseP(blocks, b, nb) {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy((() => {
+    const is = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirOptLicmInstsHcaseP(is, 0n, al_len(is));
+  })())) {
+    return true;
+  } else {
+    return xaAirOptLicmBlksHcaseP(blocks, al_wrap((b + 1n)), nb);
+  }
+}
+
 /**
  * Public AIR-L LICM entry point: hoists loop-invariant, speculation-safe instructions into loop preheaders.
  * Returns the input function unchanged when nothing moves; skips handler and `h.case` functions entirely.
@@ -1466,7 +1498,7 @@ function xaAirOptLicmFn(fn) {
     return fn;
   } else if (al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb))) {
     return fn;
-  } else if (al_truthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0n, nb, null), blocks))) {
+  } else if (al_truthy(xaAirOptLicmBlksHcaseP(blocks, 0n, nb))) {
     return fn;
   } else {
     return xaAirOptLicmRun(fn, blocks, blkidx, xaAirFnValtbl(fn));

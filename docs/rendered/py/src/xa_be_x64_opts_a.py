@@ -2396,46 +2396,47 @@ def xa_be_x64_ddb_root_lbls_p(lbls, root_m):
     else:
         return xa_be_x64_ddb_root_lbls_p(tail(lbls), root_m)
 
-# Seed BFS worklist and reachable set with entry block 0 plus all non-local/data-ref/address-taken root blocks.
-def xa_be_x64_ddb_seed(blks, i, nb, root_m, work, reach):
+# Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
+# then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
+# !unique: reach: !map
+def xa_be_x64_ddb_seed(blks, i, nb, root_m, l2b, work, reach: dict[Any, Any]):
     if (i >= nb):
-        return cons(work, reach)
+        return xa_be_x64_ddb_bfs(blks, nb, l2b, work, reach)
     else:
         b = al_vec_ref(blks, i)
         if (al_num_eq(i, 0) or al_truthy(xa_be_x64_ddb_root_lbls_p(al_at(b, 1), root_m))):
-            return xa_be_x64_ddb_seed(blks, al_wrap((i + 1)), nb, root_m, cons(i, work), map_put(reach, i, True))
+            return xa_be_x64_ddb_seed(blks, al_wrap((i + 1)), nb, root_m, l2b, cons(i, work), map_put(reach, i, True))
         else:
-            return xa_be_x64_ddb_seed(blks, al_wrap((i + 1)), nb, root_m, work, reach)
+            return xa_be_x64_ddb_seed(blks, al_wrap((i + 1)), nb, root_m, l2b, work, reach)
 
-# Push all unseen local branch/jump targets from block instruction list `rev-ins` onto BFS `work` and `reach`.
-def xa_be_x64_ddb_push_tgts(rev_ins, l2b, work, reach):
+# Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids.
+# !unique: reach: !map
+def xa_be_x64_ddb_bfs(blks, nb, l2b, work, reach: dict[Any, Any]):
+    if (work is None):
+        return reach
+    else:
+        bid = head(work)
+        b = al_vec_ref(blks, bid)
+        return xa_be_x64_ddb_bfs_ins(al_at(b, 2), al_at(b, 3), al_wrap((bid + 1)), blks, nb, l2b, tail(work), reach)
+
+# Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and `!map` `reach`.
+# local
+# !unique: reach: !map
+def xa_be_x64_ddb_bfs_ins(rev_ins, ft_p, ft_id, blks, nb, l2b, work, reach: dict[Any, Any]):
     if (rev_ins is None):
-        return cons(work, reach)
+        if (al_truthy(ft_p) and (ft_id < nb) and (not (ft_id in reach))):
+            return xa_be_x64_ddb_bfs(blks, nb, l2b, cons(ft_id, work), map_put(reach, ft_id, True))
+        else:
+            return xa_be_x64_ddb_bfs(blks, nb, l2b, work, reach)
     else:
         ins = head(rev_ins)
         op = head(ins)
         tgt = (nth(2, ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else (nth(1, ins) if (al_num_eq(op, 7) or al_num_eq(op, 8)) else None))
         tbid = (None if (tgt is None) else l2b.get(tgt))
         if ((not (tbid is None)) and (not (tbid in reach))):
-            return xa_be_x64_ddb_push_tgts(tail(rev_ins), l2b, cons(tbid, work), map_put(reach, tbid, True))
+            return xa_be_x64_ddb_bfs_ins(tail(rev_ins), ft_p, ft_id, blks, nb, l2b, cons(tbid, work), map_put(reach, tbid, True))
         else:
-            return xa_be_x64_ddb_push_tgts(tail(rev_ins), l2b, work, reach)
-
-# Iterative BFS over local CFG edges computing the exact map of reachable block ids.
-def xa_be_x64_ddb_bfs(blks, nb, l2b, work, reach):
-    if (work is None):
-        return reach
-    else:
-        bid = head(work)
-        b = al_vec_ref(blks, bid)
-        r1 = xa_be_x64_ddb_push_tgts(al_at(b, 2), l2b, tail(work), reach)
-        w1 = head(r1)
-        rc1 = tail(r1)
-        ft_id = al_wrap((bid + 1))
-        if (al_truthy(al_at(b, 3)) and (ft_id < nb) and (not (ft_id in rc1))):
-            return xa_be_x64_ddb_bfs(blks, nb, l2b, cons(ft_id, w1), map_put(rc1, ft_id, True))
-        else:
-            return xa_be_x64_ddb_bfs(blks, nb, l2b, w1, rc1)
+            return xa_be_x64_ddb_bfs_ins(tail(rev_ins), ft_p, ft_id, blks, nb, l2b, work, reach)
 
 # Emit reachable blocks back into a flat x86-64 IR list, keeping any bare `(51)` alignment directive
 # that `lv-split` separated immediately before a reachable block header.
@@ -2544,8 +2545,7 @@ def xa_be_x64_drop_dead_blks(ir, ref0):
             else:
                 blks = xa_air_list_to_vec(blks_raw)
                 nb = al_len(blks)
-                sd = xa_be_x64_ddb_seed(blks, 0, nb, nth(1, idx), None, {})
-                reach = xa_be_x64_ddb_bfs(blks, nb, l2b, head(sd), tail(sd))
+                reach = xa_be_x64_ddb_seed(blks, 0, nb, nth(1, idx), l2b, None, {})
                 if al_num_eq(al_len(reach), nb):
                     return ir1
                 else:

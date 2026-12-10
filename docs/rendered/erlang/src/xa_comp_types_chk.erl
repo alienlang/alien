@@ -1668,7 +1668,9 @@ xa_gtyp_infer_one(Fn, Params, Body, Ptypes, Sktmap, Funs, Ft2, St0, Mset, Grtbl,
     end,
     al_cons(Inf, W1).
 
-%% Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names for fast lookup.
+%% Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names via `!map`.
+% !unique: Acc: !map, -> !map
+% -spec xa_gtyp_name_sym_set(any(), any(), map()) -> map().
 xa_gtyp_name_sym_set(Names, Nset, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -1677,15 +1679,20 @@ xa_gtyp_name_sym_set(Names, Nset, Acc) ->
             Low = string:lowercase(al_str(Fn)),
             Canon = maps:get(Low, Nset, nil),
             A1 = al_put(Acc, al_sym(Fn), Canon),
-            A2 = case (Low =:= Fn) of
-                true -> A1;
-                false -> al_put(A1, al_sym(Low), Canon)
-            end,
-            xa_gtyp_name_sym_set(al_cdr(Names), Nset, A2)
+            xa_gtyp_name_sym_set(
+                al_cdr(Names),
+                Nset,
+                case (Low =:= Fn) of
+                    true -> A1;
+                    false -> al_put(A1, al_sym(Low), Canon)
+                end
+            )
     end.
 
 %% Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-%% to skip `string-downcase` on lowercase symbols.
+%% to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
+% !unique: Seen: !map
+% -spec xa_gtyp_body_callees(any(), any(), any(), any(), any(), any(), any(), map(), any(), any()) -> any().
 xa_gtyp_body_callees(X, Stk, Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, Selfr) ->
     HasTail = (is_list(X) andalso X =/= []),
     Hd = case al_truthy(HasTail) of
@@ -1724,20 +1731,44 @@ xa_gtyp_body_callees(X, Stk, Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, Selfr) 
                 false -> R0 = maps:get(Hd, Nsym, nil),
                 case (not (R0 =:= nil orelse R0 =:= [])) of
                     true ->
-                        Add = (not al_truthy(xa_sb_has_p(R0, Seen))),
+                        Add = (not maps:is_key(R0, Seen)),
                         A1 = case al_truthy(Add) of
                             true -> al_cons(R0, Acc);
                             false -> Acc
                         end,
-                        Sn1 = case al_truthy(Add) of
-                            true -> xa_sb_put(R0, true, Seen);
-                            false -> Seen
-                        end,
                         case al_truthy(Tl) of
-                            true -> xa_gtyp_body_callees(Tl, Stk, Nset, Nsym, Self, SelfS, SelfLs, Sn1, A1, Selfr);
+                            true -> xa_gtyp_body_callees(
+                                Tl,
+                                Stk,
+                                Nset,
+                                Nsym,
+                                Self,
+                                SelfS,
+                                SelfLs,
+                                case al_truthy(Add) of
+                                    true -> al_put(Seen, R0, true);
+                                    false -> Seen
+                                end,
+                                A1,
+                                Selfr
+                            );
                             false -> case (Stk =:= nil orelse Stk =:= []) of
                                 true -> al_cons(Selfr, A1);
-                                false -> xa_gtyp_body_callees(al_car(Stk), al_cdr(Stk), Nset, Nsym, Self, SelfS, SelfLs, Sn1, A1, Selfr)
+                                false -> xa_gtyp_body_callees(
+                                    al_car(Stk),
+                                    al_cdr(Stk),
+                                    Nset,
+                                    Nsym,
+                                    Self,
+                                    SelfS,
+                                    SelfLs,
+                                    case al_truthy(Add) of
+                                        true -> al_put(Seen, R0, true);
+                                        false -> Seen
+                                    end,
+                                    A1,
+                                    Selfr
+                                )
                             end
                         end;
                     false ->
@@ -1747,21 +1778,45 @@ xa_gtyp_body_callees(X, Stk, Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, Selfr) 
                             true -> K = string:lowercase(S),
                             IsSelf = (K =:= Self),
                             R = case (not al_truthy(IsSelf)) of true -> maps:get(K, Nset, nil); false -> nil end,
-                            Add_1 = case al_truthy(R) of true -> (not al_truthy(xa_sb_has_p(R, Seen))); false -> nil end,
+                            Add_1 = case al_truthy(R) of true -> (not maps:is_key(R, Seen)); false -> nil end,
                             A1_1 = case al_truthy(Add_1) of
                                 true -> al_cons(R, Acc);
                                 false -> Acc
                             end,
-                            Sn1_1 = case al_truthy(Add_1) of
-                                true -> xa_sb_put(R, true, Seen);
-                                false -> Seen
-                            end,
                             S1 = case Selfr of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> IsSelf end,
                             case al_truthy(Tl) of
-                                true -> xa_gtyp_body_callees(Tl, Stk, Nset, Nsym, Self, SelfS, SelfLs, Sn1_1, A1_1, S1);
+                                true -> xa_gtyp_body_callees(
+                                    Tl,
+                                    Stk,
+                                    Nset,
+                                    Nsym,
+                                    Self,
+                                    SelfS,
+                                    SelfLs,
+                                    case al_truthy(Add_1) of
+                                        true -> al_put(Seen, R, true);
+                                        false -> Seen
+                                    end,
+                                    A1_1,
+                                    S1
+                                );
                                 false -> case (Stk =:= nil orelse Stk =:= []) of
                                     true -> al_cons(S1, A1_1);
-                                    false -> xa_gtyp_body_callees(al_car(Stk), al_cdr(Stk), Nset, Nsym, Self, SelfS, SelfLs, Sn1_1, A1_1, S1)
+                                    false -> xa_gtyp_body_callees(
+                                        al_car(Stk),
+                                        al_cdr(Stk),
+                                        Nset,
+                                        Nsym,
+                                        Self,
+                                        SelfS,
+                                        SelfLs,
+                                        case al_truthy(Add_1) of
+                                            true -> al_put(Seen, R, true);
+                                            false -> Seen
+                                        end,
+                                        A1_1,
+                                        S1
+                                    )
                                 end
                             end;
                             false -> case al_truthy(Tl) of
@@ -1785,6 +1840,8 @@ xa_gtyp_body_callees(X, Stk, Nset, Nsym, Self, SelfS, SelfLs, Seen, Acc, Selfr) 
     end.
 
 %% Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
+% !unique: Acc: !map, -> !map
+% -spec xa_gtyp_name_set(any(), map()) -> map().
 xa_gtyp_name_set(Names, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -1828,6 +1885,8 @@ xa_gtyp_infer_names_idx(Names, Funs, Gidx, Acc) ->
 %% Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
 %% A dependency on a declared function can still order inferred functions through its body; the reverse map is
 %% rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
+% !unique: Deps: !map, Selfs: !map
+% -spec xa_gtyp_call_graph(any(), any(), any(), any(), map(), map()) -> any().
 xa_gtyp_call_graph(Ns, Nset, Nsym, Funs, Deps, Selfs) ->
     case (Ns =:= nil orelse Ns =:= []) of
         true -> al_cons(Deps, Selfs);
@@ -1836,7 +1895,7 @@ xa_gtyp_call_graph(Ns, Nset, Nsym, Funs, Deps, Selfs) ->
             Body = al_nth(3, maps:get(Fn, Funs, nil)),
             Low = string:lowercase(Fn),
             Rel = case al_truthy(Body) of
-                true -> xa_gtyp_body_callees(Body, nil, Nset, Nsym, Low, al_sym(Fn), al_sym(Low), nil, nil, nil);
+                true -> xa_gtyp_body_callees(Body, nil, Nset, Nsym, Low, al_sym(Fn), al_sym(Low), #{}, nil, nil);
                 false -> nil
             end,
             Cs = case (Rel =:= nil orelse Rel =:= []) of
@@ -1853,13 +1912,15 @@ xa_gtyp_call_graph(Ns, Nset, Nsym, Funs, Deps, Selfs) ->
                     false -> Deps
                 end,
                 case (al_truthy(Rel) andalso al_truthy(al_car(Rel))) of
-                    true -> xa_sb_put(Fn, true, Selfs);
+                    true -> al_put(Selfs, Fn, true);
                     false -> Selfs
                 end
             )
     end.
 
 %% Records `fn` as a caller of every callee in `cs` in the reverse call map.
+% !unique: Rdeps: !map, -> !map
+% -spec xa_gtyp_add_callers(any(), any(), map()) -> map().
 xa_gtyp_add_callers(Cs, Fn, Rdeps) ->
     case (Cs =:= nil orelse Cs =:= []) of
         true -> Rdeps;
@@ -1867,12 +1928,14 @@ xa_gtyp_add_callers(Cs, Fn, Rdeps) ->
             xa_gtyp_add_callers(
                 al_cdr(Cs),
                 Fn,
-                xa_sb_put(al_car(Cs), al_cons(Fn, xa_sb_get_val(al_car(Cs), Rdeps)), Rdeps)
+                al_put(Rdeps, al_car(Cs), al_cons(Fn, maps:get(al_car(Cs), Rdeps, nil)))
             )
     end.
 
 %% Rebuilds the reverse call map from the forward `deps` of `xa-gtyp-call-graph`, visiting vertices `ns` in the same
 %% order so every callee's caller list matches an eager build.
+% !unique: Rdeps: !map, -> !map
+% -spec xa_gtyp_rdeps_loop(any(), any(), map()) -> map().
 xa_gtyp_rdeps_loop(Ns, Deps, Rdeps) ->
     case (Ns =:= nil orelse Ns =:= []) of
         true -> Rdeps;
@@ -1885,6 +1948,8 @@ xa_gtyp_rdeps_loop(Ns, Deps, Rdeps) ->
     end.
 
 %% Marks the exact names to retain after touring the full dependency graph.
+% !unique: Acc: !map, -> !map
+% -spec xa_gtyp_name_set_exact(any(), map()) -> map().
 xa_gtyp_name_set_exact(Names, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> Acc;
@@ -1892,6 +1957,8 @@ xa_gtyp_name_set_exact(Names, Acc) ->
     end.
 
 %% Explicit-stack DFS in the original edge order, yielding only vertices with an inference step.
+% !unique: Seen: !map
+% -spec xa_gtyp_topo_loop(any(), any(), any(), map(), any(), any()) -> any().
 xa_gtyp_topo_loop(Todo, Stk, Deps, Seen, Active, Acc) ->
     case (is_list(Stk) andalso Stk =/= []) of
         true -> Fr = al_car(Stk),
@@ -1966,7 +2033,7 @@ xa_gtyp_widen_deps(Work, Rdeps, Grtbl, Seen) ->
 %% Rounds re-infer only stale functions unless `full`. Returns `(grtbl . w)`.
 xa_gtyp_infer_fix(Names, Funs, Ft2, St0, HasGen, Msets, Selfs, Grtbl, Wlim, W, Left, Cgnames, Deps, Chg, Full, Clk, Itm, Ctm) ->
     case (Left =< 0) of
-        true -> al_cons(xa_gtyp_widen_deps(Chg, xa_gtyp_rdeps_loop(Cgnames, Deps, nil), Grtbl, nil), W);
+        true -> al_cons(xa_gtyp_widen_deps(Chg, xa_gtyp_rdeps_loop(Cgnames, Deps, #{}), Grtbl, nil), W);
         false ->
             R = xa_gtyp_infer_round(
                 Names,
@@ -2457,7 +2524,7 @@ xa_gtyp_infer_mod(Names, Eligible, Funs, Ft2, St0, HasGen, Msets, Wlim, F1) ->
     Nset = xa_gtyp_name_set(Names, #{}),
     Nsym = xa_gtyp_name_sym_set(Names, Nset, #{}),
     Nn = al_len(Names),
-    Cg = xa_gtyp_call_graph(Names, Nset, Nsym, Funs, #{}, nil),
+    Cg = xa_gtyp_call_graph(Names, Nset, Nsym, Funs, #{}, #{}),
     Deps = al_car(Cg),
     Selfs = al_cdr(Cg),
     Full = ((not (Wlim =:= nil orelse Wlim =:= [])) orelse (not (al_len(Nset) =:= Nn))),

@@ -2669,24 +2669,51 @@ func xaBeX64DdbRootLblsP(_ lbls: Any?, _ rootM: Any?) -> Any? {
     }
 }
 
-/// Seed BFS worklist and reachable set with entry block 0 plus all non-local/data-ref/address-taken root blocks.
-func xaBeX64DdbSeed(_ blks: Any?, _ i: Any?, _ nb: Any?, _ rootM: Any?, _ work: Any?, _ reach: Any?) -> Any? {
+/// Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
+/// then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
+// !unique: reach: !map
+func xaBeX64DdbSeed(_ blks: Any?, _ i: Any?, _ nb: Any?, _ rootM: Any?, _ l2b: Any?, _ work: Any?, _ reach: [AnyHashable: Any]) -> Any? {
     if i >= nb {
-        return (work, reach)
+        return xaBeX64DdbBfs(blks, nb, l2b, work, reach)
     } else {
         let b = blks[i]
         if (i == 0 || xaBeX64DdbRootLblsP(b[1], rootM) != nil) {
-            return xaBeX64DdbSeed(blks, i + 1, nb, rootM, (i, work), reach.merging([i: true]) { _, new in new })
+            return xaBeX64DdbSeed(
+                blks,
+                i + 1,
+                nb,
+                rootM,
+                l2b,
+                (i, work),
+                reach.merging([i: true]) { _, new in new }
+            )
         } else {
-            return xaBeX64DdbSeed(blks, i + 1, nb, rootM, work, reach)
+            return xaBeX64DdbSeed(blks, i + 1, nb, rootM, l2b, work, reach)
         }
     }
 }
 
-/// Push all unseen local branch/jump targets from block instruction list `rev-ins` onto BFS `work` and `reach`.
-func xaBeX64DdbPushTgts(_ revIns: Any?, _ l2b: Any?, _ work: Any?, _ reach: Any?) -> Any? {
+/// Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids.
+// !unique: reach: !map
+func xaBeX64DdbBfs(_ blks: Any?, _ nb: Any?, _ l2b: Any?, _ work: Any?, _ reach: [AnyHashable: Any]) -> Any? {
+    if work == nil {
+        return reach
+    } else {
+        let bid = work.0
+        let b = blks[bid]
+        return xaBeX64DdbBfsIns(b[2], b[3], bid + 1, blks, nb, l2b, work.1, reach)
+    }
+}
+
+/// Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and `!map` `reach`.
+// !unique: reach: !map
+private func xaBeX64DdbBfsIns(_ revIns: Any?, _ ftP: Any?, _ ftId: Any?, _ blks: Any?, _ nb: Any?, _ l2b: Any?, _ work: Any?, _ reach: [AnyHashable: Any]) -> Any? {
     if revIns == nil {
-        return (work, reach)
+        if (ftP != nil && ftId < nb && !(reach.index(forKey: ftId) != nil)) {
+            return xaBeX64DdbBfs(blks, nb, l2b, (ftId, work), reach.merging([ftId: true]) { _, new in new })
+        } else {
+            return xaBeX64DdbBfs(blks, nb, l2b, work, reach)
+        }
     } else {
         let ins = revIns.0
         let op = ins.0
@@ -2701,28 +2728,18 @@ func xaBeX64DdbPushTgts(_ revIns: Any?, _ l2b: Any?, _ work: Any?, _ reach: Any?
         }())
         let tbid = (tgt == nil ? nil : l2b[tgt])
         if (tbid != nil && !(reach.index(forKey: tbid) != nil)) {
-            return xaBeX64DdbPushTgts(revIns.1, l2b, (tbid, work), reach.merging([tbid: true]) { _, new in new })
+            return xaBeX64DdbBfsIns(
+                revIns.1,
+                ftP,
+                ftId,
+                blks,
+                nb,
+                l2b,
+                (tbid, work),
+                reach.merging([tbid: true]) { _, new in new }
+            )
         } else {
-            return xaBeX64DdbPushTgts(revIns.1, l2b, work, reach)
-        }
-    }
-}
-
-/// Iterative BFS over local CFG edges computing the exact map of reachable block ids.
-func xaBeX64DdbBfs(_ blks: Any?, _ nb: Any?, _ l2b: Any?, _ work: Any?, _ reach: Any?) -> Any? {
-    if work == nil {
-        return reach
-    } else {
-        let bid = work.0
-        let b = blks[bid]
-        let r1 = xaBeX64DdbPushTgts(b[2], l2b, work.1, reach)
-        let w1 = r1.0
-        let rc1 = r1.1
-        let ftId = bid + 1
-        if (b[3] != nil && ftId < nb && !(rc1.index(forKey: ftId) != nil)) {
-            return xaBeX64DdbBfs(blks, nb, l2b, (ftId, w1), rc1.merging([ftId: true]) { _, new in new })
-        } else {
-            return xaBeX64DdbBfs(blks, nb, l2b, w1, rc1)
+            return xaBeX64DdbBfsIns(revIns.1, ftP, ftId, blks, nb, l2b, work, reach)
         }
     }
 }
@@ -2855,8 +2872,7 @@ func xaBeX64DropDeadBlks(_ ir: Any?, _ ref0: Any?) -> Any? {
             } else {
                 let blks = xaAirListToVec(blksRaw)
                 let nb = Int64(blks.count)
-                let sd = xaBeX64DdbSeed(blks, 0, nb, nth(1, idx), nil, [:])
-                let reach = xaBeX64DdbBfs(blks, nb, l2b, sd.0, sd.1)
+                let reach = xaBeX64DdbSeed(blks, 0, nb, nth(1, idx), l2b, nil, [:])
                 if Int64(reach.count) == nb {
                     return ir1
                 } else {

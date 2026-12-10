@@ -775,7 +775,7 @@
       (xa-air-opt-licm-one (car hdrs) hm preds-m rn rpo blocks blkidx valtbl gs))))
 
 ;; Initial block -> instructions map.
-(def xa-air-opt-licm-bm-init (blocks (b i64) (nb i64) bm)
+(def xa-air-opt-licm-bm-init (blocks (b i64) (nb i64) (bm !map)) -> !map
   (if (fx>= b nb)
     bm
     (xa-air-opt-licm-bm-init blocks (fx+ b 1) nb (put bm b (xa-air-blk-insts (vec-ref blocks b))))))
@@ -852,6 +852,20 @@
             (xa-air-opt-rebuild-fn fn
               (if (fx= (map-len merged) 0) bv (xa-air-opt-apply-subst-blks bv 0 (vec-len bv) merged nil)))))))))
 
+;; Zero-alloc scan for `h.case` in one block's instruction vector.
+(def- xa-air-opt-licm-insts-hcase-p ((insts vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let ((op (xa-air-inst-op (vec-ref insts i))))
+      (if (or (equal op "h.case") (eq op 'h.case)) t (xa-air-opt-licm-insts-hcase-p insts (fx+ i 1) n)))))
+
+;; Zero-alloc scan for `h.case` across blocks `b..nb-1` (avoids allocating `iota` list in `xa-air-opt-licm-fn`).
+(def- xa-air-opt-licm-blks-hcase-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-opt-licm-insts-hcase-p is 0 (vec-len is))) t)
+    (t (xa-air-opt-licm-blks-hcase-p blocks (fx+ b 1) nb))))
+
 ;; Public AIR-L LICM entry point: hoists loop-invariant, speculation-safe instructions into loop preheaders.
 ;; Returns the input function unchanged when nothing moves; skips handler and `h.case` functions entirely.
 (def xa-air-opt-licm-fn (fn)
@@ -863,7 +877,7 @@
       ((null blkidx) fn)
       ((not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx)) fn)
       ((xa-air-opt-has-handler-p blocks 0 nb) fn)
-      ((xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks) fn)
+      ((xa-air-opt-licm-blks-hcase-p blocks 0 nb) fn)
       (t (xa-air-opt-licm-run fn blocks blkidx (xa-air-fn-valtbl fn))))))
 
 ;; Block id list `[i, n)` in descending construction order (reversed back to ascending).
