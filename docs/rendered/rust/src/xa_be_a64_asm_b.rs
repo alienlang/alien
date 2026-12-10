@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 99 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -14,26 +14,35 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Test whether static data label `lbl` names an immutable startup-initialized `.data` constant safe to read speculatively.
 // local
 fn xa_be_a64_peep_const_data_lbl_p(lbl: Val) -> Val {
     if stringp(lbl) {
-        al_or(
-            if (lbl.len() >= 5) {
-                {
-                    let p5 = (&lbl[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                    ((p5 == "xsym_") || ((p5 == "xstr_") || (p5 == "xbig_")))
-                }
+        if (lbl == "rt_val_t") {
+            true
+        } else {
+            if (lbl == "rt_val_empty_str") {
+                true
             } else {
-                None
-            },
-            || (
-                (lbl.len() >= 3) &&
-                ((&lbl[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xq_")
-            )
-        )
+                al_or(
+                    if (lbl.len() >= 5) {
+                        {
+                            let p5 = (&lbl[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                            ((p5 == "xsym_") || ((p5 == "xstr_") || (p5 == "xbig_")))
+                        }
+                    } else {
+                        None
+                    },
+                    || (
+                        (lbl.len() >= 3) &&
+                        ((&lbl[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xq_")
+                    )
+                )
+            }
+        }
     } else {
         None
     }
@@ -63,7 +72,7 @@ fn xa_be_a64_peep_csel_op_dst(ins: Val) -> Val {
             } else {
                 -1
             }
-        } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("and-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("sub-r-lsl") {
+        } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("and-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("mul") || __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") {
             let a = nth(2, ins);
             let b = nth(3, ins);
             if ((a >= 0) && (a < 31) && (!(a == 16)) && (b >= 0) && (b < 31) && (!(b == 16))) {
@@ -167,8 +176,7 @@ fn xa_be_a64_peep_csel_pair(d: Val, ins_t: Val, ins_f: Val, cc: Val, x16_dead: V
 
 /// Fold zero-scratch skip-1 conditional updates and full 4/5-instruction non-faulting diamonds (`bcond`, `cbz`/`cbnz`,
 /// `tbz`/`tbnz`) into branchless `csel`/`csinc`/`csinv`/`cset` sequences while strictly preserving NZCV, `x16` hygiene, and refcounts.
-// local
-fn xa_be_a64_peep_fold_select_ex(br: Val, r1: Val, tgt: Val, ref_m: Val, back_m: Val, flag_m: Val, x16_ok_p: Val) -> Val {
+pub fn xa_be_a64_peep_fold_select_ex(br: Val, r1: Val, tgt: Val, ref_m: Val, back_m: Val, flag_m: Val, x16_ok_p: Val) -> Val {
     let op = head(br);
     if r1.is_none() {
         None
@@ -197,7 +205,33 @@ fn xa_be_a64_peep_fold_select_ex(br: Val, r1: Val, tgt: Val, ref_m: Val, back_m:
             None
         } else {
             let d = xa_be_a64_peep_csel_op_dst(ins_f);
-            if ((d < 0) || (!(xa_be_a64_peep_csel_op_dst(ins_t) == d))) {
+            let tpost = xa_be_a64_peep_skip_lbls(tail_2);
+            let skip_cmpbr = if (d >= 0) {
+                if pairp(tpost) {
+                    if (al_eq(head(ins_f), sym("movz")) ||
+                            al_eq(head(ins_f), sym("adr-ldr-x")) ||
+                            al_eq(head(ins_t), sym("movz")) ||
+                            al_eq(head(ins_t), sym("adr-ldr-x"))) {
+                        {
+                            let ti = head(tpost);
+                            (
+                                (
+                                    al_eq(head(ti), sym("cmp-i")) &&
+                                    ((nth(1, ti) == d) && (pairp(tail(tpost)) && al_eq(head(head(tail(tpost))), sym("bcond"))))
+                                ) ||
+                                ((al_eq(head(ti), sym("cbz")) || al_eq(head(ti), sym("cbnz"))) && (nth(1, ti) == d))
+                            )
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if ((d < 0) || al_truthy(&(skip_cmpbr)) || (!(xa_be_a64_peep_csel_op_dst(ins_t) == d))) {
                 None
             } else {
                 let cond_ok = (if al_eq(op, sym("bcond")) { (if (xa_be_a64_cc_code(nth(1, br)) < 14) { cons(None, nth(1, br)) } else { None }) } else { (if (al_eq(op, sym("cbz")) || al_eq(op, sym("cbnz"))) { {
@@ -636,44 +670,61 @@ pub fn xa_be_a64_peep_range_skip_b(tail_2: Val, l_out: Val) -> Val {
     }
 }
 
-/// Try signed range-check fusion on `(cmp-i r lo)` + `r1` with active `copy-m` substitution on the second compare
-/// (handling direct `b.lt L_out`, un-inverted `b.ge L_mid; b L_out; L_mid:`, closed `[lo, hi]`, and half-open `[lo, hi)`):
-/// 1) `cmp r, lo; b.lt L_out; cmp r, hi; b.le L_in; [b L_out]; L_out:` -> `sub x16, r, lo; cmp x16, hi-lo; b.ls L_in`
-/// 2) `cmp r, lo; b.lt L_out; cmp r, hi; b.gt L_out`                   -> `sub x16, r, lo; cmp x16, hi-lo; b.hi L_out`
-/// 3) `cmp r, lo; b.lt L_out; cmp r, hi; b.lt L_in; [b L_out]; L_out:` -> `sub x16, r, lo; cmp x16, hi-lo; b.cc L_in`
-/// 4) `cmp r, lo; b.lt L_out; cmp r, hi; b.ge L_out`                   -> `sub x16, r, lo; cmp x16, hi-lo; b.cs L_out`
-/// Valid for all 64-bit signed `r` when `0 <= lo <= hi <= 4095` (`lo < hi` for half-open), NZCV flags and `x16` are dead.
+/// Emit folded range-check sequence `(sub-i 16 r lo1)?; cmp-i; bcond u-cc tgt` onto `tail`, omitting `sub-i` when `lo1 == 0`.
 // local
-fn xa_be_a64_peep_fold_range_cm(r: Val, lo: Val, r1: Val, ref_m: Val, flag_m: Val, x16_ok_p: Val, copy_m: Val) -> Val {
-    if ((!al_truthy(&(x16_ok_p))) ||
-        (r < 0) ||
+fn xa_be_a64_peep_emit_range(r: Val, lo1: Val, hi: Val, u_cc: Val, tgt: Val, tail_2: Val) -> Val {
+    if (lo1 == 0) {
+        cons(vec![sym("cmp-i"), r, hi], cons(vec![sym("bcond"), u_cc, tgt], tail_2))
+    } else {
+        cons(
+            vec![sym("sub-i"), 16, r, lo1],
+            cons(vec![sym("cmp-i"), 16, al_wrap((hi - lo1))], cons(vec![sym("bcond"), u_cc, tgt], tail_2))
+        )
+    }
+}
+
+/// Try signed range-check fusion on `(cmp-i r lo)` + `r1` with active `copy-m` substitution on the second compare
+/// (handling `b.lt`/`b.le` and un-inverted `b.ge`/`b.gt`, closed `[lo1, hi]`, and half-open `[lo1, hi)`):
+/// 1) `cmp r, lo; b.lt/le L_out; cmp r, hi; b.le L_in; [b L_out]; L_out:` -> `(sub x16, r, lo1); cmp ..., hi-lo1; b.ls L_in`
+/// 2) `cmp r, lo; b.lt/le L_out; cmp r, hi; b.gt L_out`                   -> `(sub x16, r, lo1); cmp ..., hi-lo1; b.hi L_out`
+/// 3) `cmp r, lo; b.lt/le L_out; cmp r, hi; b.lt L_in; [b L_out]; L_out:` -> `(sub x16, r, lo1); cmp ..., hi-lo1; b.cc L_in`
+/// 4) `cmp r, lo; b.lt/le L_out; cmp r, hi; b.ge L_out`                   -> `(sub x16, r, lo1); cmp ..., hi-lo1; b.cs L_out`
+/// Valid for all 64-bit signed `r` when `0 <= lo1 <= hi <= 4095` (`lo1 < hi` for half-open), NZCV flags (and `x16` if `lo1 > 0`) are dead.
+pub fn xa_be_a64_peep_fold_range_cm(r: Val, lo: Val, r1: Val, ref_m: Val, flag_m: Val, x16_ok_p: Val, copy_m: Val) -> Val {
+    if ((r < 0) ||
         (r > 28) ||
-        (r == 16) ||
         (lo < 0) ||
         (lo > 4095) ||
         (!(pairp(r1) && pairp(tail(r1)) && pairp(tail(tail(r1)))))) {
         None
     } else {
         let b1 = head(r1);
-        let s1 = (if (al_eq(head(b1), sym("bcond")) && ((nth(1, b1) == "lt") || (nth(1, b1) == "l"))) { cons(nth(2, b1), tail(r1)) } else { (if (al_eq(head(b1), sym("bcond")) &&
-            (nth(1, b1) == "ge") &&
+        let s1 = (if (al_eq(head(b1), sym("bcond")) && ((nth(1, b1) == "lt") || (nth(1, b1) == "l"))) { vec![lo, nth(2, b1), tail(r1)] } else { (if (al_eq(head(b1), sym("bcond")) && (nth(1, b1) == "le") && (lo < 4095)) { vec![al_wrap((lo + 1)), nth(2, b1), tail(r1)] } else { (if (al_eq(head(b1), sym("bcond")) &&
+            ((nth(1, b1) == "ge") || (nth(1, b1) == "gt") || (nth(1, b1) == "g")) &&
             al_eq(head(nth(1, r1)), sym("b")) &&
             al_eq(head(nth(2, r1)), sym("lbl")) &&
             (nth(1, nth(2, r1)) == nth(2, b1)) &&
-            (ref_m.get(nth(2, b1)) == 1)) { cons(nth(1, nth(1, r1)), tail(tail(tail(r1)))) } else { None }) });
-        if (s1.is_none() || (!(pairp(tail(s1)) && pairp(tail(tail(s1)))))) {
+            (ref_m.get(nth(2, b1)) == 1) &&
+            ((nth(1, b1) == "ge") || (lo < 4095))) { vec![
+            (if (nth(1, b1) == "ge") { lo } else { al_wrap((lo + 1)) }),
+            nth(1, nth(1, r1)),
+            tail(tail(tail(r1)))
+        ] } else { None }) }) });
+        if (s1.is_none() || (!(pairp(nth(2, s1)) && pairp(tail(nth(2, s1)))))) {
             None
         } else {
-            let l_out = head(s1);
-            let after1 = tail(s1);
+            let lo1 = nth(0, s1);
+            let l_out = nth(1, s1);
+            let after1 = nth(2, s1);
             let c2 = head(after1);
             let b2 = nth(1, after1);
             let tail0 = tail(tail(after1));
-            if (al_eq(head(c2), sym("cmp-i")) &&
+            if (((lo1 == 0) || (al_truthy(&(x16_ok_p)) && (!(r == 16)))) &&
+                al_eq(head(c2), sym("cmp-i")) &&
                 (xa_be_a64_peep_cp_reg(nth(1, c2), copy_m) == r) &&
                 al_truthy(&({
                     let hi = nth(2, c2);
-                    ((hi >= lo) && (hi <= 4095))
+                    ((hi >= lo1) && (hi <= 4095))
                 })) &&
                 al_eq(head(b2), sym("bcond"))) {
                 let hi = nth(2, c2);
@@ -683,43 +734,776 @@ fn xa_be_a64_peep_fold_range_cm(r: Val, lo: Val, r1: Val, ref_m: Val, flag_m: Va
                 if ((cc2 == "le") &&
                     al_truthy(&(xa_be_a64_peep_leading_lbl_p(tail1, l_out))) &&
                     al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail1, l_tgt, flag_m))) &&
-                    al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail1, x16_ok_p, 12)))) {
-                    cons(
-                        vec![sym("sub-i"), 16, r, lo],
-                        cons(vec![sym("cmp-i"), 16, al_wrap((hi - lo))], cons(vec![sym("bcond"), "ls", l_tgt], tail1))
-                    )
+                    ((lo1 == 0) || al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail1, x16_ok_p, 12))))) {
+                    xa_be_a64_peep_emit_range(r, lo1, hi, "ls", l_tgt, tail1)
                 } else if (((cc2 == "gt") || (cc2 == "g")) &&
                     (l_tgt == l_out) &&
                     al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail0, l_out, flag_m))) &&
-                    al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail0, x16_ok_p, 12)))) {
-                    cons(
-                        vec![sym("sub-i"), 16, r, lo],
-                        cons(vec![sym("cmp-i"), 16, al_wrap((hi - lo))], cons(vec![sym("bcond"), "hi", l_out], tail0))
-                    )
-                } else if ((hi > lo) &&
+                    ((lo1 == 0) || al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail0, x16_ok_p, 12))))) {
+                    xa_be_a64_peep_emit_range(r, lo1, hi, "hi", l_out, tail0)
+                } else if ((hi > lo1) &&
                     ((cc2 == "lt") || (cc2 == "l")) &&
                     al_truthy(&(xa_be_a64_peep_leading_lbl_p(tail1, l_out))) &&
                     al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail1, l_tgt, flag_m))) &&
-                    al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail1, x16_ok_p, 12)))) {
-                    cons(
-                        vec![sym("sub-i"), 16, r, lo],
-                        cons(vec![sym("cmp-i"), 16, al_wrap((hi - lo))], cons(vec![sym("bcond"), "cc", l_tgt], tail1))
-                    )
-                } else if ((hi > lo) &&
+                    ((lo1 == 0) || al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail1, x16_ok_p, 12))))) {
+                    xa_be_a64_peep_emit_range(r, lo1, hi, "cc", l_tgt, tail1)
+                } else if ((hi > lo1) &&
                     (cc2 == "ge") &&
                     (l_tgt == l_out) &&
                     al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail0, l_out, flag_m))) &&
-                    al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail0, x16_ok_p, 12)))) {
-                    cons(
-                        vec![sym("sub-i"), 16, r, lo],
-                        cons(vec![sym("cmp-i"), 16, al_wrap((hi - lo))], cons(vec![sym("bcond"), "cs", l_out], tail0))
-                    )
+                    ((lo1 == 0) || al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail0, x16_ok_p, 12))))) {
+                    xa_be_a64_peep_emit_range(r, lo1, hi, "cs", l_out, tail0)
                 } else {
                     None
                 }
             } else {
                 None
             }
+        }
+    }
+}
+
+/// Fuse sign-bit check `tbnz r, #63, L_out` (or un-inverted `tbz r, #63, L_mid; b L_out; L_mid:`) followed by
+/// `cmp r, #hi; b.gt/ge/le/lt` (`0 <= hi < 2^63`) into one unsigned `cmp r, #hi; b.hi/cs/ls/cc` without clobbering `x16`.
+pub fn xa_be_a64_peep_fold_tbnz63_range(ins: Val, r1: Val, ref_m: Val, flag_m: Val, copy_m: Val) -> Val {
+    let op = head(ins);
+    if (!((al_eq(op, sym("tbnz")) || al_eq(op, sym("tbz"))) &&
+        (nth(2, ins) == 63) &&
+        (nth(1, ins) < 31) &&
+        pairp(r1) &&
+        pairp(tail(r1)))) {
+        None
+    } else {
+        let r = nth(1, ins);
+        let s1 = (if al_eq(op, sym("tbnz")) { cons(nth(3, ins), r1) } else { (if (pairp(tail(tail(r1))) &&
+            al_eq(head(head(r1)), sym("b")) &&
+            al_eq(head(nth(1, r1)), sym("lbl")) &&
+            (nth(1, nth(1, r1)) == nth(3, ins)) &&
+            (ref_m.get(nth(3, ins)) == 1)) { cons(nth(1, head(r1)), tail(tail(r1))) } else { None }) });
+        if (s1.is_none() || (!(pairp(tail(s1)) && pairp(tail(tail(s1)))))) {
+            None
+        } else {
+            let l_out = head(s1);
+            let after1 = tail(s1);
+            let c2 = head(after1);
+            let b2 = nth(1, after1);
+            let tail0 = tail(tail(after1));
+            let c2_ok = (
+                (al_eq(head(c2), sym("cmp-i")) || al_eq(head(c2), sym("cmp-i12"))) &&
+                (
+                    (xa_be_a64_peep_cp_reg(nth(1, c2), copy_m) == r) &&
+                    ((nth(2, c2) >= 0) && ((nth(2, c2) <= 4095) && al_eq(head(b2), sym("bcond"))))
+                )
+            );
+            if (!al_truthy(&(c2_ok))) {
+                None
+            } else {
+                let c2_out = vec![head(c2), r, nth(2, c2)];
+                let cc2 = nth(1, b2);
+                let l_tgt = nth(2, b2);
+                let tail1 = xa_be_a64_peep_range_skip_b(tail0, l_out);
+                if (((cc2 == "gt") || (cc2 == "g")) &&
+                    (l_tgt == l_out) &&
+                    al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail0, l_out, flag_m)))) {
+                    cons(c2_out, cons(vec![sym("bcond"), "hi", l_out], tail0))
+                } else if ((cc2 == "ge") &&
+                    (l_tgt == l_out) &&
+                    al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail0, l_out, flag_m)))) {
+                    cons(c2_out, cons(vec![sym("bcond"), "cs", l_out], tail0))
+                } else if ((cc2 == "le") &&
+                    al_truthy(&(xa_be_a64_peep_leading_lbl_p(tail1, l_out))) &&
+                    al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail1, l_tgt, flag_m)))) {
+                    cons(c2_out, cons(vec![sym("bcond"), "ls", l_tgt], tail1))
+                } else if (((cc2 == "lt") || (cc2 == "l")) &&
+                    al_truthy(&(xa_be_a64_peep_leading_lbl_p(tail1, l_out))) &&
+                    al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail1, l_tgt, flag_m)))) {
+                    cons(c2_out, cons(vec![sym("bcond"), "cc", l_tgt], tail1))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Skip leading `(lbl ...)` entries in `xs` to locate the first real instruction of a label block.
+// local
+fn xa_be_a64_peep_skip_lbls(xs: Val) -> Val {
+    if (pairp(xs) && al_eq(head(head(xs)), sym("lbl"))) {
+        xa_be_a64_peep_skip_lbls(tail(xs))
+    } else {
+        xs
+    }
+}
+
+/// Optional fallthrough target immediately after a conditional branch (either a leading local label or an unconditional `b`).
+// local
+fn xa_be_a64_peep_br_fall_tgt(xs: Val) -> Val {
+    if (!pairp(xs)) {
+        None
+    } else if (al_eq(head(head(xs)), sym("lbl")) &&
+        al_truthy(&(xa_be_a64_peep_local_lbl_p(nth(1, head(xs)))))) {
+        nth(1, head(xs))
+    } else if al_eq(head(head(xs)), sym("b")) {
+        nth(1, head(xs))
+    } else {
+        None
+    }
+}
+
+/// Build forward-only `cmpbr-m` mapping non-backedge local labels whose body begins with `cmp-i; bcond` or `cbz`/`cbnz`
+/// to `(kind reg imm cc taken-tgt fall-tgt)` for static jump threading.
+// local
+fn xa_be_a64_peep_build_cmpbr(xs: Val, back_m: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if (al_eq(head(ins), sym("lbl")) &&
+            al_truthy(&(xa_be_a64_peep_local_lbl_p(nth(1, ins)))) &&
+            (!(back_m.contains_key(nth(1, ins))))) {
+            let lbl = nth(1, ins);
+            let body = xa_be_a64_peep_skip_lbls(r1);
+            let i1 = (if pairp(body) { head(body) } else { None });
+            let r2 = (if pairp(body) { tail(body) } else { None });
+            if (pairp(i1) &&
+                al_eq(head(i1), sym("cmp-i")) &&
+                (nth(1, i1) < 31) &&
+                pairp(r2) &&
+                al_eq(head(head(r2)), sym("bcond"))) {
+                let b1 = head(r2);
+                xa_be_a64_peep_build_cmpbr(r1, back_m, map_put(m, lbl, vec![
+                    sym("cmp"),
+                    nth(1, i1),
+                    nth(2, i1),
+                    nth(1, b1),
+                    nth(2, b1),
+                    xa_be_a64_peep_br_fall_tgt(tail(r2))
+                ]))
+            } else if (pairp(i1) &&
+                (al_eq(head(i1), sym("cbz")) || al_eq(head(i1), sym("cbnz"))) &&
+                (nth(1, i1) < 31)) {
+                xa_be_a64_peep_build_cmpbr(r1, back_m, map_put(m, lbl, vec![head(i1), nth(1, i1), 0, "", nth(2, i1), xa_be_a64_peep_br_fall_tgt(r2)]))
+            } else {
+                xa_be_a64_peep_build_cmpbr(r1, back_m, m)
+            }
+        } else {
+            xa_be_a64_peep_build_cmpbr(r1, back_m, m)
+        }
+    }
+}
+
+/// Upgrade a 6-element `cfg` vector to an 8-element vector carrying `cmpbr-m` and `user-fn-p` (`xfn_*` entry) once at `peep-run-r6` entry.
+/// Only `xfn_*` functions run strictly after `_start` and `xa_init_program` finish initializing `rt_val_t`/`rt_val_empty_str`/`xsym_*`/`xbig_*`.
+// local
+fn xa_be_a64_peep_cfg_upgrade(xs: Val, cfg: Val) -> Val {
+    let user_fn_p = if pairp(xs) {
+        if al_eq(head(head(xs)), sym("lbl")) {
+            if stringp(head(tail(head(xs)))) {
+                xa_be_a64_str_pfx_p(head(tail(head(xs))), "xfn_")
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    vec![
+        cfg[0],
+        cfg[1],
+        cfg[2],
+        cfg[3],
+        cfg[4],
+        cfg[5],
+        xa_be_a64_peep_build_cmpbr(xs, cfg[3], HashMap::new()),
+        user_fn_p
+    ]
+}
+
+/// Try statically threading an unconditional `(b tgt)` through a forward `cmp-i; bcond` or `cbz`/`cbnz` label using `kt`.
+// local
+fn xa_be_a64_peep_thread_cmpbr(tgt: Val, kt: Val, cmpbr_m: Val, flag_m: Val) -> Val {
+    if (cmpbr_m.is_none() ||
+        (!cmpbr_m.contains_key(tgt)) ||
+        (head(kt).is_none() && tail(kt).is_none())) {
+        None
+    } else {
+        let ent = cmpbr_m.get(tgt);
+        let kind = nth(0, ent);
+        let r = nth(1, ent);
+        let imm = nth(2, ent);
+        let cc = nth(3, ent);
+        let btgt = nth(4, ent);
+        let fl = nth(5, ent);
+        let cv = (if head(kt).is_none() { None } else { xa_be_a64_peep_al_get(r, head(kt)) });
+        let tv = (if tail(kt).is_none() { None } else { xa_be_a64_peep_al_get(r, tail(kt)) });
+        let stat = (if al_eq(kind, sym("cmp")) { (if numberp(cv) { xa_be_a64_peep_eval_cmp_cc(cc, cv, imm) } else { (if (al_eq(cv, sym("nz")) && (imm == 0) && ((cc == "eq") || (cc == "e"))) { sym("f") } else { (if (al_eq(cv, sym("nz")) && (imm == 0) && (cc == "ne")) { true } else { (if ((!tv.is_none()) && (!((imm & 7) == tv)) && ((cc == "eq") || (cc == "e"))) { sym("f") } else { (if ((!tv.is_none()) && (!((imm & 7) == tv)) && (cc == "ne")) { true } else { sym("unk") }) }) }) }) }) } else { (if (cv == 0) { (if al_eq(kind, sym("cbz")) { true } else { sym("f") }) } else { (if ((!cv.is_none()) || ((!tv.is_none()) && (!(tv == 0)))) { (if al_eq(kind, sym("cbz")) { sym("f") } else { true }) } else { sym("unk") }) }) });
+        if (al_eq(stat, true) &&
+            (!(btgt == tgt)) &&
+            ((!(al_eq(kind, sym("cmp")))) ||
+                (!al_truthy(&(xa_be_a64_peep_local_lbl_p(btgt)))) ||
+                flag_m.contains_key(btgt))) {
+            btgt
+        } else if (al_eq(stat, sym("f")) &&
+            (!fl.is_none()) &&
+            (!(fl == tgt)) &&
+            ((!(al_eq(kind, sym("cmp")))) ||
+                (!al_truthy(&(xa_be_a64_peep_local_lbl_p(fl)))) ||
+                flag_m.contains_key(fl))) {
+            fl
+        } else {
+            None
+        }
+    }
+}
+
+/// Update `ref-m` (saturated at 2) in 8-element `cfg` when `(b old-tgt)` threads to `(b new-tgt)`.
+/// Only an exact single-ref count (`1`) drops to 0; saturated counts (`>= 2`) stay saturated so live refs are never orphaned.
+// local
+fn xa_be_a64_peep_cfg_retarget(cfg: Val, old_tgt: Val, new_tgt: Val) -> Val {
+    let rm0 = cfg[0];
+    let rc = rm0.get(old_tgt);
+    let rm1 = (if (rc == 1) { map_del(rm0, old_tgt) } else { rm0 });
+    let rm2 = if al_truthy(&(xa_be_a64_peep_local_lbl_p(new_tgt))) {
+        map_put(rm1, new_tgt, (if rm1.contains_key(new_tgt) { 2 } else { 1 }))
+    } else {
+        rm1
+    };
+    vec![rm2, cfg[1], cfg[2], cfg[3], cfg[4], cfg[5], cfg[6], cfg[7]]
+}
+
+/// Look up known low-3-bit tag `0..7` for GPR `r` (treating `xzr=31` as 0), or nil if unknown.
+// local
+fn xa_be_a64_peep_reg_tag(r: Val, kt: Val) -> Val {
+    if (r == 31) {
+        0
+    } else if tail(kt).is_none() {
+        None
+    } else {
+        xa_be_a64_peep_al_get(r, tail(kt))
+    }
+}
+
+/// Static tag `(0..7)` for startup-initialized immutable global value slots loaded by `adr-ldr-x`, or nil.
+// local
+fn xa_be_a64_peep_const_lbl_tag(lbl: Val) -> Val {
+    if (!stringp(lbl)) {
+        None
+    } else if ((lbl == "rt_val_t") || al_truthy(&(xa_be_a64_str_pfx_p(lbl, "xsym_")))) {
+        3
+    } else if (lbl == "rt_val_empty_str") {
+        2
+    } else if al_truthy(&(xa_be_a64_str_pfx_p(lbl, "xbig_"))) {
+        6
+    } else {
+        None
+    }
+}
+
+/// Compute updated `kt` `(const-m . tag-m)` after a single-GPR-def op in `peep-run-r6`, propagating tag-0 and user-fn const-data tags.
+// local
+fn xa_be_a64_peep_kt_for_op(op: Val, ins: Val, d: Val, kt: Val, user_fn_p: Val) -> Val {
+    if (!(d < 31)) {
+        kt
+    } else {
+        let __xar_case_k = op;
+        if __xar_case_k == sym("adr-ldr-x") {
+            let tv = (if al_truthy(&(user_fn_p)) { xa_be_a64_peep_const_lbl_tag(nth(2, ins)) } else { None });
+            if tv.is_none() {
+                xa_be_a64_peep_kt_kill(d, kt)
+            } else {
+                xa_be_a64_peep_kt_set(d, sym("nz"), tv, kt)
+            }
+        } else if __xar_case_k == sym("adr-lbl-add") {
+            let lbl = nth(2, ins);
+            let off = nth(3, ins);
+            if (al_truthy(&(xa_be_a64_peep_aligned8_lbl_p(lbl))) && (off >= 0) && (off <= 7)) {
+                xa_be_a64_peep_kt_set(d, sym("nz"), off, kt)
+            } else {
+                xa_be_a64_peep_kt_kill(d, kt)
+            }
+        } else if __xar_case_k == sym("add-i") || __xar_case_k == sym("sub-i") {
+            let rn = nth(2, ins);
+            let ta = (if ((rn < 31) && (!tail(kt).is_none())) { xa_be_a64_peep_al_get(rn, tail(kt)) } else { None });
+            if ta.is_none() {
+                xa_be_a64_peep_kt_kill(d, kt)
+            } else {
+                xa_be_a64_peep_kt_set(d, None, (if al_eq(op, sym("sub-i")) {
+                    al_wrap((ta - nth(3, ins)))
+                } else {
+                    al_wrap((ta + nth(3, ins)))
+                } & 7), kt)
+            }
+        } else if __xar_case_k == sym("add-r") || __xar_case_k == sym("sub-r") {
+            let ta = xa_be_a64_peep_reg_tag(nth(2, ins), kt);
+            let tb = xa_be_a64_peep_reg_tag(nth(3, ins), kt);
+            if ((!ta.is_none()) && (!tb.is_none())) {
+                xa_be_a64_peep_kt_set(d, None, ((if al_eq(op, sym("sub-r")) { al_wrap((ta - tb)) } else { al_wrap((ta + tb)) }) & 7), kt)
+            } else {
+                xa_be_a64_peep_kt_kill(d, kt)
+            }
+        } else if __xar_case_k == sym("add-r-lsl") || __xar_case_k == sym("sub-r-lsl") {
+            let ta = xa_be_a64_peep_reg_tag(nth(2, ins), kt);
+            let tb = xa_be_a64_peep_reg_tag(nth(3, ins), kt);
+            let sh = nth(4, ins);
+            if ((!ta.is_none()) && (sh >= 3)) {
+                xa_be_a64_peep_kt_set(d, None, ta, kt)
+            } else if ((!ta.is_none()) && (!tb.is_none()) && (sh >= 0) && (sh < 3)) {
+                xa_be_a64_peep_kt_set(d, None, (if al_eq(op, sym("sub-r-lsl")) {
+                    al_wrap((ta - al_wrap((tb << (sh & 63)))))
+                } else {
+                    al_wrap((ta + al_wrap((tb << (sh & 63)))))
+                } & 7), kt)
+            } else {
+                xa_be_a64_peep_kt_kill(d, kt)
+            }
+        } else if __xar_case_k == sym("mul") {
+            let ta = xa_be_a64_peep_reg_tag(nth(2, ins), kt);
+            let tb = xa_be_a64_peep_reg_tag(nth(3, ins), kt);
+            if ((ta == 0) || (tb == 0)) {
+                xa_be_a64_peep_kt_set(d, None, 0, kt)
+            } else if ((!ta.is_none()) && (!tb.is_none())) {
+                xa_be_a64_peep_kt_set(d, None, (al_wrap((ta * tb)) & 7), kt)
+            } else {
+                xa_be_a64_peep_kt_kill(d, kt)
+            }
+        } else if __xar_case_k == sym("madd") || __xar_case_k == sym("msub") {
+            let ta = xa_be_a64_peep_reg_tag(nth(2, ins), kt);
+            let tb = xa_be_a64_peep_reg_tag(nth(3, ins), kt);
+            let tc = xa_be_a64_peep_reg_tag(nth(4, ins), kt);
+            let pt = (if ((ta == 0) || (tb == 0)) { 0 } else { (if ((!ta.is_none()) && (!tb.is_none())) { (al_wrap((ta * tb)) & 7) } else { None }) });
+            if ((!pt.is_none()) && (!tc.is_none())) {
+                xa_be_a64_peep_kt_set(d, None, ((if al_eq(op, sym("msub")) { al_wrap((tc - pt)) } else { al_wrap((tc + pt)) }) & 7), kt)
+            } else {
+                xa_be_a64_peep_kt_kill(d, kt)
+            }
+        } else if __xar_case_k == sym("and-r") {
+            let ta = xa_be_a64_peep_reg_tag(nth(2, ins), kt);
+            let tb = xa_be_a64_peep_reg_tag(nth(3, ins), kt);
+            if ((ta == 0) || (tb == 0)) {
+                xa_be_a64_peep_kt_set(d, None, 0, kt)
+            } else if ((!ta.is_none()) && (!tb.is_none())) {
+                xa_be_a64_peep_kt_set(d, None, (ta & tb), kt)
+            } else {
+                xa_be_a64_peep_kt_kill(d, kt)
+            }
+        } else if __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") {
+            let ta = xa_be_a64_peep_reg_tag(nth(2, ins), kt);
+            let tb = xa_be_a64_peep_reg_tag(nth(3, ins), kt);
+            if ((!ta.is_none()) && (!tb.is_none())) {
+                xa_be_a64_peep_kt_set(d, None, (if al_eq(op, sym("orr-r")) { (ta | tb) } else { (ta ^ tb) }), kt)
+            } else {
+                xa_be_a64_peep_kt_kill(d, kt)
+            }
+        } else if __xar_case_k == sym("neg-r") {
+            let ta = xa_be_a64_peep_reg_tag(nth(2, ins), kt);
+            if (!ta.is_none()) {
+                xa_be_a64_peep_kt_set(d, None, (al_wrap((0 - ta)) & 7), kt)
+            } else {
+                xa_be_a64_peep_kt_kill(d, kt)
+            }
+        } else if __xar_case_k == sym("csel") {
+            let ta = xa_be_a64_peep_reg_tag(nth(2, ins), kt);
+            let tb = xa_be_a64_peep_reg_tag(nth(3, ins), kt);
+            if ((!ta.is_none()) && (!tb.is_none()) && (ta == tb)) {
+                xa_be_a64_peep_kt_set(d, None, ta, kt)
+            } else {
+                xa_be_a64_peep_kt_kill(d, kt)
+            }
+        } else {
+            xa_be_a64_peep_kt_kill(d, kt)
+        }
+    }
+}
+
+/// Derive `ext-m` sign/zero-extension fact produced by a general-group op in `peep-run-r6-g7`, or nil.
+// local
+fn xa_be_a64_peep_ext_for_op(op: Val, ins: Val, ext_m: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("csel") {
+        xa_be_a64_peep_join_ext(
+            xa_be_a64_peep_reg_ext(nth(2, ins), ext_m),
+            xa_be_a64_peep_reg_ext(nth(3, ins), ext_m)
+        )
+    } else if __xar_case_k == sym("csinc") {
+        if (nth(3, ins) == 31) {
+            xa_be_a64_peep_join_ext(xa_be_a64_peep_reg_ext(nth(2, ins), ext_m), cons(sym("zext"), 0))
+        } else {
+            None
+        }
+    } else if __xar_case_k == sym("csinv") {
+        if (nth(3, ins) == 31) {
+            xa_be_a64_peep_join_ext(xa_be_a64_peep_reg_ext(nth(2, ins), ext_m), cons(sym("sext"), 0))
+        } else {
+            None
+        }
+    } else if __xar_case_k == sym("and-r") {
+        let ea = xa_be_a64_peep_reg_ext(nth(2, ins), ext_m);
+        let eb = xa_be_a64_peep_reg_ext(nth(3, ins), ext_m);
+        if (pairp(ea) && al_eq(head(ea), sym("zext")) && pairp(eb) && al_eq(head(eb), sym("zext"))) {
+            cons(sym("zext"), (if (tail(ea) <= tail(eb)) { tail(ea) } else { tail(eb) }))
+        } else if (pairp(ea) && al_eq(head(ea), sym("zext"))) {
+            ea
+        } else if (pairp(eb) && al_eq(head(eb), sym("zext"))) {
+            eb
+        } else {
+            None
+        }
+    } else if __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") {
+        let ea = xa_be_a64_peep_reg_ext(nth(2, ins), ext_m);
+        let eb = xa_be_a64_peep_reg_ext(nth(3, ins), ext_m);
+        if (pairp(ea) && al_eq(head(ea), sym("zext")) && pairp(eb) && al_eq(head(eb), sym("zext"))) {
+            cons(sym("zext"), (if (tail(ea) >= tail(eb)) { tail(ea) } else { tail(eb) }))
+        } else {
+            None
+        }
+    } else {
+        xa_be_a64_peep_op_ext(op)
+    }
+}
+
+/// Decode `-2^w` (`1 <= w <= 62`) materialized into `x16` by `orr-bm` or `movn`; return `w` or `-1`.
+// local
+fn xa_be_a64_peep_neg_pow2_w(ins: Val) -> Val {
+    let op = head(ins);
+    if (al_eq(op, sym("orr-bm")) &&
+        (nth(1, ins) == 16) &&
+        (nth(2, ins) == 31) &&
+        al_truthy(&({
+            let immr = nth(3, ins);
+            let imms = nth(4, ins);
+            ((immr >= 2) && ((immr <= 63) && (imms == al_wrap((immr - 1)))))
+        }))) {
+        al_wrap((64 - nth(3, ins)))
+    } else if (al_eq(op, sym("movn")) && (nth(1, ins) == 16) && (nth(3, ins) == 0)) {
+        xa_be_a64_imm_pow2_k(al_wrap((nth(2, ins) + 1)))
+    } else {
+        -1
+    }
+}
+
+/// True when `ins` loads `+(2^w - 1)` into `x16` (`orr-bm` or `movz`).
+// local
+fn xa_be_a64_peep_pos_mask_w_p(ins: Val, w: Val) -> Val {
+    let op = head(ins);
+    if (al_eq(op, sym("orr-bm")) &&
+        (nth(1, ins) == 16) &&
+        (nth(2, ins) == 31) &&
+        (nth(3, ins) == 0) &&
+        (nth(4, ins) == al_wrap((w - 1)))) {
+        true
+    } else if (al_eq(op, sym("movz")) && (nth(1, ins) == 16) && (nth(3, ins) == 0)) {
+        (xa_be_a64_imm_pow2_k(al_wrap((nth(2, ins) + 1))) == w)
+    } else {
+        None
+    }
+}
+
+/// Fuse signed bit-width range check `r < -2^w || r > 2^w - 1` (`1 <= w <= 62`, e.g. `i32` `w=31`, fixnum `w=60`)
+/// from 6 insns / 2 branches into 3 insns / 1 branch: `(sbfm 16 r 0 w); (cmp-r r 16); (bcond "ne"|"eq" tgt)`.
+pub fn xa_be_a64_peep_fold_swidth_range(ins: Val, r1: Val, flag_m: Val, x16_ok_p: Val, copy_m: Val) -> Val {
+    let w = (if al_truthy(&(x16_ok_p)) { xa_be_a64_peep_neg_pow2_w(ins) } else { -1 });
+    if ((w < 1) ||
+        (!(pairp(r1) && pairp(tail(r1)) && pairp(tail(tail(r1))) && pairp(tail(tail(tail(r1))))))) {
+        None
+    } else {
+        let cm1 = (if copy_m.is_none() { None } else { xa_be_a64_peep_al_del_copy(16, copy_m, None) });
+        let c1 = nth(0, r1);
+        let b1 = nth(1, r1);
+        let r0 = if (al_eq(head(c1), sym("cmp-r")) &&
+                (nth(2, c1) == 16) &&
+                (nth(1, c1) < 29) &&
+                (!(nth(1, c1) == 16))) {
+            xa_be_a64_peep_cp_reg(nth(1, c1), cm1)
+        } else {
+            -1
+        };
+        let r = (if ((r0 >= 0) && (r0 < 29) && (!(r0 == 16))) { r0 } else { -1 });
+        if ((r < 0) ||
+            (!(al_eq(head(b1), sym("bcond")))) ||
+            (!((nth(1, b1) == "lt") || (nth(1, b1) == "l")))) {
+            None
+        } else {
+            let l_out = nth(2, b1);
+            let after1 = tail(tail(r1));
+            let i3 = head(after1);
+            let hi_pair = (if (pairp(tail(after1)) &&
+                pairp(tail(tail(after1))) &&
+                al_truthy(&(xa_be_a64_peep_pos_mask_w_p(i3, w))) &&
+                al_eq(head(head(tail(after1))), sym("cmp-r")) &&
+                (nth(2, head(tail(after1))) == 16) &&
+                (xa_be_a64_peep_cp_reg(nth(1, head(tail(after1))), cm1) == r) &&
+                al_eq(head(head(tail(tail(after1)))), sym("bcond"))) { cons(head(tail(tail(after1))), tail(tail(tail(after1)))) } else { (if ((w <= 12) &&
+                pairp(tail(after1)) &&
+                al_eq(head(i3), sym("cmp-i")) &&
+                (xa_be_a64_peep_cp_reg(nth(1, i3), cm1) == r) &&
+                (nth(2, i3) == al_wrap((al_wrap((1 << (w & 63))) - 1))) &&
+                al_eq(head(head(tail(after1))), sym("bcond"))) { cons(head(tail(after1)), tail(tail(after1))) } else { None }) });
+            if hi_pair.is_none() {
+                None
+            } else {
+                let b2 = head(hi_pair);
+                let tail0 = tail(hi_pair);
+                let cc2 = nth(1, b2);
+                let l_tgt = nth(2, b2);
+                let tail1 = xa_be_a64_peep_range_skip_b(tail0, l_out);
+                if (((cc2 == "gt") || (cc2 == "g")) &&
+                    (l_tgt == l_out) &&
+                    al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail0, l_out, flag_m))) &&
+                    al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail0, x16_ok_p, 12)))) {
+                    cons(
+                        vec![sym("sbfm"), 16, r, 0, w],
+                        cons(vec![sym("cmp-r"), r, 16], cons(vec![sym("bcond"), "ne", l_out], tail0))
+                    )
+                } else if ((cc2 == "le") &&
+                    al_truthy(&(xa_be_a64_peep_leading_lbl_p(tail1, l_out))) &&
+                    al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail1, l_tgt, flag_m))) &&
+                    al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail1, x16_ok_p, 12)))) {
+                    cons(
+                        vec![sym("sbfm"), 16, r, 0, w],
+                        cons(vec![sym("cmp-r"), r, 16], cons(vec![sym("bcond"), "eq", l_tgt], tail1))
+                    )
+                } else if ((cc2 == "le") &&
+                    pairp(tail0) &&
+                    al_eq(head(head(tail0)), sym("b")) &&
+                    (head(tail(head(tail0))) == l_out) &&
+                    al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail0, l_tgt, flag_m))) &&
+                    al_truthy(&(xa_be_a64_peep_x16_dead_tail_p(tail0, x16_ok_p, 12)))) {
+                    cons(
+                        vec![sym("sbfm"), 16, r, 0, w],
+                        cons(vec![sym("cmp-r"), r, 16], cons(vec![sym("bcond"), "eq", l_tgt], tail0))
+                    )
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Return an NZCV 4-bit immediate (`N=8, Z=4, C=2, V=1`) that forces condition `cc` to evaluate TRUE, or nil if unsupported.
+// local
+fn xa_be_a64_peep_cc_nzcv_true(cc: Val) -> Val {
+    if ((cc == "eq") || (cc == "e") || (cc == "le") || (cc == "ls") || (cc == "be")) {
+        4
+    } else if ((cc == "ne") ||
+        (cc == "ge") ||
+        (cc == "gt") ||
+        (cc == "g") ||
+        (cc == "cc") ||
+        (cc == "lo") ||
+        (cc == "b") ||
+        (cc == "pl")) {
+        0
+    } else if ((cc == "lt") || (cc == "l") || (cc == "mi")) {
+        8
+    } else if ((cc == "cs") || (cc == "hs") || (cc == "ae") || (cc == "hi") || (cc == "a")) {
+        2
+    } else {
+        None
+    }
+}
+
+/// Fuse two same-target branches `(bcond cc1 tgt) (cmp-i r2 imm5) (bcond cc2 tgt)` (`0 <= imm5 <= 31`) or
+/// `(bcond cc1 tgt) (cbz/cbnz r2 tgt)` into one branchless `(ccmp-i r2 imm5 nzcv (inv cc1)) (bcond cc2 tgt)`.
+pub fn xa_be_a64_peep_fold_ccmp(ins: Val, r1: Val, flag_m: Val, copy_m: Val) -> Val {
+    if ((!(al_eq(head(ins), sym("bcond")))) || flag_m.is_none() || (!pairp(r1))) {
+        None
+    } else {
+        let cc1 = nth(1, ins);
+        let tgt = nth(2, ins);
+        let inv1 = (if (xa_be_a64_cc_code(cc1) < 14) { xa_be_a64_invert_cc(cc1) } else { None });
+        let i1 = head(r1);
+        let op1 = head(i1);
+        if inv1.is_none() {
+            None
+        } else if (al_eq(op1, sym("cmp-i")) &&
+            (nth(1, i1) < 31) &&
+            (nth(2, i1) >= 0) &&
+            (nth(2, i1) <= 31) &&
+            pairp(tail(r1)) &&
+            al_eq(head(head(tail(r1))), sym("bcond")) &&
+            (nth(2, head(tail(r1))) == tgt)) {
+            let b2 = head(tail(r1));
+            let cc2 = nth(1, b2);
+            let nzcv = xa_be_a64_peep_cc_nzcv_true(cc2);
+            let tail_2 = tail(tail(r1));
+            let r2 = xa_be_a64_peep_cp_reg(nth(1, i1), copy_m);
+            if ((!nzcv.is_none()) &&
+                (r2 < 31) &&
+                al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail_2, tgt, flag_m)))) {
+                cons(vec![sym("ccmp-i"), r2, nth(2, i1), nzcv, inv1], cons(b2, tail_2))
+            } else {
+                None
+            }
+        } else if ((al_eq(op1, sym("cbz")) || al_eq(op1, sym("cbnz"))) &&
+            (nth(1, i1) < 31) &&
+            (nth(2, i1) == tgt)) {
+            let tail_2 = tail(r1);
+            let r2 = xa_be_a64_peep_cp_reg(nth(1, i1), copy_m);
+            let is_z = al_eq(op1, sym("cbz"));
+            if ((r2 < 31) && al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail_2, tgt, flag_m)))) {
+                cons(
+                    vec![sym("ccmp-i"), r2, 0, (if al_truthy(&(is_z)) { 4 } else { 0 }), inv1],
+                    cons(vec![sym("bcond"), (if al_truthy(&(is_z)) { "eq" } else { "ne" }), tgt], tail_2)
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Collect labels referenced by non-branch forms (`adr-lbl`/`u64-lbl`/`addr`/etc.) that must not be deduplicated.
+// local
+fn xa_be_a64_peep_trap_nonbr_refs(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let __xar_case_k = op;
+        if __xar_case_k == sym("u64-lbl") || __xar_case_k == sym("addr") {
+            xa_be_a64_peep_trap_nonbr_refs(tail(xs), map_put(m, nth(1, ins), true))
+        } else if __xar_case_k == sym("bl") {
+            xa_be_a64_peep_trap_nonbr_refs(tail(xs), if al_truthy(&(xa_be_a64_peep_local_lbl_p(nth(1, ins)))) {
+                map_put(m, nth(1, ins), true)
+            } else {
+                m
+            })
+        } else if __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("adr-ldr-w") || __xar_case_k == sym("adr-ldr-h") || __xar_case_k == sym("adr-ldr-b") || __xar_case_k == sym("adrp-lbl") || __xar_case_k == sym("adrp-add-lbl") || __xar_case_k == sym("adrp-ldr-lbl") {
+            xa_be_a64_peep_trap_nonbr_refs(tail(xs), map_put(m, nth(2, ins), true))
+        } else if __xar_case_k == sym("adr-str-x") || __xar_case_k == sym("adr-str-w") || __xar_case_k == sym("adr-str-h") || __xar_case_k == sym("adr-str-b") || __xar_case_k == sym("adrp-str-lbl") {
+            xa_be_a64_peep_trap_nonbr_refs(tail(xs), map_put(m, nth(3, ins), true))
+        } else {
+            xa_be_a64_peep_trap_nonbr_refs(tail(xs), m)
+        }
+    }
+}
+
+/// Extract a short (`1..6` insns) branch-free noreturn trap body ending in `(brk ...)` starting at `xs`; returns `(body . after)` or nil.
+// local
+fn xa_be_a64_peep_trap_take(xs: Val, acc: Val, n: Val) -> Val {
+    if (xs.is_none() || (n >= 6)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if al_eq(op, sym("brk")) {
+            cons(reverse(cons(ins, acc)), tail(xs))
+        } else if (al_eq(op, sym("lbl")) ||
+            al_eq(op, sym("b")) ||
+            al_eq(op, sym("b-far")) ||
+            al_eq(op, sym("bcond")) ||
+            al_eq(op, sym("bcond-far")) ||
+            al_eq(op, sym("cbz")) ||
+            al_eq(op, sym("cbnz")) ||
+            al_eq(op, sym("cbz-far")) ||
+            al_eq(op, sym("cbnz-far")) ||
+            al_eq(op, sym("tbz")) ||
+            al_eq(op, sym("tbnz")) ||
+            al_eq(op, sym("tbz-far")) ||
+            al_eq(op, sym("tbnz-far")) ||
+            al_eq(op, sym("ret")) ||
+            al_eq(op, sym("br"))) {
+            None
+        } else {
+            xa_be_a64_peep_trap_take(tail(xs), cons(ins, acc), al_wrap((n + 1)))
+        }
+    }
+}
+
+/// Scan `xs` for identical unreachable-by-fallthrough local-labeled `(brk ...)` cold stubs, building `dup-m` (`L_dup -> L_first`).
+// local
+fn xa_be_a64_peep_trap_scan(xs: Val, dead_ft: Val, nonbr_m: Val, seen_m: Val, dup_m: Val) -> Val {
+    if xs.is_none() {
+        dup_m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (al_truthy(&(dead_ft)) &&
+            al_eq(op, sym("lbl")) &&
+            al_truthy(&(xa_be_a64_peep_local_lbl_p(nth(1, ins)))) &&
+            (!(nonbr_m.contains_key(nth(1, ins))))) {
+            let tk = xa_be_a64_peep_trap_take(r1, None, 0);
+            if tk.is_none() {
+                xa_be_a64_peep_trap_scan(r1, None, nonbr_m, seen_m, dup_m)
+            } else {
+                let l = nth(1, ins);
+                let body = head(tk);
+                let first = seen_m.get(body);
+                if first.is_none() {
+                    xa_be_a64_peep_trap_scan(tail(tk), true, nonbr_m, map_put(seen_m, body, l), dup_m)
+                } else {
+                    xa_be_a64_peep_trap_scan(tail(tk), true, nonbr_m, seen_m, map_put(dup_m, l, first))
+                }
+            }
+        } else {
+            let dft1 = (
+                al_eq(op, sym("b")) ||
+                (al_eq(op, sym("b-far")) || (al_eq(op, sym("ret")) || al_eq(op, sym("brk"))))
+            );
+            xa_be_a64_peep_trap_scan(r1, dft1, nonbr_m, seen_m, dup_m)
+        }
+    }
+}
+
+/// Rewrite branch targets through `dup-m` and drop deduplicated unreachable `(lbl L_dup) ... (brk ...)` stubs.
+// local
+fn xa_be_a64_peep_trap_rw(xs: Val, dup_m: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        let r1 = tail(xs);
+        if (al_eq(op, sym("lbl")) && dup_m.contains_key(nth(1, ins))) {
+            let tk = xa_be_a64_peep_trap_take(r1, None, 0);
+            if tk.is_none() {
+                xa_be_a64_peep_trap_rw(r1, dup_m, cons(ins, acc))
+            } else {
+                xa_be_a64_peep_trap_rw(tail(tk), dup_m, acc)
+            }
+        } else if (al_eq(op, sym("b")) || al_eq(op, sym("b-far"))) {
+            let hit = dup_m.get(nth(1, ins));
+            xa_be_a64_peep_trap_rw(r1, dup_m, cons((if hit.is_none() { ins } else { vec![op, hit] }), acc))
+        } else if (al_eq(op, sym("bcond")) ||
+            al_eq(op, sym("bcond-far")) ||
+            al_eq(op, sym("cbz")) ||
+            al_eq(op, sym("cbz-far")) ||
+            al_eq(op, sym("cbnz")) ||
+            al_eq(op, sym("cbnz-far"))) {
+            let hit = dup_m.get(nth(2, ins));
+            xa_be_a64_peep_trap_rw(r1, dup_m, cons((if hit.is_none() { ins } else { vec![op, nth(1, ins), hit] }), acc))
+        } else if (al_eq(op, sym("tbz")) ||
+            al_eq(op, sym("tbz-far")) ||
+            al_eq(op, sym("tbnz")) ||
+            al_eq(op, sym("tbnz-far"))) {
+            let hit = dup_m.get(nth(3, ins));
+            xa_be_a64_peep_trap_rw(r1, dup_m, cons((if hit.is_none() { ins } else { vec![op, nth(1, ins), nth(2, ins), hit] }), acc))
+        } else {
+            xa_be_a64_peep_trap_rw(r1, dup_m, cons(ins, acc))
+        }
+    }
+}
+
+/// Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+pub fn xa_be_a64_peep_dedup_traps(xs: Val) -> Val {
+    if (xa_be_a64_ir_count_op_loop(xs, sym("brk"), 0) < 2) {
+        xs
+    } else {
+        let nonbr_m = xa_be_a64_peep_trap_nonbr_refs(xs, HashMap::new());
+        let dup_m = xa_be_a64_peep_trap_scan(xs, None, nonbr_m, HashMap::new(), HashMap::new());
+        if (dup_m.len() == 0) {
+            xs
+        } else {
+            xa_be_a64_peep_trap_rw(xs, dup_m, None)
         }
     }
 }
@@ -819,7 +1603,18 @@ pub fn xa_be_a64_peep_refine_bcond(cc: Val, cmp_sig: Val, and_m: Val, kt: Val) -
             }
         } else if (al_eq(cop, sym("tst-bm")) && (nth(1, ci) < 31) && (nth(2, ci) == 0) && (nth(3, ci) == 2)) {
             let r = nth(1, ci);
-            let z_kt = xa_be_a64_peep_kt_set(r, xa_be_a64_peep_al_get(r, head(kt)), 0, kt);
+            let z_kt0 = xa_be_a64_peep_kt_set(r, xa_be_a64_peep_al_get(r, head(kt)), 0, kt);
+            let ohit = (if and_m.is_none() { None } else { xa_be_a64_peep_al_get(r, and_m) });
+            let z_kt = if (pairp(ohit) && al_eq(nth(1, ohit), sym("orr-r"))) {
+                {
+                    let ra = nth(0, ohit);
+                    let rb = nth(2, ohit);
+                    let kt1 = xa_be_a64_peep_kt_set(ra, xa_be_a64_peep_al_get(ra, head(z_kt0)), 0, z_kt0);
+                    xa_be_a64_peep_kt_set(rb, xa_be_a64_peep_al_get(rb, head(kt1)), 0, kt1)
+                }
+            } else {
+                z_kt0
+            };
             if ((cc == "eq") || (cc == "e")) {
                 cons(z_kt, kt)
             } else if (cc == "ne") {
@@ -833,13 +1628,30 @@ pub fn xa_be_a64_peep_refine_bcond(cc: Val, cmp_sig: Val, and_m: Val, kt: Val) -
     }
 }
 
+/// Update `kt` after an `and-bm`/`and-bm0` instruction (propagating tag-extract constants, cleared low-3-bit tag0, or preserved low tags).
+// local
+fn xa_be_a64_peep_kt_and_bm(op: Val, d: Val, rn: Val, immr: Val, imms: Val, kt: Val) -> Val {
+    let rt = (if ((rn < 31) && (!tail(kt).is_none())) { xa_be_a64_peep_al_get(rn, tail(kt)) } else { None });
+    if (al_eq(op, sym("and-bm")) && (immr == 0) && (imms == 2) && (!rt.is_none())) {
+        xa_be_a64_peep_kt_set(d, rt, rt, kt)
+    } else if (al_eq(op, sym("and-bm")) && (immr >= 1) && (immr <= 61) && (imms == al_wrap((immr - 1)))) {
+        xa_be_a64_peep_kt_set(d, None, 0, kt)
+    } else if (al_eq(op, sym("and-bm")) && (immr == 0) && (imms >= 2) && (!rt.is_none())) {
+        xa_be_a64_peep_kt_set(d, None, rt, kt)
+    } else {
+        xa_be_a64_peep_kt_kill(d, kt)
+    }
+}
+
 /// Single-pass O(n) forward AArch64 peephole optimizer with forward-edge state intersection (`edge-m`),
-/// branch-sensitive `const-m`/`tag-m` propagation, static branch folding, signed range-check fusion,
-/// `[x28+224]` clear tracking, and `fpd-env` x29-derived alias tracking.
-/// `cfg` is `(vec ref-m flag-m ret1-m back-m sv-m x16-ok-p)`.
+/// branch-sensitive `const-m`/`tag-m` propagation, static branch folding, compare-branch jump threading,
+/// signed range-check fusion, `[x28+224]` clear tracking, and `fpd-env` x29-derived alias tracking.
+/// `cfg` is `(vec ref-m flag-m ret1-m back-m sv-m x16-ok-p [cmpbr-m])`.
 pub fn xa_be_a64_peep_run_r6(xs: Val, cfg: Val, safe_slot_min: Val, fpd_env: Val, fpd: Val, copy_m: Val, and_m: Val, slot_m0: Val, qslot_m0: Val, ext_m: Val, kt: Val, cmp_sig: Val, mvclr_p: Val, edge_m: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
+    } else if (acc.is_none() && (cfg.len() == 6)) {
+        xa_be_a64_peep_run_r6(xs, xa_be_a64_peep_cfg_upgrade(xs, cfg), safe_slot_min, fpd_env, fpd, copy_m, and_m, slot_m0, qslot_m0, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
     } else {
         let ins0 = head(xs);
         let ins = (if copy_m.is_none() { ins0 } else { xa_be_a64_peep_copy_prop(ins0, copy_m) });
@@ -976,7 +1788,10 @@ pub fn xa_be_a64_peep_run_r6(xs: Val, cfg: Val, safe_slot_min: Val, fpd_env: Val
         } else if __xar_case_k == sym("b") {
             let tgt = head(tail(ins));
             let back_m = cfg[3];
-            if al_truthy(&(xa_be_a64_peep_leading_lbl_p(r1, tgt))) {
+            let th = xa_be_a64_peep_thread_cmpbr(tgt, kt, cfg[6], cfg[1]);
+            if (!th.is_none()) {
+                xa_be_a64_peep_run_r6(cons(vec![sym("b"), th], r1), xa_be_a64_peep_cfg_retarget(cfg, tgt, th), safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+            } else if al_truthy(&(xa_be_a64_peep_leading_lbl_p(r1, tgt))) {
                 xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
             } else if (pairp(acc) &&
                 al_truthy(&({
@@ -1020,6 +1835,16 @@ fn xa_be_a64_peep_run_r6_g2(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
         let r1s = xa_be_a64_peep_skip_unref_lbls(r1, ref_m);
         let back_m = cfg[3];
         let select_ex = xa_be_a64_peep_fold_select_ex(ins, r1, tgt, ref_m, back_m, flag_m, cfg[5]);
+        let tbr = if select_ex.is_none() {
+            xa_be_a64_peep_fold_tbnz63_range(ins, r1, ref_m, flag_m, copy_m)
+        } else {
+            None
+        };
+        let ccmp = if (select_ex.is_none() && tbr.is_none() && al_eq(op, sym("bcond"))) {
+            xa_be_a64_peep_fold_ccmp(ins, r1, flag_m, copy_m)
+        } else {
+            None
+        };
         let stat = (if (al_eq(op, sym("cbz")) || al_eq(op, sym("cbnz"))) { {
             let cv = (if head(kt).is_none() { None } else { xa_be_a64_peep_al_get(nth(1, ins), head(kt)) });
             if cv.is_none() {
@@ -1098,6 +1923,10 @@ fn xa_be_a64_peep_run_r6_g2(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             xa_be_a64_peep_run_r6(cons(vec![sym("b"), tgt], r1), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
         } else if (!select_ex.is_none()) {
             xa_be_a64_peep_run_r6(xa_append_fast(head(select_ex), tail(select_ex)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+        } else if (!tbr.is_none()) {
+            xa_be_a64_peep_run_r6(tbr, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+        } else if (!ccmp.is_none()) {
+            xa_be_a64_peep_run_r6(ccmp, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, None, mvclr_p, edge_m, acc)
         } else if al_truthy(&(xa_be_a64_peep_leading_lbl_p(r1, tgt))) {
             xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
         } else if (pairp(r1s) &&
@@ -1258,15 +2087,48 @@ fn xa_be_a64_peep_run_r6_g3(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, vec![ins, r, -1], mvclr_p, edge_m, cons(ins, acc))
         }
     } else if __xar_case_k == sym("tst-bm") {
-        if ((nth(3, ins) == 0) &&
-            (head(tail(ins)) < 31) &&
+        let r = head(tail(ins));
+        let flag_m = cfg[1];
+        let tag_st = if ((nth(2, ins) == 0) &&
+                (nth(3, ins) == 2) &&
+                (r < 31) &&
+                (!tail(kt).is_none()) &&
+                pairp(r1) &&
+                al_eq(head(head(r1)), sym("bcond")) &&
+                ((nth(1, head(r1)) == "eq") || (nth(1, head(r1)) == "e") || (nth(1, head(r1)) == "ne"))) {
+            {
+                let tv = xa_be_a64_peep_al_get(r, tail(kt));
+                if tv.is_none() {
+                    sym("unk")
+                } else {
+                    let taken = (if (nth(1, head(r1)) == "ne") { (!(tv == 0)) } else { (tv == 0) });
+                    let btgt = nth(2, head(r1));
+                    if (al_truthy(&(taken)) &&
+                        ((!al_truthy(&(xa_be_a64_peep_local_lbl_p(btgt)))) || flag_m.contains_key(btgt))) {
+                        true
+                    } else if ((!al_truthy(&(taken))) && al_truthy(&(xa_be_a64_peep_flags_dead_next_p(tail(r1), flag_m, 16)))) {
+                        sym("f")
+                    } else {
+                        sym("unk")
+                    }
+                }
+            }
+        } else {
+            sym("unk")
+        };
+        if al_eq(tag_st, sym("f")) {
+            xa_be_a64_peep_run_r6(tail(r1), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+        } else if al_eq(tag_st, true) {
+            xa_be_a64_peep_run_r6(cons(vec![sym("b"), nth(2, head(r1))], tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+        } else if ((nth(3, ins) == 0) &&
+            (r < 31) &&
             pairp(r1) &&
             al_eq(head(head(r1)), sym("bcond")) &&
             ((nth(1, head(r1)) == "eq") || (nth(1, head(r1)) == "ne")) &&
-            al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail(r1), nth(2, head(r1)), cfg[1])))) {
+            al_truthy(&(xa_be_a64_peep_flags_dead_both_p(tail(r1), nth(2, head(r1)), flag_m)))) {
             let tb = vec![
                 (if (nth(1, head(r1)) == "eq") { sym("tbz") } else { sym("tbnz") }),
-                nth(1, ins),
+                r,
                 (al_wrap((64 - nth(2, ins))) & 63),
                 nth(2, head(r1))
             ];
@@ -1274,7 +2136,7 @@ fn xa_be_a64_peep_run_r6_g3(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
         } else if ((!cmp_sig.is_none()) && (nth(0, cmp_sig) == ins)) {
             xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
         } else {
-            xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, vec![ins, nth(1, ins), -1], mvclr_p, edge_m, cons(ins, acc))
+            xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, vec![ins, r, -1], mvclr_p, edge_m, cons(ins, acc))
         }
     } else if __xar_case_k == sym("cmn-i") || __xar_case_k == sym("cmp-i12") || __xar_case_k == sym("cmn-i12") || __xar_case_k == sym("tst-bm0") {
         if ((!cmp_sig.is_none()) && (nth(0, cmp_sig) == ins)) {
@@ -1346,7 +2208,7 @@ fn xa_be_a64_peep_run_r6_g4(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
                         let fp_ref = (rn == 29);
                         let sm1 = (if al_truthy(&(fp_ref)) { None } else { (if ((d < 31) && (!slot_m.is_none())) { xa_be_a64_peep_al_del_slot_reg(d, slot_m, None) } else { slot_m }) });
                         let qsm1 = (if al_truthy(&(fp_ref)) { None } else { qslot_m });
-                        let kt1 = xa_be_a64_peep_kt_kill(d, kt);
+                        let kt1 = xa_be_a64_peep_kt_for_op(op, ins, d, kt, cfg[7]);
                         let cs1 = xa_be_a64_peep_csig_kill(d, cmp_sig);
                         xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, cm1, am1, sm1, qsm1, em1, kt1, cs1, mvclr_p, edge_m, cons(ins, acc))
                     }
@@ -1452,8 +2314,14 @@ fn xa_be_a64_peep_run_r6_g4(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             } else {
                 ext_m
             };
-            let em1 = if ((immr == 0) && (d < 31)) {
-                cons(cons(d, cons((if al_eq(op, sym("sbfm")) { sym("sext") } else { sym("zext") }), imms)), em0)
+            let em1 = if ((d < 31) && (imms >= immr)) {
+                cons(
+                    cons(
+                        d,
+                        cons((if al_eq(op, sym("sbfm")) { sym("sext") } else { sym("zext") }), al_wrap((imms - immr)))
+                    ),
+                    em0
+                )
             } else {
                 em0
             };
@@ -1494,6 +2362,17 @@ fn xa_be_a64_peep_run_r6_g5(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             } else {
                 xa_be_a64_peep_run_r6(cons(vec![sym("mov-rr"), d, rn], r1), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
             }
+        } else if (al_eq(op, sym("and-bm")) &&
+            (immr == 61) &&
+            (imms == 60) &&
+            (d < 31) &&
+            (rn < 31) &&
+            (xa_be_a64_peep_reg_tag(rn, kt) == 0)) {
+            if (d == rn) {
+                xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+            } else {
+                xa_be_a64_peep_run_r6(cons(vec![sym("mov-rr"), d, rn], r1), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+            }
         } else if ((d < 31) && (rn < 31)) {
             let sig = vec![rn, op, immr, imms];
             let cur = (if and_m.is_none() { None } else { xa_be_a64_peep_al_get(d, and_m) });
@@ -1510,16 +2389,7 @@ fn xa_be_a64_peep_run_r6_g5(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
                 } else {
                     em0
                 };
-                let rt = if (al_eq(op, sym("and-bm")) && (immr == 0) && (imms == 2) && (!tail(kt).is_none())) {
-                    xa_be_a64_peep_al_get(rn, tail(kt))
-                } else {
-                    None
-                };
-                let kt1 = if (!rt.is_none()) {
-                    xa_be_a64_peep_kt_set(d, rt, rt, kt)
-                } else {
-                    xa_be_a64_peep_kt_kill(d, kt)
-                };
+                let kt1 = xa_be_a64_peep_kt_and_bm(op, d, rn, immr, imms, kt);
                 let cs1 = xa_be_a64_peep_csig_kill(d, cmp_sig);
                 xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, cm1, am1, sm1, qslot_m, em1, kt1, cs1, mvclr_p, edge_m, cons(ins, acc))
             }
@@ -1533,7 +2403,7 @@ fn xa_be_a64_peep_run_r6_g5(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             } else {
                 em0
             };
-            let kt1 = xa_be_a64_peep_kt_kill(d, kt);
+            let kt1 = xa_be_a64_peep_kt_and_bm(op, d, rn, immr, imms, kt);
             let cs1 = xa_be_a64_peep_csig_kill(d, cmp_sig);
             xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, cm1, am1, sm1, qslot_m, em1, kt1, cs1, mvclr_p, edge_m, cons(ins, acc))
         } else {
@@ -1541,7 +2411,11 @@ fn xa_be_a64_peep_run_r6_g5(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
         }
     } else if __xar_case_k == sym("mul") {
         let retgt = xa_be_a64_peep_try_retarget(ins, r1);
-        let ma = (if (retgt.is_none() && pairp(r1)) { xa_be_a64_peep_fold_mul_add(ins, head(r1)) } else { None });
+        let ma = if (retgt.is_none() && pairp(r1)) {
+            xa_be_a64_peep_fold_mul_add_ex(ins, head(r1), tail(r1))
+        } else {
+            None
+        };
         if (!retgt.is_none()) {
             xa_be_a64_peep_run_r6(cons(retgt, tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
         } else if (!ma.is_none()) {
@@ -1568,7 +2442,7 @@ fn xa_be_a64_peep_run_r6_g5(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             } else {
                 ext_m
             };
-            let kt1 = xa_be_a64_peep_kt_kill(d, kt);
+            let kt1 = xa_be_a64_peep_kt_for_op(op, ins, d, kt, cfg[7]);
             let cs1 = xa_be_a64_peep_csig_kill(d, cmp_sig);
             xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, cm1, am1, sm1, qslot_m, em1, kt1, cs1, mvclr_p, edge_m, cons(ins, acc))
         }
@@ -1767,11 +2641,6 @@ fn xa_be_a64_peep_run_r6_g6(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
         } else {
             copy_m
         };
-        let am1 = if ((d < 31) && (!and_m.is_none())) {
-            xa_be_a64_peep_al_del_and(d, and_m, None)
-        } else {
-            and_m
-        };
         let sm1 = if ((d < 31) && (!slot_m.is_none())) {
             xa_be_a64_peep_al_del_slot_reg(d, slot_m, None)
         } else {
@@ -1784,7 +2653,7 @@ fn xa_be_a64_peep_run_r6_g6(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
         };
         let kt1 = xa_be_a64_peep_kt_kill(d, kt);
         let cs1 = xa_be_a64_peep_csig_kill(d, cmp_sig);
-        xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, cm1, am1, sm1, qslot_m, em1, kt1, cs1, None, edge_m, cons(ins, acc))
+        xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, cm1, None, sm1, qslot_m, em1, kt1, cs1, None, edge_m, cons(ins, acc))
     } else if __xar_case_k == sym("str-x") {
         let rt = nth(1, ins);
         let rn = nth(2, ins);
@@ -1819,8 +2688,15 @@ fn xa_be_a64_peep_run_r6_g6(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, None, None, ext_m, kt, cmp_sig, mvclr_p, edge_m, cons(ins, acc))
         }
     } else if __xar_case_k == sym("movz") || __xar_case_k == sym("movn") {
-        let retgt = xa_be_a64_peep_try_retarget(ins, r1);
-        if (!retgt.is_none()) {
+        let swr = if al_eq(op, sym("movn")) {
+            xa_be_a64_peep_fold_swidth_range(ins, r1, cfg[1], cfg[5], copy_m)
+        } else {
+            None
+        };
+        let retgt = (if swr.is_none() { xa_be_a64_peep_try_retarget(ins, r1) } else { None });
+        if (!swr.is_none()) {
+            xa_be_a64_peep_run_r6(swr, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+        } else if (!retgt.is_none()) {
             xa_be_a64_peep_run_r6(cons(retgt, tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
         } else {
             let d = nth(1, ins);
@@ -1911,7 +2787,7 @@ fn xa_be_a64_peep_run_r6_g6(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
                 } else {
                     ext_m
                 };
-                let kt1 = xa_be_a64_peep_kt_kill(d, kt);
+                let kt1 = xa_be_a64_peep_kt_for_op(op, ins, d, kt, cfg[7]);
                 let cs1 = xa_be_a64_peep_csig_kill(d, cmp_sig);
                 xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, cm1, am1, sm1, qsm1, em1, kt1, cs1, mvclr_p, edge_m, cons(ins, acc))
             }
@@ -1923,12 +2799,87 @@ fn xa_be_a64_peep_run_r6_g6(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
 
 /// Dispatch group 7 of `xa-be-a64-peep-run-r6` covering the `movk add-i12 sub-i12 adds-i subs-i ad...` through `bl` arms, split out to
 /// respect the function size cap; it also holds the original fallback.
+/// Find a GPR in `and-m` currently holding exact CSE signature `sig`, or -1.
+// local
+fn xa_be_a64_peep_al_find_sig(sig: Val, al: Val) -> Val {
+    if al.is_none() {
+        -1
+    } else if (tail(head(al)) == sig) {
+        head(head(al))
+    } else {
+        xa_be_a64_peep_al_find_sig(sig, tail(al))
+    }
+}
+
+/// Dispatch group 7 of `xa-be-a64-peep-run-r6` covering `adr-ldr-x` CSE and the single-GPR-def catch-all arm.
 // local
 fn xa_be_a64_peep_run_r6_g7(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: Val, and_m: Val, ext_m: Val, kt: Val, cmp_sig: Val, mvclr_p: Val, edge_m: Val, acc: Val, ins: Val, r1: Val, op: Val, slot_m: Val, qslot_m: Val, fpd1: Val) -> Val {
     let __xar_case_k = op;
-    if __xar_case_k == sym("movk") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("udiv32") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("rbit") || __xar_case_k == sym("clz") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("cset") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("adr-ldr-x") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") {
-        let retgt = (if al_eq(op, sym("movk")) { None } else { xa_be_a64_peep_try_retarget(ins, r1) });
-        if (!retgt.is_none()) {
+    if __xar_case_k == sym("adr-ldr-x") {
+        let d = nth(1, ins);
+        let lbl = nth(2, ins);
+        let ro_p = if al_truthy(&(cfg[7])) {
+            if (d < 31) {
+                (if (!(d == 29)) { xa_be_a64_peep_const_data_lbl_p(lbl) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let sig = (if al_truthy(&(ro_p)) { vec![-1, sym("adr-ldr-x"), lbl] } else { None });
+        let prev_r = if (al_truthy(&(ro_p)) && (!and_m.is_none())) {
+            xa_be_a64_peep_al_find_sig(sig, and_m)
+        } else {
+            -1
+        };
+        let retgt = (if (prev_r >= 0) { None } else { xa_be_a64_peep_try_retarget(ins, r1) });
+        if ((prev_r >= 0) && (prev_r == d)) {
+            xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+        } else if (prev_r >= 0) {
+            xa_be_a64_peep_run_r6(cons(vec![sym("mov-rr"), d, prev_r], r1), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+        } else if (!retgt.is_none()) {
+            xa_be_a64_peep_run_r6(cons(retgt, tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+        } else {
+            let cm1 = if ((d < 31) && (!copy_m.is_none())) {
+                xa_be_a64_peep_al_del_copy(d, copy_m, None)
+            } else {
+                copy_m
+            };
+            let am0 = if ((d < 31) && (!and_m.is_none())) {
+                xa_be_a64_peep_al_del_and(d, and_m, None)
+            } else {
+                and_m
+            };
+            let am1 = (if al_truthy(&(ro_p)) { cons(cons(d, sig), am0) } else { am0 });
+            let sm1 = if ((d < 31) && (!slot_m.is_none())) {
+                xa_be_a64_peep_al_del_slot_reg(d, slot_m, None)
+            } else {
+                slot_m
+            };
+            let em1 = if ((d < 31) && (!ext_m.is_none())) {
+                xa_be_a64_peep_al_del_ext(d, ext_m, None)
+            } else {
+                ext_m
+            };
+            let kt1 = xa_be_a64_peep_kt_for_op(op, ins, d, kt, cfg[7]);
+            let cs1 = xa_be_a64_peep_csig_kill(d, cmp_sig);
+            xa_be_a64_peep_run_r6(r1, cfg, safe_slot_min, fpd_env, fpd1, cm1, am1, sm1, qslot_m, em1, kt1, cs1, mvclr_p, edge_m, cons(ins, acc))
+        }
+    } else if __xar_case_k == sym("movk") || __xar_case_k == sym("add-i12") || __xar_case_k == sym("sub-i12") || __xar_case_k == sym("adds-i") || __xar_case_k == sym("subs-i") || __xar_case_k == sym("adds-i12") || __xar_case_k == sym("subs-i12") || __xar_case_k == sym("sub-r") || __xar_case_k == sym("adds-r") || __xar_case_k == sym("subs-r") || __xar_case_k == sym("add-r-lsr") || __xar_case_k == sym("add-r-asr") || __xar_case_k == sym("sub-r-lsl") || __xar_case_k == sym("sub-r-lsr") || __xar_case_k == sym("sub-r-asr") || __xar_case_k == sym("and-r") || __xar_case_k == sym("bic-r") || __xar_case_k == sym("orr-r") || __xar_case_k == sym("eor-r") || __xar_case_k == sym("orn-r") || __xar_case_k == sym("and-r-lsl") || __xar_case_k == sym("and-r-lsr") || __xar_case_k == sym("and-r-asr") || __xar_case_k == sym("orr-r-lsl") || __xar_case_k == sym("orr-r-lsr") || __xar_case_k == sym("orr-r-asr") || __xar_case_k == sym("eor-r-lsl") || __xar_case_k == sym("eor-r-lsr") || __xar_case_k == sym("eor-r-asr") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("udiv32") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("orr-bm") || __xar_case_k == sym("orr-bm0") || __xar_case_k == sym("eor-bm") || __xar_case_k == sym("eor-bm0") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("ror-i32") || __xar_case_k == sym("ror-i64") || __xar_case_k == sym("rbit") || __xar_case_k == sym("clz") || __xar_case_k == sym("rev") || __xar_case_k == sym("rev32") || __xar_case_k == sym("neg-r") || __xar_case_k == sym("mvn-r") || __xar_case_k == sym("cset") || __xar_case_k == sym("csel") || __xar_case_k == sym("csinc") || __xar_case_k == sym("csinv") || __xar_case_k == sym("csneg") || __xar_case_k == sym("adr-lbl") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") {
+        let swr = if al_eq(op, sym("orr-bm")) {
+            xa_be_a64_peep_fold_swidth_range(ins, r1, cfg[1], cfg[5], copy_m)
+        } else {
+            None
+        };
+        let retgt = if ((!swr.is_none()) || al_eq(op, sym("movk"))) {
+            None
+        } else {
+            xa_be_a64_peep_try_retarget(ins, r1)
+        };
+        if (!swr.is_none()) {
+            xa_be_a64_peep_run_r6(swr, cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
+        } else if (!retgt.is_none()) {
             xa_be_a64_peep_run_r6(cons(retgt, tail(r1)), cfg, safe_slot_min, fpd_env, fpd1, copy_m, and_m, slot_m, qslot_m, ext_m, kt, cmp_sig, mvclr_p, edge_m, acc)
         } else {
             let d = nth(1, ins);
@@ -1937,10 +2888,21 @@ fn xa_be_a64_peep_run_r6_g7(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             } else {
                 copy_m
             };
-            let am1 = if ((d < 31) && (!and_m.is_none())) {
+            let am0 = if ((d < 31) && (!and_m.is_none())) {
                 xa_be_a64_peep_al_del_and(d, and_m, None)
             } else {
                 and_m
+            };
+            let am1 = if (al_eq(op, sym("orr-r")) &&
+                    (d < 31) &&
+                    (!(d == 29)) &&
+                    (nth(2, ins) < 31) &&
+                    (nth(3, ins) < 31) &&
+                    (!(nth(2, ins) == d)) &&
+                    (!(nth(3, ins) == d))) {
+                cons(cons(d, vec![nth(2, ins), sym("orr-r"), nth(3, ins)]), am0)
+            } else {
+                am0
             };
             let fp_ref = al_or(
                 if al_truthy(&({
@@ -1975,12 +2937,9 @@ fn xa_be_a64_peep_run_r6_g7(cfg: Val, safe_slot_min: Val, fpd_env: Val, copy_m: 
             } else {
                 ext_m
             };
-            let oext = (if (!(d < 31)) { None } else { (if al_eq(op, sym("csel")) { xa_be_a64_peep_join_ext(
-                xa_be_a64_peep_reg_ext(nth(2, ins), ext_m),
-                xa_be_a64_peep_reg_ext(nth(3, ins), ext_m)
-            ) } else { xa_be_a64_peep_op_ext(op) }) });
+            let oext = (if (d < 31) { xa_be_a64_peep_ext_for_op(op, ins, ext_m) } else { None });
             let em1 = (if oext.is_none() { em0 } else { cons(cons(d, oext), em0) });
-            let kt1 = xa_be_a64_peep_kt_kill(d, kt);
+            let kt1 = xa_be_a64_peep_kt_for_op(op, ins, d, kt, cfg[7]);
             let cs1 = if al_truthy(&(xa_be_a64_peep_flag_sink_p(op))) {
                 None
             } else {
@@ -2592,7 +3551,11 @@ pub fn xa_be_a64_peep_split_blks_ex(xs: Val, bid: Val, cur_rev: Val, cur_nonlbl:
                     }
                 )
             };
-            let sc1 = (if (al_eq(op, sym("str-x")) && (nth(2, ins) == 28) && (nth(3, ins) == 224)) { (nth(1, ins) == 31) } else { (if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) { None } else { seen_clr }) });
+            let sc1 = (if ((al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) &&
+                (nth(2, ins) == 28) &&
+                (nth(3, ins) == 224)) { (nth(1, ins) == 31) } else { (if (al_eq(op, sym("stp-off")) &&
+                (nth(3, ins) == 28) &&
+                ((nth(4, ins) == 27) || (nth(4, ins) == 28))) { None } else { (if (al_eq(op, sym("bl")) || al_eq(op, sym("blr"))) { None } else { seen_clr }) }) });
             xa_be_a64_peep_split_blks_ex(r1, bid, cons(ins, cur_rev), true, sc1, buse1, bdef1, bl_use, trap_live, call_use_m, raw_mv_p, ladr1, lbl_m, acc)
         }
     }
@@ -2601,5 +3564,840 @@ pub fn xa_be_a64_peep_split_blks_ex(xs: Val, bid: Val, cur_rev: Val, cur_nonlbl:
 /// Legacy single-ABI wrapper for `xa-be-a64-peep-split-blks-ex` (`raw-mv-p = nil`).
 pub fn xa_be_a64_peep_split_blks(xs: Val, bid: Val, cur_rev: Val, cur_nonlbl: Val, seen_clr: Val, buse: Val, bdef: Val, bl_use: Val, trap_live: Val, call_use_m: Val, has_ladr: Val, lbl_m: Val, acc: Val) -> Val {
     xa_be_a64_peep_split_blks_ex(xs, bid, cur_rev, cur_nonlbl, seen_clr, buse, bdef, bl_use, trap_live, call_use_m, None, has_ladr, lbl_m, acc)
+}
+
+/// True when `op` is a narrow load (`i8`/`i16`/`i32`, zero- or sign-extending) whose value fits in `[-2^31, 2^32 - 1]`,
+/// so `(val << 3)` never overflows signed 64-bit arithmetic and preserves all NZCV/sign-bit outcomes under `>> 3`.
+pub fn xa_be_a64_post_narrow_ld_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldrsw-rx") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Look up 29-bit live-in mask for branch target `tgt` (treating noreturn traps with `trap-live` and unknown labels conservatively).
+// local
+fn xa_be_a64_post_tgt_lin(tgt: Val, lbl_m: Val, lin: Val, trap_live: Val) -> Val {
+    let tbid = lbl_m.get(tgt);
+    if (!tbid.is_none()) {
+        if mapp(lin) {
+            let v = lin.get(tbid);
+            if v.is_none() {
+                0
+            } else {
+                v
+            }
+        } else if ((tbid >= 0) && (tbid < lin.len())) {
+            let v = al_vec_ref(lin, tbid);
+            if (v < 0) {
+                0
+            } else {
+                v
+            }
+        } else {
+            0
+        }
+    } else if al_truthy(&(xa_be_a64_peep_noreturn_trap_p(tgt))) {
+        trap_live
+    } else {
+        536870911
+    }
+}
+
+/// Rewrite one basic block's trailing `cset; cbz/cbnz` or `and-bm(1-bit); cbz/cbnz` when the temp reg is dead in `lout`.
+// local
+fn xa_be_a64_post_rw_blk_tail(rev_ins: Val, lout: Val) -> Val {
+    if (!(pairp(rev_ins) && pairp(tail(rev_ins)))) {
+        cons(None, rev_ins)
+    } else {
+        let br = head(rev_ins);
+        let bop = head(br);
+        let prev = head(tail(rev_ins));
+        let pop = head(prev);
+        if (!(al_eq(bop, sym("cbz")) || al_eq(bop, sym("cbnz")))) {
+            cons(None, rev_ins)
+        } else {
+            let r = nth(1, br);
+            let tgt = nth(2, br);
+            let dead_p = ((r >= 0) && ((r <= 28) && ((lout & xa_be_a64_peep_gbit(r)) == 0)));
+            if (al_truthy(&(dead_p)) &&
+                al_eq(pop, sym("cset")) &&
+                (nth(1, prev) == r) &&
+                (xa_be_a64_cc_code(nth(2, prev)) < 14)) {
+                let cc = (if al_eq(bop, sym("cbz")) { xa_be_a64_invert_cc(nth(2, prev)) } else { nth(2, prev) });
+                cons(true, cons(vec![sym("bcond"), cc, tgt], tail(tail(rev_ins))))
+            } else if (al_truthy(&(dead_p)) &&
+                al_eq(pop, sym("and-bm")) &&
+                (nth(1, prev) == r) &&
+                (nth(4, prev) == 0) &&
+                (nth(2, prev) < 31)) {
+                let bit = (al_wrap((64 - nth(3, prev))) & 63);
+                cons(
+                    true,
+                    cons(
+                        vec![(if al_eq(bop, sym("cbz")) { sym("tbz") } else { sym("tbnz") }), nth(2, prev), bit, tgt],
+                        tail(tail(rev_ins))
+                    )
+                )
+            } else {
+                cons(None, rev_ins)
+            }
+        }
+    }
+}
+
+/// Validate and unscale one block's forward instruction list for `r` (replacing `8*k` compares/cmn/range-subs with `k`).
+/// Returns `(status . new-fwd)` where `status` is `'done` (r killed/dead), `'cont` (need fallthrough), or `'fail`.
+// local
+fn xa_be_a64_post_unscale_insns(xs: Val, r: Val, rbit: Val, lout: Val, lbl_m: Val, lin: Val, trap_live: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        cons((if ((lout & rbit) == 0) { sym("done") } else { sym("cont") }), reverse(acc))
+    } else {
+        let ins = head(xs);
+        let rest = tail(xs);
+        let op = head(ins);
+        if ((al_eq(op, sym("cmp-i")) || al_eq(op, sym("cmn-i"))) &&
+            (nth(1, ins) == r) &&
+            ((nth(2, ins) & 7) == 0)) {
+            xa_be_a64_post_unscale_insns(rest, r, rbit, lout, lbl_m, lin, trap_live, cons(vec![op, r, (nth(2, ins) >> 3)], acc))
+        } else if (al_eq(op, sym("sub-i")) &&
+            (nth(1, ins) == 16) &&
+            (nth(2, ins) == r) &&
+            (!(r == 16)) &&
+            ((nth(3, ins) & 7) == 0) &&
+            pairp(rest) &&
+            al_eq(head(head(rest)), sym("cmp-i")) &&
+            (nth(1, head(rest)) == 16) &&
+            ((nth(2, head(rest)) & 7) == 0) &&
+            pairp(tail(rest)) &&
+            al_eq(head(head(tail(rest))), sym("bcond")) &&
+            tail(tail(rest)).is_none() &&
+            ((lout & 65536) == 0) &&
+            ((xa_be_a64_post_tgt_lin(nth(2, head(tail(rest))), lbl_m, lin, trap_live) & rbit) == 0)) {
+            let c2 = head(rest);
+            let b2 = head(tail(rest));
+            xa_be_a64_post_unscale_insns(None, r, rbit, lout, lbl_m, lin, trap_live, cons(
+                b2,
+                cons(
+                    vec![sym("cmp-i"), 16, (nth(2, c2) >> 3)],
+                    cons(vec![sym("sub-i"), 16, r, (nth(3, ins) >> 3)], acc)
+                )
+            ))
+        } else if ((al_eq(op, sym("cbz")) || al_eq(op, sym("cbnz"))) && (nth(1, ins) == r)) {
+            if ((xa_be_a64_post_tgt_lin(nth(2, ins), lbl_m, lin, trap_live) & rbit) == 0) {
+                xa_be_a64_post_unscale_insns(rest, r, rbit, lout, lbl_m, lin, trap_live, cons(ins, acc))
+            } else {
+                cons(sym("fail"), None)
+            }
+        } else if ((al_eq(op, sym("tbz")) || al_eq(op, sym("tbnz"))) && (nth(1, ins) == r) && (nth(2, ins) == 63)) {
+            if ((xa_be_a64_post_tgt_lin(nth(3, ins), lbl_m, lin, trap_live) & rbit) == 0) {
+                xa_be_a64_post_unscale_insns(rest, r, rbit, lout, lbl_m, lin, trap_live, cons(ins, acc))
+            } else {
+                cons(sym("fail"), None)
+            }
+        } else if al_truthy(&(xa_be_a64_peep_kills_gpr_p(ins, r))) {
+            cons(sym("done"), xa_append_fast(reverse(acc), xs))
+        } else if ((al_eq(op, sym("bcond")) ||
+                al_eq(op, sym("cbz")) ||
+                al_eq(op, sym("cbnz")) ||
+                al_eq(op, sym("tbz")) ||
+                al_eq(op, sym("tbnz"))) &&
+            al_truthy(&({
+                let tgt = xa_be_a64_peep_br_tgt(ins);
+                (
+                    ((xa_be_a64_post_tgt_lin(tgt, lbl_m, lin, trap_live) & rbit) == 0) &&
+                    (al_eq(op, sym("bcond")) || (!(nth(1, ins) == r)))
+                )
+            }))) {
+            xa_be_a64_post_unscale_insns(rest, r, rbit, lout, lbl_m, lin, trap_live, cons(ins, acc))
+        } else if al_truthy(&(xa_be_a64_peep_not_reads_gpr_p(ins, r))) {
+            xa_be_a64_post_unscale_insns(rest, r, rbit, lout, lbl_m, lin, trap_live, cons(ins, acc))
+        } else {
+            cons(sym("fail"), None)
+        }
+    }
+}
+
+/// True when block `fwd` has no referenced or non-local label at entry (pure fallthrough from predecessor).
+// local
+fn xa_be_a64_post_pure_ft_p(fwd: Val, ref_m: Val) -> Val {
+    if fwd.is_none() {
+        true
+    } else if al_eq(head(head(fwd)), sym("lbl")) {
+        let l = nth(1, head(fwd));
+        if al_truthy(&(xa_be_a64_peep_local_lbl_p(l))) {
+            (if (!ref_m.contains_key(l)) { xa_be_a64_post_pure_ft_p(tail(fwd), ref_m) } else { None })
+        } else {
+            None
+        }
+    } else {
+        true
+    }
+}
+
+/// Extend unscaled narrow-load compare validation across up to `fuel` pure-fallthrough successor blocks.
+// local
+fn xa_be_a64_post_unscale_chain(rem: Val, r: Val, rbit: Val, lbl_m: Val, lin: Val, ref_m: Val, trap_live: Val, fuel: Val, out_blks: Val) -> Val {
+    if (rem.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let blk = head(rem);
+        let bid = nth(0, blk);
+        let fwd = reverse(nth(1, blk));
+        let lout = xa_be_a64_peep_blk_live_out(
+            nth(4, blk),
+            nth(5, blk),
+            nth(6, blk),
+            al_wrap((bid + 1)),
+            lbl_m,
+            lin,
+            trap_live,
+            None
+        );
+        if (!(al_truthy(&(xa_be_a64_post_pure_ft_p(fwd, ref_m))))) {
+            None
+        } else {
+            let res = xa_be_a64_post_unscale_insns(fwd, r, rbit, lout, lbl_m, lin, trap_live, None);
+            if al_eq(head(res), sym("done")) {
+                cons(reverse(cons(tail(res), out_blks)), tail(rem))
+            } else if (al_eq(head(res), sym("cont")) && al_truthy(&(nth(6, blk)))) {
+                xa_be_a64_post_unscale_chain(tail(rem), r, rbit, lbl_m, lin, ref_m, trap_live, al_wrap((fuel - 1)), cons(tail(res), out_blks))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Find `(narrow-load r ...); (ubfm r r 61 60)` inside `fwd`, returning `(pref-rev r . tail)` or nil.
+// local
+fn xa_be_a64_post_find_zld_lsl3(fwd: Val, pref_rev: Val) -> Val {
+    if (fwd.is_none() || tail(fwd).is_none()) {
+        None
+    } else {
+        let i0 = head(fwd);
+        let i1 = head(tail(fwd));
+        if (al_truthy(&(xa_be_a64_post_narrow_ld_p(head(i0)))) &&
+            al_eq(head(i1), sym("ubfm")) &&
+            al_truthy(&({
+                let r = nth(1, i0);
+                (
+                    (r >= 0) &&
+                    (
+                        (r <= 28) &&
+                        ((nth(1, i1) == r) && ((nth(2, i1) == r) && ((nth(3, i1) == 61) && (nth(4, i1) == 60))))
+                    )
+                )
+            }))) {
+            cons(cons(i0, pref_rev), cons(nth(1, i0), tail(tail(fwd))))
+        } else {
+            xa_be_a64_post_find_zld_lsl3(tail(fwd), cons(i0, pref_rev))
+        }
+    }
+}
+
+/// Flatten a list of forward instruction lists onto `acc` (reversed).
+// local
+fn xa_be_a64_post_flat_blks(lists: Val, acc: Val) -> Val {
+    if lists.is_none() {
+        acc
+    } else {
+        xa_be_a64_post_flat_blks(tail(lists), xa_rev_prepend(head(lists), acc))
+    }
+}
+
+/// Walk forward basic blocks, applying liveness-proven `cset/and-bit + cbz` fusion and narrow-load `lsl #3` compare unscaling.
+// local
+fn xa_be_a64_post_live_walk(blks: Val, lbl_m: Val, lin: Val, ref_m: Val, trap_live: Val, acc: Val, chg: Val) -> Val {
+    if blks.is_none() {
+        cons(chg, reverse(acc))
+    } else {
+        let blk = head(blks);
+        let bid = nth(0, blk);
+        let lout = xa_be_a64_peep_blk_live_out(
+            nth(4, blk),
+            nth(5, blk),
+            nth(6, blk),
+            al_wrap((bid + 1)),
+            lbl_m,
+            lin,
+            trap_live,
+            None
+        );
+        let tr = xa_be_a64_post_rw_blk_tail(nth(1, blk), lout);
+        let chg1 = (if al_truthy(&(chg)) { chg } else { head(tr) });
+        let fwd = reverse(tail(tr));
+        let zf = xa_be_a64_post_find_zld_lsl3(fwd, None);
+        if zf.is_none() {
+            xa_be_a64_post_live_walk(tail(blks), lbl_m, lin, ref_m, trap_live, xa_rev_prepend(fwd, acc), chg1)
+        } else {
+            let pref_rev = head(zf);
+            let r = head(tail(zf));
+            let tail_2 = tail(tail(zf));
+            let rbit = xa_be_a64_peep_gbit(r);
+            let r0 = xa_be_a64_post_unscale_insns(tail_2, r, rbit, lout, lbl_m, lin, trap_live, None);
+            if al_eq(head(r0), sym("done")) {
+                let nfwd = xa_append_fast(reverse(pref_rev), tail(r0));
+                xa_be_a64_post_live_walk(tail(blks), lbl_m, lin, ref_m, trap_live, xa_rev_prepend(nfwd, acc), true)
+            } else if (al_eq(head(r0), sym("cont")) && al_truthy(&(nth(6, blk)))) {
+                let ch = xa_be_a64_post_unscale_chain(tail(blks), r, rbit, lbl_m, lin, ref_m, trap_live, 16, None);
+                if ch.is_none() {
+                    xa_be_a64_post_live_walk(tail(blks), lbl_m, lin, ref_m, trap_live, xa_rev_prepend(fwd, acc), chg1)
+                } else {
+                    let nfwd0 = xa_append_fast(reverse(pref_rev), tail(r0));
+                    let acc1 = xa_be_a64_post_flat_blks(head(ch), xa_rev_prepend(nfwd0, acc));
+                    xa_be_a64_post_live_walk(tail(ch), lbl_m, lin, ref_m, trap_live, acc1, true)
+                }
+            } else {
+                xa_be_a64_post_live_walk(tail(blks), lbl_m, lin, ref_m, trap_live, xa_rev_prepend(fwd, acc), chg1)
+            }
+        }
+    }
+}
+
+/// True when `op` is a reg-indexed load/store whose base register is operand 2 (`(op rt base idx ...)`).
+// local
+fn xa_be_a64_post_idx_mem_p(op: Val) -> Val {
+    let __xar_case_k = op;
+    if __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") {
+        true
+    } else {
+        None
+    }
+}
+
+/// True when `(add-i 16 base disp)` + `i1` is an atomic `x16` base-displacement indexed load/store pair.
+// local
+fn xa_be_a64_post_add16_pair_p(i0: Val, i1: Val) -> Val {
+    if al_eq(head(i0), sym("add-i")) {
+        if (nth(1, i0) == 16) {
+            if al_truthy(&({
+                    let b = nth(2, i0);
+                    let disp = nth(3, i0);
+                    ((b >= 0) && ((b <= 28) && ((!(b == 16)) && ((disp >= 1) && (disp <= 4095)))))
+                })) {
+                if al_truthy(&(xa_be_a64_post_idx_mem_p(head(i1)))) {
+                    (
+                        (nth(2, i1) == 16) &&
+                        (
+                            (!(nth(3, i1) == 16)) &&
+                            (
+                                (!(al_truthy(&({
+                                    let __xar_case_k = head(i1);
+                                    if __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rx") {
+                                        true
+                                    } else {
+                                        None
+                                    }
+                                })))) ||
+                                (!(nth(1, i1) == 16))
+                            )
+                        )
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Return the first local label at the start of a block's forward instructions `fwd`, or nil.
+// local
+fn xa_be_a64_post_blk_entry_lbl(fwd: Val) -> Val {
+    if (pairp(fwd) &&
+        al_eq(head(head(fwd)), sym("lbl")) &&
+        al_truthy(&(xa_be_a64_peep_local_lbl_p(nth(1, head(fwd)))))) {
+        nth(1, head(fwd))
+    } else {
+        None
+    }
+}
+
+/// Find the largest block id `>= bid-h` in `bvec[i..n)` that branches to `lh`, or -1.
+// local
+fn xa_be_a64_post_find_max_back(bvec: Val, i: Val, n: Val, lh: Val, best: Val) -> Val {
+    if (i >= n) {
+        best
+    } else {
+        let succs = nth(4, al_vec_ref(bvec, i));
+        let nb = (if (pairp(succs) && (head(succs) == lh)) { i } else { best });
+        xa_be_a64_post_find_max_back(bvec, al_wrap((i + 1)), n, lh, nb)
+    }
+}
+
+/// True when no block outside `[lo .. hi]` has a branch targeting block `target-bid`.
+// local
+fn xa_be_a64_post_only_in_range_p(bvec: Val, i: Val, n: Val, lo: Val, hi: Val, target_bid: Val, lbl_m: Val) -> Val {
+    if (i >= n) {
+        true
+    } else if ((i >= lo) && (i <= hi)) {
+        xa_be_a64_post_only_in_range_p(bvec, al_wrap((i + 1)), n, lo, hi, target_bid, lbl_m)
+    } else {
+        let succs = nth(4, al_vec_ref(bvec, i));
+        let sl = (if pairp(succs) { head(succs) } else { None });
+        let tb = (if sl.is_none() { None } else { lbl_m.get(sl) });
+        if ((!tb.is_none()) && (tb == target_bid)) {
+            None
+        } else {
+            xa_be_a64_post_only_in_range_p(bvec, al_wrap((i + 1)), n, lo, hi, target_bid, lbl_m)
+        }
+    }
+}
+
+/// Collect out-of-line cold loop-wrap blocks `k > hi` (no fallthrough entry, only entered from `[lo .. hi]`, e.g. negative-index
+/// checks) jumping back into `[lo .. hi]`; returns `(ok . cold-bids)` or `(nil . nil)` if any true external entry exists.
+// local
+fn xa_be_a64_post_check_ext_entries(bvec: Val, i: Val, n: Val, lo: Val, hi: Val, lbl_m: Val, cold_acc: Val) -> Val {
+    if (i >= n) {
+        cons(true, cold_acc)
+    } else if ((i >= lo) && (i <= hi)) {
+        xa_be_a64_post_check_ext_entries(bvec, al_wrap((i + 1)), n, lo, hi, lbl_m, cold_acc)
+    } else {
+        let succs = nth(4, al_vec_ref(bvec, i));
+        let sl = (if pairp(succs) { head(succs) } else { None });
+        let tb = (if sl.is_none() { None } else { lbl_m.get(sl) });
+        if ((!tb.is_none()) && (tb >= lo) && (tb <= hi)) {
+            if ((i > hi) &&
+                (!(al_truthy(&(nth(6, al_vec_ref(bvec, al_wrap((i - 1)))))))) &&
+                al_truthy(&(xa_be_a64_post_only_in_range_p(bvec, 0, n, lo, hi, i, lbl_m)))) {
+                xa_be_a64_post_check_ext_entries(bvec, al_wrap((i + 1)), n, lo, hi, lbl_m, cons(i, cold_acc))
+            } else {
+                cons(None, None)
+            }
+        } else {
+            xa_be_a64_post_check_ext_entries(bvec, al_wrap((i + 1)), n, lo, hi, lbl_m, cold_acc)
+        }
+    }
+}
+
+/// Merge call-freedom and touch/write/exit-live masks of out-of-line cold wrap blocks `cold-bids` into loop summary `sum`.
+// local
+fn xa_be_a64_post_merge_cold_wrap(bvec: Val, cold_bids: Val, lo: Val, hi: Val, lbl_m: Val, lin: Val, trap_live: Val, touch: Val, write: Val, ex_live: Val) -> Val {
+    if cold_bids.is_none() {
+        vec![true, touch, write, ex_live]
+    } else {
+        let bid = head(cold_bids);
+        let blk = al_vec_ref(bvec, bid);
+        let im = xa_be_a64_post_loop_ins_masks(nth(1, blk), touch, write);
+        if (!(al_truthy(&(nth(0, im))))) {
+            vec![None, 0, 0, 0]
+        } else {
+            let el1 = if al_truthy(&(nth(6, blk))) {
+                (ex_live | {
+                    let nb = al_wrap((bid + 1));
+                    if mapp(lin) {
+                        let v = lin.get(nb);
+                        if v.is_none() {
+                            0
+                        } else {
+                            v
+                        }
+                    } else if ((nb >= 0) && (nb < lin.len())) {
+                        let v = al_vec_ref(lin, nb);
+                        if (v < 0) {
+                            0
+                        } else {
+                            v
+                        }
+                    } else {
+                        0
+                    }
+                })
+            } else {
+                ex_live
+            };
+            xa_be_a64_post_merge_cold_wrap(bvec, tail(cold_bids), lo, hi, lbl_m, lin, trap_live, nth(1, im), nth(2, im), (el1 | nth(5, blk)))
+        }
+    }
+}
+
+/// Scan instructions of one loop block for call-freedom and accumulate `(ok touch write)` masks.
+// local
+fn xa_be_a64_post_loop_ins_masks(insns: Val, touch: Val, write: Val) -> Val {
+    if insns.is_none() {
+        vec![true, touch, write]
+    } else {
+        let ins = head(insns);
+        let op = head(ins);
+        if (al_eq(op, sym("bl")) ||
+            al_eq(op, sym("blr")) ||
+            al_eq(op, sym("br")) ||
+            al_eq(op, sym("svc")) ||
+            al_eq(op, sym("b-far"))) {
+            vec![None, 0, 0]
+        } else {
+            let ud = xa_be_a64_peep_live_ud(ins, 477630463, 477626369, None);
+            let u = (ud & 536870911);
+            let d = ((ud >> 29) & 536870911);
+            xa_be_a64_post_loop_ins_masks(tail(insns), (touch | (u | d)), (write | d))
+        }
+    }
+}
+
+/// Scan loop blocks `[i .. hi]` for call-freedom, reg touch/write masks, and exit live-in mask.
+// local
+fn xa_be_a64_post_loop_summary(bvec: Val, i: Val, hi: Val, lo: Val, lbl_m: Val, lin: Val, trap_live: Val, touch: Val, write: Val, ex_live: Val) -> Val {
+    if (i > hi) {
+        vec![true, touch, write, ex_live]
+    } else {
+        let blk = al_vec_ref(bvec, i);
+        let im = xa_be_a64_post_loop_ins_masks(nth(1, blk), touch, write);
+        if (!(al_truthy(&(nth(0, im))))) {
+            vec![None, 0, 0, 0]
+        } else {
+            let succs = nth(4, blk);
+            let sl = (if pairp(succs) { head(succs) } else { None });
+            let tb = (if sl.is_none() { None } else { lbl_m.get(sl) });
+            let el1 = (if sl.is_none() { ex_live } else { (if ((!tb.is_none()) && (tb >= lo) && (tb <= hi)) { ex_live } else { (ex_live | xa_be_a64_post_tgt_lin(sl, lbl_m, lin, trap_live)) }) });
+            let el2 = if ((i == hi) && al_truthy(&(nth(6, blk)))) {
+                (el1 | {
+                    let nb = al_wrap((hi + 1));
+                    if mapp(lin) {
+                        let v = lin.get(nb);
+                        if v.is_none() {
+                            0
+                        } else {
+                            v
+                        }
+                    } else if ((nb >= 0) && (nb < lin.len())) {
+                        let v = al_vec_ref(lin, nb);
+                        if (v < 0) {
+                            0
+                        } else {
+                            v
+                        }
+                    } else {
+                        0
+                    }
+                })
+            } else {
+                (el1 | nth(5, blk))
+            };
+            xa_be_a64_post_loop_summary(bvec, al_wrap((i + 1)), hi, lo, lbl_m, lin, trap_live, nth(1, im), nth(2, im), el2)
+        }
+    }
+}
+
+/// Build list of free caller-saved scratch registers in `{15..8}` absent from `busy`.
+// local
+fn xa_be_a64_post_free_regs(r: Val, busy: Val, acc: Val) -> Val {
+    if (r > 15) {
+        acc
+    } else {
+        xa_be_a64_post_free_regs(al_wrap((r + 1)), busy, (if ((busy & al_wrap((1 << (r & 63)))) == 0) { cons(r, acc) } else { acc }))
+    }
+}
+
+/// Prove `x16` is dead across the remainder of a basic block `tail` given exact block live-out `lout`.
+// local
+fn xa_be_a64_post_x16_dead_blk_p(tail_2: Val, lout: Val) -> Val {
+    if tail_2.is_none() {
+        ((lout & 65536) == 0)
+    } else {
+        let ins = head(tail_2);
+        let op = head(ins);
+        if al_truthy(&(xa_be_a64_peep_kills_gpr_p(ins, 16))) {
+            true
+        } else if (al_eq(op, sym("b")) ||
+            al_eq(op, sym("bcond")) ||
+            al_eq(op, sym("ret")) ||
+            al_eq(op, sym("brk"))) {
+            xa_be_a64_post_x16_dead_blk_p(tail(tail_2), lout)
+        } else if (al_eq(op, sym("cbz")) ||
+            al_eq(op, sym("cbnz")) ||
+            al_eq(op, sym("tbz")) ||
+            al_eq(op, sym("tbnz"))) {
+            if (nth(1, ins) == 16) {
+                None
+            } else {
+                xa_be_a64_post_x16_dead_blk_p(tail(tail_2), lout)
+            }
+        } else if al_truthy(&(xa_be_a64_peep_not_reads_gpr_p(ins, 16))) {
+            xa_be_a64_post_x16_dead_blk_p(tail(tail_2), lout)
+        } else {
+            None
+        }
+    }
+}
+
+/// Collect loop-invariant `(base . disp)` pairs inside `fwd` eligible for hoisting into `free-rs`.
+// local
+fn xa_be_a64_post_collect_a16(fwd: Val, lout: Val, lwrite: Val, free_rs: Val, pm: Val, hoists: Val) -> Val {
+    if (fwd.is_none() || tail(fwd).is_none() || free_rs.is_none()) {
+        vec![pm, hoists, free_rs]
+    } else {
+        let i0 = head(fwd);
+        let i1 = head(tail(fwd));
+        let tail_2 = tail(tail(fwd));
+        if (al_truthy(&(xa_be_a64_post_add16_pair_p(i0, i1))) &&
+            al_truthy(&({
+                let b = nth(2, i0);
+                ((lwrite & al_wrap((1 << (b & 63)))) == 0)
+            })) &&
+            al_truthy(&(xa_be_a64_post_x16_dead_blk_p(tail_2, lout)))) {
+            let key = cons(nth(2, i0), nth(3, i0));
+            if pm.contains_key(key) {
+                xa_be_a64_post_collect_a16(tail_2, lout, lwrite, free_rs, pm, hoists)
+            } else {
+                let rf = head(free_rs);
+                xa_be_a64_post_collect_a16(tail_2, lout, lwrite, tail(free_rs), map_put(pm, key, rf), cons(vec![sym("add-i"), rf, nth(2, i0), nth(3, i0)], hoists))
+            }
+        } else {
+            xa_be_a64_post_collect_a16(tail(fwd), lout, lwrite, free_rs, pm, hoists)
+        }
+    }
+}
+
+/// Collect hoistable `(base . disp)` pairs across loop blocks `[i .. hi]`.
+// local
+fn xa_be_a64_post_collect_loop_a16(bvec: Val, i: Val, hi: Val, lbl_m: Val, lin: Val, trap_live: Val, lwrite: Val, free_rs: Val, pm: Val, hoists: Val) -> Val {
+    if ((i > hi) || free_rs.is_none()) {
+        cons(pm, reverse(hoists))
+    } else {
+        let blk = al_vec_ref(bvec, i);
+        let lout = xa_be_a64_peep_blk_live_out(
+            nth(4, blk),
+            nth(5, blk),
+            nth(6, blk),
+            al_wrap((i + 1)),
+            lbl_m,
+            lin,
+            trap_live,
+            None
+        );
+        let r = xa_be_a64_post_collect_a16(reverse(nth(1, blk)), lout, lwrite, free_rs, pm, hoists);
+        xa_be_a64_post_collect_loop_a16(bvec, al_wrap((i + 1)), hi, lbl_m, lin, trap_live, lwrite, nth(2, r), nth(0, r), nth(1, r))
+    }
+}
+
+/// Rewrite hoisted `(add-i 16 base disp); (op rt 16 idx ...)` pairs in `fwd` to `(op rt rf idx ...)`,
+/// verifying `x16` is dead after each individual rewritten site so live `x16` consumers are never broken.
+// local
+fn xa_be_a64_post_rw_a16(fwd: Val, lout: Val, pm: Val, acc: Val) -> Val {
+    if fwd.is_none() {
+        reverse(acc)
+    } else if tail(fwd).is_none() {
+        reverse(cons(head(fwd), acc))
+    } else {
+        let i0 = head(fwd);
+        let i1 = head(tail(fwd));
+        let tail_2 = tail(tail(fwd));
+        if (al_truthy(&(xa_be_a64_post_add16_pair_p(i0, i1))) &&
+            al_truthy(&(xa_be_a64_post_x16_dead_blk_p(tail_2, lout)))) {
+            let rf = pm.get(cons(nth(2, i0), nth(3, i0)));
+            if rf.is_none() {
+                xa_be_a64_post_rw_a16(tail(fwd), lout, pm, cons(i0, acc))
+            } else {
+                let ni1 = cons(head(i1), cons(nth(1, i1), cons(rf, tail(tail(tail(i1))))));
+                xa_be_a64_post_rw_a16(tail_2, lout, pm, cons(ni1, acc))
+            }
+        } else {
+            xa_be_a64_post_rw_a16(tail(fwd), lout, pm, cons(i0, acc))
+        }
+    }
+}
+
+/// Emit rewritten loop blocks `[i .. hi]` onto reversed `acc`, passing each block's exact `lout` for per-site `x16` safety.
+// local
+fn xa_be_a64_post_emit_hoisted_loop(bvec: Val, i: Val, hi: Val, lbl_m: Val, lin: Val, trap_live: Val, pm: Val, acc: Val) -> Val {
+    if (i > hi) {
+        acc
+    } else {
+        let blk = al_vec_ref(bvec, i);
+        let lout = xa_be_a64_peep_blk_live_out(
+            nth(4, blk),
+            nth(5, blk),
+            nth(6, blk),
+            al_wrap((i + 1)),
+            lbl_m,
+            lin,
+            trap_live,
+            None
+        );
+        let nfwd = xa_be_a64_post_rw_a16(reverse(nth(1, blk)), lout, pm, None);
+        xa_be_a64_post_emit_hoisted_loop(bvec, al_wrap((i + 1)), hi, lbl_m, lin, trap_live, pm, xa_rev_prepend(nfwd, acc))
+    }
+}
+
+/// Walk block vector `bvec[i..n)`, hoisting loop-invariant `(add-i 16 base disp)` out of call-free single-entry loops
+/// into dead caller-saved registers `x8..x15` right before the loop header label (0 privileged AIR ops, 100% GC-safe).
+// local
+fn xa_be_a64_post_hoist_loop_walk(bvec: Val, i: Val, n: Val, lbl_m: Val, lin: Val, trap_live: Val, acc: Val, chg: Val) -> Val {
+    if (i >= n) {
+        cons(chg, reverse(acc))
+    } else {
+        let blk = al_vec_ref(bvec, i);
+        let fwd = reverse(nth(1, blk));
+        let lh = if ((i > 0) && al_truthy(&(nth(6, al_vec_ref(bvec, al_wrap((i - 1))))))) {
+            xa_be_a64_post_blk_entry_lbl(fwd)
+        } else {
+            None
+        };
+        let hi = (if lh.is_none() { -1 } else { xa_be_a64_post_find_max_back(bvec, i, n, lh, -1) });
+        let ext = if (hi < i) {
+            cons(None, None)
+        } else {
+            xa_be_a64_post_check_ext_entries(bvec, 0, n, i, hi, lbl_m, None)
+        };
+        if (!al_truthy(&(head(ext)))) {
+            xa_be_a64_post_hoist_loop_walk(bvec, al_wrap((i + 1)), n, lbl_m, lin, trap_live, xa_rev_prepend(fwd, acc), chg)
+        } else {
+            let sum0 = xa_be_a64_post_loop_summary(bvec, i, hi, i, lbl_m, lin, trap_live, 0, 0, 0);
+            let sum_2 = if al_truthy(&(nth(0, sum0))) {
+                xa_be_a64_post_merge_cold_wrap(bvec, tail(ext), i, hi, lbl_m, lin, trap_live, nth(1, sum0), nth(2, sum0), nth(3, sum0))
+            } else {
+                sum0
+            };
+            let free_rs = if al_truthy(&(nth(0, sum_2))) {
+                xa_be_a64_post_free_regs(8, (nth(1, sum_2) | nth(3, sum_2)), None)
+            } else {
+                None
+            };
+            if free_rs.is_none() {
+                xa_be_a64_post_hoist_loop_walk(bvec, al_wrap((i + 1)), n, lbl_m, lin, trap_live, xa_rev_prepend(fwd, acc), chg)
+            } else {
+                let hc = xa_be_a64_post_collect_loop_a16(bvec, i, hi, lbl_m, lin, trap_live, nth(2, sum_2), free_rs, HashMap::new(), None);
+                let pm = head(hc);
+                let hoists = tail(hc);
+                if hoists.is_none() {
+                    xa_be_a64_post_hoist_loop_walk(bvec, al_wrap((i + 1)), n, lbl_m, lin, trap_live, xa_rev_prepend(fwd, acc), chg)
+                } else {
+                    let acc1 = xa_be_a64_post_emit_hoisted_loop(bvec, i, hi, lbl_m, lin, trap_live, pm, xa_rev_prepend(hoists, acc));
+                    xa_be_a64_post_hoist_loop_walk(bvec, al_wrap((hi + 1)), n, lbl_m, lin, trap_live, acc1, true)
+                }
+            }
+        }
+    }
+}
+
+/// True when `xs` contains an indirect branch (`br`) or any non-local label after function entry (e.g. jump-table targets `xjtb_*`).
+// local
+fn xa_be_a64_post_unsafe_cfg_p(xs: Val, first_p: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if al_eq(op, sym("br")) {
+            true
+        } else if (al_eq(op, sym("lbl")) &&
+            (!al_truthy(&(first_p))) &&
+            (!(al_truthy(&(xa_be_a64_peep_local_lbl_p(nth(1, ins))))))) {
+            true
+        } else {
+            xa_be_a64_post_unsafe_cfg_p(tail(xs), None)
+        }
+    }
+}
+
+/// Zero-alloc prescan for liveness-dependent post-RA rewrites (`cset`/`and-bm(1-bit)` before `cbz`/`cbnz`, narrow-ld + `lsl #3`, or `add-i 16` + indexed mem).
+pub fn xa_be_a64_peep_has_post_live_p(xs: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        None
+    } else if al_truthy(&({
+        let i0 = head(xs);
+        let i1 = head(tail(xs));
+        if ((al_eq(head(i0), sym("cset")) || (al_eq(head(i0), sym("and-bm")) && (nth(4, i0) == 0))) &&
+                (al_eq(head(i1), sym("cbz")) || al_eq(head(i1), sym("cbnz"))) &&
+                (nth(1, i0) == nth(1, i1))) {
+            true
+        } else {
+            al_or(
+                if al_truthy(&(xa_be_a64_post_narrow_ld_p(head(i0)))) {
+                    (
+                        al_eq(head(i1), sym("ubfm")) &&
+                        (
+                            (nth(1, i0) == nth(1, i1)) &&
+                            ((nth(1, i1) == nth(2, i1)) && ((nth(3, i1) == 61) && (nth(4, i1) == 60)))
+                        )
+                    )
+                } else {
+                    None
+                },
+                || xa_be_a64_post_add16_pair_p(i0, i1)
+            )
+        }
+    })) {
+        true
+    } else {
+        xa_be_a64_peep_has_post_live_p(tail(xs))
+    }
+}
+
+/// Collect external `xfn_*` tail-call targets in `xs` into a conservative `call-use-m` (`x0..x11` live; `x12..x15` never AArch64 ABI args).
+// local
+fn xa_be_a64_post_tc_use_map(xs: Val, m: Val) -> Val {
+    if xs.is_none() {
+        m
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (al_eq(op, sym("b")) &&
+            stringp(nth(1, ins)) &&
+            al_truthy(&(xa_be_a64_str_pfx_p(nth(1, ins), "xfn_")))) {
+            xa_be_a64_post_tc_use_map(tail(xs), map_put(m, nth(1, ins), 4095))
+        } else {
+            xa_be_a64_post_tc_use_map(tail(xs), m)
+        }
+    }
+}
+
+/// Run GC-root-safe backward-liveness post-RA pass (skips functions with local `adr-lbl`, `br`, or non-entry non-local labels such as `xjtb_*`):
+/// applies `cset`/`and-bit` fusion, narrow-load `lsl #3` unscaling, and call-free loop `(add-i 16 base disp)` hoisting.
+/// Passes `raw-mv-p = t` conservatively so `x1..x7` return lanes are always preserved in raw multi-value functions.
+pub fn xa_be_a64_peep_post_live(ir: Val, ref_m: Val) -> Val {
+    if al_truthy(&(xa_be_a64_post_unsafe_cfg_p(ir, true))) {
+        ir
+    } else {
+        let tc_m0 = xa_be_a64_post_tc_use_map(ir, HashMap::new());
+        let tc_m = (if (tc_m0.len() > 0) { tc_m0 } else { None });
+        let sp = xa_be_a64_peep_split_blks_ex(ir, 0, None, None, None, 0, 0, 477630463, 477626369, tc_m, true, None, HashMap::new(), None);
+        let rev_blks = nth(0, sp);
+        let lbl_m = nth(1, sp);
+        let has_ladr = nth(2, sp);
+        if al_truthy(&(has_ladr)) {
+            ir
+        } else {
+            let lin = xa_be_a64_peep_live_solve(rev_blks, lbl_m, HashMap::new(), 477626369, tc_m, 32);
+            let fwd_blks = reverse(rev_blks);
+            let res = xa_be_a64_post_live_walk(fwd_blks, lbl_m, lin, ref_m, 477626369, None, None);
+            let ir1 = (if al_truthy(&(head(res))) { tail(res) } else { ir });
+            let bvec = if al_truthy(&(head(res))) {
+                {
+                    let sp2 = xa_be_a64_peep_split_blks_ex(ir1, 0, None, None, None, 0, 0, 477630463, 477626369, tc_m, true, None, HashMap::new(), None);
+                    if al_truthy(&(nth(2, sp2))) {
+                        None
+                    } else {
+                        vec![
+                            xa_air_list_to_vec(reverse(nth(0, sp2))),
+                            nth(1, sp2),
+                            xa_be_a64_peep_live_solve(nth(0, sp2), nth(1, sp2), HashMap::new(), 477626369, tc_m, 32)
+                        ]
+                    }
+                }
+            } else {
+                vec![xa_air_list_to_vec(fwd_blks), lbl_m, lin]
+            };
+            if bvec.is_none() {
+                ir1
+            } else {
+                let hr = xa_be_a64_post_hoist_loop_walk(nth(0, bvec), 0, (nth(0, bvec)).len(), nth(1, bvec), nth(2, bvec), 477626369, None, None);
+                if al_truthy(&(head(hr))) {
+                    tail(hr)
+                } else {
+                    ir1
+                }
+            }
+        }
+    }
 }
 
