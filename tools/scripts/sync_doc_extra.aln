@@ -1,13 +1,16 @@
-;;; tools/scripts/sync_doc_extra.aln -- Additional pure doc-hygiene guards ([DUP-LINE] and verify brace-summary sync)
+;;; tools/scripts/sync_doc_extra.aln -- Additional pure doc-hygiene guards
 ;;;
-;;; Zero-import pure (--caps none --strict-types) helper module imported by sync_doc_hygiene:
+;;; Zero-import pure (--caps none --strict-types) helper module imported by sync_doc_hygiene and sync-doc-links:
 ;;;   1. [DUP-LINE]: detects accidental near-consecutive duplicate unindented long prose lines (>= 120 B)
 ;;;      outside fenced code blocks and HTML comments.
 ;;;   2. [VERIFY-TARGET-DOC] brace-group sync: verifies every `make verify` (`verify-{a,b,...}`) brace
 ;;;      summary stays in exact sync with Makefile `verify:` prerequisites.
+;;;   3. [CODE-HOME-LEAK]: catches hardcoded local /home/<user>/ and /Users/<user>/ paths in code/tests.
+;;;   4. [X64-OPCODE-MAX]: verifies x86-64 opcode ceilings (0..N) in core docs match live src/xa_ir_asm.aln.
 
 (module sync_doc_extra
-  (export sde-check-dup-lines sde-check-verify-brace-groups sde-check-code-home-line)
+  (export sde-check-dup-lines sde-check-verify-brace-groups sde-check-code-home-line
+          sde-extract-x64-max-opcode sde-check-x64-opcode-doc)
 
   ;; ===========================================================================
   ;; Shared Pure Scanning Helpers
@@ -422,4 +425,179 @@
                  errs-rev)))
       (if (sde-code-users-leak-loop line 0 n)
         (cons (cat "[CODE-HOME-LEAK] " rel ":" (str ln) ": hardcoded local home path '/Users/'") e1)
-        e1))))
+        e1)))
+
+  ;; ===========================================================================
+  ;; Guard 4: [X64-OPCODE-MAX] x86-64 Encoder Opcode Ceiling Sync
+  ;; ===========================================================================
+
+  ;; Returns t when byte b is an ASCII decimal digit.
+  (def- sde-digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Skips horizontal ASCII whitespace forward from i up to n.
+  (def- sde-skip-hws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (sde-hws-p (byte s i)))
+      (sde-skip-hws s (fx+ i 1) n)
+      i))
+
+  ;; Skips horizontal ASCII whitespace backward ending before i.
+  (def- sde-rskip-hws ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (sde-hws-p (byte s (fx- i 1))))
+      (sde-rskip-hws s (fx- i 1))
+      i))
+
+  ;; Skips inline Markdown emphasis/code wrappers (` and *) backward before i.
+  (def- sde-rskip-md-wrap ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (let ((b (byte s (fx- i 1)))) (or (fx= b 96) (fx= b 42))))
+      (sde-rskip-md-wrap s (fx- i 1))
+      i))
+
+  ;; Skips inline Markdown emphasis/code wrappers (` and *) forward from i up to n.
+  (def- sde-skip-md-wrap ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 96) (fx= b 42))))
+      (sde-skip-md-wrap s (fx+ i 1) n)
+      i))
+
+  ;; Parses a bounded non-negative decimal integer (< 1e9) starting at i, returning (val . end-idx) or nil.
+  (def- sde-parse-uint-loop ((s str) (i i64) (n i64) (acc i64) (got bool)) -> (? (pair i64 i64))
+    (cond
+      ((and (fx< i n) (sde-digit-p (byte s i)))
+       (if (fx>= acc 100000000)
+         nil
+         (sde-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) t)))
+      (got (cons acc i))
+      (t nil)))
+
+  ;; Returns the byte offset of the first unquoted Lisp comment `;` in line, or n when absent.
+  (def- sde-lisp-code-end ((line str) (i i64) (n i64) (in-str bool)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte line i)))
+        (cond
+          ((and in-str (fx= b 92)) (sde-lisp-code-end line (fx+ i 2) n t))
+          ((fx= b 34) (sde-lisp-code-end line (fx+ i 1) n (not in-str)))
+          ((and (not in-str) (fx= b 59)) i)
+          (t (sde-lisp-code-end line (fx+ i 1) n in-str))))))
+
+  ;; Scans code prefix [pos..n) of one src/xa_ir_asm.aln line for ((equal op "...") N) clauses.
+  (def- sde-scan-asm-line-loop ((line str) (pos i64) (n i64) (best i64)) -> i64
+    (let ((hit (string-find line "((equal op \"" pos)))
+      (if (or (fx< hit 0) (fx>= hit n))
+        best
+        (let ((q2 (string-find line "\")" (fx+ hit 12))))
+          (if (or (fx< q2 0) (fx>= q2 n))
+            best
+            (let* ((d0 (sde-skip-hws line (fx+ q2 2) n))
+                   (pr (sde-parse-uint-loop line d0 n 0 nil))
+                   (next-best
+                     (if (and (not (null pr))
+                              (let ((e (cdr pr)))
+                                (or (fx>= e n) (fx= (byte line e) 41) (sde-hws-p (byte line e)))))
+                       (if (fx> (car pr) best) (car pr) best)
+                       best)))
+              (sde-scan-asm-line-loop line (fx+ q2 2) n next-best)))))))
+
+  ;; Iterates over src/xa_ir_asm.aln lines to find the highest numeric opcode ID, or -1 if absent.
+  (def- sde-extract-x64-max-loop ((lines (list str)) (best i64)) -> i64
+    (if (null lines)
+      best
+      (let* ((line (sde-strip-cr (car lines)))
+             (code-n (sde-lisp-code-end line 0 (len line) nil))
+             (next-best (if (fx> code-n 0) (sde-scan-asm-line-loop line 0 code-n best) best)))
+        (sde-extract-x64-max-loop (cdr lines) next-best))))
+
+  ;; Extracts the highest numeric x86-64 opcode ID declared in src/xa_ir_asm.aln, or -1 when unparseable.
+  (def sde-extract-x64-max-opcode ((raw str)) -> i64
+    (sde-extract-x64-max-loop (sde-split-byte raw 10) -1))
+
+  ;; Strips HTML comments from one line, returning (next-in-comm . visible-text).
+  (def- sde-strip-html-comm-loop ((line str) (i i64) (n i64) (in-comm bool) (acc (list str))) -> (pair bool str)
+    (cond
+      ((fx>= i n) (cons in-comm (apply cat (reverse acc))))
+      (in-comm
+       (let ((ce (string-find line "-->" i)))
+         (if (fx< ce 0)
+           (cons t (apply cat (reverse acc)))
+           (sde-strip-html-comm-loop line (fx+ ce 3) n nil acc))))
+      (t
+       (let ((cs (string-find line "<!--" i)))
+         (if (fx< cs 0)
+           (cons nil (apply cat (reverse (cons (sub line i n) acc))))
+           (sde-strip-html-comm-loop line (fx+ cs 4) n t (cons (sub line i cs) acc)))))))
+
+  ;; Returns t when byte before hit can precede an opcode range without merging into a number or identifier.
+  (def- sde-range-before-ok-p ((line str) (hit i64)) -> bool
+    (if (fx= hit 0)
+      t
+      (let ((prev (byte line (fx- hit 1))))
+        (and (not (sde-digit-p prev)) (not (fx= prev 46)) (not (sde-target-ch-p prev))))))
+
+  ;; Returns t when lline[e2..n) begins with the whole word "opcode" or "opcodes".
+  (def- sde-opcode-word-at-p ((lline str) (e2 i64) (n i64)) -> bool
+    (if (and (fx<= (fx+ e2 6) n) (sde-ci-at-p lline e2 "opcode" 0 6))
+      (let* ((a1 (fx+ e2 6))
+             (a2 (if (and (fx< a1 n) (fx= (byte lline a1) 115)) (fx+ a1 1) a1)))
+        (or (fx>= a2 n) (not (sde-target-ch-p (byte lline a2)))))
+      nil))
+
+  ;; Returns t when "0..N" at hit..end is immediately preceded by "opcodes" or followed by "opcode(s)".
+  (def- sde-opcode-range-adj-p ((lline str) (hit i64) (end i64) (n i64)) -> bool
+    (let* ((p1 (sde-rskip-md-wrap lline hit))
+           (p2 (sde-rskip-hws lline p1))
+           (pre-ok (and (fx< p2 p1) (fx>= p2 7) (sde-ci-at-p lline (fx- p2 7) "opcodes" 0 7)
+                        (or (fx= p2 7) (not (sde-target-ch-p (byte lline (fx- p2 8)))))))
+           (e1 (sde-skip-md-wrap lline end n))
+           (e2 (sde-skip-hws lline e1 n))
+           (post-ok (and (fx> e2 e1) (sde-opcode-word-at-p lline e2 n))))
+      (or pre-ok post-ok)))
+
+  ;; Scans visible text of one doc line for adjacent opcode 0..N ranges diverging from live-max.
+  (def- sde-scan-opcode-doc-line ((doc-rel str) (ln i64) (lline str) (pos i64) (n i64)
+                                  (live-max i64) (errs-rev (list str))) -> (list str)
+    (let ((hit (string-find lline "0.." pos)))
+      (if (fx< hit 0)
+        errs-rev
+        (let* ((pr (if (sde-range-before-ok-p lline hit)
+                     (sde-parse-uint-loop lline (fx+ hit 3) n 0 nil)
+                     nil))
+               (next-errs
+                 (if (and (not (null pr))
+                          (let ((e (cdr pr)))
+                            (and (or (fx>= e n)
+                                     (and (not (sde-digit-p (byte lline e)))
+                                          (not (fx= (byte lline e) 46))))
+                                 (sde-opcode-range-adj-p lline hit e n)))
+                          (not (fx= (car pr) live-max)))
+                   (cons (cat "[X64-OPCODE-MAX] " doc-rel ":" (str ln)
+                              ": stale x86-64 opcode ceiling '0.." (str (car pr))
+                              "' (live src/xa_ir_asm.aln max is '0.." (str live-max) "')")
+                         errs-rev)
+                   errs-rev)))
+          (sde-scan-opcode-doc-line doc-rel ln lline (fx+ hit 3) n live-max next-errs)))))
+
+  ;; Iterates over lines of doc-rel outside code fences and HTML comments checking 0..N opcode ceilings.
+  (def- sde-check-x64-opcode-loop ((doc-rel str) (lines (list str)) (ln i64) (fstate (? (pair i64 i64)))
+                                   (in-comm bool) (live-max i64) (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let* ((line (sde-strip-cr (car lines)))
+             (fst (sde-step-fence line fstate))
+             (is-code (car fst))
+             (next-f (cdr fst)))
+        (if is-code
+          (sde-check-x64-opcode-loop doc-rel (cdr lines) (fx+ ln 1) next-f in-comm live-max errs-rev)
+          (let* ((hc (sde-strip-html-comm-loop line 0 (len line) in-comm nil))
+                 (next-c (car hc))
+                 (vis (cdr hc))
+                 (lline (sde-ascii-lower vis))
+                 (next-errs
+                   (if (and (fx>= (string-find lline "0.." 0) 0)
+                            (fx>= (string-find lline "opcode" 0) 0))
+                     (sde-scan-opcode-doc-line doc-rel ln lline 0 (len lline) live-max errs-rev)
+                     errs-rev)))
+            (sde-check-x64-opcode-loop doc-rel (cdr lines) (fx+ ln 1) next-f next-c live-max next-errs))))))
+
+  ;; Verifies that adjacent x86-64 opcode ceiling ranges (0..N) in doc-rel match live-max from src/xa_ir_asm.aln.
+  (def sde-check-x64-opcode-doc ((doc-rel str) (lines (list str)) (live-max i64)) -> (list str)
+    (sde-check-x64-opcode-loop doc-rel lines 1 nil nil live-max nil)))

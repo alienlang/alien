@@ -4,7 +4,7 @@
 
 Alien emits standalone, static Linux ELF64 executables by default (on a [native macOS Apple Silicon host](#native-macos-apple-silicon-host-build), the default is an arm64 Mach-O executable linked by `clang`).
 
-It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly modules, without an external assembler. Use the target's linker or archiver to embed a native object in C, C++, Rust, or Swift; WebAssembly modules load directly in a compatible host.
+It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly modules, without an external assembler. Use the target's linker or archiver to embed a native object in C, C++, Rust, or Swift; WebAssembly modules load directly in a compatible host. Automatic sound runtime dead-stripping and closed-world capability shaking trim unused runtime helpers across Linux x86-64/AArch64 ELF64 (bare static zero-libc ELF64 down to `64.4 KB` x86-64 / `55.4 KB` AArch64; Hello CLI `80.2 KB` / `70.5 KB`), Apple Mach-O `.o` (`--lib` `75.1 KB`), and Win64 COFF `.obj` (`--lib` `92.6 KB`).
 
 ## 1. Supported Targets & Default Static Invariant
 
@@ -630,7 +630,7 @@ All nine flags are opt-in and off by default (default `.wasm` output is byte-ide
 
 ### WebAssembly SIMD128 Auto-Vectorization
 
-`-O2` auto-vectorizes on both `wasm32` targets identically to x86-64 and AArch64: every AIR `v.*` op lowers to WebAssembly SIMD128 (`v128`, `0xFD` prefix) running on Node/V8, Bun/JSC, and browsers.
+`-O2` auto-vectorizes on both `wasm32` targets identically to x86-64 and AArch64: every AIR `v.*` op lowers to WebAssembly SIMD128 (`v128`, `0xFD` prefix) with 2x128-bit legalization, paired `offset=16` bounds-check fusion, and native 2-block loops running on Node/V8, Bun/JSC, and browsers.
 
 - Results are bit-identical to `-O1` and native targets including NaN payloads and signed zeros (`v.min`/`v.max` use `pmin`/`pmax` with swapped operands; see [AIR: Backend Kits](AIR.md#11-backend-kits)).
 - SIMD loads/stores fold positive offsets up to 4,096 bytes while keeping Alien bounds errors recoverable; horizontal reductions preserve lane order and wide `f32` intermediates.

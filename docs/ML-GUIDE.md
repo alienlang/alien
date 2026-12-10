@@ -161,7 +161,7 @@ Do not modify input files while a reader is open.
     - Active GPU stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` + `mma.sync.aligned.m16n8k16`), native-BSHD FlashAttention-2, GPU PagedAttention & W4A16/W8A16 MMA / Turbo GEMV, fused `ROPE_PAGED_KV_WRITE`, CUDA Graphs, 4xA100 P2P IPC / Host-SHM DDIO + NCCL TP/FSDP, and DLPack CPU offload.
     - AVX-512F/BF16/VNNI CPU microkernels (`140/144` Genoa scale CPU wins, `53/7/0` A100-80GB Llama-3 inference), plus full LLM serving and closed-loop online RLVR.
     - Single-GPU A100 `gpt-f32` training is a parity-verified win (`1.007x` PyTorch 2.17, `1.057x` JAX 0.12.1).
-    - Strict 5-step BF16 training parity (7/8 cells currently `parity_failed`; timing-only `1.080x-1.281x` PT / `1.070x-1.184x` JAX), Blackwell `tcgen05`, and multi-node IB RDMA are not yet completed (Hopper `sm_90a` WGMMA+TMA and cuBLASLt FP8 are landed in `lib/ml/cuda_sm90a_wgmma.aln` and `lib/ml/cuda_fp8_lt.aln`).
+    - Strict 5-step BF16 training parity (7/8 cells currently `parity_failed`; timing-only `1.080x-1.281x` PT / `1.070x-1.184x` JAX), Blackwell `tcgen05`, and multi-node IB RDMA are not yet completed (Hopper `sm_90a` WGMMA+TMA, 4-stage SW128 RecSys pipeline, and cuBLASLt FP8 are landed in `lib/ml/cuda_sm90a_wgmma.aln`, `lib/ml/cuda_recsys_sm90a_pipe.aln`, and `lib/ml/cuda_fp8_lt.aln`).
 
 ---
 
@@ -2226,18 +2226,18 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - [`examples/ml/train_minigpt.aln`](../examples/ml/train_minigpt.aln), [`examples/ml/train_ddp_minigpt.aln`](../examples/ml/train_ddp_minigpt.aln), [`examples/ml/gpt2_lora_demo.aln`](../examples/ml/gpt2_lora_demo.aln), [`examples/ml/train_dlrm.aln`](../examples/ml/train_dlrm.aln).
   - [`serve_llm.aln` HTTP/SSE self-test](../examples/ml/serve_llm.aln): runs via `./build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main`.
 - **Standalone Test, Benchmark & Utility Runners**: [`tests/ml/run_ml_tests.aln`](../tests/ml/run_ml_tests.aln), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and the opt-in native checkpoint/scorecard/recommender CLIs and batching model server in [`tools/aln/`](../tools/aln/README.md) (`make build-aln-tools`).
-- **Library Modules (`lib/ml/`, 276 `.aln` modules total; 160 primary domain modules highlighted below)**:
+- **Library Modules (`lib/ml/`, 276 `.aln` modules total; 167 primary domain modules highlighted below)**:
   - **Numeric substrate & formal proofs (14)**:
     - Core: `num.aln`, `math_pure.aln`, `bin_codec.aln`, `philox.aln`, `shape.aln`.
     - Extracted proofs: `verify_num.aln`, `verify_pytree.aln`, `verify_gpu.aln`, `verify_fusion_laws.aln`, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln` (209 extracted + 143 hand-modeled in `bench/verify/ml/*.lean` = 352 total, `0 sorry`).
   - **Alien-S-GPU, certifying tile DSL & codegen backends (19)**:
     - IR & DSL: `gpu_ir.aln`, `gpu_fe.aln`, `gpu_verify.aln`, `gpu_bank_check.aln`, `defkernel.aln`, `air_ptx.aln`, `flash_attn.aln`, `triton.aln`, `triton_autotune.aln`, `triton_emit.aln`, `triton_pat.aln`.
     - Simulators & codegen: `simt_sim.aln`, `ptx_emit.aln`, `ptx_parse.aln`, `ptx_interp.aln`, `cpu_emit.aln`, `cpu_lower.aln`, `kernels.aln`, `tensor_kernels.aln`.
-  - **CUDA, Apple Metal & Vulkan accelerators (37)**:
-    - CUDA ops & quant: `cuda_ops.aln`, `cuda_cublaslt.aln`, `cuda_flash_attn.aln`, `cuda_xform_ops.aln`, `cuda_paged_attn.aln`, `cuda_quant.aln`, `cuda_quant_w4_turbo.aln`, `cuda_kv_quant.aln` (FP8/INT8 KV-quant), `cuda_lora.aln` (LoRA/QLoRA).
+  - **CUDA, Apple Metal & Vulkan accelerators (39)**:
+    - CUDA ops & quant: `cuda_ops.aln`, `cuda_cublaslt.aln`, `cuda_flash_attn.aln`, `cuda_xform_ops.aln`, `cuda_paged_attn.aln`, `cuda_quant.aln`, `cuda_quant_w4_turbo.aln`, `cuda_kv_quant.aln` (FP8/INT8 KV-quant), `cuda_fp8_quant_fused.aln` (fused FP8 E4M3FN quant/amax/transpose/dequant), `cuda_lora.aln` (LoRA/QLoRA).
     - CUDA runtime & planning: `cuda_sampling.aln`, `cuda_optim.aln`, `cuda_optim_ffi.aln`, `cuda_graph.aln`, `cuda_streams.aln`, `cuda_mem_plan.aln`, `cuda_mem_slots.aln`, `cuda_checkpoint.aln`, `cuda_fuse_lower.aln`.
     - CUDA fused RecSys core: `cuda_fuse_recsys.aln`, `cuda_dcn_tc_gemm.aln`, `cuda_dcn_tc_dyn.aln`, `cuda_dlrm_fused.aln`, `cuda_mmoe_fused.aln`, `cuda_optim_guard_fused.aln`, `cuda_recsys_v2.aln`.
-    - CUDA specialized RecSys & attention: `cuda_recsys_cross.aln` and `cuda_bfm_tc.aln` (Low-Rank DCN-V2 & TensorCore Bilinear-FM), `cuda_recsys_loss.aln` (multi-task BCE/Focal loss+grad), `cuda_recsys_mmoe.aln` (multi-task MMoE/PLE gate & combine), `cuda_recsys_sparse_emb.aln` (jagged EmbeddingBag + sparse Adagrad), `cuda_listwise_attn.aln` and `cuda_listwise_attn_tc.aln` (Short-List Self-Attn & PMA Cross-Attn).
+    - CUDA specialized RecSys & attention: `cuda_recsys_cross.aln` (Low-Rank DCN-V2 & Bilinear-FM), `cuda_bfm_tc.aln` (TensorCore `mma.sync` Bilinear-FM), `cuda_recsys_sm90a_pipe.aln` (Hopper `sm_90a` 4-stage `wgmma` + `mbarrier` RecSys pipeline), `cuda_recsys_loss.aln` (multi-task BCE/Focal loss+grad), `cuda_recsys_mmoe.aln` (multi-task MMoE/PLE gate & combine), `cuda_recsys_sparse_emb.aln` (jagged EmbeddingBag + sparse Adagrad), `cuda_listwise_attn.aln` and `cuda_listwise_attn_tc.aln` (Short-List Self-Attn & PMA Cross-Attn).
     - CUDA tabular, GBDT & Metal/Vulkan: `cuda_ple.aln`, `cuda_node_tree.aln`, `cuda_node_flash.aln`, `cuda_gbdt_oblivious.aln` (14-kernel oblivious GBDT train & branchless infer), `metal_rt.aln` (Apple Silicon Metal & Vulkan `MTL_*` compute sessions).
   - **Runtime bridge, execution & static planning (17)**:
     - Daemon & exec: `runtime.aln`, `runtime_build.aln`, `runtime_bulk.aln`, `runtime_ffi.aln`, `exec_rt.aln`, `exec_rt_cuda.aln`, `exec_rt_lower.aln`, `exec_wire.aln`, plus C11 daemon [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c).
@@ -2246,11 +2246,11 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - **Models, mixed precision, GGUF (`Q4_0`/`Q8_0` beating `llama.cpp`), trainers & checkpoints (14)**: `nn.aln`, `optim.aln`, `mixed_precision.aln`, `fp8.aln`, `bpe.aln`, `hf_gpt2.aln`, `hf_llama.aln`, `lora.aln`, `quant.aln`, `gguf.aln`, `ckpt.aln`, `safetensors.aln`, `trainer.aln`, `trainer_core.aln`.
   - **LLM serving, PagedAttention & multi-GPU scale serving (15)**:
     - `kv_pager.aln`, `sampling.aln`, `spec_decode.aln`, `infer_engine.aln`, `infer_engine_publish.aln`, `infer_model.aln`, `infer_openai.aln`, `llama3_70b_tp4.aln`, `llama3_scheduler.aln`, `llama3_serve.aln`, `serve_gpu.aln`, `serve_gpu_pack.aln`, `serve_plan_fuse.aln`, `serve_pool.aln`, `serve_quant.aln`.
-  - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (28)**:
+  - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (31)**:
     - Data & ANN: `data.aln`, `data_ffi.aln`, `parquet.aln`, `parquet_rt.aln`, `featprep.aln`, `featprep_rt.aln`, `ann.aln`, `ann_rt.aln`.
-    - RecSys serving: `recsys.aln`, `eval_recsys.aln`, `ensemble_recsys.aln`, `recsys_layers.aln`, `tabular_layers.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_sharded_4gpu.aln`.
+    - RecSys serving & training: `recsys.aln`, `eval_recsys.aln`, `ensemble_recsys.aln`, `recsys_layers.aln`, `tabular_layers.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_sharded_4gpu.aln`, `recsys_dataloader.aln`, `recsys_metrics.aln`, `recsys_trainer.aln`.
     - TBE & HSTU: `tbe.aln`, `tbe_rt.aln`, `dyn_emb.aln`, `dyn_emb_rt.aln`, `hybrid_tbe.aln`, `hybrid_tbe_rt.aln`, `flash_hstu.aln`.
-  - **Distributed training & collectives (4)**: `dist.aln`, `dist_comm.aln`, `dist_train.aln`, `dist_4gpu.aln`.
+  - **Distributed training & collectives (6)**: `dist.aln`, `dist_comm.aln`, `dist_train.aln`, `dist_4gpu.aln`, `recsys_overlap_sched.aln`, `recsys_sharded_overlap.aln`.
 
 ---
 

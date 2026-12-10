@@ -2373,7 +2373,51 @@
                e1)))
     (reverse e2)))
 
-;; Aggregates orphan-doc, Markdown hygiene, benchmark-JSON, and code home-path diagnostics across root.
+;; Reads rel safely only when it is a non-symlink regular file with no symlinked parent traversal.
+(def- read-non-symlink-under ((root str) (rel str) (kind str)) -> (pair sym any) (!fs-ro !try)
+  (let* ((raw-p (path/normalize-lexical (sh/path-join root rel)))
+         (st (sys-lstat raw-p)))
+    (cond
+      ((null st) (cons 'absent ""))
+      ((fs/symlink-p raw-p) (cons 'err (cat "[SYMLINK] " rel ": refusing symlinked " kind " file")))
+      ((not (sh/file-p raw-p)) (cons 'absent ""))
+      (t
+       (let ((cr (fs/resolve-canonical root rel)))
+         (if (or (null (car cr)) (not (equal (cdr cr) raw-p)))
+           (cons 'err (cat "[SYMLINK] " rel ": refusing " kind " path traversing symlink"))
+           (let ((raw (read-regular-fast raw-p)))
+             (if (null raw)
+               (cons 'err (cat "[ERROR] " rel ": failed to read " kind " file"))
+               (cons 'ok raw)))))))))
+
+;; Checks x86-64 opcode ceiling references across the given doc paths against live-max.
+(def- check-x64-opcode-docs-loop ((root str) (rels StrList) (live-max i64) (errs-rev StrList)) -> StrList (!fs-ro !try)
+  (if (null rels)
+    (reverse errs-rev)
+    (let* ((rel (car rels))
+           (rr (read-non-symlink-under root rel "doc"))
+           (next-errs
+             (cond
+               ((eq (car rr) 'absent) errs-rev)
+               ((eq (car rr) 'err) (cons (cdr rr) errs-rev))
+               (t (append (reverse (sde/sde-check-x64-opcode-doc rel (s/split-lines (cdr rr)) live-max)) errs-rev)))))
+      (check-x64-opcode-docs-loop root (cdr rels) live-max next-errs))))
+
+;; Verifies x86-64 opcode ceilings in core docs against live src/xa_ir_asm.aln when present.
+(def- check-x64-opcode-max ((root str)) -> StrList (!fs-ro !try)
+  (let ((rr (read-non-symlink-under root "src/xa_ir_asm.aln" "source")))
+    (cond
+      ((eq (car rr) 'absent) nil)
+      ((eq (car rr) 'err) (list (cdr rr)))
+      (t
+       (let ((live-max (sde/sde-extract-x64-max-opcode (cdr rr))))
+         (if (fx< live-max 0)
+           (list "[X64-OPCODE-MAX] src/xa_ir_asm.aln: failed to parse live x86-64 opcode ceiling")
+           (check-x64-opcode-docs-loop root
+             (list "docs/internals.md" "docs/cli-and-tooling.md" "docs/verification-and-security.md")
+             live-max nil)))))))
+
+;; Aggregates orphan-doc, Markdown hygiene, benchmark-JSON, code home-path, and opcode-ceiling diagnostics across root.
 (def- collect-hygiene-errors ((root str) (docs StrList) (sdocs (list any)) (extra-toks StrList)) -> StrList (!fs-ro !try)
   (let* ((idx-r (find-docs-readme-targets sdocs))
          (orphan-errs (hyg/sdh-check-orphan-docs docs (cdr idx-r) (car idx-r)))
@@ -2386,8 +2430,9 @@
          (cmc-errs (hyg/sdh-check-compiler-mod-counts root))
          (smc-errs (hyg/sdh-check-subsys-mod-counts root))
          (lean-errs (hyg/sdh-check-lean-inventory root))
-         (chl-errs (check-code-home-leaks root)))
-    (append orphan-errs (append md-errs (append json-errs (append vt-errs (append tt-errs (append ld-errs (append rl-errs (append cmc-errs (append smc-errs (append lean-errs chl-errs))))))))))))
+         (chl-errs (check-code-home-leaks root))
+         (op-errs (check-x64-opcode-max root)))
+    (append orphan-errs (append md-errs (append json-errs (append vt-errs (append tt-errs (append ld-errs (append rl-errs (append cmc-errs (append smc-errs (append lean-errs (append chl-errs op-errs)))))))))))))
 
 ;; Processes all target Markdown files via 3-pass pre-scan, pure pmap-vec parallel indexing, and ordered verification.
 (def- process-all-docs ((root str) (docs StrList) (aliases AliasMap) (move-map MoveMap) (extra-toks StrList)) -> (vec any) (!fs-ro !try)

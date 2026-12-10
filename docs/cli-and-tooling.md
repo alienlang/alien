@@ -94,7 +94,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make examples`:** Compiles and runs the six core showcase programs in [`examples/`](../examples/) (auto-generates `ALIEN_NODE_COOKIE` for TCP examples). The ML showcases under [`examples/ml/`](../examples/ml/) and mobile demos under [`examples/touch/`](../examples/touch/) run separately.
 - **`make bench`:** Runs the 7-language head-to-head Mini-Alien benchmark suite ([`./bench/run_bench.aln`](../bench/run_bench.aln): Alien `-O1`/`-O2` vs C, Rust, Go, Node.js, Erlang, and Python) and automatically updates benchmark charts and tables (`update-bench-docs`).
 - **`make verify`:**
-  - Runs Workload 5 Lean 4.36.0 extraction, core suite proofs, and live compiler gates (AIR x86-64 `-O1`/`-O2` encoding proofs, optimizer certificates, `seccomp-bpf` bytecode parity, x86-64 encoder over opcodes `0..242`).
+  - Runs Workload 5 Lean 4.36.0 extraction, core suite proofs, and live compiler gates (AIR x86-64 `-O1`/`-O2` encoding proofs, optimizer certificates, `seccomp-bpf` bytecode parity, x86-64 encoder over opcodes `0..244`).
   - Runs all subsystem Make prerequisites before [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln): `verify-acr`, `verify-ml`, `verify-crypto`, `verify-mvc`, `verify-domains` (`verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-browser`, `verify-touch`, `verify-contracts` in parallel), `verify-os`, `verify-os-extract`, `verify-os-unified-extract`, `verify-os-capstone`, `verify-alienfs`, `verify-aliennet`, `verify-alienboot`, `verify-alienhal`, `verify-interlock`, `verify-os-ui`, `verify-audio-rt`, and `verify-ml-mobile`.
   - Updates benchmark charts and docs (`update-bench-docs`, skipped when `UPDATE_BENCH_DOCS=0`). **Needs only `lean` (zero `python3`); fails closed (exit 1) if `lean` is missing.**
 - **`make verify-acr` / `verify-ml` / `verify-crypto-lean` / `verify-crypto` / `verify-mvc` / `verify-wave6`:**
@@ -170,7 +170,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     - Alien-ML (`13` JSONs): `ml/{results,results_a100_infer,results_a100_multigpu,results_a100_recsys,results_a100_tabular,results_a100_recsys_cross,results_a100_gbdt_oblivious,results_a100_recsys_loss,results_a100_listwise_attn,results_a100_recsys_e2e,results_a100_recsys_sparse_emb,results_a100_recsys_mmoe,results_a100_recsys_fullstack}`.
 - **`make sync-doc-links`:** Synchronizes shifted `#L<line>` source deep links and verifies all relative Markdown links (image embeds included) and `#anchor` fragments via [`./tools/scripts/sync-doc-links.aln`](../tools/scripts/sync-doc-links.aln) (pure Alien, zero `python3`; `./tools/scripts/sync-doc-links.aln --check` is wired into `make test`).
 - **`make bootstrap`:** **One-time cold Stage-0 bootstrap** on a fresh Linux x86-64 host with no prebuilt `build/alien-compiler`. Uses `$(CC)` (C11) + `libm` once to compile [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c), bootstraps Stage-1 -> Stage-2 == Stage-3, then builds `tools`.
-- **`make test-sanitizers`:** Runs [`tests/run_sanitizers_test.aln`](../tests/run_sanitizers_test.aln): validates C11 sources (`stage0_vm.c`, AlienTouch core, `ext/ml_mobile/`) under `-Wall -Wextra -Werror` with ASan+UBSan, trapping UBSan, and Valgrind (`SAN_STRICT_FLAG=--strict` fails on missing optional tools).
+- **`make test-sanitizers`:** Runs [`tests/run_sanitizers_test.aln`](../tests/run_sanitizers_test.aln): validates C11 sources (`stage0_vm.c`, AlienTouch core, `ext/ml_mobile/`, `ext/db_mobile/core/`) under `-Wall -Wextra -Werror` with ASan+UBSan, trapping UBSan, and Valgrind (`SAN_STRICT_FLAG=--strict` fails on missing optional tools).
 - **`make check-test-hygiene`:** Runs [`tools/scripts/check-test-hygiene.aln`](../tools/scripts/check-test-hygiene.aln) (v2, `< 1 s`): audits test execution wiring across compiler/web/browser/touch/mvc/audio_rt/multi_target/`ml_mobile`, all Lean proofs across `bench/verify/**` and `lib/{browser,touch}/`, and `Makefile` `verify:` prerequisites.
 - **`make stage0-smoke`:** Builds [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) in a temp dir with `$(CC)` and runs [`tests/stage0_t15_smoke.aln`](../tests/stage0_t15_smoke.aln) plus `tests/stage0_t18*_parse.aln` (`[SKIP]` when `cc` is absent; wired into `make check`).
 - **`make setup-deps`:** Runs [`./tools/scripts/setup-deps.sh`](../tools/scripts/setup-deps.sh) to install optional dev/test/verify/bench host dependencies (supports rootless `~/.local`).
@@ -264,7 +264,7 @@ Everything outside the core and the two exceptions above is optional and enables
   - **Behavior when missing:** AArch64 runs `[SKIP]`; cross-compilation still works
 - **`objdump`:**
   - **What it enables when present:** Zero-`(bad)`-opcode disassembly checks, encoder cross-check in `alien-ir-verify`
-  - **Behavior when missing:** `[SKIP]` (the `0..242` opcode size check still runs)
+  - **Behavior when missing:** `[SKIP]` (the `0..244` opcode size check still runs)
 - **`ldd`:**
   - **What it enables when present:** Static-binary (zero `libc`) assertions
   - **Behavior when missing:** `[SKIP]`
@@ -1067,7 +1067,7 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Runner / Behavior:** `tests/run_os_unified_a64_test.aln --require-a64-user` (AlienOS Unified AArch64 Tier-1 `--strict-unpriv` MIR verification, byte-for-byte provenance, bit-for-bit x86-64 vs `qemu-aarch64` leaf parity, Tier-2 freestanding `EM_AARCH64` compile gate, and `A64-T8` honest gating)
   - **Parallelism & Tier Knobs:** `--require-a64-user`, `--require-a64-qemu`, `--require-a64-kvm`
 - **`make test-sanitizers`:**
-  - **Runner / Behavior:** `tests/run_sanitizers_test.aln` (`-Wall -Wextra -Werror` + ASan+UBSan, trapping UBSan, and Valgrind on `stage0_vm.c`, AlienTouch C11 core and the `ext/ml_mobile/` units)
+  - **Runner / Behavior:** `tests/run_sanitizers_test.aln` (`-Wall -Wextra -Werror` + ASan+UBSan, trapping UBSan, and Valgrind on `stage0_vm.c`, AlienTouch C11 core, `ext/ml_mobile/`, and `ext/db_mobile/core/`)
   - **Parallelism & Tier Knobs:** `SAN_STRICT_FLAG=--strict`
 - **`make verify` (`verify-{acr,ml,crypto,mvc,domains,os,os-extract,os-unified-extract,os-capstone,alienfs,aliennet,alienboot,alienhal,os-ui,interlock,audio-rt,ml-mobile}`):**
   - **Runner / Behavior:** Lean 4 formal proof gates (`verify-acr`, `verify-ml`, `verify-domains`, and `verify-os` run in parallel)
