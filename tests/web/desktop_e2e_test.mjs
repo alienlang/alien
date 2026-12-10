@@ -41,6 +41,7 @@ import {
   validateBrowserUrl,
   bootVerifiedDesktop,
   isLoopbackHostname,
+  createViewportSyncCoalescer,
 } from '../../examples/alien_os/desktop/web/desktop_host.mjs';
 import {
   validateWorkerWasmSchema,
@@ -3117,7 +3118,156 @@ async function testWave3ModularAppsUxAndPages() {
     fs.rmSync(tmpPages, { recursive: true, force: true });
   }
 
-  console.log('[PASS] Group 11: Wave 3 modular ES split/pins, AlienFiles CRUD+OpenPic, AlienPic gallery/snap/export, AlienBrowser pages/history/TabPolicy, WM Maximize/Snap+SUB sync, Telemetry HUD & publish_pages.aln (+ tamper/symlink/URL detection) OK');
+  // Mobile Safari EV-R regressions: no <input font-size < 16px> auto-zoom, kernel-authoritative
+  // pendingHandoffKind (no locked recompose storm), rAF coalescing, and keyboard-open unlock latch.
+  {
+    const cssSrc = fs.readFileSync(path.join(REPO_ROOT, 'examples/alien_os/desktop/web/desktop.css'), 'utf8');
+    assert.match(cssSrc, /input,\s*textarea,\s*select\s*\{[^}]*font-size:\s*max\(16px,\s*1em\)/s, 'desktop.css must guard form controls at >=16px against iOS Safari auto-zoom');
+    assert.match(cssSrc, /\.pass-input\s*\{[^}]*font-size:\s*16px/s, '.pass-input must specify font-size: 16px');
+    assert.match(cssSrc, /\.ime-proxy\s*\{[^}]*font-size:\s*16px/s, '.ime-proxy must specify font-size: 16px');
+
+    const kIos = await loadKernel();
+    let vq = true;
+    const mkView = () => ({
+      visible: true, w: 512, h: 300, backingW: 512, backingH: 300, cssW: 512, cssH: 300, dpr: 1,
+      ox: 0, oy: 0, top: true, opener: false, inViewport: vq, inStage: true, identityTransform: true,
+      viewEpoch: 1, qualified: vq,
+    });
+    const sIos = new DesktopHostShim(kIos, { measureView: mkView });
+    sIos.bootDesktop(512, 300, 1000);
+    assert.equal(sIos.locked, true);
+    assert.equal(sIos.pendingHandoffKind, 'none', 'latched boot-locked screen must clear pendingHandoffKind');
+
+    // H1/M3: Normal locked state + null/stale lastHandoff MUST NOT recompose on viewport events.
+    let recomposeCount = 0;
+    const origRecompose = sIos.recomposeViewport.bind(sIos);
+    sIos.recomposeViewport = (...args) => { recomposeCount++; return origRecompose(...args); };
+    sIos.lastHandoff = null;
+    for (let i = 0; i < 10; i++) assert.equal(sIos.syncViewportChange(512, 300, mkView()).recomposed, false);
+    sIos.lastHandoff = { ok: true, latched: false };
+    vq = false;
+    assert.equal(sIos.syncViewportChange(512, 300, mkView()).recomposed, false);
+    vq = true;
+    assert.equal(sIos.syncViewportChange(512, 300, mkView()).recomposed, false);
+    assert.equal(recomposeCount, 0, 'locked screen with pendingHandoffKind=none must trigger 0 recomposes');
+
+    // H2/M3: Keyboard-open unlock (vq=false) stays UNLOCKING-DISPLAY(4) until keyboard dismissal (vq false->true),
+    // and a burst of 20 visualViewport events coalesces to 1 rAF / 1 recompose and latches Unlocked.
+    vq = false;
+    const uKbd = sIos.unlockWithFixture('alien-demo-unlock', 1100);
+    assert.equal(uKbd.ok, true);
+    assert.equal(sIos.locked, true, 'EV-R must refuse unlock latch while keyboard occludes viewport');
+    assert.equal(sIos.pendingHandoffKind, 'neutral', 'kernel-authoritative pendingHandoffKind must be neutral');
+
+    const rafQueue = [];
+    const coal = createViewportSyncCoalescer(() => { sIos.syncViewportChange(512, 300, mkView()); }, (cb) => rafQueue.push(cb));
+    for (let i = 0; i < 10; i++) coal.schedule();
+    assert.equal(rafQueue.length, 1, 'burst of 10 events while keyboard open must coalesce to 1 rAF');
+    rafQueue.shift()();
+    assert.equal(recomposeCount, 0, 'unqualified viewport burst must not recompose');
+
+    // Keyboard dismisses -> vq flips false -> true alongside burst of 20 visualViewport resize/scroll events.
+    vq = true;
+    for (let i = 0; i < 20; i++) coal.schedule();
+    assert.equal(rafQueue.length, 1, 'burst of 20 dismiss events must coalesce to 1 rAF');
+    rafQueue.shift()();
+    assert.equal(recomposeCount, 1, 'false->true edge must trigger exactly 1 retry recompose');
+    assert.equal(sIos.locked, false, 'EV-R neutral handoff must latch Unlocked once keyboard dismisses');
+    assert.equal(sIos.pendingHandoffKind, 'none', 'pendingHandoffKind must clear after latch');
+    assert.equal(sIos.launchApp('alien-files').ok, true, 'AlienFiles must launch cleanly after keyboard-dismiss latch');
+
+    // Subsequent viewport bursts while unlocked or framed/halted must not recompose.
+    const countBefore = recomposeCount;
+    for (let i = 0; i < 10; i++) assert.equal(sIos.syncViewportChange(512, 300, mkView()).recomposed, false);
+    assert.equal(recomposeCount, countBefore);
+    // M-A: DPR change with identical clamped dimensions MUST recompose so backing store resyncs.
+    const dprView = { ...mkView(), dpr: 2 };
+    assert.equal(sIos.syncViewportChange(512, 300, dprView).reason, 'resize', 'DPR flip at same dims must trigger resize recompose');
+    assert.equal(recomposeCount, countBefore + 1);
+    assert.equal(sIos.syncViewportChange(512, 300, dprView).recomposed, false, 'steady new DPR must not re-trigger');
+    sIos.latchLateFramedRo();
+    const countFramed = recomposeCount;
+    sIos.pendingHandoffKind = 'neutral';
+    vq = false; sIos.syncViewportChange(512, 300, { ...mkView(), dpr: 2 });
+    vq = true; assert.equal(sIos.syncViewportChange(512, 300, { ...mkView(), dpr: 2 }).recomposed, false, 'framedRo must exclude handoff retry');
+    sIos.haltTrap('test-halt');
+    assert.equal(sIos.syncViewportChange(512, 300, { ...mkView(), dpr: 2 }).recomposed, false, 'halted shim must exclude viewport sync');
+    assert.equal(recomposeCount, countFramed);
+    coal.cancel();
+    assert.equal(coal.schedule(), false, 'cancelled coalescer must refuse further scheduling');
+
+    // L-D: Async rAF coverage for snap0=false/snap1=true race, activeDrawId edge preservation, and 8-retry cap + reset.
+    const origRaf = globalThis.requestAnimationFrame;
+    const asyncQueue = [];
+    globalThis.requestAnimationFrame = (cb) => { asyncQueue.push(cb); return asyncQueue.length; };
+    try {
+      const kAsync = await loadKernel();
+      let aq = true;
+      const mkAsyncView = () => ({
+        visible: true, w: 512, h: 300, backingW: 512, backingH: 300, cssW: 512, cssH: 300, dpr: 1,
+        ox: 0, oy: 0, top: true, opener: false, inViewport: aq, inStage: true, identityTransform: true,
+        viewEpoch: 1, qualified: aq,
+      });
+      let schedRef = null;
+      const sAsync = new DesktopHostShim(kAsync, { measureView: mkAsyncView });
+      const asyncCoal = createViewportSyncCoalescer(() => { sAsync.syncViewportChange(sAsync.curW, sAsync.curH, mkAsyncView()); }, (cb) => asyncQueue.push(cb));
+      schedRef = () => asyncCoal.schedule();
+      sAsync._scheduleViewportSync = schedRef;
+      sAsync.bootDesktop(512, 300, 2000);
+      assert.equal(asyncQueue.length, 1);
+      asyncQueue.shift()();
+      assert.equal(sAsync.pendingHandoffKind, 'none');
+
+      // Race: snap0=false at unlock start, then keyboard finishes before rAF settles (snap1=true).
+      aq = false;
+      assert.equal(sAsync.unlockWithFixture('alien-demo-unlock', 2100).ok, true);
+      assert.notEqual(sAsync.gate.activeDrawId, 0, 'draw must be in-flight before rAF');
+      aq = true;
+      // Edge preservation while activeDrawId !== 0: viewport sync MUST NOT cancel in-flight draw or swallow edge.
+      assert.equal(sAsync.syncViewportChange(512, 300, mkAsyncView()).recomposed, false);
+      assert.notEqual(sAsync.gate.activeDrawId, 0, 'in-flight draw must not be cancelled');
+      // Settle rAF #1 (snap0=false, snap1=true -> sr.qualified=false -> schedules coalesced retry!).
+      asyncQueue.shift()();
+      assert.equal(sAsync.locked, true, 'snap0=false draw must not latch');
+      assert.equal(asyncQueue.length, 1, 'snap0=false/snap1=true race must schedule 1 coalesced retry');
+      // Run coalesced retry -> triggers recompose -> settles rAF #2 with both snap0=true & snap1=true -> Unlocked!
+      asyncQueue.shift()();
+      assert.equal(asyncQueue.length, 1);
+      asyncQueue.shift()();
+      assert.equal(sAsync.locked, false, 'async race retry must latch Unlocked');
+      assert.equal(sAsync.pendingHandoffKind, 'none');
+
+      // 8-retry cap + reset on dimsChanged: lock via SAK, repeatedly flip aq with snap0=false to hit cap.
+      aq = false;
+      sAsync.triggerSak(1);
+      asyncQueue.shift()(); // initial SAK draw fails qualification
+      assert.equal(sAsync.pendingHandoffKind, 'lock');
+      let retries = 0;
+      for (let i = 0; i < 12; i++) {
+        sAsync._lastViewQualified = false;
+        aq = true;
+        const rSync = sAsync.syncViewportChange(512, 300, mkAsyncView());
+        if (rSync.recomposed) {
+          retries++;
+          aq = false; // force settle to fail qualification so cap is exercised
+          while (asyncQueue.length > 0) asyncQueue.shift()();
+        }
+      }
+      assert.equal(retries, 8, 'handoff edge retry must cap at 8');
+      // Resizing resets the retry counter and lets a qualified handoff latch cleanly.
+      aq = true;
+      const rRes = sAsync.syncViewportChange(640, 360, { ...mkAsyncView(), w: 640, h: 360, backingW: 640, backingH: 360, cssW: 640, cssH: 360 });
+      assert.equal(rRes.reason, 'resize');
+      while (asyncQueue.length > 0) asyncQueue.shift()();
+      assert.equal(sAsync._handoffRetryCount, 0, 'dimsChanged resize must reset handoff retry counter');
+      assert.equal(sAsync.pendingHandoffKind, 'none', 'qualified resize must latch pending lock handoff');
+      asyncCoal.cancel();
+    } finally {
+      globalThis.requestAnimationFrame = origRaf;
+    }
+  }
+
+  console.log('[PASS] Group 11: Wave 3 modular ES split/pins, AlienFiles CRUD+OpenPic, AlienPic gallery/snap/export, AlienBrowser pages/history/TabPolicy, WM Maximize/Snap+SUB sync, Telemetry HUD, iOS Mobile Safari EV-R & publish_pages.aln OK');
 }
 
 async function main() {

@@ -41,14 +41,20 @@ html, body {
   gap: 3px;
 }
 
+input, textarea, select {
+  font-size: max(16px, 1em);
+}
+
 .pass-input {
-  width: 96px;
-  padding: 3px 5px;
+  width: 108px;
+  padding: 2px 6px;
   background: #0d1117;
   color: #f0f6fc;
   border: 1px solid #30363d;
   border-radius: 4px;
   font: inherit;
+  font-size: 16px;
+  line-height: 1.15;
 }
 
 .ctrl-btn {
@@ -137,6 +143,7 @@ html, body {
   opacity: 0;
   border: 0;
   padding: 0;
+  font-size: 16px;
 }
 
 .showcase-cursor-layer {
