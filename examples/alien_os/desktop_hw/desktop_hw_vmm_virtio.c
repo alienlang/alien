@@ -64,18 +64,32 @@ int handle_gpu_mmio(GpuState *gpu, InteractiveState *is, uint8_t *ram, uint64_t 
             return 0;
         }
         if (off == DHW_GPU_REG_FLUSH_TAG) {
+            uint32_t fgen = gpu->flush_sak_gen;
+            uint32_t lgen = gpu->lock_gen;
+            uint32_t sseq = gpu->staged_ev_seq;
+            /* Consume one-shot flush/lock gen & staged_ev_seq on EVERY flush attempt (accepted or dropped). */
+            gpu->flush_sak_gen = 0xFFFFFFFFu;
+            gpu->lock_gen = 0xFFFFFFFFu;
+            gpu->staged_ev_seq = 0u;
+
             if (gpu->fb_gpa == 0 || gpu->fb_gpa + DHW_FB_BYTES > DHW_RAM_SIZE) return -1;
             if (is && is->enabled) {
                 uint32_t cur_gen = atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
                 if (*val != DHW_TAG_LOCKED_C) {
-                    if (gpu->flush_sak_gen != cur_gen) {
+                    /* Unconditionally reject ALL ordinary non-lock flushes while lock_pending != 0 (Sol H1). */
+                    if (is->lock_pending || fgen != cur_gen) {
                         ++gpu->dropped_flushes;
                         return 0;
                     }
                 } else {
-                    if (gpu->lock_gen != cur_gen) {
+                    if (lgen != cur_gen) {
                         ++gpu->dropped_flushes;
                         return 0;
+                    }
+                    /* Fail closed if lock watchdog already expired before committing lock capture (Sol M4). */
+                    if (is->lock_pending && now_ns() >= is->lock_deadline_ns) {
+                        (void)interactive_check_watchdog(is);
+                        return -1;
                     }
                 }
             }
@@ -85,15 +99,15 @@ int handle_gpu_mmio(GpuState *gpu, InteractiveState *is, uint8_t *ram, uint64_t 
             gpu->last_full_fnv = vmm_fnv52(rgba, (size_t)DHW_FB_BYTES);
             gpu->have_scanout = 1;
             gpu->last_tag = *val;
-            if (gpu->staged_ev_seq != 0u) {
-                gpu->last_ev_seq = gpu->staged_ev_seq;
-                gpu->staged_ev_seq = 0u;
+            /* NEVER attach ordinary staged_ev_seq to a DHW_TAG_LOCKED_C lock frame (Sol M5). */
+            if (*val != DHW_TAG_LOCKED_C && sseq != 0u) {
+                gpu->last_ev_seq = sseq;
             }
             ++gpu->flushes;
             if (is && is->enabled) {
                 uint32_t cur_gen = atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
                 gpu->scanout_sak_gen = cur_gen;
-                if (*val == DHW_TAG_LOCKED_C && gpu->lock_gen == cur_gen) {
+                if (*val == DHW_TAG_LOCKED_C && lgen == cur_gen) {
                     is->lock_completed_gen = cur_gen;
                     is->lock_pending = 0;
                 }
@@ -126,6 +140,14 @@ int handle_gpu_mmio(GpuState *gpu, InteractiveState *is, uint8_t *ram, uint64_t 
     case DHW_GPU_REG_CLOCK_MS:    *val = *vmm_clock_ms; return 0;
     case DHW_GPU_REG_WALL_MS:     *val = (uint32_t)((now_ns() - t0_ns) / 1000000ull); return 0;
     case DHW_GPU_REG_LAST_EV_SEQ: *val = gpu->last_ev_seq; return 0;
+    case DHW_GPU_REG_TIMER_TICK:
+        if (is && is->enabled && is->timer_redraw_pending) {
+            is->timer_redraw_pending = 0;
+            *val = 1u;
+        } else {
+            *val = 0u;
+        }
+        return 0;
     default:                      *val = 0u; return 0;
     }
 }
@@ -159,7 +181,8 @@ int handle_inp_mmio(const VmmOpts *o, InteractiveState *is, int *ev_idx, uint64_
                     interactive_trigger_sak(is);
                 }
                 uint32_t cur_gen = atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
-                if (*val == cur_gen) {
+                /* Unconditionally reject ROUTE_COMMIT while lock_pending != 0 (Sol H1). */
+                if (!is->lock_pending && *val == cur_gen) {
                     ++is->route_commit_ok;
                 } else {
                     ++is->route_commit_drop;
