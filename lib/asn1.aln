@@ -34,7 +34,7 @@
 
   ;; Retain the representation of data after a dynamic shape check or exact integer operation.
   (def- (cast a b) ((x a)) -> b
-    (let ((k 1)) (vec-ref (vec 0 x) k)))
+    (let ((y (if (eq 0 1) 0 x))) y))
 
   ;; Read a slot after the caller has validated the vector shape and index.
   (def- (slot a b) ((v a) (i i64)) -> b
@@ -51,11 +51,10 @@
   (def- (exact? a) ((x a)) -> bool
     (and (numberp x) (not (f64p x))))
 
-  ;; Only narrow after testing the range. All caller ceilings are exactly representable in f64.
+  ;; Narrow only after testing the exact integer range without float conversion or rt_tail_guard.
   (def- (bounded a) ((x a) (hi i64)) -> i64
-    (if (exact? x)
-      (let ((v (f64 x)))
-        (if (and (not (f64< v 0.0)) (not (f64> v (f64 hi)))) (f64->int v) -1))
+    (if (fixnump x)
+      (let (((n i64) (cast x))) (if (and (fx>= n 0) (fx<= n hi)) n -1))
       -1))
 
   ;; Test the marker and vector length before examining any slots.
@@ -177,17 +176,42 @@
     (or (between? b 65 90) (between? b 97 122) (between? b 48 57)
         (case b ((32 39 40 41 43 44 45 46 47 58 61 63) t) (else nil))))
 
+  ;; Check NumericString bytes (space or ASCII digits) within [i, end).
+  (def- numeric-ok? ((s str) (i i64) (end i64)) -> bool
+    (or (fx= i end) (let ((b (byte s i))) (and (or (fx= b 32) (between? b 48 57)) (numeric-ok? s (fx+ i 1) end)))))
+
+  ;; Check PrintableString bytes within [i, end).
+  (def- printable-ok? ((s str) (i i64) (end i64)) -> bool
+    (or (fx= i end) (and (printable? (byte s i)) (printable-ok? s (fx+ i 1) end))))
+
+  ;; Check IA5String bytes (< 128) within [i, end) using bounded 7-byte SWAR scans.
+  (def- ia5-ok? ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 7) end)
+       (and (fx= (fxand (bytes-u56-at s i) 36170086419038336) 0) (ia5-ok? s (fx+ i 7) end)))
+      ((fx< i end) (and (fx< (byte s i) 128) (ia5-ok? s (fx+ i 1) end)))
+      (t t)))
+
+  ;; Check VisibleString bytes (32..126) within [i, end) using bounded 7-byte SWAR scans.
+  (def- visible-range-ok? ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx<= (fx+ i 7) end)
+       (let ((w (bytes-u56-at s i)))
+         (and (fx= (fxand w 36170086419038336) 0)
+              (fx= (fxand (fx+ w 282578800148737) 36170086419038336) 0)
+              (fx= (fxand (fx- (fxor w 36170086419038336) 9042521604759584) 36170086419038336) 36170086419038336)
+              (visible-range-ok? s (fx+ i 7) end))))
+      ((fx< i end) (and (between? (byte s i) 32 126) (visible-range-ok? s (fx+ i 1) end)))
+      (t t)))
+
   ;; Check the restricted one-byte repertoires used by DER and the certificate profile.
   (def- charset-ok? ((s str) (i i64) (end i64) (tag i64)) -> bool
-    (or (fx= i end)
-        (let ((b (byte s i)))
-          (and (case tag
-                 (18 (or (fx= b 32) (between? b 48 57)))
-                 (19 (printable? b))
-                 (22 (fx< b 128))
-                 (26 (between? b 32 126))
-                 (else nil))
-               (charset-ok? s (fx+ i 1) end tag)))))
+    (case tag
+      (18 (numeric-ok? s i end))
+      (19 (printable-ok? s i end))
+      (22 (ia5-ok? s i end))
+      (26 (visible-range-ok? s i end))
+      (else nil)))
 
   ;; Check fixed-width Unicode scalars, rejecting surrogate halves and out-of-range values.
   (def- wide-ok? ((s str) (i i64) (end i64) (width i64)) -> bool
@@ -406,9 +430,15 @@
                 (values start (if (and (fx>= n 128) (fx<= n (fx- end start))) (fx+ start n) -1)))
               (values p -1)))))))
 
-  ;; Order two unsigned byte ranges, comparing length only after their common prefix.
+  ;; Order two unsigned byte ranges using 4-byte big-endian word comparisons before byte tail.
   (def- byte-order ((a str) (i i64) (a-end i64) (b str) (j i64) (b-end i64)) -> i64
     (cond
+      ((and (fx<= (fx+ i 4) a-end) (fx<= (fx+ j 4) b-end))
+       (let ((wa (bytes-u32be-at a i)) (wb (bytes-u32be-at b j)))
+         (cond
+           ((fx= wa wb) (byte-order a (fx+ i 4) a-end b (fx+ j 4) b-end))
+           ((fx< wa wb) -1)
+           (t 1))))
       ((fx= i a-end) (if (fx= j b-end) 0 -1))
       ((fx= j b-end) 1)
       (t
@@ -426,7 +456,7 @@
   ;; Parse a complete child stream with only one previous range for SET OF order checks.
   (def- read-children ((s str) (p i64) (end i64) (depth i64) (nodes i64) (fields bool)
                        (ordered bool) (prev i64) (key i64) (acc (list Der))) -> (values (list Der) i64 i64)
-    (if (fx= p end) (values (reverse acc) end nodes)
+    (if (fx= p end) (values (if (or (null acc) (null (cdr acc))) acc (reverse acc)) end nodes)
       (bind (v (q i64) (left i64)) (read-node s p end depth nodes fields)
         (if (null v) (values nil -1 left)
           (let ((next-key (if (and ordered fields) (field-key (der-class v) (der-tag v)) 0)))
@@ -445,22 +475,45 @@
              (start (fx+ p 1))
              (constructed (not (fx= (fxand b 32) 0)))
              (left (fx- nodes 1)))
-        (bind ((tag i64) (after-tag i64))
-          (cond
-            ((fx< low 31) (values low start))
-            ((fx= (byte s start) 128) (values -1 start))
-            (t (read-tag s start end 0)))
-          (if (or (fx< tag 0) (not (form-ok? class tag constructed))) (values nil -1 left)
-            (bind ((body i64) (q i64)) (read-length s after-tag end)
-              (cond
-                ((fx< q 0) (values nil -1 left))
-                (constructed
-                 (bind (xs (after i64) (rem i64))
-                       (read-children s body q (fx- depth 1) left fields (and (fx= class 0) (fx= tag 17)) -1 -1 nil)
-                   (if (or (fx< after 0) (not (constructed-ok? class tag xs)))
-                     (values nil -1 rem) (values (make-der class tag xs) q rem))))
-                ((primitive-ok? s body q class tag) (values (make-der class tag (sub s body q)) q left))
-                (else (values nil -1 left)))))))))
+        (if (fx< low 31)
+          (if (not (form-ok? class low constructed))
+            (values nil -1 left)
+            (let ((lb (byte s start)))
+              (if (fx< lb 128)
+                (let* ((body (fx+ start 1)) (q (fx+ body lb)))
+                  (cond
+                    ((fx> q end) (values nil -1 left))
+                    (constructed
+                     (bind (xs (after i64) (rem i64))
+                           (read-children s body q (fx- depth 1) left fields (and (fx= class 0) (fx= low 17)) -1 -1 nil)
+                       (if (or (fx< after 0) (and (fx= class 0) (not (or (fx= low 16) (fx= low 17))) (not (constructed-ok? class low xs))))
+                         (values nil -1 rem) (values (make-der class low xs) q rem))))
+                    ((primitive-ok? s body q class low) (values (make-der class low (sub s body q)) q left))
+                    (else (values nil -1 left))))
+                (bind ((body i64) (q i64)) (read-length s start end)
+                  (cond
+                    ((fx< q 0) (values nil -1 left))
+                    (constructed
+                     (bind (xs (after i64) (rem i64))
+                           (read-children s body q (fx- depth 1) left fields (and (fx= class 0) (fx= low 17)) -1 -1 nil)
+                       (if (or (fx< after 0) (and (fx= class 0) (not (or (fx= low 16) (fx= low 17))) (not (constructed-ok? class low xs))))
+                         (values nil -1 rem) (values (make-der class low xs) q rem))))
+                    ((primitive-ok? s body q class low) (values (make-der class low (sub s body q)) q left))
+                    (else (values nil -1 left)))))))
+          (bind ((tag i64) (after-tag i64))
+            (if (fx= (byte s start) 128) (values -1 start) (read-tag s start end 0))
+            (if (or (fx< tag 0) (not (form-ok? class tag constructed)))
+              (values nil -1 left)
+              (bind ((body i64) (q i64)) (read-length s after-tag end)
+                (cond
+                  ((fx< q 0) (values nil -1 left))
+                  (constructed
+                   (bind (xs (after i64) (rem i64))
+                         (read-children s body q (fx- depth 1) left fields (and (fx= class 0) (fx= tag 17)) -1 -1 nil)
+                     (if (or (fx< after 0) (and (fx= class 0) (not (or (fx= tag 16) (fx= tag 17))) (not (constructed-ok? class tag xs))))
+                       (values nil -1 rem) (values (make-der class tag xs) q rem))))
+                  ((primitive-ok? s body q class tag) (values (make-der class tag (sub s body q)) q left))
+                  (else (values nil -1 left))))))))))
 
   ;; Decode under validated machine limits and insist on exact input exhaustion.
   (def- decode-bounded ((s str) (size i64) (depth i64) (nodes i64) (fields bool)) -> (? Der)
@@ -612,21 +665,32 @@
 
   ;; Validate and size a subtree before emitting. Plans contain only verified chunks and exact counts.
   (def- (plan-node a) ((v a) (depth i64) (bytes i64) (nodes i64) (fields bool)) -> (? Plan)
-    (if (and (fx> depth 0) (fx>= bytes 2) (fx> nodes 0) (asn1-node-p v))
-      (let ((c (slot v 1)) (tag (slot v 2)) (p (slot v 3)))
-        (if (stringp p)
-          (let ((n (len p)))
-            (if (fx> n (fx- bytes 2)) nil
-              (let ((size (fx+ n (header-width tag n))))
-                (if (and (fx<= size bytes) (primitive-ok? p 0 n c tag))
-                  (make-plan n p size 1 (field-key c tag)) nil))))
-          (bind (xs (left-b i64) (left-n i64)) (plan-children p (fx- depth 1) (fx- bytes 2) (fx- nodes 1) fields nil nil nil)
-            (if (or (fx< left-b 0) (not (constructed-ok? c tag (cast p)))) nil
-              (let* ((content (fx- (fx- bytes 2) left-b)) (size (fx+ content (header-width tag content)))
-                     (sort? (and (not (null xs)) (fx= c 0) (fx= tag 17)))
-                     (ordered (if sort? (merge-runs (singleton-runs xs nil) nil fields) (reverse xs))))
-                (if (or (fx> size bytes) (and sort? (null ordered))) nil
-                  (make-plan content ordered size (fx- nodes left-n) (field-key c tag))))))))
+    (if (and (fx> depth 0) (fx>= bytes 2) (fx> nodes 0) (shape? v '__struct_asn1/der 4))
+      (let* (((xs (vec a)) (cast v))
+             (c (bounded (vec-ref xs 1) 3))
+             (tag (bounded (vec-ref xs 2) (tag-ceiling)))
+             (p (vec-ref xs 3)))
+        (cond
+          ((or (fx< c 0) (fx< tag 0)) nil)
+          ((stringp p)
+           (let* (((ps str) (cast p)) (n (len ps)))
+             (if (or (not (form-ok? c tag nil)) (fx> n (fx- bytes 2))) nil
+               (let ((size (fx+ n (header-width tag n))))
+                 (if (and (fx<= size bytes) (primitive-ok? ps 0 n c tag))
+                   (make-plan n ps size 1 (field-key c tag)) nil)))))
+          ((and (or (null p) (pairp p)) (form-ok? c tag t))
+           (bind (cs (left-b i64) (left-n i64)) (plan-children p (fx- depth 1) (fx- bytes 2) (fx- nodes 1) fields nil nil nil)
+             (if (or (fx< left-b 0) (and (fx= c 0) (not (or (fx= tag 16) (fx= tag 17))) (not (constructed-ok? c tag (cast p)))))
+               nil
+               (let* ((content (fx- (fx- bytes 2) left-b)) (size (fx+ content (header-width tag content)))
+                      (sort? (and (not (null cs)) (fx= c 0) (fx= tag 17)))
+                      (ordered (cond
+                                 (sort? (if (null (cdr cs)) cs (merge-runs (singleton-runs cs nil) nil fields)))
+                                 ((or (null cs) (null (cdr cs))) cs)
+                                 (t (reverse cs)))))
+                 (if (or (fx> size bytes) (and sort? (null ordered))) nil
+                   (make-plan content ordered size (fx- nodes left-n) (field-key c tag)))))))
+          (t nil)))
       nil))
 
   ;; Append a verified plan without materializing intermediate header or child strings.
@@ -653,6 +717,10 @@
   (def (der-encode a) ((v a)) -> (r/Option str)
     (encode-bounded v 128 16777216 200000 nil))
 
+  ;; Decode up to 7 two's-complement bytes directly in fixnum arithmetic.
+  (def- integer-fold-fx ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc (integer-fold-fx s (fx+ i 1) n (fxor (fxshl acc 8) (byte s i)))))
+
   ;; Decode two's-complement bytes using exact arithmetic without narrowing the result.
   (def- (integer-fold a b) ((s str) (i i64) (n i64) (acc a)) -> b
     (if (fx= i n) (cast acc) (integer-fold s (fx+ i 1) n (+ (* (int acc) 256) (byte s i)))))
@@ -663,10 +731,34 @@
   ;; Extract an exact INTEGER up to 1024 content octets, revalidating forged primitive contents.
   (def (der-integer-value a b) ((v a)) -> (r/Option b)
     (if (and (asn1-node-p v) (fx= (slot v 1) 0) (fx= (slot v 2) 2) (stringp (slot v 3)))
-      (let* ((s (slot v 3)) (n (len s)))
+      (let* (((s str) (slot v 3)) (n (len s)))
         (if (and (fx<= n (integer-limit)) (integer-ok? s 0 n))
-          (r/Some (integer-fold s 0 n (if (fx< (byte s 0) 128) 0 -1))) (r/None)))
+          (if (fx<= n 7)
+            (r/Some (cast (integer-fold-fx s 0 n (if (fx< (byte s 0) 128) 0 -1))))
+            (r/Some (integer-fold s 0 n (if (fx< (byte s 0) 128) 0 -1))))
+          (r/None)))
       (r/None)))
+
+  ;; Push big-endian bytes of a fixnum from bit shift sh down to 0 into sb.
+  (def- push-be-fx ((sb !strbuf) (n i64) (sh i64)) -> !strbuf
+    (let (((next !strbuf) (strbuf-push-byte! sb (fxand (fxshr n sh) 255))))
+      (if (fx= sh 0) next (push-be-fx next n (fx- sh 8)))))
+
+  ;; Minimal signed two's-complement bytes for a fixnum without generic division or list allocation.
+  (def- signed-bytes-fx ((n i64)) -> str
+    (cond
+      ((and (fx>= n -128) (fx<= n 127)) (bytes-byte (fxand n 255)))
+      ((and (fx>= n -32768) (fx<= n 32767))
+       (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) (fxor (fxand (fxshr n 8) 255) (fxshl (fxand n 255) 8)))))
+      ((and (fx>= n -8388608) (fx<= n 8388607)) (strbuf-to-str (push-be-fx (strbuf-new 3) n 16)))
+      ((and (fx>= n -2147483648) (fx<= n 2147483647))
+       (strbuf-to-str (strbuf-push-u32! (strbuf-new 4)
+         (fxor (fxor (fxand (fxshr n 24) 255) (fxand (fxshr n 8) 65280))
+               (fxor (fxand (fxshl n 8) 16711680) (fxshl (fxand n 255) 24))))))
+      ((and (fx>= n -549755813888) (fx<= n 549755813887)) (strbuf-to-str (push-be-fx (strbuf-new 5) n 32)))
+      ((and (fx>= n -140737488355328) (fx<= n 140737488355327)) (strbuf-to-str (push-be-fx (strbuf-new 6) n 40)))
+      ((and (fx>= n -36028797018963968) (fx<= n 36028797018963967)) (strbuf-to-str (push-be-fx (strbuf-new 7) n 48)))
+      (else (strbuf-to-str (push-be-fx (strbuf-new 8) n 56)))))
 
   ;; Emit signed bytes with floor division so negative values retain their sign until the minimal terminal octet.
   (def- (signed-bytes a) ((n a) (left i64) (acc (list str))) -> (? str)
@@ -677,10 +769,12 @@
 
   ;; Construct the unique DER INTEGER for an exact Alien integer within the numeric conversion budget.
   (def (der-integer a) ((n a)) -> (r/Option Der)
-    (if (exact? n)
-      (let ((s (signed-bytes n (integer-limit) nil)))
-        (if (stringp s) (r/Some (make-der 0 2 s)) (r/None)))
-      (r/None)))
+    (cond
+      ((fixnump n) (r/Some (make-der 0 2 (signed-bytes-fx (cast n)))))
+      ((exact? n)
+       (let ((s (signed-bytes n (integer-limit) nil)))
+         (if (stringp s) (r/Some (make-der 0 2 s)) (r/None))))
+      (t (r/None))))
 
   ;; Cap conversion work per arc, without imposing that cap on the wire validator.
   (def- arc-limit () -> i64 64)
@@ -719,28 +813,63 @@
     (let ((top (cond ((< (int x) 40) 0) ((< (int x) 80) 1) (else 2))))
       (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb top) 46) (str (- (int x) (* top 40))))))
 
-  ;; Append the remaining arcs to one buffer (at most four bytes per input octet), writing machine-word arcs as
-  ;; digits in place; only an arc above 2^52 builds an exact integer and its decimal text.
-  (def- format-arcs ((s str) (i i64) (end i64) (sb !strbuf)) -> (? str)
+  ;; Append '.' followed by an integer in 0..127 using inline word pushes (zero runtime strbuf-push-i64! call).
+  (def- push-dot-u7 ((sb !strbuf) (b i64)) -> !strbuf
     (cond
-      ((fx= i end) (strbuf-to-str sb))
-      ((fx= (byte s i) 128) nil)
+      ((fx< b 10) (strbuf-push-u16! sb (fxor 46 (fxshl (fx+ 48 b) 8))))
+      ((fx< b 100)
+       (let ((q (fx/ b 10)))
+         (strbuf-push-byte! (strbuf-push-u16! sb (fxor 46 (fxshl (fx+ 48 q) 8))) (fx+ 48 (fx- b (fx* q 10))))))
       (t
-       (bind ((v i64) (j i64)) (read-small-arc s i end 0)
-         (cond
-           ((fx>= v 0) (format-arcs s j end (strbuf-push-i64! (strbuf-push-byte! sb 46) v)))
-           ((fx= v -2) nil)
-           (else
-            (bind (arc (k i64)) (read-long-arc s i end (arc-limit) 0)
-              (if (null arc) nil (format-arcs s k end (strbuf-push-str! (strbuf-push-byte! sb 46) (str arc)))))))))))
+       (let* ((r (fx- b 100)) (q (fx/ r 10)))
+         (strbuf-push-u32! sb (fxor 12590 (fxor (fxshl (fx+ 48 q) 16) (fxshl (fx+ 48 (fx- r (fx* q 10))) 24))))))))
+
+  ;; Append the remaining arcs to one buffer (at most four bytes per input octet), fast-pathing 1- and 2-byte arcs
+  ;; inline and writing machine-word arcs as digits in place; only an arc above 2^52 builds a BigInt.
+  (def- format-arcs ((s str) (i i64) (end i64) (sb !strbuf)) -> (? str)
+    (if (fx= i end) (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((fx< b 128) (format-arcs s (fx+ i 1) end (push-dot-u7 sb b)))
+          ((fx= b 128) nil)
+          ((fx= (fx+ i 1) end) nil)
+          (t
+           (let ((b1 (byte s (fx+ i 1))))
+             (if (fx< b1 128)
+               (format-arcs s (fx+ i 2) end
+                 (strbuf-push-i64! (strbuf-push-byte! sb 46) (fxor (fxshl (fxand b 127) 7) b1)))
+               (bind ((v i64) (j i64)) (read-small-arc s i end 0)
+                 (cond
+                   ((fx>= v 0) (format-arcs s j end (strbuf-push-i64! (strbuf-push-byte! sb 46) v)))
+                   ((fx= v -2) nil)
+                   (else
+                    (bind (arc (k i64)) (read-long-arc s i end (arc-limit) 0)
+                      (if (null arc) nil
+                        (format-arcs s k end (strbuf-push-str! (strbuf-push-byte! sb 46) (str arc)))))))))))))))
 
   ;; Convert a canonical binary OID to dotted decimal, undoing the first-two-arc fusion.
   (def (oid-decode a) ((raw a)) -> (r/Option str)
-    (if (and (stringp raw) (fx> (len raw) 0) (fx<= (len raw) (oid-limit)) (not (fx= (byte (str raw) 0) 128)))
-      (bind (x (j i64)) (read-arc (str raw) 0 (len raw))
-        (if (null x) (r/None)
-          (let ((s (format-arcs (str raw) j (len raw) (push-first (strbuf-new (fx+ 4 (fx* 4 (len raw)))) x))))
-            (if (stringp s) (r/Some s) (r/None)))))
+    (if (and (stringp raw) (fx> (len raw) 0) (fx<= (len raw) (oid-limit)))
+      (let* (((s str) (cast raw)) (n (len s)) (b0 (byte s 0)))
+        (cond
+          ((fx= b0 128) (r/None))
+          ((fx< b0 128)
+           (let* ((top (cond ((fx< b0 40) 0) ((fx< b0 80) 1) (else 2)))
+                  (rem (fx- b0 (fx* top 40)))
+                  ((sb !strbuf) (push-dot-u7 (strbuf-push-byte! (strbuf-new (fx+ 4 (fx* 4 n))) (fx+ 48 top)) rem))
+                  (out (format-arcs s 1 n sb)))
+             (if (stringp out) (r/Some out) (r/None))))
+          ((fx= n 1) (r/None))
+          ((fx< (byte s 1) 128)
+           (let* ((x (fxor (fxshl (fxand b0 127) 7) (byte s 1)))
+                  ((sb !strbuf) (strbuf-push-i64! (strbuf-push-u16! (strbuf-new (fx+ 4 (fx* 4 n))) 11826) (fx- x 80)))
+                  (out (format-arcs s 2 n sb)))
+             (if (stringp out) (r/Some out) (r/None))))
+          (else
+           (bind (x (j i64)) (read-arc s 0 n)
+             (if (null x) (r/None)
+               (let ((out (format-arcs s j n (push-first (strbuf-new (fx+ 4 (fx* 4 n))) x))))
+                 (if (stringp out) (r/Some out) (r/None))))))))
       (r/None)))
 
   ;; Scan a canonical decimal arc, accumulating without parsing an arbitrary string as an integer.
@@ -757,31 +886,86 @@
             (and (fx= (byte s i) 48) (fx< (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 46))))
       (values (cast nil) i) (decimal-arc s i n 135 0)))
 
+  ;; Append a nonnegative fixnum arc (< 2^57) directly into sb in minimal base-128 wire order.
+  (def- push-arc-fx ((sb !strbuf) (v i64)) -> !strbuf
+    (cond
+      ((fx< v 128) (strbuf-push-byte! sb v))
+      ((fx< v 16384) (strbuf-push-u16! sb (fxor (fxor 128 (fxshr v 7)) (fxshl (fxand v 127) 8))))
+      ((fx< v 2097152)
+       (strbuf-push-byte!
+         (strbuf-push-u16! sb (fxor (fxor 128 (fxshr v 14)) (fxshl (fxor 128 (fxand (fxshr v 7) 127)) 8)))
+         (fxand v 127)))
+      ((fx< v 268435456)
+       (strbuf-push-u32! sb
+         (fxor (fxor (fxor 128 (fxshr v 21)) (fxshl (fxor 128 (fxand (fxshr v 14) 127)) 8))
+               (fxor (fxshl (fxor 128 (fxand (fxshr v 7) 127)) 16) (fxshl (fxand v 127) 24)))))
+      (else (push-tag sb v (tag-shift v)))))
+
   ;; Turn one nonnegative exact arc into a minimal base-128 chunk.
   (def- (arc-bytes a) ((n a) (left i64) (suffix (list str))) -> (? str)
     (if (fx= left 0) nil
       (let* ((b (mod (int n) 128)) (next (cons (bytes-byte (+ b (if (null suffix) 0 128))) suffix)))
         (if (< (int n) 128) (bytes-concat next) (arc-bytes (/ (int n) 128) (fx- left 1) next)))))
 
-  ;; Encode remaining decimal arcs and join their binary chunks once.
-  (def- encode-arcs ((s str) (i i64) (n i64) (chunk str) (acc (list str))) -> (? str)
-    (let ((xs (cons chunk acc)))
-      (if (fx= i n) (bytes-concat (reverse xs))
-        (bind (v (j i64)) (decimal-start s (fx+ i 1) n)
-          (if (null v) nil
-            (let ((b (arc-bytes v (arc-limit) nil)))
-              (if (stringp b) (encode-arcs s j n b xs) nil)))))))
+  ;; Tail-recursive fixnum arc scanner and encoder: reads digits of one arc starting at start into acc and emits into sb.
+  (def- encode-arc-fx ((s str) (start i64) (i i64) (n i64) (rem i64) (acc i64) (sb !strbuf)) -> (? str)
+    (if (fx= i n)
+      (strbuf-to-str (push-arc-fx sb acc))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 46) (encode-arcs-sb s (fx+ i 1) n (push-arc-fx sb acc)))
+          ((not (between? b 48 57)) nil)
+          ((fx= rem 0)
+           (bind (bv (k i64)) (decimal-start s start n)
+             (if (null bv) nil
+               (let ((chunk (arc-bytes bv (arc-limit) nil)))
+                 (if (stringp chunk)
+                   (if (fx= k n)
+                     (strbuf-to-str (strbuf-push-str! sb chunk))
+                     (encode-arcs-sb s (fx+ k 1) n (strbuf-push-str! sb chunk)))
+                   nil)))))
+          (t (encode-arc-fx s start (fx+ i 1) n (fx- rem 1) (fx+ (fx* acc 10) (fx- b 48)) sb))))))
+
+  ;; Encode remaining decimal arcs starting at index i directly into one buffer without multi-value returns.
+  (def- encode-arcs-sb ((s str) (i i64) (n i64) (sb !strbuf)) -> (? str)
+    (if (fx>= i n) nil
+      (let ((b (byte s i)))
+        (if (or (not (between? b 48 57))
+                (and (fx= b 48) (fx< (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 46))))
+          nil
+          (encode-arc-fx s i (fx+ i 1) n 16 (fx- b 48) sb)))))
+
+  ;; Scan the second arc starting at index 2 in fixnum arithmetic and fuse with the first arc top.
+  (def- encode-first-fx ((s str) (i i64) (n i64) (rem i64) (acc i64) (top i64)) -> (? str)
+    (if (fx= i n)
+      (if (and (fx< top 2) (fx>= acc 40)) nil
+        (strbuf-to-str (push-arc-fx (strbuf-new 8) (fx+ (fx* top 40) acc))))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 46)
+           (if (and (fx< top 2) (fx>= acc 40)) nil
+             (encode-arcs-sb s (fx+ i 1) n (push-arc-fx (strbuf-new (fx+ 8 (fxshr n 1))) (fx+ (fx* top 40) acc)))))
+          ((not (between? b 48 57)) nil)
+          ((fx= rem 0)
+           (bind (bv (k i64)) (decimal-start s 2 n)
+             (if (or (null bv) (and (fx< top 2) (>= (int bv) 40))) nil
+               (let ((first (arc-bytes (+ (* top 40) (int bv)) (arc-limit) nil)))
+                 (if (stringp first)
+                   (if (fx= k n)
+                     first
+                     (encode-arcs-sb s (fx+ k 1) n (strbuf-push-str! (strbuf-new (fx+ 8 (fxshr n 1))) first)))
+                   nil)))))
+          (t (encode-first-fx s (fx+ i 1) n (fx- rem 1) (fx+ (fx* acc 10) (fx- b 48)) top))))))
 
   ;; Convert canonical dotted decimal to OID contents; the first two arcs obey the X.690 range rule.
   (def (oid-encode a) ((s a)) -> (r/Option str)
-    (if (and (stringp s) (fx<= 3 (len s)) (fx<= (len s) 65536)
-             (between? (byte (str s) 0) 48 50) (fx= (byte (str s) 1) 46))
-      (bind (b (i i64)) (decimal-start (str s) 2 (len s))
-        (let ((a (fx- (byte (str s) 0) 48)))
-          (if (or (null b) (and (fx< a 2) (>= (int b) 40))) (r/None)
-            (let* ((first (arc-bytes (+ (* a 40) (int b)) (arc-limit) nil))
-                   (out (if (stringp first) (encode-arcs (str s) i (len s) first nil) nil)))
-              (if (stringp out) (r/Some out) (r/None))))))
+    (if (and (stringp s) (fx<= 3 (len s)) (fx<= (len s) 65536))
+      (let* (((xs str) (cast s)) (n (len xs)) (b0 (byte xs 0)) (b2 (byte xs 2)))
+        (if (and (between? b0 48 50) (fx= (byte xs 1) 46) (between? b2 48 57)
+                 (not (and (fx= b2 48) (fx< 3 n) (not (fx= (byte xs 3) 46)))))
+          (let ((out (encode-first-fx xs 3 n 16 (fx- b2 48) (fx- b0 48))))
+            (if (stringp out) (r/Some out) (r/None)))
+          (r/None)))
       (r/None)))
 
   ;; Build a universal OBJECT IDENTIFIER node from its canonical decimal form.
@@ -804,10 +988,15 @@
   (def- (label-ok? a) ((label a)) -> bool
     (and (stringp label) (between? (len label) 1 128) (label-run? (str label) 0 (len label) t)))
 
-  ;; Find a physical line ending without scanning the unread suffix more than once.
-  (def- line-end ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx= i n) (let ((b (byte s i))) (or (fx= b 10) (fx= b 13)))) i
-      (line-end s (fx+ i 1) n)))
+  ;; Bounded SIMD scan for byte ch in s[i, n), returning n when absent.
+  (def- find-byte-or ((s str) (i i64) (n i64) (ch i64)) -> i64
+    (let ((p (bytes-find-byte-in s i n ch))) (if (fx< p 0) n p)))
+
+  ;; Find a physical line ending within s[i, lim) using bounded SIMD scans.
+  (def- line-end ((s str) (i i64) (lim i64)) -> i64
+    (let* ((nl (find-byte-or s i lim 10))
+           (cr (find-byte-or s i nl 13)))
+      (if (fx< cr nl) cr nl)))
 
   ;; Consume LF, CRLF, or CR; at EOF no new byte is consumed.
   (def- after-line ((s str) (i i64) (n i64)) -> i64
@@ -821,26 +1010,32 @@
     (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 10) (fx= b 13))))
       (skip-lines s (after-line s i n) n) i))
 
-  ;; Accumulate folded Base64 in one buffer, keeping memory bounded even with one-byte lines.
-  (def- pem-body ((s str) (i i64) (n i64) (label str) (ending str) (acc !strbuf)) -> (values (? Pem) i64)
+  ;; Accumulate folded Base64 in one buffer with O(N) cached LF/CR positions, keeping memory bounded even on 1-byte lines.
+  (def- pem-body ((s str) (i i64) (n i64) (nl i64) (cr i64) (label str) (ending str) (acc !strbuf)) -> (values (? Pem) i64)
     (if (fx= i n) (values nil i)
-      (let* ((end (line-end s i n)) (next (after-line s end n)))
+      (let* ((nl1 (if (fx< nl i) (find-byte-or s i n 10) nl))
+             (cr1 (if (fx< cr i) (find-byte-or s i n 13) cr))
+             (end (if (fx< cr1 nl1) cr1 nl1))
+             (next (after-line s end n)))
         (cond
           ((and (fx= (fx- end i) (len ending)) (string-eq-at s i ending))
            (match (crypto/base64-decode (strbuf-to-str acc))
              ((r/Ok bytes) (values (vec 'pem-block label bytes) next))
              ((r/Err _) (values nil i))))
           ((or (fx= i end) (fx= (byte s i) 45)) (values nil i))
-          (else (pem-body s next n label ending (strbuf-push-slice! acc s i end)))))))
+          (else (pem-body s next n nl1 cr1 label ending (strbuf-push-slice! acc s i end)))))))
 
   ;; Require the BEGIN line at the current offset and carry its exact END line forward.
   (def- pem-one ((s str) (i i64) (n i64)) -> (values (? Pem) i64)
     (if (not (string-eq-at s i "-----BEGIN ")) (values nil i)
-      (let* ((lo (fx+ i 11)) (end (line-end s lo n)) (hi (fx- end 5)))
+      (let* ((lo (fx+ i 11))
+             (lim (if (fx< (fx+ lo 134) n) (fx+ lo 134) n))
+             (end (line-end s lo lim))
+             (hi (fx- end 5)))
         (if (and (between? (fx- hi lo) 1 128) (string-eq-at s hi "-----"))
           (let ((label (sub s lo hi)))
             (if (label-ok? label)
-              (pem-body s (after-line s end n) n label (cat "-----END " label "-----") (strbuf-new 128))
+              (pem-body s (after-line s end n) n -1 -1 label (cat "-----END " label "-----") (strbuf-new 512))
               (values nil i)))
           (values nil i)))))
 
@@ -885,13 +1080,19 @@
   ;; Canonically encode a strict PEM label and binary payload with 64-column Base64.
   (def (pem-encode a c) ((label a) (raw c)) -> (r/Option str)
     (if (and (stringp label) (label-ok? (str label)) (stringp raw) (fx<= (len raw) 16777216))
-      (let* ((chars (fx* 4 (fx/ (fx+ (len raw) 2) 3)))
-             (total (fx+ (fx+ chars (fx/ (fx+ chars 63) 64)) (fx+ 32 (fx* 2 (len label))))))
+      (let* (((ls str) (cast label))
+             ((rs str) (cast raw))
+             (chars (fx* 4 (fx/ (fx+ (len rs) 2) 3)))
+             (total (fx+ (fx+ chars (fx/ (fx+ chars 63) 64)) (fx+ 32 (fx* 2 (len ls))))))
         (if (fx> total 16777216) (r/None)
           (let* (((sb !strbuf) (strbuf-new total))
-                 ((head !strbuf) (strbuf-push-str! sb (cat "-----BEGIN " (str label) "-----\n")))
-                 ((body !strbuf) (pem-wrap (crypto/base64-encode (str raw)) 0 chars head)))
-            (r/Some (strbuf-to-str (strbuf-push-str! body (cat "-----END " (str label) "-----\n")))))))
+                 ((h1 !strbuf) (strbuf-push-str! sb "-----BEGIN "))
+                 ((h2 !strbuf) (strbuf-push-str! h1 ls))
+                 ((head !strbuf) (strbuf-push-str! h2 "-----\n"))
+                 ((body !strbuf) (pem-wrap (crypto/base64-encode rs) 0 chars head))
+                 ((t1 !strbuf) (strbuf-push-str! body "-----END "))
+                 ((t2 !strbuf) (strbuf-push-str! t1 ls)))
+            (r/Some (strbuf-to-str (strbuf-push-str! t2 "-----\n"))))))
       (r/None)))
 
   ;; Decode the implicit or explicit encoding alternative of EXTERNAL (X.690 8.18).
@@ -953,7 +1154,9 @@
 
   ;; Get a universal sequence body, or a non-list sentinel on tag mismatch.
   (def- seq-body ((v (? Der))) -> (list Der)
-    (if (is-tag? v 0 16) (cast (slot v 3)) nil))
+    (if (and (not (null v)) (fx= (der-class v) 0) (fx= (der-tag v) 16))
+      (let (((xs (list Der)) (cast (der-payload v)))) xs)
+      nil))
 
   ;; Read a checked pair without assuming a proper list or a trusted payload.
   (def- (raw-tail a b) ((x a)) -> b
@@ -974,11 +1177,11 @@
 
   ;; Read primitive contents after a schema check established the tag and form.
   (def- primitive-body ((v (? Der))) -> str
-    (slot v 3))
+    (if (null v) "" (let ((p (der-payload v))) (if (stringp p) p ""))))
 
   ;; Read children only after a caller has checked the constructed form.
   (def- child-body ((v (? Der))) -> (list Der)
-    (slot v 3))
+    (if (null v) nil (let (((xs (list Der)) (cast (der-payload v)))) xs)))
 
   ;; Recognize strictly positive DER INTEGERs, including those with a required sign octet.
   (def- positive? ((v (? Der))) -> bool
