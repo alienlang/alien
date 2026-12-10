@@ -3396,6 +3396,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p2b-compile-speed-quote",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p2bcsq",
+                xrt_aln_script(Repo, "tests/compiler/p2b_compile_speed_quote_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "w13b-layout-sites",
             "",
             al_vec([

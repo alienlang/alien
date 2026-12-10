@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -218,12 +218,6 @@ template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
     const int64_t q = x / y, r = x % y;
     return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;
   } else { (void)a; (void)b; return AlVal{}; }
-}
-template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {
-  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
-  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
-    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
-  } else { return al_div(a, b); }
 }
 template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -6380,6 +6374,37 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Build round-robin balanced AArch64 runtime worker tasks from bucket map `bmap`.
+// local
+[[nodiscard]] AlVal xa_be_a64_rr_rt_tasks(auto bmap, auto k, auto nworkers, auto id0, auto id_step, auto cmod, auto fn_lbl_map, auto data_map, auto fast_p, auto shared, auto acc) {
+  if (k >= nworkers) {
+    return xa_air_list_to_vec(al_reverse(acc));
+  } else {
+    return xa_be_a64_rr_rt_tasks(
+      bmap,
+      al_fx_add(k, int64_t{1}),
+      nworkers,
+      id0,
+      id_step,
+      cmod,
+      fn_lbl_map,
+      data_map,
+      fast_p,
+      shared,
+      al_cons(al_list(
+        (id0 + ((k + int64_t{1}) * id_step)),
+        al_reverse(xa_sb_get_val(k, bmap)),
+        cmod,
+        fn_lbl_map,
+        data_map,
+        fast_p,
+        nullptr,
+        shared
+      ), acc)
+    );
+  }
+}
+
 /// Lower and assemble one trusted runtime slice on the same worker, keeping AIR-L off the handoff path.
 // local
 [[nodiscard]] AlVal xa_be_a64_full_rt_chunk(auto task) {
@@ -6394,7 +6419,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       rt_lbls,
       al_nth(int64_t{4}, task),
       cm,
-      nullptr,
+      al_nth(int64_t{5}, task),
       nullptr,
       xa_air_ra_target_a64(),
       xa_be_a64_stream_new(int64_t{0}, nullptr),
@@ -6421,51 +6446,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Keep the original eight-way partition and deterministic symbol ranges, exchanging packed code, not lowered AIR-L.
+/// Partition runtime forms round-robin across workers, exchanging packed code instead of lowered AIR-L.
 [[nodiscard]] AlVal xa_be_a64_compile_full_rt_packed(auto rforms, auto sigs, auto fn_lbl_map, auto data_map, auto cmod) {
-  const auto nworkers = int64_t{8};
   const auto n = xa_list_len(rforms);
-  const auto q = al_fx_div(n, nworkers);
-  const auto r = al_mod(n, nworkers);
+  const auto nworkers = ((n >= int64_t{120}) ? int64_t{8} : int64_t{4});
   const auto id0 = xa_cmod_xcmid(cmod);
   const auto id_step = int64_t{10000000};
   const auto sv_m = xa_be_a64_rt_sv_init(rforms, fn_lbl_map, AlMap{}, nullptr);
-  const auto tasks = xa_be_a64_par_split_tasks_sv(
-    rforms,
-    int64_t{0},
-    nworkers,
-    q,
-    r,
-    id0,
-    id_step,
-    cmod,
-    fn_lbl_map,
-    data_map,
-    nullptr,
-    nullptr,
-    al_cons(sigs, sv_m),
-    nullptr
-  );
-  const auto res_vec = al_pmap(xa_be_a64_full_rt_chunk, tasks);
-  const auto new_id = al_fx_add(id0, al_fx_mul(al_fx_add(nworkers, int64_t{1}), id_step));
-  if (al_truthy(xa_be_a64_full_rt_lowered_p(res_vec, int64_t{0}, nworkers))) {
-    return xa_be_a64_par_merge_packed_res(
-      res_vec,
-      int64_t{0},
-      nworkers,
-      cmod,
-      new_id,
-      nullptr,
-      xa_cmod_xcmsyms(cmod),
-      xa_cmod_xcmsymord(cmod),
-      xa_cmod_xcmstrs(cmod),
-      xa_cmod_xcmstrord(cmod),
-      xa_cmod_xcmbigs(cmod),
-      xa_cmod_xcmbigord(cmod),
-      xa_cmod_xcmquos(cmod),
-      xa_cmod_xcmdata(cmod)
-    );
-  } else {
+  if (n < int64_t{48}) {
     return xa_be_a64_compile_mod_packed_par(
       xa_air_rt_lower_routines(rforms, "aarch64", sigs),
       fn_lbl_map,
@@ -6474,6 +6462,50 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr,
       nullptr
     );
+  } else {
+    const auto bmap = xa_air_rr_deal_loop(rforms, int64_t{0}, nworkers, AlMap{});
+    const auto tasks = xa_be_a64_rr_rt_tasks(
+      bmap,
+      int64_t{0},
+      nworkers,
+      id0,
+      id_step,
+      cmod,
+      fn_lbl_map,
+      data_map,
+      nullptr,
+      al_cons(sigs, sv_m),
+      nullptr
+    );
+    const auto res_vec = al_pmap(xa_be_a64_full_rt_chunk, tasks);
+    const auto new_id = al_fx_add(id0, al_fx_mul(al_fx_add(nworkers, int64_t{1}), id_step));
+    if (al_truthy(xa_be_a64_full_rt_lowered_p(res_vec, int64_t{0}, nworkers))) {
+      return xa_be_a64_par_merge_packed_res(
+        res_vec,
+        int64_t{0},
+        nworkers,
+        cmod,
+        new_id,
+        nullptr,
+        xa_cmod_xcmsyms(cmod),
+        xa_cmod_xcmsymord(cmod),
+        xa_cmod_xcmstrs(cmod),
+        xa_cmod_xcmstrord(cmod),
+        xa_cmod_xcmbigs(cmod),
+        xa_cmod_xcmbigord(cmod),
+        xa_cmod_xcmquos(cmod),
+        xa_cmod_xcmdata(cmod)
+      );
+    } else {
+      return xa_be_a64_compile_mod_packed_par(
+        xa_air_rt_lower_routines(rforms, "aarch64", sigs),
+        fn_lbl_map,
+        data_map,
+        cmod,
+        nullptr,
+        nullptr
+      );
+    }
   }
 }
 
