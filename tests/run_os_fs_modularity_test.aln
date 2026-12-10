@@ -545,7 +545,7 @@
 
 ;; Strict allowlist for T1 (`embedded-io`): only core FS, access/profiles, `os_sys`, `result`, and `str`.
 (def- allowed-t1 () -> (list str)
-  (list "os_sys" "os_access" "os_access_profiles" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core"
+  (list "os_sys" "os_access" "os_access_profiles" "os_fs_sim" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core"
         "result" "str"))
 
 ;; Forbidden module patterns for T1 (`embedded-io`): allows `os_access_profiles` (0 crypto/UI/actors), forbids higher tiers.
@@ -571,7 +571,7 @@
 
 ;; Required modules for a complete T1 (`embedded-io`) deployment root.
 (def- required-t1 () -> (list str)
-  (list "os_sys" "os_access" "os_access_profiles" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core"))
+  (list "os_sys" "os_access" "os_access_profiles" "os_fs_sim" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core"))
 
 ;; Required modules for a complete T1-Enc (`embedded-io-enc`) deployment root (inherits T1).
 (def- required-t1-enc () -> (list str)
@@ -1044,7 +1044,8 @@
                           (vec "os_access_profiles" (list "result" "os_sys" "os_access") 600)
                           (vec "os_access_cert" (list "result" "str" "os_access" "os_access_profiles") 800)
                           (vec "os_fs_wire" (list "result" "str" "os_sys" "os_access") 2000)
-                          (vec "os_fs_log" (list "result" "str" "os_sys" "os_access" "os_fs_wire") 2000)
+                          (vec "os_fs_sim" (list "str" "os_fs_wire") 400)
+                          (vec "os_fs_log" (list "result" "str" "os_sys" "os_access" "os_fs_wire" "os_fs_sim") 2000)
                           (vec "os_fs_store" (list "result" "str" "os_sys" "os_access" "os_access_profiles" "os_fs_wire" "os_fs_log") 2000)
                           (vec "os_fs_core" (list "result" "str" "os_sys" "os_access" "os_access_profiles" "os_fs_wire" "os_fs_log" "os_fs_store") 2000)
                           (vec "os_fs_service" (list "result" "str" "ct" "os_sys" "os_access" "os_access_profiles" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core") 2000)))
@@ -1241,8 +1242,9 @@
        (sh/write-atomic (sh/path-join mlib "os_access.aln") "(module os_access (import result) (def- x () -> i64 0))\n" 420)
        (sh/write-atomic (sh/path-join mlib "os_access_profiles.aln") "(module os_access_profiles (import result) (import os_access) (def- x () -> i64 0))\n" 420)
        (sh/write-atomic (sh/path-join mlib "os_access_cert.aln") "(module os_access_cert (import result) (import os_access) (def- x () -> i64 0))\n" 420)
+       (sh/write-atomic (sh/path-join mlib "os_fs_sim.aln") "(module os_fs_sim (import str) (import os_fs_wire) (def- x () -> i64 0))\n" 420)
        (sh/write-atomic (sh/path-join mlib "os_fs_wire.aln") "(module os_fs_wire (import result) (def- x () -> i64 0))\n" 420)
-       (sh/write-atomic (sh/path-join mlib "os_fs_log.aln") "(module os_fs_log (import result) (import os_fs_wire) (def- x () -> i64 0))\n" 420)
+       (sh/write-atomic (sh/path-join mlib "os_fs_log.aln") "(module os_fs_log (import result) (import os_fs_sim) (import os_fs_wire) (def- x () -> i64 0))\n" 420)
        (sh/write-atomic (sh/path-join mlib "os_fs_store.aln") "(module os_fs_store (import result) (import os_fs_log) (def- x () -> i64 0))\n" 420)
        (sh/write-atomic (sh/path-join mlib "os_fs_core.aln") "(module os_fs_core (import result) (import os_fs_store) (def- x () -> i64 0))\n" 420)
        (sh/write-atomic (sh/path-join mlib "os_fs_service.aln") "(module os_fs_service (import result) (import ct) (def- x () -> i64 0))\n" 420)
@@ -1417,9 +1419,10 @@
          (p-shad-ent (sh/path-join fake-shad-dir "fake_t1_enc_shadow.aln"))
          (p-cln-ent (sh/path-join fake-clean-dir "fake_t1_enc_clean.aln"))
          (p-shlog-ent (sh/path-join fake-log-dir "fake_t3w_shlog.aln"))
-         (ent-src "(import os_sys)\n(import os_access)\n(import os_access_profiles)\n(import os_fs_wire)\n(import os_fs_log)\n(import os_fs_store)\n(import os_fs_core)\n(import os_fs_crypto)\n(import crypto_safe)\n")
+         (ent-src "(import os_sys)\n(import os_access)\n(import os_access_profiles)\n(import os_fs_sim)\n(import os_fs_wire)\n(import os_fs_log)\n(import os_fs_store)\n(import os_fs_core)\n(import os_fs_crypto)\n(import crypto_safe)\n")
          (mk-eok (and (sh/mkdir-p fake-clean-dir) (sh/mkdir-p fake-shad-dir) (sh/mkdir-p fake-log-dir)
                       (sh/write-atomic (sh/path-join fake-lib "os_access.aln") "(module os_access (def- x () -> i64 0))\n" 420)
+                      (sh/write-atomic (sh/path-join fake-lib "os_fs_sim.aln") "(module os_fs_sim (def- x () -> i64 0))\n" 420)
                       (sh/write-atomic (sh/path-join fake-lib "os_fs_wire.aln") "(module os_fs_wire (def- x () -> i64 0))\n" 420)
                       (sh/write-atomic (sh/path-join fake-lib "os_fs_log.aln") "(module os_fs_log (def- x () -> i64 0))\n" 420)
                       (sh/write-atomic (sh/path-join fake-lib "os_fs_store.aln") "(module os_fs_store (def- x () -> i64 0))\n" 420)
@@ -1431,7 +1434,7 @@
                       (sh/write-atomic (sh/path-join fake-log-dir "os_fs_log.aln") "(module os_fs_log (def- x () -> i64 0))\n" 420)
                       (sh/write-atomic p-shad-ent ent-src 420)
                       (sh/write-atomic p-cln-ent ent-src 420)
-                      (sh/write-atomic p-shlog-ent "(import os_sys)\n(import os_access)\n(import os_access_profiles)\n(import os_fs_wire)\n(import os_fs_log)\n(import os_fs_store)\n(import os_fs_core)\n" 420)))
+                      (sh/write-atomic p-shlog-ent "(import os_sys)\n(import os_access)\n(import os_access_profiles)\n(import os_fs_sim)\n(import os_fs_wire)\n(import os_fs_log)\n(import os_fs_store)\n(import os_fs_core)\n" 420)))
          (ev-shad (if mk-eok (eval-profile fake-root (list p-shad-ent) (forbidden-t1-enc) (allowed-t1-enc) (required-t1-enc)) (vec nil)))
          (ok10 (chk (and mk-eok (at ev-shad 0)
                          (not (check-t1-enc-crypto-edge fake-root p-shad-ent))
