@@ -12,7 +12,13 @@
 ;;;
 ;;; Usage:
 ;;;   build/alien-run -O2 --lib-dir lib bench/ml/bench_a100_recsys.aln \
-;;;     --windows 15 --warmup 5 --k-model 10 --k-seq 50 --parity-dir /tmp/recsys_parity --out /tmp/aln_recsys.json
+;;;     --windows 15 --warmup 5 --k-model 10 --k-seq 50 \
+;;;     [--only dlrm,dcnv2,mmoe,hstu,sparse_moe,seq_ops] \
+;;;     [--parity-dir /tmp/recsys_parity] [--out /tmp/aln_recsys.json]
+;;;
+;;; Timing protocol:
+;;;   Each timed cell runs a 250 ms single-replay GPU boost-clock ramp followed by --warmup
+;;;   batched K-replay warmups, then --windows synchronized windows of K replays (median us/call).
 
 (import str :as s)
 (import sh :as sh)
@@ -218,14 +224,32 @@
     (let ((o (ok-res "plan-async" (rtb/rt-plan-run-async! sess pid ins))))
       (queue-plan-k! sess pid ins (fx- k 1) (append o outs)))))
 
+;; Runs single sync replays until t-end so GPU Boost reaches max P0 clock without tripping board TDP.
+(def- warmup-plan-clock! ((sess rt/RtSession) (pid i64) (ins (list i64)) (t-end i64)) -> bool (!io !net !try)
+  (if (fx>= (sys-time-ns) t-end)
+    t
+    (let ((o (ok "wc" (rt/rt-plan-run sess pid ins nil))))
+      (free-hs! sess o)
+      (warmup-plan-clock! sess pid ins t-end))))
+
+;; Runs n batched k-replay warmups so the k-replay output allocator pool is warm before window 0.
+(def- warmup-plan-batches! ((sess rt/RtSession) (pid i64) (ins (list i64)) (k i64) (n i64))
+  -> bool (!io !net !try)
+  (if (fx<= n 0)
+    t
+    (let* ((outs (queue-plan-k! sess pid ins k nil))
+           (_s1 (ok "ws1" (rt/rt-sync sess)))
+           (_f (free-hs! sess outs)))
+      (warmup-plan-batches! sess pid ins k (fx- n 1)))))
+
 ;; Measures median us per PLAN_RUN over windows of k steady-state async replays between syncs.
 (def- time-plan-batch! ((sess rt/RtSession) (pid i64) (ins (list i64))
                         (warm i64) (wins i64) (k i64) (acc (list f64))) -> f64 (!io !net !try)
   (cond
     ((fx> warm 0)
-     (let ((o (ok "w" (rt/rt-plan-run sess pid ins nil))))
-       (free-hs! sess o)
-       (time-plan-batch! sess pid ins (fx- warm 1) wins k acc)))
+     (warmup-plan-clock! sess pid ins (fx+ (sys-time-ns) 250000000))
+     (warmup-plan-batches! sess pid ins k warm)
+     (time-plan-batch! sess pid ins 0 wins k acc))
     ((fx<= wins 0) (median-f64 acc))
     (t
      (let* ((_s0 (ok "s0" (rt/rt-sync sess)))
@@ -237,12 +261,27 @@
             (us (f64/ (f64 (fx- t1 t0)) (f64* 1000.0 (f64 k)))))
        (time-plan-batch! sess pid ins 0 (fx- wins 1) k (cons us acc))))))
 
-;; Measures median us per CGRAPH_RUN_MANY replay over windows of k replays after warm warmups.
+;; Runs single sync CGRAPH replays until t-end so GPU Boost reaches max P0 clock.
+(def- warmup-cgraph-clock! ((sess rt/RtSession) (gid i64) (t-end i64)) -> bool (!io !net !try)
+  (if (fx>= (sys-time-ns) t-end)
+    t
+    (let ((_r (ok "cg-wc" (cg/cg-run-many! sess gid t 1))))
+      (warmup-cgraph-clock! sess gid t-end))))
+
+;; Runs n batched k-replay CGRAPH warmups before timed measurement windows.
+(def- warmup-cgraph-batches! ((sess rt/RtSession) (gid i64) (k i64) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0)
+    t
+    (let ((_r (ok "cg-wb" (cg/cg-run-many! sess gid t k))))
+      (warmup-cgraph-batches! sess gid k (fx- n 1)))))
+
+;; Measures median us per CGRAPH_RUN_MANY replay over windows of k replays after 250 ms ramp + warm batches.
 (def- time-cgraph-batch! ((sess rt/RtSession) (gid i64) (warm i64) (wins i64) (k i64) (acc (list f64)))
   -> f64 (!io !net !try)
   (cond
     ((fx> warm 0)
-     (ok "cg-w" (cg/cg-run-many! sess gid t warm))
+     (warmup-cgraph-clock! sess gid (fx+ (sys-time-ns) 250000000))
+     (warmup-cgraph-batches! sess gid k warm)
      (time-cgraph-batch! sess gid 0 wins k acc))
     ((fx<= wins 0) (median-f64 acc))
     (t
@@ -668,55 +707,110 @@
          (_c (sh/exec-cmd (list "chmod" "+x" wrap) "")))
     (ok "start-cuda" (rt/rt-start wrap "cuda"))))
 
-;; Runs all 6 RecSys and sequence-op families and writes JSON rows to --out.
+;; True when fam is one of the 6 supported benchmark family names.
+(def- valid-fam-p ((fam str)) -> bool
+  (or (equal fam "dlrm")
+      (equal fam "dcnv2")
+      (equal fam "mmoe")
+      (equal fam "hstu")
+      (equal fam "sparse_moe")
+      (equal fam "seq_ops")))
+
+;; Validates and collects trimmed comma-separated --only family tokens, failing closed on any unknown token.
+(def- validate-only-toks ((toks (list str)) (acc (list str))) -> (pair sym any)
+  (if (null toks)
+    (cons 'ok (reverse acc))
+    (let ((tok (s/trim (car toks))))
+      (if (valid-fam-p tok)
+        (validate-only-toks (cdr toks) (cons tok acc))
+        (cons 'err tok)))))
+
+;; Parses --only into (ok . fams) where nil means all families, or (err . bad-token).
+(def- parse-only-fams ((only str)) -> (pair sym any)
+  (if (equal only "")
+    (cons 'ok nil)
+    (validate-only-toks (s/split-char only ",") nil)))
+
+;; True when string x occurs in list xs.
+(def- str-member-p ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (str-member-p x (cdr xs)))))
+
+;; True when fam is selected by the parsed --only family list (nil runs all families).
+(def- run-fam-p ((fams (list str)) (fam str)) -> bool
+  (or (null fams) (str-member-p fam fams)))
+
+;; Runs all 6 RecSys and sequence-op families (or comma-separated subset via --only) and writes JSON to --out.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (sys-argv))
          (wins (flag-int argv "--windows" 15))
          (warm (flag-int argv "--warmup" 5))
          (km (flag-int argv "--k-model" 10))
          (ks (flag-int argv "--k-seq" 50))
-         (pdir (flag-or argv "--parity-dir" ""))
-         (out (flag-or argv "--out" ""))
-         (_mp (if (not (equal pdir "")) (sh/exec-cmd (list "mkdir" "-p" pdir) "") nil))
-         (dir (sh/mktemp-dir "bench-a100-recsys"))
-         (rt-bin (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
-         (sess (start-cuda! rt-bin dir))
-         (r (xa-try
-              (lambda ()
-                (ok "no-tf32" (rt/rt-set-tf32 sess nil))
-                (let* ((r1 (list (bench-dlrm-infer! sess 'f32 warm wins km pdir)
-                                 (bench-dlrm-train! sess 'f32 warm wins km pdir)
-                                 (bench-dlrm-infer! sess 'bf16 warm wins km pdir)
-                                 (bench-dlrm-train! sess 'bf16 warm wins km pdir)
-                                 (bench-dlrm-infer! sess 'f16 warm wins km pdir)
-                                 (bench-dlrm-train! sess 'f16 warm wins km pdir)))
-                       (r2 (list (bench-dcn-f32! sess nil warm wins km pdir)
-                                 (bench-dcn-f32! sess t warm wins km pdir)
-                                 (bench-dcn-16! sess 'bf16 nil warm wins km pdir)
-                                 (bench-dcn-16! sess 'bf16 t warm wins km pdir)
-                                 (bench-dcn-16! sess 'f16 nil warm wins km pdir)
-                                 (bench-dcn-16! sess 'f16 t warm wins km pdir)))
-                       (r3 (list (bench-mmoe! sess 'f32 nil warm wins km pdir)
-                                 (bench-mmoe! sess 'f32 t warm wins km pdir)
-                                 (bench-mmoe! sess 'bf16 nil warm wins km pdir)
-                                 (bench-mmoe! sess 'bf16 t warm wins km pdir)
-                                 (bench-mmoe! sess 'f16 nil warm wins km pdir)
-                                 (bench-mmoe! sess 'f16 t warm wins km pdir)))
-                       (r4 (list (bench-hstu! sess 'f32 warm wins km pdir)
-                                 (bench-hstu! sess 'bf16 warm wins km pdir)))
-                       (r5 (list (bench-moe-infer! sess 'f32 warm wins km pdir)
-                                 (bench-moe-infer! sess 'bf16 warm wins km pdir)
-                                 (bench-moe-infer! sess 'f16 warm wins km pdir)))
-                       (r6 (append (bench-seq-ops! sess 'bf16 warm wins ks pdir)
-                                   (bench-seq-ops! sess 'f16 warm wins ks pdir))))
-                  (append r1 (append r2 (append r3 (append r4 (append r5 r6))))))))))
-    (rt/rt-stop sess)
-    (sh/rm-rf dir)
-    (if (not (eq (at r 0) 'ok))
-      (error (cat "bench_a100_recsys failed: " (str (at r 1))))
-      (let ((js (cat "{\n\"windows\": " (str wins) ", \"k_model\": " (str km)
-                     ", \"k_seq\": " (str ks) ",\n\"rows\": [\n"
-                     (string-join (at r 1) ",\n") "\n]\n}\n")))
-        (if (not (equal out "")) (write-file out js) nil)
-        (print "BENCH_A100_RECSYS_DONE")
-        0))))
+         (only (flag-or argv "--only" ""))
+         (only-res (parse-only-fams only)))
+    (if (not (eq (car only-res) 'ok))
+      (progn
+        (print-err (cat "bench_a100_recsys: unknown --only family '" (str (cdr only-res))
+                        "' (valid: dlrm, dcnv2, mmoe, hstu, sparse_moe, seq_ops)"))
+        1)
+      (let* ((fams (cdr only-res))
+             (pdir (flag-or argv "--parity-dir" ""))
+             (out (flag-or argv "--out" ""))
+             (_mp (if (not (equal pdir "")) (sh/exec-cmd (list "mkdir" "-p" pdir) "") nil))
+             (dir (sh/mktemp-dir "bench-a100-recsys"))
+             (rt-bin (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+             (sess (start-cuda! rt-bin dir))
+             (r (xa-try
+                  (lambda ()
+                    (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+                    (let* ((r1 (if (run-fam-p fams "dlrm")
+                                 (list (bench-dlrm-infer! sess 'f32 warm wins km pdir)
+                                       (bench-dlrm-train! sess 'f32 warm wins km pdir)
+                                       (bench-dlrm-infer! sess 'bf16 warm wins km pdir)
+                                       (bench-dlrm-train! sess 'bf16 warm wins km pdir)
+                                       (bench-dlrm-infer! sess 'f16 warm wins km pdir)
+                                       (bench-dlrm-train! sess 'f16 warm wins km pdir))
+                                 nil))
+                           (r2 (if (run-fam-p fams "dcnv2")
+                                 (list (bench-dcn-f32! sess nil warm wins km pdir)
+                                       (bench-dcn-f32! sess t warm wins km pdir)
+                                       (bench-dcn-16! sess 'bf16 nil warm wins km pdir)
+                                       (bench-dcn-16! sess 'bf16 t warm wins km pdir)
+                                       (bench-dcn-16! sess 'f16 nil warm wins km pdir)
+                                       (bench-dcn-16! sess 'f16 t warm wins km pdir))
+                                 nil))
+                           (r3 (if (run-fam-p fams "mmoe")
+                                 (list (bench-mmoe! sess 'f32 nil warm wins km pdir)
+                                       (bench-mmoe! sess 'f32 t warm wins km pdir)
+                                       (bench-mmoe! sess 'bf16 nil warm wins km pdir)
+                                       (bench-mmoe! sess 'bf16 t warm wins km pdir)
+                                       (bench-mmoe! sess 'f16 nil warm wins km pdir)
+                                       (bench-mmoe! sess 'f16 t warm wins km pdir))
+                                 nil))
+                           (r4 (if (run-fam-p fams "hstu")
+                                 (list (bench-hstu! sess 'f32 warm wins km pdir)
+                                       (bench-hstu! sess 'bf16 warm wins km pdir))
+                                 nil))
+                           (r5 (if (run-fam-p fams "sparse_moe")
+                                 (list (bench-moe-infer! sess 'f32 warm wins km pdir)
+                                       (bench-moe-infer! sess 'bf16 warm wins km pdir)
+                                       (bench-moe-infer! sess 'f16 warm wins km pdir))
+                                 nil))
+                           (r6 (if (run-fam-p fams "seq_ops")
+                                 (append (bench-seq-ops! sess 'bf16 warm wins ks pdir)
+                                         (bench-seq-ops! sess 'f16 warm wins ks pdir))
+                                 nil)))
+                      (append r1 (append r2 (append r3 (append r4 (append r5 r6))))))))))
+        (rt/rt-stop sess)
+        (sh/rm-rf dir)
+        (if (not (eq (at r 0) 'ok))
+          (error (cat "bench_a100_recsys failed: " (str (at r 1))))
+          (let ((js (cat "{\n\"windows\": " (str wins) ", \"k_model\": " (str km)
+                         ", \"k_seq\": " (str ks) ",\n\"rows\": [\n"
+                         (string-join (at r 1) ",\n") "\n]\n}\n")))
+            (if (not (equal out "")) (write-file out js) nil)
+            (print "BENCH_A100_RECSYS_DONE")
+            0))))))
