@@ -756,8 +756,8 @@ def xa_dwc_st_pair_pop(sp, fp, sv, n):
     else:
         return xa_dwc_st(sp2, -1, (-1 if al_num_eq(sv, 0) else sv))
 
-# Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the push
-# completing the callee-saved set (kind 21) sets and any frame teardown or other write to rbp clears.
+# Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
+# instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 def xa_dwc_step_strong(st, pk, a64):
     k = xa_dwc_pk_kind(pk)
     r = xa_dwc_step_frame(st, pk, a64)
@@ -767,13 +767,14 @@ def xa_dwc_step_strong(st, pk, a64):
         al_num_eq(k, 7) or
         al_num_eq(k, 14) or
         al_num_eq(k, 15) or
+        al_num_eq(k, 20) or
         (al_num_eq(k, 2) and al_num_eq(xa_dwc_pk_arg(pk), 5))):
         return xa_dwc_st_with_cs(r, None)
     else:
         return xa_dwc_st_with_cs(r, xa_dwc_st_cs_p(st))
 
 # Frame fields after one decoded instruction `pk`. On AArch64 a call while x30 still holds the return address
-# overwrites it, so the pair's rule is lost.
+# overwrites it, so the pair's rule is lost; kind 21 on AArch64 is a frame-slot store (sp unchanged).
 def xa_dwc_step_frame(st, pk, a64):
     a = xa_dwc_pk_arg(pk)
     sp = xa_dwc_st_sp(st)
@@ -784,7 +785,10 @@ def xa_dwc_step_frame(st, pk, a64):
     if al_equal(__xar_case_k, 1):
         return xa_dwc_st_push(sp, fp, sv, a)
     elif al_equal(__xar_case_k, 21):
-        return xa_dwc_st_push(sp, fp, sv, a)
+        if al_truthy(a64):
+            return st
+        else:
+            return xa_dwc_st_push(sp, fp, sv, a)
     elif al_equal(__xar_case_k, 2):
         return xa_dwc_st_pop(sp, fp, sv, a)
     elif al_equal(__xar_case_k, 3):
@@ -883,14 +887,15 @@ def xa_dwc_fn_check_targets(s, i, end, base, tgts, a64):
             return xa_dwc_fn_check_targets(s, al_wrap((i + xa_dwc_pk_len(pk))), end, base, tgts, a64)
 
 # Internal target of a jump, conditional jump or direct call event, or -1 for any other event or a target outside
-# `[0, fnlen)`. A call with displacement 0 is an unrelocated reference to another section or symbol in an object
-# file (or a self-call to the next instruction), never a local subroutine.
-def xa_dwc_ev_target(ev, fnlen):
+# `[0, fnlen)`. A call with displacement 0 (or -4 on AArch64, where unrelocated `bl`/`b` has imm26 = 0) is an
+# unrelocated reference to another section or symbol in an object file, never a local subroutine.
+def xa_dwc_ev_target(ev, fnlen, a64):
     k = xa_dwc_pk_kind(tail(ev))
-    if (al_num_eq(k, 9) or
+    a = xa_dwc_pk_arg(tail(ev))
+    if ((al_num_eq(k, 9) and (not (al_truthy(a64) and al_num_eq(a, -4)))) or
         al_num_eq(k, 10) or
-        (al_num_eq(k, 18) and (not al_num_eq(xa_dwc_pk_arg(tail(ev)), 0)))):
-        t2 = al_wrap((al_wrap((head(ev) + xa_dwc_pk_len(tail(ev)))) + xa_dwc_pk_arg(tail(ev))))
+        (al_num_eq(k, 18) and (not al_num_eq(a, 0)) and (not (al_truthy(a64) and al_num_eq(a, -4))))):
+        t2 = al_wrap((al_wrap((head(ev) + xa_dwc_pk_len(tail(ev)))) + a))
         if ((t2 >= 0) and (t2 < fnlen)):
             return t2
         else:
@@ -899,12 +904,12 @@ def xa_dwc_ev_target(ev, fnlen):
         return -1
 
 # Internal targets of the (forward) events, unsorted.
-def xa_dwc_fn_targets(evs, fnlen, acc):
+def xa_dwc_fn_targets(evs, fnlen, acc, a64):
     if (evs is None):
         return acc
     else:
-        tg = xa_dwc_ev_target(head(evs), fnlen)
-        return xa_dwc_fn_targets(tail(evs), fnlen, (acc if (tg < 0) else cons(tg, acc)))
+        tg = xa_dwc_ev_target(head(evs), fnlen, a64)
+        return xa_dwc_fn_targets(tail(evs), fnlen, (acc if (tg < 0) else cons(tg, acc)), a64)
 
 # Ascending block-start offsets contributed by the (forward) events: each event and the instruction after it.
 def xa_dwc_ev_points(evs, fnlen, acc):
@@ -991,7 +996,7 @@ def xa_dwc_join_in(cur, pd):
 # this sweep) received new information. An internal call's edge carries the callee's entry state, x86-64's
 # (return address pushed) or AArch64's (`a64`: return address in x30, nothing pushed).
 def xa_dwc_record_edge(pending, ev, fnlen, p, out, a64):
-    tg = xa_dwc_ev_target(ev, fnlen)
+    tg = xa_dwc_ev_target(ev, fnlen, a64)
     if (tg < 0):
         return cons(pending, None)
     else:
@@ -1035,7 +1040,7 @@ def xa_dwc_sp_walk(work, all, fnlen, fuel, res):
         pk = tail(head(es))
         k = xa_dwc_pk_kind(pk)
         a = xa_dwc_pk_arg(pk)
-        tg = xa_dwc_ev_target(head(es), fnlen)
+        tg = xa_dwc_ev_target(head(es), fnlen, None)
         f = al_wrap((fuel - 1))
         if (al_num_eq(k, 1) or al_num_eq(k, 21)):
             return xa_dwc_sp_walk(cons(cons(tail(es), al_wrap((d + 8))), rest), all, fnlen, f, res)
@@ -1159,16 +1164,12 @@ def xa_dwc_fn_rows(s, off, fnlen, seed, a64):
     dec = xa_dwc_fn_decode(s, off, al_wrap((off + fnlen)), off, None, a64)
     evs0 = reverse(tail(dec))
     tgts = (
-        xa_dwc_dedup(xa_dwc_isort(xa_dwc_fn_targets(evs0, fnlen, None)), -1, None)
+        xa_dwc_dedup(xa_dwc_isort(xa_dwc_fn_targets(evs0, fnlen, None, a64)), -1, None)
         if al_truthy(head(dec))
         else None
     )
-    csr = (
-        None
-        if (al_truthy(a64) or (not al_truthy(head(dec))))
-        else xa_dwc_cs_scan(evs0, 0, 0, -1, None, tgts)
-    )
-    evs = (evs0 if (csr is None) else xa_dwc_cs_mark(evs0, tail(csr), None))
+    csr = (None if (not al_truthy(head(dec))) else ((xa_dwa_cs_scan(s, off, fnlen, evs0, tgts) if al_num_eq(seed, xa_dwc_st_entry_a64()) else None) if al_truthy(a64) else xa_dwc_cs_scan(evs0, 0, 0, -1, None, tgts)))
+    evs = (evs0 if (csr is None) else (xa_dwa_cs_mark(evs0, tail(csr), None) if al_truthy(a64) else xa_dwc_cs_mark(evs0, tail(csr), None)))
     if ((not al_truthy(head(dec))) or
         (not al_truthy(xa_dwc_fn_check_targets(s, off, al_wrap((off + fnlen)), off, tgts, a64)))):
         return None

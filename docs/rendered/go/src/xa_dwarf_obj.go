@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 42 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 69 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -153,6 +153,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Unsigned little-endian integer of `n` bytes at `off`.
 func xaDwoRd(b any, off any, n any) any {
@@ -745,17 +746,22 @@ func xaDwPatchEhdrN(h any, shoff any, shnum any, shstrndx any) any {
 	return xaDwJoin([]any{alSub(h, 0, 40), xaDwU64(shoff), alSub(h, 48, 60), xaDwU16(shnum), xaDwU16(shstrndx)})
 }
 
-// Add DWARF debug info, CFI and source-named symbols to the x86-64 or AArch64 ELF object `b`. `dbg` is the source
-// description of `xa-dwarf-elf-from-capture`.
+// Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`.
+// Dispatches automatically on the object magic bytes (`0xFEEDFACF` Mach-O 64 vs `0x7F "ELF"` ELF64); `dbg` is the
+// source description of `xa-dwarf-elf-from-capture`.
 // !caps: (!fs-ro !try)
 func xaDwarfObjAdd(b any, dbg any) any {
-	shoff := xaDwoRd(b, 40, 8)
-	hs := xaDwoShdrs(b, shoff, 0, xaDwoRd(b, 60, 2), nil)
-	names := xaDwoSecNames(b, hs, alAt(nth(xaDwoRd(b, 62, 2), hs), 4), nil)
-	if (!(alTruthy(xaDwoLayoutOkP(b, names)))) {
-		panic("-g: debug info supports the x86-64 and AArch64 ELF objects of the Alien object writer only")
+	if ((alLen(b) >= 32) && (xaDwoRd(b, 0, 4) == 4277009103)) {
+		return xaDwarfObjMachoAdd(b, dbg, nil)
 	} else {
-		return xaDwoAddChecked(b, hs, dbg, (xaDwoRd(b, 18, 2) == 183))
+		shoff := xaDwoRd(b, 40, 8)
+		hs := xaDwoShdrs(b, shoff, 0, xaDwoRd(b, 60, 2), nil)
+		names := xaDwoSecNames(b, hs, alAt(nth(xaDwoRd(b, 62, 2), hs), 4), nil)
+		if (!(alTruthy(xaDwoLayoutOkP(b, names)))) {
+			panic("-g: debug info supports the x86-64/AArch64 ELF and Apple Mach-O 64 objects of the Alien object writer only")
+		} else {
+			return xaDwoAddChecked(b, hs, dbg, (xaDwoRd(b, 18, 2) == 183))
+		}
 	}
 }
 
@@ -814,6 +820,691 @@ func xaDwoAddChecked(b any, hs any, dbg any, a64 any) any {
 	)
 }
 
+// True when `b` has the exact 4-command, 3-section ARM64 `MH_OBJECT` layout of `xa-obj-macho-emit`.
+func xaDwoMLayoutOkP(b any) any {
+	return ((alLen(b) >= 480) &&
+		(xaDwoRd(b, 0, 4) == 4277009103) &&
+		(xaDwoRd(b, 4, 4) == 16777228) &&
+		(xaDwoRd(b, 12, 4) == 1) &&
+		(xaDwoRd(b, 16, 4) == 4) &&
+		(xaDwoRd(b, 20, 4) == 440) &&
+		(xaDwoRd(b, 32, 4) == 25) &&
+		(xaDwoRd(b, 36, 4) == 312) &&
+		(xaDwoRd(b, 96, 4) == 3) &&
+		(xaDwoRd(b, 344, 4) == 50) &&
+		(xaDwoRd(b, 368, 4) == 2) &&
+		(xaDwoRd(b, 392, 4) == 11))
+}
+
+// Parse `n` `nlist_64` records starting at `off` in `b`, resolving names through `strtab`, into a list of
+// `#(name n_type n_sect n_desc n_value)` records.
+func xaDwoMNlists(b any, off any, i any, n any, strtab any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		p := alWrap((off + alWrap((i * 16))))
+		strx := xaDwoRd(b, p, 4)
+		nm := func() any { if (strx < alLen(strtab)) { return xaDwoCstrAt(strtab, strx) }; return "" }()
+		return xaDwoMNlists(
+			b,
+			off,
+			alWrap((i + 1)),
+			n,
+			strtab,
+			alCons([]any{
+				nm,
+				alAt(b, alWrap((p + 4))),
+				alAt(b, alWrap((p + 5))),
+				xaDwoRd(b, alWrap((p + 6)), 2),
+				xaDwoRd(b, alWrap((p + 8)), 8),
+			}, acc),
+		)
+	}
+}
+
+// Pack `r_word1` of a section-relative `ARM64_RELOC_UNSIGNED` (type 0, length 3 = 8-byte, extern = 0, pcrel = 0)
+// targeting 1-based section ordinal `sect-ord` (1 = `__TEXT,__text`), matching `llvm-mc`.
+func xaDwoMRel1(sectOrd any) any {
+	return ((sectOrd & 16777215) | 100663296)
+}
+
+// Build `lmap` (`offset -> label-list`), `fidn` (`fid -> source-name`) and `all-names` from ObjBundle `locals`/`globals`.
+func xaDwoMBundleSyms(defs any, data any, lmap any, fidn any, names any) any {
+	if (defs == nil) {
+		return []any{lmap, fidn, names}
+	} else {
+		d := alHead(defs)
+		nm := xaObjSymName(d)
+		sec := xaObjSymSec(d)
+		off := xaObjSymOff(d)
+		lmap1 := func() any { if (alEq(sec, alSym("text")) && alTruthy(xaDwFnLabelP(nm))) { return alPut(lmap, off, alCons(nm, alGet(lmap, off))) }; return lmap }()
+		fid := func() any { if (alEq(sec, alSym("data")) && alTruthy(xaDwPrefixP(nm, "xen_"))) { return xaDwDigits(nm, 4) }; return nil }()
+		fidn1 := func() any { if (alTruthy(fid) && (off < alLen(data))) { return alPut(fidn, fid, xaDwoCstrAt(data, off)) }; return fidn }()
+		return xaDwoMBundleSyms(alTail(defs), data, lmap1, fidn1, alCons(nm, names))
+	}
+}
+
+// Build fallback `lmap` from Mach-O `LC_SYMTAB` `__text` symbols when called without ObjBundle metadata.
+func xaDwoMSymtabLmap(syms any, m any) any {
+	if (syms == nil) {
+		return m
+	} else {
+		s := alHead(syms)
+		nm0 := alAt(s, 0)
+		nty := alAt(s, 1)
+		nm := func() any { if (((nty & 1) == 1) && (alLen(nm0) > 1) && (alAt(nm0, 0) == 95)) { return alSub(nm0, 1, alLen(nm0)) }; return nm0 }()
+		return xaDwoMSymtabLmap(
+			alTail(syms),
+			func() any { if ((alAt(s, 2) == 1) && ((nty & 14) == 14) && alTruthy(xaDwFnLabelP(nm))) { return alPut(m, alAt(s, 4), alCons(nm, alGet(m, alAt(s, 4)))) }; return m }(),
+		)
+	}
+}
+
+// Mach-O subprogram DIEs from offset `pos`: `(bytes-list . relocs)` with section-relative `ARM64_RELOC_UNSIGNED`
+// (`rel1`) and `__text`-relative `DW_AT_low_pc` in place (so `llvm-dwarfdump`, `dsymutil` and `objdump` agree).
+func xaDwoMDies(fs any, pos any, rel1 any, parts any, rel any) any {
+	if (fs == nil) {
+		return alCons(reverse(parts), rel)
+	} else {
+		f := alHead(fs)
+		die := xaDwSubprogramDie(f)
+		lp := alWrap((alWrap((2 + alLen(alAt(f, 2)))) + func() any { if (alAt(f, 5) > 0) { return alWrap((alLen(xaDwUleb(alAt(f, 4))) + alLen(xaDwUleb(alAt(f, 5))))) }; return 0 }()))
+		return xaDwoMDies(
+			alTail(fs),
+			alWrap((pos + alLen(die))),
+			rel1,
+			alCons(die, parts),
+			alCons(alCons(alWrap((pos + lp)), rel1), rel),
+		)
+	}
+}
+
+// One Mach-O compile unit at `__debug_info` offset `base`: `(bytes . relocs)`. Cross-section offsets are in-place;
+// CU `DW_AT_low_pc` is unrelocated 0 (base 0 for `__debug_ranges`).
+func xaDwoMCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, base any, rel1 any) any {
+	cu := xaDwJoin(
+		[]any{
+			xaDwU8(1),
+			xaDwCstr(xaDwProducer()),
+			xaDwU16(xaDwLang()),
+			xaDwCstr(name),
+			xaDwCstr(compDir),
+			xaDwU64(0),
+			xaDwU32(rangesOff),
+			xaDwU32(lineOff),
+		},
+	)
+	dies := xaDwoMDies(fs, alWrap((alWrap((base + 11)) + alLen(cu))), rel1, nil, nil)
+	body := xaDwJoin(alCons(cu, append(alHead(dies), []any{xaDwU8(0)})))
+	hdr := xaDwJoin([]any{xaDwU16(4), xaDwU32(0), xaDwU8(8)})
+	return alCons(xaDwJoin([]any{xaDwU32(alWrap((alLen(hdr) + alLen(body)))), hdr, body}), alTail(dies))
+}
+
+// Mach-O line-program rows with section-relative `ARM64_RELOC_UNSIGNED` (`rel1`) and in-place `__text` offsets.
+func xaDwoMLineRows(fs any, st any, pos any, rel1 any, acc any, rel any) any {
+	if ((fs == nil) && (st == nil)) {
+		return alCons(acc, rel)
+	} else if ((fs == nil) ||
+		(alAt(alHead(fs), 5) == 0) ||
+		(pairp(st) && (!(nth(3, st) == alAt(alHead(fs), 0))))) {
+		if (st == nil) {
+			return xaDwoMLineRows(alTail(fs), nil, pos, rel1, acc, rel)
+		} else {
+			c := xaDwLineClose(st)
+			return xaDwoMLineRows(fs, nil, alWrap((pos + alLen(c))), rel1, alCons(c, acc), rel)
+		}
+	} else {
+		f := alHead(fs)
+		row := xaDwLineRow(f, st)
+		return xaDwoMLineRows(
+			alTail(fs),
+			[]any{alAt(f, 0), alAt(f, 4), alAt(f, 5), alAt(f, 1)},
+			alWrap((pos + alLen(row))),
+			rel1,
+			alCons(row, acc),
+			func() any { if (st == nil) { return alCons(alCons(alWrap((pos + 3)), rel1), rel) }; return rel }(),
+		)
+	}
+}
+
+// One Mach-O line program at `__debug_line` offset `base`: `(bytes . relocs)`.
+func xaDwoMLine(fs any, paths any, base any, rel1 any) any {
+	fixed := xaDwcBytes(reverse([]any{1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0}))
+	hrest := alCat(fixed, xaDwLineFiles(paths, nil))
+	rows := xaDwoMLineRows(fs, nil, alWrap((alWrap((base + 10)) + alLen(hrest))), rel1, nil, nil)
+	prog := xaDwJoin(reverse(alHead(rows)))
+	afterLen := xaDwJoin([]any{xaDwU16(4), xaDwU32(alLen(hrest)), hrest, prog})
+	return alCons(alCat(xaDwU32(alLen(afterLen)), afterLen), alTail(rows))
+}
+
+// One Mach-O `__debug_ranges` list from offset `pos`: `(bytes . relocs)`, with `ARM64_RELOC_UNSIGNED` on every entry.
+func xaDwoMRanges(runs any, pos any, rel1 any, acc any, rel any) any {
+	if (runs == nil) {
+		return alCons(xaDwJoin(reverse(alCons(xaDwU64(0), alCons(xaDwU64(0), acc)))), rel)
+	} else {
+		r := alHead(runs)
+		return xaDwoMRanges(
+			alTail(runs),
+			alWrap((pos + 16)),
+			rel1,
+			alCons(xaDwU64(alTail(r)), alCons(xaDwU64(alHead(r)), acc)),
+			alCons(alCons(alWrap((pos + 8)), rel1), alCons(alCons(pos, rel1), rel)),
+		)
+	}
+}
+
+// One Mach-O `__debug_aranges` set at offset `base` for CU at `cu-off`: `(bytes . relocs)`.
+func xaDwoMAranges(runs any, cuOff any, base any, rel1 any) any {
+	tr := xaDwoMArangesTuples(runs, alWrap((base + 16)), rel1, nil, nil)
+	body := xaDwJoin(
+		[]any{
+			xaDwU16(2),
+			xaDwU32(cuOff),
+			xaDwU8(8),
+			xaDwU8(0),
+			xaDwU32(0),
+			alHead(tr),
+			xaDwU64(0),
+			xaDwU64(0),
+		},
+	)
+	return alCons(alCat(xaDwU32(alLen(body)), body), alTail(tr))
+}
+
+// Mach-O aranges `(addr, len)` tuple bytes and `ARM64_RELOC_UNSIGNED` relocations from offset `pos`.
+func xaDwoMArangesTuples(runs any, pos any, rel1 any, acc any, rel any) any {
+	if (runs == nil) {
+		return alCons(xaDwJoin(reverse(acc)), rel)
+	} else {
+		r := alHead(runs)
+		return xaDwoMArangesTuples(
+			alTail(runs),
+			alWrap((pos + 16)),
+			rel1,
+			alCons(alCat(xaDwU64(alHead(r)), xaDwU64(alWrap((alTail(r) - alHead(r))))), acc),
+			alCons(alCons(pos, rel1), rel),
+		)
+	}
+}
+
+// Collect Mach-O `ARM64_RELOC_UNSIGNED` relocation pairs for FDE initial locations (addresses already in place).
+func xaDwoMFrameRels(locs any, rel1 any, acc any) any {
+	if (locs == nil) {
+		return acc
+	} else {
+		return xaDwoMFrameRels(alTail(locs), rel1, alCons(alCons(alHead(alHead(locs)), rel1), acc))
+	}
+}
+
+// Build all Mach-O `__DWARF` sections and their `ARM64_RELOC_UNSIGNED` relocation lists:
+// `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel)`.
+func xaDwoMDebugSections(ufs any, usrcs any, rfs any, rsrcs any, compDir any, rtCompDir any, rel1 any) any {
+	l1 := xaDwoMLine(ufs, usrcs, 0, rel1)
+	l1b := xaDwoBytes(l1)
+	l2 := xaDwoMLine(rfs, rsrcs, alLen(l1b), rel1)
+	uRuns := xaDwRuns(ufs, 0, nil, nil)
+	rRuns := xaDwRuns(rfs, 0, nil, nil)
+	rg1 := xaDwoMRanges(uRuns, 0, rel1, nil, nil)
+	rg1b := xaDwoBytes(rg1)
+	rg2 := xaDwoMRanges(rRuns, alLen(rg1b), rel1, nil, nil)
+	i1 := xaDwoMCuInfo(
+		ufs,
+		func() any { if (usrcs == nil) { return "<unknown>" }; return alHead(usrcs) }(),
+		compDir,
+		0,
+		0,
+		0,
+		rel1,
+	)
+	i1b := xaDwoBytes(i1)
+	i2 := xaDwoMCuInfo(rfs, "<alien-runtime>", rtCompDir, alLen(rg1b), alLen(l1b), alLen(i1b), rel1)
+	a1 := xaDwoMAranges(uRuns, 0, 0, rel1)
+	a1b := xaDwoBytes(a1)
+	a2 := xaDwoMAranges(rRuns, alLen(i1b), alLen(a1b), rel1)
+	return []any{
+		alCat(i1b, xaDwoBytes(i2)),
+		append(alTail(i1), alTail(i2)),
+		alCat(l1b, xaDwoBytes(l2)),
+		append(alTail(l1), alTail(l2)),
+		alCat(rg1b, xaDwoBytes(rg2)),
+		append(alTail(rg1), alTail(rg2)),
+		alCat(a1b, xaDwoBytes(a2)),
+		append(alTail(a1), alTail(a2)),
+	}
+}
+
+// Collect the set of all existing symbol names in parsed `syms` to prevent rename collisions.
+func xaDwoMSymNameSet(syms any, m any) any {
+	if (syms == nil) {
+		return m
+	} else {
+		return xaDwoMSymNameSet(alTail(syms), alPut(m, alAt(alHead(syms), 0), true))
+	}
+}
+
+// Map local symbol index -> `"_<source-name>"` for local `xfn_*` user functions, skipping any candidate name that
+// collides with an existing symbol (such as `_main`, `export-c` globals, libc undefs, or an earlier rename).
+func xaDwoMRenameMap(locals any, syms any, nAnc any, i any, recs any, used any, m any) any {
+	if ((locals == nil) || (syms == nil)) {
+		return m
+	} else {
+		d := alHead(locals)
+		s := alHead(syms)
+		nm := xaObjSymName(d)
+		off := xaObjSymOff(d)
+		f := func() any {
+			if (alEq(xaObjSymSec(d), alSym("text")) &&
+				(alAt(s, 2) == 1) &&
+				(alAt(s, 4) == off) &&
+				alTruthy(xaDwPrefixP(nm, "xfn"))) {
+				return alGet(recs, off)
+			} else {
+				return nil
+			}
+		}()
+		cand := func() any { if (alTruthy(f) && alEq(alAt(f, 3), true)) { return alCat("_", alAt(f, 2)) }; return nil }()
+		ok := ((!(cand == nil)) && (!(alHas(used, cand))))
+		return xaDwoMRenameMap(
+			alTail(locals),
+			alTail(syms),
+			nAnc,
+			alWrap((i + 1)),
+			recs,
+			func() any { if alTruthy(ok) { return alPut(used, cand, true) }; return used }(),
+			func() any { if alTruthy(ok) { return alPut(m, alWrap((nAnc + i)), cand) }; return m }(),
+		)
+	}
+}
+
+// Shift `n_value` of every defined `__DATA,__bss` (`n_sect == 3`, `N_SECT`, non-STAB) symbol by `delta`.
+func xaDwoMShiftBssSyms(symList any, delta any, acc any) any {
+	if (delta == 0) {
+		return symList
+	} else if (symList == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(symList)
+		nty := nth(1, s)
+		nsec := nth(2, s)
+		inBss := (((nty & 224) == 0) && ((nty & 14) == 14) && (nsec == 3))
+		return xaDwoMShiftBssSyms(
+			alTail(symList),
+			delta,
+			alCons(func() any { if alTruthy(inBss) { return []any{nth(0, s), nty, nsec, nth(3, s), alWrap((nth(4, s) + delta))} }; return s }(), acc),
+		)
+	}
+}
+
+// Drop the first `k` elements of list `xs`.
+func xaDwoMDrop(xs any, k any) any {
+	if ((k <= 0) || (xs == nil)) {
+		return xs
+	} else {
+		return xaDwoMDrop(alTail(xs), alWrap((k - 1)))
+	}
+}
+
+// Convert parsed `#(name n_type n_sect n_desc n_value)` records to `(name n_type n_sect n_desc n_value)` for
+// `xa-macho-build-strtab`, applying local symbol renames from `rmap` without changing any index.
+func xaDwoMSymsToList(syms any, i any, rmap any, acc any) any {
+	if (syms == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(syms)
+		rn := alGet(rmap, i)
+		nm := func() any { if (rn == nil) { return alAt(s, 0) }; return rn }()
+		return xaDwoMSymsToList(
+			alTail(syms),
+			alWrap((i + 1)),
+			rmap,
+			alCons([]any{nm, alAt(s, 1), alAt(s, 2), alAt(s, 3), alAt(s, 4)}, acc),
+		)
+	}
+}
+
+// Sort and serialize a Mach-O relocation list `(r_address . r_word1)` into `(count . flat-bytes)`.
+func xaDwoMEncRel(rels any) any {
+	sorted := xaMachoSortRelocsDesc(rels)
+	return alCons(xaListLen(sorted), xaMachoRelocsStrLoop(sorted, nil, 0, nil))
+}
+
+// Emit the 960-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 9 sections, `LC_BUILD_VERSION`,
+// `LC_SYMTAB`, `LC_DYSYMTAB`, 8-byte pad).
+func xaDwoMHeader(mhFlags any, lcBver any, lcDysym any, vmsize any, filesize any, sects any, symOff any, nsyms any, strOff any, strSz any) any {
+	a0 := func() any {
+		__th_1 := nil
+		__th_2 := xaMachoPushU32(4277009103, __th_1)
+		__th_3 := xaMachoPushU32(16777228, __th_2)
+		__th_4 := xaMachoPushU32(0, __th_3)
+		__th_5 := xaMachoPushU32(1, __th_4)
+		__th_6 := xaMachoPushU32(4, __th_5)
+		__th_7 := xaMachoPushU32(920, __th_6)
+		__th_8 := xaMachoPushU32(mhFlags, __th_7)
+		return xaMachoPushU32(0, __th_8)
+	}()
+	a1 := func() any {
+		__th_1 := a0
+		__th_2 := xaMachoPushU32(25, __th_1)
+		__th_3 := xaMachoPushU32(792, __th_2)
+		__th_4 := xaMachoPushFixedStr("", 16, __th_3)
+		__th_5 := xaMachoPushU64(0, __th_4)
+		__th_6 := xaMachoPushU64(vmsize, __th_5)
+		__th_7 := xaMachoPushU64(960, __th_6)
+		__th_8 := xaMachoPushU64(filesize, __th_7)
+		__th_9 := xaMachoPushU32(7, __th_8)
+		__th_10 := xaMachoPushU32(7, __th_9)
+		__th_11 := xaMachoPushU32(9, __th_10)
+		return xaMachoPushU32(0, __th_11)
+	}()
+	a2 := xaDwoMPushSects(sects, a1)
+	head := xaMachoBlistStrLoop(reverse(a2), nil, 0, nil)
+	symcmd := xaMachoBlistStrLoop(
+		reverse(
+			func() any {
+				__th_1 := nil
+				__th_2 := xaMachoPushU32(2, __th_1)
+				__th_3 := xaMachoPushU32(24, __th_2)
+				__th_4 := xaMachoPushU32(symOff, __th_3)
+				__th_5 := xaMachoPushU32(nsyms, __th_4)
+				__th_6 := xaMachoPushU32(strOff, __th_5)
+				return xaMachoPushU32(strSz, __th_6)
+			}(),
+		),
+		nil,
+		0,
+		nil,
+	)
+	return bytesConcat([]any{head, lcBver, symcmd, lcDysym, xaDwZeros(8)})
+}
+
+// Push a list of 9 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
+func xaDwoMPushSects(sects any, acc any) any {
+	if (sects == nil) {
+		return acc
+	} else {
+		s := alHead(sects)
+		return xaDwoMPushSects(
+			alTail(sects),
+			xaMachoPushSect64(
+				alAt(s, 0),
+				alAt(s, 1),
+				alAt(s, 2),
+				alAt(s, 3),
+				alAt(s, 4),
+				alAt(s, 5),
+				alAt(s, 6),
+				alAt(s, 7),
+				alAt(s, 8),
+				acc,
+			),
+		)
+	}
+}
+
+// Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 6 `__DWARF` sections, relocations,
+// renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr bss-sz text-pad
+// data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 6 DWARF blobs + 5 encoded reloc pairs.
+func xaDwoMAssemble(orig any, dw any, symList any) any {
+	text := alAt(orig, 3)
+	data := alAt(orig, 4)
+	textSz := alLen(text)
+	dataSz := alLen(data)
+	dataAddr := alAt(orig, 8)
+	textPad := alAt(orig, 7)
+	dataOff := alWrap((960 + dataAddr))
+	bssAddr := alAt(orig, 5)
+	bssSz := alAt(orig, 6)
+	ab := alAt(dw, 0)
+	inf := alAt(dw, 1)
+	ln := alAt(dw, 2)
+	rg := alAt(dw, 3)
+	ar := alAt(dw, 4)
+	fr := alAt(dw, 5)
+	afterData := alWrap((dataOff + dataSz))
+	d0Off := xaMachoAlignUp(afterData, 8)
+	d0Pad := alWrap((d0Off - afterData))
+	d0Addr := alWrap((d0Off - 960))
+	abOff := d0Off
+	abAddr := d0Addr
+	inOff := alWrap((abOff + alLen(ab)))
+	inAddr := alWrap((abAddr + alLen(ab)))
+	lnOff := alWrap((inOff + alLen(inf)))
+	lnAddr := alWrap((inAddr + alLen(inf)))
+	rgOff := alWrap((lnOff + alLen(ln)))
+	rgAddr := alWrap((lnAddr + alLen(ln)))
+	arOff := alWrap((rgOff + alLen(rg)))
+	arAddr := alWrap((rgAddr + alLen(rg)))
+	arEndOff := alWrap((arOff + alLen(ar)))
+	arEndAddr := alWrap((arAddr + alLen(ar)))
+	frOff := xaMachoAlignUp(arEndOff, 8)
+	frPad := alWrap((frOff - arEndOff))
+	frAddr := xaMachoAlignUp(arEndAddr, 8)
+	frEndOff := alWrap((frOff + alLen(fr)))
+	newBssAddr := xaMachoAlignUp(alWrap((frAddr + alLen(fr))), 16)
+	vmsize := alWrap((newBssAddr + bssSz))
+	filesize := alWrap((frEndOff - 960))
+	rel0 := xaMachoAlignUp(frEndOff, 8)
+	rel0Pad := alWrap((rel0 - frEndOff))
+	tn := alAt(orig, 9)
+	tb := alAt(orig, 10)
+	dn := alAt(orig, 11)
+	db := alAt(orig, 12)
+	inR := alAt(dw, 6)
+	lnR := alAt(dw, 7)
+	rgR := alAt(dw, 8)
+	arR := alAt(dw, 9)
+	frR := alAt(dw, 10)
+	trelOff := func() any { if (tn > 0) { return rel0 }; return 0 }()
+	p1 := alWrap((rel0 + alLen(tb)))
+	drelOff := func() any { if (dn > 0) { return p1 }; return 0 }()
+	p2 := alWrap((p1 + alLen(db)))
+	irelOff := func() any { if (alHead(inR) > 0) { return p2 }; return 0 }()
+	p3 := alWrap((p2 + alLen(alTail(inR))))
+	lrelOff := func() any { if (alHead(lnR) > 0) { return p3 }; return 0 }()
+	p4 := alWrap((p3 + alLen(alTail(lnR))))
+	rgrelOff := func() any { if (alHead(rgR) > 0) { return p4 }; return 0 }()
+	p5 := alWrap((p4 + alLen(alTail(rgR))))
+	arelOff := func() any { if (alHead(arR) > 0) { return p5 }; return 0 }()
+	p6 := alWrap((p5 + alLen(alTail(arR))))
+	frelOff := func() any { if (alHead(frR) > 0) { return p6 }; return 0 }()
+	p7 := alWrap((p6 + alLen(alTail(frR))))
+	symOff := xaMachoAlignUp(p7, 8)
+	symPad := alWrap((symOff - p7))
+	symList2 := xaDwoMShiftBssSyms(symList, alWrap((newBssAddr - bssAddr)), nil)
+	nsyms := xaListLen(symList2)
+	strOff := alWrap((symOff + alWrap((nsyms * 16))))
+	stRes := xaMachoBuildStrtab(symList2, 1, []any{bytesByte(0)}, nil)
+	sects := []any{
+		[]any{"__text", "__TEXT", 0, textSz, 960, 4, trelOff, tn, 2147484672},
+		[]any{"__data", "__DATA", dataAddr, dataSz, dataOff, 4, drelOff, dn, 0},
+		[]any{"__bss", "__DATA", newBssAddr, bssSz, 0, 4, 0, 0, 1},
+		[]any{"__debug_abbrev", "__DWARF", abAddr, alLen(ab), abOff, 0, 0, 0, 33554432},
+		[]any{"__debug_info", "__DWARF", inAddr, alLen(inf), inOff, 0, irelOff, alHead(inR), 33554432},
+		[]any{"__debug_line", "__DWARF", lnAddr, alLen(ln), lnOff, 0, lrelOff, alHead(lnR), 33554432},
+		[]any{"__debug_ranges", "__DWARF", rgAddr, alLen(rg), rgOff, 0, rgrelOff, alHead(rgR), 33554432},
+		[]any{"__debug_aranges", "__DWARF", arAddr, alLen(ar), arOff, 0, arelOff, alHead(arR), 33554432},
+		[]any{"__debug_frame", "__DWARF", frAddr, alLen(fr), frOff, 3, frelOff, alHead(frR), 33554432},
+	}
+	hdr := xaDwoMHeader(
+		alAt(orig, 0),
+		alAt(orig, 1),
+		alAt(orig, 2),
+		vmsize,
+		filesize,
+		sects,
+		symOff,
+		nsyms,
+		strOff,
+		nth(0, stRes),
+	)
+	return bytesConcat(
+		[]any{
+			hdr,
+			text,
+			xaDwZeros(textPad),
+			data,
+			xaDwZeros(d0Pad),
+			ab,
+			inf,
+			ln,
+			rg,
+			ar,
+			xaDwZeros(frPad),
+			fr,
+			xaDwZeros(rel0Pad),
+			tb,
+			db,
+			alTail(inR),
+			alTail(lnR),
+			alTail(rgR),
+			alTail(arR),
+			alTail(frR),
+			xaDwZeros(symPad),
+			xaMachoNlistsStrLoop(nth(2, stRes), nil, 0, nil),
+			nth(1, stRes),
+		},
+	)
+}
+
+// Add Apple `__DWARF` 4 sections, AArch64 CFI (including callee-saved x19..x28) and `ARM64_RELOC_UNSIGNED`
+// relocations to the Mach-O 64 `MH_OBJECT` byte string `b`. `sym-info` is `(locals . globals)` from the ObjBundle
+// (enabling source-named DIEs, lines and local `xfn_*` symbol renaming) or nil for standalone Mach-O `.o` post-pass.
+// !caps: (!fs-ro !try)
+func xaDwarfObjMachoAdd(b any, dbg any, symInfo any) any {
+	if (!alTruthy(xaDwoMLayoutOkP(b))) {
+		panic("-g: debug info supports the ARM64 Mach-O 64 objects of the Alien object writer only")
+	} else {
+		textSz := xaDwoRd(b, 144, 8)
+		textOff := xaDwoRd(b, 152, 4)
+		trelOff := xaDwoRd(b, 160, 4)
+		nTrel := xaDwoRd(b, 164, 4)
+		dataAddr := xaDwoRd(b, 216, 8)
+		dataSz := xaDwoRd(b, 224, 8)
+		dataOff := xaDwoRd(b, 232, 4)
+		drelOff := xaDwoRd(b, 240, 4)
+		nDrel := xaDwoRd(b, 244, 4)
+		bssAddr := xaDwoRd(b, 296, 8)
+		bssSz := xaDwoRd(b, 304, 8)
+		symOff := xaDwoRd(b, 376, 4)
+		nsyms := xaDwoRd(b, 380, 4)
+		strOff := xaDwoRd(b, 384, 4)
+		strSz := xaDwoRd(b, 388, 4)
+		nLoc := xaDwoRd(b, 404, 4)
+		text := alSub(b, textOff, alWrap((textOff + textSz)))
+		data := alSub(b, dataOff, alWrap((dataOff + dataSz)))
+		strtab := alSub(b, strOff, alWrap((strOff + strSz)))
+		syms := xaDwoMNlists(b, symOff, 0, nsyms, strtab, nil)
+		rel1 := xaDwoMRel1(1)
+		bs := func() any {
+			if pairp(symInfo) {
+				return xaDwoMBundleSyms(
+					append(alHead(symInfo), alTail(symInfo)),
+					data,
+					map[any]any{},
+					map[any]any{},
+					nil,
+				)
+			} else {
+				return []any{xaDwoMSymtabLmap(syms, map[any]any{}), map[any]any{}, nil}
+			}
+		}()
+		lmap := alAt(bs, 0)
+		usrcs := nth(1, dbg)
+		rsrcs := nth(2, dbg)
+		sc := xaDwScanSources(usrcs)
+		ctx := []any{
+			lmap,
+			alAt(bs, 1),
+			xaDwLamOwners(alAt(bs, 2), map[any]any{}),
+			alAt(sc, 0),
+			alAt(sc, 1),
+			xaDwScanRtSources(rsrcs, 1, map[any]any{}, true),
+			alWrap((alLen(rsrcs) + 1)),
+		}
+		fs := xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), textSz, ctx, nil), alAt(sc, 2))
+		fr0 := xaDwcDebugFrame(text, 0, xaDwCfiFuncs(fs, 0, nil), true)
+		frels := xaDwoMFrameRels(alAt(fr0, 3), rel1, nil)
+		disp := xaDwDisplay(dbg)
+		dw0 := xaDwoMDebugSections(
+			xaDwFilterUser(fs, true, nil),
+			alAt(disp, 1),
+			xaDwFilterUser(fs, nil, nil),
+			append(alAt(disp, 3), []any{"<alien-runtime>"}),
+			alAt(disp, 0),
+			alAt(disp, 2),
+			rel1,
+		)
+		nAnc := func() any { if pairp(symInfo) { return alWrap((nLoc - xaListLen(alHead(symInfo)))) }; return -1 }()
+		rmap := func() any {
+			if (pairp(symInfo) && (nAnc >= 0)) {
+				return xaDwoMRenameMap(
+					alHead(symInfo),
+					xaDwoMDrop(syms, nAnc),
+					nAnc,
+					0,
+					xaDwoRecMap(fs, map[any]any{}),
+					xaDwoMSymNameSet(syms, map[any]any{}),
+					map[any]any{},
+				)
+			} else {
+				return map[any]any{}
+			}
+		}()
+		symList := xaDwoMSymsToList(syms, 0, rmap, nil)
+		orig := []any{
+			xaDwoRd(b, 24, 4),
+			alSub(b, 344, 368),
+			alSub(b, 392, 472),
+			text,
+			data,
+			bssAddr,
+			bssSz,
+			alWrap((dataAddr - textSz)),
+			dataAddr,
+			nTrel,
+			func() any { if (nTrel > 0) { return alSub(b, trelOff, alWrap((trelOff + alWrap((nTrel * 8))))) }; return "" }(),
+			nDrel,
+			func() any { if (nDrel > 0) { return alSub(b, drelOff, alWrap((drelOff + alWrap((nDrel * 8))))) }; return "" }(),
+		}
+		dw := []any{
+			xaDwAbbrev(),
+			alAt(dw0, 0),
+			alAt(dw0, 2),
+			alAt(dw0, 4),
+			alAt(dw0, 6),
+			alAt(fr0, 0),
+			xaDwoMEncRel(alAt(dw0, 1)),
+			xaDwoMEncRel(alAt(dw0, 3)),
+			xaDwoMEncRel(alAt(dw0, 5)),
+			xaDwoMEncRel(alAt(dw0, 7)),
+			xaDwoMEncRel(frels),
+		}
+		return xaDwoMAssemble(orig, dw, symList)
+	}
+}
+
+// Build the `-g` source description list from parsed `xa-compile-air-obj-cli` options, or nil when `-g` is off.
+func xaDwarfObjCliDbg(opts any) any {
+	if (alGet(opts, "debug-comp-dir") == nil) {
+		return nil
+	} else {
+		return []any{
+			alGet(opts, "debug-comp-dir"),
+			reverse(alGet(opts, "debug-src")),
+			reverse(alGet(opts, "debug-rt")),
+			reverse(alGet(opts, "debug-map")),
+			alGet(opts, "debug-rt-root"),
+		}
+	}
+}
+
+// True for an Apple Mach-O 64 target triple supported by `-g`.
+func xaDwoAppleTargetP(tgt any) any {
+	return (alEqual(tgt, "aarch64-apple-darwin") ||
+		alEqual(tgt, "aarch64-apple-ios") ||
+		alEqual(tgt, "aarch64-apple-ios-sim"))
+}
+
 // Options of `xa-compile-air-obj-cli` beyond its own table: the `-g` source description (`--debug-comp-dir <dir>`,
 // repeated `--debug-src <path>`, `--debug-rt <path>` and `--debug-map OLD=NEW`, and `--debug-rt-root <dir>`);
 // anything else is the unknown-option error.
@@ -849,28 +1540,27 @@ func xaDwarfObjCliOpt(a any, rest any, opts any) any {
 	}
 }
 
+// Rewrite object file `path` in place with DWARF debug info using `xa-dwarf-obj-add` (auto-detecting ELF64 or
+// Mach-O 64 by magic bytes). Returns 0.
+// !caps: (!fs !try)
+func xaDwarfObjAddFile(path any, dbg any) any {
+	writeFile(path, xaDwarfObjAdd(readFile(path), dbg))
+	return 0
+}
+
 // After `xa-compile-air-obj-cli` wrote `out-obj`: with a `-g` source description, rewrite the object with debug
-// info (x86-64 and AArch64 Linux targets only). Returns the CLI exit status 0.
+// info (x86-64/AArch64 Linux ELF and Apple Silicon Mach-O 64; Apple objects are already enriched in `xa-obj-finish-a64`).
 // !caps: (!fs !try)
 func xaDwarfObjCliPost(opts any, outObj any) any {
+	tgt := alGet(opts, "target")
 	if (alGet(opts, "debug-comp-dir") == nil) {
 		return 0
-	} else if (!(alEqual(alGet(opts, "target"), "x86-64-linux") ||
-		alEqual(alGet(opts, "target"), "aarch64-linux"))) {
-		panic(alCat("-g: debug info is not supported for --target ", alStr(alGet(opts, "target")), " yet"))
-	} else {
-		obj := xaDwarfObjAdd(
-			readFile(outObj),
-			[]any{
-				alGet(opts, "debug-comp-dir"),
-				reverse(alGet(opts, "debug-src")),
-				reverse(alGet(opts, "debug-rt")),
-				reverse(alGet(opts, "debug-map")),
-				alGet(opts, "debug-rt-root"),
-			},
-		)
-		writeFile(outObj, obj)
+	} else if alTruthy(xaDwoAppleTargetP(tgt)) {
 		return 0
+	} else if (!(alEqual(tgt, "x86-64-linux") || alEqual(tgt, "aarch64-linux"))) {
+		panic(alCat("-g: debug info is not supported for --target ", alStr(tgt), " yet"))
+	} else {
+		return xaDwarfObjAddFile(outObj, xaDwarfObjCliDbg(opts))
 	}
 }
 

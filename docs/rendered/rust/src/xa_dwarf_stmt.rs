@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 52 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 57 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -760,6 +760,113 @@ pub fn xa_dws_peep(insts: Val, o2: Val) -> Val {
         cons(head(res), cons(head(tail(insts)), xa_dws_merge(tail(res), tail(sp), None)))
     } else {
         res
+    }
+}
+
+/// Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the
+/// terminator when present, else the terminator's own position.
+pub fn xa_dws_a64_ckpt_end(insts: Val, n: Val, term: Val, st: Val) -> Val {
+    let d = xa_cmod_xcmdbg(nth(2, st));
+    if (!vecp(d)) {
+        st
+    } else {
+        let src = (if ((n < xa_air_v_ninsts(insts)) && (!(xa_air_inst_src(xa_air_v_inst_at(insts, n))).is_none())) { xa_air_inst_src(xa_air_v_inst_at(insts, n)) } else { (if ((!term.is_none()) && (!xa_air_term_src(term).is_none())) { xa_air_term_src(term) } else { None }) });
+        if src.is_none() {
+            st
+        } else {
+            vec![
+                nth(0, st),
+                nth(1, st),
+                xa_cmod_upd(
+                    nth(2, st),
+                    _dbg,
+                    vec![al_at(d, 0), al_at(d, 1), cons(vec![nth(0, st), nth(1, st), src], al_at(d, 2))]
+                )
+            ]
+        }
+    }
+}
+
+/// Store the freshly lowered AArch64 instruction -> position map `dm` in slot 2 of `cmod`'s `:dbg` vector so the
+/// post-peephole pass can attach `xdbg_*` labels without changing `xa-be-a64-emit-fn-body-ex`'s return shape.
+pub fn xa_dws_a64_save_map(cmod: Val, dm: Val) -> Val {
+    let d = xa_cmod_xcmdbg(cmod);
+    if (!vecp(d)) {
+        cmod
+    } else {
+        xa_cmod_upd(cmod, _dbg, vec![al_at(d, 0), al_at(d, 1), dm])
+    }
+}
+
+/// True for an AArch64 IR entry that is a label, alignment directive or inline data word rather than an instruction.
+pub fn xa_dws_a64_non_ins_p(ins: Val) -> Val {
+    if (!pairp(ins)) {
+        true
+    } else {
+        {
+            let op = head(ins);
+            (
+                al_eq(op, sym("lbl")) ||
+                (
+                    al_eq(op, sym("align8")) ||
+                    (
+                        al_eq(op, sym("align16")) ||
+                        (
+                            al_eq(op, sym("align32")) ||
+                            (
+                                al_eq(op, sym("zeros")) ||
+                                (
+                                    al_eq(op, sym("u64")) ||
+                                    (al_eq(op, sym("u64-lbl")) || (al_eq(op, sym("bytes")) || al_eq(op, sym("air-mark"))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        }
+    }
+}
+
+/// Final AArch64 IR `ir` of function `fn-lbl` with its zero-size `(lbl "xdbg_<fn>_<k>_<src>")` statement labels
+/// (`ir` unchanged when `-g` is off or `cmod` holds no instruction position map).
+pub fn xa_dws_a64_label(ir: Val, cmod: Val, fn_lbl: Val) -> Val {
+    let d = xa_cmod_xcmdbg(cmod);
+    if ((!vecp(d)) || (!(mapp(al_at(d, 2)))) || (!pairp(ir))) {
+        ir
+    } else {
+        let fl = (if stringp(fn_lbl) { fn_lbl } else { format_sexp(fn_lbl) });
+        cons(head(ir), xa_dws_a64_label_loop(tail(ir), al_at(d, 2), fl, None, 0, None))
+    }
+}
+
+/// Walk final AArch64 IR, inserting `(lbl "xdbg_<fn>_<k>_<src>")` wherever the instruction's position changes.
+pub fn xa_dws_a64_label_loop(xs: Val, dm: Val, fl: Val, cur: Val, k: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        if al_truthy(&(xa_dws_a64_non_ins_p(ins))) {
+            xa_dws_a64_label_loop(tail(xs), dm, fl, cur, k, cons(ins, acc))
+        } else {
+            let hit = xa_dws_take_eq(dm.get(ins), ins, None);
+            let src = (if hit.is_none() { None } else { head(hit) });
+            let dm1 = (if hit.is_none() { dm } else { map_put(dm, ins, tail(hit)) });
+            if (src.is_none() || al_eq(src, cur)) {
+                xa_dws_a64_label_loop(tail(xs), dm1, fl, cur, k, cons(ins, acc))
+            } else {
+                xa_dws_a64_label_loop(tail(xs), dm1, fl, src, al_wrap((k + 1)), cons(
+                    ins,
+                    cons(
+                        vec![
+                            sym("lbl"),
+                            xa_dw_join(vec!["xdbg_", fl, "_", number_to_string(k), "_", number_to_string(src)])
+                        ],
+                        acc
+                    )
+                ))
+            }
+        }
     }
 }
 

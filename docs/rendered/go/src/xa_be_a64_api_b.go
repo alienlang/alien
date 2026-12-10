@@ -2102,7 +2102,7 @@ func xaBeA64EmitFnBodyEx(airLFn any, raRes any, locMap any, vmap any, fr any, ta
 		noTcP,
 		evP,
 	}
-	st0 := []any{nil, nil, alTail(epiR)}
+	st0 := []any{nil, nil, xaDwsX64Reset(alTail(epiR))}
 	st1 := xaBeA64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0)
 	st2 := xaBeA64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1)
 	st3 := xaBeA64LowerBlksLoop(emitOrd, airLFn, ctx, st2)
@@ -2111,7 +2111,7 @@ func xaBeA64EmitFnBodyEx(airLFn any, raRes any, locMap any, vmap any, fr any, ta
 		nth(0, st3),
 		func() any { if alTruthy(evP) { return alCons([]any{alSym("air-mark"), alSym("cold")}, cold) }; return cold }(),
 	)
-	return alCons(irList, nth(2, st3))
+	return alCons(irList, xaDwsA64SaveMap(nth(2, st3), xaDwsX64Map(st3)))
 }
 
 // Emit one function's lowered AArch64 IR using default switch and bool-join settings.
@@ -4401,8 +4401,8 @@ func xaBeA64CompileAirFnSvIpra(airLFn0 any, fnLblMap any, dataMap any, cmod any,
 			return xaAirOk(
 				xaBeA64EvPayload(
 					evP,
-					irList,
-					newCmod,
+					func() any { if alTruthy(evP) { return irList }; return xaDwsA64Label(irList, alTail(em), xaBeA64FnLbl(fname, fnLblMap)) }(),
+					xaDwsX64Reset(newCmod),
 					[]any{nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)},
 					[]any{
 						airLFn,

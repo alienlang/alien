@@ -996,8 +996,8 @@ fun xaDwcStPairPop(sp: Any?, fp: Any?, sv: Any?, n: Any?): Any? {
     }
 }
 
-// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the push
-// completing the callee-saved set (kind 21) sets and any frame teardown or other write to rbp clears.
+// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
+// instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 fun xaDwcStepStrong(st: Any?, pk: Any?, a64: Any?): Any? {
     val k = xaDwcPkKind(pk)
     val r = xaDwcStepFrame(st, pk, a64)
@@ -1005,7 +1005,7 @@ fun xaDwcStepStrong(st: Any?, pk: Any?, a64: Any?): Any? {
         k == 21L -> {
             return xaDwcStWithCs(r, true)
         }
-        (k == 6L || k == 7L || k == 14L || k == 15L || (k == 2L && xaDwcPkArg(pk) == 5L)) -> {
+        (k == 6L || k == 7L || k == 14L || k == 15L || k == 20L || (k == 2L && xaDwcPkArg(pk) == 5L)) -> {
             return xaDwcStWithCs(r, null)
         }
         else -> {
@@ -1015,7 +1015,7 @@ fun xaDwcStepStrong(st: Any?, pk: Any?, a64: Any?): Any? {
 }
 
 // Frame fields after one decoded instruction `pk`. On AArch64 a call while x30 still holds the return address
-// overwrites it, so the pair's rule is lost.
+// overwrites it, so the pair's rule is lost; kind 21 on AArch64 is a frame-slot store (sp unchanged).
 fun xaDwcStepFrame(st: Any?, pk: Any?, a64: Any?): Any? {
     val a = xaDwcPkArg(pk)
     val sp = xaDwcStSp(st)
@@ -1027,7 +1027,11 @@ fun xaDwcStepFrame(st: Any?, pk: Any?, a64: Any?): Any? {
             return xaDwcStPush(sp, fp, sv, a)
         }
         21L -> {
-            return xaDwcStPush(sp, fp, sv, a)
+            if (a64 != null) {
+                return st
+            } else {
+                return xaDwcStPush(sp, fp, sv, a)
+            }
         }
         2L -> {
             return xaDwcStPop(sp, fp, sv, a)
@@ -1178,12 +1182,15 @@ fun xaDwcFnCheckTargets(s: Any?, i: Any?, end: Any?, base: Any?, tgts: Any?, a64
 }
 
 // Internal target of a jump, conditional jump or direct call event, or -1 for any other event or a target outside
-// `[0, fnlen)`. A call with displacement 0 is an unrelocated reference to another section or symbol in an object
-// file (or a self-call to the next instruction), never a local subroutine.
-fun xaDwcEvTarget(ev: Any?, fnlen: Any?): Any? {
+// `[0, fnlen)`. A call with displacement 0 (or -4 on AArch64, where unrelocated `bl`/`b` has imm26 = 0) is an
+// unrelocated reference to another section or symbol in an object file, never a local subroutine.
+fun xaDwcEvTarget(ev: Any?, fnlen: Any?, a64: Any?): Any? {
     val k = xaDwcPkKind(ev.second)
-    if (k == 9L || k == 10L || (k == 18L && !(xaDwcPkArg(ev.second) == 0L))) {
-        val t2 = (ev.first + xaDwcPkLen(ev.second)) + xaDwcPkArg(ev.second)
+    val a = xaDwcPkArg(ev.second)
+    if ((k == 9L && !(a64 != null && a == -4L)) ||
+        k == 10L ||
+        (k == 18L && !(a == 0L) && !(a64 != null && a == -4L))) {
+        val t2 = (ev.first + xaDwcPkLen(ev.second)) + a
         if (t2 >= 0L && t2 < fnlen) {
             return t2
         } else {
@@ -1195,12 +1202,12 @@ fun xaDwcEvTarget(ev: Any?, fnlen: Any?): Any? {
 }
 
 // Internal targets of the (forward) events, unsorted.
-fun xaDwcFnTargets(evs: Any?, fnlen: Any?, acc: Any?): Any? {
+fun xaDwcFnTargets(evs: Any?, fnlen: Any?, acc: Any?, a64: Any?): Any? {
     if (evs == null) {
         return acc
     } else {
-        val tg = xaDwcEvTarget(evs.first, fnlen)
-        return xaDwcFnTargets(evs.second, fnlen, if (tg < 0L) acc else Pair(tg, acc))
+        val tg = xaDwcEvTarget(evs.first, fnlen, a64)
+        return xaDwcFnTargets(evs.second, fnlen, if (tg < 0L) acc else Pair(tg, acc), a64)
     }
 }
 
@@ -1333,7 +1340,7 @@ fun xaDwcJoinIn(cur: Any?, pd: Any?): Any? {
 // this sweep) received new information. An internal call's edge carries the callee's entry state, x86-64's
 // (return address pushed) or AArch64's (`a64`: return address in x30, nothing pushed).
 fun xaDwcRecordEdge(pending: Any?, ev: Any?, fnlen: Any?, p: Any?, out: Any?, a64: Any?): Any? {
-    val tg = xaDwcEvTarget(ev, fnlen)
+    val tg = xaDwcEvTarget(ev, fnlen, a64)
     if (tg < 0L) {
         return Pair(pending, null)
     } else {
@@ -1382,7 +1389,7 @@ fun xaDwcSpWalk(work: Any?, all: Any?, fnlen: Any?, fuel: Any?, res: Any?): Any?
             val pk = es.first.second
             val k = xaDwcPkKind(pk)
             val a = xaDwcPkArg(pk)
-            val tg = xaDwcEvTarget(es.first, fnlen)
+            val tg = xaDwcEvTarget(es.first, fnlen, null)
             val f = fuel - 1L
             when {
                 (k == 1L || k == 21L) -> {
@@ -1625,9 +1632,37 @@ fun xaDwcSweepFix(pts: Any?, evs: Any?, pending: Any?, fnlen: Any?, seed: Any?, 
 fun xaDwcFnRows(s: Any?, off: Any?, fnlen: Any?, seed: Any?, a64: Any?): Any? {
     val dec = xaDwcFnDecode(s, off, off + fnlen, off, null, a64)
     val evs0 = reverse(dec.second)
-    val tgts = if (dec.first != null) xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs0, fnlen, null)), -1L, null) else null
-    val csr = if (a64 != null || !(dec.first != null)) null else xaDwcCsScan(evs0, 0L, 0L, -1L, null, tgts)
-    val evs = if (csr == null) evs0 else xaDwcCsMark(evs0, csr.second, null)
+    val tgts = if (dec.first != null) xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs0, fnlen, null, a64)), -1L, null) else null
+    val csr = run {
+        when {
+            !(dec.first != null) -> {
+                null
+            }
+            a64 != null -> {
+                if (seed == xaDwcStEntryA64()) {
+                    xaDwaCsScan(s, off, fnlen, evs0, tgts)
+                } else {
+                    null
+                }
+            }
+            else -> {
+                xaDwcCsScan(evs0, 0L, 0L, -1L, null, tgts)
+            }
+        }
+    }
+    val evs = run {
+        when {
+            csr == null -> {
+                evs0
+            }
+            a64 != null -> {
+                xaDwaCsMark(evs0, csr.second, null)
+            }
+            else -> {
+                xaDwcCsMark(evs0, csr.second, null)
+            }
+        }
+    }
     if (!(dec.first != null) || !(xaDwcFnCheckTargets(s, off, off + fnlen, off, tgts, a64) != null)) {
         return null
     } else {

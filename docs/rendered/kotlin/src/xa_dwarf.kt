@@ -2028,22 +2028,17 @@ fun xaDwarfElfFromCapture(cap: Any?, dbg: Any?, a64: Any?): Any? {
     val dw = xaDwDebugSections(
         ufs,
         xaDwsLabelRows(tbl, lo, hi),
-        run {
-            if (a64 != null) {
-                null
-            } else {
-                xaDwlCuParams(
-                    ufs,
-                    funs,
-                    if (cap.size > 3L) cap[3] else null,
-                    img,
-                    4194304L,
-                    emptyMap(),
-                    0L,
-                    null
-                )
-            }
-        },
+        xaDwlCuParams(
+            ufs,
+            funs,
+            if (cap.size > 3L) cap[3] else null,
+            img,
+            4194304L,
+            emptyMap(),
+            0L,
+            null,
+            a64
+        ),
         disp[1],
         xaDwFilterUser(fs, null, null),
         append(disp[3], listOf("<alien-runtime>")),

@@ -834,14 +834,19 @@ pub fn xa_dwc_st_pair_pop(sp: Val, fp: Val, sv: Val, n: Val) -> Val {
     }
 }
 
-/// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the push
-/// completing the callee-saved set (kind 21) sets and any frame teardown or other write to rbp clears.
+/// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
+/// instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 pub fn xa_dwc_step_strong(st: Val, pk: Val, a64: Val) -> Val {
     let k = xa_dwc_pk_kind(pk);
     let r = xa_dwc_step_frame(st, pk, a64);
     if (k == 21) {
         xa_dwc_st_with_cs(r, true)
-    } else if ((k == 6) || (k == 7) || (k == 14) || (k == 15) || ((k == 2) && (xa_dwc_pk_arg(pk) == 5))) {
+    } else if ((k == 6) ||
+        (k == 7) ||
+        (k == 14) ||
+        (k == 15) ||
+        (k == 20) ||
+        ((k == 2) && (xa_dwc_pk_arg(pk) == 5))) {
         xa_dwc_st_with_cs(r, None)
     } else {
         xa_dwc_st_with_cs(r, xa_dwc_st_cs_p(st))
@@ -849,7 +854,7 @@ pub fn xa_dwc_step_strong(st: Val, pk: Val, a64: Val) -> Val {
 }
 
 /// Frame fields after one decoded instruction `pk`. On AArch64 a call while x30 still holds the return address
-/// overwrites it, so the pair's rule is lost.
+/// overwrites it, so the pair's rule is lost; kind 21 on AArch64 is a frame-slot store (sp unchanged).
 pub fn xa_dwc_step_frame(st: Val, pk: Val, a64: Val) -> Val {
     let a = xa_dwc_pk_arg(pk);
     let sp = xa_dwc_st_sp(st);
@@ -861,7 +866,11 @@ pub fn xa_dwc_step_frame(st: Val, pk: Val, a64: Val) -> Val {
             xa_dwc_st_push(sp, fp, sv, a)
         }
         21 => {
-            xa_dwc_st_push(sp, fp, sv, a)
+            if al_truthy(&(a64)) {
+                st
+            } else {
+                xa_dwc_st_push(sp, fp, sv, a)
+            }
         }
         2 => {
             xa_dwc_st_pop(sp, fp, sv, a)
@@ -986,12 +995,15 @@ pub fn xa_dwc_fn_check_targets(s: Val, i: Val, end: Val, base: Val, tgts: Val, a
 }
 
 /// Internal target of a jump, conditional jump or direct call event, or -1 for any other event or a target outside
-/// `[0, fnlen)`. A call with displacement 0 is an unrelocated reference to another section or symbol in an object
-/// file (or a self-call to the next instruction), never a local subroutine.
-pub fn xa_dwc_ev_target(ev: Val, fnlen: Val) -> Val {
+/// `[0, fnlen)`. A call with displacement 0 (or -4 on AArch64, where unrelocated `bl`/`b` has imm26 = 0) is an
+/// unrelocated reference to another section or symbol in an object file, never a local subroutine.
+pub fn xa_dwc_ev_target(ev: Val, fnlen: Val, a64: Val) -> Val {
     let k = xa_dwc_pk_kind(tail(ev));
-    if ((k == 9) || (k == 10) || ((k == 18) && (!(xa_dwc_pk_arg(tail(ev)) == 0)))) {
-        let t2 = al_wrap((al_wrap((head(ev) + xa_dwc_pk_len(tail(ev)))) + xa_dwc_pk_arg(tail(ev))));
+    let a = xa_dwc_pk_arg(tail(ev));
+    if (((k == 9) && (!(al_truthy(&(a64)) && (a == -4)))) ||
+        (k == 10) ||
+        ((k == 18) && (!(a == 0)) && (!(al_truthy(&(a64)) && (a == -4))))) {
+        let t2 = al_wrap((al_wrap((head(ev) + xa_dwc_pk_len(tail(ev)))) + a));
         if ((t2 >= 0) && (t2 < fnlen)) {
             t2
         } else {
@@ -1003,12 +1015,12 @@ pub fn xa_dwc_ev_target(ev: Val, fnlen: Val) -> Val {
 }
 
 /// Internal targets of the (forward) events, unsorted.
-pub fn xa_dwc_fn_targets(evs: Val, fnlen: Val, acc: Val) -> Val {
+pub fn xa_dwc_fn_targets(evs: Val, fnlen: Val, acc: Val, a64: Val) -> Val {
     if evs.is_none() {
         acc
     } else {
-        let tg = xa_dwc_ev_target(head(evs), fnlen);
-        xa_dwc_fn_targets(tail(evs), fnlen, (if (tg < 0) { acc } else { cons(tg, acc) }))
+        let tg = xa_dwc_ev_target(head(evs), fnlen, a64);
+        xa_dwc_fn_targets(tail(evs), fnlen, (if (tg < 0) { acc } else { cons(tg, acc) }), a64)
     }
 }
 
@@ -1115,7 +1127,7 @@ pub fn xa_dwc_join_in(cur: Val, pd: Val) -> Val {
 /// this sweep) received new information. An internal call's edge carries the callee's entry state, x86-64's
 /// (return address pushed) or AArch64's (`a64`: return address in x30, nothing pushed).
 pub fn xa_dwc_record_edge(pending: Val, ev: Val, fnlen: Val, p: Val, out: Val, a64: Val) -> Val {
-    let tg = xa_dwc_ev_target(ev, fnlen);
+    let tg = xa_dwc_ev_target(ev, fnlen, a64);
     if (tg < 0) {
         cons(pending, None)
     } else {
@@ -1164,7 +1176,7 @@ pub fn xa_dwc_sp_walk(work: Val, all: Val, fnlen: Val, fuel: Val, res: Val) -> V
         let pk = tail(head(es));
         let k = xa_dwc_pk_kind(pk);
         let a = xa_dwc_pk_arg(pk);
-        let tg = xa_dwc_ev_target(head(es), fnlen);
+        let tg = xa_dwc_ev_target(head(es), fnlen, None);
         let f = al_wrap((fuel - 1));
         if ((k == 1) || (k == 21)) {
             xa_dwc_sp_walk(cons(cons(tail(es), al_wrap((d + 8))), rest), all, fnlen, f, res)
@@ -1309,16 +1321,12 @@ pub fn xa_dwc_fn_rows(s: Val, off: Val, fnlen: Val, seed: Val, a64: Val) -> Val 
     let dec = xa_dwc_fn_decode(s, off, al_wrap((off + fnlen)), off, None, a64);
     let evs0 = reverse(tail(dec));
     let tgts = if al_truthy(&(head(dec))) {
-        xa_dwc_dedup(xa_dwc_isort(xa_dwc_fn_targets(evs0, fnlen, None)), -1, None)
+        xa_dwc_dedup(xa_dwc_isort(xa_dwc_fn_targets(evs0, fnlen, None, a64)), -1, None)
     } else {
         None
     };
-    let csr = if (al_truthy(&(a64)) || (!al_truthy(&(head(dec))))) {
-        None
-    } else {
-        xa_dwc_cs_scan(evs0, 0, 0, -1, None, tgts)
-    };
-    let evs = (if csr.is_none() { evs0 } else { xa_dwc_cs_mark(evs0, tail(csr), None) });
+    let csr = (if (!al_truthy(&(head(dec)))) { None } else { (if al_truthy(&(a64)) { (if (seed == xa_dwc_st_entry_a64()) { xa_dwa_cs_scan(s, off, fnlen, evs0, tgts) } else { None }) } else { xa_dwc_cs_scan(evs0, 0, 0, -1, None, tgts) }) });
+    let evs = (if csr.is_none() { evs0 } else { (if al_truthy(&(a64)) { xa_dwa_cs_mark(evs0, tail(csr), None) } else { xa_dwc_cs_mark(evs0, tail(csr), None) }) });
     if ((!al_truthy(&(head(dec)))) ||
         (!(al_truthy(&(xa_dwc_fn_check_targets(s, off, al_wrap((off + fnlen)), off, tgts, a64)))))) {
         None

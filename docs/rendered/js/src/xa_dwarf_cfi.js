@@ -910,8 +910,8 @@ function xaDwcStPairPop(sp, fp, sv, n) {
 }
 
 /**
- * Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the push
- * completing the callee-saved set (kind 21) sets and any frame teardown or other write to rbp clears.
+ * Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
+ * instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
  */
 function xaDwcStepStrong(st, pk, a64) {
   const k = xaDwcPkKind(pk);
@@ -922,6 +922,7 @@ function xaDwcStepStrong(st, pk, a64) {
     (k === 7n) ||
     (k === 14n) ||
     (k === 15n) ||
+    (k === 20n) ||
     ((k === 2n) && (xaDwcPkArg(pk) === 5n)))) {
     return xaDwcStWithCs(r, null);
   } else {
@@ -931,7 +932,7 @@ function xaDwcStepStrong(st, pk, a64) {
 
 /**
  * Frame fields after one decoded instruction `pk`. On AArch64 a call while x30 still holds the return address
- * overwrites it, so the pair's rule is lost.
+ * overwrites it, so the pair's rule is lost; kind 21 on AArch64 is a frame-slot store (sp unchanged).
  */
 function xaDwcStepFrame(st, pk, a64) {
   const a = xaDwcPkArg(pk);
@@ -946,7 +947,11 @@ function xaDwcStepFrame(st, pk, a64) {
     }
     case 21n:
     {
-      return xaDwcStPush(sp, fp, sv, a);
+      if (al_truthy(a64)) {
+        return st;
+      } else {
+        return xaDwcStPush(sp, fp, sv, a);
+      }
     }
     case 2n:
     {
@@ -1098,13 +1103,16 @@ function xaDwcFnCheckTargets(s, i, end, base, tgts, a64) {
 
 /**
  * Internal target of a jump, conditional jump or direct call event, or -1 for any other event or a target outside
- * `[0, fnlen)`. A call with displacement 0 is an unrelocated reference to another section or symbol in an object
- * file (or a self-call to the next instruction), never a local subroutine.
+ * `[0, fnlen)`. A call with displacement 0 (or -4 on AArch64, where unrelocated `bl`/`b` has imm26 = 0) is an
+ * unrelocated reference to another section or symbol in an object file, never a local subroutine.
  */
-function xaDwcEvTarget(ev, fnlen) {
+function xaDwcEvTarget(ev, fnlen, a64) {
   const k = xaDwcPkKind(tail(ev));
-  if (((k === 9n) || (k === 10n) || ((k === 18n) && (!(xaDwcPkArg(tail(ev)) === 0n))))) {
-    const t2 = al_wrap((al_wrap((head(ev) + xaDwcPkLen(tail(ev)))) + xaDwcPkArg(tail(ev))));
+  const a = xaDwcPkArg(tail(ev));
+  if ((((k === 9n) && (!(al_truthy(a64) && (a === -4n)))) ||
+    (k === 10n) ||
+    ((k === 18n) && (!(a === 0n)) && (!(al_truthy(a64) && (a === -4n)))))) {
+    const t2 = al_wrap((al_wrap((head(ev) + xaDwcPkLen(tail(ev)))) + a));
     if (((t2 >= 0n) && (t2 < fnlen))) {
       return t2;
     } else {
@@ -1116,12 +1124,12 @@ function xaDwcEvTarget(ev, fnlen) {
 }
 
 /** Internal targets of the (forward) events, unsorted. */
-function xaDwcFnTargets(evs, fnlen, acc) {
+function xaDwcFnTargets(evs, fnlen, acc, a64) {
   if ((evs === null)) {
     return acc;
   } else {
-    const tg = xaDwcEvTarget(head(evs), fnlen);
-    return xaDwcFnTargets(tail(evs), fnlen, ((tg < 0n) ? acc : cons(tg, acc)));
+    const tg = xaDwcEvTarget(head(evs), fnlen, a64);
+    return xaDwcFnTargets(tail(evs), fnlen, ((tg < 0n) ? acc : cons(tg, acc)), a64);
   }
 }
 
@@ -1232,7 +1240,7 @@ function xaDwcJoinIn(cur, pd) {
  * (return address pushed) or AArch64's (`a64`: return address in x30, nothing pushed).
  */
 function xaDwcRecordEdge(pending, ev, fnlen, p, out, a64) {
-  const tg = xaDwcEvTarget(ev, fnlen);
+  const tg = xaDwcEvTarget(ev, fnlen, a64);
   if ((tg < 0n)) {
     return cons(pending, null);
   } else {
@@ -1281,7 +1289,7 @@ function xaDwcSpWalk(work, all, fnlen, fuel, res) {
     const pk = tail(head(es));
     const k = xaDwcPkKind(pk);
     const a = xaDwcPkArg(pk);
-    const tg = xaDwcEvTarget(head(es), fnlen);
+    const tg = xaDwcEvTarget(head(es), fnlen, null);
     const f = al_wrap((fuel - 1n));
     if (((k === 1n) || (k === 21n))) {
       return xaDwcSpWalk(cons(cons(tail(es), al_wrap((d + 8n))), rest), all, fnlen, f, res);
@@ -1434,15 +1442,11 @@ function xaDwcFnRows(s, off, fnlen, seed, a64) {
   const evs0 = reverse(tail(dec));
   const tgts = (
     al_truthy(head(dec))
-      ? xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs0, fnlen, null)), -1n, null)
+      ? xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs0, fnlen, null, a64)), -1n, null)
       : null
   );
-  const csr = (
-    (al_truthy(a64) || (!al_truthy(head(dec))))
-      ? null
-      : xaDwcCsScan(evs0, 0n, 0n, -1n, null, tgts)
-  );
-  const evs = ((csr === null) ? evs0 : xaDwcCsMark(evs0, tail(csr), null));
+  const csr = ((!al_truthy(head(dec))) ? null : (al_truthy(a64) ? ((seed === xaDwcStEntryA64()) ? xaDwaCsScan(s, off, fnlen, evs0, tgts) : null) : xaDwcCsScan(evs0, 0n, 0n, -1n, null, tgts)));
+  const evs = ((csr === null) ? evs0 : (al_truthy(a64) ? xaDwaCsMark(evs0, tail(csr), null) : xaDwcCsMark(evs0, tail(csr), null)));
   if (((!al_truthy(head(dec))) ||
     (!(al_truthy(xaDwcFnCheckTargets(s, off, al_wrap((off + fnlen)), off, tgts, a64)))))) {
     return null;
