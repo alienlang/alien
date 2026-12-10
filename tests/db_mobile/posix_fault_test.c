@@ -278,12 +278,16 @@ static void test_short_writes(void) {
           "short_write: partial write + ENOSPC returns ADM_ERR_QUOTA_FULL");
     g_adm_test_pwrite_hook = NULL;
 
-    /* (c) Zero-byte pwrite -> must fail closed (never infinite loop). */
+    /* (c) Zero-byte pwrite on a fresh writable handle -> must fail closed with PERSIST_FAILED (never infinite loop). */
+    adm_store_handle_close(&h);
+    CHECK(adm_store_open_edition(&st, "db_sw", &oo, &h) == ADM_OK, "short_write: reopen fresh handle for zero-byte test");
     g_sw_mode = 3;
+    g_sw_calls = 0;
     g_adm_test_pwrite_hook = short_write_hook;
     AdmStatus rz = adm_store_handle_write_file(&h, "seg-2-1.adms", 0u, seg, 32u, true);
     g_adm_test_pwrite_hook = NULL;
-    CHECK(rz != ADM_OK, "short_write: zero-byte pwrite fails closed");
+    CHECK(rz == ADM_ERR_PERSIST_FAILED && g_sw_calls == 1,
+          "short_write: zero-byte pwrite reaches hook once and fails closed with PERSIST_FAILED");
     adm_store_handle_close(&h);
 
     /* Reopen and verify committed 256-byte prefix survived intact despite partial tail. */
@@ -533,9 +537,9 @@ static void test_orphan_and_truncated_log_recovery(void) {
         close(fd);
     }
 
-    /* Reopen edition cleanly, verify valid prefix intact, and rotate to log-2.adml cleanly. */
+    /* Reopen edition cleanly at the store layer, verify committed prefix intact, rotate log-2, and unlink orphan seg. */
     CHECK(adm_store_open_edition(&st, "db_trunc", &oo, &h) == ADM_OK && h.writable,
-          "trunc: reopen succeeds with truncated tail & orphan files");
+          "trunc: store reopen succeeds with trailing bytes & orphan files");
     uint8_t rd1[128], rd2[128];
     size_t got1 = 0u, got2 = 0u;
     CHECK(adm_store_handle_read_file(&h, "log-1.adml", ADM_ADML_HEADER_BYTES, rd1, sizeof(rd1), &got1) == ADM_OK &&
@@ -580,6 +584,11 @@ static void kill_at_step_hook(void *vctx, const char *step_tag, const char *enc_
 }
 
 static void kill_and_reap(pid_t pid, int read_fd, const char *label) {
+    if (pid <= 0) {
+        CHECK(0, "fork_sigkill: fork failed (refusing kill on invalid pid)");
+        if (read_fd >= 0) close(read_fd);
+        return;
+    }
     char sig = 0;
     CHECK(read(read_fd, &sig, 1u) == 1 && sig == 'K', label);
     close(read_fd);
@@ -604,8 +613,11 @@ static void test_fork_sigkill_lifecycle(void) {
 
     /* (a) SIGKILL during S4 creation (at create.before_created). */
     {
-        int pfd[2];
-        CHECK(pipe(pfd) == 0, "sigkill_create: pipe");
+        int pfd[2] = {-1, -1};
+        if (pipe(pfd) != 0) {
+            CHECK(0, "sigkill_create: pipe");
+            goto cleanup;
+        }
         pid_t pid = fork();
         if (pid == 0) {
             close(pfd[0]);
@@ -630,10 +642,13 @@ static void test_fork_sigkill_lifecycle(void) {
               "sigkill_create: parent creates db_kill cleanly after crashed creation");
     }
 
-    /* (b) SIGKILL during commit (after append_log, before flush_log). */
+    /* (b) Process-crash SIGKILL during active append window (verifies lock release & flushed frame 1 survival). */
     {
-        int pfd[2];
-        CHECK(pipe(pfd) == 0, "sigkill_commit: pipe");
+        int pfd[2] = {-1, -1};
+        if (pipe(pfd) != 0) {
+            CHECK(0, "sigkill_commit: pipe");
+            goto cleanup;
+        }
         pid_t pid = fork();
         if (pid == 0) {
             close(pfd[0]);
@@ -675,8 +690,11 @@ static void test_fork_sigkill_lifecycle(void) {
 
     /* (c) SIGKILL during log rotation (new log-2.adml written, killed before manifest.1 published). */
     {
-        int pfd[2];
-        CHECK(pipe(pfd) == 0, "sigkill_rotate: pipe");
+        int pfd[2] = {-1, -1};
+        if (pipe(pfd) != 0) {
+            CHECK(0, "sigkill_rotate: pipe");
+            goto cleanup;
+        }
         pid_t pid = fork();
         if (pid == 0) {
             close(pfd[0]);
@@ -710,8 +728,11 @@ static void test_fork_sigkill_lifecycle(void) {
 
     /* (d) SIGKILL during S9 destruction (at destroy.after_barrier, after .destroying is durable). */
     {
-        int pfd[2];
-        CHECK(pipe(pfd) == 0, "sigkill_destroy: pipe");
+        int pfd[2] = {-1, -1};
+        if (pipe(pfd) != 0) {
+            CHECK(0, "sigkill_destroy: pipe");
+            goto cleanup;
+        }
         pid_t pid = fork();
         if (pid == 0) {
             close(pfd[0]);
@@ -736,6 +757,7 @@ static void test_fork_sigkill_lifecycle(void) {
               "sigkill_destroy: adm_store_destroy_name completes interrupted destruction");
     }
 
+cleanup:
     free(slot1);
     free(slot0);
     adm_store_destroy(&st);
