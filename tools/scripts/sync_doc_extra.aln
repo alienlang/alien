@@ -329,19 +329,28 @@
       (let ((b (byte hay j)))
         (if (or (fx= b 47) (sde-path-delim-p b)) j (sde-path-seg-end hay (fx+ j 1) n)))))
 
-  ;; Walks backward from i to find the start of the enclosing non-delimiter token.
+  ;; Walks backward from i to find the start of the enclosing URL or path item (stops at delimiters, =, ?, &).
   (def- sde-tok-start ((hay str) (i i64)) -> i64
     (cond
       ((fx< i 0) 0)
-      ((sde-path-delim-p (byte hay i)) (fx+ i 1))
+      ((let ((b (byte hay i)))
+         (or (sde-path-delim-p b) (fx= b 61) (fx= b 63) (fx= b 38)))
+       (fx+ i 1))
       (t (sde-tok-start hay (fx- i 1)))))
 
-  ;; Returns t when hit sits inside a non-file:// URL scheme (e.g., https:// or aml://).
+  ;; Returns t when hit sits in the path of a non-file:// URL scheme (e.g., https://host/home/docs or aml://home/page),
+  ;; never suppressing colon-separated PATH lists (e.g. PATH=http://proxy:/home/user/bin) or query values.
   (def- sde-in-nonfile-url-p ((hay str) (hit i64)) -> bool
-    (let* ((ts (sde-tok-start hay (fx- hit 1)))
-           (pfx (sde-ascii-lower (sub hay ts hit))))
-      (and (fx>= (string-find pfx "://" 0) 0)
-           (fx< (string-find pfx "file://" 0) 0))))
+    (if (and (fx> hit 0)
+             (let ((prev (byte hay (fx- hit 1))))
+               (or (fx= prev 58) (fx= prev 61) (fx= prev 63) (fx= prev 38))))
+      nil
+      (let* ((ts (sde-tok-start hay (fx- hit 1)))
+             (pfx (sde-ascii-lower (sub hay ts hit)))
+             (sc (string-find pfx "://" 0)))
+        (and (fx>= sc 0)
+             (fx< (string-find pfx "file://" 0) 0)
+             (fx< (string-find pfx ":" (fx+ sc 3)) 0)))))
 
   ;; Matches generic placeholder segments allowed under /home/<seg>/<subpath> or /Users/<seg>/<subpath>.
   (def- sde-code-home-placeholder-p ((lseg str)) -> bool
@@ -360,66 +369,66 @@
        (sde-ci-at-p hay pos needle (fx+ j 1) nl))
       (t nil)))
 
-  ;; Finds next case-insensitive occurrence of /home/ in hay[pos..n), or -1.
-  (def- sde-find-home-ci ((hay str) (pos i64) (n i64)) -> i64
+  ;; Finds next case-insensitive occurrence of slash-prefixed needle (length nl) in hay[pos..n), or -1.
+  (def- sde-find-slash-ci ((hay str) (pos i64) (n i64) (needle str) (nl i64)) -> i64
     (let ((sl (bytes-find-byte hay pos 47)))
       (cond
-        ((or (fx< sl 0) (fx> (fx+ sl 6) n)) -1)
-        ((sde-ci-at-p hay sl "/home/" 0 6) sl)
-        (t (sde-find-home-ci hay (fx+ sl 1) n)))))
+        ((or (fx< sl 0) (fx> (fx+ sl nl) n)) -1)
+        ((sde-ci-at-p hay sl needle 0 nl) sl)
+        (t (sde-find-slash-ci hay (fx+ sl 1) n needle nl)))))
 
-  ;; Returns t when hay[pos..n) contains a hardcoded /home/<user>/<subpath> developer path.
-  (def- sde-code-home-leak-loop ((hay str) (pos i64) (n i64)) -> bool
-    (let ((hit (sde-find-home-ci hay pos n)))
-      (if (fx< hit 0)
-        nil
-        (let ((s0 (fx+ hit 6)))
-          (if (fx>= s0 n)
-            nil
-            (let* ((s1 (sde-path-seg-end hay s0 n))
-                   (lseg (if (fx> s1 s0) (sde-ascii-lower (sub hay s0 s1)) "")))
-              (cond
-                ((or (fx<= s1 s0) (sde-in-nonfile-url-p hay hit))
-                 (sde-code-home-leak-loop hay s0 n))
-                ((and (fx< s1 n) (fx= (byte hay s1) 47) (fx< (fx+ s1 1) n)
-                      (not (sde-path-delim-p (byte hay (fx+ s1 1))))
-                      (not (sde-code-home-placeholder-p lseg)))
-                 t)
-                (t (sde-code-home-leak-loop hay s0 n)))))))))
+  ;; True when hay[ts..hit) is a slash-free flag prefix glued to the path (-I/home/u/inc, -L..., @/rsp, +/path).
+  (def- sde-flag-prefix-p ((hay str) (hit i64)) -> bool
+    (let ((ts (sde-tok-start hay (fx- hit 1))))
+      (and (fx< ts hit)
+           (let ((b (byte hay ts))) (or (fx= b 45) (fx= b 64) (fx= b 43)))
+           (fx< (string-find (sub hay ts hit) "/" 0) 0))))
 
-  ;; Checks whether byte before /Users/ starts a standalone path token or file:// URI.
-  (def- sde-users-start-p ((hay str) (hit i64)) -> bool
+  ;; Checks whether byte before /home/ or /Users/ starts a standalone path token, env/PATH item, file:// URI, or a
+  ;; path glued to a command-line flag.
+  (def- sde-home-start-p ((hay str) (hit i64)) -> bool
     (if (fx= hit 0)
       t
       (let ((prev (byte hay (fx- hit 1))))
-        (or (sde-path-delim-p prev) (fx= prev 61) (fx= prev 58)
-            (and (fx>= hit 7) (sde-ci-at-p hay (fx- hit 7) "file://" 0 7))))))
+        (or (sde-path-delim-p prev) (fx= prev 61) (fx= prev 58) (fx= prev 63) (fx= prev 38)
+            (and (fx>= hit 7) (sde-ci-at-p hay (fx- hit 7) "file://" 0 7))
+            (and (fx>= hit 16) (sde-ci-at-p hay (fx- hit 16) "file://localhost" 0 16))
+            (sde-flag-prefix-p hay hit)))))
 
-  ;; Returns t when hay[pos..n) contains a hardcoded /Users/<user>/<subpath> developer path.
-  (def- sde-code-users-leak-loop ((hay str) (pos i64) (n i64)) -> bool
-    (let ((hit (string-find hay "/Users/" pos)))
+  ;; True when s[i..n) is non-empty and consists solely of ASCII digits (e.g. REST route IDs like /users/42/posts).
+  (def- sde-all-digits-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) nil)
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57))) (sde-all-digits-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Returns t when hay[pos..n) contains a hardcoded slash-prefixed home prefix (/home/ or /Users/) + <user>/<subpath>.
+  (def- sde-code-prefix-leak-loop ((hay str) (pos i64) (n i64) (needle str) (nl i64)) -> bool
+    (let ((hit (sde-find-slash-ci hay pos n needle nl)))
       (if (fx< hit 0)
         nil
-        (let ((s0 (fx+ hit 7)))
+        (let ((s0 (fx+ hit nl)))
           (if (fx>= s0 n)
             nil
             (let* ((s1 (sde-path-seg-end hay s0 n))
                    (lseg (if (fx> s1 s0) (sde-ascii-lower (sub hay s0 s1)) "")))
               (cond
-                ((or (fx<= s1 s0) (not (sde-users-start-p hay hit)) (sde-in-nonfile-url-p hay hit))
-                 (sde-code-users-leak-loop hay s0 n))
+                ((or (fx<= s1 s0) (not (sde-home-start-p hay hit)) (sde-in-nonfile-url-p hay hit))
+                 (sde-code-prefix-leak-loop hay s0 n needle nl))
                 ((and (fx< s1 n) (fx= (byte hay s1) 47) (fx< (fx+ s1 1) n)
                       (not (sde-path-delim-p (byte hay (fx+ s1 1))))
+                      (not (sde-all-digits-p lseg 0 (len lseg))) (not (fx= (byte lseg 0) 58))
                       (not (sde-code-home-placeholder-p lseg)))
                  t)
-                (t (sde-code-users-leak-loop hay s0 n)))))))))
+                (t (sde-code-prefix-leak-loop hay s0 n needle nl)))))))))
 
   ;; Checks one source/test line for hardcoded local /home/<user>/ or /Users/<user>/ developer paths.
   (def sde-check-code-home-line ((rel str) (ln i64) (line str) (errs-rev (list str))) -> (list str)
     (let* ((n (len line))
-           (e1 (if (sde-code-home-leak-loop line 0 n)
+           (e1 (if (sde-code-prefix-leak-loop line 0 n "/home/" 6)
                  (cons (cat "[CODE-HOME-LEAK] " rel ":" (str ln) ": hardcoded local home path '/home/'") errs-rev)
                  errs-rev)))
-      (if (sde-code-users-leak-loop line 0 n)
+      (if (sde-code-prefix-leak-loop line 0 n "/users/" 7)
         (cons (cat "[CODE-HOME-LEAK] " rel ":" (str ln) ": hardcoded local home path '/Users/'") e1)
         e1))))

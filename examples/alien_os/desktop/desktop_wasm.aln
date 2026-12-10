@@ -466,7 +466,7 @@
      (let* ((prev (ffi-state-get))
             (already (and (mapp prev) (not (null (get prev "booted")))))
             (raw-man (if (fx= man-len 0) "{}" (ffi-read-str man-ptr man-len)))
-            (pr (json/parse-capped raw-man 16)))
+            (pr (json/parse-unique-capped raw-man 16)))
        (cond
          ((or (not (car pr)) (not (mapp (cdr pr)))) -2)
          (t
@@ -1365,7 +1365,7 @@
              (wall-ms (jm-i64 m "wall_ms" (svc/uikernelstate-wall-ms kst0)))
              (rid (jm-i64 m "req_id" 1))
              (body (jm-str m "body" "{}"))
-             (bpr (json/parse-capped body 16))
+             (bpr (json/parse-unique-capped body 16))
              (bobj (if (and (car bpr) (mapp (cdr bpr))) (cdr bpr) nil))
              (op (if (not (null bobj)) (jm-str bobj "op" "") "")))
         (cond
@@ -1385,15 +1385,19 @@
                   (mid (jm-i64 m "move_id" 0)) (fmin (jm-bool m "minimal" nil))
                   (env (uisvc/make-uienvelope "host" inc (y/make-principal (get g "boot_id") "host" gen) rid body mid fmin))
                   (ex (uisvc/os-ui-service-k-exec sv0 env))
+                  (ex-js (uisvc/uiexecout-json ex))
+                  (sak-ok (and (equal op "ui_host_sak") (not (uisvc/uiexecout-clean-err ex))
+                               (let ((epr (json/parse-capped ex-js 16)))
+                                 (and (car epr) (mapp (cdr epr)) (equal (jm-str (cdr epr) "status" "") "OK")))))
                   (sv1 (uisvc/uiexecout-svc ex)))
              (cond
                ((equal op "ui_host_input")
-                (finish-routed-host-input g sv1 (uisvc/uiexecout-json ex) rid is-replay bobj))
-               ((equal op "ui_host_sak")
-                (put-host-resp (run-sak-lock-barrier g sv1 prev-ls) (uisvc/uiexecout-json ex)))
-               (t (put-host-resp (put g "svc" sv1) (uisvc/uiexecout-json ex)))))))))))
+                (finish-routed-host-input g sv1 ex-js rid is-replay bobj))
+               (sak-ok
+                (put-host-resp (run-sak-lock-barrier g sv1 prev-ls) ex-js))
+               (t (put-host-resp (put g "svc" sv1) ex-js))))))))))
 
-;; Handle an explicit app deferred read request; binds verified handle to live (ep, resp_id) without caching payload bytes.
+;; Handle an explicit app deferred read request; binds verified handle to live (ep, inc, dom, gen, resp_id).
 (def- exec-app-k-read ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
   (let* ((sv (get g "svc")) (kst (uisvc/uiservicestate-kst sv))
          (ep (jm-str m "ep" "")) (inc (jm-i64 m "inc" 1))
@@ -1408,11 +1412,12 @@
        (put-app-handle g ep inc dom gen 0 t (json/stringify (map "ui_version" 1 "req_id" rid "status" "ERR_PRINCIPAL" "code" "ERR_PRINCIPAL" "detail" "unknown app handle"))))
       (t
        (let* ((rec (get (get g "app_handles") hid))
-              (h-ep (vec-ref rec 0)) (h-resp-id (vec-ref rec 4)) (h-clean-err (vec-ref rec 5))
+              (h-ep (vec-ref rec 0)) (h-inc (vec-ref rec 1)) (h-dom (vec-ref rec 2)) (h-gen (vec-ref rec 3))
+              (h-resp-id (vec-ref rec 4)) (h-clean-err (vec-ref rec 5))
               (sa (con/uiconsentledger-scanout (svc/uikernelstate-ledger kst))))
          (cond
-           ((not (equal h-ep ep))
-            (put-app-handle g ep inc dom gen 0 t (json/stringify (map "ui_version" 1 "req_id" rid "status" "ERR_PRINCIPAL" "code" "ERR_PRINCIPAL" "detail" "cross-endpoint handle read refused"))))
+           ((or (not (equal h-ep ep)) (not (fx= h-inc inc)) (not (equal h-dom dom)) (not (fx= h-gen gen)))
+            (put-app-handle g ep inc dom gen 0 t (json/stringify (map "ui_version" 1 "req_id" rid "status" "ERR_PRINCIPAL" "code" "ERR_PRINCIPAL" "detail" "cross-endpoint or cross-incarnation handle read refused"))))
            ((or (get g "framed_ro") (con/os-consent-quarantined-p sa) (con/os-consent-locked-p sa))
             (put-app-handle g ep inc dom gen 0 t (json/stringify (map "ui_version" 1 "req_id" rid "status" "ERR_STATE" "code" "ERR_STATE" "detail" "deferred read fenced"))))
            ((or h-clean-err (fx<= h-resp-id 0))
@@ -1456,7 +1461,7 @@
       ((or (fx<= req-len 0) (fx> req-len (max-wire-bytes)) (ffi-ptr-null? req-ptr)) -1)
       (t
        (let* ((raw (ffi-read-str req-ptr req-len))
-              (pr (json/parse-capped raw 16)))
+              (pr (json/parse-unique-capped raw 16)))
          (if (or (not (car pr)) (not (mapp (cdr pr))))
            -2
            (let* ((m (cdr pr)) (ep (jm-str m "ep" ""))
@@ -1464,8 +1469,9 @@
                   (tok-ok (equal (jm-str m "host_token" "") (get g "host_token")))
                   (rp (cond
                         ((and is-host (not tok-ok))
-                         (put-host-resp g (json/stringify (map "ok" nil "status" "ERR_PERM" "code" "ERR_PERM"
-                                                               "detail" "invalid or missing host_token"))))
+                         (put-app-handle g "" 0 "" 0 0 t
+                           (json/stringify (map "ok" nil "status" "ERR_PERM" "code" "ERR_PERM"
+                                                "detail" "invalid or missing host_token"))))
                         ((and is-host (has m "host_ctrl") (mapp (get m "host_ctrl")))
                          (exec-host-ctrl g (get m "host_ctrl")))
                         (is-host (exec-host-service g m))

@@ -131,7 +131,9 @@
   (def os-ui-service-bind-endpoint ((sv UiServiceState) (endpoint-id str) (incarnation i64)
                                     (dom-id i64) (dom-gen i64) (max-surfaces i64)) -> (res/Result UiServiceState str)
     (cond
-      ((or (fx<= (len endpoint-id) 0) (fx< incarnation 1) (fx< dom-id 1) (fx< dom-gen 1))
+      ((or (fx<= (len endpoint-id) 0) (fx< incarnation 1) (fx< dom-id 1) (fx< dom-gen 1)
+           (fx< max-surfaces 0) (fx> max-surfaces 4096)
+           (and (equal endpoint-id "host") (not (fx= dom-id 999))))
        (res/Err "ERR_ARG: invalid endpoint binding"))
       ((and (has (uiservicestate-endpoints sv) endpoint-id)
             (fx<= incarnation (uiendpointstate-incarnation (get (uiservicestate-endpoints sv) endpoint-id))))
@@ -250,27 +252,33 @@
         (t t))))
 
   ;; Enforce aggregate UI-HOST-MAX-HZ (2,000 Hz) tumbling 1,000 ms window counter for ep == "host".
+  ;; Clock regressions (now-ms < hwin) remain in the current window so regressed clocks never reset rate counters.
   (def- debit-host-rate ((hcs (map str i64)) (hwin i64) (epid str) (now-ms i64)) -> (vec any)
-    (if (not (equal epid "host"))
-      (vec t hcs hwin)
-      (let* ((same-win (and (fx>= now-ms hwin) (fx< (fx- now-ms hwin) 1000)))
-             (wstart (if same-win hwin now-ms))
-             (cnt (if (and same-win (has hcs "host")) (get hcs "host") 0)))
-        (if (fx>= cnt (UI-HOST-MAX-HZ))
-          (vec nil hcs wstart)
-          (vec t (put (if same-win hcs (map)) "host" (fx+ cnt 1)) wstart)))))
+    (cond
+      ((not (equal epid "host")) (vec t hcs hwin))
+      ((fx< now-ms 0) (vec nil hcs hwin))
+      (t
+       (let* ((same-win (or (fx< now-ms hwin) (fx< (fx- now-ms hwin) 1000)))
+              (wstart (if same-win hwin now-ms))
+              (cnt (if (and same-win (has hcs "host")) (get hcs "host") 0)))
+         (if (fx>= cnt (UI-HOST-MAX-HZ))
+           (vec nil hcs wstart)
+           (vec t (put (if same-win hcs (map)) "host" (fx+ cnt 1)) wstart))))))
 
   ;; Debit per-domain-instance request credit before JSON parse (Opus M6c: shared across endpoints of (dom, gen)).
   (def- debit-dom-credit ((dcs (map str (vec i64))) (ep UiEndpointState) (now-ms i64))
       -> (pair bool (map str (vec i64)))
-    (let* ((dk (cat (str (uiendpointstate-dom-id ep)) ":" (str (uiendpointstate-dom-gen ep))))
-           (cur (if (has dcs dk) (get dcs dk) (vec 0 now-ms)))
-           (same-win (fx< (fx- now-ms (vec-ref cur 1)) 1000))
-           (used (if same-win (vec-ref cur 0) 0))
-           (wstart (if same-win (vec-ref cur 1) now-ms)))
-      (if (fx>= used (uiendpointstate-credit-limit ep))
-        (cons nil dcs)
-        (cons t (put dcs dk (vec (fx+ used 1) wstart))))))
+    (if (fx< now-ms 0)
+      (cons nil dcs)
+      (let* ((dk (cat (str (uiendpointstate-dom-id ep)) ":" (str (uiendpointstate-dom-gen ep))))
+             (cur (if (has dcs dk) (get dcs dk) (vec 0 now-ms)))
+             (w0 (vec-ref cur 1))
+             (same-win (or (fx< now-ms w0) (fx< (fx- now-ms w0) 1000)))
+             (used (if same-win (vec-ref cur 0) 0))
+             (wstart (if same-win w0 now-ms)))
+        (if (fx>= used (uiendpointstate-credit-limit ep))
+          (cons nil dcs)
+          (cons t (put dcs dk (vec (fx+ used 1) wstart)))))))
 
   ;; Verify caller principal matches live kernel domain/generation AND the bound endpoint (Opus M6a/Neon #5/Codex #7).
   (def- principal-matches-ep-p ((kst svc/UiKernelState) (ep UiEndpointState) (p y/Principal)) -> bool
@@ -424,13 +432,14 @@
                                          (rhandle (if use-min (uiendpointstate-next-res-handle ep0) 0))
                                          (min-js (if use-min (encode-minimal req-id (svc/uioutcome-status out) t rhandle) ""))
                                          (ret-js (if use-min min-js full-js))
+                                         (kst-next (if is-clean kst0 kst1))
                                          (rec (make-uiresprecord req-id bdig mid (svc/uioutcome-status out) t
                                                                  full-js min-js rhandle (if use-min full-js "")
                                                                  is-cur dep-k dep-h
-                                                                 (svc/uikernelstate-display-epoch kst1)
+                                                                 (svc/uikernelstate-display-epoch kst-next)
                                                                  (uiendpointstate-reset-gen ep0) (len full-js)))
                                          (ep2 (store-ep-record ep0 rec req-id))
-                                         (sv1 (make-uiservicestate t (if is-clean kst0 kst1)
+                                         (sv1 (make-uiservicestate t kst-next
                                                                    (put (uiservicestate-endpoints sv-gap) epid ep2)
                                                                    dcs1 hcs1 hwin1 req-id)))
                                     (make-uiexecout sv1 req-id nil ret-js)))))))))))))))))))

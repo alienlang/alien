@@ -165,6 +165,25 @@ async function testBootUnlockAndSecurityGates() {
   const forgedDomHost = k1.execJson({ ep: 'alien-files', inc: 1, dom: 'host', gen: 1, req_id: 1, body: JSON.stringify({ op: 'ui_host_sak', args: [1, 1] }) });
   assert.equal(forgedDomHost.code, 'ERR_PERM');
 
+  // R242: duplicate JSON keys in os_k_boot manifest / os_k_exec envelope MUST fail closed (-2),
+  // unauthenticated host flood MUST NOT evict a pending legitimate host_resps handle!
+  assert.equal(rawBootCode(k1, `{"host_nonce":"${validNonUniformNonce}","framed_ro":true,"framed_ro":false}`), -2,
+    'R242: duplicate JSON keys in os_k_boot manifest must fail -2');
+  const dupEnvBytes = new TextEncoder().encode('{"ep":"alien-files","ep":"host"}');
+  const dupEnvPtr = k1._allocBytes(dupEnvBytes);
+  let dupEnvRc;
+  try { dupEnvRc = Number(k1.e.os_k_exec(dupEnvPtr, BigInt(dupEnvBytes.length))); } finally { k1.e.alien_wasm_free(dupEnvPtr); }
+  assert.equal(dupEnvRc, -2, 'R242: duplicate JSON keys in os_k_exec envelope must fail -2');
+  const pendingAppRid = k1.execRawHandle({ ep: 'alien-pic', inc: 1, dom: 'alien-pic', gen: 1, req_id: 1, body: JSON.stringify({ op: 'clock_now', args: [] }) });
+  assert.ok(pendingAppRid > 0);
+  // Check that forged host rejections return EVEN app handles (never touching odd host_resps ring)!
+  const forgedRawRid = k1.execRawHandle({ ep: 'host', host_token: 'forged', host_ctrl: { op: 'host_status' } });
+  assert.ok(forgedRawRid > 0 && (forgedRawRid % 2) === 0, 'R242: unauthenticated host rejection must use even app handle namespace, never evicting host_resps');
+  assert.equal(k1.readHandleJson(forgedRawRid).code, 'ERR_PERM');
+  // Cross-incarnation handle confusion in exec-app-k-read MUST fail ERR_PRINCIPAL!
+  const crossInc = k1.execJson({ ep: 'alien-pic', inc: 2, dom: 'alien-pic', gen: 1, req_id: 2, k_read_id: pendingAppRid });
+  assert.equal(crossInc.code, 'ERR_PRINCIPAL', 'R242: cross-incarnation k_read_id must fail ERR_PRINCIPAL');
+
   // Resize while LOCKED uses 'lock' frame class and succeeds cleanly!
   const rLockResize = shim1.recomposeViewport(560, 320);
   assert.equal(rLockResize.ok, true);
@@ -398,6 +417,10 @@ async function testServiceCallsAndNegatives() {
   assert.ok(appHid > 0 && appHid % 2 === 0, 'app handle must be an even non-zero 52-bit MAC handle');
   const appReadOk = k.readHandleJson(appHid);
   assert.equal(appReadOk.status, 'OK');
+  // R434: a ui_host_sak the service rejects (malformed args) must NOT bump app reset_gen: deferred reads stay live.
+  const badSak = k.execHostOp('ui_host_sak', ['not-a-number']);
+  assert.notEqual(badSak.status, 'OK', 'R434: malformed ui_host_sak must be rejected');
+  assert.equal(k.readHandleJson(appHid).status, 'OK', 'R434: rejected ui_host_sak must not bump app reset_gen');
   // Raw sequential probes against os_k_read MUST fail with -2!
   const probeBuf = k._allocBytes(new Uint8Array(1024));
   try {
@@ -800,9 +823,56 @@ async function testFramedWorkletInputTrap() {
   assert.equal(sl.worklet.retiring, true);
 
   sl.mediaRecentlyActive = true;
+  sl.startTickTimer(60000);
+  assert.notEqual(sl._tickTimer, null);
   const h = sl.haltTrap('synthetic panic');
   assert.equal(h.halted, true);
+  assert.equal(sl._tickTimer, null, 'R242: haltTrap must synchronously clear tick timer');
   assert.equal(sl.gate.permittedClass, 'emergency');
+
+  // R242: InputNormalizer.measureView MUST bump viewEpoch on opener and cssW/cssH changes,
+  // and onPointerEvent MUST sanitize non-finite clientX/clientY!
+  const inp2 = new InputNormalizer();
+  const vm0 = inp2.measureView(v);
+  const vmOpener = inp2.measureView({ ...v, opener: true });
+  assert.equal(vmOpener.viewEpoch, vm0.viewEpoch + 1, 'R242: opener change must bump viewEpoch');
+  const vmCss = inp2.measureView({ ...v, opener: true, cssW: 389 });
+  assert.equal(vmCss.viewEpoch, vmOpener.viewEpoch + 1, 'R242: cssW change must bump viewEpoch');
+  const infPtr = inp2.onPointerEvent({ isTrusted: true, type: 'pointermove', pointerType: 'mouse', buttons: 0, clientX: Infinity, clientY: NaN, timeStamp: 1 }, v);
+  assert.equal(Number.isFinite(infPtr[0].x) && Number.isFinite(infPtr[0].y), true, 'R242: non-finite pointer coords must sanitize to finite ints');
+  // R242: stale _finishSettledDraw after haltTrap MUST NOT flip locked=false or overwrite status!
+  sl.locked = true;
+  let lastSt = 'Halted';
+  sl.onStatusChange = (s) => { lastSt = s; };
+  sl._finishSettledDraw({ drawId: 9999, written: true }, 'neutral', 1, 1, { qualified: true });
+  // R434: drawId 9999 never settles, so the line above never reaches the guarded code; drive a REAL pending draw
+  // through every guard layer with a recording kernel stub (halted, framed_ro, superseded authority, trap during
+  // host_report_present, monotonic now_ms, failed installAuthority).
+  const r434 = (setup, lock, cls, gen) => {
+    const calls = [];
+    const s = new DesktopHostShim({ _lastNowMs: 250, execHostCtrl(c) { calls.push(c); if (s._r434trap) s.halted = true; return { ok: true, lock_state: lock, latched: true }; } }, { framedRo: false });
+    let st = 'init'; s.onStatusChange = (x) => { st = x; }; s._lastHostNowMs = 100;
+    const g = setup(s);
+    s.gate.pendingDraws.set(77, { drawId: 77, authGen: g, frameClass: cls, subId: 1, indicators: [], written: true, settled: false, retiredByTakeover: false, viewSnap: null });
+    s._finishSettledDraw({ drawId: 77, written: true }, cls, 1, gen === undefined ? g : gen, null);
+    return { s, calls, st };
+  };
+  let q = r434((s) => { s.halted = true; return s.gate.authorityGen; }, 1, 'neutral');
+  assert.ok(q.calls.length === 0 && q.s.locked === true, 'R434: halted shim must not report a stale settled draw');
+  q = r434((s) => { s.framedRo = true; return s.gate.authorityGen; }, 1, 'neutral');
+  assert.ok(q.calls.length === 0 && q.s.locked === true, 'R434: framed_ro shim must not report a stale settled draw');
+  q = r434((s) => { const g0 = s.gate.authorityGen; s.gate.installAuthority(g0 + 5, 'ordinary', []); return g0; }, 1, 'neutral');
+  assert.ok(q.calls.length === 0 && q.s.locked === true, 'R434: superseded authorityGen must not report');
+  q = r434((s) => { s._r434trap = true; return s.gate.authorityGen; }, 1, 'neutral');
+  assert.ok(q.s.locked === true && q.st !== 'Unlocked', 'R434: a trap during host_report_present must not unlock');
+  q = r434((s) => s.gate.authorityGen, 2, 'lock');
+  assert.ok(q.calls.length === 1 && q.calls[0].now_ms === 250, 'R434: host_report_present now_ms must be max(host, kernel)');
+  q = r434((s) => { s.gate.installAuthority = () => false; return s.gate.authorityGen; }, 1, 'neutral');
+  assert.ok(q.s.locked === true && q.st !== 'Unlocked', 'R434: a failed installAuthority must not unlock');
+  q = r434((s) => s.gate.authorityGen, 1, 'neutral');
+  assert.ok(q.calls.length === 1 && q.s.locked === false && q.st === 'Unlocked', 'R434: control: live neutral latch unlocks');
+  assert.equal(sl.locked, true, 'R242: halted shim must never unlock on stale draw');
+  assert.equal(lastSt, 'Halted', 'R242: halted shim must keep Halted status');
   console.log('[PASS] Group 6: Late framed_ro, Worklet M-8, 1:1 DPR qualifyView, canvas-local pointer mapping, SAK & trap');
 }
 
