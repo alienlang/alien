@@ -118,62 +118,131 @@
       (need (not (s/contains lo nd)) (cat "forbidden " nd " in " label))
       (reject-needles lo (cdr needles) label))))
 
-;; Verify every exact CSP directive in dirs appears in csp terminated by ';' or end-of-string.
-(def- require-csp-dirs ((csp str) (dirs (list str))) -> bool
-  (if (null dirs)
-    t
-    (let ((d (car dirs)))
-      (need (or (s/contains csp (cat d ";")) (s/ends-with csp d))
-            (cat "index.html CSP must pin " d))
-      (require-csp-dirs csp (cdr dirs)))))
-
-;; Strip HTML comments (<!-- ... -->) before CSP inspection; unterminated comments drop the tail (fail-closed).
-(def- strip-html-comments-loop ((s str) (pos i64) (n i64) (sb any)) -> str
-  (if (fx>= pos n)
+;; Collapse ASCII spaces/tabs in s into single spaces for canonical CSP directive matching.
+(def- norm-csp-ws-loop ((s str) (i i64) (n i64) (prev-sp bool) (sb any)) -> str
+  (if (fx>= i n)
     (strbuf-to-str sb)
-    (let ((c0 (string-find s "<!--" pos)))
-      (if (fx< c0 0)
-        (strbuf-to-str (strbuf-push-str! sb (sub s pos n)))
-        (let* ((sb1 (strbuf-push-str! sb (sub s pos c0)))
-               (c1 (string-find s "-->" (fx+ c0 4))))
-          (if (fx< c1 0)
-            (strbuf-to-str sb1)
-            (strip-html-comments-loop s (fx+ c1 3) n sb1)))))))
+    (let* ((b (byte s i))
+           (sp (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+      (if sp
+        (norm-csp-ws-loop s (fx+ i 1) n t (if prev-sp sb (strbuf-push-byte! sb 32)))
+        (norm-csp-ws-loop s (fx+ i 1) n nil (strbuf-push-byte! sb b))))))
 
-;; Strip HTML comments from raw HTML text so commented-out tags can never satisfy CSP checks.
-(def- strip-html-comments ((raw str)) -> str
-  (strip-html-comments-loop raw 0 (len raw) (strbuf-new (len raw))))
+;; Normalize a trimmed CSP directive segment to single-space separated tokens.
+(def- norm-csp-dir ((seg str)) -> str
+  (let ((t0 (s/trim seg)))
+    (norm-csp-ws-loop t0 0 (len t0) nil (strbuf-new (len t0)))))
 
-;; Verify index.html pins a strict offline Content-Security-Policy meta tag inside <head> before any <script>.
+;; Parse semicolon-delimited CSP directives into map name -> normalized value, rejecting duplicate directives.
+(def- parse-csp-dirs ((segs (list str)) (acc (map str str))) -> (map str str)
+  (if (null segs)
+    acc
+    (let ((d (norm-csp-dir (car segs))))
+      (if (fx= (len d) 0)
+        (parse-csp-dirs (cdr segs) acc)
+        (let* ((sp (string-find d " " 0))
+               (_has (need (fx> sp 0) (cat "malformed CSP directive without value: " d)))
+               (name (sub d 0 sp))
+               (val (sub d (fx+ sp 1) (len d)))
+               (_dup (need (not (has acc name)) (cat "duplicate CSP directive: " name))))
+          (parse-csp-dirs (cdr segs) (put acc name val)))))))
+
+;; Verify every parsed CSP directive is on the offline allowlist with exact pinned source tokens.
+(def- check-csp-dir-values ((ks (list str)) (dm (map str str))) -> bool
+  (if (null ks)
+    t
+    (let* ((k (car ks))
+           (v (get dm k))
+           (ok (cond
+                 ((equal k "default-src") (equal v "'none'"))
+                 ((equal k "connect-src") (equal v "'self'"))
+                 ((equal k "base-uri") (equal v "'none'"))
+                 ((equal k "form-action") (equal v "'none'"))
+                 ((equal k "object-src") (equal v "'none'"))
+                 ((equal k "style-src") (equal v "'self'"))
+                 ((equal k "script-src")
+                  (or (equal v "'self' 'wasm-unsafe-eval'") (equal v "'self' 'wasm-unsafe-eval' blob:")))
+                 ((equal k "worker-src") (or (equal v "'self'") (equal v "'self' blob:")))
+                 ((equal k "img-src")
+                  (or (equal v "'self'") (equal v "'self' blob:") (equal v "'self' data:")
+                      (equal v "'self' blob: data:") (equal v "'self' data: blob:") (equal v "'none'")))
+                 ((equal k "font-src") (or (equal v "'none'") (equal v "'self'")))
+                 (t nil))))
+      (need ok (cat "index.html CSP directive not strictly offline-pinned: " k " " v))
+      (check-csp-dir-values (cdr ks) dm))))
+
+;; Verify every required CSP directive name is present in dm.
+(def- require-csp-keys ((req (list str)) (dm (map str str))) -> bool
+  (if (null req)
+    t
+    (let ((k (car req)))
+      (need (has dm k) (cat "index.html CSP missing required directive: " k))
+      (require-csp-keys (cdr req) dm))))
+
+;; True when ASCII byte b is HTML whitespace (space, TAB, LF, FF, CR).
+(def- html-ws-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+
+;; True when ASCII byte b may appear in a canonical lowercase attribute name (a-z, 0-9 or '-').
+(def- attr-name-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45)))
+
+;; Index of the first byte at or after i in s[..n) that is not an attribute-name byte.
+(def- attr-name-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (attr-name-byte-p (byte s i))) (attr-name-end s (fx+ i 1) n) i))
+
+;; True when s[i..n) is a sequence of ` name="value"` attributes (canonical names, no '"' in values), so every '"'
+;; in the tag is a real attribute delimiter and the first '>' after s really ends the tag (no stray quote in a
+;; name or unquoted value can open a hidden double-quoted value that swallows the following markup).
+(def- html-attrs-ok-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((ne (attr-name-end s (fx+ i 1) n))
+           (q (if (fx< (fx+ ne 1) n) (string-find s "\"" (fx+ ne 2)) -1)))
+      (and (fx= (byte s i) 32) (fx> ne (fx+ i 1)) (fx< (fx+ ne 1) n) (fx= (byte s ne) 61) (fx= (byte s (fx+ ne 1)) 34)
+           (fx> q ne) (fx< q n) (html-attrs-ok-p s (fx+ q 1) n)))))
+
+;; Verify lo[i..end) holds only whitespace and, in order, <!doctype html>, <html ...>, <head> and an optional
+;; <meta charset="utf-8">, so the CSP meta tag at end is the browser-effective first child of <head> (no comment,
+;; <template>, body content or implicitly closed <head> before it).
+(def- csp-prologue-ok-p ((lo str) (i i64) (end i64) (stage i64)) -> bool
+  (cond
+    ((fx>= i end) (fx>= stage 3))
+    ((html-ws-p (byte lo i)) (csp-prologue-ok-p lo (fx+ i 1) end stage))
+    ((not (fx= (byte lo i) 60)) nil)
+    (t (let* ((gt (string-find lo ">" i))
+              (tg (if (and (fx> gt i) (fx< gt end)) (sub lo (fx+ i 1) gt) "")))
+         (cond
+           ((and (fx= stage 0) (equal tg "!doctype html")) (csp-prologue-ok-p lo (fx+ gt 1) end 1))
+           ((and (fx= stage 1) (or (equal tg "html") (s/starts-with tg "html "))
+                 (fx< (string-find tg "<" 0) 0) (fx< (string-find tg "'" 0) 0) (html-attrs-ok-p tg 4 (len tg)))
+            (csp-prologue-ok-p lo (fx+ gt 1) end 2))
+           ((and (fx= stage 2) (equal tg "head")) (csp-prologue-ok-p lo (fx+ gt 1) end 3))
+           ((and (fx= stage 3) (or (equal tg "meta charset=\"utf-8\" /") (equal tg "meta charset=\"utf-8\"")))
+            (csp-prologue-ok-p lo (fx+ gt 1) end 4))
+           (t nil))))))
+
+;; Verify index.html pins a strict offline Content-Security-Policy meta tag with no duplicates, wildcards or external hosts.
 (def- check-index-csp ((raw str)) -> bool
-  (let* ((lo (ascii-lower (strip-html-comments raw)))
-         (h0 (string-find lo "<head" 0))
-         (h1 (if (fx>= h0 0) (string-find lo "</head>" h0) -1))
-         (_head (need (and (fx>= h0 0) (fx> h1 h0)) "index.html missing <head>...</head> section"))
+  (let* ((lo (ascii-lower raw))
          (tag "<meta http-equiv=\"content-security-policy\"")
          (p0 (string-find lo tag 0))
-         (_found (need (and (fx>= p0 h0) (fx< p0 h1))
-                       "index.html missing active Content-Security-Policy meta tag inside <head>"))
+         (_found (need (fx>= p0 0) "index.html missing strict Content-Security-Policy meta tag"))
          (_uniq (need (fx< (string-find lo tag (fx+ p0 1)) 0) "index.html must contain only one CSP meta tag"))
-         (sc0 (string-find lo "<script" 0))
-         (_pre (need (or (fx< sc0 0) (fx< p0 sc0)) "index.html CSP meta tag must appear before any <script> tag"))
-         (gt (string-find lo ">" p0))
-         (_gt (need (and (fx> gt p0) (fx< gt h1)) "index.html CSP meta tag unterminated inside <head>"))
-         (c0 (string-find lo "content=\"" p0))
-         (_c0 (need (and (fx>= c0 p0) (fx< c0 gt)) "index.html CSP meta tag missing content attribute"))
-         (v0 (fx+ c0 9))
+         (_pro (need (csp-prologue-ok-p lo 0 p0 0) "index.html CSP meta tag must be the first element of <head>"))
+         (c0 (fx+ p0 (len tag)))
+         (_c0 (need (string-eq-at lo c0 " content=\"") "index.html CSP meta tag must carry content=\"...\" right after http-equiv"))
+         (v0 (fx+ c0 10))
          (v1 (string-find lo "\"" v0))
-         (_v1 (need (and (fx> v1 v0) (fx< v1 gt)) "index.html CSP content attribute unterminated"))
-         (csp (s/trim (sub lo v0 v1))))
-    (require-csp-dirs csp (list "default-src 'none'"
-                                "script-src 'self' 'wasm-unsafe-eval' blob:"
-                                "worker-src 'self' blob:"
-                                "connect-src 'self'"
-                                "base-uri 'none'"
-                                "form-action 'none'"
-                                "object-src 'none'"
-                                "style-src 'self'"))
-    (reject-needles csp (list "*" "unsafe-inline" "'unsafe-eval'" "http:" "https:" "ws:" "wss:") "index.html CSP")))
+         (_v1 (need (fx> v1 v0) "index.html CSP content attribute unterminated"))
+         (_end (need (or (string-eq-at lo (fx+ v1 1) " />") (string-eq-at lo (fx+ v1 1) "/>") (string-eq-at lo (fx+ v1 1) ">"))
+                     "index.html CSP meta tag must end right after its content attribute"))
+         (csp (s/trim (sub lo v0 v1)))
+         (dm (parse-csp-dirs (s/split-char csp 59) (map))))
+    (reject-needles csp (list "*" "unsafe-inline" "'unsafe-eval'" "http:" "https:" "ws:" "wss:") "index.html CSP")
+    (require-csp-keys (list "default-src" "connect-src" "base-uri" "form-action"
+                            "object-src" "style-src" "script-src" "worker-src") dm)
+    (check-csp-dir-values (map-keys dm) dm)))
 
 ;; Return index of first byte > 32 (non-ASCII-whitespace) at or after i, or n.
 (def- skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -225,24 +294,31 @@
                     fname)
     (if (equal fname "index.html") (check-index-csp raw) t)))
 
-;; Decode unsigned LEB128 u32 at byte i in raw byte string b; returns (vec val next).
+;; Decode unsigned LEB128 u32 at byte i in raw byte string b (rejecting >32-bit overflow); returns (vec val next).
 (def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
   (if (or (fx>= i end) (fx> shift 28))
     (vec -1 i)
-    (let* ((x (byte b i)) (v (fxor acc (fxshl (fxand x 127) shift))))
-      (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))
+    (let ((x (byte b i)))
+      (if (and (fx= shift 28) (not (fx= (fxand x 240) 0)))
+        (vec -1 i)
+        (let ((v (fxor acc (fxshl (fxand x 127) shift))))
+          (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))))
 
-;; Scan Wasm binary section headers, returning (vec import-sec-count mem-sec-count).
-(def- scan-wasm-secs ((b str) (pos i64) (imp-c i64) (mem-c i64)) -> (vec i64)
+;; Scan Wasm 1.0 section headers (rejecting unknown >13 or duplicate non-custom ids), returning (vec import-sec mem-sec).
+(def- scan-wasm-secs ((b str) (pos i64) (imp-c i64) (mem-c i64) (seen i64)) -> (vec i64)
   (if (fx>= pos (len b))
     (vec imp-c mem-c)
     (let* ((id (byte b pos))
+           (_id (need (fx<= id 13) (cat "invalid wasm section id: " (str id))))
+           (bit (if (fx= id 0) 0 (fxshl 1 id)))
+           (_dup (need (fx= (fxand seen bit) 0) (cat "duplicate wasm section id: " (str id))))
            (sz (leb-u32 b (fx+ pos 1) (len b) 0 0))
            (n (at sz 0)) (body (at sz 1)))
-      (need (and (fx>= n 0) (fx<= (fx+ body n) (len b))) "truncated wasm section")
+      (need (and (fx>= n 0) (fx<= (fx+ body n) (len b))) "truncated or invalid wasm section")
       (scan-wasm-secs b (fx+ body n)
                       (if (fx= id 2) (fx+ imp-c 1) imp-c)
-                      (if (fx= id 5) (fx+ mem-c 1) mem-c)))))
+                      (if (fx= id 5) (fx+ mem-c 1) mem-c)
+                      (fxor seen bit)))))
 
 ;; Verify Wasm 1.0 magic/version header and section invariants for kernel and TC1 workers.
 (def- check-wasm-binary ((fname str) (raw str)) -> bool
@@ -252,7 +328,7 @@
              (fx= (byte raw 4) 1) (fx= (byte raw 5) 0)
              (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
         (cat "invalid wasm 1.0 magic/version in " fname))
-  (let ((sc (scan-wasm-secs raw 8 0 0)))
+  (let ((sc (scan-wasm-secs raw 8 0 0 0)))
     (if (or (equal fname "alien_os_desktop.wasm") (equal fname "alien_browser_v16.wasm"))
       (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
             (cat fname " must have 0 import sections and 1 defined memory"))
