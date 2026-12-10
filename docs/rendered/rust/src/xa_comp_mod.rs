@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 203 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 241 fns, 0 structs | 16 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -18,6 +18,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// List of strings used across compiler-driver symbol, export, and path tables.
@@ -1819,10 +1820,11 @@ pub fn xa_air_pool_raw_data_aliases(xs: Val, aliases: Val, acc: Val) -> Val {
 
 /// Convert reversed data IR to forward order, sharing raw runtime constants without changing code or relocations.
 pub fn xa_air_pool_raw_data(xs: Val) -> Val {
-    let r = xa_air_pool_raw_data_loop(reverse(xs), HashMap::new(), HashMap::new(), None);
+    let fwd = reverse(xs);
+    let r = xa_air_pool_raw_data_loop(fwd, HashMap::new(), HashMap::new(), None);
     let aliases = head(r);
     if (aliases.len() == 0) {
-        reverse(xs)
+        fwd
     } else {
         xa_air_pool_raw_data_aliases(tail(r), aliases, None)
     }
@@ -3178,6 +3180,1322 @@ pub fn xa_jit_aln_overlap(uforms: Val, embed: Val, symalist: Val, jitvbase: Val,
             xa_jit_x64_from_cmod(full, symalist, jitvbase)
         } else {
             tail(r)
+        }
+    }
+}
+
+/// Proper-list length >= 0, or -1 if improper (shared by direct host macro walker and module resolver).
+pub fn xa_umac_fw_len(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else if pairp(xs) {
+        xa_umac_fw_len(tail(xs), al_wrap((acc + 1)))
+    } else {
+        -1
+    }
+}
+
+/// Bind one parameter spec `p` into lexical map `lex` (mirror of `__xam_bind_one`).
+pub fn xa_umac_fw_bind_one(p: Val, lex: Val) -> Val {
+    let s = (if pairp(p) { head(p) } else { p });
+    if (symbolp(s) && (!s.is_none())) {
+        let sn = string_downcase(s.to_string());
+        if (sn == "&rest") {
+            lex
+        } else {
+            map_put(lex, sn, true)
+        }
+    } else {
+        lex
+    }
+}
+
+/// Bind all parameter specs `ps` into lexical map `lex`.
+pub fn xa_umac_fw_bind_ps(ps: Val, lex: Val) -> Val {
+    if ps.is_none() {
+        lex
+    } else if pairp(ps) {
+        xa_umac_fw_bind_ps(tail(ps), xa_umac_fw_bind_one(head(ps), lex))
+    } else {
+        xa_umac_fw_bind_one(ps, lex)
+    }
+}
+
+/// Collect pattern-bound variable names into `lex` (returns `nil` on `record` pattern to fall back to sandbox JIT).
+// local
+fn xa_umac_fw_pat_lex_l(stk: Val, lex: Val) -> Val {
+    if stk.is_none() {
+        lex
+    } else {
+        let p = head(stk);
+        let rem = tail(stk);
+        if (p.is_none() || al_eq(p, true) || numberp(p) || stringp(p)) {
+            xa_umac_fw_pat_lex_l(rem, lex)
+        } else if symbolp(p) {
+            let s = string_downcase(p.to_string());
+            xa_umac_fw_pat_lex_l(rem, (if (s == "_") { lex } else { map_put(lex, s, true) }))
+        } else if pairp(p) {
+            let hd = head(p);
+            if (symbolp(hd) &&
+                ((string_downcase(hd.to_string()) == "quote") ||
+                    (string_downcase(hd.to_string()) == "__xa_vec_lit"))) {
+                xa_umac_fw_pat_lex_l(rem, lex)
+            } else if (symbolp(hd) && (string_downcase(hd.to_string()) == "record")) {
+                None
+            } else if (symbolp(hd) && (hd.to_string() == ":") && (xa_umac_fw_len(p, 0) == 3)) {
+                xa_umac_fw_pat_lex_l(cons(nth(1, p), rem), lex)
+            } else {
+                xa_umac_fw_pat_lex_l(xa_mod_push_any(tail(p), rem), lex)
+            }
+        } else {
+            xa_umac_fw_pat_lex_l(rem, lex)
+        }
+    }
+}
+
+/// Pattern lexical binder honoring `else` wildcard arm.
+pub fn xa_umac_fw_pat_lex(pat: Val, lex: Val) -> Val {
+    if (symbolp(pat) && (string_downcase(pat.to_string()) == "else")) {
+        lex
+    } else {
+        xa_umac_fw_pat_lex_l(vec![pat], lex)
+    }
+}
+
+/// Fast zero-alloc scan checking whether `x` contains any symbol in module resolution map `mm`.
+// local
+fn xa_umac_fmrq(x: Val, stk: Val, mm: Val) -> Val {
+    if pairp(x) {
+        let a = head(x);
+        if pairp(a) {
+            xa_umac_fmrq(a, cons(tail(x), stk), mm)
+        } else if (symbolp(a) && (!a.is_none()) && mm.contains_key(string_downcase(a.to_string()))) {
+            true
+        } else {
+            xa_umac_fmrq(tail(x), stk, mm)
+        }
+    } else if (symbolp(x) && (!x.is_none()) && mm.contains_key(string_downcase(x.to_string()))) {
+        true
+    } else if stk.is_none() {
+        None
+    } else {
+        xa_umac_fmrq(head(stk), tail(stk), mm)
+    }
+}
+
+/// Pop `n` values from `vs` onto `acc` and push the resulting list onto the remaining stack (mirror of `__xam_mr_pop`).
+// local
+fn xa_umac_fmr_pop(n: Val, vs: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        cons(acc, vs)
+    } else {
+        xa_umac_fmr_pop(al_wrap((n - 1)), tail(vs), cons(head(vs), acc))
+    }
+}
+
+/// Queue reversed expressions `rxs` under scope `sc` onto module-resolution worklist `wk`.
+// local
+fn xa_umac_fmr_xr(rxs: Val, sc: Val, wk: Val) -> Val {
+    if rxs.is_none() {
+        wk
+    } else {
+        xa_umac_fmr_xr(tail(rxs), sc, cons(vec![0, head(rxs), sc], wk))
+    }
+}
+
+/// Queue forward expressions `xs` under scope `sc` onto `wk`.
+// local
+fn xa_umac_fmr_xs(xs: Val, sc: Val, wk: Val) -> Val {
+    xa_umac_fmr_xr(reverse(xs), sc, wk)
+}
+
+/// Queue reversed parameter specs `rps` (resolving 3-element refinement predicates) onto `wk`.
+// local
+fn xa_umac_fmr_pr(rps: Val, psc: Val, wk: Val) -> Val {
+    if rps.is_none() {
+        wk
+    } else {
+        let p = head(rps);
+        xa_umac_fmr_pr(tail(rps), psc, if (pairp(p) && pairp(tail(p)) && pairp(tail(tail(p)))) {
+            cons(
+                vec![1, head(p)],
+                cons(
+                    vec![1, nth(1, p)],
+                    cons(
+                        vec![0, nth(2, p), psc],
+                        cons(vec![1, tail(tail(tail(p)))], cons(vec![4], cons(vec![4], cons(vec![4], wk))))
+                    )
+                )
+            )
+        } else {
+            cons(vec![1, p], wk)
+        })
+    }
+}
+
+/// Queue `let`/`let*`/`par-let` bindings and body for module-output resolution.
+// local
+fn xa_umac_fmr_bn(bs: Val, osc: Val, isstar: Val, nsc: Val, racc: Val, nb: Val, x: Val, wk: Val) -> Val {
+    if bs.is_none() {
+        xa_rev_prepend(
+            racc,
+            cons(
+                vec![2, nb, None],
+                xa_umac_fmr_xs(tail(tail(x)), nsc, cons(vec![2, xa_umac_fw_len(x, 0), None], wk))
+            )
+        )
+    } else {
+        let b = head(bs);
+        if (pairp(b) && (xa_umac_fw_len(b, 0) == 2)) {
+            xa_umac_fmr_bn(tail(bs), osc, isstar, xa_umac_fw_bind_one(head(b), nsc), cons(
+                vec![2, 2, None],
+                cons(
+                    vec![0, nth(1, b), (if al_truthy(&(isstar)) { nsc } else { osc })],
+                    cons(vec![1, head(b)], racc)
+                )
+            ), al_wrap((nb + 1)), x, wk)
+        } else {
+            xa_umac_fmr_bn(tail(bs), osc, isstar, xa_umac_fw_bind_one(b, nsc), cons(vec![1, b], racc), al_wrap((nb + 1)), x, wk)
+        }
+    }
+}
+
+/// Queue reversed `cond`/`case`/`match`/`recv-match` clauses for module-output resolution; returns `nil` on `record` pat.
+// local
+fn xa_umac_fmr_clr(rcls: Val, sc: Val, mode: Val, wk: Val) -> Val {
+    if rcls.is_none() {
+        wk
+    } else {
+        let cl = head(rcls);
+        if (xa_umac_fw_len(cl, 0) < 1) {
+            xa_umac_fmr_clr(tail(rcls), sc, mode, cons(vec![1, cl], wk))
+        } else if (mode == 0) {
+            xa_umac_fmr_clr(tail(rcls), sc, mode, cons(vec![5, cl, sc], wk))
+        } else if (mode == 1) {
+            xa_umac_fmr_clr(tail(rcls), sc, mode, cons(
+                vec![1, head(cl)],
+                xa_umac_fmr_xs(tail(cl), sc, cons(vec![2, xa_umac_fw_len(cl, 0), None], wk))
+            ))
+        } else if ((mode == 3) &&
+            pairp(head(cl)) &&
+            symbolp(head(head(cl))) &&
+            (!head(head(cl)).is_none()) &&
+            (string_downcase(head(head(cl)).to_string()) == ":after") &&
+            pairp(tail(head(cl)))) {
+            xa_umac_fmr_clr(tail(rcls), sc, mode, cons(
+                vec![1, head(head(cl))],
+                cons(
+                    vec![0, nth(1, head(cl)), sc],
+                    cons(
+                        vec![1, tail(tail(head(cl)))],
+                        cons(
+                            vec![4],
+                            cons(vec![4], xa_umac_fmr_xs(tail(cl), sc, cons(vec![2, xa_umac_fw_len(cl, 0), None], wk)))
+                        )
+                    )
+                )
+            ))
+        } else {
+            let nsc = xa_umac_fw_pat_lex(head(cl), sc);
+            if nsc.is_none() {
+                None
+            } else {
+                xa_umac_fmr_clr(tail(rcls), sc, mode, cons(
+                    vec![1, head(cl)],
+                    xa_umac_fmr_xs(tail(cl), nsc, cons(vec![2, xa_umac_fw_len(cl, 0), None], wk))
+                ))
+            }
+        }
+    }
+}
+
+/// Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
+// local
+fn xa_umac_fmr_form(x: Val, hn: Val, sc: Val, wk: Val) -> Val {
+    if (al_truthy(&(xa_str_in(
+            hn,
+            "quote",
+            "__xa_vec_lit",
+            "unquote",
+            "unquote-splicing",
+            "struct",
+            "defstruct",
+            "data",
+            "type",
+            "trait",
+            "impl",
+            "defmacro",
+            "module",
+            "import",
+            "export",
+            "export-c",
+            "extern-c",
+            "law",
+            "bidi-law",
+            "verify-theorem"
+        ))) ||
+        ((string_find(hn, "__xa_", 0) == 0) && (string_find(hn, "meta", 0) >= 0))) {
+        cons(vec![1, x], wk)
+    } else if (hn == "quasiquote") {
+        if (xa_umac_fw_len(x, 0) == 2) {
+            cons(vec![1, head(x)], cons(vec![3, nth(1, x), 0, sc], cons(vec![2, 2, None], wk)))
+        } else {
+            cons(vec![1, x], wk)
+        }
+    } else if ((hn == "let") || (hn == "let*") || (hn == "par-let")) {
+        if ((xa_umac_fw_len(x, 0) < 2) || (xa_umac_fw_len(nth(1, x), 0) < 0)) {
+            cons(vec![1, x], wk)
+        } else {
+            xa_umac_fmr_bn(nth(1, x), sc, (hn == "let*"), sc, vec![vec![1, head(x)]], 0, x, wk)
+        }
+    } else if (hn == "lambda") {
+        if (xa_umac_fw_len(x, 0) < 2) {
+            cons(vec![1, x], wk)
+        } else {
+            let ps = nth(1, x);
+            let psc = xa_umac_fw_bind_ps(ps, sc);
+            let aft = tail(tail(x));
+            let hasr = (pairp(aft) && (symbolp(head(aft)) && ((head(aft).to_string() == "->") && pairp(tail(aft)))));
+            let tl = xa_umac_fmr_xs((if al_truthy(&(hasr)) { tail(tail(aft)) } else { aft }), psc, cons(vec![2, xa_umac_fw_len(x, 0), None], wk));
+            let tl2 = (if al_truthy(&(hasr)) { cons(vec![1, head(aft)], cons(vec![1, nth(1, aft)], tl)) } else { tl });
+            cons(
+                vec![1, head(x)],
+                if (xa_umac_fw_len(ps, 0) < 0) {
+                    cons(vec![1, ps], tl2)
+                } else {
+                    xa_umac_fmr_pr(reverse(ps), psc, cons(vec![2, xa_umac_fw_len(ps, 0), None], tl2))
+                }
+            )
+        }
+    } else if ((hn == "bind") || (hn == "mv-let")) {
+        if (xa_umac_fw_len(x, 0) >= 3) {
+            cons(
+                vec![1, head(x)],
+                cons(
+                    vec![1, nth(1, x)],
+                    cons(
+                        vec![0, nth(2, x), sc],
+                        xa_umac_fmr_xs(tail(tail(tail(x))), xa_umac_fw_bind_ps(nth(1, x), sc), cons(vec![2, xa_umac_fw_len(x, 0), None], wk))
+                    )
+                )
+            )
+        } else {
+            cons(vec![1, x], wk)
+        }
+    } else if ((hn == "def") || (hn == "defun") || (hn == "def-") || (hn == "defun-local")) {
+        None
+    } else if (hn == "cond") {
+        let w1 = xa_umac_fmr_clr(reverse(tail(x)), sc, 0, cons(vec![2, xa_umac_fw_len(x, 0), None], wk));
+        if w1.is_none() {
+            None
+        } else {
+            cons(vec![1, head(x)], w1)
+        }
+    } else if ((hn == "case") || (hn == "match")) {
+        if (xa_umac_fw_len(x, 0) >= 2) {
+            let w1 = xa_umac_fmr_clr(reverse(tail(tail(x))), sc, (if (hn == "case") { 1 } else { 2 }), cons(vec![2, xa_umac_fw_len(x, 0), None], wk));
+            if w1.is_none() {
+                None
+            } else {
+                cons(vec![1, head(x)], cons(vec![0, nth(1, x), sc], w1))
+            }
+        } else {
+            cons(vec![1, x], wk)
+        }
+    } else if (hn == "recv-match") {
+        let w1 = xa_umac_fmr_clr(reverse(tail(x)), sc, 3, cons(vec![2, xa_umac_fw_len(x, 0), None], wk));
+        if w1.is_none() {
+            None
+        } else {
+            cons(vec![1, head(x)], w1)
+        }
+    } else if al_truthy(&(xa_str_in(
+        hn,
+        "if",
+        "and",
+        "or",
+        "progn",
+        "values",
+        "with-arena",
+        "catch-return",
+        "return-val",
+        "future",
+        "->>",
+        "__xa_while",
+        "__xa_setq"
+    ))) {
+        cons(vec![6, x, sc], wk)
+    } else {
+        cons(vec![5, x, sc], wk)
+    }
+}
+
+/// Explicit-stack module-output resolver (mirror of `__xam_mr_run`); returns `(t . resolved)` or `nil` on fallback.
+// local
+fn xa_umac_fmr_run(wk: Val, vs: Val, mm: Val) -> Val {
+    if wk.is_none() {
+        cons(true, head(vs))
+    } else {
+        let it = head(wk);
+        let rem = tail(wk);
+        let k = head(it);
+        if (k == 0) {
+            let x = nth(1, it);
+            let sc = nth(2, it);
+            if symbolp(x) {
+                let res = if x.is_none() {
+                    x
+                } else {
+                    {
+                        let nm = string_downcase(x.to_string());
+                        if sc.contains_key(nm) {
+                            x
+                        } else {
+                            let q = mm.get(nm);
+                            if q.is_none() {
+                                x
+                            } else {
+                                q
+                            }
+                        }
+                    }
+                };
+                xa_umac_fmr_run(rem, cons(res, vs), mm)
+            } else if (pairp(x).is_none() || (xa_umac_fw_len(x, 0) < 0)) {
+                xa_umac_fmr_run(rem, cons(x, vs), mm)
+            } else if (head(x).is_none() || symbolp(head(x)).is_none()) {
+                xa_umac_fmr_run(cons(vec![5, x, sc], rem), vs, mm)
+            } else {
+                let nw = xa_umac_fmr_form(x, string_downcase(head(x).to_string()), sc, rem);
+                if nw.is_none() {
+                    None
+                } else {
+                    xa_umac_fmr_run(nw, vs, mm)
+                }
+            }
+        } else if (k == 1) {
+            xa_umac_fmr_run(rem, cons(nth(1, it), vs), mm)
+        } else if (k == 2) {
+            xa_umac_fmr_run(rem, xa_umac_fmr_pop(nth(1, it), vs, nth(2, it)), mm)
+        } else if (k == 3) {
+            let q = nth(1, it);
+            let d = nth(2, it);
+            let sc = nth(3, it);
+            if pairp(q).is_none() {
+                xa_umac_fmr_run(rem, cons(q, vs), mm)
+            } else {
+                let hd = head(q);
+                let hn = (if (symbolp(hd) && (!hd.is_none())) { string_downcase(hd.to_string()) } else { "" });
+                let one = (pairp(tail(q)) && tail(tail(q)).is_none());
+                if (al_truthy(&(one)) && ((hn == "unquote") || (hn == "unquote-splicing"))) {
+                    xa_umac_fmr_run(cons(
+                        vec![1, hd],
+                        cons(
+                            (if (d == 0) { vec![0, nth(1, q), sc] } else { vec![3, nth(1, q), al_wrap((d - 1)), sc] }),
+                            cons(vec![2, 2, None], rem)
+                        )
+                    ), vs, mm)
+                } else if (al_truthy(&(one)) && (hn == "quasiquote")) {
+                    xa_umac_fmr_run(cons(vec![1, hd], cons(vec![3, nth(1, q), al_wrap((d + 1)), sc], cons(vec![2, 2, None], rem))), vs, mm)
+                } else {
+                    xa_umac_fmr_run(cons(vec![3, hd, d, sc], cons(vec![3, tail(q), d, sc], cons(vec![4], rem))), vs, mm)
+                }
+            }
+        } else if (k == 4) {
+            xa_umac_fmr_run(rem, cons(cons(head(tail(vs)), head(vs)), tail(tail(vs))), mm)
+        } else if (k == 5) {
+            xa_umac_fmr_run(xa_umac_fmr_xs(nth(1, it), nth(2, it), cons(vec![2, xa_umac_fw_len(nth(1, it), 0), None], rem)), vs, mm)
+        } else {
+            xa_umac_fmr_run(cons(
+                vec![1, head(nth(1, it))],
+                xa_umac_fmr_xs(tail(nth(1, it)), nth(2, it), cons(vec![2, xa_umac_fw_len(nth(1, it), 0), None], rem))
+            ), vs, mm)
+        }
+    }
+}
+
+/// Resolve free module-local names in macro output `ex` when a module macro expands inside its own module;
+/// returns `(t . ex2)` or `nil` on fallback.
+pub fn xa_umac_fmr_out(ex: Val, hn: Val, lex: Val, ctx: Val) -> Val {
+    let m = lex.get(0);
+    if ((!m.is_none()) && (m == (al_at(ctx, 3)).get(hn))) {
+        let mm = (al_at(ctx, 5)).get(m);
+        if ((!mm.is_none()) && al_truthy(&(xa_umac_fmrq(ex, None, mm)))) {
+            xa_umac_fmr_run(vec![vec![0, ex, lex]], None, mm)
+        } else {
+            cons(true, ex)
+        }
+    } else {
+        cons(true, ex)
+    }
+}
+
+/// Return proper-list length of `xs` (>= 0), -1 if improper, or -2 if exceeding step budget `lim`.
+pub fn xa_fev_plen_lim(xs: Val, acc: Val, lim: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else if (lim <= 0) {
+        -2
+    } else if (!pairp(xs)) {
+        -1
+    } else {
+        xa_fev_plen_lim(tail(xs), al_wrap((acc + 1)), al_wrap((lim - 1)))
+    }
+}
+
+/// Return proper-list length of `xs` (>= 0), or -1 if improper.
+pub fn xa_fev_plen(xs: Val, acc: Val) -> Val {
+    xa_fev_plen_lim(xs, acc, 200000)
+}
+
+/// Safe `nth` charging fuel per step; returns `(list t val rem-fuel rem-mem)` or `nil`.
+// local
+fn xa_fev_safe_nth(i: Val, xs: Val, fuel: Val, mem: Val) -> Val {
+    if ((fuel <= 0) || (i < 0) || (!pairp(xs))) {
+        None
+    } else if (i == 0) {
+        vec![true, head(xs), al_wrap((fuel - 1)), mem]
+    } else {
+        xa_fev_safe_nth(al_wrap((i - 1)), tail(xs), al_wrap((fuel - 1)), mem)
+    }
+}
+
+/// Prepend reversed proper lists `rev-lists` onto `tail` in order.
+// local
+fn xa_fev_append_rev(rev_lists: Val, tail_2: Val) -> Val {
+    if rev_lists.is_none() {
+        tail_2
+    } else {
+        xa_fev_append_rev(tail(rev_lists), xa_append_fast(head(rev_lists), tail_2))
+    }
+}
+
+/// Tail-recursive safe `append` charging fuel and allocation bytes per copied element and requiring EVERY argument
+/// (including the last) to be a proper list; returns `(list t val rem-fuel rem-mem)` or `nil`.
+// local
+fn xa_fev_safe_append_loop(args: Val, rev_lists: Val, fuel: Val, mem: Val) -> Val {
+    if args.is_none() {
+        vec![true, xa_fev_append_rev(rev_lists, None), fuel, mem]
+    } else {
+        let pl = xa_fev_plen_lim(head(args), 0, fuel);
+        if (pl < 0) {
+            None
+        } else {
+            let f1 = al_wrap((fuel - al_wrap((pl + 1))));
+            if tail(args).is_none() {
+                if (f1 <= 0) {
+                    None
+                } else {
+                    vec![true, xa_fev_append_rev(rev_lists, head(args)), f1, mem]
+                }
+            } else {
+                let m1 = al_wrap((mem - al_wrap((pl * 32))));
+                if ((f1 <= 0) || (m1 <= 0)) {
+                    None
+                } else {
+                    xa_fev_safe_append_loop(tail(args), cons(head(args), rev_lists), f1, m1)
+                }
+            }
+        }
+    }
+}
+
+/// Safe `cat`/`string-append` over string arguments capped at 65,536 bytes and charged against both `fuel` and `mem`.
+// local
+fn xa_fev_safe_cat(args: Val, tot: Val, rev_acc: Val, fuel: Val, mem: Val) -> Val {
+    if args.is_none() {
+        let f1 = al_wrap((fuel - al_wrap((1 + (tot >> 4)))));
+        let m1 = al_wrap((mem - al_wrap((tot + 32))));
+        if ((f1 <= 0) || (m1 <= 0)) {
+            None
+        } else {
+            vec![true, xa_join_rev(rev_acc), f1, m1]
+        }
+    } else if (!stringp(head(args))) {
+        None
+    } else {
+        let nt = al_wrap((tot + head(args).len()));
+        if (nt > 65536) {
+            None
+        } else {
+            xa_fev_safe_cat(tail(args), nt, cons(head(args), rev_acc), fuel, mem)
+        }
+    }
+}
+
+/// Fuel-bounded structural equality over `(a . b)` pairs on `stk` (short-circuiting on `eq`), returning `(list t bool rem-fuel)` or `nil`.
+pub fn xa_fev_safe_equal(stk: Val, fuel: Val) -> Val {
+    if (fuel <= 0) {
+        None
+    } else if stk.is_none() {
+        vec![true, true, fuel]
+    } else {
+        let a = head(head(stk));
+        let b = tail(head(stk));
+        let rem = tail(stk);
+        let f1 = al_wrap((fuel - 1));
+        if al_eq(a, b) {
+            xa_fev_safe_equal(rem, f1)
+        } else if (pairp(a) && pairp(b)) {
+            xa_fev_safe_equal(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rem)), f1)
+        } else if (pairp(a) || pairp(b) || vecp(a) || vecp(b)) {
+            if (vecp(a) && vecp(b)) {
+                None
+            } else {
+                vec![true, None, f1]
+            }
+        } else if (a == b) {
+            xa_fev_safe_equal(rem, f1)
+        } else {
+            vec![true, None, f1]
+        }
+    }
+}
+
+/// Verify an AST value fits within `lim` tree nodes before calling host `format-sexp`, returning remaining budget or -1.
+// local
+fn xa_fev_tree_ok(stk: Val, lim: Val) -> Val {
+    if (lim <= 0) {
+        -1
+    } else if stk.is_none() {
+        lim
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if pairp(x) {
+            xa_fev_tree_ok(cons(head(x), cons(tail(x), rem)), al_wrap((lim - 1)))
+        } else if vecp(x) {
+            -1
+        } else {
+            xa_fev_tree_ok(rem, al_wrap((lim - 1)))
+        }
+    }
+}
+
+/// Safe `member` using fuel-bounded equality over a proper list; returns `(list t sublist-or-nil rem-fuel)` or `nil`.
+pub fn xa_fev_safe_member(x: Val, xs: Val, fuel: Val) -> Val {
+    if (fuel <= 0) {
+        None
+    } else if xs.is_none() {
+        vec![true, None, fuel]
+    } else if (!pairp(xs)) {
+        None
+    } else {
+        let eqr = xa_fev_safe_equal(vec![cons(x, head(xs))], fuel);
+        if eqr.is_none() {
+            None
+        } else if al_truthy(&(nth(1, eqr))) {
+            vec![true, xs, nth(2, eqr)]
+        } else {
+            xa_fev_safe_member(x, tail(xs), nth(2, eqr))
+        }
+    }
+}
+
+/// Safe `assoc` using fuel-bounded equality over an alist of pairs; returns `(list t pair-or-nil rem-fuel rem-mem)` or `nil`.
+// local
+fn xa_fev_safe_assoc(k: Val, xs: Val, fuel: Val, mem: Val) -> Val {
+    if (fuel <= 0) {
+        None
+    } else if xs.is_none() {
+        vec![true, None, fuel, mem]
+    } else if ((!pairp(xs)) || (!pairp(head(xs)))) {
+        None
+    } else {
+        let eqr = xa_fev_safe_equal(vec![cons(k, head(head(xs)))], fuel);
+        if eqr.is_none() {
+            None
+        } else if al_truthy(&(nth(1, eqr))) {
+            vec![true, head(xs), nth(2, eqr), mem]
+        } else {
+            xa_fev_safe_assoc(k, tail(xs), nth(2, eqr), mem)
+        }
+    }
+}
+
+/// Drop `n` leading pairs from `xs` for `__xam_drop`.
+// local
+fn xa_fev_drop(n: Val, xs: Val) -> Val {
+    if ((n <= 0) || xs.is_none() || (!pairp(xs))) {
+        xs
+    } else {
+        xa_fev_drop(al_wrap((n - 1)), tail(xs))
+    }
+}
+
+/// True when `x` is a host fixnum (non-f64 number fitting in signed 61-bit fixnum range).
+// local
+fn xa_fev_fixp(x: Val) -> Val {
+    (if numberp(x) { (if (!f64p(x)) { xa_fixnum_fits(x) } else { None }) } else { None })
+}
+
+/// Safe fixnum arithmetic & comparisons; returns `(list t val fuel mem)` or `nil` on overflow/bignum/div0.
+// local
+fn xa_fev_bi_num(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
+    if (pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
+        let a = head(args);
+        let b = nth(1, args);
+        if (al_truthy(&(xa_fev_fixp(a))) && al_truthy(&(xa_fev_fixp(b)))) {
+            if ((hn == "fx+") || (hn == "+")) {
+                let r = (a + b);
+                if al_truthy(&(xa_fixnum_fits(r))) {
+                    vec![true, r, fuel, mem]
+                } else {
+                    None
+                }
+            } else if ((hn == "fx-") || (hn == "-")) {
+                let r = (a - b);
+                if al_truthy(&(xa_fixnum_fits(r))) {
+                    vec![true, r, fuel, mem]
+                } else {
+                    None
+                }
+            } else if ((hn == "fx*") || (hn == "*")) {
+                if ((a >= -100000000) && (a <= 100000000) && (b >= -100000000) && (b <= 100000000)) {
+                    vec![true, al_wrap((a * b)), fuel, mem]
+                } else {
+                    None
+                }
+            } else if ((hn == "fx/") || (hn == "/")) {
+                if (b == 0) {
+                    None
+                } else {
+                    vec![true, al_div(a, b), fuel, mem]
+                }
+            } else if ((hn == "fxmod") || (hn == "mod")) {
+                if (b == 0) {
+                    None
+                } else {
+                    vec![true, al_mod(a, b), fuel, mem]
+                }
+            } else if ((hn == "fx=") || (hn == "=")) {
+                vec![true, (a == b), fuel, mem]
+            } else if ((hn == "fx<") || (hn == "<")) {
+                vec![true, (a < b), fuel, mem]
+            } else if ((hn == "fx>") || (hn == ">")) {
+                vec![true, (a > b), fuel, mem]
+            } else if ((hn == "fx<=") || (hn == "<=")) {
+                vec![true, (a <= b), fuel, mem]
+            } else if ((hn == "fx>=") || (hn == ">=")) {
+                vec![true, (a >= b), fuel, mem]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Safe string/symbol/index builtins charging fuel & allocation bytes and rejecting bignum indices cleanly.
+// local
+fn xa_fev_bi_str(hn: Val, args: Val, n: Val, fuel: Val, mem: Val) -> Val {
+    if (hn == "str") {
+        if ((n == 1) &&
+            al_truthy(&({
+                let a = head(args);
+                (a.is_none() || (al_eq(a, true) || (symbolp(a) || (stringp(a) || numberp(a)))))
+            }))) {
+            let s = head(args).to_string();
+            let m1 = al_wrap((mem - al_wrap((s.len() + 32))));
+            if (m1 <= 0) {
+                None
+            } else {
+                vec![true, s, fuel, m1]
+            }
+        } else {
+            None
+        }
+    } else if ((hn == "sym") || (hn == "string-to-symbol")) {
+        if ((n == 1) && stringp(head(args)) && (head(args).len() > 0) && (head(args).len() <= 4096)) {
+            let m1 = al_wrap((mem - al_wrap((head(args).len() + 32))));
+            if (m1 <= 0) {
+                None
+            } else {
+                vec![true, string_to_symbol(head(args)), fuel, m1]
+            }
+        } else if ((hn == "sym") && (n == 1) && symbolp(head(args))) {
+            vec![true, head(args), fuel, mem]
+        } else {
+            None
+        }
+    } else if (hn == "string-downcase") {
+        if ((n == 1) && stringp(head(args))) {
+            let ln = head(args).len();
+            let f1 = al_wrap((fuel - al_wrap((1 + (ln >> 4)))));
+            let m1 = al_wrap((mem - al_wrap((ln + 32))));
+            if ((f1 <= 0) || (m1 <= 0)) {
+                None
+            } else {
+                vec![true, string_downcase(head(args)), f1, m1]
+            }
+        } else {
+            None
+        }
+    } else if ((hn == "cat") || (hn == "string-append")) {
+        xa_fev_safe_cat(args, 0, None, fuel, mem)
+    } else if ((hn == "len") || (hn == "length") || (hn == "string-length")) {
+        if (n == 1) {
+            let a = head(args);
+            if stringp(a) {
+                vec![true, a.len(), fuel, mem]
+            } else if ((!(hn == "string-length")) && vecp(a)) {
+                vec![true, a.len(), fuel, mem]
+            } else if ((!(hn == "string-length")) && (a.is_none() || pairp(a))) {
+                let pl = xa_fev_plen_lim(a, 0, fuel);
+                if (pl >= 0) {
+                    vec![true, pl, al_wrap((fuel - al_wrap((pl + 1)))), mem]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if ((hn == "sub") || (hn == "substring")) {
+        if ((n == 3) &&
+            stringp(head(args)) &&
+            al_truthy(&(xa_fev_fixp(nth(1, args)))) &&
+            al_truthy(&(xa_fev_fixp(nth(2, args))))) {
+            let s = head(args);
+            let i = nth(1, args);
+            let j = nth(2, args);
+            if ((i >= 0) && (i <= j) && (j <= s.len())) {
+                let m1 = al_wrap((mem - al_wrap((al_wrap((j - i)) + 32))));
+                if (m1 <= 0) {
+                    None
+                } else {
+                    vec![true, (&s[i..j] /* approximate: byte-string sub, panics off a UTF-8 boundary */), fuel, m1]
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if (hn == "string-find") {
+        if ((n == 3) &&
+            stringp(head(args)) &&
+            stringp(nth(1, args)) &&
+            al_truthy(&(xa_fev_fixp(nth(2, args))))) {
+            let s = head(args);
+            let i = nth(2, args);
+            if ((i >= 0) && (i <= s.len())) {
+                vec![true, string_find(s, nth(1, args), i), fuel, mem]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if (hn == "string-eq-at") {
+        if ((n == 3) &&
+            stringp(head(args)) &&
+            al_truthy(&(xa_fev_fixp(nth(1, args)))) &&
+            stringp(nth(2, args)) &&
+            (nth(1, args) >= 0)) {
+            vec![true, string_eq_at(head(args), nth(1, args), nth(2, args)), fuel, mem]
+        } else {
+            None
+        }
+    } else if ((hn == "char-code-at") || (hn == "byte") || (hn == "at")) {
+        if ((n == 2) && al_truthy(&(xa_fev_fixp(nth(1, args))))) {
+            let a = head(args);
+            let i = nth(1, args);
+            if (stringp(a) && (i >= 0) && (i < a.len())) {
+                vec![true, al_at(a, i), fuel, mem]
+            } else if ((hn == "at") && vecp(a) && (i >= 0) && (i < a.len())) {
+                vec![true, al_vec_ref(a, i), fuel, mem]
+            } else if ((hn == "at") && pairp(a)) {
+                xa_fev_safe_nth(i, a, fuel, mem)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if (hn == "format-sexp") {
+        if (n == 1) {
+            let cap = (if (fuel < 8192) { fuel } else { 8192 });
+            let rem = xa_fev_tree_ok(vec![head(args)], cap);
+            if (rem < 0) {
+                None
+            } else {
+                let fs = format_sexp(head(args));
+                let m1 = al_wrap((mem - al_wrap((fs.len() + 32))));
+                if (m1 <= 0) {
+                    None
+                } else {
+                    vec![true, fs, al_wrap((fuel - al_wrap((cap - rem)))), m1]
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        xa_fev_bi_num(hn, args, fuel, mem)
+    }
+}
+
+/// Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
+/// `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
+pub fn xa_fev_apply_bi(hn: Val, args: Val, fuel: Val, mem: Val) -> Val {
+    let n = xa_fev_plen_lim(args, 0, fuel);
+    if (n < 0) {
+        None
+    } else {
+        let f1 = al_wrap((fuel - al_wrap((n + 1))));
+        if ((f1 <= 0) || (mem <= 0)) {
+            None
+        } else if (hn == "cons") {
+            if ((n == 2) && (mem > 32)) {
+                vec![true, cons(head(args), nth(1, args)), f1, al_wrap((mem - 32))]
+            } else {
+                None
+            }
+        } else if (hn == "car") {
+            if ((n == 1) && pairp(head(args))) {
+                vec![true, head(head(args)), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "cdr") {
+            if ((n == 1) && pairp(head(args))) {
+                vec![true, tail(head(args)), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "caar") {
+            if ((n == 1) && pairp(head(args)) && pairp(head(head(args)))) {
+                vec![true, head(head(head(args))), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "cadr") {
+            if ((n == 1) && pairp(head(args)) && pairp(tail(head(args)))) {
+                vec![true, head(tail(head(args))), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "cdar") {
+            if ((n == 1) && pairp(head(args)) && pairp(head(head(args)))) {
+                vec![true, tail(head(head(args))), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "cddr") {
+            if ((n == 1) && pairp(head(args)) && pairp(tail(head(args)))) {
+                vec![true, tail(tail(head(args))), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "list") {
+            let m1 = al_wrap((mem - al_wrap((n * 32))));
+            if (m1 <= 0) {
+                None
+            } else {
+                vec![true, args, f1, m1]
+            }
+        } else if (hn == "append") {
+            xa_fev_safe_append_loop(args, None, f1, mem)
+        } else if (hn == "reverse") {
+            if (n == 1) {
+                let pl = xa_fev_plen_lim(head(args), 0, f1);
+                if (pl < 0) {
+                    None
+                } else {
+                    let m1 = al_wrap((mem - al_wrap((pl * 32))));
+                    if (m1 <= 0) {
+                        None
+                    } else {
+                        vec![true, reverse(head(args)), al_wrap((f1 - al_wrap((pl + 1)))), m1]
+                    }
+                }
+            } else {
+                None
+            }
+        } else if (hn == "nth") {
+            if ((n == 2) && al_truthy(&(xa_fev_fixp(head(args))))) {
+                xa_fev_safe_nth(head(args), nth(1, args), f1, mem)
+            } else {
+                None
+            }
+        } else if ((hn == "null") || (hn == "not")) {
+            if (n == 1) {
+                vec![true, head(args).is_none(), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "pairp") {
+            if (n == 1) {
+                vec![true, pairp(head(args)), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "symbolp") {
+            if (n == 1) {
+                vec![true, symbolp(head(args)), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "stringp") {
+            if (n == 1) {
+                vec![true, stringp(head(args)), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "numberp") {
+            if (n == 1) {
+                vec![true, numberp(head(args)), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "f64p") {
+            if (n == 1) {
+                vec![true, f64p(head(args)), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "vecp") {
+            if (n == 1) {
+                vec![true, vecp(head(args)), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "eq") {
+            if (n == 2) {
+                vec![true, al_eq(head(args), nth(1, args)), f1, mem]
+            } else {
+                None
+            }
+        } else if (hn == "equal") {
+            if (n == 2) {
+                let r = xa_fev_safe_equal(vec![cons(head(args), nth(1, args))], f1);
+                if r.is_none() {
+                    None
+                } else {
+                    vec![true, nth(1, r), nth(2, r), mem]
+                }
+            } else {
+                None
+            }
+        } else if (hn == "member") {
+            if (n == 2) {
+                let r = xa_fev_safe_member(head(args), nth(1, args), f1);
+                if r.is_none() {
+                    None
+                } else {
+                    vec![true, nth(1, r), nth(2, r), mem]
+                }
+            } else {
+                None
+            }
+        } else if (hn == "assoc") {
+            if (n == 2) {
+                xa_fev_safe_assoc(head(args), nth(1, args), f1, mem)
+            } else {
+                None
+            }
+        } else if (hn == "__xam_mg") {
+            if ((n == 2) &&
+                numberp(head(args)) &&
+                (!f64p(head(args))) &&
+                stringp(nth(1, args)) &&
+                ((nth(1, args)).len() <= 1024)) {
+                let res = string_to_symbol(concat("__mg_", concat(head(args).to_string(), concat("_", nth(1, args)))));
+                let m1 = al_wrap((mem - 64));
+                if (m1 <= 0) {
+                    None
+                } else {
+                    vec![true, res, f1, m1]
+                }
+            } else {
+                None
+            }
+        } else if (hn == "__xam_spl") {
+            if (n == 1) {
+                let pl = xa_fev_plen_lim(head(args), 0, f1);
+                if (pl >= 0) {
+                    vec![true, head(args), al_wrap((f1 - al_wrap((pl + 1)))), mem]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if (hn == "xa-std-proper-list-p") {
+            if (n == 1) {
+                let pl = xa_fev_plen_lim(head(args), 0, f1);
+                if (pl >= 0) {
+                    vec![true, true, al_wrap((f1 - al_wrap((pl + 1)))), mem]
+                } else if (pl == -1) {
+                    vec![true, None, f1, mem]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if (hn == "__xam_len") {
+            if ((n == 2) && al_truthy(&(xa_fev_fixp(nth(1, args))))) {
+                let pl = xa_fev_plen_lim(head(args), 0, f1);
+                if (pl >= 0) {
+                    vec![true, al_wrap((nth(1, args) + pl)), al_wrap((f1 - al_wrap((pl + 1)))), mem]
+                } else if (pl == -1) {
+                    vec![true, -1, f1, mem]
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if (hn == "__xam_drop") {
+            if ((n == 2) && al_truthy(&(xa_fev_fixp(head(args)))) && (head(args) >= 0) && (head(args) < f1)) {
+                vec![true, xa_fev_drop(head(args), nth(1, args)), al_wrap((f1 - head(args))), mem]
+            } else {
+                None
+            }
+        } else if (hn == "error") {
+            None
+        } else {
+            xa_fev_bi_str(hn, args, n, f1, mem)
+        }
+    }
+}
+
+/// Insert a list of gensym name strings into map `am`.
+pub fn xa_umac_fw_ids_put(ids: Val, am: Val) -> Val {
+    if ids.is_none() {
+        am
+    } else {
+        xa_umac_fw_ids_put(tail(ids), map_put(am, head(ids), true))
+    }
+}
+
+/// Add `__mg_<id>_*` symbol `x` to `am` when valid (generic `>=` handles bignum ids safely).
+// local
+fn xa_umac_fw_mg_add(x: Val, am: Val) -> Val {
+    if symbolp(x) {
+        let s = string_downcase(x.to_string());
+        if ((s.len() >= 7) &&
+            al_truthy(&(string_eq_at(s, 0, "__mg_"))) &&
+            (xa_umac_parse_mg_id_loop(s, 5, s.len(), 0) >= 0)) {
+            map_put(am, s, true)
+        } else {
+            am
+        }
+    } else {
+        am
+    }
+}
+
+/// Collect all `__mg_<id>_*` symbols across AST worklist into map `am`.
+pub fn xa_umac_fw_mgc(x: Val, rem: Val, am: Val) -> Val {
+    if pairp(x) {
+        let a = head(x);
+        if (pairp(a) || vecp(a)) {
+            xa_umac_fw_mgc(a, cons(tail(x), rem), am)
+        } else {
+            xa_umac_fw_mgc(tail(x), rem, xa_umac_fw_mg_add(a, am))
+        }
+    } else if vecp(x) {
+        let r2 = xa_umac_push_vec(x, 0, x.len(), rem);
+        if r2.is_none() {
+            am
+        } else {
+            xa_umac_fw_mgc(head(r2), tail(r2), am)
+        }
+    } else if rem.is_none() {
+        xa_umac_fw_mg_add(x, am)
+    } else {
+        xa_umac_fw_mgc(head(rem), tail(rem), xa_umac_fw_mg_add(x, am))
+    }
+}
+
+/// Budget-charged check whether `s` is derived from a gensym prefix in `am` (`__mg_<id>_<pfx><non-alnum>...`);
+/// returns `(cons matched-bool rem-bud)` or `nil` when `bud` is exhausted (sealing O(N^2) long-symbol CPU DoS).
+// local
+fn xa_umac_fw_derived_bud(s: Val, am: Val, i: Val, n: Val, bud: Val) -> Val {
+    if (bud <= 0) {
+        None
+    } else if (i >= n) {
+        cons(None, bud)
+    } else if al_truthy(&({
+        let c = al_at(s, i);
+        (!(((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 122)) || ((c >= 65) && (c <= 90))))
+    })) {
+        let b1 = al_wrap((bud - al_wrap((i + 1))));
+        if (b1 <= 0) {
+            None
+        } else if am.contains_key((&s[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */)) {
+            cons(true, b1)
+        } else {
+            xa_umac_fw_derived_bud(s, am, al_wrap((i + 1)), n, b1)
+        }
+    } else {
+        xa_umac_fw_derived_bud(s, am, al_wrap((i + 1)), n, al_wrap((bud - 1)))
+    }
+}
+
+/// True when `sh` is one of the allowed `__xa_b_<builtin>` alias heads in macro output.
+// local
+fn xa_umac_fw_ok_bi_p(sh: Val) -> Val {
+    if (sh.len() > 7) {
+        if al_truthy(&(string_eq_at(sh, 0, "__xa_b_"))) {
+            {
+                let bn = (&sh[7..sh.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                (
+                    (string_find(bn, "|", 0) < 0) &&
+                    (string_find(
+                        "|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-wall-seconds|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|shm-ring-attach|shm-ring-call|shm-ring-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|",
+                        concat("|", concat(bn, "|")),
+                        0
+                    ) >= 0)
+                )
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Check whether lowercase symbol `target` appears anywhere in bounded AST worklist `stk`.
+// local
+fn xa_umac_fw_sym_in_p(stk: Val, target: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if symbolp(x) {
+            if (string_downcase(x.to_string()) == target) {
+                true
+            } else {
+                xa_umac_fw_sym_in_p(rem, target)
+            }
+        } else if pairp(x) {
+            xa_umac_fw_sym_in_p(cons(head(x), cons(tail(x), rem)), target)
+        } else if vecp(x) {
+            xa_umac_fw_sym_in_p(xa_umac_push_vec(x, 0, x.len(), rem), target)
+        } else {
+            xa_umac_fw_sym_in_p(rem, target)
+        }
+    }
+}
+
+/// Bounded check that macro input `args` stays within `rem-nodes` (16,384) and nesting `max-d` (256), matching
+/// sandbox pre-checks so oversized inputs fall back immediately to the real OS sandbox.
+pub fn xa_umac_fw_arg_ok_p(stk: Val, rem_n: Val, max_d: Val) -> Val {
+    if (rem_n <= 0) {
+        None
+    } else if stk.is_none() {
+        true
+    } else {
+        let it = head(stk);
+        let x = head(it);
+        let d = tail(it);
+        let rem = tail(stk);
+        if (d > max_d) {
+            None
+        } else if pairp(x) {
+            xa_umac_fw_arg_ok_p(cons(cons(head(x), al_wrap((d + 1))), cons(cons(tail(x), d), rem)), al_wrap((rem_n - 1)), max_d)
+        } else if vecp(x) {
+            None
+        } else if (symbolp(x) && (x.to_string().len() > 4096)) {
+            None
+        } else if (stringp(x) && (x.len() > 4096)) {
+            None
+        } else {
+            xa_umac_fw_arg_ok_p(rem, al_wrap((rem_n - 1)), max_d)
+        }
+    }
+}
+
+/// Compiled host mirror of `__xam_chk_out_l`: validates hygiene, privacy, gensyms (bignum-safe and budget-charged),
+/// serializability, tree node budget `bud`, and nesting depth `<= 256`; returns `(cons gm rem-bud)` or `nil` on fallback.
+pub fn xa_umac_fchk_out_l(stk: Val, args: Val, mid: Val, am: Val, hn: Val, ctx: Val, gm: Val, bud: Val) -> Val {
+    if (bud <= 0) {
+        None
+    } else if stk.is_none() {
+        cons(gm, bud)
+    } else {
+        let it = head(stk);
+        let x = head(it);
+        let d = tail(it);
+        let rem = tail(stk);
+        let b1 = al_wrap((bud - 1));
+        if (d > 256) {
+            None
+        } else if symbolp(x) {
+            let s = string_downcase(x.to_string());
+            let sn = s.len();
+            if (sn > 4096) {
+                None
+            } else if ((sn >= 5) &&
+                (al_truthy(&(string_eq_at(s, 0, "__xa_"))) ||
+                    ((sn >= 6) && al_truthy(&(string_eq_at(s, 0, "__xam_")))))) {
+                None
+            } else if al_truthy(&({
+                let pm = (al_at(ctx, 2)).get(s);
+                (
+                    (!pm.is_none()) &&
+                    ((!(pm == (al_at(ctx, 3)).get(hn))) && (xa_umac_fw_sym_in_p(vec![args], s)).is_none())
+                )
+            })) {
+                None
+            } else if ((sn >= 7) && al_truthy(&(string_eq_at(s, 0, "__mg_")))) {
+                let id = xa_umac_parse_mg_id_loop(s, 5, sn, 0);
+                if (id < 0) {
+                    xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, gm, b1)
+                } else if (id == mid) {
+                    xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, map_put(gm, s, mid), b1)
+                } else {
+                    let am2 = if numberp(am) {
+                        xa_umac_fw_ids_put((al_at(ctx, 4)).get(hn), xa_umac_fw_mgc(args, None, HashMap::new()))
+                    } else {
+                        am
+                    };
+                    if am2.contains_key(s) {
+                        xa_umac_fchk_out_l(rem, args, mid, am2, hn, ctx, gm, b1)
+                    } else {
+                        let dr = xa_umac_fw_derived_bud(s, am2, 7, sn, al_wrap((b1 - sn)));
+                        if ((!dr.is_none()) &&
+                            al_truthy(&(head(dr))) &&
+                            al_truthy(&({
+                                let ow = gm.get(s);
+                                (ow.is_none() || (ow == mid))
+                            }))) {
+                            xa_umac_fchk_out_l(rem, args, mid, am2, hn, ctx, map_put(gm, s, mid), tail(dr))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            } else {
+                xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, gm, b1)
+            }
+        } else if pairp(x) {
+            if (symbolp(head(x)) &&
+                al_truthy(&({
+                    let sh = string_downcase(head(x).to_string());
+                    (if (sh == "__xa_vec_lit") { true } else { xa_umac_fw_ok_bi_p(sh) })
+                }))) {
+                xa_umac_fchk_out_l(cons(cons(tail(x), al_wrap((d + 1))), rem), args, mid, am, hn, ctx, gm, b1)
+            } else {
+                xa_umac_fchk_out_l(cons(cons(head(x), al_wrap((d + 1))), cons(cons(tail(x), d), rem)), args, mid, am, hn, ctx, gm, b1)
+            }
+        } else if vecp(x) {
+            None
+        } else if (x.is_none() || numberp(x) || f64p(x) || stringp(x)) {
+            xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, gm, b1)
+        } else {
+            None
         }
     }
 }
