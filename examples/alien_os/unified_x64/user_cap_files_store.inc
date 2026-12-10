@@ -466,8 +466,10 @@ static int blob_index(const u8 cid[32], u64 off, u32 len) {
     return 1;
 }
 
-/* Reads a whole-object leaf chunk by CID from its indexed log location and re-verifies the CID before delivery. */
+/* Reads a whole-object leaf chunk by CID from its indexed log location (or V2.1 encrypted AOSKBLK1 block) and
+ * re-verifies the CID before delivery. */
 static int blob_read(const u8 cid[32], u64 want_len, u8 *out, u32 cap) {
+    if (g_v21_mode) return v21_blob_read(cid, want_len, out, cap);
     u8 got[32];
     if (want_len == 0) {
         aosb1_leaf_cid(out, 0, got);

@@ -2394,14 +2394,17 @@ xa_be_a64_lower_term_g2(St, Opstr, Args, DataMap, LocMap, Vmap, Fr) ->
                 _Th18 = xa_be_a64_emit(['ldp-post', 2, 3, 31, 2], _Th17),
                 _Th19 = xa_be_a64_emit(['ldp-post', 0, 1, 31, 2], _Th18),
                 _Th20 = xa_be_a64_emit([lbl, Lnoa], _Th19),
-                _Th21 = xa_be_a64_emit(['ldp-off', 17, 29, 9, 0], _Th20),
-                _Th22 = xa_be_a64_emit(['str-x', 17, 28, 208], _Th21),
-                _Th23 = xa_be_a64_emit_imm64(16, M, _Th22),
-                _Th24 = xa_be_a64_emit(['str-x', 16, 28, 216], _Th23),
-                _Th25 = xa_be_a64_emit(['str-x', 29, 28, 224], _Th24),
-                _Th26 = xa_be_a64_emit(['ldp-off', 16, 17, 9, 2], _Th25),
-                _Th27 = xa_be_a64_emit(['mov-rr', 31, 16], _Th26),
-                xa_be_a64_emit([br, 17], _Th27)
+                _Th21 = xa_be_a64_emit_imm64(16, M, _Th20),
+                _Th22 = xa_be_a64_emit(['str-x', 16, 28, 216], _Th21),
+                _Th23 = xa_be_a64_emit(['ldr-x', 16, 9, 8], _Th22),
+                _Th24 = xa_be_a64_emit(['str-x', 16, 28, 224], _Th23),
+                _Th25 = xa_be_a64_emit(['ldr-x', 16, 9, 0], _Th24),
+                _Th26 = xa_be_a64_emit(['str-x', 16, 28, 208], _Th25),
+                _Th27 = xa_be_a64_emit(['ldr-x', 29, 9, 8], _Th26),
+                _Th28 = xa_be_a64_emit(['ldr-x', 16, 9, 16], _Th27),
+                _Th29 = xa_be_a64_emit(['mov-rr', 31, 16], _Th28),
+                _Th30 = xa_be_a64_emit(['ldr-x', 16, 9, 24], _Th29),
+                xa_be_a64_emit([br, 16], _Th30)
             end
         end;
         false -> case (Opstr =:= "trap") of

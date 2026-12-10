@@ -8,6 +8,10 @@
   (import str :as s)
   (import os :as os)
 
+  ;; Pad string `x` on the right with spaces to width `w`.
+  (def- pad-sp ((x str) (w i64)) -> str
+    (if (fx>= (len x) w) x (pad-sp (cat x " ") w)))
+
   ;; True when a result failed with registry code `code`.
   (def- denied-p ((r os/OsRes) (code str)) -> bool
     (and (not (os/osres-ok r)) (equal (os/os-err-code (os/osres-err r)) code)))
@@ -66,7 +70,7 @@
   (def- fmt-rows ((rows (list any)) (acc (list str))) -> str
     (if (null rows) (string-join (reverse acc) "\n")
       (let ((d (car rows)))
-        (fmt-rows (cdr rows) (cons (cat "  " (s/pad-right (str (get d "name")) 8 " ") " " (str (get d "state"))
+        (fmt-rows (cdr rows) (cons (cat "  " (pad-sp (str (get d "name")) 8) " " (str (get d "state"))
                                         " gen=" (str (get d "gen")) " restarts=" (str (get d "restarts"))) acc)))))
 
   ;; Convert a vector of rows to a list.

@@ -2065,15 +2065,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       const auto a = al_nth(int64_t{2}, ins1);
       const auto b = al_nth(int64_t{3}, ins1);
       const auto cc = al_nth(int64_t{4}, ins1);
-      if (al_equal(a, d) &&
-        (!(al_equal(b, d))) &&
-        (b < int64_t{31}) &&
-        ((!(al_eq(cop, al_sym("csneg")))) || al_equal(b, s))) {
+      if (al_equal(a, d) && (!(al_equal(b, d))) && (b < int64_t{31})) {
         return al_list(cop, dst, b, s, xa_be_a64_invert_cc(cc));
-      } else if (al_equal(b, d) &&
-        (!(al_equal(a, d))) &&
-        (a < int64_t{31}) &&
-        ((!(al_eq(cop, al_sym("csneg")))) || al_equal(a, s))) {
+      } else if (al_equal(b, d) && (!(al_equal(a, d))) && (a < int64_t{31})) {
         return al_list(cop, dst, a, s, cc);
       } else {
         return nullptr;

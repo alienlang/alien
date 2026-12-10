@@ -3085,7 +3085,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return al_put(m, al_head(pr), tn(pr));
         } else if (al_is_pair(fr) &&
           al_eq(al_head(fr), al_sym("sel")) &&
-          al_truthy(xav_a64_csp_sel_match_p(x, al_tail(fr)))) {
+          al_truthy(xav_a64_csp_sel_match_p(x, al_tail(fr), gcs))) {
           return al_put(m, al_head(pr), tn(pr));
         } else {
           return m;
@@ -3707,6 +3707,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_at_c<6>(cx)
       )
     );
+  } else if (al_equal(xar_case_k, al_sym("csneg"))) {
+    const auto a = xav_a64_csp_gtok(st, xav_i2(ins), false);
+    const auto b = xav_a64_csp_gtok(st, xav_i3(ins), false);
+    if ((!xav_a64_csp_frame_tok_p(b)) &&
+      (!al_truthy(xav_a64_csp_tc_tok_p(b))) &&
+      (!(al_truthy(xav_a64_csp_ptr_src_p(b, al_at_c<2>(cx), al_at_c<6>(cx))))) &&
+      al_truthy(xav_a64_csp_tag0_p(b, al_at_c<6>(cx)))) {
+      return xav_a64_csp_gset(st, d, xav_a64_csp_csel_tok(a, al_sym("tag0"), al_at_c<6>(cx)));
+    } else {
+      return xav_a64_csp_step_mem(st, ins, j, cx);
+    }
   } else if (al_equal(xar_case_k, al_sym("orr-r-lsl")) || al_equal(xar_case_k, al_sym("add-r-lsl")) || al_equal(xar_case_k, al_sym("sub-r-lsl")) || al_equal(xar_case_k, al_sym("eor-r-lsl")) || al_equal(xar_case_k, al_sym("and-r-lsl"))) {
     const auto a = xav_a64_csp_gtok(st, xav_i2(ins), false);
     const auto b = xav_a64_csp_gtok(st, xav_i3(ins), false);
@@ -4714,32 +4725,48 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return st;
   } else {
     const auto bid = al_if((j > s), [&]() { return al_map_get_or(bstart, j, int64_t{-1}); }, [&]() { return int64_t{-1}; });
-    const auto st1 = [&]() -> AlVal {
-      if (bid >= int64_t{0}) {
-        return xav_a64_csp_rename_chain(
-          st,
-          xav_a64_csp_edge_ren(
-            ax,
-            al_at(al_at_c<2>(ax), al_fx_sub(j, int64_t{1})),
-            bid,
-            al_at(al_at_c<2>(ax), j)
-          ),
-          al_at_c<8>(ax)
-        );
-      } else {
-        return st;
-      }
-    }();
-    return xav_a64_csp_run_blk(
-      v,
-      al_fx_add(j, int64_t{1}),
-      e,
-      xav_a64_csp_step(st1, al_at(v, j), j, cx),
-      cx,
-      ax,
-      bstart,
-      s
-    );
+    const auto ins = al_at(v, j);
+    if ((bid >= int64_t{0}) && al_eq(al_head(ins), al_sym("csneg"))) {
+      const auto st1 = xav_a64_csp_step(st, ins, j, cx);
+      const auto st2 = xav_a64_csp_rename_chain(
+        st1,
+        xav_a64_csp_edge_ren(
+          ax,
+          al_at(al_at_c<2>(ax), al_fx_sub(j, int64_t{1})),
+          bid,
+          al_at(al_at_c<2>(ax), j)
+        ),
+        al_at_c<8>(ax)
+      );
+      return xav_a64_csp_run_blk(v, al_fx_add(j, int64_t{1}), e, st2, cx, ax, bstart, s);
+    } else {
+      const auto st1 = [&]() -> AlVal {
+        if (bid >= int64_t{0}) {
+          return xav_a64_csp_rename_chain(
+            st,
+            xav_a64_csp_edge_ren(
+              ax,
+              al_at(al_at_c<2>(ax), al_fx_sub(j, int64_t{1})),
+              bid,
+              al_at(al_at_c<2>(ax), j)
+            ),
+            al_at_c<8>(ax)
+          );
+        } else {
+          return st;
+        }
+      }();
+      return xav_a64_csp_run_blk(
+        v,
+        al_fx_add(j, int64_t{1}),
+        e,
+        xav_a64_csp_step(st1, ins, j, cx),
+        cx,
+        ax,
+        bstart,
+        s
+      );
+    }
   }
 }
 

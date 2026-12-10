@@ -494,7 +494,11 @@ static void handle_request(i64 msg, u64 rdx, u64 pva, u64 sgen, u64 rtok) {
     r.op_id = ((const struct cap_ipc_env *)g_req)->arg3;
     if (!env_ok(g_req, r.op, r.plen, r.src, sgen)) return reply_err(&r, CAP_ERR_ARG, OUTCOME_CLEAN_NONE);
     /* Redundant guest guard: the kernel store fence already refuses admission and success delivery. */
-    if (g_store_halted) return reply_err(&r, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE);
+    if (g_store_halted) {
+        reply_err(&r, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE);
+        if (g_v21_mode) (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
+        return;
+    }
     if (is_mutator(r.op)) {
         struct afs_ticket_prov *tp = (struct afs_ticket_prov *)(uintptr_t)(U_HEAP + 1024);
         if (sys3(SYS_CAP32_OP, CAP32_OP_TICKET_PROV, rtok, U_HEAP + 1024) != 0 || tp->caller_id != r.src ||

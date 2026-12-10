@@ -59,9 +59,9 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#4-games-aliengames"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-games-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-games-icon.svg"><img src="docs/assets/alien-games-icon.svg" alt="4. Games (AlienGames)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a>)<br>
+      <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="docs/assets/alien-games-showcase.gif">Live GIF</a>)<br>
       • A pure, deterministic Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
-      • <strong>1.12x</strong> JS &amp; <strong>1.31x</strong> Go Wasm on 6.5k entities, <strong>21.2x</strong> smaller Wasm than Go, <strong>1.68 ms</strong> live edits, <strong>21</strong> public Lean proofs.
+      • <strong>1.62x</strong> Go Wasm on 6.5k entities, <strong>21.1x</strong> smaller Wasm than Go, <strong>3.36 ms</strong> live edits, <strong>30</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -101,7 +101,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a>)<br>
       • An early-stage capability microkernel aiming to be the fastest, most secure OS.<br>
-      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.15x</strong> C11 NVMe HAL leaf, <strong>2,527</strong> public Lean proofs.
+      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.15x</strong> C11 NVMe HAL leaf, <strong>2,531</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -522,15 +522,19 @@ fun view(s: State): Any? {
 **AlienGames (`lib/game/`, 20 modules; `ext/game/`)** is a pure, deterministic 2D game SDK for WebAssembly, iOS, and Android with zero external toolchains, WebGL2 instancing, synthesized audio, and sub-frame live code mutation.
 
 - **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
-  - **10.39 ms** (`34.62 us/tick`) across `6,512` entities x 300 ticks in Node V8 (**1.12x** faster than JS `Float64Array`, **1.31x** faster than Go Wasm; Bun JSC `0.95x` JS)
-  - **27.5 KiB** gz9 benchmark kernel (**21.17x** smaller than Go Wasm `583.2 KiB`) and **80.4-102.0 KiB** gz9 across 4 live arcade titles
-  - **87.16 us/tick** on 200-circle pairwise collision (`191x` under 60 Hz budget; JS and Go lead due to per-write Wasm vector checks)
+  - **15.17 ms** (`50.57 us/tick`) across `6,512` entities x 300 ticks in Node V8 (**1.62x** faster than Go Wasm `24.56 ms`; JS `Float64Array` edges Node at `0.96x` and Bun at `0.94x`)
+  - **27.7 KiB** gz9 benchmark kernel (**21.08x** smaller than Go Wasm `583.2 KiB`) and **71.2-97.5 KiB** gz9 across 5 live arcade titles (*Saucer Breaker*, *Nebula Drop*, *Swarm of Gliese*, *Kepler Dash*, *Titan Defense*)
+  - **184.85 us/tick** on 200-circle pairwise collision (`90x` under 60 Hz budget; JS and Go lead due to per-write Wasm vector checks)
 - **In-browser live coding, native mobile hosts & verification:**
-  - **1.68 ms** p50 live `.aln` -> audited Wasm 1.0 mid-gameplay hot-reload (`0.16 ms` compile, `100%` within `16.67 ms`) via a **53.3 KiB** gz9 zero-import in-browser compiler
-  - Zero-dependency WebGL2 instanced renderer (`2.9 KiB` gz9), lazy `audio_rt` 64-voice synth (`4.2 KiB` gz9), signed remote `AGMP1` mutation, and native iOS (`UIKit`/Metal) & Android (`JNI`) hosts
-  - **21** public (**28** total) `0 sorry` Lean 4 proofs over extracted fixed-timestep, framing, fuel-metering, and snapshot-commit kernels ([proofs](bench/verify/game/GameProofs.lean))
+  - **3.36 ms** p50 live `.aln` -> audited Wasm 1.0 mid-gameplay hot-reload (`0.36 ms` compile, `100%` within `16.67 ms`) via a **43.6 KiB** gz9 zero-import in-browser compiler with shareable `?agmp=` live-mod links
+  - Zero-dependency WebGL2 instanced renderer (`2.9 KiB` gz9), lazy `audio_rt` 64-voice synth (`4.2 KiB` gz9), signed remote `AGMP1` AI Dungeon Master streaming, and native iOS (`UIKit`/Metal) & Android (`JNI`) hosts
+  - **30** public (**37** total) `0 sorry` Lean 4 proofs over extracted fixed-timestep, framing, fuel-metering, and snapshot-commit kernels ([proofs](bench/verify/game/GameProofs.lean))
 
-**Start here:** **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md)** · **[Play 4 Live Games](https://alienlang.github.io/alien/games/)** · **[Live Remote Mutator](https://alienlang.github.io/alien/games/live-remote/)** · **[Game Examples](examples/games/)**
+![AlienGames: Live 60 Hz Zero-Import Wasm32 Arcade Showcase](docs/assets/alien-games-showcase.gif)
+
+*Live 60 Hz Wasm32 capture (`640x400`, rendered by [`render_showcase_gif.aln`](examples/games/render_showcase_gif.aln)) running Saucer Breaker, Swarm of Gliese, and Titan Defense side by side with zero Wasm imports.*
+
+**Start here:** **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md)** · **[Play 5 Live Games](https://alienlang.github.io/alien/games/)** · **[Live Remote Mutator](https://alienlang.github.io/alien/games/live-remote/)** · **[Game Examples](examples/games/)**
 
 **Alien** (pure fixed-timestep accumulator from [`lib/game/core_step.aln`](lib/game/core_step.aln), extracted into Lean 4):
 
@@ -582,7 +586,7 @@ export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
 }
 ```
 
-**Deep links:** [User Guide](docs/ALIEN-GAMES-GUIDE.md) · [Architecture & Design](docs/ALIEN-GAMES-DESIGN.md) · [Live 4-Game Showcase](https://alienlang.github.io/alien/games/) · [Benchmarks (`G1`-`G4`)](bench/games/results.json) · [Lean 4 Proofs](bench/verify/game/GameProofs.lean)
+**Deep links:** [User Guide](docs/ALIEN-GAMES-GUIDE.md) · [Architecture & Design](docs/ALIEN-GAMES-DESIGN.md) · [Live 5-Game Showcase](https://alienlang.github.io/alien/games/) · [Benchmarks (`G1`-`G4`)](bench/games/results.json) · [Lean 4 Proofs](bench/verify/game/GameProofs.lean)
 
 ---
 
@@ -951,10 +955,10 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
 - **Zero ambient authority & portable Wasm32 kernel:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
-  - Runs identically across the reference kernel, scoped POSIX adapter, and a **384 KiB** (**149 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
+  - Runs identically across the reference kernel, scoped POSIX adapter, and a **391 KiB** (**152 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
   - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/), `examples/alien_os/desktop/`, `examples/alien_os/desktop_hw/`):** zero-import **287.4 KiB** gzip Wasm32 desktop kernel hosting live compiled TC1 app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser` with commit-only `SUB`, `Inspector`), TCB Launcher/Consent/SAK overlays, and a live `1280x800` bare-metal `/dev/kvm` target with Ring-3 CR3 isolation, LAPIC preemption, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement
 - **Formally verified & hardened:**
-  - **2,527 public (2,897 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
+  - **2,531 public (2,901 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
   - **2,017** public decision-kernel, wrapper, protocol state-machine, and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop (**322** public / **381** total), AlienNet, and the Whole-OS layer
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
@@ -1124,7 +1128,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`), freestanding C11, direct AArch64 NEON, Wasm32 SIMD128, and WebRTC-parity voice stack.
-- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `53.3 KiB` gz9 live compiler (`1.68 ms` p50 hot-reload), `21.2x` smaller Wasm than Go, and [Live Showcase](https://alienlang.github.io/alien/games/).
+- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `43.6 KiB` gz9 live compiler (`3.36 ms` p50 hot-reload), `21.1x` smaller Wasm than Go, `30` public Lean proofs, and [Live 5-Game Showcase](https://alienlang.github.io/alien/games/).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 77 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), CSS 2D Grid/scroll/transforms/filters, Async JS-DOM + `CAP_CANVAS` 2D, OPFS persistence, ADMC v2 3-table Merkle sync, Pike VM RegExp, `507 KiB` cold Wasm32, and 683 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.

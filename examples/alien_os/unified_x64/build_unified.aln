@@ -635,20 +635,14 @@
   (if (null names) t
     (let* ((name (car names))
            (files (equal name "files"))
-           (obj (cat work "/u_cap_" name ".o"))
-           (v21-obj (cat work "/u_cap_files_v21.o")))
+           (obj (cat work "/u_cap_" name ".o")))
       (and (run-ok (append (list cc) (base-flags)
                            (if files (list "-I" work) nil)
                            (list "-c" (src (cat "user_cap_" name ".c")) "-o" obj))
                    120)
-           (if files
-             (run-ok (append (list cc) (base-flags)
-                             (list "-c" (src "user_cap_files_v21.c") "-o" v21-obj))
-                     120)
-             t)
            (run-ok (append (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000" "-T" (src "user.ld")
                                  "-o" (cat work "/cap_" name ".elf") (cat work "/user_start.o") obj)
-                           (if files (list v21-obj (cat work "/capstone-fs-leaves.o")) nil))
+                           (if files (list (cat work "/capstone-fs-leaves.o")) nil))
                    120)
            (build-cap-users work cc ld (cdr names))))))
 

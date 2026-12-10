@@ -134,6 +134,17 @@
 ;; owner's hot range and from nowhere outside the two ranges, and it ends in `b` back into the owner's hot range (or a
 ;; direct AIR successor block of its owner when jump-threading folded a trivial jump), or in a noreturn trap (`brk #0`),
 ;; or (`falls-p`) falls through into a duplicate of code after its owner.
+;; True when v[j, e) contains only straight-line non-branching non-label ops (and calls only to noreturn traps).
+(def- xav-a64-csp-pure-trap-p ((v vec) (j i64) (e i64)) -> bool
+  (cond
+    ((fx>= j e) t)
+    (t
+     (let ((ins (at v j)))
+       (cond
+         ((or (eq (car ins) 'lbl) (eq (car ins) 'ret) (eq (car ins) 'br) (eq (car ins) 'blr) (xav-a64-csp-br-p ins)) nil)
+         ((and (eq (car ins) 'bl) (not (xav-a64-trap-lbl-p (xav-i1 ins)))) nil)
+         (t (xav-a64-csp-pure-trap-p v (fx+ j 1) e)))))))
+
 (def- xav-a64-csp-cold-shape-err ((af vec) (v vec) (s i64) (e i64) (hs i64) (he i64) (lm map) (falls-p bool) (ok i64) (hm map)) -> (? str)
   (let* ((l0 (at v s))
          (lbl (if (eq (car l0) 'lbl) (xav-i1 l0) nil))
@@ -145,8 +156,9 @@
       ((null lbl) (cat "@" (str s) ": cold range does not begin with a label"))
       ((not (xav-list-fold (lambda ((acc bool) j) -> bool (or acc (and (fx>= j hs) (fx< j he)))) nil refs))
        (cat "@" (str s) ": cold range is not entered from its owner's hot range"))
-      ((not (xav-list-fold (lambda ((ok2 bool) j) -> bool (and ok2 (or (and (fx>= j hs) (fx< j he)) (and (fx>= j s) (fx< j e)))))
-              t refs))
+      ((and (not (and (eq (car last) 'brk) (fx<= (fx- e s) 7) (xav-a64-csp-pure-trap-p v (fx+ s 1) (fx- e 1))))
+            (not (xav-list-fold (lambda ((ok2 bool) j) -> bool (and ok2 (or (and (fx>= j hs) (fx< j he)) (and (fx>= j s) (fx< j e)))))
+                   t refs)))
        (cat "@" (str s) ": cold range is entered from outside its owner"))
       ((eq (car last) 'brk) nil)
       ((and (member (car last) '(b b-far)) (fx>= ti hs) (fx< ti he)) nil)
@@ -1077,18 +1089,21 @@
 
 ;; True when `x` is a `(csel op1 op2)` whose two operands each match an edge argument spec in `specs`
 ;; (`(v . nm)` by token name or `(k . kw)` by exact constant).
-(def- xav-a64-csp-sel-match-p (x (specs list)) -> bool
+(def- xav-a64-csp-sel-match-p (x (specs list) (gcs map)) -> bool
   (and (pairp x) (eq (car x) 'csel)
-       (xav-a64-csp-sel-op-ok-p (nth 1 x) specs)
-       (xav-a64-csp-sel-op-ok-p (nth 2 x) specs)))
+       (xav-a64-csp-sel-op-ok-p (nth 1 x) specs gcs)
+       (xav-a64-csp-sel-op-ok-p (nth 2 x) specs gcs)))
 
-;; True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs`.
-(def- xav-a64-csp-sel-op-ok-p (op (specs list)) -> bool
+;; True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs` (`tag0` matches only `tag0` specs).
+(def- xav-a64-csp-sel-op-ok-p (op (specs list) (gcs map)) -> bool
   (cond
     ((null specs) nil)
-    ((and (eq (car (car specs)) 'v) (xav-a64-csp-tok-has-p op (cdr (car specs)))) t)
+    ((and (eq (car (car specs)) 'v)
+          (or (xav-a64-csp-tok-has-p op (cdr (car specs)))
+              (and (eq op 'tag0) (eq (get-or gcs (cdr (car specs)) nil) 'tag0))))
+     t)
     ((and (eq (car (car specs)) 'k) (equal op (car specs))) t)
-    (t (xav-a64-csp-sel-op-ok-p op (cdr specs)))))
+    (t (xav-a64-csp-sel-op-ok-p op (cdr specs) gcs))))
 
 ;; True when token `x` is a derived-pointer token (`dp` or `(dp . N)`).
 (def- xav-a64-csp-dp-tok-p (x) -> bool
@@ -1280,7 +1295,7 @@
 (def- xav-a64-csp-def-wrong-sel-op-p (op (specs list) (gcs map)) -> bool
   (and (or (and (pairp op) (eq (car op) 'k))
            (and (pairp (xav-a64-csp-tnames op)) (xav-a64-csp-gc-safe-p op gcs) (not (xav-a64-csp-tag0-p op gcs))))
-       (not (xav-a64-csp-sel-op-ok-p op specs))))
+       (not (xav-a64-csp-sel-op-ok-p op specs gcs))))
 
 ;; True when some pure-variable `(sl (sel . specs) . _)` entry in `ch` proves `tok` = `(csel op1 op2)` has a definite
 ;; wrong operand (constant or non-`tag0` `val` not in `specs`).
@@ -1300,7 +1315,7 @@
           (pairp (cdr (cdr (car pairs)))) (eq (get-or gcs (cdr (cdr (cdr (car pairs)))) nil) t)
           (let ((specs (cdr (car (cdr (car pairs))))))
             (and (not (xav-a64-csp-specs-has-k-p specs))
-                 (not (xav-a64-csp-sel-match-p tok specs))
+                 (not (xav-a64-csp-sel-match-p tok specs gcs))
                  (or (xav-a64-csp-def-wrong-sel-op-p (nth 1 tok) specs gcs)
                      (xav-a64-csp-def-wrong-sel-op-p (nth 2 tok) specs gcs))))) t)
     (t (xav-a64-csp-pairs-wrong-sel-p sl tok (cdr pairs) gcs))))

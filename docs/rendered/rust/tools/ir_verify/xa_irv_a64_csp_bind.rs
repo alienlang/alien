@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 131 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -230,6 +230,27 @@ fn xav_a64_csp_lbl_map(v: Vec<Val>, i: i64, n: i64, m: HashMap<Val, Val>) -> Has
 /// owner's hot range and from nowhere outside the two ranges, and it ends in `b` back into the owner's hot range (or a
 /// direct AIR successor block of its owner when jump-threading folded a trivial jump), or in a noreturn trap (`brk #0`),
 /// or (`falls-p`) falls through into a duplicate of code after its owner.
+/// True when v[j, e) contains only straight-line non-branching non-label ops (and calls only to noreturn traps).
+// local
+fn xav_a64_csp_pure_trap_p(v: Vec<Val>, j: i64, e: i64) -> bool {
+    if (j >= e) {
+        true
+    } else {
+        let ins = al_at(v, j);
+        if (al_eq(head(ins), sym("lbl")) ||
+            al_eq(head(ins), sym("ret")) ||
+            al_eq(head(ins), sym("br")) ||
+            al_eq(head(ins), sym("blr")) ||
+            al_truthy(&(xav_a64_csp_br_p(ins)))) {
+            None
+        } else if (al_eq(head(ins), sym("bl")) && (!al_truthy(&(xav_a64_trap_lbl_p(xav_i1(ins)))))) {
+            None
+        } else {
+            xav_a64_csp_pure_trap_p(v, al_wrap((j + 1)), e)
+        }
+    }
+}
+
 // local
 fn xav_a64_csp_cold_shape_err(af: Vec<Val>, v: Vec<Val>, s: i64, e: i64, hs: i64, he: i64, lm: HashMap<Val, Val>, falls_p: bool, ok: i64, hm: HashMap<Val, Val>) -> Option<String> {
     let l0 = al_at(v, s);
@@ -248,13 +269,16 @@ fn xav_a64_csp_cold_shape_err(af: Vec<Val>, v: Vec<Val>, s: i64, e: i64, hs: i64
         refs
     ))))) {
         concat("@", s.to_string(), ": cold range is not entered from its owner's hot range")
-    } else if (!(al_truthy(&(xav_list_fold(
-        (|ok2: bool, j| -> bool {
-            (if al_truthy(&(ok2)) { (((j >= hs) && (j < he)) || ((j >= s) && (j < e))) } else { None })
-        }),
-        true,
-        refs
-    ))))) {
+    } else if ((!(al_eq(head(last), sym("brk")) &&
+            (al_wrap((e - s)) <= 7) &&
+            al_truthy(&(xav_a64_csp_pure_trap_p(v, al_wrap((s + 1)), al_wrap((e - 1))))))) &&
+        (!(al_truthy(&(xav_list_fold(
+            (|ok2: bool, j| -> bool {
+                (if al_truthy(&(ok2)) { (((j >= hs) && (j < he)) || ((j >= s) && (j < e))) } else { None })
+            }),
+            true,
+            refs
+        )))))) {
         concat("@", s.to_string(), ": cold range is entered from outside its owner")
     } else if al_eq(head(last), sym("brk")) {
         None
@@ -2276,11 +2300,11 @@ fn xav_a64_csp_add_sel_pairs(al: Vec<Val>) -> Vec<Val> {
 /// True when `x` is a `(csel op1 op2)` whose two operands each match an edge argument spec in `specs`
 /// (`(v . nm)` by token name or `(k . kw)` by exact constant).
 // local
-fn xav_a64_csp_sel_match_p(x: Val, specs: Vec<Val>) -> bool {
+fn xav_a64_csp_sel_match_p(x: Val, specs: Vec<Val>, gcs: HashMap<Val, Val>) -> bool {
     if pairp(x) {
         if al_eq(head(x), sym("csel")) {
-            if al_truthy(&(xav_a64_csp_sel_op_ok_p(nth(1, x), specs))) {
-                xav_a64_csp_sel_op_ok_p(nth(2, x), specs)
+            if al_truthy(&(xav_a64_csp_sel_op_ok_p(nth(1, x), specs, gcs))) {
+                xav_a64_csp_sel_op_ok_p(nth(2, x), specs, gcs)
             } else {
                 None
             }
@@ -2292,18 +2316,19 @@ fn xav_a64_csp_sel_match_p(x: Val, specs: Vec<Val>) -> bool {
     }
 }
 
-/// True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs`.
+/// True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs` (`tag0` matches only `tag0` specs).
 // local
-fn xav_a64_csp_sel_op_ok_p(op: Val, specs: Vec<Val>) -> bool {
+fn xav_a64_csp_sel_op_ok_p(op: Val, specs: Vec<Val>, gcs: HashMap<Val, Val>) -> bool {
     if specs.is_none() {
         None
     } else if (al_eq(head(head(specs)), sym("v")) &&
-        al_truthy(&(xav_a64_csp_tok_has_p(op, tail(head(specs)))))) {
+        (al_truthy(&(xav_a64_csp_tok_has_p(op, tail(head(specs))))) ||
+            (al_eq(op, sym("tag0")) && al_eq(al_map_get_or(gcs, tail(head(specs)), None), sym("tag0"))))) {
         true
     } else if (al_eq(head(head(specs)), sym("k")) && (op == head(specs))) {
         true
     } else {
-        xav_a64_csp_sel_op_ok_p(op, tail(specs))
+        xav_a64_csp_sel_op_ok_p(op, tail(specs), gcs)
     }
 }
 
@@ -2656,7 +2681,7 @@ fn xav_a64_csp_def_wrong_sel_op_p(op: Val, specs: Vec<Val>, gcs: HashMap<Val, Va
                 None
             }
         })) {
-        (!(al_truthy(&(xav_a64_csp_sel_op_ok_p(op, specs)))))
+        (!(al_truthy(&(xav_a64_csp_sel_op_ok_p(op, specs, gcs)))))
     } else {
         None
     }
@@ -2690,7 +2715,7 @@ fn xav_a64_csp_pairs_wrong_sel_p(sl: i64, tok: Val, pairs: Vec<Val>, gcs: HashMa
         al_truthy(&({
             let specs = tail(head(tail(head(pairs))));
             if (!al_truthy(&(xav_a64_csp_specs_has_k_p(specs)))) {
-                if (!(al_truthy(&(xav_a64_csp_sel_match_p(tok, specs))))) {
+                if (!(al_truthy(&(xav_a64_csp_sel_match_p(tok, specs, gcs))))) {
                     al_or(
                         xav_a64_csp_def_wrong_sel_op_p(nth(1, tok), specs, gcs),
                         || xav_a64_csp_def_wrong_sel_op_p(nth(2, tok), specs, gcs)

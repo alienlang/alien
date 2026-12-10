@@ -1921,7 +1921,7 @@ def xa_air_rt_tramp_deps(key, rest):
                 )
             )
         )
-    elif al_equal(key, "rt_unwind_return"):
+    elif (al_equal(key, "rt_unwind_return") or al_equal(key, "rt_bad_ret")):
         return cons("rt_err_catch_depth", cons("rt_arena_unwind_to", cons("rt_fatal_str", rest)))
     elif al_equal(key, "rt_catch_barrier"):
         return cons("rt_err_catch_depth", cons("rt_arena_unwind_to", cons("rt_fatal_str", rest)))

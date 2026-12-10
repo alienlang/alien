@@ -2307,7 +2307,7 @@ func xaAirRtTrampDeps(key any, rest any) any {
 		return alCons("rt_gc_run", rest)
 	} else if alEqual(key, "rt_b_xa_try") {
 		return alCons("rt_intern_buf", alCons("rt_b_vec", alCons("rt_arena_unwind_to", alCons("rt_err_catch_depth", alCons("rt_fatal_str", alCons("rt_call_clo", rest))))))
-	} else if alEqual(key, "rt_unwind_return") {
+	} else if (alEqual(key, "rt_unwind_return") || alEqual(key, "rt_bad_ret")) {
 		return alCons("rt_err_catch_depth", alCons("rt_arena_unwind_to", alCons("rt_fatal_str", rest)))
 	} else if alEqual(key, "rt_catch_barrier") {
 		return alCons("rt_err_catch_depth", alCons("rt_arena_unwind_to", alCons("rt_fatal_str", rest)))

@@ -1983,7 +1983,7 @@ func xaAirRtTrampDeps(_ key: Any?, _ rest: Any?) -> Any? {
         return ("rt_gc_run", rest)
     } else if key == "rt_b_xa_try" {
         return ("rt_intern_buf", ("rt_b_vec", ("rt_arena_unwind_to", ("rt_err_catch_depth", ("rt_fatal_str", ("rt_call_clo", rest))))))
-    } else if key == "rt_unwind_return" {
+    } else if (key == "rt_unwind_return" || key == "rt_bad_ret") {
         return ("rt_err_catch_depth", ("rt_arena_unwind_to", ("rt_fatal_str", rest)))
     } else if key == "rt_catch_barrier" {
         return ("rt_err_catch_depth", ("rt_arena_unwind_to", ("rt_fatal_str", rest)))

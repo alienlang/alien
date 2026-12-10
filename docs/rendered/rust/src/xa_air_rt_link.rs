@@ -2109,7 +2109,7 @@ pub fn xa_air_rt_tramp_deps(key: Val, rest: Val) -> Val {
                 )
             )
         )
-    } else if (key == "rt_unwind_return") {
+    } else if ((key == "rt_unwind_return") || (key == "rt_bad_ret")) {
         cons("rt_err_catch_depth", cons("rt_arena_unwind_to", cons("rt_fatal_str", rest)))
     } else if (key == "rt_catch_barrier") {
         cons("rt_err_catch_depth", cons("rt_arena_unwind_to", cons("rt_fatal_str", rest)))

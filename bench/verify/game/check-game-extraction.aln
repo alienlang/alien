@@ -7,7 +7,7 @@
 ;;;    unsafe, opaque, native_decide, implemented_by, skipKernelTC, #eval, run_cmd, @[extern]).
 ;;; 3. Compiles AlienPrelude.lean -> GameExtracted.lean -> GameProofs.lean with lean -DwarningAsError=true
 ;;;    and parses EVERY #print axioms line with a strict allowlist ({propext, Classical.choice, Quot.sound}),
-;;;    requiring the audited theorem count to equal the exact public theorem count in GameProofs.lean (21).
+;;;    requiring the audited theorem count to equal the exact public theorem count in GameProofs.lean (30).
 
 (import sh :as sh)
 (import str :as s)
@@ -108,8 +108,8 @@
          (cond
            ((has-forbidden-token? proof-src)
             (progn (print "[FAIL] verify-game: forbidden proof token in GameProofs.lean") 1))
-           ((not (fx= pub-count 21))
-            (progn (print (cat "[FAIL] verify-game: expected 21 public theorems, found " (str pub-count))) 1))
+           ((not (fx= pub-count 30))
+            (progn (print (cat "[FAIL] verify-game: expected 30 public theorems, found " (str pub-count))) 1))
            (t
             (let* ((tmp (sh/mktemp-dir "alien-verify-game"))
                    (merged (cat tmp "/game_all5.aln"))

@@ -3368,8 +3368,8 @@ def xa_be_a64_selftest_r5_ok(cmod0, er_nojit, sb_tr_ir, ir_clo, abi_f64str, bm0,
     ir_r1_r16 = nth(2, r1_irs)
     ir_r1_u32 = nth(3, r1_irs)
     r1_auw_idx = xa_be_a64_ir_index_exact(ir_r1_cr, [sym("bl"), "rt_arena_unwind_to"], 0)
-    r1_mvc_idx = xa_be_a64_ir_index_exact(ir_r1_cr, [sym("stp-off"), 17, 16, 28, 26], 0)
-    r1_mvm_idx = xa_be_a64_ir_index_exact(ir_r1_cr, [sym("str-x"), 29, 28, 224], 0)
+    r1_mvc_idx = xa_be_a64_ir_index_exact(ir_r1_cr, [sym("str-x"), 16, 28, 216], 0)
+    r1_mvm_idx = xa_be_a64_ir_index_exact(ir_r1_cr, [sym("str-x"), 16, 28, 224], 0)
     wb_only_pr = xa_air_parse_str("(air-module wb_only_a64\n                (func wb ((p val) (v val)) -> (val)\n                  (attrs (effects write) (caps))\n                  (block entry ((p val) (v val))\n                    (l.store.wb (type val) p (i 7) v)\n                    (ret p))))")
     wb_only_mod = (
         tail(wb_only_pr)

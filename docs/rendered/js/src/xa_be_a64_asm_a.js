@@ -2962,7 +2962,19 @@ function xaBeA64PeepTryPairLdst(ins0, ins1) {
           const rhi = (al_truthy(fwd) ? rt1 : rt0);
           const okAlign = al_bool((al_mod(lo, sz) === 0n));
           const q = (al_truthy(okAlign) ? al_div(lo, sz) : 999n);
-          const okRange = (al_truthy(okAlign) ? (al_bool((q >= -64n)) && al_bool((q <= 63n))) : null);
+          const okRange = (
+            al_truthy(okAlign)
+              ? (
+                (q >= -64n)
+                  ? (
+                    (q <= 63n)
+                      ? (al_truthy(ld0) ? ld0 : (al_bool((!(rn0 === 28n))) || al_bool((lo >= 232n))))
+                      : null
+                  )
+                  : null
+              )
+              : null
+          );
           const okRegs = (
             al_truthy(ld0)
               ? (
@@ -3928,8 +3940,29 @@ function xaBeA64PeepFoldDeadFpInit(xs, acc) {
     return reverse(acc);
   } else {
     const ins = head(xs);
+    const op = head(ins);
     const r1 = tail(xs);
-    if ((al_eq(head(ins), sym("stp-off")) &&
+    if ((((!(acc === null)) && al_eq(op, sym("lbl"))) ||
+      al_eq(op, sym("b")) ||
+      al_eq(op, sym("b-far")) ||
+      al_eq(op, sym("bcond")) ||
+      al_eq(op, sym("bcond-far")) ||
+      al_eq(op, sym("cbz")) ||
+      al_eq(op, sym("cbnz")) ||
+      al_eq(op, sym("cbz-far")) ||
+      al_eq(op, sym("cbnz-far")) ||
+      al_eq(op, sym("tbz")) ||
+      al_eq(op, sym("tbnz")) ||
+      al_eq(op, sym("tbz-far")) ||
+      al_eq(op, sym("tbnz-far")) ||
+      al_eq(op, sym("bl")) ||
+      al_eq(op, sym("blr")) ||
+      al_eq(op, sym("br")) ||
+      al_eq(op, sym("ret")) ||
+      al_eq(op, sym("brk")) ||
+      al_eq(op, sym("svc")))) {
+      return xaRevPrepend(acc, xs);
+    } else if ((al_eq(op, sym("stp-off")) &&
       (nth(3n, ins) === 29n) &&
       ((nth(1n, ins) === 16n) || (nth(2n, ins) === 16n)))) {
       const rt1 = nth(1n, ins);
