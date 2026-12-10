@@ -11359,6 +11359,40 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
         sexp(al_sym("call-void"), "rt_w2p_sym_young_clear"),
         sexp(al_sym("ret"), int64_t{1})
       )
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_freeze_soft_init",
+      nullptr,
+      al_sym("->"),
+      nullptr,
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("!="),
+          sexp(
+            al_sym("load"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_const_frozen")),
+            int64_t{0}
+          ),
+          int64_t{0}
+        ),
+        sexp(al_sym("ret"))
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("!="), sexp(al_sym("call"), "rt_w1s_promote_init_prefix"), int64_t{0}),
+        sexp(
+          al_sym("store"),
+          al_sym("i64"),
+          sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_const_frozen")),
+          int64_t{0},
+          int64_t{1}
+        )
+      ),
+      sexp(al_sym("ret"))
     )
   );
 }

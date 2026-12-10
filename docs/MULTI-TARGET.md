@@ -4,7 +4,10 @@
 
 Alien emits standalone, static Linux ELF64 executables by default (on a [native macOS Apple Silicon host](#native-macos-apple-silicon-host-build), the default is an arm64 Mach-O executable linked by `clang`).
 
-It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly modules, without an external assembler. Use the target's linker or archiver to embed a native object in C, C++, Rust, or Swift; WebAssembly modules load directly in a compatible host. Automatic sound runtime dead-stripping and closed-world capability shaking trim unused runtime helpers across Linux x86-64/AArch64 ELF64 (bare static zero-libc ELF64 down to `64.4 KB` x86-64 / `55.4 KB` AArch64; Hello CLI `80.2 KB` / `70.5 KB`), Apple Mach-O `.o` (`--lib` `75.1 KB`), and Win64 COFF `.obj` (`--lib` `92.6 KB`).
+It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly modules, without an external assembler. Use the target's linker or archiver to embed a native object in C, C++, Rust, or Swift; WebAssembly modules load directly in a compatible host. Automatic sound runtime dead-stripping and closed-world capability shaking trim unused runtime helpers across every native target:
+
+- **Static Linux ELF64 (`x86-64` / `aarch64`):** bare zero-libc `xa-cli-main` executables down to `13.8 KB` / `9.2 KB`; generic CLI `hello` executables down to `19.8 KB` / `17.1 KB`.
+- **Relocatable native objects (`hello`):** `12.2 KB` Apple Mach-O `.o` (`--lib` `21.5 KB`), `13.5 KB` Linux x86-64 `.o`, and `16.1 KB` Win64 COFF `.obj` (`--lib` `27.7 KB`).
 
 ## 1. Supported Targets & Default Static Invariant
 

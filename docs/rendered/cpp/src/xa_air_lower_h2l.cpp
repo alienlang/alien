@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 169 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -516,6 +516,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_h2l_open_blk(auto bname, auto bparams, auto battrs, auto st);
 [[nodiscard]] AlVal xa_air_h2l_close_blk(auto term, auto st);
 [[nodiscard]] AlVal xa_air_h2l_emit_trap_blk(auto bname, auto trap_kind, auto src, auto st);
+[[nodiscard]] AlVal xa_air_h2l_op_is_kind_p(auto orig_op, auto kind_map, auto target_kind);
 [[nodiscard]] AlVal xa_air_h2l_fx_bin_l_op(auto op);
 [[nodiscard]] AlVal xa_air_h2l_mul_untag_p(auto w_op, auto c, auto trusted);
 [[nodiscard]] AlVal xa_air_h2l_b3_sink_term_p(auto tm);
@@ -1559,9 +1560,38 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_air_h2l_st_push_inst(st, ins);
 }
 
+/// Specialize 1-arg `tailcall.rt rt_b_print` / `rt_b_print_err` on a proven `"string"` argument to `rt_b_print*_str`.
+// local
+[[nodiscard]] AlVal xa_air_h2l_spec_print_term(auto term, auto kmap) {
+  if ((!al_is_null(term)) && al_equal(al_str(xa_air_term_op(term)), "tailcall.rt")) {
+    const auto args = xa_air_term_args(term);
+    if (al_is_pair(args) &&
+      (xa_list_len(args) == int64_t{2}) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("imm-sym")) &&
+      al_truthy([&]() -> AlVal {
+        const auto cn = al_str(xa_air_v_op_arg1(al_nth(int64_t{0}, args)));
+        return (al_equal(cn, "rt_b_print") || al_equal(cn, "rt_b_print_err"));
+      }()) &&
+      al_truthy(xa_air_h2l_op_is_kind_p(al_nth(int64_t{1}, args), kmap, "string"))) {
+      const auto cn = (al_equal(al_str(xa_air_v_op_arg1(al_nth(int64_t{0}, args))), "rt_b_print") ? "rt_b_print_str" : "rt_b_print_err_str");
+      return xa_air_mk_term(
+        "tailcall.rt",
+        al_list(al_list(al_sym("imm-sym"), cn), al_nth(int64_t{1}, args)),
+        xa_air_term_src(term),
+        xa_air_term_attrs(term)
+      );
+    } else {
+      return term;
+    }
+  } else {
+    return term;
+  }
+}
+
 /// Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
 /// carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 [[nodiscard]] AlVal xa_air_h2l_close_blk(auto term, auto st) {
+  const auto term_2 = xa_air_h2l_spec_print_term(term, xa_air_h2l_st_kmap(st));
   const auto hdr = al_at_c<4>(st);
   const auto insts0 = al_reverse(xa_air_h2l_st_insts(st));
   const auto battrs = al_if(al_is_null(hdr), [&]() { return nullptr; }, [&]() { return al_at_c<2>(hdr); });
@@ -1575,14 +1605,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return al_and(
             xa_air_v_has_attr_p(battrs, "cold"),
             [&]() -> AlVal {
-              return xa_air_h2l_b3_sink_term_p(term);
+              return xa_air_h2l_b3_sink_term_p(term_2);
             }
           );
         }
       );
     }
   );
-  const auto rw = al_if(al_truthy(b3_p), [&]() { return xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m, st); }, [&]() { return al_list(insts0, term, st); });
+  const auto rw = al_if(al_truthy(b3_p), [&]() { return xa_air_h2l_b3_box_at_sink_l(insts0, term_2, f64m, st); }, [&]() { return al_list(insts0, term_2, st); });
   const auto fblk = [&]() -> AlVal {
     if (al_is_null(hdr)) {
       return al_list(nullptr, nullptr, al_nth(int64_t{0}, rw), al_nth(int64_t{1}, rw), nullptr);
@@ -1945,7 +1975,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(rtn, "rt_b_mmap_file") ||
       al_equal(rtn, "rt_b_read_file") ||
       al_equal(rtn, "rt_b_bytes_concat") ||
-      al_equal(rtn, "rt_b_strbuf_to_str")) {
+      al_equal(rtn, "rt_b_strbuf_to_str") ||
+      al_equal(rtn, "rt_b_print_str") ||
+      al_equal(rtn, "rt_b_print_err_str")) {
       return "string";
     } else if (al_equal(rtn, "rt_b_vec") ||
       al_equal(rtn, "rt_b_vec_set") ||

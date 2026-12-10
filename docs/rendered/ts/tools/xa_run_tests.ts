@@ -2941,6 +2941,7 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
       xrtAlnScript(repo, "tests/compiler/p2b_compile_speed_quote_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "p2b-native-diet", "", [repo, needCd, "p2bdiet", xrtAlnScript(repo, "tests/compiler/p2b_native_diet_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "w13b-layout-sites", "", [
       repo,
       needCd,

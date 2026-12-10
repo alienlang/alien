@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 69 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -109,11 +109,16 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 
-// Set up the native thread/heap and find xa-cli-main in the finished export table.
-func xaAirM4bTrampStartPrefixIr(acc any) any {
+// Set up the native thread/heap and find xa-cli-main in the finished export table (optional `--` list build).
+func xaAirM4bTrampStartPrefixIrOpts(ddP any, acc any) any {
 	__th_1 := acc
 	__th_2 := xaAirM4bTrampStartPrefixIrA(__th_1)
-	return xaAirM4bTrampStartPrefixIrB(__th_2)
+	return xaAirM4bTrampStartPrefixIrBOpts(ddP, __th_2)
+}
+
+// Set up the native thread/heap and find xa-cli-main in the finished export table.
+func xaAirM4bTrampStartPrefixIr(acc any) any {
+	return xaAirM4bTrampStartPrefixIrOpts(true, acc)
 }
 
 // Segment A of `xa-air-m4b-tramp-start-prefix-ir`: emits `_start`.
@@ -218,8 +223,8 @@ func xaAirM4bTrampStartPrefixIrA(acc any) any {
 }
 
 // Segment B of `xa-air-m4b-tramp-start-prefix-ir`: continues `_start` (`.Lm4b_env_nogc` .. `.Lm4b_chk_climain`).
-func xaAirM4bTrampStartPrefixIrB(acc any) any {
-	return xaAsm(
+func xaAirM4bTrampStartPrefixIrBOpts(ddP any, acc any) any {
+	a0 := xaAsm(
 		acc,
 		movRi(7, 0),
 		movRi(6, 131072),
@@ -282,7 +287,10 @@ func xaAirM4bTrampStartPrefixIrB(acc any) any {
 		movRi(6, 1),
 		call("rt_intern_buf"),
 		movRipr("rt_val_t", 0),
-		call("m4b_parse_cli_dashdash"),
+	)
+	a1 := func() any { if alTruthy(ddP) { return xaAsm(a0, call("m4b_parse_cli_dashdash")) }; return a0 }()
+	return xaAsm(
+		a1,
 		call("xa_init_program"),
 		call("rt_freeze_const_globals"),
 		movRrip(0, "rt_opt_sbworker"),
@@ -295,6 +303,11 @@ func xaAirM4bTrampStartPrefixIrB(acc any) any {
 		call("rt_find_export"),
 		cmpRi(0, 0),
 	)
+}
+
+// Default segment B of `xa-air-m4b-tramp-start-prefix-ir` including `m4b_parse_cli_dashdash`.
+func xaAirM4bTrampStartPrefixIrB(acc any) any {
+	return xaAirM4bTrampStartPrefixIrBOpts(true, acc)
 }
 
 // Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue.
@@ -371,12 +384,23 @@ func xaAirM4bTrampStartExitIr(acc any) any {
 	)
 }
 
+// Emit M4b low-level startup/CLI helpers with optional `m4b_parse_cli_dashdash` (only needed when `cli-args` is live).
+func xaAirM4bTrampCliHelpersIrOpts(ddP any, acc any) any {
+	a := func() any {
+		__th_1 := acc
+		__th_2 := xaAirM4bTrampCliHelpersIrA(__th_1)
+		return xaAirM4bTrampCliHelpersIrB(__th_2)
+	}()
+	if alTruthy(ddP) {
+		return xaAirM4bTrampCliHelpersIrC(a)
+	} else {
+		return a
+	}
+}
+
 // Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser).
 func xaAirM4bTrampCliHelpersIr(acc any) any {
-	__th_1 := acc
-	__th_2 := xaAirM4bTrampCliHelpersIrA(__th_1)
-	__th_3 := xaAirM4bTrampCliHelpersIrB(__th_2)
-	return xaAirM4bTrampCliHelpersIrC(__th_3)
+	return xaAirM4bTrampCliHelpersIrOpts(true, acc)
 }
 
 // Emit the startup feature detector and the C-string equality helper.
@@ -1355,10 +1379,12 @@ func xaAirM4bTrampCliCallIrG(acc any) any {
 	)
 }
 
-// Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode.
-func xaAirM4bTrampCloIrOpts(acc any, tcR15P any) any {
-	acc1 := func() any {
-		if alTruthy(tcR15P) {
+// Emit M4b `rt_gc_entry` (when `gc-p`), `rt_call_clo`, `rt_tail_guard*` (when `tguard-p`), and `rt_call_clo_vec` (when `cvec-p`).
+func xaAirM4bTrampCloIrShaken(acc any, tcR15P any, gcP any, tguardP any, cvecP any) any {
+	a0 := func() any {
+		if (!alTruthy(gcP)) {
+			return acc
+		} else if alTruthy(tcR15P) {
 			return xaAsm(
 				acc,
 				label("rt_gc_entry"),
@@ -1394,13 +1420,22 @@ func xaAirM4bTrampCloIrOpts(acc any, tcR15P any) any {
 			)
 		}
 	}()
-	__th_1 := acc1
-	__th_2 := xaAirM4bTrampCloIrOptsA(__th_1)
-	return xaAirM4bTrampCloIrOptsB(__th_2)
+	a1 := xaAirM4bTrampCloIrCoreA(a0)
+	a2 := func() any { if alTruthy(tguardP) { return xaAirRtEmitTailGuardX64Onto(a1) }; return a1 }()
+	if alTruthy(cvecP) {
+		return xaAirM4bTrampCloIrOptsB(a2)
+	} else {
+		return a2
+	}
 }
 
-// Segment A of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo`.
-func xaAirM4bTrampCloIrOptsA(acc any) any {
+// Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode.
+func xaAirM4bTrampCloIrOpts(acc any, tcR15P any) any {
+	return xaAirM4bTrampCloIrShaken(acc, tcR15P, true, true, true)
+}
+
+// Segment A core of `rt_call_clo` (without `rt_tail_guard`, emitted conditionally by caller).
+func xaAirM4bTrampCloIrCoreA(acc any) any {
 	return xaAsm(
 		acc,
 		label("rt_call_clo"),
@@ -1463,8 +1498,12 @@ func xaAirM4bTrampCloIrOptsA(acc any) any {
 		movRm(1, 0, 24),
 		label(".Lm4b_cclo_go"),
 		jmpR(11),
-		xaAirRtEmitTailGuardX64Onto,
 	)
+}
+
+// Segment A of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo` plus `rt_tail_guard`.
+func xaAirM4bTrampCloIrOptsA(acc any) any {
+	return xaAirRtEmitTailGuardX64Onto(xaAirM4bTrampCloIrCoreA(acc))
 }
 
 // Segment B of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo_vec`.
@@ -1956,6 +1995,44 @@ func xaAirM4bPatchR15TryLoop(ir any, acc any) any {
 	}
 }
 
+// Take instructions from forward IR `ir` up to `(0 stop-lbl)`, returning reversed onto `acc`.
+// local
+func xaAirM4bTakeUntilLbl(ir any, stopLbl any, acc any) any {
+	if (ir == nil) {
+		return acc
+	} else if (pairp(alHead(ir)) && (alHead(alHead(ir)) == 0) && alEqual(nth(1, alHead(ir)), stopLbl)) {
+		return acc
+	} else {
+		return xaAirM4bTakeUntilLbl(alTail(ir), stopLbl, alCons(alHead(ir), acc))
+	}
+}
+
+// Emit only `rt_catch_barrier`, `rt_bad_ret`, and `rt_unwind_return` (without `rt_b_xa_try`), honoring `tc-r15-p`.
+func xaAirM4bTrampCatchOnlyIrTd(acc any, tcR15P any) any {
+	fwd := reverse(xaAirM4bTakeUntilLbl(reverse(xaAirM4bTrampTryIrA(nil)), "rt_b_xa_try", nil))
+	if alTruthy(tcR15P) {
+		return xaAsm(
+			xaRevPrepend(xaAirM4bPatchR15TryLoop(fwd, nil), acc),
+			label("rt_m4b_ur_arena_r15"),
+			push(5),
+			movRr(5, 4),
+			push(7),
+			push(9),
+			andRi(4, -16),
+			movRm(7, 9, 8),
+			movRr(6, 9),
+			call("rt_arena_unwind_to"),
+			leaRm(4, 5, -16),
+			pop(9),
+			pop(7),
+			pop(5),
+			ret(),
+		)
+	} else {
+		return xaRevPrepend(fwd, acc)
+	}
+}
+
 // Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets); ffi-p
 // selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
 func xaAirM4bTrampTryUnwindIrTd(acc any, tcR15P any, ffiP any) any {
@@ -2417,26 +2494,185 @@ func xaAirM4bTrampShaniIr(acc any) any {
 	return xaAirM4bTrampShaniOnlyIr(xaRtCrc32cHwOnto(acc))
 }
 
-// Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
-func xaAirM4bTrampolineIrOpts(cliMainP any) any {
-	a0 := xaAirM4bTrampStartPrefixIr(nil)
+// Emit only `rt_clone_thread` (Linux `clone`), omitting `rt_sb_longjmp` and `rt_jit_invoke_tramp`.
+func xaAirM4bTrampCloneOnlyIr(acc any) any {
+	return xaAsm(
+		acc,
+		label("rt_clone_thread"),
+		andRi(2, -16),
+		subRi(2, 32),
+		movMr(2, 0, 7),
+		movMr(2, 8, 6),
+		movMr(2, 16, 1),
+		movRi(0, 0),
+		movMr(2, 24, 0),
+		movRi(7, 331520),
+		movRr(6, 2),
+		movRi(2, 0),
+		movRi(10, 0),
+		movRi(8, 0),
+		movRi(0, 56),
+		syscall(),
+		cmpRi(0, 0),
+		jcc("ne", ".Lm4b_ct_parent"),
+		movRm(14, 4, 0),
+		movRm(15, 4, 8),
+		movRm(3, 4, 16),
+		addRi(4, 32),
+		movRi(7, 4097),
+		movRr(6, 3),
+		movRi(0, 158),
+		syscall(),
+		cmpRi(0, 0),
+		jcc("l", ".Lm4b_ct_fail"),
+		movGsr(0, 3),
+		movRi(5, 0),
+		movRgs(12, 16),
+		movRgs(13, 24),
+		movRgs(0, 504),
+		cmpRi(0, 0),
+		jcc("ne", ".Lm4b_ct_slok"),
+		movRr(0, 4),
+		subRi(0, 262144),
+		movGsr(504, 0),
+		label(".Lm4b_ct_slok"),
+		movRr(0, 14),
+		movRr(7, 15),
+		movRi(3, 7),
+		movRi(14, 7),
+		movRi(15, 7),
+		callR(0),
+		xorRr(7, 7),
+		movRi(0, 60),
+		syscall(),
+		label(".Lm4b_ct_fail"),
+		movRi(7, 1),
+		movRi(0, 60),
+		syscall(),
+		label(".Lm4b_ct_parent"),
+		ret(),
+	)
+}
+
+// Emit compact non-JIT `rt_sb_longjmp` and raw-mode `rt_jit_invoke_tramp` (24 B; denies sandbox modes != 0).
+func xaAirM4bTrampSbljRawIr(acc any, tcR15P any) any {
+	a1 := func() any {
+		if alTruthy(tcR15P) {
+			return xaAsm(
+				acc,
+				label("rt_sb_longjmp"),
+				movRr(0, 7),
+				movRgs(5, 344),
+				movRgs(4, 352),
+				movRgs(3, 376),
+				movRgs(14, 384),
+				movRgs(11, 360),
+				jmpR(11),
+			)
+		} else {
+			return xaAsm(
+				acc,
+				label("rt_sb_longjmp"),
+				movRr(0, 7),
+				movRgs(5, 344),
+				movRgs(4, 352),
+				movRgs(3, 376),
+				movRgs(14, 384),
+				movRgs(15, 392),
+				movRgs(11, 360),
+				jmpR(11),
+			)
+		}
+	}()
+	return xaAsm(
+		a1,
+		label("rt_jit_invoke_tramp"),
+		cmpRi(1, 0),
+		jcc("ne", ".Lm4b_jit_raw_deny"),
+		movRi(0, 0),
+		movGsr(200, 0),
+		movRr(11, 7),
+		jmp(".Lm4b_cclo_unpack"),
+		label(".Lm4b_jit_raw_deny"),
+		movRi(0, 7),
+		ret(),
+	)
+}
+
+// Emit shaken x86-64 concurrency/sandbox trampolines for object builds (`--out-obj`).
+func xaAirM4bTrampParSbIrShaken(acc any, tcR15P any, androidP any, cloneP any, sbljP any, fullSbP any) any {
+	if alTruthy(fullSbP) {
+		return xaAirM4bTrampParSbIrTd(acc, tcR15P, androidP)
+	} else {
+		a1 := func() any {
+			if (!alTruthy(cloneP)) {
+				return acc
+			} else if alTruthy(tcR15P) {
+				return xaAsm(acc, label("rt_clone_thread"), movRi(0, -38), ret())
+			} else {
+				return xaAirM4bTrampCloneOnlyIr(acc)
+			}
+		}()
+		if alTruthy(sbljP) {
+			return xaAirM4bTrampSbljRawIr(a1, tcR15P)
+		} else {
+			return a1
+		}
+	}
+}
+
+// Assemble the x86-64 static ELF startup and trampoline prefix according to bitmask `mask`:
+// 1=cli-main, 2=gc_entry, 4=try/unwind, 8=clone_thread, 16=full-sb-jit, 32=tail_guard, 64=call_clo_vec, 128=dashdash, 256=sblj+raw-jit, 512=crc32c.
+func xaAirM4bTrampolineIrMask(mask any) any {
+	cliMainP := (!((mask & 1) == 0))
+	gcP := (!((mask & 2) == 0))
+	tryP := (!((mask & 4) == 0))
+	cloneP := (!((mask & 8) == 0))
+	fullSbP := (!((mask & 16) == 0))
+	tguardP := (!((mask & 32) == 0))
+	cvecP := (!((mask & 64) == 0))
+	ddP := (!((mask & 128) == 0))
+	sbljP := (!((mask & 256) == 0))
+	crcP := (!((mask & 512) == 0))
+	catchP := (!((mask & 1024) == 0))
+	a0 := xaAirM4bTrampStartPrefixIrOpts(ddP, nil)
 	a1 := xaAsm(
 		a0,
 		jcc("e", func() any { if alTruthy(cliMainP) { return ".Lm4b_exit0" }; return ".Lm4b_nocli" }()),
 	)
 	a2 := xaAirM4bTrampStartCustomIr(a1)
 	a3 := func() any { if alTruthy(cliMainP) { return a2 }; return xaAirM4bTrampStartGenericIr(a2) }()
-	a4 := xaAirM4bTrampCliHelpersIr(xaAirM4bTrampStartExitIr(a3))
+	a4 := xaAirM4bTrampCliHelpersIrOpts(ddP, xaAirM4bTrampStartExitIr(a3))
 	a5 := func() any { if alTruthy(cliMainP) { return a4 }; return xaAirM4bTrampCliCallIr(a4) }()
-	return reverse(
-		func() any {
-			__th_1 := a5
-			__th_2 := xaAirM4bTrampCloIr(__th_1)
-			__th_3 := xaAirM4bTrampTryUnwindIr(__th_2)
-			__th_4 := xaAirM4bTrampParSbIr(__th_3)
-			return xaRtCrc32cHwOnto(__th_4)
-		}(),
-	)
+	a6 := xaAirM4bTrampCloIrShaken(a5, nil, gcP, tguardP, cvecP)
+	a7 := func() any {
+		if alTruthy(tryP) {
+			return xaAirM4bTrampTryUnwindIr(a6)
+		} else if alTruthy(catchP) {
+			return xaAirM4bTrampCatchOnlyIrTd(a6, nil)
+		} else {
+			return a6
+		}
+	}()
+	a8 := func() any {
+		if alTruthy(fullSbP) {
+			return xaAirM4bTrampParSbIr(a7)
+		} else {
+			b0 := func() any { if alTruthy(cloneP) { return xaAirM4bTrampCloneOnlyIr(a7) }; return a7 }()
+			if alTruthy(sbljP) {
+				return xaAirM4bTrampSbljRawIr(b0, nil)
+			} else {
+				return b0
+			}
+		}
+	}()
+	a9 := func() any { if alTruthy(crcP) { return xaRtCrc32cHwOnto(a8) }; return xaRtCrc32cDetectOnto(a8) }()
+	return reverse(a9)
+}
+
+// Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export.
+func xaAirM4bTrampolineIrOpts(cliMainP any) any {
+	return xaAirM4bTrampolineIrMask(func() any { if alTruthy(cliMainP) { return 1023 }; return 1022 }())
 }
 
 // General-purpose trampoline layout used by JIT hosts and by template/self-test tooling.

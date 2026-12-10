@@ -1032,6 +1032,8 @@ function xaBeX64RtFixedArityBHi(rtName, c5) {
         al_equal(rtName, "rt_b_pidp") ||
         al_equal(rtName, "rt_b_parse_lisp") ||
         al_equal(rtName, "rt_b_par_run") ||
+        al_equal(rtName, "rt_b_print_str") ||
+        al_equal(rtName, "rt_b_print_err_str") ||
         al_equal(rtName, "rt_b_proc_spawn") ||
         al_equal(rtName, "rt_b_proc_read_line") ||
         al_equal(rtName, "rt_b_proc_wait"))) {

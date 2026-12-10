@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 182 fns, 0 structs | 16 effectful]
+// [Alien pure view (js) | 189 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -179,59 +179,71 @@ function xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls) {
 }
 
 /**
- * Option-taking core of `xa-obj-rt-extra-roots`: when `exact-ffi-p` is true, omits the bulk 18-entry FFI marshaler
- * list (the caller supplies exact `rt_*` symbols scanned from emitted trampoline and user IR) and drops `rt_cons_slow`
- * unless user or runtime code actually constructs pairs.
+ * Option-taking core of `xa-obj-rt-extra-roots`: when `exact-ffi-p` is true, omits dead GC/intern/arena/error roots
+ * and the bulk 18-entry FFI marshaler list (the caller supplies exact `rt_*` symbols scanned from emitted IR).
  */
 function xaObjRtExtraRootsOpts(libP, hasFfiP, exactFfiP, bcloFlbls) {
-  const base0 = [
-    "rt_gc_run",
-    "rt_alloc_slow",
-    "rt_err_arity",
-    "rt_err_notfn",
-    "rt_err_not_vec",
-    "rt_sb_stack_err",
-    "rt_err_catch_depth",
-    "rt_bad_ret",
-    "rt_arena_unwind_to",
-    "rt_arena_unwind_to_depth",
-    "rt_freeze_const_globals",
-    "rt_intern_buf",
-    "rt_b_vec",
-    "rt_rem_slot",
-    "rt_pal_init_fsgsbase",
-    "rt_pal_mmap_anon_raw",
-    "rt_pal_munmap_raw",
-    "rt_pal_stack_limit_raw",
-    "rt_pal_futex_table_init",
-    "rt_pal_futex_table_destroy",
-    "rt_pal_exit"
-  ];
-  const base1 = (al_truthy(exactFfiP) ? base0 : cons("rt_cons_slow", cons("rt_err_arity_clo", base0)));
-  const ffiRoots = (
-    (al_truthy(hasFfiP) && (!al_truthy(exactFfiP)))
+  const base0 = (
+    al_truthy(exactFfiP)
       ? [
-        "rt_ffi_i64_to_val",
-        "rt_ffi_u64_to_val",
-        "rt_ffi_val_to_i64",
-        "rt_ffi_val_to_u64",
-        "rt_ffi_val_to_i32",
-        "rt_ffi_val_to_u32",
-        "rt_ffi_box_f64",
-        "rt_ffi_val_to_f64",
-        "rt_ffi_val_to_f32",
-        "rt_ffi_val_to_bool",
-        "rt_ffi_bool_to_val",
-        "rt_ffi_cstr_to_val",
-        "rt_ffi_val_to_cstr_buf",
-        "rt_ffi_cleanup_unwind",
-        "rt_ffi_cleanup_pop_one",
-        "rt_ffi_set_last_err",
-        "rt_ffi_clear_last_err",
-        "rt_ffi_set_last_err_val"
+        "rt_err_arity",
+        "rt_err_notfn",
+        "rt_sb_stack_err",
+        "rt_freeze_const_globals",
+        "rt_pal_init_fsgsbase",
+        "rt_pal_mmap_anon_raw",
+        "rt_pal_munmap_raw",
+        "rt_pal_stack_limit_raw",
+        "rt_pal_futex_table_init",
+        "rt_pal_futex_table_destroy",
+        "rt_pal_exit"
       ]
-      : null
+      : [
+        "rt_gc_run",
+        "rt_alloc_slow",
+        "rt_cons_slow",
+        "rt_err_arity_clo",
+        "rt_err_arity",
+        "rt_err_notfn",
+        "rt_err_not_vec",
+        "rt_sb_stack_err",
+        "rt_err_catch_depth",
+        "rt_bad_ret",
+        "rt_arena_unwind_to",
+        "rt_arena_unwind_to_depth",
+        "rt_freeze_const_globals",
+        "rt_intern_buf",
+        "rt_b_vec",
+        "rt_rem_slot",
+        "rt_pal_init_fsgsbase",
+        "rt_pal_mmap_anon_raw",
+        "rt_pal_munmap_raw",
+        "rt_pal_stack_limit_raw",
+        "rt_pal_futex_table_init",
+        "rt_pal_futex_table_destroy",
+        "rt_pal_exit"
+      ]
   );
+  const ffiRoots = ((al_truthy(hasFfiP) && (!al_truthy(exactFfiP))) ? [
+    "rt_ffi_i64_to_val",
+    "rt_ffi_u64_to_val",
+    "rt_ffi_val_to_i64",
+    "rt_ffi_val_to_u64",
+    "rt_ffi_val_to_i32",
+    "rt_ffi_val_to_u32",
+    "rt_ffi_box_f64",
+    "rt_ffi_val_to_f64",
+    "rt_ffi_val_to_f32",
+    "rt_ffi_val_to_bool",
+    "rt_ffi_bool_to_val",
+    "rt_ffi_cstr_to_val",
+    "rt_ffi_val_to_cstr_buf",
+    "rt_ffi_cleanup_unwind",
+    "rt_ffi_cleanup_pop_one",
+    "rt_ffi_set_last_err",
+    "rt_ffi_clear_last_err",
+    "rt_ffi_set_last_err_val"
+  ] : (al_truthy(hasFfiP) ? ["rt_ffi_cleanup_unwind"] : null));
   const modeRoots = (
     al_truthy(libP)
       ? [
@@ -247,7 +259,7 @@ function xaObjRtExtraRootsOpts(libP, hasFfiP, exactFfiP, bcloFlbls) {
       ]
       : ["rt_init_main_tc"]
   );
-  return xaAppendFast(bcloFlbls, xaAppendFast(modeRoots, xaAppendFast(ffiRoots, base1)));
+  return xaAppendFast(bcloFlbls, xaAppendFast(modeRoots, xaAppendFast(ffiRoots, base0)));
 }
 
 /** Extend the --out-obj runtime roots with the xa_init_program roots of xa-obj-init-rt-roots. */
@@ -712,6 +724,51 @@ function xaObjA64StripCloneLoop(ir, acc) {
   } else {
     return xaObjA64StripCloneLoop(tail(ir), cons(head(ir), acc));
   }
+}
+
+/** Return shaken AArch64 object trampolines omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, and sandbox paths. */
+function xaObjA64RtTrampsShaken(stripCloneP, ffiP, usesJitP, gcRtP, refM, shaniP, crc32cP, cpuDetP) {
+  const gcP = (al_truthy(usesJitP) ? usesJitP : (al_truthy(gcRtP) ? gcRtP : xaSbHasP("rt_gc_entry", refM)));
+  const tguardP = (
+    al_truthy(usesJitP)
+      ? usesJitP
+      : al_or(xaSbHasP("rt_tail_guard", refM), () => xaSbHasP("rt_tail_guard_chk", refM))
+  );
+  const cvecP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_call_clo_vec", refM));
+  const cloneP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_clone_thread", refM));
+  const tryP = (
+    al_truthy(usesJitP)
+      ? usesJitP
+      : al_or(xaSbHasP("rt_b_xa_try", refM), () => xaSbHasP("rt_try_catch", refM))
+  );
+  const catchP = al_or(
+    xaSbHasP("rt_catch_barrier", refM),
+    () => al_or(xaSbHasP("rt_unwind_return", refM), () => xaSbHasP("rt_bad_ret", refM))
+  );
+  const sbljP = (
+    al_truthy(usesJitP)
+      ? usesJitP
+      : (
+        al_truthy(tryP)
+          ? tryP
+          : (
+            al_truthy(ffiP)
+              ? ffiP
+              : al_or(xaSbHasP("rt_sb_longjmp", refM), () => xaSbHasP("rt_jit_invoke_tramp", refM))
+          )
+      )
+  );
+  return xaAppendFast(
+    xaBeA64TrampCoreIrShaken(gcP, tguardP, cvecP, cloneP, stripCloneP),
+    xaAppendFast(
+      (al_truthy(tryP) ? xaBeA64TrampTryIrOpts(ffiP) : (al_truthy(catchP) ? xaBeA64TrampCatchOnlyIr() : null)),
+      (
+        al_truthy(usesJitP)
+          ? xaBeA64TrampSbIrOptsCpu(shaniP, crc32cP, cpuDetP)
+          : xaBeA64TrampSbRawIr(sbljP, shaniP, crc32cP, cpuDetP)
+      )
+    )
+  );
 }
 
 /** Return AArch64 runtime trampolines without Linux `_start`, omitting unused SHA-256, CRC32C, and CPU-detect leaves. */
@@ -1465,9 +1522,59 @@ function xaObjX64CompileRtHybrid(tgtDesc, uRefs0, extraRoots, linkMode, bcloRefs
   return [head(rr), tail(rr), bcloRefs1, keptM, rtPos, rtSdefs, rtCacc, liveFns];
 }
 
+/** Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves). */
+// local
+function xaObjX64TrampsShaken(tcR15P, androidP, win64P, ffiP, usesJitP, gcRtP, bmi2P, refM, pswapIr) {
+  const gcP = (al_truthy(usesJitP) ? usesJitP : (al_truthy(gcRtP) ? gcRtP : xaSbHasP("rt_gc_entry", refM)));
+  const tguardP = (
+    al_truthy(usesJitP)
+      ? usesJitP
+      : al_or(xaSbHasP("rt_tail_guard", refM), () => xaSbHasP("rt_tail_guard_chk", refM))
+  );
+  const cvecP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_call_clo_vec", refM));
+  const tryP = (
+    al_truthy(usesJitP)
+      ? usesJitP
+      : al_or(xaSbHasP("rt_b_xa_try", refM), () => xaSbHasP("rt_try_catch", refM))
+  );
+  const catchP = al_or(
+    xaSbHasP("rt_catch_barrier", refM),
+    () => al_or(xaSbHasP("rt_unwind_return", refM), () => xaSbHasP("rt_bad_ret", refM))
+  );
+  const cloneP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_clone_thread", refM));
+  const sbljP = (
+    al_truthy(usesJitP)
+      ? usesJitP
+      : (
+        al_truthy(tryP)
+          ? tryP
+          : (
+            al_truthy(ffiP)
+              ? ffiP
+              : al_or(xaSbHasP("rt_sb_longjmp", refM), () => xaSbHasP("rt_jit_invoke_tramp", refM))
+          )
+      )
+  );
+  const t0 = xaAirM4bTrampCloIrShaken(null, tcR15P, gcP, tguardP, cvecP);
+  const t1 = (al_truthy(tryP) ? xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, ffiP) : (al_truthy(catchP) ? xaAirM4bTrampCatchOnlyIrTd(t0, tcR15P) : t0));
+  const t2 = xaAirM4bTrampParSbIrShaken(t1, tcR15P, androidP, cloneP, sbljP, usesJitP);
+  const t2b = ((al_truthy(usesJitP) || al_truthy(xaSbHasP("rt_crc32c_hw", refM))) ? xaRtCrc32cHwOnto(t2) : t2);
+  const t3 = (
+    (al_truthy(usesJitP) || al_truthy(xaSbHasP("rt_sha256_blocks_shani", refM)))
+      ? xaAirM4bTrampShaniOnlyIr(t2b)
+      : t2b
+  );
+  const tb0 = xaAppendFast(reverse(t3), pswapIr);
+  if (((!al_truthy(win64P)) && al_truthy(bmi2P))) {
+    return xaAppendFast(tb0, xaRtFfiBmi2X64Ir());
+  } else {
+    return tb0;
+  }
+}
+
 /** Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines. */
 // local
-function xaObjFinishX64Tmpl(cmod0, topFn, fnLblMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2, uIrs, expIr, cbIr, extraRoots, uRefs0, objAlts, linkMode, cbs) {
+function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2, uIrs, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode) {
   const _chkChain = (
     al_equal(xaAirRtTargetChain("x86-64"), cons("static", xaAirRtTargetChain("x86-64-linux")))
       ? null
@@ -1481,59 +1588,30 @@ function xaObjFinishX64Tmpl(cmod0, topFn, fnLblMap, libP, libPfx, exps, exts, tg
   const rtPos = nth(4n, hyb);
   const rtSdefs = nth(5n, hyb);
   const rtCacc = nth(6n, hyb);
-  const liveFns = nth(7n, hyb);
   const ipr = xaObjX64InitProgramIrOpts(cmod3, topFn, null);
   const modf = head(ipr);
   const initIr = tail(ipr);
   const bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
   const tmplRefs = xaObjX64CaccRefLbls(rtCacc, new Map());
-  const liveRefs = ((liveFns === null) ? null : xaAirRtShakeScanModFns(liveFns, null));
-  const t0 = xaAirM4bTrampCloIrOpts(null, null);
-  const t1 = xaAirM4bTrampTryUnwindIrTd(t0, null, (al_truthy(libP) ? libP : hasFfi));
-  const t2 = xaAirM4bTrampParSbIrTd(t1, null, null);
-  const t2b = (
-    (tmplRefs.has("rt_crc32c_hw") ||
-      (!(xaAirRtInListP("rt_crc32c_hw", uRefs0) === null)) ||
-      (!(xaAirRtInListP("rt_crc32c_hw", liveRefs) === null)))
-      ? xaRtCrc32cHwOnto(t2)
-      : t2
-  );
-  const t3 = (
-    (tmplRefs.has("rt_sha256_blocks_shani") ||
-      (!(xaAirRtInListP("rt_sha256_blocks_shani", uRefs0) === null)) ||
-      (!(xaAirRtInListP("rt_sha256_blocks_shani", liveRefs) === null)))
-      ? xaAirM4bTrampShaniOnlyIr(t2b)
-      : t2b
-  );
-  const saP = xaObjSaAnchorP(libP, exps, cbs);
-  const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr(null) : null);
-  const mainIr0 = (
-    al_truthy(libP)
-      ? null
-      : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes)
-  );
-  const entryIr = (al_truthy(libP) ? xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0, null) : mainIr0));
-  const pthrIr = xaBeX64EmitPthreadStartTramp(saP);
-  const trampBase0 = reverse(t3);
-  const trampBase = (
-    al_truthy(xaRtFfiBmi2NeededP(keptM))
-      ? xaAppendFast(trampBase0, xaRtFfiBmi2X64Ir())
-      : trampBase0
-  );
   const udata0 = xaBuildUserDataPooled(modf);
   const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
-  const stubRefs = (() => {
+  const preRefs = (() => {
     const __th_1 = xaObjX64CollectRefLbls(udata, tmplRefs);
     const __th_2 = xaObjX64CollectRefLbls(entryIr, __th_1);
     const __th_3 = xaObjX64CollectRefLbls(cbEnterIr, __th_2);
     const __th_4 = xaObjX64CollectRefLbls(expIr, __th_3);
     const __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4);
-    const __th_6 = xaObjX64CollectRefLbls(trampBase, __th_5);
-    const __th_7 = xaObjX64CollectRefLbls(pthrIr, __th_6);
-    const __th_8 = xaObjX64CollectRefLbls(initIr, __th_7);
-    const __th_9 = xaObjX64IrsCollectRefLbls(rtIrs, __th_8);
-    return xaObjX64IrsCollectRefLbls(uIrs, __th_9);
+    const __th_6 = xaObjX64CollectRefLbls(initIr, __th_5);
+    const __th_7 = xaObjX64IrsCollectRefLbls(rtIrs, __th_6);
+    return xaObjX64IrsCollectRefLbls(uIrs, __th_7);
   })();
+  const trampBase = xaObjX64TrampsShaken(null, null, null, (al_truthy(libP) ? libP : hasFfi), null, xaSbHasP("rt_gc_run", keptM), xaRtFfiBmi2NeededP(keptM), preRefs, null);
+  const pthrIr = (
+    (!(al_truthy(xaSbHasP("rt_thr_pthread_start", preRefs))))
+      ? null
+      : xaBeX64EmitPthreadStartTramp(saP)
+  );
+  const stubRefs = xaObjX64CollectRefLbls(pthrIr, xaObjX64CollectRefLbls(trampBase, preRefs));
   const cstubs = xaObjX64CompactStubsLiveM(objAlts, keptM, stubRefs, new Map(), null);
   const codeAll = xaObjFlattenIrsRev([
     entryIr,
@@ -1585,6 +1663,7 @@ function xaObjFinishX64Tmpl(cmod0, topFn, fnLblMap, libP, libPfx, exps, exts, tg
 function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, checkP) {
   const tcR15P = ((!(tgtDesc === null)) ? xaTgtTcR15P(tgtDesc) : null);
   const win64P = ((!(tgtDesc === null)) ? xaTgtWin64AbiP(tgtDesc) : null);
+  const androidP = ((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null);
   const raTgt = xaAirRaTargetForX64Td(tgtDesc);
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0);
@@ -1597,15 +1676,27 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
   const uIrs = tail(ur);
   const expIr = xaBeX64EmitExportCTrampsTd(exps, libPfx, tgtDesc, fnLblMap, libP, xaAirModFuncs(lmod), uIrs);
   const cbIr = xaBeX64EmitCallbackTramps(xaObjNormCbsForX64Loop(cbs, null), tgtDesc, fnLblMap);
-  const exactP = ((!al_truthy(usesJitP)) ? libP : null);
-  const irRefs = (al_truthy(usesJitP) ? null : xaObjX64IrsRtRefs(cons(expIr, cons(cbIr, uIrs)), new Map(), null));
+  const saP = xaObjSaAnchorP(libP, exps, cbs);
+  const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr((al_truthy(tcR15P) ? tcR15P : win64P)) : null);
+  const mainIr0 = (
+    al_truthy(libP)
+      ? null
+      : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes)
+  );
+  const entryIr = (al_truthy(libP) ? xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0, (al_truthy(tcR15P) ? tcR15P : win64P)) : mainIr0));
+  const exactP = al_bool((!al_truthy(usesJitP)));
+  const irRefs = (
+    al_truthy(usesJitP)
+      ? null
+      : xaObjX64IrsRtRefs(cons(entryIr, cons(cbEnterIr, cons(expIr, cons(cbIr, uIrs)))), new Map(), null)
+  );
   const extraRoots = xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls);
   const uRefs0 = (al_truthy(usesJitP) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
   const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
   const objAlts = (
     al_truthy(usesJitP)
       ? null
-      : xaAirRtCompactObjAlts(uRefs0, extraRoots, libP, head(ffiFl), tail(ffiFl))
+      : xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, head(ffiFl), tail(ffiFl), cmod2)
   );
   const linkMode = (
     al_truthy(usesJitP)
@@ -1617,7 +1708,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
     (!al_truthy(usesJitP)) &&
     ((tgtDesc === null) || al_equal(xaTgtName(tgtDesc), "x86-64-linux")) &&
     al_truthy(xaAirM4bTmplHaveP()))) {
-    return xaObjFinishX64Tmpl(cmod0, topFn, fnLblMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2, uIrs, expIr, cbIr, extraRoots, uRefs0, objAlts, linkMode, cbs);
+    return xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raTgt, bcloTbl, bcloRefs0, hasFfi, cmod2, uIrs, expIr, cbIr, saP, cbEnterIr, entryIr, extraRoots, uRefs0, objAlts, linkMode);
   } else {
     const rtPr = xaAirRtShakenModAndLblMapMode(tgtDesc, lmod, extraRoots, null, linkMode);
     const rtMod = head(rtPr);
@@ -1625,7 +1716,7 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
     const bcloRefs1 = xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0));
     const rtModData = xaAirModData(rtMod);
     const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
-    const pswap = xaObjX64AndroidPthreadSwap(((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null), xaAirModFuncs(rtMod));
+    const pswap = xaObjX64AndroidPthreadSwap(androidP, xaAirModFuncs(rtMod));
     const rr = xaObjX64CompileRtTd(head(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc);
     const cmod3 = head(rr);
     const rtIrs = tail(rr);
@@ -1633,57 +1724,36 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
     const modf = head(ipr);
     const initIr = tail(ipr);
     const bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
-    const t0 = xaAirM4bTrampCloIrOpts(null, tcR15P);
-    const t1 = xaAirM4bTrampTryUnwindIrTd(t0, tcR15P, (al_truthy(libP) ? libP : hasFfi));
-    const t2 = xaAirM4bTrampParSbIrTd(t1, tcR15P, ((!(tgtDesc === null)) ? xaTgtAndroidP(tgtDesc) : null));
-    const tRefs = (al_truthy(usesJitP) ? null : xaObjX64RtRefs(lmod, rtMod));
-    const t2b = (
-      (al_truthy(usesJitP) || (!(xaAirRtInListP("rt_crc32c_hw", tRefs) === null)))
-        ? xaRtCrc32cHwOnto(t2)
-        : t2
-    );
-    const t3 = (
-      (al_truthy(usesJitP) || (!(xaAirRtInListP("rt_sha256_blocks_shani", tRefs) === null)))
-        ? xaAirM4bTrampShaniOnlyIr(t2b)
-        : t2b
-    );
-    const saP = xaObjSaAnchorP(libP, exps, cbs);
-    const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr((al_truthy(tcR15P) ? tcR15P : win64P)) : null);
-    const mainIr0 = (
-      al_truthy(libP)
-        ? null
-        : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes)
-    );
-    const entryIr = (al_truthy(libP) ? xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc) : (al_truthy(saP) ? xaObjX64SaAnchorMain(mainIr0, (al_truthy(tcR15P) ? tcR15P : win64P)) : mainIr0));
-    const pthrIr = ((al_truthy(tcR15P) || al_truthy(win64P)) ? null : xaBeX64EmitPthreadStartTramp(saP));
-    const trampBase0 = xaAppendFast(reverse(t3), tail(pswap));
-    const trampBase = (
-      ((!al_truthy(win64P)) && al_truthy(xaRtFfiBmi2NeededPFns(xaAirModFuncs(rtMod))))
-        ? xaAppendFast(trampBase0, xaRtFfiBmi2X64Ir())
-        : trampBase0
-    );
     const udata0 = xaBuildUserDataPooled(modf);
     const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
+    const preRefs = (() => {
+      const __th_1 = xaObjX64CollectRefLbls(udata, new Map());
+      const __th_2 = xaObjX64CollectRefLbls(entryIr, __th_1);
+      const __th_3 = xaObjX64CollectRefLbls(cbEnterIr, __th_2);
+      const __th_4 = xaObjX64CollectRefLbls(expIr, __th_3);
+      const __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4);
+      const __th_6 = xaObjX64CollectRefLbls(initIr, __th_5);
+      const __th_7 = xaObjX64IrsCollectRefLbls(rtIrs, __th_6);
+      return xaObjX64IrsCollectRefLbls(uIrs, __th_7);
+    })();
+    const rtFns = xaAirModFuncs(rtMod);
+    const trampBase = xaObjX64TrampsShaken(tcR15P, androidP, win64P, (al_truthy(libP) ? libP : hasFfi), usesJitP, xaObjA64HasFnP(rtFns, "rt_gc_run"), xaRtFfiBmi2NeededPFns(rtFns), preRefs, tail(pswap));
+    const pthrIr = (
+      (al_truthy(tcR15P) ||
+        al_truthy(win64P) ||
+        ((!al_truthy(usesJitP)) && (!(al_truthy(xaSbHasP("rt_thr_pthread_start", preRefs))))))
+        ? null
+        : xaBeX64EmitPthreadStartTramp(saP)
+    );
     const stubRefs = (
       al_truthy(usesJitP)
         ? null
-        : (() => {
-          const __th_1 = xaObjX64CollectRefLbls(udata, new Map());
-          const __th_2 = xaObjX64CollectRefLbls(entryIr, __th_1);
-          const __th_3 = xaObjX64CollectRefLbls(cbEnterIr, __th_2);
-          const __th_4 = xaObjX64CollectRefLbls(expIr, __th_3);
-          const __th_5 = xaObjX64CollectRefLbls(cbIr, __th_4);
-          const __th_6 = xaObjX64CollectRefLbls(trampBase, __th_5);
-          const __th_7 = xaObjX64CollectRefLbls(pthrIr, __th_6);
-          const __th_8 = xaObjX64CollectRefLbls(initIr, __th_7);
-          const __th_9 = xaObjX64IrsCollectRefLbls(rtIrs, __th_8);
-          return xaObjX64IrsCollectRefLbls(uIrs, __th_9);
-        })()
+        : xaObjX64CollectRefLbls(pthrIr, xaObjX64CollectRefLbls(trampBase, preRefs))
     );
     const cstubs = (
       al_truthy(usesJitP)
         ? null
-        : xaObjX64CompactStubsLive(objAlts, xaAirModFuncs(rtMod), stubRefs, new Map(), null)
+        : xaObjX64CompactStubsLive(objAlts, rtFns, stubRefs, new Map(), null)
     );
     const codeAll = xaObjFlattenIrsRev([
       entryIr,
@@ -1932,15 +2002,22 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
   );
   const expIr = xaObjA64EmitTrampsIndexed(exps, libPfx, tgtDesc, fnLblMap, libP, expIdx, xaBeA64UseLseP(cmod0), null);
   const cbIr = xaBeA64EmitCallbackTrampsLse(cbs, libP, tgtDesc, fnLblMap, xaBeA64UseLseP(cmod0));
-  const exactP = ((!al_truthy(usesJitP)) ? libP : null);
-  const irRefs = (al_truthy(usesJitP) ? null : xaObjA64IrsRtRefs(cons(expIr, cons(cbIr, uIrs)), new Map(), null));
+  const saP = xaObjSaAnchorP(libP, exps, cbs);
+  const mainIr0 = (al_truthy(libP) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
+  const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappers(libPfx) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
+  const exactP = al_bool((!al_truthy(usesJitP)));
+  const irRefs = (
+    al_truthy(usesJitP)
+      ? null
+      : xaObjA64IrsRtRefs(cons(entryIr, cons(expIr, cons(cbIr, uIrs))), new Map(), null)
+  );
   const extraRoots = xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, null, irRefs, bcloFlbls)));
   const uRefs0 = xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null);
   const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
   const objAlts = (
     al_truthy(usesJitP)
       ? null
-      : xaAirRtCompactObjAlts(uRefs0, extraRoots, libP, head(ffiFl), tail(ffiFl))
+      : xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, head(ffiFl), tail(ffiFl), cmod2)
   );
   const linkMode = (
     al_truthy(usesJitP)
@@ -1978,24 +2055,9 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
         )
       )
   );
-  const shaniP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_sha256_blocks_shani", tRefs));
-  const crc32cP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_crc32c_hw", tRefs));
-  const cpuDetP = (
-    al_truthy(usesJitP)
-      ? usesJitP
-      : (al_bool((!al_truthy(appleP))) && al_bool((!al_truthy(libP))))
-  );
-  const trampBase = xaAppendFast(
-    xaObjA64RtTrampsOpts((al_truthy(appleP) ? appleP : xaTgtAndroidP(tgtDesc)), (al_truthy(libP) ? libP : hasFfi), shaniP, crc32cP, cpuDetP),
-    tail(pswap)
-  );
-  const saP = xaObjSaAnchorP(libP, exps, cbs);
-  const mainIr0 = (al_truthy(libP) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
-  const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappers(libPfx) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
-  const pthrIr = (al_truthy(appleP) ? null : xaBeA64EmitPthreadStartTramp());
   const udata0 = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), null);
   const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjA64SaAnchorData()) : udata0);
-  const stubRefs = (
+  const preRefs = (
     al_truthy(usesJitP)
       ? null
       : (() => {
@@ -2003,10 +2065,34 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
         const __th_2 = xaObjA64CollectRefLbls(entryIr, __th_1);
         const __th_3 = xaObjA64CollectRefLbls(expIr, __th_2);
         const __th_4 = xaObjA64CollectRefLbls(cbIr, __th_3);
-        const __th_5 = xaObjA64CollectRefLbls(trampBase, __th_4);
-        const __th_6 = xaObjA64CollectRefLbls(pthrIr, __th_5);
-        return xaObjA64CollectRefLbls(initIr, __th_6);
+        return xaObjA64CollectRefLbls(initIr, __th_4);
       })()
+  );
+  const shaniP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_sha256_blocks_shani", preRefs));
+  const crc32cP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_crc32c_hw", preRefs));
+  const cpuDetP = (
+    al_truthy(usesJitP)
+      ? usesJitP
+      : (
+        (!al_truthy(appleP))
+          ? ((!al_truthy(libP)) ? xaSbHasP("a64_detect_cpu_features", preRefs) : null)
+          : null
+      )
+  );
+  const trampBase = xaAppendFast(
+    xaObjA64RtTrampsShaken((al_truthy(appleP) ? appleP : xaTgtAndroidP(tgtDesc)), (al_truthy(libP) ? libP : hasFfi), usesJitP, xaSbHasP("rt_gc_run", rtNamesM), preRefs, shaniP, crc32cP, cpuDetP),
+    tail(pswap)
+  );
+  const pthrIr = (
+    (al_truthy(appleP) ||
+      ((!al_truthy(usesJitP)) && (!(al_truthy(xaSbHasP("rt_thr_pthread_start", preRefs))))))
+      ? null
+      : xaBeA64EmitPthreadStartTramp()
+  );
+  const stubRefs = (
+    al_truthy(usesJitP)
+      ? null
+      : xaObjA64CollectRefLbls(pthrIr, xaObjA64CollectRefLbls(trampBase, preRefs))
   );
   const cstubs = (
     al_truthy(usesJitP)
@@ -2271,13 +2357,135 @@ function xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, co
   const hmod = (al_truthy(xaObjWasmNoSimdP(td)) ? xaObjNoLoopVecMod(hmod0) : hmod0);
   const modData = xaAirModData(hmod);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
-  const lmod = xaAirOptCompileHmodOpts(null, hmod, null);
+  const lmod0 = xaAirOptCompileHmodOpts(null, hmod, null);
+  const lmod = (al_truthy(xaTgtWasmP(td)) ? xaObjWasmUnspecPrintMod(lmod0) : lmod0);
   const lfuncs = xaAirModFuncs(lmod);
   const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
   const lamDacc = xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
   const cmod0b = xaCmodUpd(cmod0, _data, lamDacc);
   const cmod0p = xaAirPreinternDataLoop(modData, cmod0b);
   return [cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts];
+}
+
+/**
+ * Rewrite `rt_b_print_str` / `rt_b_print_err_str` calls back to `rt_b_print` / `rt_b_print_err` for wasm32
+ * so `xa-be-wasm-spec-print-mod` applies its inline Wasm string-print specialization.
+ */
+// local
+function xaObjWasmUnspecName(nm) {
+  if (al_equal(nm, "rt_b_print_str")) {
+    return "rt_b_print";
+  } else if (al_equal(nm, "rt_b_print_err_str")) {
+    return "rt_b_print_err";
+  } else {
+    return null;
+  }
+}
+
+/** Rewrite `call.rt` instructions `i..n-1` in block instruction vector `insts` for `xa-obj-wasm-unspec-print-mod`. */
+// local
+function xaObjWasmUnspecInsts(insts, i, n, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const rep = (
+      (al_equal(op, "call.rt") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+        ? xaObjWasmUnspecName(al_str(xaAirVOpArg1(head(args))))
+        : null
+    );
+    return xaObjWasmUnspecInsts(insts, al_wrap((i + 1n)), n, cons(
+      (
+        (rep === null)
+          ? ins
+          : xaAirMkInst(
+            xaAirInstDsts(ins),
+            op,
+            cons([sym("imm-sym"), rep], tail(args)),
+            xaAirInstFacts(ins),
+            xaAirInstSrc(ins),
+            xaAirInstAttrs(ins)
+          )
+      ),
+      acc
+    ));
+  }
+}
+
+/** Rewrite `tailcall.rt` terminators and block instructions `bi..nb-1` in `blks` for `xa-obj-wasm-unspec-print-mod`. */
+// local
+function xaObjWasmUnspecBlks(blks, bi, nb, acc) {
+  if ((bi >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const insts = xaAirBlkInsts(b);
+    const t0 = xaAirBlkTerm(b);
+    const top = ((t0 === null) ? "" : al_str(xaAirTermOp(t0)));
+    const targs = ((t0 === null) ? null : xaAirTermArgs(t0));
+    const trep = (
+      (al_equal(top, "tailcall.rt") &&
+        pairp(targs) &&
+        al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))
+        ? xaObjWasmUnspecName(al_str(xaAirVOpArg1(head(targs))))
+        : null
+    );
+    const t1 = (
+      (trep === null)
+        ? t0
+        : xaAirMkTerm(top, cons([sym("imm-sym"), trep], tail(targs)), xaAirTermSrc(t0), xaAirTermAttrs(t0))
+    );
+    return xaObjWasmUnspecBlks(blks, al_wrap((bi + 1n)), nb, cons(
+      xaAirMkBlk(
+        xaAirBlkId(b),
+        xaAirBlkName(b),
+        xaAirBlkParams(b),
+        xaObjWasmUnspecInsts(insts, 0n, xaAirVNinsts(insts), null),
+        t1,
+        xaAirBlkAttrs(b)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Apply `xa-obj-wasm-unspec-blks` across all functions in `fns`. */
+// local
+function xaObjWasmUnspecFns(fns, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(fns);
+    const blks = xaAirFnBlocks(f);
+    return xaObjWasmUnspecFns(tail(fns), cons(
+      xaAirMkFn(
+        xaAirFnName(f),
+        xaAirFnParams(f),
+        xaAirFnRets(f),
+        xaAirFnEffects(f),
+        xaAirFnCaps(f),
+        xaObjWasmUnspecBlks(blks, 0n, xaAirVNblks(blks), null),
+        xaAirFnValtbl(f),
+        xaAirFnValord(f),
+        xaAirFnBlkidx(f),
+        xaAirFnAttrs(f)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Restore `rt_b_print`/`rt_b_print_err` names in lowered `lmod` for wasm32 so Wasm diet specializes them inline. */
+// local
+function xaObjWasmUnspecPrintMod(lmod) {
+  return xaAirMkMod(
+    xaAirModName(lmod),
+    xaAirModData(lmod),
+    xaObjWasmUnspecFns(xaAirModFuncs(lmod), null),
+    xaAirModAttrs(lmod)
+  );
 }
 
 /** True when a wasm32 descriptor carries --wasm-no-simd (or the --wasm-embedded preset) in its slot-8 option map. */

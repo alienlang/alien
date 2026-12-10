@@ -1530,6 +1530,8 @@ private fun xavAmirRtArityBHi(nm: String, c5: Long): Long {
                     nm == "rt_b_pidp" ||
                     nm == "rt_b_parse_lisp" ||
                     nm == "rt_b_par_run" ||
+                    nm == "rt_b_print_str" ||
+                    nm == "rt_b_print_err_str" ||
                     nm == "rt_b_proc_spawn" ||
                     nm == "rt_b_proc_read_line" ||
                     nm == "rt_b_proc_wait" ||

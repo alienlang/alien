@@ -3337,6 +3337,21 @@ func xaAirH2lInstSlow(_ ins: Any?, _ op: Any?, _ dsts: Any?, _ origArgs: Any?, _
             st0
         )
     } else if (op == "call.rt" &&
+        (dsts == nil || (dsts.1 == nil && (d0ty == nil || d0ty == "val"))) &&
+        pairp(args) &&
+        xaListLen(args) == 2 &&
+        xaAirVOpTag(nth(0, args)) == "imm-sym" &&
+        ({
+            let cn = String(xaAirVOpArg1(nth(0, args)))
+            return (cn == "rt_b_print" || cn == "rt_b_print_err")
+        }()) &&
+        xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "string") != nil) {
+        let cn = (String(xaAirVOpArg1(nth(0, args))) == "rt_b_print" ? "rt_b_print_str" : "rt_b_print_err_str")
+        return xaAirH2lEmitInst(
+            xaAirMkInst(dsts, "call.rt", [["imm-sym", cn], nth(1, args)], facts, src, attrs),
+            st0
+        )
+    } else if (op == "call.rt" &&
         pairp(dsts) &&
         dsts.1 == nil &&
         (d0ty == nil || d0ty == "val") &&

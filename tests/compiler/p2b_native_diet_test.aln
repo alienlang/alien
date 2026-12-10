@@ -1,0 +1,436 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p2b_native_diet_test.aln -- P2B native binary-size diet & soundness regression gate
+;;; Verifies aggressive closed-world runtime/trampoline/CLI shaking across Linux x86-64 ELF, Linux AArch64 ELF,
+;;; Apple arm64 Mach-O .o, Win64 COFF .obj, --lib, --acr, -O1/-O2/-g, --verify-ir, alien-ir-verify --image,
+;;; polymorphic print, symbols/quotes, try/catch/catch-return, and GC64K parity.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Discover `qemu-aarch64` via `$HOME/.local/bin` or `PATH` (never hardcodes a user home path).
+(def- find-qemu () -> any (!fs-ro !exec)
+  (let* ((home (sh/getenv-or "HOME" ""))
+         (loc (if (equal home "") "" (cat home "/.local/bin/qemu-aarch64"))))
+    (cond
+      ((and (not (equal loc "")) (sh/exec-p loc)) loc)
+      (t (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))))
+
+;; Print one `[PASS]`/`[FAIL]` diagnostic and return updated failure count.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 300 "..."))) (fx+ fail 1))))
+
+;; Run a compiled executable directly on x86-64 or under `qemu-aarch64` on AArch64.
+(def- run-bin ((bin str) (args (list str)) (qemu any)) -> vec !exec
+  (let ((cmd (cons bin args)))
+    (sh/exec-cmd (if (stringp qemu) (cons qemu cmd) cmd) "")))
+
+;; Compile `src` to an executable (`--bin`) and verify its byte-size ratchet.
+(def- check-bin-sz ((alien str) (src str) (out str) (flags (list str)) (max-b i64) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (append (list alien) (append flags (list "--file" src "--bin" out))) ""))
+         (sz (if (and (fx= (at r 0) 0) (sh/file-p out)) (sh/file-size out) -1)))
+    (chk (and (fx= (at r 0) 0) (fx> sz 0) (fx<= sz max-b))
+      (cat lbl " (" (str sz) " B <= " (str max-b) " B)")
+      (cat "rc=" (str (at r 0)) " sz=" (str sz) " err=" (s/trim (at r 2)))
+      fail)))
+
+;; Compile `src` to a relocatable object (`--out-obj`) and verify its byte-size ratchet.
+(def- check-obj-sz ((alien str) (src str) (out str) (flags (list str)) (max-b i64) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (append (list alien) (append flags (list "--file" src "--out-obj" out))) ""))
+         (sz (if (and (fx= (at r 0) 0) (sh/file-p out)) (sh/file-size out) -1)))
+    (chk (and (fx= (at r 0) 0) (fx> sz 0) (fx<= sz max-b))
+      (cat lbl " (" (str sz) " B <= " (str max-b) " B)")
+      (cat "rc=" (str (at r 0)) " sz=" (str sz) " err=" (s/trim (at r 2)))
+      fail)))
+
+;; Dump `(rt-air-v1 ...)` for `src` and verify with `alien-ir-verify --image` plus dead-routine absence.
+(def- check-image-clean ((comp str) (irv str) (src str) (wd str) (tag str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((elf (sh/path-join wd (cat tag "_img.elf")))
+         (dmp (sh/path-join wd (cat tag "_img.dump")))
+         (m (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--arg" elf "--arg" dmp "--args" "(t)") ""))
+         (txt (if (and (fx= (at m 0) 0) (sh/file-p dmp)) (read-file dmp) ""))
+         (v (if (fx= (at m 0) 0) (sh/exec-cmd (list irv "--air-file" dmp "--image" elf) "") (vec 1 "" "dump failed")))
+         (clean (and (not (s/contains txt "(rt \"rt_gc_run\""))
+                     (not (s/contains txt "(rt \"rt_w1s_parse_lisp_core\""))
+                     (not (s/contains txt "(rt \"rt_b_format_sexp\""))
+                     (not (s/contains txt "(rt \"rt_freeze_const_globals\""))
+                     (not (s/contains txt "(rt \"rt_intern_buf\""))
+                     (not (s/contains txt "(stub \"rt_b_xa_try\""))
+                     (not (s/contains txt "(stub \"rt_jit_invoke_tramp\"")))))
+    (->> fail
+      (chk (fx= (at v 0) 0) (cat tag ": alien-ir-verify --image PASS") (cat (at m 2) (at v 1) (at v 2)))
+      (chk clean (cat tag ": omits GC/parse/fmt/freeze/intern/try/jit") (cat "dump len=" (str (len txt)))))))
+
+;; Verify generic CLI compatibility on a zero-arity scalar binary (`min_x64` / `hello_x64`), including byte-exact `--out`.
+(def- check-scalar-cli ((min-bin str) (hel-bin str) (wd str) (qemu any) (tag str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((outp (sh/path-join wd (cat tag "_out.txt")))
+         (r1 (run-bin min-bin '("--call" "main") qemu))
+         (r2 (run-bin min-bin '("--call" "main" "--args" "()") qemu))
+         (r3 (run-bin min-bin (list "--call" "main" "--out" outp) qemu))
+         (r4 (run-bin min-bin '("--call" "main" "--profile-json" "--gc-stats" "--gc-size" "65536") qemu))
+         (r5 (run-bin min-bin '("--bogus-flag") qemu))
+         (r6 (run-bin min-bin '("--int-arg" "abc" "--call" "main") qemu))
+         (r7 (run-bin min-bin '("--int-arg" "1" "--call" "main") qemu))
+         (r8 (run-bin hel-bin '("--call" "main") qemu))
+         (r9 (run-bin min-bin '("--args" "(1)") qemu))
+         (otxt (if (sh/file-p outp) (read-file outp) "")))
+    (->> fail
+      (chk (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) "42")) (cat tag " --call main -> 42") (at r1 2))
+      (chk (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "42")) (cat tag " --call main --args () -> 42") (at r2 2))
+      (chk (and (fx= (at r3 0) 0) (equal otxt "42")) (cat tag " --out writes byte-exact 42 (no newline)") (cat "got=" otxt " len=" (str (len otxt))))
+      (chk (and (fx= (at r4 0) 0) (equal (s/trim (at r4 1)) "42")
+                (s/contains (at r4 2) "{\"profile\":[]}") (s/contains (at r4 2) "GC_COLLECTIONS="))
+        (cat tag " --profile-json --gc-stats --gc-size 65536") (at r4 2))
+      (chk (fx= (at r5 0) 2) (cat tag " unknown flag exits 2") (str (at r5 0)))
+      (chk (fx= (at r6 0) 2) (cat tag " invalid --int-arg exits 2") (str (at r6 0)))
+      (chk (fx= (at r7 0) 1) (cat tag " --int-arg on 0-arity exits 1 (arity)") (cat (str (at r7 0)) " " (at r7 2)))
+      (chk (and (fx= (at r8 0) 0) (s/contains (at r8 1) "hi") (s/contains (at r8 1) "0"))
+        (cat tag " hello prints hi + 0") (cat (at r8 1) (at r8 2)))
+      (chk (fx= (at r9 0) 0) (cat tag " --args (1) without --call exits 0") (cat (str (at r9 0)) " " (at r9 2))))))
+
+;; Sweep all 9 `env -i X=...` alignment lengths (0..8 bytes) on `--call main --args "()"` to catch argv mod-8 pointer bugs.
+(def- check-env-sweep-loop ((bin str) (qemu any) (xs (list str)) (tag str) (fail i64)) -> i64 (!io !exec)
+  (if (null xs)
+    fail
+    (let* ((x (car xs))
+           (base (list bin "--call" "main" "--args" "()"))
+           (cmd (cons "env" (cons "-i" (cons (cat "X=" x) (if (stringp qemu) (cons qemu base) base)))))
+           (r (sh/exec-cmd cmd ""))
+           (f1 (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "42"))
+                 (cat tag " env -i X=" x " --args () -> 42")
+                 (cat "rc=" (str (at r 0)) " out=" (s/trim (at r 1)) " err=" (s/trim (at r 2)))
+                 fail)))
+      (check-env-sweep-loop bin qemu (cdr xs) tag f1))))
+
+;; Verify `(def main (x) x)` round-trips arbitrary `--args` values without scalar-printer misrouting.
+(def- check-id-args-loop ((bin str) (qemu any) (cases (list (list str))) (tag str) (fail i64)) -> i64 (!io !exec)
+  (if (null cases)
+    fail
+    (let* ((c (car cases))
+           (arg (nth 0 c))
+           (want (nth 1 c))
+           (r (run-bin bin (list "--call" "main" "--args" arg) qemu))
+           (f1 (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want))
+                 (cat tag " id --args " arg " -> " want)
+                 (cat "rc=" (str (at r 0)) " out=" (s/trim (at r 1)) " err=" (s/trim (at r 2)))
+                 fail)))
+      (check-id-args-loop bin qemu (cdr cases) tag f1))))
+
+;; Parse decimal integer right after `key=` inside `text`, returning -1 when absent.
+(def- parse-kv-i64 ((text str) (key str)) -> i64
+  (let ((pos (string-find text key 0)))
+    (if (fx< pos 0)
+      -1
+      (let* ((i0 (fx+ pos (len key)))
+             (n (len text))
+             (i1 (parse-kv-digits text i0 n)))
+        (if (fx> i1 i0) (int (sub text i0 i1)) -1)))))
+
+;; Scan forward over ASCII digits starting at `i` in `text` of length `n`.
+(def- parse-kv-digits ((text str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx< (byte text i) 48) (fx> (byte text i) 57))
+    i
+    (parse-kv-digits text (fx+ i 1) n)))
+
+;; Regression checks for parameterized `--args`, `--file-arg`, 8-way argv alignment sweep, `--out` byte parity, and soft-nursery GC.
+(def- run-cli-regressions ((alien str) (qemu any) (wd str) (min-x str) (min-a str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((id-s (sh/path-join wd "id_arg.aln"))
+         (fa-s (sh/path-join wd "farg.aln"))
+         (rs-s (sh/path-join wd "ret_str.aln"))
+         (rt-s (sh/path-join wd "ret_t.aln"))
+         (gc-s (sh/path-join wd "alloc_gc.aln"))
+         (ag4-s (sh/path-join wd "ag4.aln"))
+         (pay-f (sh/path-join wd "payload.txt"))
+         (_w1 (write-file id-s "(def main (x) x)\n"))
+         (_w2 (write-file fa-s "(def main ((s str)) -> i64 (len s))\n"))
+         (_w3 (write-file rs-s "(def main () \"hello\")\n"))
+         (_w4 (write-file rt-s "(def main () t)\n"))
+         (_w5 (write-file gc-s "(def lp (n acc) (if (fx= n 0) (len acc) (lp (fx- n 1) (cons n (if (fx> (len acc) 1000) nil acc)))))\n(def main () (lp 2000000 nil))\n"))
+         (_w6 (write-file ag4-s "(def lp (n acc) (if (fx= n 0) (len acc) (lp (fx- n 1) (cons n (if (fx> (len acc) 1000) nil acc)))))\n(def k () (quote (1 (2 \"x\") #(3 4) 5)))\n(def main () (let ((q (k))) (lp 2000000 nil) (list q (k) (eq q (k)))))\n"))
+         (_w7 (write-file pay-f "alien-file-arg-regression-29!"))
+         (id-x (sh/path-join wd "id_x64")) (id-a (sh/path-join wd "id_a64"))
+         (fa-o1 (sh/path-join wd "fa_o1")) (fa-o2 (sh/path-join wd "fa_o2")) (fa-a (sh/path-join wd "fa_a64"))
+         (rs-x (sh/path-join wd "rs_x64")) (rt-x (sh/path-join wd "rt_x64"))
+         (gc-x (sh/path-join wd "gc_x64")) (ag4-x (sh/path-join wd "ag4_x64"))
+         (c1 (sh/exec-cmd (list alien "-O2" "--file" id-s "--bin" id-x) ""))
+         (c2 (sh/exec-cmd (list alien "-O1" "--file" fa-s "--bin" fa-o1) ""))
+         (c3 (sh/exec-cmd (list alien "-O2" "--file" fa-s "--bin" fa-o2) ""))
+         (c4 (sh/exec-cmd (list alien "-O2" "--file" rs-s "--bin" rs-x) ""))
+         (c5 (sh/exec-cmd (list alien "-O2" "--file" rt-s "--bin" rt-x) ""))
+         (c6 (sh/exec-cmd (list alien "-O2" "--file" gc-s "--bin" gc-x) ""))
+         (c7 (sh/exec-cmd (list alien "-O2" "--file" ag4-s "--bin" ag4-x) ""))
+         (cases '(("(foo)" "foo") ("(1.5)" "1.5") ("((1 2))" "(1 2)") ("(#(1 2))" "#(1 2)")
+                  ("('x)" "'x") ("(99999999999999999999999)" "99999999999999999999999")))
+         (envs '("" "A" "AB" "ABC" "ABCD" "ABCDE" "ABCDEF" "ABCDEFG" "ABCDEFGH"))
+         (f0 (chk (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0) (fx= (at c4 0) 0)
+                       (fx= (at c5 0) 0) (fx= (at c6 0) 0) (fx= (at c7 0) 0))
+               "CLI/GC regression binaries compile" (cat (at c1 2) (at c2 2) (at c6 2)) fail))
+         (f1 (check-id-args-loop id-x nil cases "x64" f0))
+         (rfa1 (run-bin fa-o1 (list "--call" "main" "--file-arg" pay-f) nil))
+         (rfa2 (run-bin fa-o2 (list "--call" "main" "--file-arg" pay-f) nil))
+         (ors-p (sh/path-join wd "out_str.txt"))
+         (ort-p (sh/path-join wd "out_t.txt"))
+         (rrs (run-bin rs-x (list "--call" "main" "--out" ors-p) nil))
+         (rrt (run-bin rt-x (list "--call" "main" "--out" ort-p) nil))
+         (rgc (run-bin gc-x '("--call" "main" "--gc-stats") nil))
+         (rag4 (run-bin ag4-x '("--call" "main" "--gc-stats") nil))
+         (gc-c (parse-kv-i64 (at rgc 2) "GC_COLLECTIONS="))
+         (gc-p (parse-kv-i64 (at rgc 2) "PEAK_LIVE="))
+         (ag4-c (parse-kv-i64 (at rag4 2) "GC_COLLECTIONS="))
+         (f2 (->> f1
+               (chk (and (fx= (at rfa1 0) 0) (equal (s/trim (at rfa1 1)) "29")) "x64 -O1 --file-arg -> 29" (cat (str (at rfa1 0)) " " (at rfa1 2)))
+               (chk (and (fx= (at rfa2 0) 0) (equal (s/trim (at rfa2 1)) "29")) "x64 -O2 --file-arg -> 29" (cat (str (at rfa2 0)) " " (at rfa2 2)))
+               (chk (and (fx= (at rrs 0) 0) (equal (read-file ors-p) "\"hello\"")) "x64 --out string byte-exact (no newline)" (read-file ors-p))
+               (chk (and (fx= (at rrt 0) 0) (equal (read-file ort-p) "t")) "x64 --out t byte-exact (no newline)" (read-file ort-p))
+               (chk (and (fx= (at rgc 0) 0) (fx>= gc-c 10) (fx> gc-p 0) (fx<= gc-p 2000000))
+                 (cat "alloc_gc soft nursery: GC_COLLECTIONS=" (str gc-c) " PEAK_LIVE=" (str gc-p))
+                 (at rgc 2))
+               (chk (and (fx= (at rag4 0) 0) (fx>= ag4-c 10) (s/contains (at rag4 1) "t)"))
+                 (cat "ag4 quoted const + soft nursery: GC_COLLECTIONS=" (str ag4-c))
+                 (cat (at rag4 1) " " (at rag4 2)))
+               (check-env-sweep-loop min-x nil envs "x64"))))
+    (if (stringp qemu)
+      (let* ((ca1 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" id-s "--bin" id-a) ""))
+             (ca2 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" fa-s "--bin" fa-a) ""))
+             (f3 (chk (and (fx= (at ca1 0) 0) (fx= (at ca2 0) 0)) "a64 CLI regression binaries compile" (cat (at ca1 2) (at ca2 2)) f2))
+             (f4 (check-id-args-loop id-a qemu cases "a64" f3))
+             (rfaa (run-bin fa-a (list "--call" "main" "--file-arg" pay-f) qemu)))
+        (->> f4
+          (chk (and (fx= (at rfaa 0) 0) (equal (s/trim (at rfaa 1)) "29")) "a64 --file-arg -> 29" (cat (str (at rfaa 0)) " " (at rfaa 2)))
+          (check-env-sweep-loop min-a qemu envs "a64")))
+      (progn (print "  [SKIP] AArch64 CLI regressions: qemu-aarch64 not found") f2))))
+
+;; Check valid zero-arity `--args` inputs (all rc 0, stdout `42`).
+(def- check-zero-good-args ((bin str) (qemu any) (xs (list str)) (tag str) (fail i64)) -> i64 (!io !exec)
+  (if (null xs)
+    fail
+    (let* ((a (car xs))
+           (r (run-bin bin (list "--call" "main" "--args" a) qemu))
+           (f1 (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "42"))
+                 (cat tag " zero --args valid -> 42")
+                 (cat "arg=" a " rc=" (str (at r 0)) " out=" (s/trim (at r 1)) " err=" (s/trim (at r 2)))
+                 fail)))
+      (check-zero-good-args bin qemu (cdr xs) tag f1))))
+
+;; Check malformed or extra-form zero-arity `--args` inputs (all nonzero exit).
+(def- check-zero-bad-args ((bin str) (qemu any) (xs (list str)) (tag str) (fail i64)) -> i64 (!io !exec)
+  (if (null xs)
+    fail
+    (let* ((a (car xs))
+           (r (run-bin bin (list "--call" "main" "--args" a) qemu))
+           (f1 (chk (not (fx= (at r 0) 0))
+                 (cat tag " zero --args bad (" a ") -> nonzero")
+                 (cat "rc=" (str (at r 0)) " out=" (s/trim (at r 1)))
+                 fail)))
+      (check-zero-bad-args bin qemu (cdr xs) tag f1))))
+
+;; Run a binary with `ALIEN_GC_STATS=1` in the environment (directly on x64 or under `qemu` on AArch64).
+(def- run-bin-gc-env ((bin str) (qemu any)) -> vec !exec
+  (let ((base (if (stringp qemu) (list qemu bin) (list bin))))
+    (sh/exec-cmd (cons "env" (cons "ALIEN_GC_STATS=1" base)) "")))
+
+;; R2 regressions: `def-`/CLI soft-nursery GC, zero-arity `--args` reader parity, and `--out-elf-hex` non-clobber.
+(def- run-r2-regressions ((alien str) (qemu any) (wd str) (min-x str) (min-a str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((gp-s (sh/path-join wd "gc_priv.aln"))
+         (gc-s (sh/path-join wd "gc_cli.aln"))
+         (bh-s (sh/path-join wd "bad_hex.aln"))
+         (oh-s (sh/path-join wd "odd_hex.aln"))
+         (gh-s (sh/path-join wd "good_hex.aln"))
+         (sent-f (sh/path-join wd "hex_sentinel.bin"))
+         (new-f (sh/path-join wd "hex_never.bin"))
+         (good-f (sh/path-join wd "hex_good.bin"))
+         (_w1 (write-file gp-s "(def- lp (n acc) (if (fx= n 0) (len acc) (lp (fx- n 1) (cons n (if (fx> (len acc) 1000) nil acc)))))\n(def main () (lp 2000000 nil))\n"))
+         (_w2 (write-file gc-s "(def- lp (n acc) (if (fx= n 0) (len acc) (lp (fx- n 1) (cons n (if (fx> (len acc) 1000) nil acc)))))\n(def xa-cli-main () -> i64 (progn (lp 2000000 nil) 0))\n"))
+         (_w3 (write-file bh-s "(def main () \"4142zz\")\n"))
+         (_w4 (write-file oh-s "(def main () \"414\")\n"))
+         (_w5 (write-file gh-s "(def main () \"414243\")\n"))
+         (_w6 (write-file sent-f "SENTINEL_UNTOUCHED"))
+         (gp-x (sh/path-join wd "gp_x64")) (gc-x (sh/path-join wd "gc_cli_x64"))
+         (bh-x (sh/path-join wd "bh_x64")) (oh-x (sh/path-join wd "oh_x64")) (gh-x (sh/path-join wd "gh_x64"))
+         (c1 (sh/exec-cmd (list alien "-O2" "--file" gp-s "--bin" gp-x) ""))
+         (c2 (sh/exec-cmd (list alien "-O2" "--file" gc-s "--bin" gc-x) ""))
+         (c3 (sh/exec-cmd (list alien "-O2" "--file" bh-s "--bin" bh-x) ""))
+         (c4 (sh/exec-cmd (list alien "-O2" "--file" oh-s "--bin" oh-x) ""))
+         (c5 (sh/exec-cmd (list alien "-O2" "--file" gh-s "--bin" gh-x) ""))
+         (rgp (run-bin gp-x '("--call" "main" "--gc-stats") nil))
+         (rgc (run-bin-gc-env gc-x nil))
+         (rbh (run-bin bh-x (list "--call" "main" "--out-elf-hex" sent-f) nil))
+         (roh (run-bin oh-x (list "--call" "main" "--out-elf-hex" sent-f) nil))
+         (rbn (run-bin bh-x (list "--call" "main" "--out-elf-hex" new-f) nil))
+         (rgh (run-bin gh-x (list "--call" "main" "--out-elf-hex" good-f) nil))
+         (gp-c (parse-kv-i64 (at rgp 2) "GC_COLLECTIONS="))
+         (gc-c (parse-kv-i64 (at rgc 2) "GC_COLLECTIONS="))
+         (good-args '("" " " "nil" "NIL" "; c\n()" "( ;x\n)"))
+         (bad-args '("(" ")" "()()" "nil ()" "#()"))
+         (f1 (->> fail
+               (chk (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0) (fx= (at c4 0) 0) (fx= (at c5 0) 0))
+                 "R2 regression binaries compile" (cat (at c1 2) (at c2 2) (at c3 2)))
+               (chk (and (fx= (at rgp 0) 0) (fx>= gp-c 10))
+                 (cat "x64 def- alloc_gc soft nursery: GC_COLLECTIONS=" (str gp-c)) (at rgp 2))
+               (chk (and (fx= (at rgc 0) 0) (fx>= gc-c 10))
+                 (cat "x64 xa-cli-main alloc_gc ALIEN_GC_STATS=1: GC_COLLECTIONS=" (str gc-c)) (at rgc 2))
+               (check-zero-good-args min-x nil good-args "x64")
+               (check-zero-bad-args min-x nil bad-args "x64")
+               (chk (and (not (fx= (at rbh 0) 0)) (not (fx= (at roh 0) 0)) (equal (read-file sent-f) "SENTINEL_UNTOUCHED"))
+                 "x64 --out-elf-hex bad/odd hex leaves sentinel untouched" (read-file sent-f))
+               (chk (and (not (fx= (at rbn 0) 0)) (not (sh/file-p new-f)))
+                 "x64 --out-elf-hex bad hex creates no output file" (str (at rbn 0)))
+               (chk (and (fx= (at rgh 0) 0) (equal (read-file good-f) "ABC"))
+                 "x64 --out-elf-hex valid hex writes decoded bytes" (cat (str (at rgh 0)) " " (at rgh 2))))))
+    (if (stringp qemu)
+      (let* ((gp-a (sh/path-join wd "gp_a64"))
+             (gc-a (sh/path-join wd "gc_cli_a64"))
+             (ca1 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" gp-s "--bin" gp-a) ""))
+             (ca2 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" gc-s "--bin" gc-a) ""))
+             (rgpa (run-bin gp-a '("--call" "main" "--gc-stats") qemu))
+             (rgca (run-bin-gc-env gc-a qemu))
+             (gpa-c (parse-kv-i64 (at rgpa 2) "GC_COLLECTIONS="))
+             (gca-c (parse-kv-i64 (at rgca 2) "GC_COLLECTIONS=")))
+        (->> f1
+          (chk (and (fx= (at ca1 0) 0) (fx= (at ca2 0) 0)) "a64 R2 GC binaries compile" (cat (at ca1 2) (at ca2 2)))
+          (chk (and (fx= (at rgpa 0) 0) (fx>= gpa-c 10))
+            (cat "a64 def- alloc_gc soft nursery: GC_COLLECTIONS=" (str gpa-c)) (at rgpa 2))
+          (chk (and (fx= (at rgca 0) 0) (fx>= gca-c 10))
+            (cat "a64 xa-cli-main alloc_gc ALIEN_GC_STATS=1: GC_COLLECTIONS=" (str gca-c)) (at rgca 2))
+          (check-zero-good-args min-a qemu good-args "a64")
+          (check-zero-bad-args min-a qemu bad-args "a64")))
+      (progn (print "  [SKIP] AArch64 R2 GC/--args regressions: qemu-aarch64 not found") f1))))
+
+;; Run all P2B size ratchets, `--image` checks, and CLI parity across x64, AArch64, Mach-O, Win64 COFF, and mini_alien.
+(def- run-ratchets ((repo str) (alien str) (comp str) (irv str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((min-s (sh/path-join wd "min.aln"))
+         (hel-s (sh/path-join wd "hello.aln"))
+         (cli-s (sh/path-join wd "cli.aln"))
+         (bcl-s (sh/path-join wd "bare_cli.aln"))
+         (lib-s (sh/path-join wd "lib_add1.aln"))
+         (mini-s (sh/path-join repo "bench/mini_alien.aln"))
+         (_w1 (write-file min-s "(def main () -> i64 42)\n"))
+         (_w2 (write-file hel-s "(def main () !io (print \"hi\\n\") 0)\n"))
+         (_w3 (write-file cli-s "(def xa-cli-main () -> i64 !io (print \"hi\\n\") 0)\n"))
+         (_w4 (write-file bcl-s "(def xa-cli-main () -> i64 42)\n"))
+         (_w5 (write-file lib-s "(def add1 ((x i64)) -> i64 (fx+ x 1))\n(export-c \"c_add1\" add1 ((x i64)) -> i64)\n"))
+         (min-x (sh/path-join wd "min_x64")) (min-x2 (sh/path-join wd "min_x64_o2")) (min-xg (sh/path-join wd "min_x64_g"))
+         (hel-x (sh/path-join wd "hello_x64")) (cli-x (sh/path-join wd "cli_x64")) (bcl-x (sh/path-join wd "bare_x64"))
+         (min-a (sh/path-join wd "min_a64")) (min-a2 (sh/path-join wd "min_a64_o2"))
+         (hel-a (sh/path-join wd "hello_a64")) (bcl-a (sh/path-join wd "bare_a64"))
+         (f1 (->> fail
+               (check-bin-sz alien min-s min-x '("-O1") 24576 "min_x64 -O1")
+               (check-bin-sz alien min-s min-x2 '("-O2" "--verify-ir") 24576 "min_x64 -O2 --verify-ir")
+               (check-bin-sz alien min-s min-xg '("-g") 36000 "min_x64 -g")
+               (check-bin-sz alien hel-s hel-x '("-O2" "--verify-ir") 24576 "hello_x64 -O2 --verify-ir")
+               (check-bin-sz alien cli-s cli-x '("-O2" "--verify-ir") 18432 "cli_x64 -O2 --verify-ir")
+               (check-bin-sz alien bcl-s bcl-x '("-O2" "--verify-ir") 18432 "bare_cli_x64 -O2 --verify-ir")
+               (check-bin-sz alien bcl-s bcl-a '("-O2" "--target" "aarch64-linux") 14336 "bare_cli_a64 -O2")
+               (check-bin-sz alien min-s min-a '("-O1" "--target" "aarch64-linux") 22528 "min_a64 -O1")
+               (check-bin-sz alien min-s min-a2 '("-O2" "--target" "aarch64-linux") 22528 "min_a64 -O2")
+               (check-bin-sz alien hel-s hel-a '("-O2" "--target" "aarch64-linux") 22528 "hello_a64 -O2")
+               (check-obj-sz alien hel-s (sh/path-join wd "hello_m4.o") '("--target" "aarch64-apple-darwin") 14336 "hello_m4.o Mach-O")
+               (check-obj-sz alien min-s (sh/path-join wd "min_m4.o") '("--target" "aarch64-apple-darwin") 14336 "min_m4.o Mach-O")
+               (check-obj-sz alien hel-s (sh/path-join wd "hello_x64.o") nil 16384 "hello_x64.o ELF")
+               (check-obj-sz alien hel-s (sh/path-join wd "hello_win64.obj") '("--target" "x86-64-pc-windows-msvc") 18432 "hello_win64.obj COFF")
+               (check-obj-sz alien lib-s (sh/path-join wd "lib_x64.o") '("-O2" "--lib") 65536 "--lib x64 .o")
+               (check-obj-sz alien lib-s (sh/path-join wd "lib_m4.o") '("-O2" "--lib" "--target" "aarch64-apple-darwin") 55296 "--lib Mach-O .o")
+               (check-obj-sz alien lib-s (sh/path-join wd "lib_w64.obj") '("-O2" "--lib" "--target" "x86-64-pc-windows-msvc") 69632 "--lib Win64 .obj")
+               (check-bin-sz alien mini-s (sh/path-join wd "mini_o1") '("-O1") 316000 "mini_alien -O1")
+               (check-bin-sz alien mini-s (sh/path-join wd "mini_o2") '("-O2") 328000 "mini_alien -O2")
+               (check-bin-sz alien mini-s (sh/path-join wd "mini_a64") '("-O1" "--target" "aarch64-linux") 284000 "mini_alien aarch64")
+               (check-image-clean comp irv min-s wd "min")
+               (check-image-clean comp irv hel-s wd "hello")
+               (check-image-clean comp irv cli-s wd "cli")
+               (check-scalar-cli min-x2 hel-x wd nil "x64")))
+         (r-g (run-bin min-xg '("--call" "main") nil))
+         (r-c (run-bin cli-x nil nil))
+         (f2 (->> f1
+               (chk (and (fx= (at r-g 0) 0) (equal (s/trim (at r-g 1)) "42")) "min_x64 -g runs -> 42" (at r-g 2))
+               (chk (and (fx= (at r-c 0) 0) (equal (s/trim (at r-c 1)) "hi")) "cli_x64 prints hi" (at r-c 2))))
+         (f3 (if (stringp qemu)
+               (let ((ra1 (run-bin min-a '("--call" "main") qemu)))
+                 (->> f2
+                   (chk (and (fx= (at ra1 0) 0) (equal (s/trim (at ra1 1)) "42")) "min_a64 -O1 runs -> 42" (at ra1 2))
+                   (check-scalar-cli min-a2 hel-a wd qemu "a64")))
+               (progn (print "  [SKIP] AArch64 runs: qemu-aarch64 not found") f2))))
+    (run-r2-regressions alien qemu wd min-x2 min-a2
+      (run-cli-regressions alien qemu wd min-x2 min-a2 f3))))
+
+;; Build and verify one soundness fixture across x64 `-O1`, `-O2 --verify-ir`, `GC64K`, and AArch64 (`qemu`).
+(def- check-sound-one ((alien str) (qemu any) (wd str) (tag str) (src-txt str) (extra (list str))
+                       (args (list str)) (want str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (sh/path-join wd (cat tag ".aln")))
+         (_w (write-file src src-txt))
+         (b1 (sh/path-join wd (cat tag "_o1")))
+         (b2 (sh/path-join wd (cat tag "_o2")))
+         (ba (sh/path-join wd (cat tag "_a64")))
+         (c2-fl (if (and (pairp extra) (equal (car extra) "--acr")) '("-O2") '("-O2" "--verify-ir")))
+         (c1 (sh/exec-cmd (append (list alien "-O1") (append extra (list "--file" src "--bin" b1))) ""))
+         (c2 (sh/exec-cmd (append (list alien) (append c2-fl (append extra (list "--file" src "--bin" b2)))) ""))
+         (ca (sh/exec-cmd (append (list alien "-O2" "--target" "aarch64-linux") (append extra (list "--file" src "--bin" ba))) ""))
+         (f1 (chk (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at ca 0) 0))
+               (cat tag ": compiles -O1, -O2 --verify-ir, aarch64")
+               (cat (at c1 2) (at c2 2) (at ca 2)) fail)))
+    (if (not (fx= f1 fail))
+      f1
+      (let* ((r1 (run-bin b1 args nil))
+             (r2 (run-bin b2 args nil))
+             (rg (run-bin b2 (append '("--gc-size" "65536") args) nil))
+             (f2 (chk (and (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) want)
+                           (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) want)
+                           (fx= (at rg 0) 0) (equal (s/trim (at rg 1)) want))
+                   (cat tag ": x64 -O1 == -O2 == GC64K (" want ")")
+                   (cat "o1=" (s/trim (at r1 1)) " o2=" (s/trim (at r2 1)) " gc=" (s/trim (at rg 1))) f1)))
+        (if (stringp qemu)
+          (let ((ra (run-bin ba args qemu)))
+            (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) want))
+              (cat tag ": aarch64 parity (" want ")") (cat (str (at ra 0)) " " (s/trim (at ra 1))) f2))
+          (progn (print (cat "  [SKIP] " tag " aarch64 run: qemu-aarch64 not found")) f2))))))
+
+;; Run soundness fixtures: polymorphic print, symbols/quotes, symbol-free `t`, try/catch/catch-return, --acr, GC64K.
+(def- run-soundness ((alien str) (qemu any) (wd str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((poly-print (cat "(def xa-cli-main () -> i64 !io\n"
+                          "  (print \"str-fast\")\n"
+                          "  (print 42 3.5 '(1 2) #(a b) (put (map) \"k\" 9))\n"
+                          "  0)\n"))
+         (sym-src (cat "(def xa-cli-main () -> i64 !io\n"
+                       "  (let* ((s1 'hello_sym)\n"
+                       "         (s2 (string-to-symbol \"HELLO_SYM\"))\n"
+                       "         (q '(alpha #(beta 1) \"g\"))\n"
+                       "         (ok (and (eq s1 s2) (eq 't t) (equal (symbol-to-string t) \"t\")\n"
+                       "                  (eq (car q) 'alpha) (eq (at (cadr q) 0) 'beta))))\n"
+                       "    (print (if ok \"SYM_OK\" \"SYM_BAD\")) 0))\n"))
+         (t-only (cat "(def main () -> str\n"
+                      "  (if (and (symbolp t) (eq t t) (equal (symbol-to-string t) \"t\")) \"T_OK\" \"T_BAD\"))\n"))
+         (try-src (cat "(def- f-catch () (catch-return (with-arena (return-val 77))))\n"
+                       "(def xa-cli-main () -> i64 (!io !try)\n"
+                       "  (let* ((r1 (xa-try (lambda () (error \"boom\"))))\n"
+                       "         (r2 (xa-try (lambda () (+ 20 22))))\n"
+                       "         (r3 (f-catch)))\n"
+                       "    (print (if (and (eq (at r1 0) 'err) (eq (at r2 0) 'ok) (= (at r2 1) 42) (= r3 77))\n"
+                       "             \"TRY_OK\" \"TRY_BAD\")) 0))\n"))
+         (gc-src (cat "(def- mk ((n i64) (acc list)) -> list (if (fx<= n 0) acc (mk (fx- n 1) (cons n acc))))\n"
+                      "(def main () -> i64 (len (mk 4000 nil)))\n"))
+         (acr-src "(def w (p) !actors (send p 1180591620717411303424))\n(def main () (!actors) (let ((me (self))) (spawn w (list me)) (recv)))\n"))
+    (->> fail
+      (check-sound-one alien qemu wd "poly_print" poly-print nil nil "str-fast\n42 3.5 (1 2) #(a b) #<map:1>")
+      (check-sound-one alien qemu wd "syms_quotes" sym-src nil nil "SYM_OK")
+      (check-sound-one alien qemu wd "t_only" t-only nil '("--call" "main" "--raw") "T_OK")
+      (check-sound-one alien qemu wd "try_catch" try-src nil nil "TRY_OK")
+      (check-sound-one alien qemu wd "gc64k_stress" gc-src nil '("--call" "main") "4000")
+      (check-sound-one alien qemu wd "acr_smoke" acr-src '("--acr") '("--call" "main") "1180591620717411303424"))))
+
+;; Entrypoint: run all P2B native binary-size diet ratchets and soundness checks.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((cwd (sh/cwd))
+         (repo (sh/getenv-or "ALIEN_REPO" (if (null cwd) "." cwd)))
+         (alien (sh/path-join repo "build/alien"))
+         (comp (sh/path-join repo "build/alien-compiler"))
+         (irv (sh/path-join repo "build/alien-ir-verify"))
+         (qemu (find-qemu)))
+    (if (not (and (sh/exec-p alien) (sh/exec-p comp) (sh/exec-p irv)))
+      (progn (print "FAIL: missing build/alien, build/alien-compiler, or build/alien-ir-verify") 1)
+      (sh/with-temp-dir "p2b-native-diet"
+        (lambda ((wd str))
+          (print "=== P2B Native Binary-Size Diet & Soundness Suite ===")
+          (let* ((f1 (run-ratchets repo alien comp irv qemu wd 0))
+                 (f2 (run-soundness alien qemu wd f1)))
+            (print (cat "=== p2b_native_diet_test: FAIL=" (str f2) " ==="))
+            (if (fx= f2 0) 0 1)))))))

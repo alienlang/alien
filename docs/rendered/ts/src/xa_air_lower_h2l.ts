@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 169 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -964,11 +964,44 @@ export function xaAirH2lEmitInst(ins: unknown, st: unknown): unknown {
   return xaAirH2lStPushInst(st, ins);
 }
 
+/** Specialize 1-arg `tailcall.rt rt_b_print` / `rt_b_print_err` on a proven `"string"` argument to `rt_b_print*_str`. */
+// local
+function xaAirH2lSpecPrintTerm(term: unknown, kmap: unknown): unknown {
+  if (((!(term === null)) && al_equal(al_str(xaAirTermOp(term)), "tailcall.rt"))) {
+    const args = xaAirTermArgs(term);
+    if ((pairp(args) &&
+      (xaListLen(args) === 2n) &&
+      al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")) &&
+      al_truthy((() => {
+        const cn = al_str(xaAirVOpArg1(nth(0n, args)));
+        return (al_equal(cn, "rt_b_print") || al_equal(cn, "rt_b_print_err"));
+      })()) &&
+      al_truthy(xaAirH2lOpIsKindP(nth(1n, args), kmap, "string")))) {
+      const cn = (
+        al_equal(al_str(xaAirVOpArg1(nth(0n, args))), "rt_b_print")
+          ? "rt_b_print_str"
+          : "rt_b_print_err_str"
+      );
+      return xaAirMkTerm(
+        "tailcall.rt",
+        [[sym("imm-sym"), cn], nth(1n, args)],
+        xaAirTermSrc(term),
+        xaAirTermAttrs(term)
+      );
+    } else {
+      return term;
+    }
+  } else {
+    return term;
+  }
+}
+
 /**
  * Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
  * carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
  */
 export function xaAirH2lCloseBlk(term: unknown, st: unknown): unknown {
+  const term_2 = xaAirH2lSpecPrintTerm(term, xaAirH2lStKmap(st));
   const hdr = al_vec_ref(st, 4n);
   const insts0 = reverse(xaAirH2lStInsts(st));
   const battrs = ((hdr === null) ? null : al_vec_ref(hdr, 2n));
@@ -977,12 +1010,12 @@ export function xaAirH2lCloseBlk(term: unknown, st: unknown): unknown {
     (!(f64m === null))
       ? (
         (al_len(f64m) > 0n)
-          ? (al_truthy(xaAirVHasAttrP(battrs, "cold")) ? xaAirH2lB3SinkTermP(term) : null)
+          ? (al_truthy(xaAirVHasAttrP(battrs, "cold")) ? xaAirH2lB3SinkTermP(term_2) : null)
           : null
       )
       : null
   );
-  const rw = (al_truthy(b3P) ? xaAirH2lB3BoxAtSinkL(insts0, term, f64m, st) : [insts0, term, st]);
+  const rw = (al_truthy(b3P) ? xaAirH2lB3BoxAtSinkL(insts0, term_2, f64m, st) : [insts0, term_2, st]);
   const fblk = (
     (hdr === null)
       ? [null, null, nth(0n, rw), nth(1n, rw), null]
@@ -1310,7 +1343,9 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
       al_equal(rtn, "rt_b_mmap_file") ||
       al_equal(rtn, "rt_b_read_file") ||
       al_equal(rtn, "rt_b_bytes_concat") ||
-      al_equal(rtn, "rt_b_strbuf_to_str"))) {
+      al_equal(rtn, "rt_b_strbuf_to_str") ||
+      al_equal(rtn, "rt_b_print_str") ||
+      al_equal(rtn, "rt_b_print_err_str"))) {
       return "string";
     } else if ((al_equal(rtn, "rt_b_vec") || al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set"))) {
       return "vec";

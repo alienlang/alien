@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 58 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 69 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -38,11 +38,16 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Set up the native thread/heap and find xa-cli-main in the finished export table. */
-function xaAirM4bTrampStartPrefixIr(acc) {
+/** Set up the native thread/heap and find xa-cli-main in the finished export table (optional `--` list build). */
+function xaAirM4bTrampStartPrefixIrOpts(ddP, acc) {
   const __th_1 = acc;
   const __th_2 = xaAirM4bTrampStartPrefixIrA(__th_1);
-  return xaAirM4bTrampStartPrefixIrB(__th_2);
+  return xaAirM4bTrampStartPrefixIrBOpts(ddP, __th_2);
+}
+
+/** Set up the native thread/heap and find xa-cli-main in the finished export table. */
+function xaAirM4bTrampStartPrefixIr(acc) {
+  return xaAirM4bTrampStartPrefixIrOpts(true, acc);
 }
 
 /** Segment A of `xa-air-m4b-tramp-start-prefix-ir`: emits `_start`. */
@@ -147,8 +152,8 @@ function xaAirM4bTrampStartPrefixIrA(acc) {
 }
 
 /** Segment B of `xa-air-m4b-tramp-start-prefix-ir`: continues `_start` (`.Lm4b_env_nogc` .. `.Lm4b_chk_climain`). */
-function xaAirM4bTrampStartPrefixIrB(acc) {
-  return xaAsm(
+function xaAirM4bTrampStartPrefixIrBOpts(ddP, acc) {
+  const a0 = xaAsm(
     acc,
     movRi(7n, 0n),
     movRi(6n, 131072n),
@@ -210,8 +215,11 @@ function xaAirM4bTrampStartPrefixIrB(acc) {
     leaRip(7n, "m4b_str_t_raw"),
     movRi(6n, 1n),
     call("rt_intern_buf"),
-    movRipr("rt_val_t", 0n),
-    call("m4b_parse_cli_dashdash"),
+    movRipr("rt_val_t", 0n)
+  );
+  const a1 = (al_truthy(ddP) ? xaAsm(a0, call("m4b_parse_cli_dashdash")) : a0);
+  return xaAsm(
+    a1,
     call("xa_init_program"),
     call("rt_freeze_const_globals"),
     movRrip(0n, "rt_opt_sbworker"),
@@ -224,6 +232,11 @@ function xaAirM4bTrampStartPrefixIrB(acc) {
     call("rt_find_export"),
     cmpRi(0n, 0n)
   );
+}
+
+/** Default segment B of `xa-air-m4b-tramp-start-prefix-ir` including `m4b_parse_cli_dashdash`. */
+function xaAirM4bTrampStartPrefixIrB(acc) {
+  return xaAirM4bTrampStartPrefixIrBOpts(true, acc);
 }
 
 /** Call the custom CLI and preserve its exit status, profiling and GC-stat epilogue. */
@@ -300,12 +313,23 @@ function xaAirM4bTrampStartExitIr(acc) {
   );
 }
 
+/** Emit M4b low-level startup/CLI helpers with optional `m4b_parse_cli_dashdash` (only needed when `cli-args` is live). */
+function xaAirM4bTrampCliHelpersIrOpts(ddP, acc) {
+  const a = (() => {
+    const __th_1 = acc;
+    const __th_2 = xaAirM4bTrampCliHelpersIrA(__th_1);
+    return xaAirM4bTrampCliHelpersIrB(__th_2);
+  })();
+  if (al_truthy(ddP)) {
+    return xaAirM4bTrampCliHelpersIrC(a);
+  } else {
+    return a;
+  }
+}
+
 /** Emit M4b low-level startup/CLI helpers (`m4b_detect_cpu_features`, `m4b_cstr_eq/len`, `m4b_write_u64`, `m4b_print_gc_stats`, `--` parser). */
 function xaAirM4bTrampCliHelpersIr(acc) {
-  const __th_1 = acc;
-  const __th_2 = xaAirM4bTrampCliHelpersIrA(__th_1);
-  const __th_3 = xaAirM4bTrampCliHelpersIrB(__th_2);
-  return xaAirM4bTrampCliHelpersIrC(__th_3);
+  return xaAirM4bTrampCliHelpersIrOpts(true, acc);
 }
 
 /** Emit the startup feature detector and the C-string equality helper. */
@@ -1284,50 +1308,55 @@ function xaAirM4bTrampCliCallIrG(acc) {
   );
 }
 
-/** Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode. */
-function xaAirM4bTrampCloIrOpts(acc, tcR15P) {
-  const acc1 = (
-    al_truthy(tcR15P)
-      ? xaAsm(
-        acc,
-        label("rt_gc_entry"),
-        push(5n),
-        movRr(5n, 4n),
-        pushI(2n),
-        push(3n),
-        push(14n),
-        call("rt_gc_run"),
-        pop(14n),
-        pop(3n),
-        movRr(4n, 5n),
-        pop(5n),
-        ret()
-      )
-      : xaAsm(
-        acc,
-        label("rt_gc_entry"),
-        push(5n),
-        movRr(5n, 4n),
-        pushI(3n),
-        push(3n),
-        push(14n),
-        push(15n),
-        call("rt_gc_run"),
-        pop(15n),
-        pop(14n),
-        pop(3n),
-        movRr(4n, 5n),
-        pop(5n),
-        ret()
-      )
-  );
-  const __th_1 = acc1;
-  const __th_2 = xaAirM4bTrampCloIrOptsA(__th_1);
-  return xaAirM4bTrampCloIrOptsB(__th_2);
+/** Emit M4b `rt_gc_entry` (when `gc-p`), `rt_call_clo`, `rt_tail_guard*` (when `tguard-p`), and `rt_call_clo_vec` (when `cvec-p`). */
+function xaAirM4bTrampCloIrShaken(acc, tcR15P, gcP, tguardP, cvecP) {
+  const a0 = ((!al_truthy(gcP)) ? acc : (al_truthy(tcR15P) ? xaAsm(
+    acc,
+    label("rt_gc_entry"),
+    push(5n),
+    movRr(5n, 4n),
+    pushI(2n),
+    push(3n),
+    push(14n),
+    call("rt_gc_run"),
+    pop(14n),
+    pop(3n),
+    movRr(4n, 5n),
+    pop(5n),
+    ret()
+  ) : xaAsm(
+    acc,
+    label("rt_gc_entry"),
+    push(5n),
+    movRr(5n, 4n),
+    pushI(3n),
+    push(3n),
+    push(14n),
+    push(15n),
+    call("rt_gc_run"),
+    pop(15n),
+    pop(14n),
+    pop(3n),
+    movRr(4n, 5n),
+    pop(5n),
+    ret()
+  )));
+  const a1 = xaAirM4bTrampCloIrCoreA(a0);
+  const a2 = (al_truthy(tguardP) ? xaAirRtEmitTailGuardX64Onto(a1) : a1);
+  if (al_truthy(cvecP)) {
+    return xaAirM4bTrampCloIrOptsB(a2);
+  } else {
+    return a2;
+  }
 }
 
-/** Segment A of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo`. */
-function xaAirM4bTrampCloIrOptsA(acc) {
+/** Emit M4b `rt_gc_entry`, `rt_call_clo`, and `rt_call_clo_vec` with optional tc-r15 2-root GC mode. */
+function xaAirM4bTrampCloIrOpts(acc, tcR15P) {
+  return xaAirM4bTrampCloIrShaken(acc, tcR15P, true, true, true);
+}
+
+/** Segment A core of `rt_call_clo` (without `rt_tail_guard`, emitted conditionally by caller). */
+function xaAirM4bTrampCloIrCoreA(acc) {
   return xaAsm(
     acc,
     label("rt_call_clo"),
@@ -1389,9 +1418,13 @@ function xaAirM4bTrampCloIrOptsA(acc) {
     label(".Lm4b_cclo_4"),
     movRm(1n, 0n, 24n),
     label(".Lm4b_cclo_go"),
-    jmpR(11n),
-    xaAirRtEmitTailGuardX64Onto
+    jmpR(11n)
   );
+}
+
+/** Segment A of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo` plus `rt_tail_guard`. */
+function xaAirM4bTrampCloIrOptsA(acc) {
+  return xaAirRtEmitTailGuardX64Onto(xaAirM4bTrampCloIrCoreA(acc));
 }
 
 /** Segment B of `xa-air-m4b-tramp-clo-ir-opts`: emits `rt_call_clo_vec`. */
@@ -1891,6 +1924,44 @@ function xaAirM4bPatchR15TryLoop(ir, acc) {
   }
 }
 
+/** Take instructions from forward IR `ir` up to `(0 stop-lbl)`, returning reversed onto `acc`. */
+// local
+function xaAirM4bTakeUntilLbl(ir, stopLbl, acc) {
+  if ((ir === null)) {
+    return acc;
+  } else if ((pairp(head(ir)) && (head(head(ir)) === 0n) && al_equal(nth(1n, head(ir)), stopLbl))) {
+    return acc;
+  } else {
+    return xaAirM4bTakeUntilLbl(tail(ir), stopLbl, cons(head(ir), acc));
+  }
+}
+
+/** Emit only `rt_catch_barrier`, `rt_bad_ret`, and `rt_unwind_return` (without `rt_b_xa_try`), honoring `tc-r15-p`. */
+function xaAirM4bTrampCatchOnlyIrTd(acc, tcR15P) {
+  const fwd = reverse(xaAirM4bTakeUntilLbl(reverse(xaAirM4bTrampTryIrA(null)), "rt_b_xa_try", null));
+  if (al_truthy(tcR15P)) {
+    return xaAsm(
+      xaRevPrepend(xaAirM4bPatchR15TryLoop(fwd, null), acc),
+      label("rt_m4b_ur_arena_r15"),
+      push(5n),
+      movRr(5n, 4n),
+      push(7n),
+      push(9n),
+      andRi(4n, -16n),
+      movRm(7n, 9n, 8n),
+      movRr(6n, 9n),
+      call("rt_arena_unwind_to"),
+      leaRm(4n, 5n, -16n),
+      pop(9n),
+      pop(7n),
+      pop(5n),
+      ret()
+    );
+  } else {
+    return xaRevPrepend(fwd, acc);
+  }
+}
+
 /**
  * Emit M4b try/unwind trampolines with optional tc-r15 2-root mode (preserving exact stack frame offsets); ffi-p
  * selects the try trampoline that also unwinds c-str FFI buffers (see xa-air-m4b-tramp-try-unwind-ir-opts).
@@ -2355,23 +2426,162 @@ function xaAirM4bTrampShaniIr(acc) {
   return xaAirM4bTrampShaniOnlyIr(xaRtCrc32cHwOnto(acc));
 }
 
-/** Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export. */
-function xaAirM4bTrampolineIrOpts(cliMainP) {
-  const a0 = xaAirM4bTrampStartPrefixIr(null);
+/** Emit only `rt_clone_thread` (Linux `clone`), omitting `rt_sb_longjmp` and `rt_jit_invoke_tramp`. */
+function xaAirM4bTrampCloneOnlyIr(acc) {
+  return xaAsm(
+    acc,
+    label("rt_clone_thread"),
+    andRi(2n, -16n),
+    subRi(2n, 32n),
+    movMr(2n, 0n, 7n),
+    movMr(2n, 8n, 6n),
+    movMr(2n, 16n, 1n),
+    movRi(0n, 0n),
+    movMr(2n, 24n, 0n),
+    movRi(7n, 331520n),
+    movRr(6n, 2n),
+    movRi(2n, 0n),
+    movRi(10n, 0n),
+    movRi(8n, 0n),
+    movRi(0n, 56n),
+    syscall(),
+    cmpRi(0n, 0n),
+    jcc("ne", ".Lm4b_ct_parent"),
+    movRm(14n, 4n, 0n),
+    movRm(15n, 4n, 8n),
+    movRm(3n, 4n, 16n),
+    addRi(4n, 32n),
+    movRi(7n, 4097n),
+    movRr(6n, 3n),
+    movRi(0n, 158n),
+    syscall(),
+    cmpRi(0n, 0n),
+    jcc("l", ".Lm4b_ct_fail"),
+    movGsr(0n, 3n),
+    movRi(5n, 0n),
+    movRgs(12n, 16n),
+    movRgs(13n, 24n),
+    movRgs(0n, 504n),
+    cmpRi(0n, 0n),
+    jcc("ne", ".Lm4b_ct_slok"),
+    movRr(0n, 4n),
+    subRi(0n, 262144n),
+    movGsr(504n, 0n),
+    label(".Lm4b_ct_slok"),
+    movRr(0n, 14n),
+    movRr(7n, 15n),
+    movRi(3n, 7n),
+    movRi(14n, 7n),
+    movRi(15n, 7n),
+    callR(0n),
+    xorRr(7n, 7n),
+    movRi(0n, 60n),
+    syscall(),
+    label(".Lm4b_ct_fail"),
+    movRi(7n, 1n),
+    movRi(0n, 60n),
+    syscall(),
+    label(".Lm4b_ct_parent"),
+    ret()
+  );
+}
+
+/** Emit compact non-JIT `rt_sb_longjmp` and raw-mode `rt_jit_invoke_tramp` (24 B; denies sandbox modes != 0). */
+function xaAirM4bTrampSbljRawIr(acc, tcR15P) {
+  const a1 = (
+    al_truthy(tcR15P)
+      ? xaAsm(
+        acc,
+        label("rt_sb_longjmp"),
+        movRr(0n, 7n),
+        movRgs(5n, 344n),
+        movRgs(4n, 352n),
+        movRgs(3n, 376n),
+        movRgs(14n, 384n),
+        movRgs(11n, 360n),
+        jmpR(11n)
+      )
+      : xaAsm(
+        acc,
+        label("rt_sb_longjmp"),
+        movRr(0n, 7n),
+        movRgs(5n, 344n),
+        movRgs(4n, 352n),
+        movRgs(3n, 376n),
+        movRgs(14n, 384n),
+        movRgs(15n, 392n),
+        movRgs(11n, 360n),
+        jmpR(11n)
+      )
+  );
+  return xaAsm(
+    a1,
+    label("rt_jit_invoke_tramp"),
+    cmpRi(1n, 0n),
+    jcc("ne", ".Lm4b_jit_raw_deny"),
+    movRi(0n, 0n),
+    movGsr(200n, 0n),
+    movRr(11n, 7n),
+    jmp(".Lm4b_cclo_unpack"),
+    label(".Lm4b_jit_raw_deny"),
+    movRi(0n, 7n),
+    ret()
+  );
+}
+
+/** Emit shaken x86-64 concurrency/sandbox trampolines for object builds (`--out-obj`). */
+function xaAirM4bTrampParSbIrShaken(acc, tcR15P, androidP, cloneP, sbljP, fullSbP) {
+  if (al_truthy(fullSbP)) {
+    return xaAirM4bTrampParSbIrTd(acc, tcR15P, androidP);
+  } else {
+    const a1 = ((!al_truthy(cloneP)) ? acc : (al_truthy(tcR15P) ? xaAsm(acc, label("rt_clone_thread"), movRi(0n, -38n), ret()) : xaAirM4bTrampCloneOnlyIr(acc)));
+    if (al_truthy(sbljP)) {
+      return xaAirM4bTrampSbljRawIr(a1, tcR15P);
+    } else {
+      return a1;
+    }
+  }
+}
+
+/**
+ * Assemble the x86-64 static ELF startup and trampoline prefix according to bitmask `mask`:
+ * 1=cli-main, 2=gc_entry, 4=try/unwind, 8=clone_thread, 16=full-sb-jit, 32=tail_guard, 64=call_clo_vec, 128=dashdash, 256=sblj+raw-jit, 512=crc32c.
+ */
+function xaAirM4bTrampolineIrMask(mask) {
+  const cliMainP = al_bool((!((mask & 1n) === 0n)));
+  const gcP = al_bool((!((mask & 2n) === 0n)));
+  const tryP = al_bool((!((mask & 4n) === 0n)));
+  const cloneP = al_bool((!((mask & 8n) === 0n)));
+  const fullSbP = al_bool((!((mask & 16n) === 0n)));
+  const tguardP = al_bool((!((mask & 32n) === 0n)));
+  const cvecP = al_bool((!((mask & 64n) === 0n)));
+  const ddP = al_bool((!((mask & 128n) === 0n)));
+  const sbljP = al_bool((!((mask & 256n) === 0n)));
+  const crcP = al_bool((!((mask & 512n) === 0n)));
+  const catchP = al_bool((!((mask & 1024n) === 0n)));
+  const a0 = xaAirM4bTrampStartPrefixIrOpts(ddP, null);
   const a1 = xaAsm(a0, jcc("e", (al_truthy(cliMainP) ? ".Lm4b_exit0" : ".Lm4b_nocli")));
   const a2 = xaAirM4bTrampStartCustomIr(a1);
   const a3 = (al_truthy(cliMainP) ? a2 : xaAirM4bTrampStartGenericIr(a2));
-  const a4 = xaAirM4bTrampCliHelpersIr(xaAirM4bTrampStartExitIr(a3));
+  const a4 = xaAirM4bTrampCliHelpersIrOpts(ddP, xaAirM4bTrampStartExitIr(a3));
   const a5 = (al_truthy(cliMainP) ? a4 : xaAirM4bTrampCliCallIr(a4));
-  return reverse(
-    (() => {
-      const __th_1 = a5;
-      const __th_2 = xaAirM4bTrampCloIr(__th_1);
-      const __th_3 = xaAirM4bTrampTryUnwindIr(__th_2);
-      const __th_4 = xaAirM4bTrampParSbIr(__th_3);
-      return xaRtCrc32cHwOnto(__th_4);
-    })()
-  );
+  const a6 = xaAirM4bTrampCloIrShaken(a5, null, gcP, tguardP, cvecP);
+  const a7 = (al_truthy(tryP) ? xaAirM4bTrampTryUnwindIr(a6) : (al_truthy(catchP) ? xaAirM4bTrampCatchOnlyIrTd(a6, null) : a6));
+  const a8 = (al_truthy(fullSbP) ? xaAirM4bTrampParSbIr(a7) : (() => {
+    const b0 = (al_truthy(cloneP) ? xaAirM4bTrampCloneOnlyIr(a7) : a7);
+    if (al_truthy(sbljP)) {
+      return xaAirM4bTrampSbljRawIr(b0, null);
+    } else {
+      return b0;
+    }
+  })());
+  const a9 = (al_truthy(crcP) ? xaRtCrc32cHwOnto(a8) : xaRtCrc32cDetectOnto(a8));
+  return reverse(a9);
+}
+
+/** Assemble the startup path, leaving out the generic dispatcher only for a proven custom CLI export. */
+function xaAirM4bTrampolineIrOpts(cliMainP) {
+  return xaAirM4bTrampolineIrMask((al_truthy(cliMainP) ? 1023n : 1022n));
 }
 
 /** General-purpose trampoline layout used by JIT hosts and by template/self-test tooling. */

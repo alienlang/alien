@@ -415,6 +415,7 @@ func xaBeA64RtFixedArity1(_ rtName: Any?) -> Any? {
                 rtName == "rt_b_char_code" ||
                 rtName == "rt_b_functionp" ||
                 rtName == "rt_b_mmap_file" ||
+                rtName == "rt_b_print_str" ||
                 rtName == "rt_b_proc_wait" ||
                 rtName == "rt_b_read_file" ||
                 rtName == "rt_b_slice_len" ||
@@ -545,7 +546,8 @@ private func xaBeA64RtFixedArity1G2(_ rtName: Any?) -> Any? {
             return -1
         }
     case 18:
-        if (rtName == "rt_b_recv_deadline" ||
+        if (rtName == "rt_b_print_err_str" ||
+            rtName == "rt_b_recv_deadline" ||
             rtName == "rt_b_recv_mbox_raw" ||
             rtName == "rt_b_string_length" ||
             rtName == "rt_b_f64_vec_sum_u") {

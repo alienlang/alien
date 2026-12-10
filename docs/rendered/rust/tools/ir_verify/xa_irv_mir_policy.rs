@@ -1621,6 +1621,8 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_pidp") ||
                 (nm == "rt_b_parse_lisp") ||
                 (nm == "rt_b_par_run") ||
+                (nm == "rt_b_print_str") ||
+                (nm == "rt_b_print_err_str") ||
                 (nm == "rt_b_proc_spawn") ||
                 (nm == "rt_b_proc_read_line") ||
                 (nm == "rt_b_proc_wait") ||

@@ -405,6 +405,7 @@
     (112 (cond
            ((or (equal rt-name "rt_b_pairp") (equal rt-name "rt_b_pidp")
                 (equal rt-name "rt_b_parse_lisp") (equal rt-name "rt_b_par_run")
+                (equal rt-name "rt_b_print_str") (equal rt-name "rt_b_print_err_str")
                 (equal rt-name "rt_b_proc_spawn") (equal rt-name "rt_b_proc_read_line")
                 (equal rt-name "rt_b_proc_wait")) 1)
            ((or (equal rt-name "rt_b_pmap") (equal rt-name "rt_b_pmap_vec")

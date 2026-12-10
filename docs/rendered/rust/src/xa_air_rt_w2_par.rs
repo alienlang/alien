@@ -5350,17 +5350,24 @@ pub fn xa_air_rt_w2p_sym_sweep_routines() -> Val {
             vec![sym("attrs"), sym("noguard")],
             vec![sym("tc-store"), sym("weak-sym-dirty"), 0],
             vec![
-                sym("memset"),
+                sym("let"),
                 vec![
-                    sym("i64->ptr"),
                     vec![
-                        sym("+"),
-                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_sym_buckets"]], 0],
-                        131072
+                        sym("bkts"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_sym_buckets"]], 0]
                     ]
                 ],
-                vec![sym("trunc"), sym("i8"), 0],
-                2048
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("bkts"), 0],
+                    vec![
+                        sym("memset"),
+                        vec![sym("i64->ptr"), vec![sym("+"), sym("bkts"), 131072]],
+                        vec![sym("trunc"), sym("i8"), 0],
+                        2048
+                    ]
+                ]
             ]
         ],
         vec![

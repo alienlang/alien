@@ -2899,6 +2899,38 @@ private func xaAirRtCoreVecIoPart3() -> Any? {
             "->",
             ["val"],
             ["tailcall", "rt_print_fd", 2, "argc", "argv"]
+        ],
+        [
+            "routine",
+            "rt_b_print_str",
+            [["s", "val"]],
+            "->",
+            ["val"],
+            [
+                "if",
+                ["and", ["==", ["tc-load", "sandbox"], 2], ["==", ["and", ["tc-load", "caps-mask"], 1], 0]],
+                ["call-void", "rt_sb_cap_err"]
+            ],
+            ["if", ["!=", ["and", ["val->i64", "s"], 7], 2], ["call-void", "rt_err_type"]],
+            ["call-void", "rt_write_cstr", 1, "s"],
+            ["call-void", "rt_write_cstr", 1, ["data", "rt_d_nl"]],
+            ["ret", "s"]
+        ],
+        [
+            "routine",
+            "rt_b_print_err_str",
+            [["s", "val"]],
+            "->",
+            ["val"],
+            [
+                "if",
+                ["and", ["==", ["tc-load", "sandbox"], 2], ["==", ["and", ["tc-load", "caps-mask"], 1], 0]],
+                ["call-void", "rt_sb_cap_err"]
+            ],
+            ["if", ["!=", ["and", ["val->i64", "s"], 7], 2], ["call-void", "rt_err_type"]],
+            ["call-void", "rt_write_cstr", 2, "s"],
+            ["call-void", "rt_write_cstr", 2, ["data", "rt_d_nl"]],
+            ["ret", "s"]
         ]
     ]
 }
@@ -3308,6 +3340,23 @@ private func xaAirRtCoreVecIoPart5() -> Any? {
                     ]
                 ],
                 ["if", ["!=", "json_flag", 0], ["call-void", "rt_write_cstr", 2, ["data", "rt_d_profj_end"]]]
+            ]
+        ],
+        [
+            "routine",
+            "rt_print_profile_empty",
+            [["json_flag", "i64"]],
+            "->",
+            nil,
+            ["attrs", "noguard"],
+            [
+                "if",
+                ["!=", "json_flag", 0],
+                [
+                    "progn",
+                    ["call-void", "rt_write_cstr", 2, ["data", "rt_d_profj_hdr"]],
+                    ["call-void", "rt_write_cstr", 2, ["data", "rt_d_profj_end"]]
+                ]
             ]
         ],
         [

@@ -1416,6 +1416,8 @@ template <typename Tk = AlVal, typename Tv = AlVal>
           al_equal(rt_name, "rt_b_pidp") ||
           al_equal(rt_name, "rt_b_parse_lisp") ||
           al_equal(rt_name, "rt_b_par_run") ||
+          al_equal(rt_name, "rt_b_print_str") ||
+          al_equal(rt_name, "rt_b_print_err_str") ||
           al_equal(rt_name, "rt_b_proc_spawn") ||
           al_equal(rt_name, "rt_b_proc_read_line") ||
           al_equal(rt_name, "rt_b_proc_wait")) {
