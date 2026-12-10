@@ -318,9 +318,9 @@ function xacAirDbgArgs(opts, spec) {
 }
 
 /**
- * Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects and Apple Silicon Mach-O
- * `--out-obj` / `--link-staticlib`), or nil when it can or was not given. A `--debug-prefix-map` needs `-g` and the
- * form OLD=NEW with a non-empty OLD.
+ * Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects, Apple Silicon Mach-O
+ * `--out-obj` / `--link-staticlib`, and Windows x64 COFF `--out-obj` / `--link-staticlib`), or nil when it can
+ * or was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
  */
 /** @param {XacOpts} opts @returns {unknown} */
 function xacDebugInfoErr(opts) {
@@ -334,13 +334,18 @@ function xacDebugInfoErr(opts) {
     return null;
   } else if ((al_truthy(xacNonX64TargetP(opts)) &&
     (!al_truthy(xacA64TargetP(opts))) &&
-    (!al_truthy(xacAppleTargetP(opts))))) {
-    return ("-g is not supported for --target " + (opts.get("target") ?? null) + " yet (x86-64/AArch64 Linux and Apple Silicon Mach-O only, see docs/DEBUG-INFO.md)");
+    (!al_truthy(xacAppleTargetP(opts))) &&
+    (!al_truthy(xacWindowsTargetP(opts))))) {
+    return ("-g is not supported for --target " + (opts.get("target") ?? null) + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, and Windows x64 COFF only, see docs/DEBUG-INFO.md)");
   } else if ((al_truthy(xacAppleTargetP(opts)) &&
     ((!((opts.get("link-exe") ?? null) === null)) ||
       (!((opts.get("link-shared") ?? null) === null)) ||
       (!((opts.get("darwin-tmp-link") ?? null) === null))))) {
     return ("-g is not supported with " + ((!((opts.get("link-shared") ?? null) === null)) ? "--link-shared" : ((!((opts.get("link-exe") ?? null) === null)) ? "--link-exe" : "temporary linking")) + " on Apple targets (Mach-O debug info lives in the .o for dsymutil/lldb; use --out-obj <path.o> -g and link with clang, or --link-staticlib <path.a> -g)");
+  } else if ((al_truthy(xacWindowsTargetP(opts)) &&
+    ((!((opts.get("link-exe") ?? null) === null)) ||
+      (!((opts.get("link-shared") ?? null) === null))))) {
+    return ("-g is not supported with " + ((!((opts.get("link-shared") ?? null) === null)) ? "--link-shared" : "--link-exe") + " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)");
   } else if ((al_truthy((opts.get("xao-cache") ?? null)) || al_truthy((opts.get("auto-xao") ?? null)))) {
     return "-g is not supported with --xao-cache or --auto-xao yet";
   } else {
