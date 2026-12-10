@@ -50,7 +50,7 @@
 #define RT_DMA_AG_CHUNK (4u << 20)
 #define RT_DMA_RS_DEPTH 8u
 #define RT_DMA_RS_CHUNK (1u << 20)
-#define RT_DMA_RS_MAX_JOBS 64u
+#define RT_DMA_RS_MAX_JOBS 512u
 #define RT_DMA_CP_MAX_JOBS 32u
 #define RT_DMA_HELPERS 3
 #define RT_DMA_CTL_BYTES 8192u
@@ -94,6 +94,8 @@ typedef struct {
     uint64_t g0;
     uint64_t n_chunks;
     size_t sh_bytes;
+    size_t chunk_bytes;
+    int ar_mode; /* 0 = RS avg, 1 = AR sum, 2 = AR mean */
     bool bf16;
     uint64_t timeout_ms;
 } RtDmaRsJob;
@@ -107,19 +109,21 @@ typedef struct {
 } RtDmaCpJob;
 
 typedef struct {
-    int mode; /* 0 = avg_all, 1 = acc_f32 */
+    int mode; /* 0 = reduce_all (with scale), 1 = acc_f32 */
     const uint8_t *srcs[RT_DMA_MAX_W];
     int W;
     uint8_t *dst;
     const float *fsrc;
     float *fdst;
     size_t n_elems;
+    float scale;
     bool bf16;
     bool overwrite;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     atomic_uint_fast64_t gen;
     atomic_int done;
+    atomic_int sleeping;
     atomic_int stop;
     int n_help;
     bool started;
@@ -150,11 +154,13 @@ typedef struct {
     uint64_t ag_gseq;
     uint64_t rs_gseq;
     uint64_t rs_slot_last[RT_DMA_RS_DEPTH];
+    bool rs_slot_ar[RT_DMA_RS_DEPTH];
     /* Background RS worker thread + ring queue */
     bool rs_thr_started;
     pthread_t rs_thr;
     pthread_mutex_t rs_mu;
     pthread_cond_t rs_cv;
+    pthread_cond_t rs_space_cv;
     pthread_cond_t rs_idle_cv;
     atomic_bool rs_stop;
     atomic_bool rs_fault;
@@ -176,6 +182,7 @@ typedef struct {
     pthread_t cp_thr;
     pthread_mutex_t cp_mu;
     pthread_cond_t cp_cv;
+    pthread_cond_t cp_space_cv;
     pthread_cond_t cp_idle_cv;
     atomic_bool cp_stop;
     atomic_bool cp_fault;
@@ -212,11 +219,20 @@ static inline size_t rt_dma_rs_out_off(const RtDmaChan *c, int owner, uint64_t s
            ((size_t)owner * RT_DMA_RS_DEPTH + (size_t)slot) * RT_DMA_RS_CHUNK;
 }
 
+/* Contiguous AR output buffer: [slot] (RT_DMA_RS_CHUNK bytes). Each rank backs its 1/W page-aligned
+ * slice of the 1 MiB slot locally (100% NUMA-local for full 1 MiB chunks; sub-1 MiB chunks occupy
+ * the contiguous prefix [0, len) so H2D stays a single DMA transfer). */
+static inline size_t rt_dma_ar_out_off(const RtDmaChan *c, uint64_t slot) {
+    size_t in_total = (size_t)c->W * (size_t)c->W * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
+    size_t rs_out_total = (size_t)c->W * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
+    return rt_dma_rs_in_base(c) + in_total + rs_out_total + (size_t)slot * RT_DMA_RS_CHUNK;
+}
+
 static inline size_t rt_dma_total_bytes(int W) {
     return RT_DMA_CTL_BYTES
          + (size_t)W * RT_DMA_AG_DEPTH * RT_DMA_AG_CHUNK
          + (size_t)W * (size_t)W * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK
-         + (size_t)W * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
+         + ((size_t)W + 1u) * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
 }
 
 /* CP SHM layout: [kv: W x 2 x kv_stride][dkv_in: W x 2 x dkv_stride][dkv_acc: W x dkv_stride]. */
@@ -235,14 +251,15 @@ static inline size_t rt_dma_cp_dkv_acc_off(const RtDmaChan *c, int owner) {
     return kv_tot + in_tot + (size_t)owner * c->cp_dkv_stride;
 }
 
-/* Reduces W BF16 or F32 buffers in rank order 0..W-1 in FP32, scales by inv_w, and writes exact dtype to dst. */
-static void rt_dma_avg_all(const uint8_t *const *srcs, int W, uint8_t *dst, size_t n_elems, bool bf16) {
+/* Reduces W BF16 or F32 buffers in rank order 0..W-1 in FP32, scales by scale (1.0 = sum, 1/W = mean),
+ * and writes exact dtype to dst (matching rt_hr_f2bf & cvt.rn.bf16.f32 bit-for-bit, including subnormals). */
+static void rt_dma_reduce_all(const uint8_t *const *srcs, int W, uint8_t *dst, size_t n_elems, bool bf16, float scale) {
     if (W <= 0 || n_elems == 0) return;
-    const float inv_w = 1.0f / (float)W;
+    const bool do_scale = (scale != 1.0f);
     size_t i = 0;
 #if defined(__x86_64__) && defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
     {
-        const __m512 vscale = _mm512_set1_ps(inv_w);
+        const __m512 vscale = _mm512_set1_ps(scale);
         if (bf16) {
             uint16_t *y = (uint16_t *)dst;
             for (; i + 16u <= n_elems; i += 16u) {
@@ -253,7 +270,7 @@ static void rt_dma_avg_all(const uint8_t *const *srcs, int W, uint8_t *dst, size
                         _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)((const uint16_t *)srcs[q] + i))), 16));
                     acc = _mm512_add_ps(acc, fq);
                 }
-                acc = _mm512_mul_ps(acc, vscale);
+                if (do_scale) acc = _mm512_mul_ps(acc, vscale);
                 /* Exact IEEE-754 RNE bf16 rounding matching rt_hr_f2bf & cvt.rn.bf16.f32 (preserves subnormals). */
                 __m512i u = _mm512_castps_si512(acc);
                 __m512i abs_u = _mm512_and_si512(u, _mm512_set1_epi32(0x7fffffff));
@@ -270,18 +287,20 @@ static void rt_dma_avg_all(const uint8_t *const *srcs, int W, uint8_t *dst, size
             for (; i + 16u <= n_elems; i += 16u) {
                 __m512 acc = _mm512_loadu_ps((const float *)srcs[0] + i);
                 for (int q = 1; q < W; ++q) acc = _mm512_add_ps(acc, _mm512_loadu_ps((const float *)srcs[q] + i));
-                _mm512_storeu_ps(y + i, _mm512_mul_ps(acc, vscale));
+                if (do_scale) acc = _mm512_mul_ps(acc, vscale);
+                _mm512_storeu_ps(y + i, acc);
             }
         }
     }
 #elif defined(__x86_64__) && defined(__AVX2__)
     if (!bf16) {
-        const __m256 vscale = _mm256_set1_ps(inv_w);
+        const __m256 vscale = _mm256_set1_ps(scale);
         float *y = (float *)dst;
         for (; i + 8u <= n_elems; i += 8u) {
             __m256 acc = _mm256_loadu_ps((const float *)srcs[0] + i);
             for (int q = 1; q < W; ++q) acc = _mm256_add_ps(acc, _mm256_loadu_ps((const float *)srcs[q] + i));
-            _mm256_storeu_ps(y + i, _mm256_mul_ps(acc, vscale));
+            if (do_scale) acc = _mm256_mul_ps(acc, vscale);
+            _mm256_storeu_ps(y + i, acc);
         }
     }
 #endif
@@ -290,7 +309,7 @@ static void rt_dma_avg_all(const uint8_t *const *srcs, int W, uint8_t *dst, size
         for (int q = 1; q < W; ++q) {
             s += bf16 ? rt_hr_bf2f(((const uint16_t *)srcs[q])[i]) : ((const float *)srcs[q])[i];
         }
-        s *= inv_w;
+        if (do_scale) s *= scale;
         if (bf16) ((uint16_t *)dst)[i] = rt_hr_f2bf(s);
         else ((float *)dst)[i] = s;
     }
@@ -356,7 +375,7 @@ static void rt_dma_pool_exec_part(const RtDmaPool *p, int part) {
         size_t esz = p->bf16 ? 2u : 4u;
         const uint8_t *ps[RT_DMA_MAX_W];
         for (int q = 0; q < p->W; ++q) ps[q] = p->srcs[q] + lo * esz;
-        rt_dma_avg_all(ps, p->W, p->dst + lo * esz, hi - lo, p->bf16);
+        rt_dma_reduce_all(ps, p->W, p->dst + lo * esz, hi - lo, p->bf16, p->scale);
     } else {
         rt_dma_acc_f32(p->fdst + lo, p->fsrc + lo, hi - lo, p->overwrite);
     }
@@ -383,10 +402,12 @@ static void *rt_dma_pool_worker(void *arg) {
             }
             if ((++spins & 1023u) == 0 && rt_fx_now_ns() - idle_since >= 3000000LL) {
                 pthread_mutex_lock(&p->mu);
-                while (!atomic_load_explicit(&p->stop, memory_order_acquire) &&
-                       atomic_load_explicit(&p->gen, memory_order_acquire) == seen) {
+                atomic_fetch_add_explicit(&p->sleeping, 1, memory_order_seq_cst);
+                while (!atomic_load_explicit(&p->stop, memory_order_seq_cst) &&
+                       atomic_load_explicit(&p->gen, memory_order_seq_cst) == seen) {
                     pthread_cond_wait(&p->cv, &p->mu);
                 }
+                atomic_fetch_sub_explicit(&p->sleeping, 1, memory_order_seq_cst);
                 pthread_mutex_unlock(&p->mu);
                 idle_since = 0;
             } else {
@@ -424,7 +445,7 @@ static void rt_dma_pool_init(RtDmaPool *p, int node) {
 static void rt_dma_pool_destroy(RtDmaPool *p) {
     if (!p->started) return;
     pthread_mutex_lock(&p->mu);
-    atomic_store_explicit(&p->stop, 1, memory_order_release);
+    atomic_store_explicit(&p->stop, 1, memory_order_seq_cst);
     pthread_cond_broadcast(&p->cv);
     pthread_mutex_unlock(&p->mu);
     for (int i = 0; i < p->n_help; ++i) pthread_join(p->tid[i], NULL);
@@ -434,10 +455,11 @@ static void rt_dma_pool_destroy(RtDmaPool *p) {
     p->n_help = 0;
 }
 
-static void rt_dma_pool_avg(RtDmaPool *p, const uint8_t *const *srcs, int W, uint8_t *dst, size_t n_elems, bool bf16) {
+static void rt_dma_pool_reduce(RtDmaPool *p, const uint8_t *const *srcs, int W, uint8_t *dst, size_t n_elems,
+                               bool bf16, float scale) {
     if (W <= 0 || W > RT_DMA_MAX_W) return;
-    if (!p->started || p->n_help == 0 || n_elems < 32768u) {
-        rt_dma_avg_all(srcs, W, dst, n_elems, bf16);
+    if (!p->started || p->n_help == 0 || n_elems < 16384u) {
+        rt_dma_reduce_all(srcs, W, dst, n_elems, bf16, scale);
         return;
     }
     p->mode = 0;
@@ -445,14 +467,21 @@ static void rt_dma_pool_avg(RtDmaPool *p, const uint8_t *const *srcs, int W, uin
     p->W = W;
     p->dst = dst;
     p->n_elems = n_elems;
+    p->scale = scale;
     p->bf16 = bf16;
     atomic_store_explicit(&p->done, 0, memory_order_relaxed);
-    pthread_mutex_lock(&p->mu);
-    atomic_fetch_add_explicit(&p->gen, 1, memory_order_release);
-    pthread_cond_broadcast(&p->cv);
-    pthread_mutex_unlock(&p->mu);
+    atomic_fetch_add_explicit(&p->gen, 1, memory_order_seq_cst);
+    if (atomic_load_explicit(&p->sleeping, memory_order_seq_cst) > 0) {
+        pthread_mutex_lock(&p->mu);
+        pthread_cond_broadcast(&p->cv);
+        pthread_mutex_unlock(&p->mu);
+    }
     rt_dma_pool_exec_part(p, 0);
     while (atomic_load_explicit(&p->done, memory_order_acquire) < p->n_help) rt_cpu_relax();
+}
+
+static void rt_dma_pool_avg(RtDmaPool *p, const uint8_t *const *srcs, int W, uint8_t *dst, size_t n_elems, bool bf16) {
+    rt_dma_pool_reduce(p, srcs, W, dst, n_elems, bf16, 1.0f / (float)W);
 }
 
 static void rt_dma_pool_acc(RtDmaPool *p, float *dst, const float *src, size_t n_elems, bool overwrite) {
@@ -527,50 +556,74 @@ static void *rt_dma_rs_worker(void *arg) {
         }
         RtDmaRsJob job = c->rs_q[c->rs_head % RT_DMA_RS_MAX_JOBS];
         c->rs_head++;
+        pthread_cond_signal(&c->rs_space_cv);
         pthread_mutex_unlock(&c->rs_mu);
 
         uint64_t deadline = (uint64_t)rt_fx_now_ns() + job.timeout_ms * 1000000ull;
         bool ok = !atomic_load_explicit(&c->rs_fault, memory_order_acquire);
         const size_t esz = job.bf16 ? 2u : 4u;
-        /* Release first min(n_chunks, RS_DEPTH) input slots as soon as all ranks reduced prior user. */
-        for (uint64_t k = 0; ok && k < job.n_chunks && k < RT_DMA_RS_DEPTH; ++k) {
-            uint64_t g = job.g0 + k;
-            uint64_t slot = (g - 1u) % RT_DMA_RS_DEPTH;
-            uint64_t prev = c->rs_slot_last[slot];
-            if (prev != UINT64_MAX) {
-                for (int q = 0; q < c->W && ok; ++q) {
-                    ok = rt_dma_wait_u64(&ctl->rs_red[q], prev, deadline, &c->rs_stop, &c->rs_fault);
-                }
-            }
-            if (ok) __atomic_store_n(&ctl->rs_go_up[c->rank], g, __ATOMIC_RELEASE);
-        }
-
+        const size_t chsz = job.chunk_bytes > 0 ? job.chunk_bytes : RT_DMA_RS_CHUNK;
         for (uint64_t k = 0; ok && k < job.n_chunks; ++k) {
             uint64_t g = job.g0 + k;
             uint64_t slot = (g - 1u) % RT_DMA_RS_DEPTH;
             uint64_t prev = c->rs_slot_last[slot];
-            size_t off = (size_t)k * RT_DMA_RS_CHUNK;
-            size_t len = (job.sh_bytes - off < RT_DMA_RS_CHUNK) ? (job.sh_bytes - off) : RT_DMA_RS_CHUNK;
+            bool prev_ar = c->rs_slot_ar[slot];
+            size_t off = (size_t)k * chsz;
+            size_t len = (job.sh_bytes - off < chsz) ? (job.sh_bytes - off) : chsz;
             for (int q = 0; q < c->W && ok; ++q) {
                 ok = rt_dma_wait_u64(&ctl->rs_up[q], g, deadline, &c->rs_stop, &c->rs_fault);
             }
             if (ok && prev != UINT64_MAX) {
-                ok = rt_dma_wait_u64(&ctl->rs_dn[c->rank], prev, deadline, &c->rs_stop, &c->rs_fault);
+                if (job.ar_mode != 0 || prev_ar) {
+                    for (int q = 0; q < c->W && ok; ++q) {
+                        ok = rt_dma_wait_u64(&ctl->rs_dn[q], prev, deadline, &c->rs_stop, &c->rs_fault);
+                    }
+                } else {
+                    ok = rt_dma_wait_u64(&ctl->rs_dn[c->rank], prev, deadline, &c->rs_stop, &c->rs_fault);
+                }
             }
             if (!ok) break;
-            const uint8_t *srcs[RT_DMA_MAX_W];
-            for (int q = 0; q < c->W; ++q) srcs[q] = c->map + rt_dma_rs_in_off(c, c->rank, q, slot);
-            uint8_t *out_p = c->map + rt_dma_rs_out_off(c, c->rank, slot);
-            rt_dma_pool_avg(&c->rs_pool, srcs, c->W, out_p, len / esz, job.bf16);
-            c->rs_slot_last[slot] = g;
-            __atomic_store_n(&ctl->rs_go_dn[c->rank], g, __ATOMIC_RELEASE);
-            __atomic_store_n(&ctl->rs_red[c->rank], g, __ATOMIC_RELEASE);
-            if (k + RT_DMA_RS_DEPTH < job.n_chunks) {
-                uint64_t gn = g + RT_DMA_RS_DEPTH;
+            if (job.ar_mode == 0) {
+                const uint8_t *srcs[RT_DMA_MAX_W];
+                for (int q = 0; q < c->W; ++q) srcs[q] = c->map + rt_dma_rs_in_off(c, c->rank, q, slot);
+                uint8_t *out_p = c->map + rt_dma_rs_out_off(c, c->rank, slot);
+                rt_dma_pool_avg(&c->rs_pool, srcs, c->W, out_p, len / esz, job.bf16);
+                c->rs_slot_last[slot] = g;
+                c->rs_slot_ar[slot] = false;
+                __atomic_store_n(&ctl->rs_go_dn[c->rank], g, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctl->rs_red[c->rank], g, __ATOMIC_RELEASE);
                 for (int q = 0; q < c->W && ok; ++q) {
                     ok = rt_dma_wait_u64(&ctl->rs_red[q], g, deadline, &c->rs_stop, &c->rs_fault);
                 }
-                if (ok) __atomic_store_n(&ctl->rs_go_up[c->rank], gn, __ATOMIC_RELEASE);
+                if (ok) __atomic_store_n(&ctl->rs_go_up[c->rank], g + RT_DMA_RS_DEPTH, __ATOMIC_RELEASE);
+            } else {
+                size_t b0 = 0, b1 = 0;
+                if (len >= (size_t)c->W * 64u) {
+                    size_t u64s = len / 64u;
+                    b0 = (u64s * (size_t)c->rank / (size_t)c->W) * 64u;
+                    b1 = (c->rank + 1 == c->W) ? len : (u64s * (size_t)(c->rank + 1) / (size_t)c->W) * 64u;
+                } else {
+                    size_t u16s = len / 16u;
+                    b0 = (u16s * (size_t)c->rank / (size_t)c->W) * 16u;
+                    b1 = (c->rank + 1 == c->W) ? len : (u16s * (size_t)(c->rank + 1) / (size_t)c->W) * 16u;
+                }
+                if (b1 > b0) {
+                    const uint8_t *srcs[RT_DMA_MAX_W];
+                    for (int q = 0; q < c->W; ++q) srcs[q] = c->map + rt_dma_rs_in_off(c, q, q, slot) + b0;
+                    /* Write this rank's 1/W slice into the contiguous ar_out[slot] buffer (100% NUMA-local at 1 MiB). */
+                    uint8_t *out_p = c->map + rt_dma_ar_out_off(c, slot) + b0;
+                    float scale = (job.ar_mode == 2) ? (1.0f / (float)c->W) : 1.0f;
+                    rt_dma_pool_reduce(&c->rs_pool, srcs, c->W, out_p, (b1 - b0) / esz, job.bf16, scale);
+                }
+                c->rs_slot_last[slot] = g;
+                c->rs_slot_ar[slot] = true;
+                __atomic_store_n(&ctl->rs_red[c->rank], g, __ATOMIC_RELEASE);
+                for (int q = 0; q < c->W && ok; ++q) {
+                    ok = rt_dma_wait_u64(&ctl->rs_red[q], g, deadline, &c->rs_stop, &c->rs_fault);
+                }
+                if (!ok) break;
+                __atomic_store_n(&ctl->rs_go_dn[c->rank], g, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctl->rs_go_up[c->rank], g + RT_DMA_RS_DEPTH, __ATOMIC_RELEASE);
             }
         }
         if (!ok) {
@@ -601,6 +654,7 @@ static void *rt_dma_cp_worker(void *arg) {
         }
         RtDmaCpJob job = c->cp_q[c->cp_head % RT_DMA_CP_MAX_JOBS];
         c->cp_head++;
+        pthread_cond_signal(&c->cp_space_cv);
         pthread_mutex_unlock(&c->cp_mu);
 
         uint64_t deadline = (uint64_t)rt_fx_now_ns() + job.timeout_ms * 1000000ull;
@@ -681,7 +735,8 @@ static bool rt_dma_sync_chan(RtState *st, RtDmaChan *c) {
 static bool rt_dma_sync_all(RtState *st) {
     bool ok = true;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (g_dma[i].state == RT_DMA_READY && !rt_dma_sync_chan(st, &g_dma[i])) ok = false;
+        if (g_dma[i].state == RT_DMA_READY && (!g_dma[i].st || g_dma[i].st == st) &&
+            !rt_dma_sync_chan(st, &g_dma[i])) ok = false;
     }
     return ok;
 }
@@ -691,10 +746,12 @@ static void rt_dma_cp_free(RtState *st, RtDmaChan *c) {
         pthread_mutex_lock(&c->cp_mu);
         atomic_store_explicit(&c->cp_stop, true, memory_order_release);
         pthread_cond_broadcast(&c->cp_cv);
+        pthread_cond_broadcast(&c->cp_space_cv);
         pthread_mutex_unlock(&c->cp_mu);
         pthread_join(c->cp_thr, NULL);
         pthread_mutex_destroy(&c->cp_mu);
         pthread_cond_destroy(&c->cp_cv);
+        pthread_cond_destroy(&c->cp_space_cv);
         pthread_cond_destroy(&c->cp_idle_cv);
         c->cp_thr_started = false;
     }
@@ -718,10 +775,12 @@ static void rt_dma_free(RtState *st, RtDmaChan *c) {
         pthread_mutex_lock(&c->rs_mu);
         atomic_store_explicit(&c->rs_stop, true, memory_order_release);
         pthread_cond_broadcast(&c->rs_cv);
+        pthread_cond_broadcast(&c->rs_space_cv);
         pthread_mutex_unlock(&c->rs_mu);
         pthread_join(c->rs_thr, NULL);
         pthread_mutex_destroy(&c->rs_mu);
         pthread_cond_destroy(&c->rs_cv);
+        pthread_cond_destroy(&c->rs_space_cv);
         pthread_cond_destroy(&c->rs_idle_cv);
         c->rs_thr_started = false;
     }
@@ -859,11 +918,17 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
                 size_t rs_in_len = (size_t)c->W * RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
                 size_t rs_out_off = rt_dma_rs_out_off(c, c->rank, 0);
                 size_t rs_out_len = (size_t)RT_DMA_RS_DEPTH * RT_DMA_RS_CHUNK;
+                size_t ar_sh = (RT_DMA_RS_CHUNK / (size_t)c->W) & ~(size_t)4095u;
+                size_t ar_ooff = (size_t)c->rank * ar_sh;
+                size_t ar_olen = (c->rank + 1 == c->W) ? (RT_DMA_RS_CHUNK - ar_ooff) : ar_sh;
                 rt_hr_numa_place(NULL, 0, c->node);
                 rt_hr_numa_mempolicy(c->node);
                 bool aok = posix_fallocate(fd, (off_t)ag_off, (off_t)ag_len) == 0 &&
                            posix_fallocate(fd, (off_t)rs_in_off, (off_t)rs_in_len) == 0 &&
                            posix_fallocate(fd, (off_t)rs_out_off, (off_t)rs_out_len) == 0;
+                for (unsigned j = 0; aok && j < RT_DMA_RS_DEPTH; ++j) {
+                    aok = posix_fallocate(fd, (off_t)(rt_dma_ar_out_off(c, j) + ar_ooff), (off_t)ar_olen) == 0;
+                }
                 rt_hr_numa_mempolicy(-1);
                 if (aok) {
                     void *m = mmap(NULL, c->bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -873,6 +938,9 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
                         memset(c->map + ag_off, 0, ag_len);
                         memset(c->map + rs_in_off, 0, rs_in_len);
                         memset(c->map + rs_out_off, 0, rs_out_len);
+                        for (unsigned j = 0; j < RT_DMA_RS_DEPTH; ++j) {
+                            memset(c->map + rt_dma_ar_out_off(c, j) + ar_ooff, 0, ar_olen);
+                        }
                         falloc_ok = true;
                     }
                 }
@@ -925,7 +993,12 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
     }
     atomic_store_explicit(&c->ag_fault, false, memory_order_relaxed);
     c->ag_gseq = c->rs_gseq = 0;
-    for (unsigned j = 0; j < RT_DMA_RS_DEPTH; ++j) c->rs_slot_last[j] = UINT64_MAX;
+    for (unsigned j = 0; j < RT_DMA_RS_DEPTH; ++j) {
+        c->rs_slot_last[j] = UINT64_MAX;
+        c->rs_slot_ar[j] = false;
+    }
+    /* Pre-release initial RS_DEPTH slots so s_rs_up never stalls on job 0 or across back-to-back jobs. */
+    __atomic_store_n(&rt_dma_ctl(c)->rs_go_up[c->rank], RT_DMA_RS_DEPTH, __ATOMIC_RELEASE);
     c->state = RT_DMA_READY;
     return true;
 }
@@ -934,6 +1007,7 @@ static bool rt_dma_ensure_rs_thread(RtDmaChan *c) {
     if (c->rs_thr_started) return true;
     pthread_mutex_init(&c->rs_mu, NULL);
     pthread_cond_init(&c->rs_cv, NULL);
+    pthread_cond_init(&c->rs_space_cv, NULL);
     pthread_cond_init(&c->rs_idle_cv, NULL);
     atomic_store_explicit(&c->rs_stop, false, memory_order_relaxed);
     atomic_store_explicit(&c->rs_fault, false, memory_order_relaxed);
@@ -943,6 +1017,7 @@ static bool rt_dma_ensure_rs_thread(RtDmaChan *c) {
         rt_dma_pool_destroy(&c->rs_pool);
         pthread_mutex_destroy(&c->rs_mu);
         pthread_cond_destroy(&c->rs_cv);
+        pthread_cond_destroy(&c->rs_space_cv);
         pthread_cond_destroy(&c->rs_idle_cv);
         return false;
     }
@@ -954,6 +1029,7 @@ static bool rt_dma_ensure_cp_thread(RtDmaChan *c) {
     if (c->cp_thr_started) return true;
     pthread_mutex_init(&c->cp_mu, NULL);
     pthread_cond_init(&c->cp_cv, NULL);
+    pthread_cond_init(&c->cp_space_cv, NULL);
     pthread_cond_init(&c->cp_idle_cv, NULL);
     atomic_store_explicit(&c->cp_stop, false, memory_order_relaxed);
     atomic_store_explicit(&c->cp_fault, false, memory_order_relaxed);
@@ -963,6 +1039,7 @@ static bool rt_dma_ensure_cp_thread(RtDmaChan *c) {
         rt_dma_pool_destroy(&c->cp_pool);
         pthread_mutex_destroy(&c->cp_mu);
         pthread_cond_destroy(&c->cp_cv);
+        pthread_cond_destroy(&c->cp_space_cv);
         pthread_cond_destroy(&c->cp_idle_cv);
         return false;
     }
@@ -1178,12 +1255,14 @@ static bool rt_dma_rs_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
      * (which synchronizes cuMemcpyAsync calls synchronously on the calling thread). */
     pthread_mutex_lock(&c->rs_mu);
     while (c->rs_tail - c->rs_head >= RT_DMA_RS_MAX_JOBS) {
-        pthread_cond_wait(&c->rs_idle_cv, &c->rs_mu);
+        pthread_cond_wait(&c->rs_space_cv, &c->rs_mu);
     }
     RtDmaRsJob *j = &c->rs_q[c->rs_tail % RT_DMA_RS_MAX_JOBS];
     j->g0 = g0;
     j->n_chunks = nch;
     j->sh_bytes = sh_b;
+    j->chunk_bytes = RT_DMA_RS_CHUNK;
+    j->ar_mode = 0;
     j->bf16 = bf16;
     j->timeout_ms = pg->timeout_ms > 0 ? (uint64_t)pg->timeout_ms : 60000u;
     c->rs_tail++;
@@ -1232,6 +1311,171 @@ static bool rt_dma_rs_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_
             atomic_store_explicit(&c->rs_fault, true, memory_order_release);
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "SHM_DMA_RS_ASYNC: H2D download failed");
+            return false;
+        }
+    }
+    return rt_streams_record_event_on(st, ss, c->s_rs_dn, done_eid, errcode, errbuf, errsz);
+}
+
+/* -------------------------------------------------------------------------
+ * 2b. SHM_DMA_AR_ASYNC: Non-Blocking Full-Duplex Host-SHM DMA AllReduce (sum/mean)
+ *     Moves exact minimum 1.0x S D2H + 1.0x S H2D in full duplex with zero SM contention,
+ *     deterministic rank-order 0..W-1 FP32 AVX-512 reduction, and clean NCCL fallback.
+ * ------------------------------------------------------------------------- */
+
+static size_t rt_dma_ar_chunk(size_t bytes) {
+    if (bytes <= (512u << 10)) return 128u << 10;
+    if (bytes <= (4u << 20)) return 256u << 10;
+    if (bytes <= (16u << 20)) return 512u << 10;
+    return RT_DMA_RS_CHUNK;
+}
+
+static bool rt_dma_ar_async(RtState *st, int pg_id, uint64_t in_h, uint64_t out_h,
+                            const char *op_str, int64_t elem_off, int64_t slice_numel,
+                            int wait_eid, int done_eid,
+                            char *errcode, char *errbuf, size_t errsz) {
+    if (st && st->is_cuda && st->cu.is_capturing) {
+        strcpy(errcode, "ERR_CAPTURE");
+        snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC cannot run during CUDA Graph capture");
+        return false;
+    }
+    if (!rt_fsdp_check_session(st, errcode, errbuf, errsz)) return false;
+    RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
+    if (!ss) return false;
+    RtDistGroup *pg = rt_dist_get_group(pg_id, errcode, errbuf, errsz);
+    if (!pg) return false;
+    RtSlot *s_in = rt_lookup_handle(st, in_h);
+    RtSlot *s_out = rt_lookup_handle(st, out_h);
+    if (!s_in || !s_out || !s_in->is_cuda || !s_out->is_cuda) {
+        strcpy(errcode, "ERR_STALE_HANDLE");
+        snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC: stale or non-CUDA handle");
+        return false;
+    }
+    if (!rt_fsdp_check_dtype(s_in, s_out, errcode, errbuf, errsz)) return false;
+    int ar_mode = 0;
+    if (strcmp(op_str, "sum") == 0) ar_mode = 1;
+    else if (strcmp(op_str, "mean") == 0) ar_mode = 2;
+    else {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC: op must be sum or mean");
+        return false;
+    }
+    if (!pg->is_nccl || !pg->nccl_comm || !g_nccl.loaded) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC: requires active NCCL process group");
+        return false;
+    }
+    if (!rt_streams_check_event_opt(ss, wait_eid, "wait", errcode, errbuf, errsz) ||
+        !rt_streams_check_event_opt(ss, done_eid, "done", errcode, errbuf, errsz)) {
+        return false;
+    }
+    if (slice_numel < 0) {
+        if (s_in->numel != s_out->numel) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC: in/out numel mismatch");
+            return false;
+        }
+        elem_off = 0;
+        slice_numel = s_in->numel;
+    }
+    if (elem_off < 0 || slice_numel < 0 || elem_off > s_in->numel || slice_numel > s_in->numel - elem_off ||
+        elem_off > s_out->numel || slice_numel > s_out->numel - elem_off) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC: slice range out of bounds");
+        return false;
+    }
+    size_t esz = (s_in->dtype == DT_BF16) ? 2u : 4u;
+    size_t byte_off = (size_t)elem_off * esz;
+    size_t bytes = (size_t)slice_numel * esz;
+    int W = pg->world_size;
+
+    /* Helper fallback to NCCL async on comm lane (for NVLink, W==1, small/unaligned tensors, or single HW queue). */
+    RtDmaChan *c = NULL;
+    bool use_dma = (W >= 2 && bytes >= (256u << 10) && (bytes & 15u) == 0);
+    if (use_dma) {
+        if (!rt_dma_ensure_chan(st, pg, &c, errcode, errbuf, errsz)) return false;
+        if (!c) use_dma = false;
+    }
+    if (!use_dma) {
+        if (elem_off == 0 && slice_numel == s_in->numel && s_in->numel == s_out->numel) {
+            return rt_streams_nccl_async_op(st, 1, pg_id, in_h, out_h, op_str, 0,
+                                            wait_eid, done_eid, errcode, errbuf, errsz);
+        }
+        if (!rt_streams_ensure_lane(st, ss, pg_id, errcode, errbuf, errsz)) return false;
+        CUstream lane_s = ss->lanes[pg_id].stream;
+        if (!rt_streams_wait_event_on(st, ss, lane_s, wait_eid, errcode, errbuf, errsz)) return false;
+        ncclDataType_t ndt = (s_in->dtype == DT_BF16) ? ncclBfloat16 : ncclFloat32;
+        ncclRedOp_t nop = (ar_mode == 2) ? ncclAvg : ncclSum;
+        if (slice_numel > 0) {
+            const void *sb = (const void *)(uintptr_t)(s_in->dev_ptr + byte_off);
+            void *rb = (void *)(uintptr_t)(s_out->dev_ptr + byte_off);
+            if (!rt_dist_nccl_launch_on_stream(pg, 1, sb, rb, (size_t)slice_numel, ndt, nop, 0,
+                                               lane_s, errcode, errbuf, errsz)) {
+                return false;
+            }
+        }
+        return rt_streams_record_event_on(st, ss, lane_s, done_eid, errcode, errbuf, errsz);
+    }
+
+    if (atomic_load_explicit(&c->rs_fault, memory_order_acquire) || !c->rs_thr_started) {
+        rt_dist_abort_group(pg);
+        strcpy(errcode, "ERR_DIST_TIMEOUT");
+        snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC: channel faulted on prior collective");
+        return false;
+    }
+    if (!rt_streams_wait_event_on(st, ss, c->s_rs_up, wait_eid, errcode, errbuf, errsz)) return false;
+
+    CudaApi *cu = &st->cu;
+    bool bf16 = (s_in->dtype == DT_BF16);
+    size_t chsz = rt_dma_ar_chunk(bytes);
+    uint64_t nch = (bytes + chsz - 1u) / chsz;
+    uint64_t g0 = c->rs_gseq + 1u;
+    c->rs_gseq += nch;
+
+    pthread_mutex_lock(&c->rs_mu);
+    while (c->rs_tail - c->rs_head >= RT_DMA_RS_MAX_JOBS) {
+        pthread_cond_wait(&c->rs_space_cv, &c->rs_mu);
+    }
+    RtDmaRsJob *j = &c->rs_q[c->rs_tail % RT_DMA_RS_MAX_JOBS];
+    j->g0 = g0;
+    j->n_chunks = nch;
+    j->sh_bytes = bytes;
+    j->chunk_bytes = chsz;
+    j->ar_mode = ar_mode;
+    j->bf16 = bf16;
+    j->timeout_ms = pg->timeout_ms > 0 ? (uint64_t)pg->timeout_ms : 60000u;
+    c->rs_tail++;
+    c->rs_inflight++;
+    pthread_cond_signal(&c->rs_cv);
+    pthread_mutex_unlock(&c->rs_mu);
+
+    CUdeviceptr dev_go_up = c->dev + offsetof(RtDmaCtl, rs_go_up) + (size_t)c->rank * 8u;
+    CUdeviceptr dev_up = c->dev + offsetof(RtDmaCtl, rs_up) + (size_t)c->rank * 8u;
+    CUdeviceptr dev_go_dn = c->dev + offsetof(RtDmaCtl, rs_go_dn) + (size_t)c->rank * 8u;
+    CUdeviceptr dev_dn = c->dev + offsetof(RtDmaCtl, rs_dn) + (size_t)c->rank * 8u;
+
+    for (uint64_t k = 0; k < nch; ++k) {
+        uint64_t g = g0 + k;
+        uint64_t slot = (g - 1u) % RT_DMA_RS_DEPTH;
+        size_t off = (size_t)k * chsz;
+        size_t len = (bytes - off < chsz) ? (bytes - off) : chsz;
+
+        if (g_hrg.wait64(c->s_rs_up, dev_go_up, g, 0u) != CUDA_SUCCESS ||
+            cu->cuMemcpyDtoHAsync_v2(c->map + rt_dma_rs_in_off(c, c->rank, c->rank, slot),
+                                     s_in->dev_ptr + byte_off + off, len, c->s_rs_up) != CUDA_SUCCESS ||
+            g_hrg.write64(c->s_rs_up, dev_up, g, 0u) != CUDA_SUCCESS) {
+            atomic_store_explicit(&c->rs_fault, true, memory_order_release);
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC: D2H upload failed");
+            return false;
+        }
+        if (g_hrg.wait64(c->s_rs_dn, dev_go_dn, g, 0u) != CUDA_SUCCESS ||
+            cu->cuMemcpyHtoDAsync_v2(s_out->dev_ptr + byte_off + off,
+                                     c->map + rt_dma_ar_out_off(c, slot), len, c->s_rs_dn) != CUDA_SUCCESS ||
+            g_hrg.write64(c->s_rs_dn, dev_dn, g, 0u) != CUDA_SUCCESS) {
+            atomic_store_explicit(&c->rs_fault, true, memory_order_release);
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC: H2D download failed");
             return false;
         }
     }
@@ -1546,7 +1790,7 @@ static bool rt_dma_cp_dkv_start(RtState *st, int pg_id, int n_steps, size_t unit
     c->cp_dkv_job_gen = next_gen;
     pthread_mutex_lock(&c->cp_mu);
     while (c->cp_tail - c->cp_head >= RT_DMA_CP_MAX_JOBS) {
-        pthread_cond_wait(&c->cp_idle_cv, &c->cp_mu);
+        pthread_cond_wait(&c->cp_space_cv, &c->cp_mu);
     }
     RtDmaCpJob *j = &c->cp_q[c->cp_tail % RT_DMA_CP_MAX_JOBS];
     j->gen = next_gen;
@@ -1722,8 +1966,40 @@ static int rt_dma_try_dispatch(RtState *st, const char *verb, char **toks, int n
         }
         return rt_dma_rs_async(st, pg_id, in_h, out_h, we, de, errcode, errbuf, errsz) ? 1 : -1;
     }
+    if (strcmp(verb, "SHM_DMA_AR_ASYNC") == 0) {
+        int pg_id = 0, we = 0, de = 0;
+        uint64_t in_h = 0, out_h = 0;
+        int64_t elem_off = 0, slice_numel = -1;
+        if (ntoks == 9) {
+            if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &out_h) ||
+                !rt_parse_int(toks[7], &we) || !rt_parse_int(toks[8], &de)) {
+                strcpy(errcode, "ERR_PARSE");
+                snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]");
+                return -1;
+            }
+        } else if (ntoks == 11) {
+            if (!rt_parse_int(toks[3], &pg_id) || !rt_parse_u64(toks[4], &in_h) || !rt_parse_u64(toks[5], &out_h) ||
+                !rt_parse_int(toks[7], &we) || !rt_parse_int(toks[8], &de) ||
+                !rt_parse_i64(toks[9], &elem_off) || !rt_parse_i64(toks[10], &slice_numel)) {
+                strcpy(errcode, "ERR_PARSE");
+                snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]");
+                return -1;
+            }
+        } else {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "SHM_DMA_AR_ASYNC expects pg in_h out_h op wait_eid done_eid [elem_off numel]");
+            return -1;
+        }
+        return rt_dma_ar_async(st, pg_id, in_h, out_h, toks[6], elem_off, slice_numel, we, de,
+                               errcode, errbuf, errsz) ? 1 : -1;
+    }
     if (strcmp(verb, "SHM_DMA_SYNC") == 0) {
         int pg_id = 0;
+        if (st && st->is_cuda && st->cu.is_capturing) {
+            strcpy(errcode, "ERR_CAPTURE");
+            snprintf(errbuf, errsz, "SHM_DMA_SYNC cannot run during CUDA Graph capture");
+            return -1;
+        }
         if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id) || pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS) {
             strcpy(errcode, "ERR_PARSE");
             snprintf(errbuf, errsz, "SHM_DMA_SYNC expects pg_id");
