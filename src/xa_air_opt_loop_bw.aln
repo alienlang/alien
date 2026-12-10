@@ -923,20 +923,21 @@
          (dm (if w-ok (xa-air-opt-bw-defs wk cx (map)) nil))
          (ab (if w-ok (xa-air-opt-bw-absorb (map-keys (cdr w)) cx (car w) dm nil) nil))
          (rset (if (null ab) nil (car ab)))
+         (same-rset (and (not (null ab)) (fx= (map-len rset) (map-len (car w)))))
          (rl
            (cond
              ((null ab) nil)
-             ((null (cdr ab)) wk)
+             (same-rset wk)
              (t (map-keys rset))))
          (ok (and (not (null ab)) (xa-air-opt-bw-preds-in-p (get (vec-ref cx 3) m) rset)
-                  (or (null (cdr ab)) (fx<= (xa-air-opt-bw-ninsts rl cx 0) ilim))
+                  (or same-rset (fx<= (xa-air-opt-bw-ninsts rl cx 0) ilim))
                   (xa-air-opt-bw-mems-in-p mems rset h) (xa-air-opt-bw-region-ok-p rl cx)
                   (xa-air-opt-bw-idoms-clear-p h rset (vec-ref cx 5) (vec-len (vec-ref cx 0)))))
          (af (if ok (xa-air-opt-bw-after (xa-air-opt-bw-succs m cx) h cx rset (put (map) m t) (map) (vec-len (vec-ref cx 0))) nil))
          (dr
            (cond
              ((null af) nil)
-             ((null (cdr ab)) dm)
+             (same-rset dm)
              (t (xa-air-opt-bw-defs rl cx (map)))))
          (lo (if (null af) nil (xa-air-opt-bw-liveouts (xa-append-fast (cdr ab) (map-keys (car af))) cx rset (cdr ab) m dr (map) nil))))
     (if (or (null lo) (not (car lo)) (fx> (xa-list-len (cdr lo)) 16) (xa-air-opt-bw-f64-crowded-p (cdr lo) (car af) h cx))
@@ -1452,6 +1453,33 @@
     "      (br c3 back done))\n    (block back ()\n      (jump entry v v b))\n    (block done ()\n      (ret t1))\n"
     "    (block oob () (attrs cold)\n      (trap (sym bounds))))\n"))
 
+;; Diamond string float load steps `i`..7 at constant offsets 1+8*i (cold arms join with no shared trap block).
+(def xa-air-opt-bw-st-abs-rds ((i i64) acc)
+  (if (fx>= i 8)
+    acc
+    (let ((k (str i)))
+      (xa-air-opt-bw-st-abs-rds (fx+ i 1)
+        (cat acc "      (= (c" k " b1) (l.ult (i " (str (fx+ 1 (fx* i 8))) ") n))\n"
+          "      (br c" k " ld" k " sl" k "))\n"
+          "    (block ld" k " ()\n      (= (x" k " f64) (l.load (type f64) s (i " (str (fx+ 15 (fx* i 8))) ")))\n      (jump jn" k " x" k "))\n"
+          "    (block sl" k " () (attrs cold)\n      (= (z" k " f64) (l.bitcast (type f64) (i 0)))\n      (jump jn" k " z" k "))\n"
+          "    (block jn" k " ((v" k " f64))\n")))))
+
+;; Fixture `bw_abs`: 8 diamond string float loads with no shared trap block before a branch into an absorbed return
+;; block reading 7 live-out f64 values; `m = ld7` is the recheck fallback once `jn7` and `done` fail f64 crowding, so
+;; `same-rset` must keep the absorbed block in `rl` for `zcheck-blks` to reject it before `jn0` versions the tail.
+(def xa-air-opt-bw-st-src4 ()
+  (cat "  (func bw_abs ((s val ((kind string)))) -> (f64)\n"
+    "    (attrs (effects read) loop-opt)\n"
+    "    (block entry ((s val ((kind string))))\n      (= (n i64) (l.load (type i64) s (i 6)))\n"
+    (xa-air-opt-bw-st-abs-rds 0 "")
+    "      (= (eq7 b1) (l.fcmp (sym oeq) v7 v7))\n      (br eq7 (done v7) alt))\n"
+    "    (block alt ()\n      (= (za f64) (l.bitcast (type f64) (i 0)))\n      (jump done za))\n"
+    "    (block done ((vy f64))\n"
+    "      (= (s0 f64) (l.fadd v0 v1))\n      (= (s1 f64) (l.fadd s0 v2))\n      (= (s2 f64) (l.fadd s1 v3))\n"
+    "      (= (s3 f64) (l.fadd s2 v4))\n      (= (s4 f64) (l.fadd s3 v5))\n      (= (s5 f64) (l.fadd s4 v6))\n"
+    "      (= (s6 f64) (l.fadd s5 vy))\n      (ret s6)))\n"))
+
 ;; Blocks reading lane words `w0`, `w`+8 and `w`+16 of `v` from the entry block on and returning their sum.
 (def xa-air-opt-bw-st-lanes (w0 w)
   (cat (xa-air-opt-bw-st-rd "entry" w0 "c0" "ld0" "p0" "x0" (cat "      (= (w1 i64) (l.add " w " (i 8)))\n"))
@@ -1508,12 +1536,13 @@
 ;; Window self-test (part of xa-air-opt-lv-selftest): the fixtures verify before and after the pass, three reads keep
 ;; two hot checks (the head's and one guard), two reads stay as they were, a descending window adds a sign test, a
 ;; window whose slow arm joins later still verifies, the soundness fixtures (xa-air-opt-bw-st-src2) keep all three
-;; checks but `bw_ft0`, `bw_ent` keeps all three (xa-air-opt-bw-st-src3), and the unit checks hold
+;; checks but `bw_ft0`, `bw_ent` keeps all three (xa-air-opt-bw-st-src3), `bw_abs` rejects the invalid absorbed-exit
+;; fallback and versions its 7-load tail to 3 hot checks (xa-air-opt-bw-st-src4), and the unit checks hold
 ;; (xa-air-opt-bw-st-units). Returns the failing check names.
 (def xa-air-opt-bw-selftest ()
   (let ((pr (xa-air-parse-str
               (cat "(air-module bw_st (attrs privileged)\n" (xa-air-opt-bw-st-src) (xa-air-opt-bw-st-src2)
-                (xa-air-opt-bw-st-src3) ")\n"))))
+                (xa-air-opt-bw-st-src3) (xa-air-opt-bw-st-src4) ")\n"))))
     (if (xa-air-err-p pr)
       (list (cat "bw-parse: " (str (cdr pr))))
       (let ((m (xa-air-opt-bw-st-mod (cdr pr))))
@@ -1532,7 +1561,8 @@
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-bw-st-hot m "bw_ft" "l.ult") 3) "bw-ft-untagged-kept")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-bw-st-hot m "bw_ft0" "l.ult") 2) "bw-ft0-tag0-versioned")
             (xa-air-opt-licm-st-check (fx= (xa-air-opt-bw-st-hot m "bw_pb" "l.ult") 3) "bw-pb-pointer-bits-kept")
-            (xa-air-opt-licm-st-check (fx= (xa-air-opt-bw-st-hot m "bw_ent" "l.ult") 3) "bw-ent-entry-param-own-root"))
+            (xa-air-opt-licm-st-check (fx= (xa-air-opt-bw-st-hot m "bw_ent" "l.ult") 3) "bw-ent-entry-param-own-root")
+            (xa-air-opt-licm-st-check (fx= (xa-air-opt-bw-st-hot m "bw_abs" "l.ult") 3) "bw-abs-safe-tail-versioned"))
           (xa-air-opt-licm-st-fails (xa-air-opt-bw-st-units) nil))))))
 
 ;;; ============================================================================
