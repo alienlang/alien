@@ -318,6 +318,7 @@ export interface PollResult {
 export interface CheckpointResult {
   checkpointId: bigint;
   manifestGen: bigint;
+  manifestGeneration: bigint;
   segmentName: string;
   registerSegmentName: string | null;
   obsoleteFiles: string[];
@@ -342,6 +343,9 @@ export interface SyncStepRequest {
   wire: Uint8Array;
   physicalTimeMs?: bigint;
   maxRespRows?: bigint;
+  sealed?: boolean;
+  inDirection?: 1 | 2;
+  outDirection?: 1 | 2;
 }
 
 export type SyncStepResult =
@@ -376,6 +380,7 @@ export class AlienDBMobile {
   readonly readOnly: boolean;
   readonly durabilityDegraded: boolean;
   readonly persisted: boolean;
+  readonly manifestGeneration: bigint;
   readonly closed: boolean;
 
   static checkPlatformSupport(
@@ -383,7 +388,9 @@ export class AlienDBMobile {
     options?: PlatformSupportOptions,
   ): PlatformSupportResult;
   static disposeSharedWorker(): void;
-  static create(options: CreateOptions): Promise<{ created: true; editionId: string; persisted: boolean }>;
+  static create(
+    options: CreateOptions,
+  ): Promise<{ created: true; editionId: string; manifestGeneration: bigint; persisted: boolean }>;
   static open(options: OpenOptions): Promise<AlienDBMobile>;
   static destroy(name: string, options?: DestroyOptions): Promise<void>;
 
@@ -401,6 +408,8 @@ export class AlienDBMobile {
   syncPass(peerId: string, passId: bigint, budgetRoundTrips?: bigint): Promise<SyncPassResult>;
   syncStep(req: SyncStepRequest): Promise<SyncStepResult>;
   syncAbort(peerId: string): Promise<SyncAbortResult>;
+  syncSeal(direction: 1 | 2, rawAdmc: Uint8Array): Promise<Uint8Array>;
+  syncOpen(expectedDir: 1 | 2, sealedEnv: Uint8Array): Promise<Uint8Array>;
   stats(): Promise<DbStats>;
   poll(): Promise<PollResult>;
   subscribe(spec: SubscribeSpec): AsyncIterable<SubscribeEvent>;
