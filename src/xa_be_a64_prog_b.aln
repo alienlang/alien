@@ -836,6 +836,14 @@
     (xa-be-a64-bclo-filter (cdr ks) bclo-tbl
       (if (xa-sb-has-p (car ks) bclo-tbl) (cons (car ks) acc) acc))))
 
+;; Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+(def- xa-be-a64-add-bclo-flbls (bclo-refs bclo-tbl m)
+  (if (null bclo-refs)
+    m
+    (let ((ent (xa-sb-get-val (car bclo-refs) bclo-tbl)))
+      (xa-be-a64-add-bclo-flbls (cdr bclo-refs) bclo-tbl
+        (if (pairp ent) (xa-sb-put (car ent) t m) m)))))
+
 ;; Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 (def xa-be-a64-finish-elf-from-user-opts (u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
@@ -854,26 +862,32 @@
          (ipr (xa-be-a64-init-program-ir cmod1 top-fn fn-lbl-map0))
          (modf (car ipr))
          (init-ir (cdr ipr))
+         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-pooled modf) nil))
          (rt-names-m (if (and (not uses-jit-p) raw-p)
                        (xa-air-rt-rform-names-map (nth 1 rt-pr) (map))
                        nil))
          (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0c)))
-         (rt-refs (if uses-jit-p
-                    nil
-                    (xa-be-a64-collect-chunks-rel-lbls rt-chunks
-                      (xa-be-a64-collect-chunks-rel-lbls u-chunks (map)))))
+         (rt-refs0 (if uses-jit-p
+                     nil
+                     (->> (xa-be-a64-collect-chunks-rel-lbls u-chunks (map))
+                       (xa-be-a64-collect-chunks-rel-lbls top-chunks)
+                       (xa-be-a64-collect-chunks-rel-lbls rt-chunks)
+                       (xa-obj-a64-collect-ref-lbls init-ir)
+                       (xa-be-a64-collect-udata-lbls udata))))
          (bclo-refs-f (cond
                         (uses-jit-p (map-keys bclo-tbl))
                         (raw-p
                          (xa-be-a64-merge-bclos bclo-refs0
-                           (xa-be-a64-merge-bclos (xa-be-a64-bclo-filter (map-keys rt-refs) bclo-tbl nil)
+                           (xa-be-a64-merge-bclos (xa-be-a64-bclo-filter (map-keys rt-refs0) bclo-tbl nil)
                              (xa-air-rt-bclo-refs-from-fn-lists nil rt-mod-data modf bclo-tbl))))
                         (t
                          (xa-be-a64-merge-bclos (xa-be-a64-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod0c))
                            (xa-air-rt-collect-bclo-refs nil modf)))))
+         (rt-refs (if uses-jit-p nil (xa-be-a64-add-bclo-flbls bclo-refs-f bclo-tbl rt-refs0)))
          (shani-p (or uses-jit-p (xa-sb-has-p "rt_sha256_blocks_shani" rt-refs)))
          (crc32c-p (or uses-jit-p (xa-sb-has-p "rt_crc32c_hw" rt-refs)))
          (gc-p (or uses-jit-p
+                   (xa-sb-has-p "rt_gc_entry" rt-refs)
                    (if raw-p
                      (xa-sb-has-p "rt_gc_run" rt-names-m)
                      (not (null (xa-air-rt-find-fn (xa-air-mod-funcs rt-mod) "rt_gc_run"))))))
@@ -893,8 +907,7 @@
          (tramp-only (xa-be-a64-trampoline-ir-shaken-ext cli-main-p dd-p gc-p try-p catch-p clone-p sblj-p uses-jit-p tguard-p cvec-p shani-p crc32c-p))
          (stub-refs (if uses-jit-p
                       nil
-                      (xa-obj-a64-collect-ref-lbls init-ir
-                        (xa-obj-a64-collect-ref-lbls tramp-only rt-refs))))
+                      (xa-obj-a64-collect-ref-lbls tramp-only rt-refs)))
          (jit-stubs (cond
                       (uses-jit-p nil)
                       (raw-p (xa-be-a64-unused-jit-cli-stubs-live-m rt-names-m stub-refs))
@@ -913,11 +926,9 @@
                        (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-fn-lbl-map) def-lbls nil))
                      nil))
          (code-chunks (cons pfx-chunk (xa-append-fast rt-chunks (xa-append-fast u-chunks (cons init-chunk top-chunks)))))
-         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data-pooled modf) nil))
          (live-lbls (if uses-jit-p
                       nil
-                      (xa-be-a64-collect-udata-lbls udata
-                        (xa-be-a64-collect-chunks-rel-lbls (cons pfx-chunk (cons init-chunk top-chunks)) rt-refs))))
+                      (xa-be-a64-collect-chunks-rel-lbls (list pfx-chunk init-chunk) rt-refs)))
          (rt-data (xa-be-a64-rt-data-shaken bclo-refs-f jit-syms live-lbls))
          (jit-note-p (and uses-jit-p (xa-str-in-list-p "xa-jit-compile" (xa-export-names-for modf)))))
     (xa-dwarf-a64-link modf code-chunks rt-data udata jit-note-p)))
