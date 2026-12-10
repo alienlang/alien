@@ -229,6 +229,11 @@ int poll_input_event(uint32_t *type, uint32_t *code, uint32_t *val, uint32_t *ti
 }
 
 void gpu_commit(uint32_t tag) {
+    if (!dhw_ring0_verify_live_strip()) {
+        serial_puts("DESKTOP_HW_ERR strip_verify_failed_pre_flush\n");
+        outw(DHW_SHUTDOWN_PORT, DHW_SHUTDOWN_VAL);
+        for (;;) __asm__ volatile("hlt");
+    }
     mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_FLUSH_TAG, tag);
 }
 

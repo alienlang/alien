@@ -7,13 +7,19 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <linux/kvm.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
+
+static void dhw_sigalrm_noop(int sig) {
+    (void)sig;
+}
 
 static int load_elf64(const char *path, uint8_t *ram, uint64_t *entry_out) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -186,7 +192,7 @@ static int parse_i32_field(const char **pp, char sep, int32_t *out) {
 static int add_event(VmmOpts *o, uint32_t type, uint32_t code, uint32_t val, uint32_t time_ms) {
     if (o->ev_count >= MAX_EVENTS) return -1;
     if (o->ev_count > 0 && time_ms < o->events[o->ev_count - 1].time_ms) return -1;
-    o->events[o->ev_count++] = (InpEvent){type, code, val, time_ms};
+    o->events[o->ev_count++] = (InpEvent){type, code, val, time_ms, 0u, 0u};
     return 0;
 }
 
@@ -233,6 +239,7 @@ static int parse_args(int argc, char **argv, VmmOpts *o) {
     o->scenario = DHW_SCEN_A;
     o->quiet_ms = 400u;
     o->timeout_sec = 15;
+    o->ptr_auth = 1;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--kernel") == 0 && i + 1 < argc) o->kernel_path = argv[++i];
         else if (strcmp(argv[i], "--kvm-dev") == 0 && i + 1 < argc) o->kvm_dev = argv[++i];
@@ -243,7 +250,16 @@ static int parse_args(int argc, char **argv, VmmOpts *o) {
         else if (strcmp(argv[i], "--require-tpm-nv") == 0) o->require_tpm_nv = 1;
         else if (strcmp(argv[i], "--tpm-nv-init") == 0) o->tpm_nv_init = 1;
         else if (strcmp(argv[i], "--blk-image") == 0 && i + 1 < argc) o->blk_image_file = argv[++i];
-        else if (strcmp(argv[i], "--blk-op") == 0 && i + 1 < argc) {
+        else if (strcmp(argv[i], "--interactive-sock") == 0 && i + 1 < argc) o->interactive_sock = argv[++i];
+        else if (strcmp(argv[i], "--snap-dir") == 0 && i + 1 < argc) o->snap_dir = argv[++i];
+        else if (strcmp(argv[i], "--input-script") == 0 && i + 1 < argc) o->input_script = argv[++i];
+        else if (strcmp(argv[i], "--spin-on-sak") == 0) o->interactive_flags |= DHW_IFLAG_SPIN_ON_SAK;
+        else if (strcmp(argv[i], "--test-eintr-before-entry") == 0) o->test_eintr_before_entry = 1;
+        else if (strcmp(argv[i], "--ptr-auth") == 0 && i + 1 < argc) {
+            uint32_t pa = 0;
+            if (parse_u32(argv[++i], &pa) != 0 || pa > 1u) return -1;
+            o->ptr_auth = (int)pa;
+        } else if (strcmp(argv[i], "--blk-op") == 0 && i + 1 < argc) {
             const char *op = argv[++i];
             if (strcmp(op, "write") == 0) o->blk_op = DHW_BLK_OP_WRITE;
             else if (strcmp(op, "verify") == 0) o->blk_op = DHW_BLK_OP_VERIFY;
@@ -265,6 +281,7 @@ static int parse_args(int argc, char **argv, VmmOpts *o) {
             else if (strcmp(sc, "f") == 0) o->scenario = DHW_SCEN_F;
             else if (strcmp(sc, "g") == 0) o->scenario = DHW_SCEN_G;
             else if (strcmp(sc, "h") == 0) o->scenario = DHW_SCEN_H;
+            else if (strcmp(sc, "i") == 0) o->scenario = DHW_SCEN_I;
             else return -1;
         } else if (strcmp(argv[i], "--quiet-ms") == 0 && i + 1 < argc) {
             if (parse_u32(argv[++i], &o->quiet_ms) != 0) return -1;
@@ -337,6 +354,7 @@ static int init_tpm_state(const VmmOpts *o, TpmCrbState *tpm) {
 }
 
 int main(int argc, char **argv) {
+    (void)signal(SIGPIPE, SIG_IGN);
     VmmOpts o;
     if (parse_args(argc, argv, &o) != 0) {
         fprintf(stderr, "Usage: desktop_hw_vmm --kernel ELF [--scenario a|b|c|d|e|f|g|h] "
@@ -367,7 +385,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    DhwBootInfo bi = {DHW_BOOTINFO_MAGIC, o.scenario, o.quiet_ms, o.sealed_wctr, o.blk_op};
+    DhwBootInfo bi = {DHW_BOOTINFO_MAGIC, o.scenario, o.quiet_ms, o.sealed_wctr, o.blk_op, o.interactive_flags};
     memcpy(ram + DHW_BOOTINFO_GPA, &bi, sizeof bi);
 
     struct kvm_userspace_memory_region mem = {
@@ -390,6 +408,8 @@ int main(int argc, char **argv) {
     size_t rgb_bytes = (size_t)DHW_SCREEN_W * (size_t)DHW_SCREEN_H * 3u;
     GpuState gpu;
     memset(&gpu, 0, sizeof gpu);
+    gpu.flush_sak_gen = 0xFFFFFFFFu;
+    gpu.lock_gen = 0xFFFFFFFFu;
     gpu.scanout_rgb = (uint8_t *)malloc(rgb_bytes);
     gpu.lock_rgb = o.lock_ppm ? (uint8_t *)malloc(rgb_bytes) : NULL;
     gpu.unlock_rgb = o.unlock_ppm ? (uint8_t *)malloc(rgb_bytes) : NULL;
@@ -404,7 +424,49 @@ int main(int argc, char **argv) {
     memset(&blk, 0, sizeof blk);
     blk.dirfd = -1;
 
+    InteractiveState is;
+    memset(&is, 0, sizeof is);
+    int is_interactive = (o.interactive_sock != NULL || o.input_script != NULL);
+    sigset_t alrm_set;
     int init_err = (!gpu.scanout_rgb || (o.lock_ppm && !gpu.lock_rgb) || (o.unlock_ppm && !gpu.unlock_rgb));
+    if (!init_err && (sigemptyset(&alrm_set) != 0 || sigaddset(&alrm_set, SIGALRM) != 0)) {
+        init_err = 1;
+    }
+    if (!init_err && is_interactive) {
+        if (ioctl(kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_IMMEDIATE_EXIT) <= 0) {
+            fprintf(stderr, "desktop_hw_vmm: KVM_CAP_IMMEDIATE_EXIT unsupported\n");
+            init_err = 1;
+        } else {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sa_handler = dhw_sigalrm_noop;
+            if (sigemptyset(&sa.sa_mask) != 0 ||
+                sigaction(SIGALRM, &sa, NULL) != 0 ||
+                pthread_sigmask(SIG_BLOCK, &alrm_set, NULL) != 0) {
+                init_err = 1;
+            } else {
+                _Static_assert(offsetof(struct kvm_signal_mask, sigset) == sizeof(uint32_t),
+                               "kvm_signal_mask.sigset must start at offset 4");
+                uint8_t kmask_buf[sizeof(uint32_t) + 8u];
+                memset(kmask_buf, 0, sizeof kmask_buf);
+                uint32_t kmask_len = 8u; /* Linux x86-64 sigset size = 8 bytes */
+                memcpy(kmask_buf, &kmask_len, sizeof kmask_len);
+                sigset_t cur_mask;
+                if (sigemptyset(&cur_mask) != 0 ||
+                    pthread_sigmask(SIG_SETMASK, NULL, &cur_mask) != 0 ||
+                    sigdelset(&cur_mask, SIGALRM) != 0) {
+                    init_err = 1;
+                } else {
+                    memcpy(kmask_buf + offsetof(struct kvm_signal_mask, sigset), &cur_mask, 8u);
+                    if (ioctl(vcpu_fd, KVM_SET_SIGNAL_MASK, kmask_buf) != 0) {
+                        fprintf(stderr, "desktop_hw_vmm: KVM_SET_SIGNAL_MASK failed: %s\n", strerror(errno));
+                        init_err = 1;
+                    }
+                }
+            }
+        }
+        gpu.quiet_stdout = 1;
+    }
     if (!init_err && o.floor_file && load_floor_file(o.floor_file, &ks.cur_wctr) != 0) {
         struct stat fst;
         if (o.require_floor || lstat(o.floor_file, &fst) == 0) {
@@ -414,25 +476,64 @@ int main(int argc, char **argv) {
     }
     if (!init_err && init_tpm_state(&o, &tpm) != 0) init_err = 1;
     if (!init_err && blk_init(&blk, o.blk_image_file) != 0) init_err = 1;
+    if (!init_err && interactive_init(&is, &o) != 0) init_err = 1;
+
+    if (!init_err && is.enabled) {
+        struct itimerval it;
+        memset(&it, 0, sizeof it);
+        it.it_interval.tv_sec = 0;
+        it.it_interval.tv_usec = 10000; /* 10 ms tick */
+        it.it_value.tv_sec = 0;
+        it.it_value.tv_usec = 10000;
+        if (setitimer(ITIMER_REAL, &it, NULL) != 0) init_err = 1;
+    }
 
     int rc = init_err ? 1 : 0;
     int ev_idx = 0, shutdown_ok = 0;
+    int eintr_test_armed = (is.enabled && o.test_eintr_before_entry) ? 1 : 0;
     uint32_t vmm_clock_ms = 0u;
     uint64_t t0_ns = now_ns();
     uint64_t deadline_ns = t0_ns + (uint64_t)o.timeout_sec * 1000000000ull;
 
     while (rc == 0 && !shutdown_ok) {
+        if (is.enabled) {
+            interactive_poll(&is, &gpu);
+            if (interactive_check_watchdog(&is) != 0) { rc = 1; break; }
+            if (is.quit_requested) { shutdown_ok = 1; break; }
+            if (eintr_test_armed) {
+                eintr_test_armed = 0;
+                (void)pthread_kill(pthread_self(), SIGALRM);
+            }
+        }
         if (now_ns() > deadline_ns) { fprintf(stderr, "desktop_hw_vmm: guest timeout after %d s\n", o.timeout_sec); rc = 1; break; }
-        if (ioctl(vcpu_fd, KVM_RUN, 0) != 0) {
-            if (errno == EINTR) continue;
+        int rrc = ioctl(vcpu_fd, KVM_RUN, 0);
+        if (rrc != 0) {
+            if (errno == EINTR) {
+                if (is.enabled) {
+                    ++is.eintr_count;
+                    struct timespec zts = {0, 0};
+                    while (sigtimedwait(&alrm_set, NULL, &zts) > 0) {}
+                    run->immediate_exit = 0;
+                }
+                continue;
+            }
             fprintf(stderr, "desktop_hw_vmm: KVM_RUN failed: %s\n", strerror(errno));
             rc = 1; break;
         }
-        if (run->exit_reason == KVM_EXIT_IO) {
+        if (run->exit_reason == KVM_EXIT_INTR) {
+            if (is.enabled) {
+                struct timespec zts = {0, 0};
+                while (sigtimedwait(&alrm_set, NULL, &zts) > 0) {}
+                run->immediate_exit = 0;
+            }
+            continue;
+        } else if (run->exit_reason == KVM_EXIT_IO) {
             uint8_t *p = (uint8_t *)run + run->io.data_offset;
             if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == DHW_COM1_PORT && run->io.size == 1) {
-                for (uint32_t i = 0; i < run->io.count; ++i) putchar((int)p[i]);
-                fflush(stdout);
+                if (!is.enabled) {
+                    for (uint32_t i = 0; i < run->io.count; ++i) putchar((int)p[i]);
+                    fflush(stdout);
+                }
             } else if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == DHW_SHUTDOWN_PORT && run->io.size == 2) {
                 uint16_t v = 0; memcpy(&v, p, 2);
                 if (v == DHW_SHUTDOWN_VAL) shutdown_ok = 1;
@@ -448,9 +549,9 @@ int main(int argc, char **argv) {
             if (run->mmio.is_write) memcpy(&val, run->mmio.data, 4);
             int mrc = -1;
             if (addr >= DHW_GPU_MMIO_BASE && addr < DHW_GPU_MMIO_BASE + DHW_GPU_MMIO_SIZE)
-                mrc = handle_gpu_mmio(&gpu, ram, addr - DHW_GPU_MMIO_BASE, run->mmio.is_write, &val, &vmm_clock_ms, t0_ns);
+                mrc = handle_gpu_mmio(&gpu, &is, ram, addr - DHW_GPU_MMIO_BASE, run->mmio.is_write, &val, &vmm_clock_ms, t0_ns);
             else if (addr >= DHW_INP_MMIO_BASE && addr < DHW_INP_MMIO_BASE + DHW_INP_MMIO_SIZE)
-                mrc = handle_inp_mmio(&o, &ev_idx, addr - DHW_INP_MMIO_BASE, run->mmio.is_write, &val, &vmm_clock_ms);
+                mrc = handle_inp_mmio(&o, &is, &ev_idx, addr - DHW_INP_MMIO_BASE, run->mmio.is_write, &val, &vmm_clock_ms);
             else if (addr >= DHW_KS_MMIO_BASE && addr < DHW_KS_MMIO_BASE + DHW_KS_MMIO_SIZE)
                 mrc = handle_ks_mmio(&ks, addr - DHW_KS_MMIO_BASE, run->mmio.is_write, &val);
             else if (addr >= DHW_BLK_MMIO_BASE && addr < DHW_BLK_MMIO_BASE + DHW_BLK_MMIO_SIZE)
@@ -458,7 +559,9 @@ int main(int argc, char **argv) {
             else if (addr >= DHW_TPM_CRB_BASE && addr < DHW_TPM_CRB_BASE + DHW_TPM_CRB_SIZE)
                 mrc = handle_tpm_crb_mmio(&tpm, addr - DHW_TPM_CRB_BASE, run->mmio.is_write, &val);
             if (mrc != 0) {
-                fprintf(stderr, "desktop_hw_vmm: MMIO fault addr=0x%" PRIx64 " write=%u\n", addr, run->mmio.is_write);
+                if (!is.watchdog_tripped) {
+                    fprintf(stderr, "desktop_hw_vmm: MMIO fault addr=0x%" PRIx64 " write=%u\n", addr, run->mmio.is_write);
+                }
                 rc = 1; break;
             }
             if (!run->mmio.is_write) memcpy(run->mmio.data, &val, 4);
@@ -466,6 +569,13 @@ int main(int argc, char **argv) {
             fprintf(stderr, "desktop_hw_vmm: unexpected KVM exit_reason=%u\n", run->exit_reason);
             rc = 1; break;
         }
+    }
+
+    if (is.enabled) {
+        struct itimerval off_it;
+        memset(&off_it, 0, sizeof off_it);
+        (void)setitimer(ITIMER_REAL, &off_it, NULL);
+        interactive_cleanup(&is);
     }
 
     if (rc == 0 && o.scanout_ppm && (!gpu.have_scanout || write_ppm_p6(o.scanout_ppm, gpu.scanout_rgb) != 0)) rc = 1;

@@ -204,31 +204,37 @@ int passphrase_matches(const uint8_t *buf, size_t len) {
     return diff == 0;
 }
 
-/* ---- Byte-exact lib/os_display_paint.aln RGBA8 renderer (1280x800) ---- */
+/* ---- Freestanding Alien Compositor & Strip Dispatch (1280x800, ZERO C11 TCB pixel loops) ---- */
 static inline uint32_t rgba_le(uint8_t r, uint8_t g, uint8_t b) {
     return (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | (255u << 24);
 }
 
-static uint32_t *guest_fb(void) {
-    return (uint32_t *)(uintptr_t)DHW_FB_GPA;
+static uint8_t g_tcb_strip_state[5632] __attribute__((aligned(8)));
+static int g_tcb_strip_ready = 0;
+
+static size_t cstr_copy_bounded(uint8_t *dst, const char *s, size_t max_len) {
+    size_t n = 0;
+    if (!s) return 0;
+    while (n < max_len && s[n] != '\0') {
+        dst[n] = (uint8_t)(unsigned char)s[n];
+        ++n;
+    }
+    return n;
 }
 
 static void fill_rect(int x, int y, int w, int h, uint32_t px, int cx0, int cy0, int cx1, int cy1) {
     if (w <= 0 || h <= 0) return;
-    int x0 = x < cx0 ? cx0 : x;
-    int y0 = y < cy0 ? cy0 : y;
-    int x1 = (x + w) > cx1 ? cx1 : (x + w);
-    int y1 = (y + h) > cy1 ? cy1 : (y + h);
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int)DHW_SCREEN_W) x1 = (int)DHW_SCREEN_W;
-    if (y1 > (int)DHW_SCREEN_H) y1 = (int)DHW_SCREEN_H;
-    if (x1 <= x0 || y1 <= y0) return;
-    uint32_t *fb = guest_fb();
-    for (int py = y0; py < y1; ++py) {
-        uint32_t *row = fb + (size_t)py * DHW_SCREEN_W;
-        for (int pxx = x0; pxx < x1; ++pxx) row[pxx] = px;
+    int64_t args[9] = {
+        (int64_t)x, (int64_t)y, (int64_t)w, (int64_t)h,
+        (int64_t)(uint64_t)px,
+        (int64_t)cx0, (int64_t)cy0, (int64_t)cx1, (int64_t)cy1
+    };
+    if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES) ||
+        !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, (uint64_t)(uintptr_t)args, sizeof(args))) {
+        return;
     }
+    (void)dhw_aln_app_fill_rect((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                (const uint8_t *)args, sizeof(args));
 }
 
 static void stroke_rect(int x, int y, int w, int h, int sw, uint32_t px, int cx0, int cy0, int cx1, int cy1) {
@@ -241,28 +247,26 @@ static void stroke_rect(int x, int y, int w, int h, int sw, uint32_t px, int cx0
 }
 
 static void draw_text(int x, int y, const char *s, uint32_t px, int cx0, int cy0, int cx1, int cy1) {
-    uint32_t *fb = guest_fb();
-    for (int i = 0; s[i] != '\0'; ++i) {
-        int gx = x + (i << 3);
-        if (gx >= cx1) break;
-        unsigned char ch = (unsigned char)s[i];
-        int idx = (ch >= 32 && ch <= 126) ? (int)(ch - 32) : 31;
-        uint64_t packed = dhw_font_bits[idx];
-        for (int gy = 0; gy < 16; ++gy) {
-            int py = y + gy;
-            if (py < cy0 || py >= cy1 || py < 0 || py >= (int)DHW_SCREEN_H) continue;
-            int sh = 5 * (7 - (gy >> 1));
-            uint64_t b5 = (packed >> sh) & 31ull;
-            for (int col = 1; col <= 5; ++col) {
-                if ((b5 >> (5 - col)) & 1ull) {
-                    int pxx = gx + col;
-                    if (pxx >= cx0 && pxx < cx1 && pxx >= 0 && pxx < (int)DHW_SCREEN_W) {
-                        fb[(size_t)py * DHW_SCREEN_W + (size_t)pxx] = px;
-                    }
-                }
-            }
-        }
+    uint8_t targs[128] __attribute__((aligned(8)));
+    memset(targs, 0, sizeof targs);
+    size_t slen = cstr_copy_bounded(targs + 64, s, 64u);
+    int64_t hdr[8] = {
+        (int64_t)x, (int64_t)y, (int64_t)(uint64_t)px,
+        (int64_t)cx0, (int64_t)cy0, (int64_t)cx1, (int64_t)cy1,
+        (int64_t)slen
+    };
+    memcpy(targs, hdr, sizeof hdr);
+    uint64_t ta_pa = (uint64_t)(uintptr_t)targs;
+    uint64_t fn_pa = (uint64_t)(uintptr_t)dhw_font_bits;
+    if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES) ||
+        !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, ta_pa, sizeof(targs)) ||
+        !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, fn_pa, sizeof(dhw_font_bits)) ||
+        !dhw_ring0_slices_disjoint(ta_pa, sizeof(targs), fn_pa, sizeof(dhw_font_bits))) {
+        return;
     }
+    (void)dhw_aln_draw_text_app((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                targs, sizeof(targs),
+                                (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits));
 }
 
 const StripSlot idle_slots[3] = {
@@ -271,42 +275,127 @@ const StripSlot idle_slots[3] = {
     {0, "speaker", ""}
 };
 
-void draw_tcb_strip(int secure, const char *row1, const char *row2,
-                    const StripSlot slots[3], const char *clock_str) {
-    const int bw = (int)DHW_SCREEN_W;
-    const int sh = (int)DHW_STRIP_H;
-    const int btn_w = 40;
-    const int slot_w = 136;
-    const int clock_w = 64;
-    const int lx = btn_w;
-    const int lx1 = bw - (3 * slot_w + clock_w);
-    const int cx = bw - clock_w;
-
-    uint32_t bg = secure ? rgba_le(74, 15, 24) : rgba_le(10, 26, 35);
-    uint32_t btn_bg = secure ? rgba_le(153, 27, 27) : rgba_le(15, 118, 110);
-    uint32_t r2_fg = secure ? rgba_le(253, 230, 138) : rgba_le(94, 234, 212);
-
-    fill_rect(0, 0, bw, sh, bg, 0, 0, bw, sh);
-    fill_rect(0, 0, btn_w, sh, btn_bg, 0, 0, bw, sh);
-    draw_text(16, 12, "A", rgba_le(255, 255, 255), 0, 0, bw, sh);
-    draw_text(lx + 8, 3, row1, rgba_le(240, 253, 250), lx, 0, lx1, sh);
-    draw_text(lx + 8, 21, row2, r2_fg, lx, 0, lx1, sh);
-
-    static const char *slot_glyphs[3] = {"C", "M", "S"};
-    const uint32_t slot_bgs[3] = {rgba_le(185, 28, 28), rgba_le(194, 65, 12), rgba_le(15, 118, 110)};
+static void pack_strip_state(uint8_t state[5632], int secure, const char *row1, const char *row2,
+                             const StripSlot slots[3], const char *clock_str) {
+    memset(state, 0, 512u);
+    uint64_t amask = 0ull;
+    uint64_t s_lens[3] = {0ull, 0ull, 0ull};
     for (int k = 0; k < 3; ++k) {
-        int sx = lx1 + k * slot_w;
-        int sx1 = sx + slot_w;
-        if (slots[k].active) {
-            fill_rect(sx, 2, slot_w - 2, sh - 4, slot_bgs[k], sx, 0, sx1, sh);
-            draw_text(sx + 4, 3, slot_glyphs[k], rgba_le(255, 255, 255), sx, 0, sx1, sh);
-            draw_text(sx + 20, 3, slots[k].kind_tag, rgba_le(255, 255, 255), sx, 0, sx1, sh);
-            draw_text(sx + 4, 21, slots[k].owner, rgba_le(232, 250, 246), sx, 0, sx1, sh);
-        } else {
-            fill_rect(sx, 2, slot_w - 2, sh - 4, rgba_le(16, 36, 46), sx, 0, sx1, sh);
+        if (slots && slots[k].active) {
+            amask |= (1ull << (unsigned)k);
+            s_lens[k] = (uint64_t)cstr_copy_bounded(state + 208 + (size_t)k * 24u, slots[k].owner, 24u);
         }
     }
-    draw_text(cx + 4, 12, clock_str, rgba_le(153, 246, 228), cx, 0, bw, sh);
+    uint64_t hdr[8] = {
+        secure ? 1ull : 0ull,
+        amask,
+        (uint64_t)cstr_copy_bounded(state + 64, row1, 64u),
+        (uint64_t)cstr_copy_bounded(state + 128, row2, 64u),
+        (uint64_t)cstr_copy_bounded(state + 192, clock_str, 16u),
+        s_lens[0], s_lens[1], s_lens[2]
+    };
+    memcpy(state, hdr, sizeof hdr);
+}
+
+void draw_tcb_strip(int secure, const char *row1, const char *row2,
+                    const StripSlot slots[3], const char *clock_str) {
+    pack_strip_state(g_tcb_strip_state, secure, row1, row2, slots, clock_str);
+    uint64_t st_pa = (uint64_t)(uintptr_t)g_tcb_strip_state;
+    uint64_t fn_pa = (uint64_t)(uintptr_t)dhw_font_bits;
+    if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES) ||
+        !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, st_pa, sizeof(g_tcb_strip_state)) ||
+        !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, fn_pa, sizeof(dhw_font_bits)) ||
+        !dhw_ring0_slices_disjoint(st_pa, sizeof(g_tcb_strip_state), fn_pa, sizeof(dhw_font_bits))) {
+        g_tcb_strip_ready = 0;
+        return;
+    }
+    int64_t fnv = dhw_aln_paint_strip((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                      g_tcb_strip_state, 512u,
+                                      (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits));
+    int64_t vfy = dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                       g_tcb_strip_state, sizeof(g_tcb_strip_state),
+                                       (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits));
+    g_tcb_strip_ready = (fnv >= 0 && vfy == 1) ? 1 : 0;
+}
+
+int dhw_ring0_verify_live_strip(void) {
+    if (!g_tcb_strip_ready) return 0;
+    uint64_t st_pa = (uint64_t)(uintptr_t)g_tcb_strip_state;
+    uint64_t fn_pa = (uint64_t)(uintptr_t)dhw_font_bits;
+    if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES) ||
+        !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, st_pa, sizeof(g_tcb_strip_state)) ||
+        !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, fn_pa, sizeof(dhw_font_bits)) ||
+        !dhw_ring0_slices_disjoint(st_pa, sizeof(g_tcb_strip_state), fn_pa, sizeof(dhw_font_bits))) {
+        return 0;
+    }
+    return dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                g_tcb_strip_state, sizeof(g_tcb_strip_state),
+                                (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits)) == 1 ? 1 : 0;
+}
+
+int dhw_ring0_test_slice_custody(int emit_canon_flush) {
+    uint64_t st_pa = (uint64_t)(uintptr_t)g_tcb_strip_state;
+    /* 1. Overlapping scratch & out-of-range slices MUST be rejected by Ring-0 custody checks. */
+    if (dhw_ring0_slices_disjoint(st_pa, 5632u, st_pa + 512u, 5120u) != 0) return 0;
+    if (dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, DHW_FB_GPA + 4096u, 5632u) != 0) return 0;
+    if (dhw_ring0_slices_disjoint(DHW_RAM_SIZE - 16u, 32u, DHW_FB_GPA, DHW_FB_BYTES) != 0) return 0;
+    if (dhw_ring0_check_fb_slice(DHW_FB_GPA + 4u, DHW_FB_BYTES) != 0) return 0;
+    if (dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES - 4u) != 0) return 0;
+
+    /* 2. Phase-1 short slices MUST be rejected by the Alien leaves themselves. */
+    uint8_t tiny[32];
+    memset(tiny, 0, sizeof tiny);
+    if (dhw_aln_app_fill_rect((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES - 4u, tiny, 32u) != -1) return 0;
+    if (dhw_aln_app_fill_rect((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, tiny, 32u) != -1) return 0;
+    if (dhw_aln_app_dim_blank((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 2) != -1) return 0;
+    if (dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                             g_tcb_strip_state, 512u,
+                             (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits)) != 0) return 0;
+
+    /* 3. CANONICAL-STRIP-V2 parity (exact FNV-1a == 1105983313066077) & 1-bit tamper detection. */
+    static uint8_t canon_state[5632] __attribute__((aligned(8)));
+    const StripSlot canon_slots[3] = {
+        {1, "camera", "AlienPic"},
+        {0, "microphone", ""},
+        {0, "speaker", ""}
+    };
+    pack_strip_state(canon_state, 0, "Keys: AlienPic", "app", canon_slots, "12:00");
+    int64_t canon_fnv = dhw_aln_paint_strip((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                            canon_state, 512u,
+                                            (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits));
+    if (canon_fnv != 1105983313066077ll) return 0;
+    if (dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                             canon_state, sizeof(canon_state),
+                             (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits)) != 1) return 0;
+    /* Flip 1 bit in row 10 and confirm dhw_aln_verify_strip detects tamper, then restore. */
+    volatile uint8_t *fb_b = (volatile uint8_t *)(uintptr_t)DHW_FB_GPA;
+    fb_b[51200u] ^= 1u;
+    int64_t tamper_vfy = dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                              canon_state, sizeof(canon_state),
+                                              (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits));
+    fb_b[51200u] ^= 1u;
+    if (tamper_vfy != 0) return 0;
+    /* Publish CANONICAL-STRIP-V2 frame via DHW_TAG_UNLOCKED_D when requested for 204,800B host parity. */
+    if (emit_canon_flush) {
+        draw_tcb_strip(0, "Keys: AlienPic", "app", canon_slots, "12:00");
+        gpu_commit(DHW_TAG_UNLOCKED_D);
+    }
+
+    /* 4. 3-active-slot (active_mask = 7) strip parity against lib/os_display_paint.aln Native (2196700597418025). */
+    const StripSlot slots3[3] = {
+        {1, "camera", "AlienPic"},
+        {1, "microphone", "AlienFiles"},
+        {1, "speaker", "AlienTerm"}
+    };
+    pack_strip_state(canon_state, 0, "Keys: AlienPic", "app", slots3, "12:00");
+    int64_t fnv3 = dhw_aln_paint_strip((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                       canon_state, 512u,
+                                       (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits));
+    if (fnv3 != 2196700597418025ll) return 0;
+    if (dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                             canon_state, sizeof(canon_state),
+                             (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits)) != 1) return 0;
+    return 1;
 }
 
 uint64_t fnv52_strip(void) {
@@ -328,7 +417,7 @@ uint64_t fnv52_full_fb(void) {
     return h;
 }
 
-uint32_t draw_unlocked_desktop_apps(void) {
+uint32_t draw_unlocked_desktop_apps_labeled(const char *ev_label) {
     const int bw = (int)DHW_SCREEN_W;
     const int bh = (int)DHW_SCREEN_H;
     const int sh = (int)DHW_STRIP_H;
@@ -347,7 +436,7 @@ uint32_t draw_unlocked_desktop_apps(void) {
 
     int r3_rc = run_ring3_domain(6u, ring3_app_alienpic, DHW_APP_SURF_VA);
     uint32_t commits = (r3_rc == 0 && g_r3_ctx.exited_clean && g_r3_ctx.app_exit_code == 0u) ? g_r3_ctx.commit_count : 0u;
-    draw_text(132, 370, "sunset.ppm  1280x800  EV-L KVM", rgba_le(226, 234, 246), 80, 120, 540, 440);
+    draw_text(132, 370, ev_label, rgba_le(226, 234, 246), 80, 120, 540, 440);
 
     fill_rect(600, 130, 580, 28, rgba_le(58, 64, 76), 0, sh, bw, bh);
     draw_text(608, 136, "S AlienFiles", rgba_le(244, 247, 252), 600, 130, 1180, 158);
@@ -361,16 +450,13 @@ uint32_t draw_unlocked_desktop_apps(void) {
     return commits;
 }
 
+uint32_t draw_unlocked_desktop_apps(void) {
+    return draw_unlocked_desktop_apps_labeled("sunset.ppm  1280x800  EV-L KVM");
+}
+
 void dim_app_area(void) {
-    uint8_t *px = (uint8_t *)(uintptr_t)DHW_FB_GPA;
-    const size_t start = (size_t)DHW_SCREEN_W * (size_t)DHW_STRIP_H * 4u;
-    const size_t end = (size_t)DHW_FB_BYTES;
-    for (size_t i = start; i < end; i += 4u) {
-        px[i] = (uint8_t)(((unsigned)px[i] * 90u) >> 8);
-        px[i + 1] = (uint8_t)(((unsigned)px[i + 1] * 90u) >> 8);
-        px[i + 2] = (uint8_t)(((unsigned)px[i + 2] * 90u) >> 8);
-        px[i + 3] = 255u;
-    }
+    if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES)) return;
+    (void)dhw_aln_app_dim_blank((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 1);
 }
 
 void draw_consent_overlay(int granted) {
@@ -393,16 +479,13 @@ void draw_consent_overlay(int granted) {
 }
 
 uint64_t blank_app_region_100pct(void) {
-    uint32_t *fb = guest_fb();
-    const uint32_t black = rgba_le(0, 0, 0);
-    const size_t start = (size_t)DHW_SCREEN_W * (size_t)DHW_STRIP_H;
-    const size_t total = (size_t)DHW_SCREEN_W * (size_t)DHW_SCREEN_H;
-    for (size_t i = start; i < total; ++i) fb[i] = black;
-    return (uint64_t)(total - start);
+    if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES)) return 0ull;
+    int64_t n = dhw_aln_app_dim_blank((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES, 0);
+    return (n > 0) ? (uint64_t)n : 0ull;
 }
 
 uint64_t count_app_nonblack(void) {
-    const uint32_t *fb = guest_fb();
+    const uint32_t *fb = (const uint32_t *)(uintptr_t)DHW_FB_GPA;
     const uint32_t black = rgba_le(0, 0, 0);
     const size_t start = (size_t)DHW_SCREEN_W * (size_t)DHW_STRIP_H;
     const size_t total = (size_t)DHW_SCREEN_W * (size_t)DHW_SCREEN_H;
