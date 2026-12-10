@@ -59,6 +59,7 @@ enum {
 /* Parsed and validated Whisper special token inventory (stored in ampk_model). */
 typedef struct {
     uint32_t valid;
+    uint32_t vocab;
     uint32_t multilingual;
     uint32_t eot;
     uint32_t sot;
