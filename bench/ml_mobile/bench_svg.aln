@@ -184,11 +184,16 @@
            (unit (bj/obj-str v "unit" "ms")))
       (make-svgrow met "AMPK" va "Ref" vc unit rat (car band) (cdr band) disp-verd)))
 
-  ;; Build SvgRow list from a list of deterministically replayed verdict JObjMaps.
+  ;; Build SvgRow list from a list of deterministically replayed verdict JObjMaps,
+  ;; strictly excluding "stale-pins" verdicts so superseded/lax bundles never draw on any published SVG (BP-33).
   (def- replayed-to-svgrows ((vs (list bj/JObjMap)) (acc (list SvgRow))) -> (list SvgRow)
     (if (null vs)
       (reverse acc)
-      (replayed-to-svgrows (cdr vs) (cons (verdict-obj-to-svgrow (car vs)) acc))))
+      (let* ((v (car vs))
+             (qual (bj/obj-str v "verdict_qualifier" "")))
+        (if (equal qual "stale-pins")
+          (replayed-to-svgrows (cdr vs) acc)
+          (replayed-to-svgrows (cdr vs) (cons (verdict-obj-to-svgrow v) acc))))))
 
   ;; Convert JArrVec of verdict objects into a list of JObjMaps.
   (def- jarr-to-vlist ((vs bj/JArrVec) (i i64) (n i64) (acc (list bj/JObjMap))) -> (list bj/JObjMap)
