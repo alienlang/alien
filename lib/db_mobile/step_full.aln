@@ -86,7 +86,7 @@
           (drop-pk-for-tid (cdr sids) tid pk vtids (put vecs sid (vc/vec-delete (get vecs sid) pk)))
           (drop-pk-for-tid (cdr sids) tid pk vtids vecs)))))
 
-  ;; Drop vectors whose owning row incarnation ended (delete, upsert, sync-merge — NOT column-only update!).
+  ;; Drop vectors whose owning row incarnation ended (delete, upsert, sync-merge; not column-only update).
   (def- sync-dropped-vecs ((drops (list (pair i64 i64))) (vtids (map i64 i64)) (vecs (map i64 vc/VecSidecar)))
       -> (map i64 vc/VecSidecar)
     (if (null drops)

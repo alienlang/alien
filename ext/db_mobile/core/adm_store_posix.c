@@ -394,6 +394,12 @@ AdmStatus adm_store_init(AdmStore *store, const char *root_path, const char *con
         while (clen > 1u && store->container_path[clen - 1u] == '/') {
             store->container_path[--clen] = '\0';
         }
+        /* Reject root_path outside container_path (strict component-boundary prefix check). */
+        if (clen > rlen || strncmp(store->root_path, store->container_path, clen) != 0 ||
+            (clen > 1u && store->root_path[clen] != '\0' && store->root_path[clen] != '/')) {
+            memset(store, 0, sizeof(*store));
+            return ADM_ERR_BAD_ARG;
+        }
     }
     if (pthread_mutex_init(&store->mu, NULL) != 0) {
         return ADM_ERR_IO;
@@ -1563,24 +1569,7 @@ static AdmStatus open_root_dir_nofollow(const AdmStore *store, bool create_missi
     }
 
     if (cur_fd < 0) {
-        const char *last_slash = strrchr(root, '/');
-        if (last_slash != NULL && last_slash != root) {
-            size_t plen = (size_t)(last_slash - root);
-            if (plen >= 1024u) {
-                return ADM_ERR_BAD_ARG;
-            }
-            char parent[1024];
-            memcpy(parent, root, plen);
-            parent[plen] = '\0';
-            cur_fd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (cur_fd < 0) {
-                if (errno == ENOENT) {
-                    return create_missing ? ADM_ERR_PERSIST_FAILED : ADM_ERR_NOT_FOUND;
-                }
-                return ADM_ERR_PERSIST_FAILED;
-            }
-            rel = last_slash + 1;
-        } else if (root[0] == '/') {
+        if (root[0] == '/') {
             cur_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             rel = root + 1;
         } else {

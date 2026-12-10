@@ -519,9 +519,9 @@ public actor AlienDB {
         return bytes
     }
 
-    /// Return the compiled engine profile level (1=core, 2=search, 3=full).
+    /// Return the compiled engine profile level (0=local, 1=core, 2=search, 3=full; -1 on error).
     public func profileLevel() async -> Int32 {
-        guard let s = try? ensureShell() else { return 0 }
+        guard let s = try? ensureShell() else { return -1 }
         return adm_db_profile_level(s)
     }
 

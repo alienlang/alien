@@ -993,7 +993,7 @@ Java_com_alien_dbmobile_AlienDBNative_nativeProfileLevel(
     uint32_t s_gen = 0u;
     AdmShell *shell = acquire_shell(shell_handle, &s_idx, &s_gen);
     if (shell == NULL) {
-        return 0;
+        return -1;
     }
 
     int32_t lvl = adm_db_profile_level(shell);

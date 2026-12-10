@@ -971,6 +971,25 @@ static void test_admission_trap_and_bridge(const char *base) {
     cfg.max_open_slots = 2u;
 
     AdmShell *sh = NULL;
+    CHECK(adm_db_profile_level(NULL) == -1, "profile level NULL shell returns -1");
+    {
+        AdmStore bad_st;
+        CHECK(adm_store_init(&bad_st, "/tmp/other_root", "/tmp/my_container") == ADM_ERR_BAD_ARG,
+              "root outside container rejected with BAD_ARG");
+        char link_dir[512], link_root[512];
+        snprintf(link_dir, sizeof(link_dir), "%s/link_parent", base);
+        snprintf(link_root, sizeof(link_root), "%s/link_parent/escaped_db", base);
+        if (symlink("/tmp", link_dir) == 0) {
+            AdmStore sym_st;
+            CHECK(adm_store_init(&sym_st, link_root, base) == ADM_OK, "init store with intermediate symlink");
+            AdmStoreHandle sh_bad;
+            AdmStoreOpenOpts oo_bad = {false, false};
+            CHECK(adm_store_open_edition(&sym_st, "x", &oo_bad, &sh_bad) == ADM_ERR_CORRUPT,
+                  "intermediate symlink between container and root rejected");
+            adm_store_destroy(&sym_st);
+            unlink(link_dir);
+        }
+    }
     CHECK(adm_shell_create_with_ops(&cfg, &ops, &sh) == ADM_OK, "shell create");
     CHECK(adm_db_profile_level(sh) == 1, "profile level 1");
     adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
