@@ -103,6 +103,8 @@ async function main() {
       compiler_ceiling_note: 'In O(n^2) pairwise scan with conditional f64-vec-set writes, current Wasm32 backend emits 11 rt_w1d_vec_writable + 28 __wasm_chk8 checks per inner loop (~104 us/tick, 159x under 16.67 ms 60 Hz budget).',
     },
     g3_payload_footprint: {
+      plasma_rift_wasm: gz9('build/games/plasma_rift.wasm'),
+      hyperion_3d_wasm: gz9('build/games/hyperion_3d.wasm'),
       saucer_breaker_wasm: gz9('build/games/saucer_breaker.wasm'),
       nebula_drop_wasm: gz9('build/games/nebula_drop.wasm'),
       swarm_gliese_wasm: gz9('build/games/swarm_gliese.wasm'),

@@ -1,0 +1,57 @@
+;;; lib/game/rollback.aln -- Pure-Alien deterministic rollback netcode & ghost-replay kernel (G-P5).
+;;;
+;;; Mechanically extracted by alien-lean into bench/verify/game/GameExtracted.lean and proved in
+;;; bench/verify/game/GameProofs.lean (G-P5: bounded rollback window, slot collision freedom,
+;;; confirmed-tick monotonicity, bounded resimulation depth, and ghost replay index safety).
+;;; Pure (--caps none --strict-types), zero I/O, zero lib/os_* imports.
+
+(module game.rollback
+  (export rb-window rb-slot rb-clamp-rollback-target rb-next-confirmed
+          rb-resim-steps rb-ghost-next-idx rb-mispredict? rb-valid-window?)
+
+  ;; Fixed ring-buffer window size (16 ticks = 266.7 ms rollback horizon at 60 Hz).
+  (def rb-window () -> i64 16)
+
+  ;; Ring-buffer slot index in [0, 15] for any non-negative tick (bitmask = mod 16).
+  (def rb-slot ((tick i64)) -> i64
+    (if (fx< tick 0) 0 (fxand tick 15)))
+
+  ;; Clamp a requested rollback target tick so it never rewinds past confirmed-tick or > 16 ticks behind cur-tick.
+  (def rb-clamp-rollback-target ((cur-tick i64) (confirmed-tick i64) (req-tick i64)) -> i64
+    (let* ((min-win (if (fx> cur-tick 16) (fx- cur-tick 16) 0))
+           (floor-t (if (fx> confirmed-tick min-win) confirmed-tick min-win))
+           (lo (if (fx> floor-t cur-tick) cur-tick floor-t)))
+      (if (fx< req-tick lo) lo (if (fx> req-tick cur-tick) cur-tick req-tick))))
+
+  ;; Advance confirmed-tick monotonically upon receiving remote input acknowledgment, capped at cur-tick.
+  (def rb-next-confirmed ((cur-tick i64) (confirmed-tick i64) (ack-tick i64)) -> i64
+    (let ((capped (if (fx> ack-tick cur-tick) cur-tick ack-tick)))
+      (if (fx> capped confirmed-tick) capped confirmed-tick)))
+
+  ;; Number of deterministic resimulation ticks needed after a misprediction at req-tick.
+  ;; Returns 0 when predicted input matched confirmed input (mispredicted = 0).
+  (def rb-resim-steps ((cur-tick i64) (confirmed-tick i64) (req-tick i64) (mispredicted i64)) -> i64
+    (if (fx= mispredicted 0)
+      0
+      (let ((tgt (rb-clamp-rollback-target cur-tick confirmed-tick req-tick)))
+        (if (fx> cur-tick tgt) (fx- cur-tick tgt) 0))))
+
+  ;; Compare packed predicted vs confirmed remote input words (keys + quantized pointer).
+  (def rb-mispredict? ((pred-keys i64) (conf-keys i64) (pred-px i64) (conf-px i64)) -> bool
+    (or (not (fx= pred-keys conf-keys)) (not (fx= pred-px conf-px))))
+
+  ;; Advance zero-server ghost replay cursor safely within [0, total-frames].
+  (def rb-ghost-next-idx ((idx i64) (total-frames i64)) -> i64
+    (if (fx<= total-frames 0)
+      0
+      (if (fx< idx 0)
+        0
+        (if (fx< idx total-frames) (fx+ idx 1) total-frames))))
+
+  ;; Validate rollback horizon invariant: 0 <= confirmed-tick <= cur-tick and cur-tick - confirmed-tick <= 16.
+  (def rb-valid-window? ((cur-tick i64) (confirmed-tick i64)) -> bool
+    (and (fx>= cur-tick 0)
+         (fx>= confirmed-tick 0)
+         (fx<= confirmed-tick cur-tick)
+         (fx<= (fx- cur-tick confirmed-tick) 16)))
+)

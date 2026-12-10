@@ -516,4 +516,75 @@ def game_agmp_guard_agmp_sanitize_f64_unchanged_p (__xal_var_hi32 : AVal) (__xal
 @[simp] def game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed (__xal_var_hi32 : Int) (__xal_var_lo32 : Int) : Bool :=
   (if _h : (game_agmp_guard_agmp_f64_finite_p_typed __xal_var_hi32) then (if _h : (game_agmp_guard_agmp_u32_p_typed __xal_var_lo32) then (!(game_agmp_guard_agmp_f64_neg_zero_p_typed __xal_var_hi32 __xal_var_lo32)) else false) else false)
 
+/-- Alien type: Int -/
+def game_rollback_rb_window : AVal :=
+  (aRet61 (AVal.int 16))
+
+def game_rollback_rb_window_int : Int :=
+  16
+
+@[simp] def game_rollback_rb_window_typed : Int :=
+  16
+
+/-- Alien type: (tick : Int) -> Int -/
+def game_rollback_rb_slot (__xal_var_tick : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_tick) (aRet61 (if aTruth (aFxLt __xal_var_tick (AVal.int 0)) then (AVal.int 0) else (aFxAnd __xal_var_tick (AVal.int 15)))))
+
+def game_rollback_rb_slot_int (__xal_var_tick : Int) : Int :=
+  (if (aFxWrap __xal_var_tick) < (aFxWrap 0) then 0 else (aFxAndInt __xal_var_tick 15))
+
+@[simp] def game_rollback_rb_slot_typed (__xal_var_tick : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_tick) < (aFxWrap 0) then 0 else (aFxAndInt __xal_var_tick 15))
+
+/-- Alien type: (cur_tick : Int) -> (confirmed_tick : Int) -> (req_tick : Int) -> Int -/
+def game_rollback_rb_clamp_rollback_target (__xal_var_cur_45_tick : AVal) (__xal_var_confirmed_45_tick : AVal) (__xal_var_req_45_tick : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_cur_45_tick) (aGuard (aIn61 __xal_var_confirmed_45_tick) (aGuard (aIn61 __xal_var_req_45_tick) (aRet61 (let __xal_var_min_45_win := (if aTruth (aFxGt __xal_var_cur_45_tick (AVal.int 16)) then (aFxSub __xal_var_cur_45_tick (AVal.int 16)) else (AVal.int 0)); (let __xal_var_floor_45_t := (if aTruth (aFxGt __xal_var_confirmed_45_tick __xal_var_min_45_win) then __xal_var_confirmed_45_tick else __xal_var_min_45_win); (let __xal_var_lo := (if aTruth (aFxGt __xal_var_floor_45_t __xal_var_cur_45_tick) then __xal_var_cur_45_tick else __xal_var_floor_45_t); (if aTruth (aFxLt __xal_var_req_45_tick __xal_var_lo) then __xal_var_lo else (if aTruth (aFxGt __xal_var_req_45_tick __xal_var_cur_45_tick) then __xal_var_cur_45_tick else __xal_var_req_45_tick)))))))))
+
+def game_rollback_rb_clamp_rollback_target_int (__xal_var_cur_45_tick : Int) (__xal_var_confirmed_45_tick : Int) (__xal_var_req_45_tick : Int) : Int :=
+  (let __xal_var_min_45_win := (if (aFxWrap __xal_var_cur_45_tick) > (aFxWrap 16) then (aFxSubInt __xal_var_cur_45_tick 16) else 0); (let __xal_var_floor_45_t := (if (aFxWrap __xal_var_confirmed_45_tick) > (aFxWrap __xal_var_min_45_win) then __xal_var_confirmed_45_tick else __xal_var_min_45_win); (let __xal_var_lo := (if (aFxWrap __xal_var_floor_45_t) > (aFxWrap __xal_var_cur_45_tick) then __xal_var_cur_45_tick else __xal_var_floor_45_t); (if (aFxWrap __xal_var_req_45_tick) < (aFxWrap __xal_var_lo) then __xal_var_lo else (if (aFxWrap __xal_var_req_45_tick) > (aFxWrap __xal_var_cur_45_tick) then __xal_var_cur_45_tick else __xal_var_req_45_tick)))))
+
+def game_rollback_rb_clamp_rollback_target_typed (__xal_var_cur_45_tick : Int) (__xal_var_confirmed_45_tick : Int) (__xal_var_req_45_tick : Int) : Int :=
+  (let __xal_var_min_45_win := (if _h : (aFxWrap __xal_var_cur_45_tick) > (aFxWrap 16) then (aFxSubInt __xal_var_cur_45_tick 16) else 0); (let __xal_var_floor_45_t := (if _h : (aFxWrap __xal_var_confirmed_45_tick) > (aFxWrap __xal_var_min_45_win) then __xal_var_confirmed_45_tick else __xal_var_min_45_win); (let __xal_var_lo := (if _h : (aFxWrap __xal_var_floor_45_t) > (aFxWrap __xal_var_cur_45_tick) then __xal_var_cur_45_tick else __xal_var_floor_45_t); (if _h : (aFxWrap __xal_var_req_45_tick) < (aFxWrap __xal_var_lo) then __xal_var_lo else (if _h : (aFxWrap __xal_var_req_45_tick) > (aFxWrap __xal_var_cur_45_tick) then __xal_var_cur_45_tick else __xal_var_req_45_tick)))))
+
+/-- Alien type: (cur_tick : Int) -> (confirmed_tick : Int) -> (ack_tick : Int) -> Int -/
+def game_rollback_rb_next_confirmed (__xal_var_cur_45_tick : AVal) (__xal_var_confirmed_45_tick : AVal) (__xal_var_ack_45_tick : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_cur_45_tick) (aGuard (aIn61 __xal_var_confirmed_45_tick) (aGuard (aIn61 __xal_var_ack_45_tick) (aRet61 (let __xal_var_capped := (if aTruth (aFxGt __xal_var_ack_45_tick __xal_var_cur_45_tick) then __xal_var_cur_45_tick else __xal_var_ack_45_tick); (if aTruth (aFxGt __xal_var_capped __xal_var_confirmed_45_tick) then __xal_var_capped else __xal_var_confirmed_45_tick))))))
+
+def game_rollback_rb_next_confirmed_int (__xal_var_cur_45_tick : Int) (__xal_var_confirmed_45_tick : Int) (__xal_var_ack_45_tick : Int) : Int :=
+  (let __xal_var_capped := (if (aFxWrap __xal_var_ack_45_tick) > (aFxWrap __xal_var_cur_45_tick) then __xal_var_cur_45_tick else __xal_var_ack_45_tick); (if (aFxWrap __xal_var_capped) > (aFxWrap __xal_var_confirmed_45_tick) then __xal_var_capped else __xal_var_confirmed_45_tick))
+
+@[simp] def game_rollback_rb_next_confirmed_typed (__xal_var_cur_45_tick : Int) (__xal_var_confirmed_45_tick : Int) (__xal_var_ack_45_tick : Int) : Int :=
+  (let __xal_var_capped := (if _h : (aFxWrap __xal_var_ack_45_tick) > (aFxWrap __xal_var_cur_45_tick) then __xal_var_cur_45_tick else __xal_var_ack_45_tick); (if _h : (aFxWrap __xal_var_capped) > (aFxWrap __xal_var_confirmed_45_tick) then __xal_var_capped else __xal_var_confirmed_45_tick))
+
+/-- Alien type: (cur_tick : Int) -> (confirmed_tick : Int) -> (req_tick : Int) -> (mispredicted : Int) -> Int -/
+def game_rollback_rb_resim_steps (__xal_var_cur_45_tick : AVal) (__xal_var_confirmed_45_tick : AVal) (__xal_var_req_45_tick : AVal) (__xal_var_mispredicted : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_cur_45_tick) (aGuard (aIn61 __xal_var_confirmed_45_tick) (aGuard (aIn61 __xal_var_req_45_tick) (aGuard (aIn61 __xal_var_mispredicted) (aRet61 (if aTruth (aFxEq __xal_var_mispredicted (AVal.int 0)) then (AVal.int 0) else (let __xal_var_tgt := (game_rollback_rb_clamp_rollback_target __xal_var_cur_45_tick __xal_var_confirmed_45_tick __xal_var_req_45_tick); (if aTruth (aFxGt __xal_var_cur_45_tick __xal_var_tgt) then (aFxSub __xal_var_cur_45_tick __xal_var_tgt) else (AVal.int 0)))))))))
+
+@[simp] def game_rollback_rb_resim_steps_typed (__xal_var_cur_45_tick : Int) (__xal_var_confirmed_45_tick : Int) (__xal_var_req_45_tick : Int) (__xal_var_mispredicted : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_mispredicted) = (aFxWrap 0) then 0 else (let __xal_var_tgt := (game_rollback_rb_clamp_rollback_target_typed __xal_var_cur_45_tick __xal_var_confirmed_45_tick __xal_var_req_45_tick); (if _h : (aFxWrap __xal_var_cur_45_tick) > (aFxWrap __xal_var_tgt) then (aFxSubInt __xal_var_cur_45_tick __xal_var_tgt) else 0)))
+
+/-- Alien type: (pred_keys : Int) -> (conf_keys : Int) -> (pred_px : Int) -> (conf_px : Int) -> Bool -/
+def game_rollback_rb_mispredict_p (__xal_var_pred_45_keys : AVal) (__xal_var_conf_45_keys : AVal) (__xal_var_pred_45_px : AVal) (__xal_var_conf_45_px : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_pred_45_keys) (aGuard (aIn61 __xal_var_conf_45_keys) (aGuard (aIn61 __xal_var_pred_45_px) (aGuard (aIn61 __xal_var_conf_45_px) (let __xal_or := (aNot (aFxEq __xal_var_pred_45_keys __xal_var_conf_45_keys)); if aTruth __xal_or then __xal_or else (aNot (aFxEq __xal_var_pred_45_px __xal_var_conf_45_px)))))))
+
+@[simp] def game_rollback_rb_mispredict_p_typed (__xal_var_pred_45_keys : Int) (__xal_var_conf_45_keys : Int) (__xal_var_pred_45_px : Int) (__xal_var_conf_45_px : Int) : Bool :=
+  ((!(decide ((aFxWrap __xal_var_pred_45_keys) = (aFxWrap __xal_var_conf_45_keys)))) || (!(decide ((aFxWrap __xal_var_pred_45_px) = (aFxWrap __xal_var_conf_45_px)))))
+
+/-- Alien type: (idx : Int) -> (total_frames : Int) -> Int -/
+def game_rollback_rb_ghost_next_idx (__xal_var_idx : AVal) (__xal_var_total_45_frames : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_idx) (aGuard (aIn61 __xal_var_total_45_frames) (aRet61 (if aTruth (aFxLe __xal_var_total_45_frames (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxLt __xal_var_idx (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxLt __xal_var_idx __xal_var_total_45_frames) then (aFxAdd __xal_var_idx (AVal.int 1)) else __xal_var_total_45_frames))))))
+
+def game_rollback_rb_ghost_next_idx_int (__xal_var_idx : Int) (__xal_var_total_45_frames : Int) : Int :=
+  (if (aFxWrap __xal_var_total_45_frames) <= (aFxWrap 0) then 0 else (if (aFxWrap __xal_var_idx) < (aFxWrap 0) then 0 else (if (aFxWrap __xal_var_idx) < (aFxWrap __xal_var_total_45_frames) then (aFxAddInt __xal_var_idx 1) else __xal_var_total_45_frames)))
+
+@[simp] def game_rollback_rb_ghost_next_idx_typed (__xal_var_idx : Int) (__xal_var_total_45_frames : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_total_45_frames) <= (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_idx) < (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_idx) < (aFxWrap __xal_var_total_45_frames) then (aFxAddInt __xal_var_idx 1) else __xal_var_total_45_frames)))
+
+/-- Alien type: (cur_tick : Int) -> (confirmed_tick : Int) -> Bool -/
+def game_rollback_rb_valid_window_p (__xal_var_cur_45_tick : AVal) (__xal_var_confirmed_45_tick : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_cur_45_tick) (aGuard (aIn61 __xal_var_confirmed_45_tick) (if aTruth (aFxGe __xal_var_cur_45_tick (AVal.int 0)) then (if aTruth (aFxGe __xal_var_confirmed_45_tick (AVal.int 0)) then (if aTruth (aFxLe __xal_var_confirmed_45_tick __xal_var_cur_45_tick) then (aFxLe (aFxSub __xal_var_cur_45_tick __xal_var_confirmed_45_tick) (AVal.int 16)) else AVal.nil) else AVal.nil) else AVal.nil)))
+
+@[simp] def game_rollback_rb_valid_window_p_typed (__xal_var_cur_45_tick : Int) (__xal_var_confirmed_45_tick : Int) : Bool :=
+  ((((decide ((aFxWrap __xal_var_cur_45_tick) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_confirmed_45_tick) >= (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_confirmed_45_tick) <= (aFxWrap __xal_var_cur_45_tick)))) && (decide ((aFxWrap (aFxSubInt __xal_var_cur_45_tick __xal_var_confirmed_45_tick)) <= (aFxWrap 16))))
+
 end GameExtracted

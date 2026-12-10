@@ -36,6 +36,14 @@ export class AlienAudioRtEngine {
     this.dispatchedCount = 0;
   }
 
+  async loadWasm(wasmBytes) {
+    return this.initWasm(wasmBytes);
+  }
+
+  dispatchAgdl(frame, epoch = 0) {
+    return this.dispatchFrame(frame, epoch, 1);
+  }
+
   async initWasm(wasmBytes) {
     const mod = await WebAssembly.compile(wasmBytes);
     if (WebAssembly.Module.imports(mod).length !== 0) {
