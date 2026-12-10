@@ -1452,17 +1452,14 @@ xa_air_l_finish_args_raw(Tag, Data, Vnames, Kstk, St) ->
 %% True when `rt-name` is a provably non-allocating `ext-bytes` runtime leaf eligible for `(attr nogc t)`.
 % local
 xa_air_l_ext_bytes_nogc_rt_p(RtName) ->
-    xa_str_in(
-        RtName,
-        "rt_ext_bytes_len",
-        "rt_ext_bytes_u8_at",
-        "rt_ext_bytes_u16_at",
-        "rt_ext_bytes_u32_at",
-        "rt_ext_bytes_eq",
-        "rt_ext_bytes_eq_str_at",
-        "rt_ext_bytes_cmp_str_range",
-        "rt_ext_bytes_crc32c"
-    ).
+    ((RtName =:= "rt_ext_bytes_len") orelse
+        (RtName =:= "rt_ext_bytes_u8_at") orelse
+        (RtName =:= "rt_ext_bytes_u16_at") orelse
+        (RtName =:= "rt_ext_bytes_u32_at") orelse
+        (RtName =:= "rt_ext_bytes_eq") orelse
+        (RtName =:= "rt_ext_bytes_eq_str_at") orelse
+        (RtName =:= "rt_ext_bytes_cmp_str_range") orelse
+        (RtName =:= "rt_ext_bytes_crc32c")).
 
 %% Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.
 % local

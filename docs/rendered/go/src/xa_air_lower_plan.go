@@ -1933,17 +1933,14 @@ func xaAirLFinishArgsRaw(tag any, data any, vnames any, kstk any, st any) any {
 // True when `rt-name` is a provably non-allocating `ext-bytes` runtime leaf eligible for `(attr nogc t)`.
 // local
 func xaAirLExtBytesNogcRtP(rtName any) any {
-	return xaStrIn(
-		rtName,
-		"rt_ext_bytes_len",
-		"rt_ext_bytes_u8_at",
-		"rt_ext_bytes_u16_at",
-		"rt_ext_bytes_u32_at",
-		"rt_ext_bytes_eq",
-		"rt_ext_bytes_eq_str_at",
-		"rt_ext_bytes_cmp_str_range",
-		"rt_ext_bytes_crc32c",
-	)
+	return (alEqual(rtName, "rt_ext_bytes_len") ||
+		alEqual(rtName, "rt_ext_bytes_u8_at") ||
+		alEqual(rtName, "rt_ext_bytes_u16_at") ||
+		alEqual(rtName, "rt_ext_bytes_u32_at") ||
+		alEqual(rtName, "rt_ext_bytes_eq") ||
+		alEqual(rtName, "rt_ext_bytes_eq_str_at") ||
+		alEqual(rtName, "rt_ext_bytes_cmp_str_range") ||
+		alEqual(rtName, "rt_ext_bytes_crc32c"))
 }
 
 // Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.

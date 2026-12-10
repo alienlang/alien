@@ -1407,16 +1407,24 @@ function xaAirLFinishArgsRaw(tag: unknown, data: unknown, vnames: unknown, kstk:
 /** True when `rt-name` is a provably non-allocating `ext-bytes` runtime leaf eligible for `(attr nogc t)`. */
 // local
 function xaAirLExtBytesNogcRtP(rtName: unknown): unknown {
-  return xaStrIn(
-    rtName,
-    "rt_ext_bytes_len",
-    "rt_ext_bytes_u8_at",
-    "rt_ext_bytes_u16_at",
-    "rt_ext_bytes_u32_at",
-    "rt_ext_bytes_eq",
-    "rt_ext_bytes_eq_str_at",
-    "rt_ext_bytes_cmp_str_range",
-    "rt_ext_bytes_crc32c"
+  return (
+    al_equal(rtName, "rt_ext_bytes_len") ||
+    (
+      al_equal(rtName, "rt_ext_bytes_u8_at") ||
+      (
+        al_equal(rtName, "rt_ext_bytes_u16_at") ||
+        (
+          al_equal(rtName, "rt_ext_bytes_u32_at") ||
+          (
+            al_equal(rtName, "rt_ext_bytes_eq") ||
+            (
+              al_equal(rtName, "rt_ext_bytes_eq_str_at") ||
+              (al_equal(rtName, "rt_ext_bytes_cmp_str_range") || al_equal(rtName, "rt_ext_bytes_crc32c"))
+            )
+          )
+        )
+      )
+    )
   );
 }
 

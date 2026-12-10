@@ -1702,16 +1702,24 @@ fn xa_air_l_finish_args_raw(tag: Val, data: Val, vnames: Val, kstk: Val, st: Val
 /// True when `rt-name` is a provably non-allocating `ext-bytes` runtime leaf eligible for `(attr nogc t)`.
 // local
 fn xa_air_l_ext_bytes_nogc_rt_p(rt_name: Val) -> Val {
-    xa_str_in(
-        rt_name,
-        "rt_ext_bytes_len",
-        "rt_ext_bytes_u8_at",
-        "rt_ext_bytes_u16_at",
-        "rt_ext_bytes_u32_at",
-        "rt_ext_bytes_eq",
-        "rt_ext_bytes_eq_str_at",
-        "rt_ext_bytes_cmp_str_range",
-        "rt_ext_bytes_crc32c"
+    (
+        (rt_name == "rt_ext_bytes_len") ||
+        (
+            (rt_name == "rt_ext_bytes_u8_at") ||
+            (
+                (rt_name == "rt_ext_bytes_u16_at") ||
+                (
+                    (rt_name == "rt_ext_bytes_u32_at") ||
+                    (
+                        (rt_name == "rt_ext_bytes_eq") ||
+                        (
+                            (rt_name == "rt_ext_bytes_eq_str_at") ||
+                            ((rt_name == "rt_ext_bytes_cmp_str_range") || (rt_name == "rt_ext_bytes_crc32c"))
+                        )
+                    )
+                )
+            )
+        )
     )
 }
 
