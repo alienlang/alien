@@ -232,7 +232,81 @@
          (res/Err (cat "forbidden SSE/AVX (xmm/ymm) instruction found in " elf-path)))
         (t (res/Ok t))))))
 
-;; Compile desktop_hw_vmm and freestanding x86-64 desktop_hw_guest.elf into out-dir with -Wall -Wextra -Werror.
+;; Verify desktop_hw_guest.elf links all 5 freestanding Alien-compiled Ring-0 dhw_aln_* symbols.
+(def- verify-alien-leaves-linked ((elf-path str)) -> (res/Result bool str) (!fs-ro !exec)
+  (if (not (sh/which "nm"))
+    (res/Ok t)
+    (let* ((r (sh/exec-timeout 30 nil (list "nm" "--" elf-path) ""))
+           (out (at r 1)))
+      (cond
+        ((not (fx= (at r 0) 0))
+         (res/Err (cat "nm failed on " elf-path ": " (s/trim (at r 2)))))
+        ((or (fx< (string-find out " dhw_aln_ptr_route" 0) 0)
+             (fx< (string-find out " dhw_aln_layer_allowed" 0) 0)
+             (fx< (string-find out " dhw_aln_burn_allowed" 0) 0)
+             (fx< (string-find out " dhw_aln_dag_acquire_ok" 0) 0)
+             (fx< (string-find out " dhw_aln_commit_check" 0) 0))
+         (res/Err (cat "missing freestanding Alien dhw_aln_* symbols in " elf-path)))
+        (t (res/Ok t))))))
+
+;; Build freestanding x86-64 Alien Ring-0 decision kernels (desktop_hw_leaves.aln -> desktop_hw_leaves.o).
+(def- build-alien-leaves-obj ((out-dir str)) -> (res/Result str str) (!fs-ro !fs !exec)
+  (let* ((src-dir "examples/alien_os/desktop_hw")
+         (emit-src (cat out-dir "/dhw_leaves_emitter.aln"))
+         (emit-exe (cat out-dir "/dhw_leaves_emitter"))
+         (raw-elf (cat out-dir "/desktop_hw_leaves.elf"))
+         (wrap-s (cat out-dir "/desktop_hw_leaves.S"))
+         (dump-p (cat out-dir "/desktop_hw_leaves.x64.airdump"))
+         (obj-out (cat out-dir "/desktop_hw_leaves.o"))
+         (_ (write-file emit-src
+              (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                  (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
+                                  (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
+                                  (read-file "examples/alien_os/smp_net_x64/net_emit.aln") "\n"
+                                  (read-file (cat src-dir "/desktop_hw_leaves.aln")) "\n"))))
+         (r1 (sh/exec-timeout 180 nil
+               (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                     "--aln-file-arg" emit-src "--out-elf" emit-exe)
+               ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-timeout 60 nil
+                 (list emit-exe "--call" "xa-dhw-leaves-emit"
+                       "--args" (cat "(\"" raw-elf "\" \"" wrap-s "\" \"" dump-p "\")"))
+                 "")
+               r1))
+         (r3 (if (and (fx= (at r2 0) 0) (sh/file-p "build/alien-ir-verify"))
+               (sh/exec-timeout 60 nil
+                 (list "build/alien-ir-verify" "--strict-unpriv" "--air-file" dump-p)
+                 "")
+               r2))
+         (r4 (if (fx= (at r3 0) 0)
+               (sh/exec-timeout 60 nil
+                 (list "cc" "-c" (cat "-Wa,-I," out-dir) wrap-s "-o" obj-out)
+                 "")
+               r3)))
+    (progn
+      (sh/exec-timeout 10 nil
+        (list "rm" "-f" "--" emit-src emit-exe raw-elf (cat raw-elf ".map") wrap-s dump-p)
+        "")
+      (if (fx= (at r4 0) 0)
+        (res/Ok obj-out)
+        (res/Err (cat "freestanding Alien leaves build failed rc=" (str (at r4 0))
+                      ": " (s/trim (cat (at r4 1) (at r4 2)))))))))
+
+;; Compile one freestanding Ring-0/Ring-3 guest source file with zero-SSE and -Wall -Wextra -Werror.
+(def- compile-guest-unit ((src-path str) (obj-path str)) -> (res/Result str str) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil
+             (list "cc" "-O2" "-std=c11" "-ffreestanding" "-nostdlib" "-mno-red-zone"
+                   "-mgeneral-regs-only" "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-avx"
+                   "-fno-stack-protector" "-fno-pic" "-Wall" "-Wextra" "-Werror"
+                   "-c" src-path "-o" obj-path)
+             "")))
+    (if (fx= (at r 0) 0)
+      (res/Ok obj-path)
+      (res/Err (cat "compile failed for " src-path ": " (s/trim (cat (at r 1) (at r 2))))))))
+
+;; Compile desktop_hw_vmm (4 modules) and freestanding desktop_hw_guest.elf (4 C modules + entry.S + Alien leaves).
 (def- build-bare-metal-targets ((out-dir str)) -> i64 (!fs-ro !fs !io !exec)
   (cond
     ((not (sh/which "cc"))
@@ -243,45 +317,50 @@
      (let* ((src-dir "examples/alien_os/desktop_hw")
             (vmm-out (cat out-dir "/desktop_hw_vmm"))
             (ent-o (cat out-dir "/desktop_hw_entry.o"))
-            (gst-o (cat out-dir "/desktop_hw_guest.o"))
+            (g1-o (cat out-dir "/desktop_hw_guest.o"))
+            (g2-o (cat out-dir "/desktop_hw_guest_r3.o"))
+            (g3-o (cat out-dir "/desktop_hw_guest_virtio.o"))
+            (g4-o (cat out-dir "/desktop_hw_guest_scens.o"))
             (gst-out (cat out-dir "/desktop_hw_guest.elf"))
-            (r1 (sh/exec-timeout 60 nil
-                  (list "cc" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                        (cat src-dir "/desktop_hw_vmm.c") "-o" vmm-out)
-                  ""))
-            (r2 (if (fx= (at r1 0) 0)
-                  (sh/exec-timeout 60 nil
-                    (list "cc" "-O2" "-std=c11" "-ffreestanding" "-nostdlib" "-mno-red-zone"
-                          "-mgeneral-regs-only" "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-avx"
-                          "-fno-stack-protector" "-fno-pic" "-Wall" "-Wextra" "-Werror"
-                          "-c" (cat src-dir "/desktop_hw_entry.S") "-o" ent-o)
-                    "")
-                  r1))
-            (r3 (if (fx= (at r2 0) 0)
-                  (sh/exec-timeout 60 nil
-                    (list "cc" "-O2" "-std=c11" "-ffreestanding" "-nostdlib" "-mno-red-zone"
-                          "-mgeneral-regs-only" "-mno-sse" "-mno-sse2" "-mno-mmx" "-mno-avx"
-                          "-fno-stack-protector" "-fno-pic" "-Wall" "-Wextra" "-Werror"
-                          "-c" (cat src-dir "/desktop_hw_guest.c") "-o" gst-o)
-                    "")
-                  r2))
-            (r4 (if (fx= (at r3 0) 0)
-                  (sh/exec-timeout 60 nil
-                    (list "ld" "-nostdlib" "-T" (cat src-dir "/desktop_hw_guest.ld")
-                          ent-o gst-o "-o" gst-out)
-                    "")
-                  r3)))
-       (progn
-         (sh/exec-timeout 10 nil (list "rm" "-f" "--" ent-o gst-o) "")
-         (if (not (fx= (at r4 0) 0))
+            (r-vmm (sh/exec-timeout 60 nil
+                     (list "cc" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                           (cat src-dir "/desktop_hw_vmm.c")
+                           (cat src-dir "/desktop_hw_vmm_tpm.c")
+                           (cat src-dir "/desktop_hw_vmm_virtio.c")
+                           (cat src-dir "/desktop_hw_vmm_blk.c")
+                           "-o" vmm-out)
+                     "")))
+       (if (not (fx= (at r-vmm 0) 0))
+         (progn
+           (print-err (cat "FAIL [build_desktop_hw]: VMM compile failed rc=" (str (at r-vmm 0))
+                           "\n" (at r-vmm 1) (at r-vmm 2)))
+           1)
+         (let* ((r-aln (build-alien-leaves-obj out-dir))
+                (r-ent (if (res/ok-p r-aln) (compile-guest-unit (cat src-dir "/desktop_hw_entry.S") ent-o) r-aln))
+                (r-g1 (if (res/ok-p r-ent) (compile-guest-unit (cat src-dir "/desktop_hw_guest.c") g1-o) r-ent))
+                (r-g2 (if (res/ok-p r-g1) (compile-guest-unit (cat src-dir "/desktop_hw_guest_r3.c") g2-o) r-g1))
+                (r-g3 (if (res/ok-p r-g2) (compile-guest-unit (cat src-dir "/desktop_hw_guest_virtio.c") g3-o) r-g2))
+                (r-g4 (if (res/ok-p r-g3) (compile-guest-unit (cat src-dir "/desktop_hw_guest_scens.c") g4-o) r-g3))
+                (aln-o (if (res/ok-p r-aln) (res/ok-val r-aln) ""))
+                (r-ld (if (res/ok-p r-g4)
+                        (sh/exec-timeout 60 nil
+                          (list "ld" "-nostdlib" "-T" (cat src-dir "/desktop_hw_guest.ld")
+                                ent-o g1-o g2-o g3-o g4-o aln-o "-o" gst-out)
+                          "")
+                        (vec 1 "" (res/err-err r-g4)))))
            (progn
-             (print-err (cat "FAIL [build_desktop_hw]: compile/link failed rc=" (str (at r4 0))
-                             "\n" (at r4 1) (at r4 2)))
-             1)
-           (let ((sv (verify-no-sse-in-elf gst-out)))
-             (if (res/err-p sv)
-               (progn (print-err (cat "FAIL [build_desktop_hw]: " (res/err-err sv))) 1)
-               0))))))))
+             (sh/exec-timeout 10 nil (list "rm" "-f" "--" ent-o g1-o g2-o g3-o g4-o aln-o) "")
+             (if (not (fx= (at r-ld 0) 0))
+               (progn
+                 (print-err (cat "FAIL [build_desktop_hw]: guest build/link failed rc=" (str (at r-ld 0))
+                                 "\n" (at r-ld 1) (at r-ld 2)))
+                 1)
+               (let ((sv (verify-no-sse-in-elf gst-out))
+                     (lv (verify-alien-leaves-linked gst-out)))
+                 (cond
+                   ((res/err-p sv) (progn (print-err (cat "FAIL [build_desktop_hw]: " (res/err-err sv))) 1))
+                   ((res/err-p lv) (progn (print-err (cat "FAIL [build_desktop_hw]: " (res/err-err lv))) 1))
+                   (t 0)))))))))))
 
 ;; Verify all output artifacts, write manifest (unless check-only), and report summary.
 (def- verify-and-emit ((out-dir str) (aosd1-hex str) (check-only bool)) -> i64 (!fs-ro !fs !io)

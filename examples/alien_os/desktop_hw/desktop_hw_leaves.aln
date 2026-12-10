@@ -1,0 +1,199 @@
+;;; examples/alien_os/desktop_hw/desktop_hw_leaves.aln -- Freestanding Typed Alien-S Ring-0
+;;; decision kernels for the bare-metal 1280x800 KVM desktop guest (desktop_hw_guest.elf).
+;;;
+;;; Compiled through the Alien compiler's Typed Alien-S -> AIR-L -> x86-64 pipeline (no libc,
+;;; no heap, no SSE/AVX, zero constant pool, <= 6 SysV ABI words) and verified with
+;;; build/alien-ir-verify --strict-unpriv. Every leaf implements the exact Lean-verified
+;;; decision semantics of lib/os_ui_access.aln and lib/os_ui_proto_sm.aln:
+;;;   dhw_aln_ptr_route(args, args_len)                        [2 words, 10 x i64 = 80 B]  Root 7
+;;;   dhw_aln_layer_allowed(kind, layer, holder, quarantined)  [4 words]                   Root 5
+;;;   dhw_aln_burn_allowed(args, args_len)                     [2 words, 13 x i64 = 104 B] P8 burn
+;;;   dhw_aln_dag_acquire_ok(held_max_rank, hal_held, next)    [3 words]                   Lock DAG
+;;;   dhw_aln_commit_check(args, args_len)                     [2 words, 29 x i64 = 232 B] Root 6
+
+;; Freestanding Typed Alien-S Ring-0 decision kernels mirroring lib/os_ui_access.aln and lib/os_ui_proto_sm.aln.
+(def xa-dhw-leaves-src ()
+  '(;; Root 7 (os-ui-ptr-route-core): routes one pointer event -> 0 DROP, 1 DISPLAY, 2 OWNER.
+    ;; args[0..80) holds 10 packed i64 flags in exact source order.
+    (def dhw_aln_ptr_route ((args (slice u8))) -> i64
+      (if (< (len args) 80) (return 0))
+      (let* ((dev_auth i64 (load-u64 args 0))
+             (in_strip i64 (load-u64 args 8))
+             (secure_mode i64 (load-u64 args 16))
+             (in_decor i64 (load-u64 args 24))
+             (grab_match i64 (load-u64 args 32))
+             (grab_live i64 (load-u64 args 40))
+             (hit_found i64 (load-u64 args 48))
+             (hit_input_ok i64 (load-u64 args 56))
+             (hit_stable i64 (load-u64 args 64))
+             (hit_is_tcb i64 (load-u64 args 72)))
+        (if (or (< dev_auth 0) (> dev_auth 1) (< in_strip 0) (> in_strip 1)
+                (< secure_mode 0) (> secure_mode 1) (< in_decor 0) (> in_decor 1)
+                (< grab_match 0) (> grab_match 1) (< grab_live 0) (> grab_live 1)
+                (< hit_found 0) (> hit_found 1) (< hit_input_ok 0) (> hit_input_ok 1)
+                (< hit_stable 0) (> hit_stable 1) (< hit_is_tcb 0) (> hit_is_tcb 1))
+          (return 0))
+        (if (= dev_auth 0) (return 0))
+        (if (= in_strip 1) (return 1))
+        (if (= secure_mode 1) (return 1))
+        (if (= grab_match 1)
+          (if (= grab_live 1) (return 2) (return 0)))
+        (if (= in_decor 1) (return 1))
+        (if (and (= hit_found 1) (= hit_is_tcb 1)) (return 1))
+        (if (and (= hit_found 1) (= hit_input_ok 1) (= hit_stable 1)) (return 2))
+        (return 0)))
+
+    ;; Root 5 (os-ui-layer-allowed-core): returns 1 iff holder may use kind in layer (quarantine => DISPLAY only).
+    (def dhw_aln_layer_allowed ((kind i64) (layer i64) (holder i64) (quarantined i64)) -> i64
+      (if (or (< kind 0) (> kind 5) (< layer 0) (> layer 4)
+              (< holder 0) (> holder 4) (< quarantined 0) (> quarantined 1))
+        (return 0))
+      (if (and (!= quarantined 0) (!= holder 0)) (return 0))
+      (if (or (and (= kind 0) (= layer 1) (= holder 3))
+              (and (= kind 1) (= layer 1) (or (= holder 3) (= holder 4)))
+              (and (= kind 3) (= layer 1) (= holder 2))
+              (and (= kind 4) (= layer 3) (= holder 0))
+              (and (= kind 5) (or (= layer 0) (= layer 2)) (= holder 0)))
+        (return 1)
+        (return 0)))
+
+    ;; P8 kernel-serialized receipt-burn gate (os-ui-psm-burn-allowed): returns 1 allowed, 0 denied.
+    ;; args[0..104) holds 13 packed i64 parameters in exact source order.
+    (def dhw_aln_burn_allowed ((args (slice u8))) -> i64
+      (if (< (len args) 104) (return 0))
+      (let* ((receipt_unused i64 (load-u64 args 0))
+             (target_match i64 (load-u64 args 8))
+             (consumer_gen i64 (load-u64 args 16))
+             (live_consumer_gen i64 (load-u64 args 24))
+             (disp_epoch i64 (load-u64 args 32))
+             (live_disp_epoch i64 (load-u64 args 40))
+             (now_ms i64 (load-u64 args 48))
+             (deadline_ms i64 (load-u64 args 56))
+             (lock_ok i64 (load-u64 args 64))
+             (framed_ro i64 (load-u64 args 72))
+             (qstate i64 (load-u64 args 80))
+             (ver_before i64 (load-u64 args 88))
+             (ver_after i64 (load-u64 args 96)))
+        (if (or (!= receipt_unused 1) (!= target_match 1)) (return 0))
+        (if (or (< consumer_gen 1) (> consumer_gen 4503599627370495)
+                (!= consumer_gen live_consumer_gen))
+          (return 0))
+        (if (or (< disp_epoch 1) (> disp_epoch 4503599627370495)
+                (!= disp_epoch live_disp_epoch))
+          (return 0))
+        (if (or (< now_ms 0) (> now_ms 4503599627370495)
+                (< deadline_ms 0) (> deadline_ms 4503599627370495)
+                (> now_ms deadline_ms))
+          (return 0))
+        (if (or (!= lock_ok 1) (!= framed_ro 0) (!= qstate 0)) (return 0))
+        (if (or (< ver_before 0) (> ver_before 4503599627370495)
+                (!= (bit-and ver_before 1) 0)
+                (!= ver_before ver_after))
+          (return 0))
+        (return 1)))
+
+    ;; Full-stack 7-lock DAG strict ascending acquisition (os-ui-psm-dag-acquire-ok): returns 1 ok, 0 denied.
+    (def dhw_aln_dag_acquire_ok ((held_max_rank i64) (hal_held i64) (next_lock i64)) -> i64
+      (if (or (!= hal_held 0) (< held_max_rank 0) (> held_max_rank 7)
+              (< next_lock 1) (> next_lock 7) (<= next_lock held_max_rank))
+        (return 0)
+        (return 1)))
+
+    ;; Root 6 (os-ui-commit-allowed-core): frame commit admission over 29 packed i64 parameters (232 B).
+    (def dhw_aln_commit_check ((args (slice u8))) -> i64
+      (if (< (len args) 232) (return 0))
+      (let* ((cap_active i64 (load-u64 args 0))
+             (tgt_dead i64 (load-u64 args 8))
+             (anc_alive i64 (load-u64 args 16))
+             (cap_boot i64 (load-u64 args 24))
+             (live_boot i64 (load-u64 args 32))
+             (cap_owner i64 (load-u64 args 40))
+             (caller_dom i64 (load-u64 args 48))
+             (cap_gen i64 (load-u64 args 56))
+             (caller_gen i64 (load-u64 args 64))
+             (cap_tgt_ep i64 (load-u64 args 72))
+             (live_tgt_ep i64 (load-u64 args 80))
+             (cap_slot_ep i64 (load-u64 args 88))
+             (live_slot_ep i64 (load-u64 args 96))
+             (cap_kind i64 (load-u64 args 104))
+             (rights i64 (load-u64 args 112))
+             (kind i64 (load-u64 args 120))
+             (layer i64 (load-u64 args 128))
+             (holder i64 (load-u64 args 136))
+             (frame_seq i64 (load-u64 args 144))
+             (last_seq i64 (load-u64 args 152))
+             (frame_bytes i64 (load-u64 args 160))
+             (max_frame_bytes i64 (load-u64 args 168))
+             (cap_sinks i64 (load-u64 args 176))
+             (dom_hwm i64 (load-u64 args 184))
+             (dom_fhwm i64 (load-u64 args 192))
+             (dom_sinks_ceil i64 (load-u64 args 200))
+             (quarantined i64 (load-u64 args 208))
+             (now_ms i64 (load-u64 args 216))
+             (lease_exp i64 (load-u64 args 224)))
+        (if (or (< cap_kind 0) (> cap_kind 5) (< rights 0) (> rights 15)
+                (< kind 0) (> kind 5) (< layer 0) (> layer 4) (< holder 0) (> holder 4)
+                (and (!= quarantined 0) (!= quarantined 1)))
+          (return 0))
+        (if (or (< frame_seq 1) (> frame_seq 4503599627370495)
+                (< last_seq 0) (> last_seq 4503599627370495)
+                (< max_frame_bytes 1) (> max_frame_bytes 33177600)
+                (< frame_bytes 0) (> frame_bytes 4503599627370495)
+                (< cap_sinks 0) (> cap_sinks 63) (< dom_sinks_ceil 0) (> dom_sinks_ceil 63)
+                (< dom_hwm 0) (> dom_hwm 4) (< dom_fhwm 0) (> dom_fhwm 4))
+          (return 0))
+        (if (or (!= cap_active 1) (!= tgt_dead 0) (!= anc_alive 1)
+                (< cap_boot 1) (> cap_boot 4503599627370495) (!= cap_boot live_boot)
+                (< cap_owner 1) (> cap_owner 4503599627370495) (!= cap_owner caller_dom)
+                (< cap_gen 1) (> cap_gen 4503599627370495) (!= cap_gen caller_gen)
+                (< cap_tgt_ep 1) (> cap_tgt_ep 4503599627370495) (!= cap_tgt_ep live_tgt_ep)
+                (< cap_slot_ep 1) (> cap_slot_ep 4503599627370495) (!= cap_slot_ep live_slot_ep))
+          (return 0))
+        (if (or (< now_ms 0) (> now_ms 4503599627370495) (< lease_exp 0) (> lease_exp 4503599627370495))
+          (return 0))
+        (if (and (!= lease_exp 0) (or (< now_ms 1) (> now_ms lease_exp))) (return 0))
+        (if (or (!= cap_kind 1) (!= (bit-and rights 1) 1) (!= quarantined 0)) (return 0))
+        (if (!= (call-leaf dhw_aln_layer_allowed kind layer holder quarantined) 1) (return 0))
+        (if (or (<= frame_seq last_seq) (< frame_bytes 1) (> frame_bytes max_frame_bytes)) (return 0))
+        (if (or (!= (bit-and cap_sinks 2) 2) (!= (bit-and dom_sinks_ceil 2) 2)) (return 0))
+        (return 1)))))
+
+;; Routine names of the desktop_hw leaf module in emission order.
+(def xa-dhw-leaf-names (routines acc)
+  (if (null routines) (reverse acc)
+    (xa-dhw-leaf-names (cdr routines) (cons (car (xa-air-rt-parse-routine-hdr (car routines))) acc))))
+
+;; Emits `.globl name\n.set name, sym+off\n` assembly symbol bindings for each verified leaf.
+(def xa-dhw-asm-symbols (names sym labels base size acc)
+  (if (null names) acc
+    (let* ((name (car names))
+           (addr (xa-lbl-get-val name labels)))
+      (if (or (null addr) (< addr base) (>= addr (+ base size)))
+        (error (cat "Missing or misplaced desktop_hw leaf: " name))
+        (xa-dhw-asm-symbols (cdr names) sym labels base size
+          (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
+
+;; Compiles, AIR-verifies, optimizes, and emits the freestanding x86-64 desktop_hw Ring-0 decision leaves:
+;; raw ELF blob, leaf map, x86-64 MIR dump, and `.text.alien_leaves` assembler wrapper. Returns "ok".
+(def xa-dhw-leaves-emit (raw wrapper dump) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-dhw-leaves-src)))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
+         (trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (core (xa-emit-elf-core (append '((0 "_start")) ir trap) nil 0))
+         (tbl (nth 4 core))
+         (base (xa-lbl-get-val "_start" tbl))
+         (size (nth 2 core)))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 text base"))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "desktop_hw leaves need no constant pool"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-sn-leaf-map routines tbl base ""))
+    (write-file dump (xa-sn-mir-dump (nth 0 (cdr res)) routines))
+    (write-file wrapper
+      (xa-dhw-asm-symbols (xa-dhw-leaf-names routines nil) "dhw_alien_leaves" tbl base size
+        (cat ".section .text.alien_leaves,\"ax\",@progbits\n.balign 16\ndhw_alien_leaves:\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
