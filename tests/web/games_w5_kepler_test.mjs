@@ -64,6 +64,16 @@ async function main() {
   const fMut = await h1.stepAndRender({ keysDown: 0, keysPressed: 0, vw: 360, vh: 640 }, 16667, run.agov);
   assert.equal(fMut.mutatorGen, 31, 'Kepler Dash accepted live AGMP mutator gen 31');
 
+  // Extreme finite touch coordinates (1e30) must clamp cleanly before f64->int without trapping Wasm32
+  const fBigTouch = await h1.stepAndRender({
+    keysDown: 0, keysPressed: 0, vw: 360, vh: 640,
+    touches: [{ id: 1, phase: 0, coalesced: false, x: 1e30, y: -1e30 }],
+  }, 16667);
+  assert.ok(fBigTouch && fBigTouch.cmdCount > 20, 'Kepler Dash survived huge finite AGIN touch in Wasm32');
+  // A trap would still yield a frame via Fresh-Instance Recovery (tick rewinds to the checkpoint), so pin both.
+  assert.equal(h1.totalRecoveries, 0, 'huge finite AGIN touch must not trap into Fresh-Instance Recovery');
+  assert.equal(fBigTouch.tick, (fMut.tick + 1) >>> 0, 'huge finite AGIN touch advanced exactly one tick');
+
   // 3. Verify native cross-compilation object emission (arm64 iOS Mach-O & arm64 Android ELF)
   fs.mkdirSync('build/games/native', { recursive: true });
   execFileSync('./build/alien', [
