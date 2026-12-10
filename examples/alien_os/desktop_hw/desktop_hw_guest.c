@@ -16,14 +16,7 @@ void *memcpy(void *dst, const void *src, size_t n) {
 }
 
 void secure_zero(void *buf, size_t n) {
-    uintptr_t addr = (uintptr_t)buf;
-    if ((addr & 7u) == 0u && (n & 7u) == 0u) {
-        volatile uint64_t *p64 = (volatile uint64_t *)buf;
-        size_t n64 = n >> 3;
-        for (size_t i = 0; i < n64; ++i) p64[i] = 0ull;
-        return;
-    }
-    volatile uint8_t *p = (volatile uint8_t *)buf;
+    volatile unsigned char *p = (volatile unsigned char *)buf;
     for (size_t i = 0; i < n; ++i) p[i] = 0u;
 }
 
@@ -301,6 +294,18 @@ static void init_hw_isolation(void) {
     lapic_init();
 }
 
+/* ---- Ring-0 Non-Aliasing & Scanout Custody Guards ---- */
+int dhw_ring0_slices_disjoint(uint64_t a_ptr, uint64_t a_len, uint64_t b_ptr, uint64_t b_len) {
+    if (a_len == 0ull || b_len == 0ull) return 0;
+    if (a_ptr > DHW_RAM_SIZE || a_len > DHW_RAM_SIZE - a_ptr) return 0;
+    if (b_ptr > DHW_RAM_SIZE || b_len > DHW_RAM_SIZE - b_ptr) return 0;
+    return (a_ptr + a_len <= b_ptr) || (b_ptr + b_len <= a_ptr);
+}
+
+int dhw_ring0_check_fb_slice(uint64_t fb_ptr, uint64_t fb_len) {
+    return (fb_ptr == DHW_FB_GPA && fb_len == (uint64_t)DHW_FB_BYTES) ? 1 : 0;
+}
+
 /* ---- Ring-0 Exception & Syscall (INT 0x80) Handlers ---- */
 void ring0_fault_handler(uint64_t vec, uint64_t cr2, uint64_t err, uint64_t rip, uint64_t cs) {
     if ((read_rflags() & 0x400ull) != 0ull) g_r3_ctx.r0_df_nonzero = 1u;
@@ -386,12 +391,30 @@ void ring0_syscall_dispatch(DhwTrapFrame *tf) {
             tf->rax = (uint64_t)-1;
             return;
         }
-        const uint32_t *src = (const uint32_t *)(uintptr_t)g_r3_ctx.app_surf_gpa;
-        uint32_t *fb = (uint32_t *)(uintptr_t)DHW_FB_GPA;
-        for (uint64_t row = 0; row < h; ++row) {
-            uint32_t *drow = fb + (dst_y + row) * DHW_SCREEN_W + dst_x;
-            const uint32_t *srow = src + row * w;
-            for (uint64_t col = 0; col < w; ++col) drow[col] = srow[col];
+        int64_t bargs[9] = {
+            (int64_t)dst_x, (int64_t)dst_y, (int64_t)w, (int64_t)h,
+            (int64_t)(w * 4ull),
+            (int64_t)g_r3_ctx.clip_x, (int64_t)g_r3_ctx.clip_y,
+            (int64_t)(g_r3_ctx.clip_x + g_r3_ctx.clip_w),
+            (int64_t)(g_r3_ctx.clip_y + g_r3_ctx.clip_h)
+        };
+        uint64_t bargs_pa = (uint64_t)(uintptr_t)bargs;
+        if (!dhw_ring0_check_fb_slice(DHW_FB_GPA, DHW_FB_BYTES) ||
+            !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE) ||
+            !dhw_ring0_slices_disjoint(DHW_FB_GPA, DHW_FB_BYTES, bargs_pa, sizeof(bargs)) ||
+            !dhw_ring0_slices_disjoint(g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE, bargs_pa, sizeof(bargs))) {
+            ++g_r3_ctx.commit_rejects;
+            tf->rax = (uint64_t)-1;
+            return;
+        }
+        int64_t blitted = dhw_aln_app_blit(
+            (uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+            (const uint8_t *)(uintptr_t)g_r3_ctx.app_surf_gpa, DHW_APP_SURF_SIZE,
+            (const uint8_t *)bargs, sizeof(bargs));
+        if (blitted < 0) {
+            ++g_r3_ctx.commit_rejects;
+            tf->rax = (uint64_t)-1;
+            return;
         }
         g_r3_ctx.frame_seq = next_seq;
         ++g_r3_ctx.commit_count;
@@ -495,8 +518,9 @@ void guest_main(void) {
     case DHW_SCEN_D: run_guest_scenario_d(); break;
     case DHW_SCEN_E: run_guest_scenario_e(bi->sealed_wctr); break;
     case DHW_SCEN_F: run_guest_scenario_f(); break;
-    case DHW_SCEN_G: run_guest_scenario_g(); break;
+    case DHW_SCEN_G: run_guest_scenario_g(bi->sealed_wctr); break;
     case DHW_SCEN_H: run_guest_scenario_h(bi->blk_op); break;
+    case DHW_SCEN_I: run_guest_scenario_i(bi->interactive_flags); break;
     default:
         serial_puts("DESKTOP_HW_ERR unknown_scenario\n");
         return;
