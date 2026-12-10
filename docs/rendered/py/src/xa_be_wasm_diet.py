@@ -3205,7 +3205,7 @@ def xa_be_wasm_root_insts(insts, i, n, dm, acc):
         )(xa_air_v_callee_name(args)) if (al_equal(op, "call") or al_equal(op, "call.u") or al_equal(op, "call.rt")) else ((
             lambda sn:
                 (cons(sn, a0) if al_truthy(string_eq_at(sn, 0, "rt_")) else a0)
-        )(str(xa_air_v_op_arg1(head(args)))) if al_equal(op, "l.sym.addr") else (cons("rt_alloc_slow", cons("rt_alloc", cons("rt_gc_run", a0))) if al_equal(op, "l.alloc") else (cons(
+        )(str(xa_air_v_op_arg1(head(args)))) if al_equal(op, "l.sym.addr") else (cons("rt_cons_slow", cons("rt_alloc_slow", cons("rt_alloc", cons("rt_gc_run", a0)))) if al_equal(op, "l.alloc") else (cons(
             "rt_alloc_slow",
             cons("rt_alloc", cons("rt_gc_run", cons("rt_wasm_alloc_fill", cons("rt_rem_slot", a0))))
         ) if al_equal(op, "l.alloc.fill") else (cons("rt_rem_slot", a0) if al_equal(op, "l.store.wb") else ((
@@ -3221,7 +3221,7 @@ def xa_be_wasm_root_insts(insts, i, n, dm, acc):
                 "rt_arena_exit",
                 cons("rt_arena_exit_mv", cons("rt_arena_unwind_to_depth", cons("rt_w2p_wasm_arena_unwind", a0)))
             )
-        ) if (al_equal(op, "h.arena.enter") or al_equal(op, "h.arena.exit")) else (cons("rt_wasm_bswap64", a0) if al_equal(op, "l.bswap") else (cons("rt_wasm_mulh", a0) if al_equal(op, "l.mulh") else (cons("rt_wasm_umulh", a0) if al_equal(op, "l.umulh") else (cons(("rt_wasm_sys_" + str(xa_air_v_op_arg1(head(args)))), a0) if al_equal(op, "l.sys") else (cons("rt_fma_soft_f64", cons("rt_fma_soft_f32", a0)) if (al_equal(op, "l.fma") or al_equal(op, "v.fma")) else (cons("rt_fmsub_soft_f64", cons("rt_fmsub_soft_f32", a0)) if (al_equal(op, "l.fmsub") or al_equal(op, "v.fmsub")) else (cons("rt_f16_to_f32", a0) if al_equal(op, "l.f16.to.f32") else (cons("rt_f32_to_f16", a0) if al_equal(op, "l.f32.to.f16") else a0)))))))))))))))))
+        ) if (al_equal(op, "h.arena.enter") or al_equal(op, "h.arena.exit")) else (cons("rt_wasm_bswap64", a0) if al_equal(op, "l.bswap") else (cons("rt_wasm_mulh", a0) if al_equal(op, "l.mulh") else (cons("rt_wasm_umulh", a0) if al_equal(op, "l.umulh") else (cons(("rt_wasm_sys_" + str(xa_air_v_op_arg1(head(args)))), a0) if al_equal(op, "l.sys") else (cons("rt_fma_soft_f64", cons("rt_fma_soft_f32", a0)) if (al_equal(op, "l.fma") or al_equal(op, "v.fma")) else (cons("rt_fmsub_soft_f64", cons("rt_fmsub_soft_f32", a0)) if (al_equal(op, "l.fmsub") or al_equal(op, "v.fmsub")) else (cons("rt_f16_to_f32", a0) if (al_equal(op, "l.f16.widen") or al_equal(op, "v.f16.widen")) else (cons("rt_f32_to_f16", a0) if (al_equal(op, "l.f16.narrow") or al_equal(op, "v.f16.narrow")) else a0)))))))))))))))))
         return xa_be_wasm_root_insts(insts, al_wrap((i + 1)), n, dm, a1)
 
 # Collect exact Wasm32 runtime roots across blocks `bi..nb-1` of a user function (including `unreachable` -> `rt_err_type`).
