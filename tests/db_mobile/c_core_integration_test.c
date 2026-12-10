@@ -1499,6 +1499,197 @@ static void run_full_tests(AdmShell *sh) {
     free(resp);
 }
 
+#ifdef ADM_HAS_SEAL
+static void build_dummy_admc_c(uint8_t out[68], uint8_t kind, uint64_t gid) {
+    memset(out, 0, 68u);
+    out[0] = 'A'; out[1] = 'D'; out[2] = 'M'; out[3] = 'C';
+    out[4] = 1u; out[5] = kind;
+    adm_put_le64(out + 8u, gid);
+    for (size_t i = 0u; i < 32u; i++) out[16u + i] = (uint8_t)('0' + (i % 10u));
+    adm_put_le64(out + 48u, 1u);
+    adm_put_le64(out + 56u, 1u);
+    adm_put_le32(out + 64u, adm_crc32c(out, 64u));
+}
+
+static bool seal_write_row_c(AdmDbHandle *db, int64_t pk, const char *title, int64_t rank,
+                             uint8_t *resp, size_t rcap) {
+    Buf body, req;
+    buf_init(&body, 256u);
+    buf_init(&req, 320u);
+    mv_list(&body, 3u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u);
+      mv_int(&body, 1); /* insert */
+      mv_int(&body, 1); /* tid */
+      mv_list(&body, 2u);
+        mv_int(&body, pk);
+        mv_list(&body, 3u);
+          mv_int(&body, pk);
+          mv_str(&body, title);
+          mv_int(&body, rank);
+    mv_int(&body, INT64_C(64) * 1024 * 1024);
+    mv_int(&body, 1000 + pk);
+    finish_admq(&req, 16u, &body);
+    buf_free(&body);
+    size_t rlen = 0u;
+    int32_t st = adm_db_write_raw(db, req.data, req.len, 1, resp, rcap, &rlen);
+    buf_free(&req);
+    uint32_t ast = 999u;
+    MvCur cur;
+    return st == ADM_OK && admr_header_ok(resp, rlen, &ast, &cur) && ast == 0u;
+}
+
+static bool seal_get_row_c(AdmDbHandle *db, int64_t pk, const char *expect_title, int64_t expect_rank,
+                           uint8_t *resp, size_t rcap) {
+    Buf body;
+    buf_init(&body, 64u);
+    mv_list(&body, 2u);
+    mv_int(&body, 1);
+    mv_int(&body, pk);
+    size_t rlen = 0u;
+    MvCur cur;
+    bool ok = exec_ok(db, 18u, &body, resp, rcap, &rlen, &cur);
+    buf_free(&body);
+    if (!ok) return false;
+    uint32_t cnt = 0u, rcnt = 0u, vcnt = 0u;
+    bool found = false;
+    int64_t got_pk = 0, got_id = 0, got_rank = 0;
+    const uint8_t *tp = NULL;
+    size_t tn = 0u;
+    if (!mv_rd_list(&cur, &cnt) || cnt != 2u || !mv_rd_bool(&cur, &found) || !found) return false;
+    if (!mv_rd_list(&cur, &rcnt) || rcnt != 2u || !mv_rd_int(&cur, &got_pk) || got_pk != pk) return false;
+    if (!mv_rd_list(&cur, &vcnt) || vcnt != 3u || !mv_rd_int(&cur, &got_id) || got_id != pk) return false;
+    if (!mv_rd_bytes_or_str(&cur, 5u, &tp, &tn) || tn != strlen(expect_title) ||
+        memcmp(tp, expect_title, tn) != 0) return false;
+    if (!mv_rd_int(&cur, &got_rank) || got_rank != expect_rank) return false;
+    return true;
+}
+
+static void run_sealed_e2e_tests(AdmShell *sh) {
+    uint8_t *resp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
+    CHECK(resp != NULL, "seal: alloc resp");
+
+    uint8_t db_id[32], dek_ar[32], dek_sy[32], wrong_ar[32];
+    for (size_t i = 0u; i < 32u; i++) {
+        db_id[i] = (uint8_t)(0x11u + i);
+        dek_ar[i] = (uint8_t)(0x41u + i);
+        dek_sy[i] = (uint8_t)(0x81u + i);
+        wrong_ar[i] = (uint8_t)(0xC1u + i);
+    }
+
+    AdmSealKeyConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.db_id = db_id;
+    scfg.db_id_len = sizeof(db_id);
+    scfg.dek_atrest = dek_ar;
+    scfg.dek_atrest_len = sizeof(dek_ar);
+    scfg.group_id = 42u;
+    scfg.dek_sync = dek_sy;
+    scfg.dek_sync_len = sizeof(dek_sy);
+
+    /* 1. Reject all-zero key fail-closed on create. */
+    uint8_t zero_key[32];
+    memset(zero_key, 0, sizeof(zero_key));
+    AdmSealKeyConfig zcfg = scfg;
+    zcfg.dek_atrest = zero_key;
+    Buf cre;
+    buf_init(&cre, 2048u);
+    uint8_t salt8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    build_create_3col_table(&cre, "sealed_items", salt8);
+    size_t rlen = 0u;
+    CHECK(adm_db_create_sealed(sh, "seal_zero_db", ADM_DUR_MODE_FULL, 0u, &zcfg,
+                               cre.data, cre.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_ERR_WRONG_KEY,
+          "seal: all-zero DEK rejected fail-closed");
+
+    /* 2. Create sealed DB -> open -> write -> flush -> checkpoint -> write -> sync -> close. */
+    CHECK(adm_db_create_sealed(sh, "sealed_c_db", ADM_DUR_MODE_FULL, 0u, &scfg,
+                               cre.data, cre.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_OK,
+          "seal: adm_db_create_sealed ok");
+    buf_free(&cre);
+
+    AdmDbHandle *db = NULL;
+    int32_t w = 0, d = 0;
+    CHECK(adm_db_open_sealed(sh, "sealed_c_db", 1, &scfg, &db, &w, &d) == ADM_OK && db != NULL && w == 1,
+          "seal: adm_db_open_sealed ok");
+    CHECK(seal_write_row_c(db, 1, "sealed-row-1", 10, resp, ADM_ADMR_MAX_BYTES), "seal: write row 1");
+    CHECK(seal_write_row_c(db, 2, "sealed-row-2", 20, resp, ADM_ADMR_MAX_BYTES), "seal: write row 2");
+    CHECK(do_checkpoint(db, 1, resp, ADM_ADMR_MAX_BYTES), "seal: maintain_checkpoint ok");
+    CHECK(seal_write_row_c(db, 3, "post-ckpt-3", 30, resp, ADM_ADMR_MAX_BYTES), "seal: write row 3 post-ckpt");
+
+    /* 3. Sealed ADMC sync envelope round-trip + tamper & wrong-direction rejection. */
+    uint8_t req_admc[68], resp_admc[68];
+    build_dummy_admc_c(req_admc, 1u, 42u);
+    build_dummy_admc_c(resp_admc, 2u, 42u);
+    uint8_t env_req[256], env_resp[256], out_pt[256];
+    size_t env_req_n = 0u, env_resp_n = 0u, out_pt_n = 0u;
+    CHECK(adm_db_sync_seal(db, ADM_ADME_SYNC_DIR_REQ, req_admc, sizeof(req_admc),
+                           env_req, sizeof(env_req), &env_req_n) == ADM_OK && env_req_n == 68u + 64u,
+          "seal: adm_db_sync_seal Req ok");
+    CHECK(adm_db_sync_seal(db, ADM_ADME_SYNC_DIR_RESP, resp_admc, sizeof(resp_admc),
+                           env_resp, sizeof(env_resp), &env_resp_n) == ADM_OK && env_resp_n == 68u + 64u,
+          "seal: adm_db_sync_seal Resp ok");
+    CHECK(adm_db_sync_open(db, ADM_ADME_SYNC_DIR_REQ, env_req, env_req_n,
+                           out_pt, sizeof(out_pt), &out_pt_n) == ADM_OK &&
+          out_pt_n == sizeof(req_admc) && memcmp(out_pt, req_admc, sizeof(req_admc)) == 0,
+          "seal: adm_db_sync_open Req round-trip bit-exact");
+    CHECK(adm_db_sync_open(db, ADM_ADME_SYNC_DIR_RESP, env_resp, env_resp_n,
+                           out_pt, sizeof(out_pt), &out_pt_n) == ADM_OK &&
+          out_pt_n == sizeof(resp_admc) && memcmp(out_pt, resp_admc, sizeof(resp_admc)) == 0,
+          "seal: adm_db_sync_open Resp round-trip bit-exact");
+    CHECK(adm_db_sync_open(db, ADM_ADME_SYNC_DIR_RESP, env_req, env_req_n,
+                           out_pt, sizeof(out_pt), &out_pt_n) != ADM_OK,
+          "seal: wrong sync direction rejected fail-closed");
+    env_req[env_req_n - 1u] ^= 0xFFu;
+    CHECK(adm_db_sync_open(db, ADM_ADME_SYNC_DIR_REQ, env_req, env_req_n,
+                           out_pt, sizeof(out_pt), &out_pt_n) == ADM_ERR_AUTH_FAILED,
+          "seal: tampered sync ciphertext rejected with ADM_ERR_AUTH_FAILED");
+
+    CHECK(adm_db_close(db) == ADM_OK, "seal: close db1");
+    db = NULL;
+
+    /* 4. Unsealed open of sealed DB MUST fail closed with ADM_ERR_UNSUPPORTED_PROFILE. */
+    CHECK(adm_db_open(sh, "sealed_c_db", 1, &db, &w, &d) == ADM_ERR_UNSUPPORTED_PROFILE && db == NULL,
+          "seal: unsealed open of sealed DB fails closed");
+
+    /* 5. Wrong-key open MUST fail closed with ADM_ERR_AUTH_FAILED/ADM_ERR_WRONG_KEY without mutating state. */
+    AdmSealKeyConfig wcfg = scfg;
+    wcfg.dek_atrest = wrong_ar;
+    int32_t wrc = adm_db_open_sealed(sh, "sealed_c_db", 1, &wcfg, &db, &w, &d);
+    CHECK((wrc == ADM_ERR_AUTH_FAILED || wrc == ADM_ERR_WRONG_KEY) && db == NULL,
+          "seal: wrong-key open fails closed");
+
+    /* 6. Reopen with correct key and verify exact row parity across checkpoint + log. */
+    CHECK(adm_db_open_sealed(sh, "sealed_c_db", 1, &scfg, &db, &w, &d) == ADM_OK && db != NULL,
+          "seal: reopen with correct key ok");
+    CHECK(seal_get_row_c(db, 1, "sealed-row-1", 10, resp, ADM_ADMR_MAX_BYTES), "seal: row 1 parity");
+    CHECK(seal_get_row_c(db, 2, "sealed-row-2", 20, resp, ADM_ADMR_MAX_BYTES), "seal: row 2 parity");
+    CHECK(seal_get_row_c(db, 3, "post-ckpt-3", 30, resp, ADM_ADMR_MAX_BYTES), "seal: row 3 parity");
+
+    /* 7. Sealed crash-recovery: write row 4, append torn tail bytes to active log, reopen -> row 4 survives! */
+    CHECK(seal_write_row_c(db, 4, "before-crash-4", 40, resp, ADM_ADMR_MAX_BYTES), "seal: write row 4");
+    uint8_t torn_tail[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02};
+    AdmStoreHandle *sth = adm_db_store_handle(db);
+    CHECK(adm_store_handle_append_log(sth, 3u, 999u, torn_tail, sizeof(torn_tail)) == ADM_OK,
+          "seal: append torn tail to active log");
+    CHECK(adm_db_close(db) == ADM_OK, "seal: close db2 after torn tail");
+    db = NULL;
+
+    CHECK(adm_db_open_sealed(sh, "sealed_c_db", 1, &scfg, &db, &w, &d) == ADM_OK && db != NULL,
+          "seal: crash-recovery reopen ignores torn tail and recovers valid frames");
+    CHECK(seal_get_row_c(db, 1, "sealed-row-1", 10, resp, ADM_ADMR_MAX_BYTES), "seal: post-crash row 1");
+    CHECK(seal_get_row_c(db, 3, "post-ckpt-3", 30, resp, ADM_ADMR_MAX_BYTES), "seal: post-crash row 3");
+    CHECK(seal_get_row_c(db, 4, "before-crash-4", 40, resp, ADM_ADMR_MAX_BYTES), "seal: post-crash row 4");
+    CHECK(adm_db_close(db) == ADM_OK, "seal: close db3");
+
+    CHECK(adm_db_destroy(sh, "sealed_c_db") == ADM_OK, "seal: destroy sealed_c_db");
+    adm_seal_wipe_bytes(db_id, sizeof(db_id));
+    adm_seal_wipe_bytes(dek_ar, sizeof(dek_ar));
+    adm_seal_wipe_bytes(dek_sy, sizeof(dek_sy));
+    adm_seal_wipe_bytes(wrong_ar, sizeof(wrong_ar));
+    free(resp);
+}
+#endif
+
 int main(int argc, char **argv) {
     /* Optional mode: --expect-reject <container_dir> <db_name> */
     if (argc == 4 && strcmp(argv[1], "--expect-reject") == 0) {
@@ -1573,8 +1764,16 @@ int main(int argc, char **argv) {
     adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
 
     const char *prof_name = (prof == 1) ? "core" : ((prof == 2) ? "search" : "full");
+#ifdef ADM_HAS_SEAL
+    if (argc == 2 && strcmp(argv[1], "--seal-only") == 0) {
+        run_sealed_e2e_tests(sh);
+    } else
+#endif
     if (prof == 1) {
         run_core_tests(sh, root, tmpdir);
+#ifdef ADM_HAS_SEAL
+        run_sealed_e2e_tests(sh);
+#endif
     } else if (prof == 2) {
         run_search_tests(sh, "search_e2e_db", keep_root);
     } else {

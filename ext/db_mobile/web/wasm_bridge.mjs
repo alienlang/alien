@@ -365,3 +365,463 @@ export class WasmBridge {
     this._exports = null;
   }
 }
+
+function mapSealError(rc, context, manifestOpen = false) {
+  const n = Number(rc);
+  if (n === -1) return new AlienDBError('unsupported-profile', `${context}: unsupported cipher suite`, n);
+  if (n === -2 || n === -3 || n === -6 || n === -18 || n === -19) {
+    return new AlienDBError('wrong-key', `${context}: invalid or wrong key (${n})`, n);
+  }
+  if (n === -7 || n === -8 || n === -20) {
+    return new AlienDBError(
+      manifestOpen ? 'wrong-key' : 'auth-failed',
+      `${context}: authentication or rollback check failed (${n})`,
+      n,
+    );
+  }
+  if (n === -105) return new AlienDBError('capacity-exceeded', `${context}: output buffer too small`, n);
+  if (n === -101 || n === -102 || n === -103) {
+    return new AlienDBError('bad-argument', `${context}: invalid seal FFI argument (${n})`, n);
+  }
+  return new AlienDBError('database-corrupt', `${context}: sealed data corrupt (${n})`, n);
+}
+
+function writeU32LE(buf, off, val) {
+  buf[off] = val & 0xff;
+  buf[off + 1] = (val >>> 8) & 0xff;
+  buf[off + 2] = (val >>> 16) & 0xff;
+  buf[off + 3] = (val >>> 24) & 0xff;
+}
+
+function writeU64LE(buf, off, valBig) {
+  const v = BigInt(valBig);
+  const lo = Number(v & 0xffffffffn) >>> 0;
+  const hi = Number((v >> 32n) & 0xffffffffn) >>> 0;
+  writeU32LE(buf, off, lo);
+  writeU32LE(buf, off + 4, hi);
+}
+
+function readU64LE(buf, off) {
+  const lo =
+    (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
+  const hi =
+    (buf[off + 4] | (buf[off + 5] << 8) | (buf[off + 6] << 16) | (buf[off + 7] << 24)) >>> 0;
+  return BigInt(lo) | (BigInt(hi) << 32n);
+}
+
+/**
+ * Opt-in Wasm32 ADME v1 sealing bridge wrapping `profile_seal.wasm` (lazy-loaded only when `seal` is used).
+ */
+export class WasmSealBridge {
+  /**
+   * @param {WebAssembly.Module | Uint8Array | ArrayBuffer} wasmSource
+   * @param {{ inBufBytes?: number, outBufBytes?: number }} [options]
+   */
+  constructor(wasmSource, options = {}) {
+    const mod =
+      wasmSource instanceof WebAssembly.Module
+        ? wasmSource
+        : new WebAssembly.Module(wasmSource);
+
+    const imports = WebAssembly.Module.imports(mod);
+    if (imports.length !== 0) {
+      throw new AlienDBError(
+        'unsupported-platform',
+        `seal wasm module has ${imports.length} unexpected imports (expected 0)`,
+      );
+    }
+
+    const inBufBytes = options.inBufBytes ?? 4 * 1024 * 1024;
+    const outBufBytes = options.outBufBytes ?? 4 * 1024 * 1024;
+    const inst = new WebAssembly.Instance(mod, {});
+    const e = inst.exports;
+    const requiredExports = [
+      'memory',
+      'adm_seal_version',
+      'adm_seal_suite',
+      'adm_seal_is_sealed_manifest',
+      'adm_seal_is_sealed_magic',
+      'adm_seal_keyring_open',
+      'adm_seal_keyring_close',
+      'adm_seal_manifest_seal',
+      'adm_seal_manifest_select_open',
+      'adm_seal_segment_seal',
+      'adm_seal_segment_open',
+      'adm_seal_log_header_seal',
+      'adm_seal_log_header_open',
+      'adm_seal_log_frame_seal',
+      'adm_seal_log_frame_open',
+      'adm_seal_log_unseal',
+      'adm_seal_sync_seal',
+      'adm_seal_sync_open',
+      'alien_wasm_alloc',
+      'alien_wasm_free',
+    ];
+    for (const sym of requiredExports) {
+      if (!(sym in e)) {
+        throw new AlienDBError('unsupported-profile', `seal wasm missing required export ${sym}`);
+      }
+    }
+    if (typeof e.alien_lib_init === 'function') {
+      const initRc = e.alien_lib_init();
+      if (initRc !== 0 && initRc !== 0n) {
+        throw new AlienDBError('unsupported-platform', `seal alien_lib_init failed: ${initRc}`);
+      }
+    }
+
+    const inPtr = Number(e.alien_wasm_alloc(inBufBytes)) >>> 0;
+    if (inPtr === 0) {
+      throw new AlienDBError('capacity-exceeded', 'failed to allocate seal input buffer');
+    }
+    const outPtr = Number(e.alien_wasm_alloc(outBufBytes)) >>> 0;
+    if (outPtr === 0) {
+      e.alien_wasm_free(inPtr);
+      throw new AlienDBError('capacity-exceeded', 'failed to allocate seal output buffer');
+    }
+
+    this._instance = inst;
+    this._exports = e;
+    this._inPtr = inPtr;
+    this._outPtr = outPtr;
+    this._inCap = inBufBytes;
+    this._outCap = outBufBytes;
+    this._disposed = false;
+  }
+
+  _checkLive() {
+    if (this._disposed || !this._exports) {
+      throw new AlienDBError('handle-poisoned', 'seal bridge is disposed');
+    }
+  }
+
+  _writeIn(bytes, offset = 0) {
+    if (offset + bytes.byteLength > this._inCap) {
+      throw new AlienDBError('capacity-exceeded', `seal input ${bytes.byteLength} exceeds buffer cap ${this._inCap}`);
+    }
+    new Uint8Array(this._exports.memory.buffer, this._inPtr + offset, bytes.byteLength).set(bytes);
+    return this._inPtr + offset;
+  }
+
+  _readOut(len) {
+    return new Uint8Array(this._exports.memory.buffer, this._outPtr, len).slice();
+  }
+
+  isSealedManifest(slotBytes) {
+    this._checkLive();
+    const ptr = this._writeIn(slotBytes, 0);
+    return this._exports.adm_seal_is_sealed_manifest(ptr, BigInt(slotBytes.byteLength)) === 1n;
+  }
+
+  isSealedMagic(bytes) {
+    this._checkLive();
+    const n = Math.min(bytes.byteLength, 4);
+    const ptr = this._writeIn(bytes.subarray(0, n), 0);
+    return this._exports.adm_seal_is_sealed_magic(ptr, BigInt(n)) === 1n;
+  }
+
+  openKeyring({ dbId, dekAtRest, groupId = 0n, dekSync = null }) {
+    this._checkLive();
+    if (!(dbId instanceof Uint8Array) || dbId.byteLength !== 32) {
+      throw new AlienDBError('wrong-key', 'dbId must be 32 bytes');
+    }
+    if (!(dekAtRest instanceof Uint8Array) || dekAtRest.byteLength !== 32) {
+      throw new AlienDBError('wrong-key', 'dekAtRest must be 32 bytes');
+    }
+    if (dekSync != null && (!(dekSync instanceof Uint8Array) || dekSync.byteLength !== 32)) {
+      throw new AlienDBError('wrong-key', 'dekSync must be 32 bytes');
+    }
+    const didPtr = this._writeIn(dbId, 0);
+    const arPtr = this._writeIn(dekAtRest, 32);
+    const syPtr = dekSync != null ? this._writeIn(dekSync, 64) : 0;
+    const syLen = dekSync != null ? 32n : 0n;
+    const gid = BigInt(groupId ?? 0n);
+    let h;
+    try {
+      h = this._exports.adm_seal_keyring_open(didPtr, 32n, arPtr, 32n, gid, syPtr, syLen);
+    } finally {
+      new Uint8Array(this._exports.memory.buffer, this._inPtr, 96).fill(0);
+    }
+    if (h < 1n) {
+      throw mapSealError(h, 'adm_seal_keyring_open');
+    }
+    return h;
+  }
+
+  closeKeyring(krHandle) {
+    if (this._disposed || !this._exports || !krHandle || krHandle < 1n) return;
+    try {
+      this._exports.adm_seal_keyring_close(krHandle);
+    } catch {
+      // Best-effort teardown
+    }
+  }
+
+  sealManifest(krHandle, unsealedSlot64k, msalt24, logSalts) {
+    this._checkLive();
+    const reqLen = 28 + logSalts.length * 32 + 65536;
+    const req = new Uint8Array(reqLen);
+    req.set(msalt24, 0);
+    writeU32LE(req, 24, logSalts.length);
+    for (let i = 0; i < logSalts.length; i++) {
+      const off = 28 + i * 32;
+      writeU64LE(req, off, logSalts[i].seq);
+      req.set(logSalts[i].salt, off + 8);
+    }
+    req.set(unsealedSlot64k, 28 + logSalts.length * 32);
+    const ptr = this._writeIn(req, 0);
+    const rc = this._exports.adm_seal_manifest_seal(
+      krHandle,
+      ptr,
+      BigInt(reqLen),
+      this._outPtr,
+      BigInt(this._outCap),
+    );
+    if (rc !== 65536n) {
+      throw mapSealError(rc, 'adm_seal_manifest_seal');
+    }
+    return this._readOut(65536);
+  }
+
+  selectAndOpenManifest(krHandle, minGen, slot0, slot1) {
+    this._checkLive();
+    const s0 = slot0 ?? new Uint8Array(0);
+    const s1 = slot1 ?? new Uint8Array(0);
+    const reqLen = 8 + s0.byteLength + s1.byteLength;
+    const req = new Uint8Array(reqLen);
+    writeU32LE(req, 0, s0.byteLength);
+    writeU32LE(req, 4, s1.byteLength);
+    req.set(s0, 8);
+    req.set(s1, 8 + s0.byteLength);
+    const ptr = this._writeIn(req, 0);
+    const rc = this._exports.adm_seal_manifest_select_open(
+      krHandle,
+      BigInt(minGen ?? 0n),
+      ptr,
+      BigInt(reqLen),
+      this._outPtr,
+      BigInt(this._outCap),
+    );
+    if (rc < 40n + 65536n) {
+      throw mapSealError(rc, 'adm_seal_manifest_select_open', true);
+    }
+    const out = this._readOut(Number(rc));
+    const selectedSlot = Number(readU64LE(out, 0));
+    const generation = readU64LE(out, 8);
+    const cutLsn = readU64LE(out, 16);
+    const durableFrontier = readU64LE(out, 24);
+    const numLogs = Number(readU64LE(out, 32));
+    const logs = [];
+    for (let i = 0; i < numLogs; i++) {
+      const off = 40 + i * 48;
+      logs.push({
+        seq: readU64LE(out, off),
+        salt: out.slice(off + 8, off + 32),
+        firstLsn: readU64LE(out, off + 32),
+        replayEndLsn: readU64LE(out, off + 40),
+      });
+    }
+    const unsealedSlot = out.slice(40 + numLogs * 48, 40 + numLogs * 48 + 65536);
+    return { selectedSlot, generation, cutLsn, durableFrontier, logs, unsealedSlot };
+  }
+
+  sealSegment(krHandle, segKind, fname, salt24, rawAdms, chunkSize = 65536) {
+    this._checkLive();
+    const fnameBytes = new TextEncoder().encode(fname);
+    const reqLen = 32 + fnameBytes.byteLength + rawAdms.byteLength;
+    const req = new Uint8Array(reqLen);
+    req.set(salt24, 0);
+    writeU32LE(req, 24, chunkSize);
+    writeU32LE(req, 28, fnameBytes.byteLength);
+    req.set(fnameBytes, 32);
+    req.set(rawAdms, 32 + fnameBytes.byteLength);
+    const ptr = this._writeIn(req, 0);
+    const rc = this._exports.adm_seal_segment_seal(
+      krHandle,
+      BigInt(segKind),
+      ptr,
+      BigInt(reqLen),
+      this._outPtr,
+      BigInt(this._outCap),
+    );
+    if (rc < 0n) {
+      throw mapSealError(rc, 'adm_seal_segment_seal');
+    }
+    return this._readOut(Number(rc));
+  }
+
+  openSegment(krHandle, expectedKind, fname, sealedBytes) {
+    this._checkLive();
+    const fnameBytes = new TextEncoder().encode(fname);
+    const reqLen = 4 + fnameBytes.byteLength + sealedBytes.byteLength;
+    const req = new Uint8Array(reqLen);
+    writeU32LE(req, 0, fnameBytes.byteLength);
+    req.set(fnameBytes, 4);
+    req.set(sealedBytes, 4 + fnameBytes.byteLength);
+    const ptr = this._writeIn(req, 0);
+    const rc = this._exports.adm_seal_segment_open(
+      krHandle,
+      BigInt(expectedKind),
+      ptr,
+      BigInt(reqLen),
+      this._outPtr,
+      BigInt(this._outCap),
+    );
+    if (rc < 0n) {
+      throw mapSealError(rc, 'adm_seal_segment_open');
+    }
+    return this._readOut(Number(rc));
+  }
+
+  sealLogHeader(krHandle, logSeq, firstLsn, salt24) {
+    this._checkLive();
+    const ptr = this._writeIn(salt24, 0);
+    const rc = this._exports.adm_seal_log_header_seal(
+      krHandle,
+      BigInt(logSeq),
+      BigInt(firstLsn),
+      ptr,
+      this._outPtr,
+      BigInt(this._outCap),
+    );
+    if (rc !== 100n) {
+      throw mapSealError(rc, 'adm_seal_log_header_seal');
+    }
+    return this._readOut(100);
+  }
+
+  openLogHeader(krHandle, rawBytes) {
+    this._checkLive();
+    const ptr = this._writeIn(rawBytes, 0);
+    const rc = this._exports.adm_seal_log_header_open(
+      krHandle,
+      ptr,
+      BigInt(rawBytes.byteLength),
+      this._outPtr,
+      BigInt(this._outCap),
+    );
+    if (rc !== 40n) {
+      throw mapSealError(rc, 'adm_seal_log_header_open');
+    }
+    const out = this._readOut(40);
+    return {
+      logSeq: readU64LE(out, 0),
+      firstLsn: readU64LE(out, 8),
+      salt: out.slice(16, 40),
+    };
+  }
+
+  sealLogFrame(krHandle, logSeq, salt24, fileOffset, lsn, opcode, payload) {
+    this._checkLive();
+    const reqLen = 52 + payload.byteLength;
+    const req = new Uint8Array(reqLen);
+    writeU64LE(req, 0, logSeq);
+    req.set(salt24, 8);
+    writeU64LE(req, 32, fileOffset);
+    writeU64LE(req, 40, lsn);
+    writeU32LE(req, 48, opcode);
+    req.set(payload, 52);
+    const ptr = this._writeIn(req, 0);
+    const rc = this._exports.adm_seal_log_frame_seal(
+      krHandle,
+      ptr,
+      BigInt(reqLen),
+      this._outPtr,
+      BigInt(this._outCap),
+    );
+    if (rc < 0n) {
+      throw mapSealError(rc, 'adm_seal_log_frame_seal');
+    }
+    return this._readOut(Number(rc));
+  }
+
+  unsealLog(krHandle, logSeq, salt24, firstLsn, cutLsn, reqLsn, endLsn, endRecorded, maxFrames, rawBytes) {
+    this._checkLive();
+    const reqLen = 72 + rawBytes.byteLength;
+    const req = new Uint8Array(reqLen);
+    writeU64LE(req, 0, logSeq);
+    req.set(salt24, 8);
+    writeU64LE(req, 32, firstLsn);
+    writeU64LE(req, 40, cutLsn);
+    writeU64LE(req, 48, reqLsn);
+    writeU64LE(req, 56, endLsn < 0n ? 0n : endLsn + 1n);
+    writeU32LE(req, 64, endRecorded ? 1 : 0);
+    writeU32LE(req, 68, maxFrames);
+    req.set(rawBytes, 72);
+    const ptr = this._writeIn(req, 0);
+    const rc = this._exports.adm_seal_log_unseal(
+      krHandle,
+      ptr,
+      BigInt(reqLen),
+      this._outPtr,
+      BigInt(this._outCap),
+    );
+    if (rc < 0n) {
+      throw mapSealError(rc, 'adm_seal_log_unseal');
+    }
+    return this._readOut(Number(rc));
+  }
+
+  sealSync(krHandle, direction, salt24, rawAdmc) {
+    this._checkLive();
+    const reqLen = 24 + rawAdmc.byteLength;
+    const req = new Uint8Array(reqLen);
+    req.set(salt24, 0);
+    req.set(rawAdmc, 24);
+    const ptr = this._writeIn(req, 0);
+    const rc = this._exports.adm_seal_sync_seal(
+      krHandle,
+      BigInt(direction),
+      ptr,
+      BigInt(reqLen),
+      this._outPtr,
+      BigInt(this._outCap),
+    );
+    if (rc < 0n) {
+      throw mapSealError(rc, 'adm_seal_sync_seal');
+    }
+    return this._readOut(Number(rc));
+  }
+
+  openSync(krHandle, expectedDir, sealedEnv) {
+    this._checkLive();
+    const ptr = this._writeIn(sealedEnv, 0);
+    const rc = this._exports.adm_seal_sync_open(
+      krHandle,
+      BigInt(expectedDir),
+      ptr,
+      BigInt(sealedEnv.byteLength),
+      this._outPtr,
+      BigInt(this._outCap),
+    );
+    if (rc < 0n) {
+      throw mapSealError(rc, 'adm_seal_sync_open');
+    }
+    return this._readOut(Number(rc));
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    const e = this._exports;
+    if (e) {
+      try {
+        new Uint8Array(e.memory.buffer, this._inPtr, this._inCap).fill(0);
+        new Uint8Array(e.memory.buffer, this._outPtr, this._outCap).fill(0);
+      } catch {
+        // Ignore memory zero errors on teardown
+      }
+      try {
+        e.alien_wasm_free(this._outPtr);
+      } catch {
+        // Ignore
+      }
+      try {
+        e.alien_wasm_free(this._inPtr);
+      } catch {
+        // Ignore
+      }
+    }
+    this._instance = null;
+    this._exports = null;
+  }
+}
