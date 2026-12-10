@@ -151,12 +151,20 @@
         (os-ui-comp-clamp mx 0 scr-w)
         0)))
 
+  ;; Compute min(x + w, hi) without 61-bit fixnum wraparound for any w > 0 and 0 <= hi <= 65536.
+  (def- clip-end ((x i64) (w i64) (hi i64)) -> i64
+    (cond
+      ((fx>= x hi) hi)
+      ((fx< x 0) (let ((s (fx+ x w))) (if (fx> s hi) hi s)))
+      ((fx>= w (fx- hi x)) hi)
+      (t (fx+ x w))))
+
   ;; Clipped right x1 of dirty rect [rx, rx+rw) intersected with parent surface [sx, sx+sw)
   ;; inside [0, scr-w]. Fails closed to 0 when widths are non-positive or screen width invalid.
   (def os-ui-comp-clip-rect-x1 ((rx i64) (rw i64) (sx i64) (sw i64) (scr-w i64)) -> i64
     (if (and (fx>= scr-w 320) (fx<= scr-w 65536) (fx> rw 0) (fx> sw 0))
-      (let* ((re (fx+ rx rw))
-             (se (fx+ sx sw))
+      (let* ((re (clip-end rx rw scr-w))
+             (se (clip-end sx sw scr-w))
              (mn (if (fx< re se) re se)))
         (os-ui-comp-clamp mn 0 scr-w))
       0))
@@ -177,8 +185,8 @@
     (if (and (fx>= scr-h 240) (fx<= scr-h 65536)
              (fx>= strip-h 40) (fx< strip-h scr-h)
              (fx> rh 0) (fx> sh 0))
-      (let* ((re (fx+ ry rh))
-             (se (fx+ sy sh))
+      (let* ((re (clip-end ry rh scr-h))
+             (se (clip-end sy sh scr-h))
              (mn (if (fx< re se) re se)))
         (os-ui-comp-clamp mn strip-h scr-h))
       strip-h))
@@ -205,23 +213,33 @@
       0))
 
   ;; Surface paint admission gate: returns 1 iff screen is valid, rect [rx, rx+rw) x [ry, ry+rh)
-  ;; is non-empty and inside [0, scr-w) x [0, scr-h), and either is-tcb == 1 or ry >= strip-h.
+  ;; is non-empty and inside [0, scr-w) x [0, scr-h) without 61-bit wraparound, and either
+  ;; is-tcb == 1 or ry >= strip-h.
   (def os-ui-comp-surface-paint-allowed-p ((is-tcb i64) (rx i64) (ry i64) (rw i64) (rh i64)
                                            (scr-w i64) (scr-h i64) (strip-h i64)) -> i64
     (if (and (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)
              (fx>= rw 1) (fx<= rw scr-w)
              (fx>= rh 1) (fx<= rh scr-h)
-             (fx>= rx 0) (fx<= (fx+ rx rw) scr-w)
-             (fx>= ry 0) (fx<= (fx+ ry rh) scr-h)
+             (fx>= rx 0) (fx<= rx (fx- scr-w rw))
+             (fx>= ry 0) (fx<= ry (fx- scr-h rh))
              (or (fx= is-tcb 1) (fx>= ry strip-h)))
+      1
+      0))
+
+  ;; Returns 1 iff coordinate p lies in non-empty [a, a + w) without 61-bit fixnum wraparound.
+  (def- in-span-p ((p i64) (a i64) (w i64)) -> i64
+    (if (and (fx> w 0)
+             (fx>= p a)
+             (if (and (fx< a 0) (fx>= p 0))
+               (fx< p (fx+ a w))
+               (fx< (fx- p a) w)))
       1
       0))
 
   ;; Returns 1 iff point (px, py) lies inside non-empty half-open rect [x, x+w) x [y, y+h).
   (def os-ui-comp-point-in-rect-p ((px i64) (py i64) (x i64) (y i64) (w i64) (h i64)) -> i64
-    (if (and (fx> w 0) (fx> h 0)
-             (fx>= px x) (fx< px (fx+ x w))
-             (fx>= py y) (fx< py (fx+ y h)))
+    (if (and (fx= (in-span-p px x w) 1)
+             (fx= (in-span-p py y h) 1))
       1
       0))
 

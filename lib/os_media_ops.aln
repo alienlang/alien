@@ -5,7 +5,8 @@
 
 (module os_media_ops
   (export
-    os-media-shutter-trigger os-media-ingest-still os-media-ingest-pcm os-media-deliver
+    os-media-shutter-trigger os-media-shutter-trigger-checked os-media-preview-deliver-ok-p
+    os-media-ingest-still os-media-ingest-pcm os-media-deliver
     os-media-on-display-restart os-media-on-producer-replace os-media-speaker-enqueue
     os-media-speaker-mix-period os-media-speaker-period-retired os-media-speaker-flush-begin
     os-media-speaker-flush-ack os-media-speaker-flush-timeout)
@@ -31,11 +32,18 @@
       (let ((x (vec-ref v i)))
         (vec-rem-id v id (fx+ i 1) n (if (fx= x id) acc (vec-push acc x))))))
 
-  ;; Trigger the trusted 48x48 shutter button inside the protected preview (Section 8.4).
-  ;; Enforces ACTIVE + delivery-enabled + preview placed + Root 11 activation + stills_reservable >= 1 +
-  ;; queued reservations < UI-STILL-QUEUE (4), decrementing stills_reservable once and returning the still_id.
-  (def os-media-shutter-trigger ((mb st/UiMediaBroker) (sess-id i64) (preview-fully-visible bool)
-                                 (root11-ok bool)) -> (res/Result st/UiMediaSessionStep str)
+  ;; Return the last reserved still item-id in resv, or 0 when no stills have been reserved yet.
+  (def- last-reserved-seq ((resv (vec i64))) -> i64
+    (let ((n (vec-len resv)))
+      (if (fx> n 0) (vec-ref resv (fx- n 1)) 0)))
+
+  ;; Checked trusted-shutter trigger with explicit lock/quarantine fence, presented-fseq vs ind-seq,
+  ;; and monotonic shutter sequence verification via os-media-sm-shutter-step (Section 8.4).
+  (def os-media-shutter-trigger-checked ((mb st/UiMediaBroker) (sess-id i64)
+                                         (preview-fully-visible bool) (root11-ok bool)
+                                         (presented-fseq i64) (shutter-seq i64)
+                                         (last-shutter-seq i64) (locked bool)
+                                         (quarantined bool)) -> (res/Result st/UiMediaSessionStep str)
     (cond
       ((not (has (st/uimediabroker-sessions mb) sess-id)) (res/Err "ERR_PERM: unknown media session"))
       (t
@@ -43,20 +51,23 @@
               (hw (get (st/uimediabroker-sensors mb) (st/SENSOR-CAMERA)))
               (resv (st/mediasession-still-reservations s))
               (item-id (st/uimediabroker-next-item-id mb))
+              (is-q (or quarantined (st/sensorhwstate-quarantined hw)))
               (sm-sh (msm/os-media-sm-shutter-step
                        (st/mediasession-state s) (st/sensorhwstate-state hw)
                        (if (and preview-fully-visible root11-ok) 1 0)
-                       item-id (fx- item-id 1) 1 (st/UI-STILL-MAX-BYTES) 1
+                       shutter-seq last-shutter-seq 1 (st/UI-STILL-MAX-BYTES) 1
                        (if (st/mediasession-delivery-enabled s) 1 0)
-                       (st/mediasession-ind-seq s) (st/mediasession-ind-seq s) 0 0)))
+                       presented-fseq (st/mediasession-ind-seq s)
+                       (if locked 1 0) (if is-q 1 0))))
          (cond
            ((not (fx= (st/mediasession-kind s) (st/SENSOR-CAMERA))) (res/Err "ERR_KIND: shutter is CAMERA only"))
+           ((or locked is-q) (res/Err "ERR_STATE: shutter blocked by lock or quarantine"))
            ((or (not (fx= (st/mediasession-state s) (st/MEDIA-ACTIVE)))
                 (not (st/mediasession-delivery-enabled s))
                 (fx<= (st/mediasession-preview-surface-id s) 0))
             (res/Err "ERR_STATE: camera not active with placed preview"))
            ((or (not preview-fully-visible) (not root11-ok) (not (fx= sm-sh 1)))
-            (res/Err "ERR_RIGHTS: shutter requires fully visible preview and Root 11 activation"))
+            (res/Err "ERR_RIGHTS: shutter requires fully visible preview, latched indicator, monotonic seq and Root 11 activation"))
            ((or (fx<= (st/mediasession-stills-reservable s) 0)
                 (fx>= (vec-len resv) (st/UI-STILL-QUEUE)))
             (res/Err "ERR_LIMIT: shutter budget or still queue exhausted"))
@@ -82,6 +93,22 @@
                                             (st/uimediabroker-queues mb) (st/uimediabroker-dma-frozen mb)
                                             (st/uimediabroker-speaker mb))))
               (res/Ok (st/make-uimediasessionstep mb1 sess-id item-id)))))))))
+
+  ;; Trigger the trusted 48x48 shutter button inside the protected preview (Section 8.4).
+  ;; Delegates to os-media-shutter-trigger-checked using live session last-renewal-fseq,
+  ;; real sensor quarantine state, and monotonic reservation sequence.
+  (def os-media-shutter-trigger ((mb st/UiMediaBroker) (sess-id i64) (preview-fully-visible bool)
+                                 (root11-ok bool)) -> (res/Result st/UiMediaSessionStep str)
+    (if (not (has (st/uimediabroker-sessions mb) sess-id))
+      (res/Err "ERR_PERM: unknown media session")
+      (let* ((s (get (st/uimediabroker-sessions mb) sess-id))
+             (hw (get (st/uimediabroker-sensors mb) (st/SENSOR-CAMERA)))
+             (item-id (st/uimediabroker-next-item-id mb))
+             (prev-seq (last-reserved-seq (st/mediasession-still-reservations s))))
+        (os-media-shutter-trigger-checked
+          mb sess-id preview-fully-visible root11-ok
+          (st/mediasession-last-renewal-fseq s) item-id prev-seq
+          nil (st/sensorhwstate-quarantined hw)))))
 
   ;; True if sample queue q already holds an entry with item-id (prevents duplicate still ingestion; Neon #2).
   (def- queue-has-item-p ((q (list st/UiMediaSample)) (item-id i64)) -> bool
@@ -236,13 +263,59 @@
                                             (put (st/uimediabroker-queues mb) sid q1)
                                             (st/uimediabroker-dma-frozen mb) (st/uimediabroker-speaker mb)))))))))))
 
+  ;; Effective lease/permit expiry bound: 0 for boot-long session lease (while perm-ok checks the
+  ;; 250ms CapturePermit), otherwise min(session lease-exp, permit expires-ms) when permit is live.
+  (def- effective-lease-exp ((s st/MediaSession) (p st/CapturePermit)) -> i64
+    (let ((lease-exp (st/mediasession-lease-exp s))
+          (perm-exp (st/capturepermit-expires-ms p)))
+      (cond
+        ((fx= lease-exp 0) 0)
+        ((fx> perm-exp 0) (st/min2 lease-exp perm-exp))
+        (t lease-exp))))
+
+  ;; Live Section 8.1-8.4 camera preview frame delivery gate wired to os-media-sm-preview-deliver-ok.
+  ;; Checks active CAMERA session, placed un-scrubbed preview surface, live AOSCP1 capture permit,
+  ;; visibly latched TCB strip indicator, and clear lock-screen/quarantine fence.
+  (def os-media-preview-deliver-ok-p ((mb st/UiMediaBroker) (sess-id i64) (dom-st acc/DomainState)
+                                      (latest-ind bool) (presented-fseq i64) (now-ms i64)
+                                      (locked bool) (quarantined bool)) -> bool
+    (if (not (has (st/uimediabroker-sessions mb) sess-id))
+      nil
+      (let* ((s (get (st/uimediabroker-sessions mb) sess-id))
+             (kind (st/mediasession-kind s))
+             (hw (get (st/uimediabroker-sensors mb) kind))
+             (p (get (st/uimediabroker-permits mb) kind))
+             (sq (st/capturepermit-seqlock p))
+             (perm-ok (st/os-media-permit-read-valid-p p sq sq 0 (st/uimediabroker-boot-id mb) kind
+                                                       sess-id (st/mediasession-sess-epoch s)
+                                                       (st/sensorhwstate-power-epoch hw)
+                                                       (st/uimediabroker-display-epoch mb) now-ms))
+             (eff-exp (effective-lease-exp s p))
+             (scrubbed (if (and (st/mediasession-delivery-enabled s)
+                                (fx> (st/mediasession-preview-surface-id s) 0))
+                         0
+                         1))
+             (is-q (or quarantined (st/sensorhwstate-quarantined hw))))
+        (fx= (msm/os-media-sm-preview-deliver-ok
+               kind (st/mediasession-state s) (st/sensorhwstate-state hw)
+               (st/mediasession-owner-boot s) (st/uimediabroker-boot-id mb)
+               (st/mediasession-owner-dom s) (acc/domainstate-dom-id dom-st)
+               (st/mediasession-owner-gen s) (acc/domainstate-gen dom-st)
+               (if perm-ok 1 0) (st/mediasession-sess-epoch s) (st/capturepermit-sess-epoch p)
+               now-ms eff-exp
+               (if latest-ind 1 0) presented-fseq (st/mediasession-ind-seq s)
+               scrubbed (if locked 1 0) (if is-q 1 0))
+             1))))
+
   ;; Pure Section 8 state-machine delivery gate bridging UiMediaSample to os_media_sm.
   (def- sm-deliver-gate-ok-p ((mb st/UiMediaBroker) (s st/MediaSession) (hw st/SensorHwState)
-                              (dom-st acc/DomainState) (smp st/UiMediaSample) (perm-ok bool)
-                              (latest-ind bool) (presented-fseq i64) (now-ms i64)
+                              (p st/CapturePermit) (dom-st acc/DomainState) (smp st/UiMediaSample)
+                              (perm-ok bool) (latest-ind bool) (presented-fseq i64) (now-ms i64)
                               (locked bool) (quarantined bool)) -> bool
     (let ((kind (st/mediasession-kind s))
-          (id (st/uimediasample-identity smp)))
+          (id (st/uimediasample-identity smp))
+          (eff-exp (effective-lease-exp s p))
+          (is-q (or quarantined (st/sensorhwstate-quarantined hw))))
       (cond
         ((fx= kind (st/SENSOR-CAMERA))
          (fx= (msm/os-media-sm-still-deliver-ok
@@ -251,10 +324,10 @@
                 (st/mediasession-owner-dom s) (acc/domainstate-dom-id dom-st)
                 (st/mediasession-owner-gen s) (acc/domainstate-gen dom-st)
                 (if perm-ok 1 0) (st/mediasession-sess-epoch s) (st/sampleidentity-sess-epoch id)
-                now-ms (st/mediasession-lease-exp s)
+                now-ms eff-exp
                 (if latest-ind 1 0) presented-fseq (st/mediasession-ind-seq s)
                 (len (st/uimediasample-payload smp)) (st/UI-STILL-MAX-BYTES) 1
-                (if locked 1 0) (if quarantined 1 0))
+                (if locked 1 0) (if is-q 1 0))
               1))
         ((fx= kind (st/SENSOR-MIC))
          (let* ((blk (st/uimediasample-pcm smp))
@@ -265,9 +338,9 @@
                   (st/mediasession-owner-dom s) (acc/domainstate-dom-id dom-st)
                   (st/mediasession-owner-gen s) (acc/domainstate-gen dom-st)
                   (if perm-ok 1 0) (st/mediasession-sess-epoch s) (st/sampleidentity-sess-epoch id)
-                  now-ms (st/mediasession-lease-exp s)
+                  now-ms eff-exp
                   (if latest-ind 1 0) presented-fseq (st/mediasession-ind-seq s)
-                  nframes (if locked 1 0) (if quarantined 1 0))
+                  nframes (if locked 1 0) (if is-q 1 0))
                 1)))
         (t nil))))
 
@@ -331,7 +404,7 @@
                                (fx= live-egress-epoch (st/mediasession-egress-epoch s))
                                (fx= (fxand (st/mediasession-sink-mask s) (acc/SINK-LOCAL)) (acc/SINK-LOCAL))))
                    (r14 (and id-ok
-                             (sm-deliver-gate-ok-p mb s hw dom-st smp perm-ok latest-ind presented-fseq now-ms locked quarantined)
+                             (sm-deliver-gate-ok-p mb s hw p dom-st smp perm-ok latest-ind presented-fseq now-ms locked quarantined)
                              (ui/os-ui-media-deliver-ok-core
                                (if cap-active 1 0) 0 (if anc-alive 1 0)
                                (st/mediasession-owner-boot s) (st/uimediabroker-boot-id mb)

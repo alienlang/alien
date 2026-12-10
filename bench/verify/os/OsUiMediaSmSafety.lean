@@ -221,22 +221,24 @@ theorem permit_active_iff (pst ce lce now exp : Int)
     (h4 : inFix61 now) (h5 : inFix61 exp) :
     os_media_sm_os_media_sm_permit_active_p_typed pst ce lce now exp = 1 <->
     (pst = 1 /\ 1 <= ce /\ ce <= MSM_MAX_ID /\ ce = lce /\
-     0 <= now /\ now <= exp /\ exp <= MSM_MAX_ID) := by
+     0 <= now /\ now <= MSM_MAX_ID /\ 0 <= exp /\ exp <= MSM_MAX_ID /\
+     (exp = 0 \/ (1 <= now /\ now <= exp))) := by
   unfold os_media_sm_os_media_sm_permit_active_p_typed
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3,
-      aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, w1, dite_10_eq_1]
-  simp only [dite_bool_true_iff, decide_eq_true_eq]
+      aFxWrap_of_inFix61 h4, aFxWrap_of_inFix61 h5, w0, w1, dite_10_eq_1]
+  simp only [dite_bool_true_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq]
   rw [wrap_01_eq_1 (id_ok_01 ce), wrap_01_eq_1 (ts_ok_01 now), wrap_01_eq_1 (ts_ok_01 exp)]
   rw [id_ok_iff ce h2, ts_ok_iff now h4, ts_ok_iff exp h5]
   constructor
-  . intro ⟨hp, ⟨hc1, hc2⟩, hce, ⟨hn1, hn2⟩, ⟨he1, he2⟩, hle⟩; omega
-  . intro ⟨hp, hc1, hc2, hce, hn1, hle, he2⟩
-    exact ⟨hp, ⟨hc1, hc2⟩, hce, ⟨hn1, by omega⟩, ⟨by omega, he2⟩, hle⟩
+  . intro ⟨hp, ⟨hc1, hc2⟩, hce, ⟨hn1, hn2⟩, ⟨he1, he2⟩, hle⟩
+    exact ⟨hp, hc1, hc2, hce, hn1, hn2, he1, he2, hle⟩
+  . intro ⟨hp, hc1, hc2, hce, hn1, hn2, he1, he2, hle⟩
+    exact ⟨hp, ⟨hc1, hc2⟩, hce, ⟨hn1, hn2⟩, ⟨he1, he2⟩, hle⟩
 
 theorem permit_rejects_revoked_or_expired (pst ce lce now exp : Int)
     (h1 : inFix61 pst) (h2 : inFix61 ce) (h3 : inFix61 lce)
     (h4 : inFix61 now) (h5 : inFix61 exp)
-    (hbad : pst ≠ 1 \/ now > exp) :
+    (hbad : pst ≠ 1 \/ (exp ≠ 0 /\ (now < 1 \/ now > exp))) :
     os_media_sm_os_media_sm_permit_active_p_typed pst ce lce now exp = 0 := by
   rcases perm_01 pst ce lce now exp with h0 | h1v
   . exact h0
@@ -279,7 +281,8 @@ theorem preview_deliver_ok_iff
      1 <= od /\ od <= MSM_MAX_ID /\ od = ld /\
      1 <= og /\ og <= MSM_MAX_ID /\ og = lg /\
      pst = 1 /\ 1 <= ce /\ ce <= MSM_MAX_ID /\ ce = lce /\
-     0 <= now /\ now <= exp /\ exp <= MSM_MAX_ID /\
+     0 <= now /\ now <= MSM_MAX_ID /\ 0 <= exp /\ exp <= MSM_MAX_ID /\
+     (exp = 0 \/ (1 <= now /\ now <= exp)) /\
      lat = 1 /\ 1 <= arm /\ arm <= pres /\ pres <= MSM_MAX_ID /\
      scrub = 0 /\ lk = 0 /\ q = 0) := by
   unfold os_media_sm_os_media_sm_preview_deliver_ok_typed
@@ -380,7 +383,8 @@ theorem still_deliver_ok_iff
      1 <= od /\ od <= MSM_MAX_ID /\ od = ld /\
      1 <= og /\ og <= MSM_MAX_ID /\ og = lg /\
      pst = 1 /\ 1 <= ce /\ ce <= MSM_MAX_ID /\ ce = lce /\
-     0 <= now /\ now <= exp /\ exp <= MSM_MAX_ID /\
+     0 <= now /\ now <= MSM_MAX_ID /\ 0 <= exp /\ exp <= MSM_MAX_ID /\
+     (exp = 0 \/ (1 <= now /\ now <= exp)) /\
      lat = 1 /\ 1 <= arm /\ arm <= pres /\ pres <= MSM_MAX_ID /\
      1 <= maxb /\ maxb <= MSM_STILL_MAX_BYTES /\ 1 <= sb /\ sb <= maxb /\ pub = 1 /\
      lk = 0 /\ q = 0) := by
@@ -468,7 +472,8 @@ theorem pcm_deliver_ok_iff
      1 <= od /\ od <= MSM_MAX_ID /\ od = ld /\
      1 <= og /\ og <= MSM_MAX_ID /\ og = lg /\
      pst = 1 /\ 1 <= ce /\ ce <= MSM_MAX_ID /\ ce = lce /\
-     0 <= now /\ now <= exp /\ exp <= MSM_MAX_ID /\
+     0 <= now /\ now <= MSM_MAX_ID /\ 0 <= exp /\ exp <= MSM_MAX_ID /\
+     (exp = 0 \/ (1 <= now /\ now <= exp)) /\
      lat = 1 /\ 1 <= arm /\ arm <= pres /\ pres <= MSM_MAX_ID /\
      frames = 960 /\ lk = 0 /\ q = 0) := by
   unfold os_media_sm_os_media_sm_pcm_deliver_ok_typed
