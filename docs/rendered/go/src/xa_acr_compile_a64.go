@@ -1780,10 +1780,11 @@ func xaAcrCompileA64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 			exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
 			cbs := xaFfiCollectCallbacks(cmod0b)
 			hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
+			ebRoots := func() any { if alTruthy(libP1) { return xaFfiEbRtRoots() }; return nil }()
 			extraRoots := xaObjA64DarwinMainRoots(
 				appleP,
 				libP1,
-				xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)),
+				xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls))),
 			)
 			rtPr := xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
 			rtMod := alHead(rtPr)
@@ -1871,7 +1872,7 @@ func xaAcrCompileA64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 			)
 			dataAll := xaAppendFast(alHead(rtSplit), xaAppendFast(acrData, udata))
 			expCsyms := xaObjExportCSyms(exps, nil)
-			gdefs := func() any { if alTruthy(libP1) { return xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) }; return alCons("main", expCsyms) }()
+			gdefs := func() any { if alTruthy(libP1) { return xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms) }; return alCons("main", expCsyms) }()
 			opts := []any{
 				alCons(alSym("lib-p"), libP1),
 				alCons(alSym("lib-pfx"), pfx),

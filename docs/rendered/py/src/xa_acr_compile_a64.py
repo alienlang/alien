@@ -1308,10 +1308,14 @@ def xa_acr_compile_a64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
                 al_bool((not (exps is None))) or
                 (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
             )
+            eb_roots = (xa_ffi_eb_rt_roots() if al_truthy(lib_p1) else None)
             extra_roots = xa_obj_a64_darwin_main_roots(
                 apple_p,
                 lib_p1,
-                xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p1, has_ffi, bclo_flbls))
+                xa_append_fast(
+                    eb_roots,
+                    xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p1, has_ffi, bclo_flbls))
+                )
             )
             rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None)
             rt_mod = head(rt_pr)
@@ -1391,7 +1395,7 @@ def xa_acr_compile_a64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
             data_all = xa_append_fast(head(rt_split), xa_append_fast(acr_data, udata))
             exp_csyms = xa_obj_export_c_syms(exps, None)
             gdefs = (
-                xa_append_fast(xa_ffi_lifecycle_names(pfx), exp_csyms)
+                xa_append_fast(xa_ffi_lifecycle_names_for_tgt(pfx, td1), exp_csyms)
                 if al_truthy(lib_p1)
                 else cons("main", exp_csyms)
             )

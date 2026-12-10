@@ -996,6 +996,15 @@ private fun xaAirRtW1dHashDPiece2(): Any? {
                         )
                     )
                 ),
+                listOf(
+                    "if",
+                    listOf("==", "sub", 64L),
+                    listOf(
+                        "progn",
+                        listOf("call-void", "rt_fatal_str", listOf("data", "rt_d_msg_eb_nothash")),
+                        listOf("ret", 0L)
+                    )
+                ),
                 listOf("tailcall", "rt_w1d_mix_i64", "sub")
             )
         ),

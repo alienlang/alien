@@ -1402,6 +1402,19 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
       al_equal(rtn, "rt_b_i32_vec_mask_range") ||
       al_equal(rtn, "rt_b_f64_vec_mask_filter"))) {
       return "u8-vec";
+    } else if ((al_equal(rtn, "rt_ext_bytes_from_str") ||
+      al_equal(rtn, "rt_ext_bytes_slice") ||
+      al_equal(rtn, "rt_ffi_ext_bytes_wrap"))) {
+      return "ext-bytes";
+    } else if (al_equal(rtn, "rt_ext_bytes_to_str")) {
+      return "string";
+    } else if ((al_equal(rtn, "rt_ext_bytes_len") ||
+      al_equal(rtn, "rt_ext_bytes_u8_at") ||
+      al_equal(rtn, "rt_ext_bytes_u16_at") ||
+      al_equal(rtn, "rt_ext_bytes_u32_at") ||
+      al_equal(rtn, "rt_ext_bytes_crc32c") ||
+      al_equal(rtn, "rt_ext_bytes_cmp_str_range"))) {
+      return "fix";
     } else if (al_equal(rtn, "rt_b_future")) {
       return "future";
     } else if ((al_equal(rtn, "rt_b_len") ||
@@ -1481,6 +1494,8 @@ export function xaAirH2lKindSpec(k: unknown): unknown {
     return cons(sym("subtags"), [40n]);
   } else if (al_equal(k, "f64-vec")) {
     return cons(sym("subtags"), [56n]);
+  } else if (al_equal(k, "ext-bytes")) {
+    return cons(sym("subtags"), [64n]);
   } else if (al_equal(k, "pid")) {
     return cons(sym("subtags"), [72n]);
   } else if (al_equal(k, "f32-vec")) {

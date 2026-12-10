@@ -3544,6 +3544,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           "sym",
           "nil",
           "slice",
+          "strbuf",
+          "ext-bytes",
           "pid"
         ),
         [&]() -> AlVal {

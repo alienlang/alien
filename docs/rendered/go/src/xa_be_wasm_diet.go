@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 110 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 118 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3850,6 +3850,22 @@ func xaBeWasmDietFmtInnerRoutine(caps any, rtSet any) any {
 			return noop
 		}
 	}()
+	ebArm := func() any {
+		if alTruthy(alGet(caps, "has-ext-bytes")) {
+			return []any{
+				alSym("if"),
+				[]any{alSym("=="), alSym("sub"), 64},
+				[]any{
+					alSym("tailcall"),
+					"rt_w1d_fmt_tag_len",
+					[]any{alSym("data"), "rt_d_fmt_eb_pfx"},
+					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("op_i")}, 24},
+				},
+			}
+		} else {
+			return noop
+		}
+	}()
 	vecArm := func() any {
 		if alTruthy(alGet(caps, "has-vec")) {
 			return []any{
@@ -4129,6 +4145,7 @@ func xaBeWasmDietFmtInnerRoutine(caps any, rtSet any) any {
 						[]any{alSym("=="), alSym("sub"), 176},
 						[]any{alSym("ret"), []any{alSym("data"), "rt_d_fmt_fut"}},
 					},
+					ebArm,
 					pidArm,
 					vecArm,
 					rawsArm,
@@ -7750,17 +7767,166 @@ func xaBeWasmRtIterRoots(roots any, caps any, vis any) any {
 	}
 }
 
+// True when S-expr `x` is a kind-64 / code-22 test `(== sub 64)`, `(== kind 64)`, or `(== code 22)`.
+// local
+func xaBeWasmEbTestP(x any) any {
+	return (pairp(x) &&
+		alEq(alHead(x), alSym("==")) &&
+		pairp(alTail(x)) &&
+		pairp(alTail(alTail(x))) &&
+		(alTail(alTail(alTail(x))) == nil) &&
+		(((alEq(nth(1, x), alSym("sub")) || alEq(nth(1, x), alSym("kind"))) && alEqual(nth(2, x), 64)) ||
+			(alEq(nth(1, x), alSym("code")) && alEqual(nth(2, x), 22))))
+}
+
+// Strip kind-64 / code-22 arms and revert GC bitmasks in one Alien-S expression when `has-ext-bytes` is false.
+// Uses explicit continuation stack so Stage-0 compliance holds (zero non-tail direct self-recursion).
+// local
+func xaBeWasmStripEbExpr(expr any) any {
+	return xaBeWasmStripEbStep(expr, nil)
+}
+
+// Continuation trampoline for `xa-be-wasm-strip-eb-expr`.
+// local
+func xaBeWasmStripEbStep(x any, k any) any {
+	if alEqual(x, 38306088) {
+		return xaBeWasmStripEbCont(38305832, k)
+	} else if alEqual(x, 577282360) {
+		return xaBeWasmStripEbCont(577282104, k)
+	} else if alEqual(x, 577282362) {
+		return xaBeWasmStripEbCont(577282106, k)
+	} else if (!pairp(x)) {
+		return xaBeWasmStripEbCont(x, k)
+	} else if (alEq(alHead(x), alSym("if")) &&
+		pairp(alTail(x)) &&
+		alTruthy(xaBeWasmEbTestP(nth(1, x))) &&
+		(alTail(alTail(alTail(x))) == nil)) {
+		return xaBeWasmStripEbCont([]any{alSym("progn")}, k)
+	} else {
+		return xaBeWasmStripEbList(x, nil, alEq(alHead(x), alSym("or")), k)
+	}
+}
+
+// Strip elements of list `xs`, dropping `(== sub 64)` from `(or ...)` forms.
+// local
+func xaBeWasmStripEbList(xs any, acc any, orP any, k any) any {
+	if (xs == nil) {
+		return xaBeWasmStripEbCont(reverse(acc), k)
+	} else if (alTruthy(orP) && alTruthy(xaBeWasmEbTestP(alHead(xs)))) {
+		return xaBeWasmStripEbList(alTail(xs), acc, orP, k)
+	} else {
+		return xaBeWasmStripEbStep(alHead(xs), alCons([]any{acc, alTail(xs), orP}, k))
+	}
+}
+
+// Apply one continuation frame of `xa-be-wasm-strip-eb-step`.
+// local
+func xaBeWasmStripEbCont(v any, k any) any {
+	if (k == nil) {
+		return v
+	} else {
+		fr := alHead(k)
+		return xaBeWasmStripEbList(nth(1, fr), alCons(v, nth(0, fr)), nth(2, fr), alTail(k))
+	}
+}
+
+// Collect routine forms matching `nms` from `forms` into a name -> form map for zero-bloat Wasm32 pruning.
+// local
+func xaBeWasmEbCollectForms(forms any, acc any) any {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		return xaBeWasmEbCollectForms(
+			alTail(forms),
+			func() any {
+				if (pairp(f) &&
+					alEqual(xaAirRtKwStr(alHead(f)), "routine") &&
+					pairp(alTail(f)) &&
+					stringp(nth(1, f)) &&
+					alTruthy(xaBeWasmHasStrP(
+						[]any{
+							"rt_type_name",
+							"rt_w1d_hash_d",
+							"rt_wasm_retguard",
+							"rt_gc_scan_obj",
+							"rt_w1s_gc_scan_major_loop",
+							"rt_w1s_gc_scan_minor_loop",
+							"rt_w1s_arena_evac_val",
+							"rt_w1s_evac_slots",
+							"rt_w1s_remset_ptr_obj_p",
+							"rt_w1s_gc_scan_obj_2gen",
+							"rt_w1s_gc_scan_obj_minor",
+						},
+						nth(1, f),
+					))) {
+					return alPut(acc, nth(1, f), f)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Produce stripped Wasm32 overrides for shared routines containing kind-64 / code-22 arms when `has-ext-bytes` is nil.
+// local
+func xaBeWasmEbZeroBloatOverrides(caps any, ebFmap any, stBase any) any {
+	if alTruthy(alGet(caps, "has-ext-bytes")) {
+		return nil
+	} else {
+		return xaBeWasmEbZbLoop(
+			[]any{
+				"rt_type_name",
+				"rt_w1d_hash_d",
+				"rt_wasm_retguard",
+				"rt_gc_scan_obj",
+				"rt_w1s_gc_scan_major_loop",
+				"rt_w1s_gc_scan_minor_loop",
+				"rt_w1s_arena_evac_val",
+				"rt_w1s_evac_slots",
+				"rt_w1s_remset_ptr_obj_p",
+				"rt_w1s_gc_scan_obj_2gen",
+				"rt_w1s_gc_scan_obj_minor",
+			},
+			ebFmap,
+			nth(4, stBase),
+			nil,
+		)
+	}
+}
+
+// Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`.
+// local
+func xaBeWasmEbZbLoop(nms any, baseFmap any, ovrmap any, acc any) any {
+	if (nms == nil) {
+		return acc
+	} else {
+		nm := alHead(nms)
+		f0 := alGet(ovrmap, nm)
+		f := func() any { if (f0 == nil) { return alGet(baseFmap, nm) }; return f0 }()
+		return xaBeWasmEbZbLoop(
+			alTail(nms),
+			baseFmap,
+			ovrmap,
+			func() any { if (f == nil) { return acc }; return alCons(xaBeWasmStripEbExpr(f), acc) }(),
+		)
+	}
+}
+
 // Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 // local
-func xaBeWasmRtFixpoint(rem any, caps any, vis any, st0 any, rtFullSet any, ownBase any, baseRoots any, td any, bcloTbl any, compactP any) any {
-	ovrs := xaAppendFast(
+func xaBeWasmRtFixpoint(rem any, caps any, vis any, st0 any, rtFullSet any, ownBase any, baseRoots any, td any, bcloTbl any, compactP any, ebFmap any) any {
+	ovrs0 := xaAppendFast(
 		ownBase,
 		xaAppendFast(
 			xaBeWasmRtOverrideRoutines(),
 			xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP),
 		),
 	)
-	st := xaBeWasmOverlayForms(ovrs, st0, true)
+	stPre := xaBeWasmOverlayForms(ovrs0, st0, true)
+	zb := xaBeWasmEbZeroBloatOverrides(caps, ebFmap, stPre)
+	st := func() any { if (zb == nil) { return stPre }; return xaBeWasmOverlayForms(zb, stPre, true) }()
 	w := xaBeWasmRtIterRoots(baseRoots, caps, vis)
 	visNext := xaAirRtRawWorklistIndexed(w, map[any]any{}, nth(1, st), nth(0, st), td, bcloTbl, nil)
 	capsNext := xaBeWasmRefineCapsRaw(caps, visNext, nth(0, st), td, bcloTbl)
@@ -7782,6 +7948,7 @@ func xaBeWasmRtFixpoint(rem any, caps any, vis any, st0 any, rtFullSet any, ownB
 			td,
 			bcloTbl,
 			compactP,
+			ebFmap,
 		)
 	}
 }
@@ -7952,7 +8119,20 @@ func xaBeWasmBuildRtGeneral(td any, cmod any, roots any, ownBase any, bcloRefs0 
 		"rt_wasm_mulh",
 	}
 	baseRoots := xaAppendFast(sysRoots, roots)
-	fp := xaBeWasmRtFixpoint(16, caps0, nil, st0, rtFullSet, ownBase, baseRoots, td, bcloTbl, compactP)
+	ebFmap := xaBeWasmEbCollectForms(forms, map[any]any{})
+	fp := xaBeWasmRtFixpoint(
+		16,
+		caps0,
+		nil,
+		st0,
+		rtFullSet,
+		ownBase,
+		baseRoots,
+		td,
+		bcloTbl,
+		compactP,
+		ebFmap,
+	)
 	caps := nth(0, fp)
 	vis := nth(1, fp)
 	st := nth(2, fp)

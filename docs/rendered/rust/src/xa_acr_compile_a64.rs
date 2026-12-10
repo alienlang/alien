@@ -1453,10 +1453,14 @@ pub fn xa_acr_compile_a64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
             let exps = (if pairp(ffi) { tail(ffi) } else { None });
             let cbs = xa_ffi_collect_callbacks(cmod0b);
             let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
+            let eb_roots = (if al_truthy(&(lib_p1)) { xa_ffi_eb_rt_roots() } else { None });
             let extra_roots = xa_obj_a64_darwin_main_roots(
                 apple_p,
                 lib_p1,
-                xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p1, has_ffi, bclo_flbls))
+                xa_append_fast(
+                    eb_roots,
+                    xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p1, has_ffi, bclo_flbls))
+                )
             );
             let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None);
             let rt_mod = head(rt_pr);
@@ -1536,7 +1540,7 @@ pub fn xa_acr_compile_a64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
             let data_all = xa_append_fast(head(rt_split), xa_append_fast(acr_data, udata));
             let exp_csyms = xa_obj_export_c_syms(exps, None);
             let gdefs = if al_truthy(&(lib_p1)) {
-                xa_append_fast(xa_ffi_lifecycle_names(pfx), exp_csyms)
+                xa_append_fast(xa_ffi_lifecycle_names_for_tgt(pfx, td1), exp_csyms)
             } else {
                 cons("main", exp_csyms)
             };

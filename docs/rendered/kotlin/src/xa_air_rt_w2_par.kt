@@ -139,6 +139,12 @@ fun xaAirRtW2pData(): Any? {
         listOf("data", "rt_d_w2p_msg_xfer_bad", "string", "Task value has a corrupt object header\n"),
         listOf(
             "data",
+            "rt_d_w2p_eb_escape",
+            "string",
+            "ext-bytes: cannot escape thread-local host-mapped view\n"
+        ),
+        listOf(
+            "data",
             "rt_d_w2p_msg_intern_heap",
             "string",
             "rt_intern_buf: on-heap buffer > 512 bytes"
@@ -2441,6 +2447,7 @@ private fun xaAirRtW2pActorPart03(): Any? {
                                                 listOf(
                                                     "or",
                                                     listOf("==", "sub", 24L),
+                                                    listOf("==", "sub", 64L),
                                                     listOf("==", "sub", 120L),
                                                     listOf("==", "sub", 152L),
                                                     listOf("==", "sub", 176L),
@@ -3478,6 +3485,8 @@ private fun xaAirRtW2pSpawnForm(): Any? {
                         )
                     )
                 ),
+                listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "fn")),
+                listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "args")),
                 listOf(
                     "impl",
                     listOf("static", listOf("progn")),

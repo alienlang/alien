@@ -1411,6 +1411,10 @@ function xaAirLEval(expr, env, inTail, wantMv, kstk, st) {
       } else {
         return xaAirLReturn([sym("ok"), tail(head(lr))], inTail, wantMv, kstk, tail(lr));
       }
+    } else if ((al_truthy(xaAirLBuiltinSymP(bnm)) &&
+      al_equal(bnm, "ffi-ext-bytes-wrap") &&
+      al_truthy(xaSbHasP(" ?wasm", xaAirLStFnsigs(st))))) {
+      return xaAirLCont([sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st);
     } else if (al_truthy(xaAirLBuiltinSymP(bnm))) {
       const bi = xaAirLRtBuiltin(bnm);
       const cap0 = ((bi === null) ? xaOpRequiredCap(bnm) : nth(3n, bi));

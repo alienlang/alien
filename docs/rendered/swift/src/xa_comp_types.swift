@@ -482,6 +482,7 @@ func xaTypNeverNilP(_ tp: Any?) -> Any? {
             "sym",
             "slice",
             "strbuf",
+            "ext-bytes",
             "pid",
             "vec",
             "pvec",
@@ -1660,8 +1661,62 @@ func xaTypBuiltinArgType(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         return 0
     } else {
         switch hn[0] {
+        case 101:
+            if (argc == 1 && hn == "ext-bytes-from-str") {
+                return "str"
+            } else if (argc == 1 && hn == "ext-bytes-len") {
+                return "ext-bytes"
+            } else if (argc == 2 &&
+                xaStrIn(
+                    hn,
+                    "ext-bytes-u8-at",
+                    "ext-bytes-u16-at",
+                    "ext-bytes-u32-at",
+                    "ext-bytes-i64-at",
+                    "ext-bytes-u64-at"
+                ) != nil) {
+                if idx == 0 {
+                    return "ext-bytes"
+                } else {
+                    return 1
+                }
+            } else if (argc == 2 && hn == "ext-bytes-eq") {
+                return "ext-bytes"
+            } else if (argc == 3 && xaStrIn(hn, "ext-bytes-slice", "ext-bytes-to-str") != nil) {
+                if idx == 0 {
+                    return "ext-bytes"
+                } else {
+                    return 1
+                }
+            } else if (argc == 3 && hn == "ext-bytes-eq-str-at") {
+                if idx == 0 {
+                    return "ext-bytes"
+                } else if idx == 1 {
+                    return 1
+                } else {
+                    return "str"
+                }
+            } else if (argc == 4 && hn == "ext-bytes-crc32c") {
+                if idx == 1 {
+                    return "ext-bytes"
+                } else {
+                    return 1
+                }
+            } else if (argc == 4 && hn == "ext-bytes-cmp-str-range") {
+                if idx == 0 {
+                    return "ext-bytes"
+                } else if idx == 3 {
+                    return "str"
+                } else {
+                    return 1
+                }
+            } else {
+                return 0
+            }
         case 102:
-            if ((hn == "fx-" && (argc == 1 || argc == 2)) ||
+            if (argc == 1 && hn == "ffi-ext-bytes-wrap") {
+                return 1
+            } else if ((hn == "fx-" && (argc == 1 || argc == 2)) ||
                 (argc == 2 &&
                     xaStrIn(
                         hn,

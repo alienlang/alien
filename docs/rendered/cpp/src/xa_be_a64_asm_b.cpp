@@ -5908,6 +5908,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
                     return ((n == int64_t{16}) &&
                       (al_equal(lbl, "rt_dead_thr_head") || al_equal(lbl, "rt_dead_thr_lock")));
                   }
+                  case int64_t{101}:
+                  {
+                    return (((n == int64_t{18}) && al_equal(lbl, "rt_ext_bytes_state")) ||
+                      ((n == int64_t{20}) && al_equal(lbl, "rt_ext_bytes_reg_ptr")) ||
+                      ((n == int64_t{24}) && al_equal(lbl, "rt_ext_bytes_default_reg")));
+                  }
                   case int64_t{102}:
                   {
                     return (((n == int64_t{17}) && al_equal(lbl, "rt_ffi_state_root")) ||

@@ -3327,6 +3327,15 @@ private func xaAirRtW2pPoolPart15() -> Any? {
                 ["!=", ["and", ["val->i64", "fn"], 7], 4],
                 ["progn", ["call-void", "rt_err_notfn"], ["ret", [nil]]]
             ],
+            [
+                "impl",
+                ["wasm32", ["progn"]],
+                [
+                    "portable",
+                    ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "fn"]],
+                    ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "xs"]]
+                ]
+            ],
             ["if", ["==", ["val->i64", "xs"], 7], ["ret", [nil]]],
             [
                 "let",
@@ -3578,6 +3587,15 @@ private func xaAirRtW2pPoolPart16() -> Any? {
                         ["!=", ["and", ["load", "i64", ["i64->ptr", ["-", "wv", 5]], 0], 248], 104]
                     ],
                     ["progn", ["call-void", "rt_err_type"], ["ret", [nil]]]
+                ],
+                [
+                    "impl",
+                    ["wasm32", ["progn"]],
+                    [
+                        "portable",
+                        ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "fn"]],
+                        ["call-void", "rt_ext_bytes_prescan_no_host", "wv"]
+                    ]
                 ],
                 [
                     "let",
@@ -4464,6 +4482,17 @@ private func xaAirRtW2pPfoldForm() -> Any? {
                     ],
                     ["progn", ["call-void", "rt_err_notfn"], ["ret", [nil]]]
                 ],
+                [
+                    "impl",
+                    ["wasm32", ["progn"]],
+                    [
+                        "portable",
+                        ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "map_fn"]],
+                        ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "combine"]],
+                        ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "init"]],
+                        ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "xs"]]
+                    ]
+                ],
                 ["if", ["==", ["val->i64", "xs"], 7], ["ret", "init"]]
             ],
             [
@@ -4887,6 +4916,11 @@ private func xaAirRtW2pParRunForm() -> Any? {
                                     ["!=", ["and", ["load", "i64", ["i64->ptr", ["-", "wt", 5]], 0], 248], 104]
                                 ],
                                 ["progn", ["call-void", "rt_err_type"], ["ret", [nil]]]
+                            ],
+                            [
+                                "impl",
+                                ["wasm32", ["progn"]],
+                                ["portable", ["call-void", "rt_ext_bytes_prescan_no_host", "wt"]]
                             ]
                         ],
                         [
@@ -4996,6 +5030,7 @@ private func xaAirRtW2pPoolPart17() -> Any? {
                 ],
                 [
                     "portable",
+                    ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "thunk"]],
                     [
                         "if",
                         ["or", ["==", ["tc-load", "sandbox"], 2], ["!=", ["call", "rt_w2p_in_jit_call_p"], 0]],

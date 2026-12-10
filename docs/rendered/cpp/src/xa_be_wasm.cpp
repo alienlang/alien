@@ -1789,6 +1789,15 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
             sexp(al_sym("ret"), al_sym("v"))
           )
         ),
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("=="), al_sym("code"), int64_t{22}),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym("=="), al_sym("kd"), int64_t{64}),
+            sexp(al_sym("ret"), al_sym("v"))
+          )
+        ),
         sexp(al_sym("call-void"), "rt_err_type"),
         sexp(al_sym("ret"), al_sym("v"))
       )

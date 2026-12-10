@@ -4793,6 +4793,7 @@ func xaAirRtW2sJevPart06() any {
 									[]any{alSym("=="), alSym("sub"), 232},
 									[]any{alSym("=="), alSym("sub"), 168},
 									[]any{alSym("=="), alSym("sub"), 40},
+									[]any{alSym("=="), alSym("sub"), 64},
 									[]any{alSym("=="), alSym("sub"), 120},
 									[]any{alSym("=="), alSym("sub"), 152},
 									[]any{alSym("=="), alSym("sub"), 176},
@@ -4840,6 +4841,15 @@ func xaAirRtW2sJevPart06() any {
 			},
 			alSym("->"),
 			[]any{alSym("val")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("!="),
+					[]any{alSym("call"), "rt_ext_bytes_prescan_no_host_chk", []any{alSym("val->i64"), alSym("v")}},
+					0,
+				},
+				[]any{alSym("ret"), []any{nil}},
+			},
 			[]any{
 				alSym("let*"),
 				[]any{

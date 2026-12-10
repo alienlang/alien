@@ -105,6 +105,7 @@ private func xaAirRtW2pXferPart01() -> Any? {
                             "or",
                             ["==", "sub", 24],
                             ["==", "sub", 40],
+                            ["==", "sub", 64],
                             ["==", "sub", 120],
                             ["==", "sub", 152],
                             ["==", "sub", 176],
@@ -696,6 +697,11 @@ private func xaAirRtW2pXferPart03() -> Any? {
                     ["if", ["==", "sub", 40], ["progn", ["store", "i64", ["i64->ptr", "st"], 48, 1], ["ret", 0]]],
                     [
                         "if",
+                        ["and", ["==", "sub", 64], ["==", ["load", "i64", ["i64->ptr", "obj"], 8], 7]],
+                        ["progn", ["store", "i64", ["i64->ptr", "st"], 48, 1], ["ret", 0]]
+                    ],
+                    [
+                        "if",
                         ["and", ["not", "is_sbin"], ["!=", ["and", "hdr", 1799], 0]],
                         ["progn", ["store", "i64", ["i64->ptr", "st"], 48, 4], ["ret", 0]]
                     ],
@@ -846,6 +852,7 @@ private func xaAirRtW2pXferFastValue() -> Any? {
                     [
                         "or",
                         ["==", "sub", 40],
+                        ["==", "sub", 64],
                         ["==", "sub", 144],
                         ["==", "sub", 176],
                         ["!=", ["and", "hdr", 1799], 0]
@@ -997,6 +1004,7 @@ private func xaAirRtW2pXferPart04() -> Any? {
                                                         "or",
                                                         ["==", "sub", 24],
                                                         ["==", "sub", 40],
+                                                        ["==", "sub", 64],
                                                         ["==", "sub", 120],
                                                         ["==", "sub", 152],
                                                         ["==", "sub", 176],
@@ -1036,6 +1044,7 @@ private func xaAirRtW2pXferPart04() -> Any? {
                                                 [
                                                     "or",
                                                     ["==", "csub", 40],
+                                                    ["==", "csub", 64],
                                                     ["==", "csub", 144],
                                                     ["==", "csub", 176],
                                                     ["!=", ["and", "chdr", 1799], 0]
@@ -1422,6 +1431,11 @@ private func xaAirRtW2pXferPackOptPiece1() -> Any? {
         "->",
         ["i64", "i64"],
         ["attrs", "noguard"],
+        [
+            "if",
+            ["!=", ["call", "rt_ext_bytes_prescan_no_host_chk", ["val->i64", "v"]], 0],
+            ["ret", 0, 4]
+        ],
         [
             "let*",
             [
@@ -1872,6 +1886,7 @@ private func xaAirRtW2pXferPart06() -> Any? {
             "->",
             ["val"],
             ["attrs", "noguard"],
+            ["if", ["==", "status", 4], ["ret", ["data", "rt_d_w2p_eb_escape"]]],
             ["if", ["==", "status", 3], ["ret", ["data", "rt_d_w2p_msg_xfer_big"]]],
             ["if", ["==", "status", 1], ["ret", ["data", "rt_d_w2p_msg_xfer_cell"]]],
             ["ret", ["data", "rt_d_w2p_msg_xfer_bad"]]
@@ -2021,6 +2036,7 @@ private func xaAirRtW2pXferPart06() -> Any? {
                                                         "or",
                                                         ["==", "sub", 24],
                                                         ["==", "sub", 40],
+                                                        ["==", "sub", 64],
                                                         ["==", "sub", 120],
                                                         ["==", "sub", 152],
                                                         ["==", "sub", 176],
@@ -3395,7 +3411,7 @@ private func xaAirRtW2pTcpPart05() -> Any? {
                 ],
                 [
                     "if",
-                    ["==", "op", 3],
+                    ["or", ["==", "op", 3], ["==", "op", 22]],
                     [
                         "progn",
                         ["if", ["u>", ["+", "cur", 4], "end"], ["ret", 0]],

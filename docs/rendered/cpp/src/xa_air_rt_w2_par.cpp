@@ -422,6 +422,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     sexp(
       al_sym("data"),
+      "rt_d_w2p_eb_escape",
+      "string",
+      "ext-bytes: cannot escape thread-local host-mapped view\n"
+    ),
+    sexp(
+      al_sym("data"),
       "rt_d_w2p_msg_intern_heap",
       "string",
       "rt_intern_buf: on-heap buffer > 512 bytes"
@@ -4520,6 +4526,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                         sexp(
                           al_sym("or"),
                           sexp(al_sym("=="), al_sym("sub"), int64_t{24}),
+                          sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
                           sexp(al_sym("=="), al_sym("sub"), int64_t{120}),
                           sexp(al_sym("=="), al_sym("sub"), int64_t{152}),
                           sexp(al_sym("=="), al_sym("sub"), int64_t{176}),
@@ -6500,6 +6507,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(al_sym("ret"), sexp(nullptr))
             )
           )
+        ),
+        sexp(
+          al_sym("call-void"),
+          "rt_ext_bytes_prescan_no_host",
+          sexp(al_sym("val->i64"), al_sym("fn"))
+        ),
+        sexp(
+          al_sym("call-void"),
+          "rt_ext_bytes_prescan_no_host",
+          sexp(al_sym("val->i64"), al_sym("args"))
         ),
         sexp(
           al_sym("impl"),

@@ -1071,7 +1071,22 @@ export function xaFncapRawtCallsEffP(stk: unknown): unknown {
 /** Base type names whose values are never callable (numbers, strings, symbols, actor handles, strbuf, packed vectors). */
 export function xaFncapRawtScalarP(s: unknown): unknown {
   return al_or(
-    xaStrIn(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "strbuf", "pid"),
+    xaStrIn(
+      s,
+      "i64",
+      "f64",
+      "f32",
+      "i32",
+      "u8",
+      "bool",
+      "str",
+      "sym",
+      "nil",
+      "slice",
+      "strbuf",
+      "ext-bytes",
+      "pid"
+    ),
     () => xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
   );
 }
