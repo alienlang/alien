@@ -969,7 +969,8 @@ int main(int argc, char **argv) {
         run_mock_arch_scenario(argv[1], "8", "0", NULL, false, "sm_80 Ampere fallback");
         run_mock_arch_scenario(argv[1], "8", "9", "1",  false, "sm_89 Ada fallback (ignores ENABLE_SM90A)");
         run_mock_arch_scenario(argv[1], "10", "0", "1", false, "cc=10.0 Blackwell -> sm_89 fallback (never sm_90a)");
-        run_mock_arch_scenario(argv[1], "9", "0", NULL, false, "cc=9.0 Hopper default -> sm_89 fallback");
+        run_mock_arch_scenario(argv[1], "9", "0", NULL, true,  "cc=9.0 Hopper default -> sm_90a WGMMA+TMA");
+        run_mock_arch_scenario(argv[1], "9", "0", "0",  false, "cc=9.0 Hopper + ENABLE_SM90A=0 -> sm_89 fallback");
         run_mock_arch_scenario(argv[1], "9", "0", "1",  true,  "cc=9.0 Hopper + ENABLE_SM90A=1 -> sm_90a WGMMA+TMA");
         test_mock_live_graph_teardown_order(argv[1]);
     } else {

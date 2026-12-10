@@ -402,11 +402,18 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.flash.mod);
             st->cu.flash.mod = NULL;
         }
+        if (st->cu.sm90a_wgmma && st->cu.sm90a_wgmma_free) {
+            st->cu.sm90a_wgmma_free(st, st->cu.sm90a_wgmma);
+        }
+        st->cu.sm90a_wgmma = NULL;
+        st->cu.sm90a_wgmma_free = NULL;
+        st->cu.sm90a_tried = false;
         /* Split-K GQA decode scratch + module (rt_cuda_flash_attn.h). */
         if (st->cu.splitk.scratch_O) st->cu.cuMemFree_v2(st->cu.splitk.scratch_O);
         if (st->cu.splitk.scratch_M) st->cu.cuMemFree_v2(st->cu.splitk.scratch_M);
         if (st->cu.splitk.scratch_S) st->cu.cuMemFree_v2(st->cu.splitk.scratch_S);
         if (st->cu.splitk.mod) st->cu.cuModuleUnload(st->cu.splitk.mod);
+        if (st->cu.splitk.gqa8_mod) st->cu.cuModuleUnload(st->cu.splitk.gqa8_mod);
         memset(&st->cu.splitk, 0, sizeof(st->cu.splitk));
         if (st->cu.optim_mod) st->cu.cuModuleUnload(st->cu.optim_mod);
         if (st->cu.optim_ctx && st->cu.optim_ctx_free) st->cu.optim_ctx_free(st->cu.optim_ctx);
@@ -2124,6 +2131,61 @@ static const char RT_CUDA_HALF_PTX[] =
     "  shl.b64 %rd13, %sd4, 4; add.u64 %rd14, %rd1, %rd13; st.global.v4.b32 [%rd14], {%b0, %b1, %b2, %b3};\n"
     "  add.u64 %rd7, %rd7, %rd8; bra L_OUTER;\n"
     "L_END: ret;\n"
+    "}\n"
+    "\n"
+    ".visible .entry alien_fill_rand_f32(.param .u64 p_out, .param .u64 p_n, .param .u32 p_seed, .param .f32 p_scale) {\n"
+    "  .reg .pred %p0; .reg .s32 %rs0; .reg .u32 %r<8>; .reg .u64 %rd<10>; .reg .f32 %f<3>;\n"
+    "  ld.param.u64 %rd0, [p_out]; ld.param.u64 %rd1, [p_n]; ld.param.u32 %r4, [p_seed]; ld.param.f32 %f1, [p_scale];\n"
+    "  mul.f32 %f1, %f1, 0f30000000;\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd2, %r0; cvt.u64.u32 %rd3, %r1; cvt.u64.u32 %rd4, %r2; cvt.u64.u32 %rd5, %r3;\n"
+    "  mad.lo.u64 %rd6, %rd2, %rd3, %rd4; mul.lo.u64 %rd7, %rd5, %rd3;\n"
+    "L_FRF:\n"
+    "  setp.ge.u64 %p0, %rd6, %rd1; @%p0 bra L_FRF_E;\n"
+    "  cvt.u32.u64 %r5, %rd6; xor.b32 %r5, %r5, %r4; mul.lo.u32 %r5, %r5, 0x9E3779B1;\n"
+    "  shr.u32 %r6, %r5, 16; xor.b32 %r5, %r5, %r6; mul.lo.u32 %r5, %r5, 0x85EBCA6B;\n"
+    "  shr.u32 %r6, %r5, 13; xor.b32 %r5, %r5, %r6; mul.lo.u32 %r5, %r5, 0xC2B2AE35;\n"
+    "  shr.u32 %r6, %r5, 16; xor.b32 %r5, %r5, %r6;\n"
+    "  mov.b32 %rs0, %r5; cvt.rn.f32.s32 %f0, %rs0; mul.f32 %f0, %f0, %f1;\n"
+    "  shl.b64 %rd8, %rd6, 2; add.u64 %rd9, %rd0, %rd8; st.global.f32 [%rd9], %f0;\n"
+    "  add.u64 %rd6, %rd6, %rd7; bra L_FRF;\n"
+    "L_FRF_E: ret;\n"
+    "}\n"
+    "\n"
+    ".visible .entry alien_fill_rand_bf16(.param .u64 p_out, .param .u64 p_n, .param .u32 p_seed, .param .f32 p_scale) {\n"
+    "  .reg .pred %p0; .reg .b16 %h0; .reg .s32 %rs0; .reg .u32 %r<8>; .reg .u64 %rd<10>; .reg .f32 %f<3>;\n"
+    "  ld.param.u64 %rd0, [p_out]; ld.param.u64 %rd1, [p_n]; ld.param.u32 %r4, [p_seed]; ld.param.f32 %f1, [p_scale];\n"
+    "  mul.f32 %f1, %f1, 0f30000000;\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd2, %r0; cvt.u64.u32 %rd3, %r1; cvt.u64.u32 %rd4, %r2; cvt.u64.u32 %rd5, %r3;\n"
+    "  mad.lo.u64 %rd6, %rd2, %rd3, %rd4; mul.lo.u64 %rd7, %rd5, %rd3;\n"
+    "L_FRB:\n"
+    "  setp.ge.u64 %p0, %rd6, %rd1; @%p0 bra L_FRB_E;\n"
+    "  cvt.u32.u64 %r5, %rd6; xor.b32 %r5, %r5, %r4; mul.lo.u32 %r5, %r5, 0x9E3779B1;\n"
+    "  shr.u32 %r6, %r5, 16; xor.b32 %r5, %r5, %r6; mul.lo.u32 %r5, %r5, 0x85EBCA6B;\n"
+    "  shr.u32 %r6, %r5, 13; xor.b32 %r5, %r5, %r6; mul.lo.u32 %r5, %r5, 0xC2B2AE35;\n"
+    "  shr.u32 %r6, %r5, 16; xor.b32 %r5, %r5, %r6;\n"
+    "  mov.b32 %rs0, %r5; cvt.rn.f32.s32 %f0, %rs0; mul.f32 %f0, %f0, %f1; cvt.rn.bf16.f32 %h0, %f0;\n"
+    "  shl.b64 %rd8, %rd6, 1; add.u64 %rd9, %rd0, %rd8; st.global.b16 [%rd9], %h0;\n"
+    "  add.u64 %rd6, %rd6, %rd7; bra L_FRB;\n"
+    "L_FRB_E: ret;\n"
+    "}\n"
+    "\n"
+    ".visible .entry alien_fill_rand_u32(.param .u64 p_out, .param .u64 p_n, .param .u32 p_seed, .param .f32 p_scale) {\n"
+    "  .reg .pred %p0; .reg .u32 %r<8>; .reg .u64 %rd<10>;\n"
+    "  ld.param.u64 %rd0, [p_out]; ld.param.u64 %rd1, [p_n]; ld.param.u32 %r4, [p_seed];\n"
+    "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd2, %r0; cvt.u64.u32 %rd3, %r1; cvt.u64.u32 %rd4, %r2; cvt.u64.u32 %rd5, %r3;\n"
+    "  mad.lo.u64 %rd6, %rd2, %rd3, %rd4; mul.lo.u64 %rd7, %rd5, %rd3;\n"
+    "L_FRU:\n"
+    "  setp.ge.u64 %p0, %rd6, %rd1; @%p0 bra L_FRU_E;\n"
+    "  cvt.u32.u64 %r5, %rd6; xor.b32 %r5, %r5, %r4; mul.lo.u32 %r5, %r5, 0x9E3779B1;\n"
+    "  shr.u32 %r6, %r5, 16; xor.b32 %r5, %r5, %r6; mul.lo.u32 %r5, %r5, 0x85EBCA6B;\n"
+    "  shr.u32 %r6, %r5, 13; xor.b32 %r5, %r5, %r6; mul.lo.u32 %r5, %r5, 0xC2B2AE35;\n"
+    "  shr.u32 %r6, %r5, 16; xor.b32 %r5, %r5, %r6;\n"
+    "  shl.b64 %rd8, %rd6, 2; add.u64 %rd9, %rd0, %rd8; st.global.u32 [%rd9], %r5;\n"
+    "  add.u64 %rd6, %rd6, %rd7; bra L_FRU;\n"
+    "L_FRU_E: ret;\n"
     "}\n";
 
 static bool rt_cuda_ensure_half_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
@@ -2153,6 +2215,9 @@ static bool rt_cuda_ensure_half_mod(RtState *st, char *errcode, char *errbuf, si
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_f16_to_bf16, mod, "alien_f16_to_bf16") == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_copy_u16,     mod, "alien_copy_u16")     == CUDA_SUCCESS);
     ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_copy_strided_u16, mod, "alien_copy_strided_u16") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_fill_rand_f32,  mod, "alien_fill_rand_f32")  == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_fill_rand_bf16, mod, "alien_fill_rand_bf16") == CUDA_SUCCESS);
+    ok = ok && (st->cu.cuModuleGetFunction(&st->cu.fn_fill_rand_u32,  mod, "alien_fill_rand_u32")  == CUDA_SUCCESS);
     if (!ok) {
         st->cu.cuModuleUnload(mod);
         if (errcode) strcpy(errcode, "ERR_CUDA");
