@@ -5894,7 +5894,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   }
                   case int64_t{102}:
                   {
-                    return ((n == int64_t{17}) && al_equal(lbl, "rt_ffi_state_root"));
+                    return (((n == int64_t{17}) && al_equal(lbl, "rt_ffi_state_root")) ||
+                      ((n == int64_t{22}) && al_equal(lbl, "rt_ffi_handle_next_gen")));
                   }
                   case int64_t{104}:
                   {
