@@ -1926,28 +1926,28 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
   - **Signature:** `(pmap f xs)`
   - **Cap:** `!actors`
   - **Description:** Parallel map of pure function `f` over list `xs`. Stock `pmap` borrows read-only inputs (`<= 126` items, no `mmap`/`munmap`); ACR maps with green actors.
-- **[`spawn`](../src/xa_air_rt_w2_par.aln#L1438):**
+- **[`spawn`](../src/xa_air_rt_w2_par.aln#L1439):**
   - **Signature:** `(spawn fn args-list)`
   - **Cap:** `!actors`
   - **Description:** Spawn a new OS-thread (`clone`) actor with a private `2 MiB` nursery running `(apply fn args-list)` and return its `pid` (`args-list` must be a proper list before the actor starts).
   - **Type Checking:** Checks `args-list` against `fn`'s parameters like `apply` (refined-newtype and effect-claiming params reject `any`, bare `list`, or raw base values; pass mixed-type args as a `(list ...)` literal).
-- **[`self`](../src/xa_air_rt_w2_par.aln#L1075):**
+- **[`self`](../src/xa_air_rt_w2_par.aln#L1076):**
   - **Signature:** `(self)`
   - **Cap:** `!actors`
   - **Description:** Return the calling actor's own `pid`.
-- **[`pidp`](../src/xa_air_rt_w2_par.aln#L1068):**
+- **[`pidp`](../src/xa_air_rt_w2_par.aln#L1069):**
   - **Signature:** `(pidp x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is an actor handle (`pid` or `(pid M)`). Drives flow-sensitive narrowing on `(? (pid M))`, closed unions `(or ...)`, and `any`.
-- **[`send`](../src/xa_air_rt_w2_par.aln#L1547):**
+- **[`send`](../src/xa_air_rt_w2_par.aln#L1548):**
   - **Signature:** `(send p msg)`
   - **Cap:** `!actors`
   - **Description:** Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids. Under `--acr` a uniquely owned `!i64-vec` or `!f64-vec` of `>= 64 KiB` moves to a local receiver without a copy and `send` then returns an empty vector; see [ACR linear moves](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).)
-- **[`recv`](../src/xa_air_rt_w2_par.aln#L1685):**
+- **[`recv`](../src/xa_air_rt_w2_par.aln#L1686):**
   - **Signature:** `(recv)`
   - **Cap:** `!actors`
   - **Description:** Block (`futex`) until the next mailbox message arrives and return it.
-- **[`recv-timeout`](../src/xa_air_rt_w2_par.aln#L1703):**
+- **[`recv-timeout`](../src/xa_air_rt_w2_par.aln#L1704):**
   - **Signature:** `(recv-timeout ms)`
   - **Cap:** `!actors`
   - **Description:** Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout.
@@ -1955,19 +1955,19 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
   - **Signature:** `(recv-match (pat [:when g] body...) ... ((:after ms) body...))`
   - **Cap:** `!actors`
   - **Description:** Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout.
-- **[`monitor`](../src/xa_air_rt_w2_par.aln#L1788):**
+- **[`monitor`](../src/xa_air_rt_w2_par.aln#L1789):**
   - **Signature:** `(monitor pid)`
   - **Cap:** `!actors`
   - **Description:** Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`.
-- **[`make-pid`](../src/xa_air_rt_w2_par.aln#L1053):**
+- **[`make-pid`](../src/xa_air_rt_w2_par.aln#L1054):**
   - **Signature:** `(make-pid node-id actor-id)`
   - **Cap:** `!net`
   - **Description:** Construct a remote `pid` targeting `actor-id` on connected node `node-id`.
-- **[`node-listen`](../src/xa_air_rt_w2_par_tcp.aln#L1868):**
+- **[`node-listen`](../src/xa_air_rt_w2_par_tcp.aln#L1871):**
   - **Signature:** `(node-listen node-id port)`
   - **Cap:** `!net`
   - **Description:** Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes).
-- **[`node-connect`](../src/xa_air_rt_w2_par_tcp.aln#L1950):**
+- **[`node-connect`](../src/xa_air_rt_w2_par_tcp.aln#L1953):**
   - **Signature:** `(node-connect remote-node-id host port)`
   - **Cap:** `!net`
   - **Description:** Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`).
@@ -2023,19 +2023,19 @@ Compile with `--lib-dir lib` (`mvc.admin` also needs `--acr`). These are imports
 
 All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compiler (e.g., running under `--jit-aln` or a binary compiled with the JIT runtime). Inside any sandbox, `xa-jit-call`, nested `xa-jit-sandbox*`, and `xa-try` (`"xa-try is not available inside a sandbox"`) are unconditionally refused, and host-callable JIT/sandbox entry functions reject affine unique (`!T`) parameters. For Tier 1 W^X and Tier 2 `seccomp-bpf` guarantees, see [Verification & Security](verification-and-security.md#6-hardened-wx-sandboxing-tier-1--tier-2).
 
-- **[`xa-jit-call`](../src/xa_air_rt_w2_sb_iso.aln#L1483):**
+- **[`xa-jit-call`](../src/xa_air_rt_w2_sb_iso.aln#L1484):**
   - **Signature:** `(xa-jit-call forms fn-name args)`
   - **Cap:** `!jit`
   - **Description:** Compile S-expression `forms` in-process into strict W^X machine code and call `fn-name` with list `args`. Never pass untrusted code here; use `xa-jit-sandbox*` instead.
-- **[`xa-jit-sandbox`](../src/xa_air_rt_w2_sb_iso.aln#L1968):**
+- **[`xa-jit-sandbox`](../src/xa_air_rt_w2_sb_iso.aln#L1969):**
   - **Signature:** `(xa-jit-sandbox forms fn-name args caps max-bytes max-steps)`
   - **Cap:** `!jit`
   - **Description:** Tier 1 in-process W^X sandbox: enforces capability list `caps` (`jit` always stripped), cumulative nursery + oldgen + `with-arena` `max-bytes`, hard `max-steps` fuel (incl. BigInt, SHA-256, `map-keys`), 16 MiB `mmap` stack, and pre/post-macro AST budgets (`<= 10,000` / `<= 20,000` nodes, `<= 64` `or`-branches).
-- **[`xa-jit-sandbox-stats`](../src/xa_air_rt_w2_sb_iso.aln#L1971):**
+- **[`xa-jit-sandbox-stats`](../src/xa_air_rt_w2_sb_iso.aln#L1972):**
   - **Signature:** `(xa-jit-sandbox-stats forms fn-name args caps max-bytes max-steps)`
   - **Cap:** `!jit`
   - **Description:** Same as `xa-jit-sandbox`, additionally returning execution resource telemetry (bytes allocated, steps consumed).
-- **[`xa-jit-sandbox-isolated`](../src/xa_air_rt_w2_sb.aln#L918):**
+- **[`xa-jit-sandbox-isolated`](../src/xa_air_rt_w2_sb.aln#L938):**
   - **Signature:** `(xa-jit-sandbox-isolated forms fn-name args caps max-bytes max-steps [timeout-ms])`
   - **Cap:** `!jit`
   - **Description:** Tier 2 hardened sandbox: wraps Tier 1 inside a `fork`ed subprocess with `RLIMIT_*`, strict 35-instruction `seccomp-bpf` filter, and optional `timeout-ms` wall-clock cap.

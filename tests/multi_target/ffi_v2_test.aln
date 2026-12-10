@@ -372,7 +372,7 @@
          (s2 (fv2-ok s1 "typedef for (i64,i64)->i64 emitted once (structural dedup)"
                (and (fv2-has h "typedef int64_t (*exact_cb_0_t)(int64_t a, int64_t b);")
                     (fx= (fv2-count h "typedef int64_t (*" 0 0) 1)
-                    (fx= (fv2-count h "typedef " 0 0) 4)
+                    (fx= (fv2-count h "(*exact_cb_" 0 0) 4)
                     (null (fv2-has h "(int64_t p, int64_t q)")))
                h))
          (s3 (fv2-ok s2 "0-arg callback typedef uses (void)" (fv2-has h "typedef void (*exact_cb_1_t)(void);") h))
