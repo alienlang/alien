@@ -1435,16 +1435,16 @@ Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
   - **Result:** **#1 vs VMs** (`AMLV1` **5.21x** V8 & **8.42x** JSC; `JBC` **4.24x** V8 & **6.86x** JSC; **3,000x** over `210 us` AST)
 - **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4):
   - **AlienBrowser (`-O2`):** **191 us** (`35 us` parse, `27 us` layout, `98 us` paint) vs Legacy `323 us` (`125 us` parse, `19 us` layout, `81 us` paint); on Apple M4 Pro native ARM64 beats Apple `WKWebView` by **3.27x-3.34x** cold TTFR (`65.6-68.3 ms` vs `215.7-223.4 ms`) and **1.91x-2.13x** warm TTFR (`3.99-4.20 ms` vs `7.79-8.96 ms`, **72/72** paired wins)
-  - **Result:** **3.02x faster** cold frame & **12.8x faster** parse vs Legacy
+  - **Result:** **1.69x faster** cold frame & **3.57x faster** parse vs Legacy (after **4.14x** Legacy parse & **2.26x** Legacy E2E acceleration); **3.27x-3.34x** cold / **1.91x-2.13x** warm TTFR vs Apple WKWebView on M4 Pro
 - **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):
   - **AlienBrowser (`-O2`):** **3.27 ms** (`3,083 us` H3 + `191 us` frame = `3,274 us`)
   - **Result:** Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame
 - **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):
   - **AlienBrowser (`-O2`):** **1 us** layout / **10 us** E2E (**100,000 live DOM+pixel updates/sec**)
 - **6 Stripped Zero-Import Wasm32 Profiles & Native Mobile AOT:**
-  - **Wasm32 Sizes (`gzip -9`, `0` imports each):** **1.66 MiB** (**`670.2 KiB`** gz9, `-71.3%` cold gz / `-71.9%` raw vs Full, 0 cold JS/media/persist/AI fetches) Lean Web (+**1.56 MiB** / `612.4 KiB` gz9 Lazy JS + **3.83 MiB** / `1,512.8 KiB` gz9 Lazy Media & Tools) / **5.89 MiB** (`2.28 MiB` gz9, 50 exports) Full / **0.92 MiB** (`366.9 KiB` gz9) Slim / **440.5 KiB** (`180.1 KiB` gz9, `13.0x` gz / `13.7x` raw smaller than Full) Core
+  - **Wasm32 Sizes (`gzip -9`, `0` imports each):** **1.29 MiB** (**`507.2 KiB`** gz9, `-74.3%` cold gz / `-74.8%` raw vs Full, 0 cold JS/media/persist/AI fetches) Lean Web (+**1.39 MiB** / `531.4 KiB` gz9 Lazy JS + **3.33 MiB** / `1,281.7 KiB` gz9 Lazy Media & Tools) / **5.11 MiB** (`1.93 MiB` gz9, 53 exports) Full / **836.9 KiB** (`315.5 KiB` gz9) Slim / **439.5 KiB** (`172.4 KiB` gz9, `11.4x` gz / `11.9x` raw smaller than Full) Core
   - **Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **35,922 B** (`14,290 B` gz9, **-22.7%** smaller than `46,464 B` Apple Clang `-O2`), Android `AArch64` ELF64 **41,704 B** (`14,619 B` gz9), Wasm32 AOT **17,405 B** (`6,814 B` gz9), `app.c` **178,286 B** (`17,689 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **11,675 B** (`5,753 B` gz9)
-  - **Runtime:** `0` Wasm imports (`47` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; iOS 27.0 iPhone 18 Pro Simulator Mobile Safari `?v=14.0`: `42 ms` cold / `3 ms` warm boot, `19 ms` lazy JS boot, `27 ms` render, 0 cold JS & 0 cold media fetches; `0.00 MB` soak drift, `54.00 MB` peak)
+  - **Runtime:** `0` Wasm imports (`53` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; iOS 17.2 iPhone 15 Pro Simulator Mobile Safari `?v=16.0`: `42 ms` cold / `3 ms` warm boot, `19 ms` lazy JS boot, `27 ms` render, 0 cold JS & 0 cold media fetches; `0.00 MB` soak drift, `54.00 MB` peak)
 
 
 ## 9. Additional A/B Harnesses
