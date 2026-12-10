@@ -425,24 +425,26 @@
          (wins (int (get pt-doc "windows")))
          (km (int (get pt-doc "k_model")))
          (ks (int (get pt-doc "k_seq")))
-         (tproto (cat "Two timing protocols (cell-wise medians across independent full passes on a quiet GPU: "
-                      "3 passes for the 33 fused/sequence cells and 5 passes for the 10 interleaved PLAN_RUN cells; "
-                      "multi-pass PyTorch selection takes the per-mode median across passes and then the minimum across valid modes; "
-                      "TF32 disabled for strict IEEE FP32; best-of-6 PyTorch modes: "
-                      "eager, manual CUDAGraph on static buffers, torch.compile(default), "
+         (tproto (cat "Two timing protocols (in-process direct C FFI over libalien_ml_rt.so with zero socket IPC; "
+                      "symmetric 250 ms GPU boost-clock ramp before timed rounds; cell-wise medians across independent "
+                      "full passes on a quiet GPU: 3 passes for the 33 fused/sequence cells and 5 passes for the 10 "
+                      "interleaved PLAN_RUN cells; multi-pass PyTorch selection takes the per-mode median across passes "
+                      "and then the minimum across valid modes; TF32=0 disabled for strict IEEE FP32; best-of-6 PyTorch "
+                      "modes: eager, manual CUDAGraph on static buffers, torch.compile(default), "
                       "torch.compile(max-autotune-no-cudagraphs), torch.compile(reduce-overhead), and "
                       "torch.compile(max-autotune-no-cudagraphs)+manual CUDAGraph; compile modes hitting Dynamo "
                       "recompile limits are rejected): "
-                      "(1) 33 high-batch fused/sequence cells use identical batched steady-state host wall-clock timing "
-                      "(median over " (str wins) " windows of K=" (str km) " synchronized GPU replays for full models "
-                      "and K=" (str ks) " static CUDA-Graph replays for 16-bit sequence ops; Sparse MoE evaluates "
-                      "routed sorted dispatch across the 3 non-graph modes, fixed-capacity [E, 1280, D] batched-matmul "
-                      "dispatch (1.25x capacity factor, 0 dropped tokens) across all 6 modes including compile+cudagraph, "
-                      "and dense-masked static-shape dispatch across all 6 modes, taking the fastest valid arm; "
-                      "relative L2 parity, checking all 5 output gradients d_x, d_w_exp, d_w_gate, d_w_t0, d_w_t1 on MMoE train); "
-                      "(2) 10 interleaved PLAN_RUN cells alternate 5 rounds of 50 per-call synchronized runs on both sides "
-                      "(DLRM sparse-Adagrad train is eager-only because nonzero() cannot be graph-captured; "
-                      "max |a-b|/(1+|b|) parity)."))
+                      "(1) 33 high-batch fused/sequence cells (bench_a100_recsys_inproc.aln vs bench_a100_recsys_pt.py) "
+                      "use identical batched steady-state host wall-clock timing (median over " (str wins)
+                      " windows of K=" (str km) " synchronized GPU replays for full models and K=" (str ks)
+                      " static CUDA-Graph replays for 16-bit sequence ops; Sparse MoE evaluates routed sorted dispatch "
+                      "across the 3 non-graph modes, fixed-capacity [E, 1280, D] batched-matmul dispatch (1.25x capacity "
+                      "factor, 0 dropped tokens) across all 6 modes including compile+cudagraph, and dense-masked "
+                      "static-shape dispatch across all 6 modes, taking the fastest valid arm; relative L2 parity, "
+                      "checking all 5 output gradients d_x, d_w_exp, d_w_gate, d_w_t0, d_w_t1 on MMoE train); "
+                      "(2) 10 interleaved PLAN_RUN cells (bench_gpu_recsys_inproc.aln) alternate 5 rounds of 50 exact "
+                      "per-call synchronized runs on both sides (DLRM sparse-Adagrad train is eager-only because "
+                      "nonzero() cannot be graph-captured; max |a-b|/(1+|b|) parity)."))
          (fams (list "dlrm" "dcnv2" "mmoe" "hstu" "sparse_moe" "seq_ops"))
          (doc (cat "{\n"
                    "  \"schema_version\": 2,\n"
@@ -451,8 +453,9 @@
                    "    \"date_utc\": " (jstr dt-utc) ",\n"
                    "    \"git_commit\": " (jstr git-c) ",\n"
                    "    \"reproduce\": {\n"
-                   "      \"interleaved_plan\": \"for r in 1 2 3 4 5; do build/alien-run -O2 --lib-dir lib bench/ml/bench_gpu_recsys_plan.aln --py ${ALIEN_TORCH_PYTHON:-python3} --reps 5 --iters 50 --rows 20000 --out /tmp/interleaved_recsys_r${r}.json; done\",\n"
-                   "      \"fused_alien\": \"for r in 1 2 3; do build/alien-run -O2 --lib-dir lib bench/ml/bench_a100_recsys.aln --windows 15 --warmup 5 --k-model 10 --k-seq 50 --parity-dir /tmp/recsys_parity --out /tmp/aln_recsys_r${r}.json; done\",\n"
+                   "      \"build_inproc\": \"make ext/ml/build/libalien_ml_rt.so && build/alien -O2 --lib-dir lib --link-exe /tmp/bench_a100_recsys_inproc --link-dir ext/ml/build --link-lib alien_ml_rt --file bench/ml/bench_a100_recsys_inproc.aln && build/alien -O2 --lib-dir lib --link-exe /tmp/bench_gpu_recsys_inproc --link-dir ext/ml/build --link-lib alien_ml_rt --file bench/ml/bench_gpu_recsys_inproc.aln\",\n"
+                   "      \"interleaved_plan\": \"for r in 1 2 3 4 5; do ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_TF32=0 LD_LIBRARY_PATH=ext/ml/build:/usr/local/cuda/lib64 /tmp/bench_gpu_recsys_inproc --py ${ALIEN_TORCH_PYTHON:-python3} --reps 5 --iters 50 --rows 20000 --out /tmp/interleaved_recsys_r${r}.json; done\",\n"
+                   "      \"fused_alien\": \"for r in 1 2 3; do ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_TF32=0 LD_LIBRARY_PATH=ext/ml/build:/usr/local/cuda/lib64 /tmp/bench_a100_recsys_inproc --windows 15 --warmup 5 --k-model 10 --k-seq 50 --parity-dir /tmp/recsys_parity --out /tmp/aln_recsys_r${r}.json; done\",\n"
                    "      \"fused_pytorch\": \"for r in 1 2 3; do ${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_recsys_pt.py --windows 15 --warmup 5 --k-model 10 --k-seq 50 --parity-dir /tmp/recsys_parity --out /tmp/pt_recsys_r${r}.json; done\",\n"
                    "      \"merge\": \"build/alien-run --lib-dir lib bench/ml/merge_a100_recsys.aln --alien /tmp/aln_recsys_r1.json --alien /tmp/aln_recsys_r2.json --alien /tmp/aln_recsys_r3.json --pytorch /tmp/pt_recsys_r1.json --pytorch /tmp/pt_recsys_r2.json --pytorch /tmp/pt_recsys_r3.json --interleaved /tmp/interleaved_recsys_r1.json --interleaved /tmp/interleaved_recsys_r2.json --interleaved /tmp/interleaved_recsys_r3.json --interleaved /tmp/interleaved_recsys_r4.json --interleaved /tmp/interleaved_recsys_r5.json --out bench/ml/results_a100_recsys.json\"\n"
                    "    },\n"
