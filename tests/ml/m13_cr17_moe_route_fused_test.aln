@@ -19,7 +19,8 @@
 ;;;   * Live 719 trap guards (undersized buffer + undersized grid + OK controls -> ERR_SESSION_POISONED).
 ;;;   * Live GPU benchmark on T=4096, D=1024, E=8, K=2, F=2048 (bf16 & f32).
 ;;; Gate 3 (ALIEN_CR17_SANITIZE=1):
-;;;   * compute-sanitizer memcheck (0 errors), racecheck (0 hazards), initcheck (0 errors).
+;;;   * compute-sanitizer memcheck (0 errors), racecheck --racecheck-detect-level info (0 hazards),
+;;;     initcheck (0 errors), synccheck (0 errors).
 
 (import ml.runtime :as rt)
 (import ml.math_pure :as mp)
@@ -620,7 +621,39 @@
     (test-route-special-cell! sess "nan-lane1" 4 2 (f32-vec-of (list 1.0 nanv 3.0 2.0)) '(2 3) '(0 0 1 1))
     t))
 
-;; Tests forward parity across odd/aligned/tie/empty/capacity/-Inf/NaN shapes and f32/bf16/f16 x swiglu/relu.
+;; Verifies exact top-k ids, exact per-expert counts, and softmax weights for moe-topk-softmax-route-ptx.
+(def- test-route-counts-cell! ((sess rt/RtSession) (label str) (tt i64) (ee i64) (kk i64) (seed i64))
+  -> bool (!io !fs !net !try)
+  (let* ((tk (fx* tt kk))
+         (h0 (live-handles sess))
+         (logits (gen-f32 (fx* tt ee) seed 1.5))
+         (ref (cpu-route-ref logits tt ee kk 0))
+         (rids (car ref)) (rws (car (cdr ref))) (rcnts (car (cdr (cdr ref))))
+         (k-rt (ok "krt" (load-ptx! sess (mr/moe-topk-softmax-route-name) (mr/moe-topk-softmax-route-ptx) 256)))
+         (rtg (mr/moe-topk-softmax-route-grid tt))
+         (lines (list
+                  (cat "ALLOC i32 " (str tk) " UNINIT")
+                  (cat "ALLOC f32 " (str tk) " UNINIT")
+                  (cat "ALLOC i32 " (str ee))
+                  (cat "KERNEL_LAUNCH " (str k-rt) " " (str (car rtg)) " 1 1 256 1 1 0 7 r:f32:p:0 w:i32:r:0 w:f32:r:1 w:i32:r:2 s:u32:" (str tt) " s:u32:" (str ee) " s:u32:" (str kk))))
+         (pid (ok "rc-plan" (rt/rt-plan-create sess 1 '(0 1 2) lines)))
+         (hlog (upload-dt! sess logits 'f32))
+         (outs (ok "rc-run" (rt/rt-plan-run sess pid (list hlog) nil)))
+         (gids (ok "rc-ids" (rt/rt-download-i32 sess (at outs 0))))
+         (gws (download-f32! sess (at outs 1) 'f32))
+         (gcnts (ok "rc-cnts" (rt/rt-download-i32 sess (at outs 2))))
+         (ew (rel-l2-f64 gws rws 0 tk 0.0 0.0))
+         (_f1 (free-all! sess outs))
+         (_f2 (ok "rc-free" (rt/rt-plan-free sess pid)))
+         (_f3 (free-all! sess (list hlog)))
+         (h1 (live-handles sess)))
+    (check (cat label " exact ids") (i32-eq gids rids 0 tk))
+    (check (cat label " exact counts") (i32-eq gcnts rcnts 0 ee))
+    (check (cat label " weights rel_l2=" (str ew)) (f64<= ew 1e-5))
+    (check (cat label " 0 handle leaks") (fx= h0 h1))
+    t))
+
+;; Tests forward parity across odd/aligned/tie/empty/capacity/-Inf/NaN/route-counts shapes and f32/bf16/f16 x swiglu/relu.
 (def- test-fwd-suite! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((dts (list 'f32 'bf16 'f16))
          (acts (list 'swiglu 'relu)))
@@ -636,7 +669,11 @@
     (test-fwd-grid! sess "cap-drop" (list 'f32 'bf16) (list 'swiglu) 32 64 8 2 64 12 'rand)
     ;; 6. Deterministic -Inf masking, all-(-Inf), and lane-invariant NaN routing!
     (test-fwd-special-routing! sess)
-    (print "[PASS] Gate 2a: FP64 forward parity (odd/aligned/tie-break/empty-expert/cap-drop/-Inf/NaN x f32/bf16/f16 x swiglu/relu)")
+    ;; 7. Permanent route histogram regression cells (E=64/K=8, E=1/K=1, E=33/T=1031)!
+    (test-route-counts-cell! sess "route-e64-k8" 67 64 8 401)
+    (test-route-counts-cell! sess "route-e1-k1" 257 1 1 403)
+    (test-route-counts-cell! sess "route-e33-t1031" 1031 33 2 407)
+    (print "[PASS] Gate 2a: FP64 forward parity (odd/aligned/tie-break/empty-expert/cap-drop/-Inf/NaN/E64K8/E1K1/E33T1031 x f32/bf16/f16 x swiglu/relu)")
     t))
 
 ;; Runs test-fwd-cell! across dts x acts.
@@ -946,26 +983,30 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 3: compute-sanitizer (memcheck + racecheck + initcheck)
+;; Gate 3: compute-sanitizer (memcheck + racecheck info + initcheck + synccheck)
 ;; ---------------------------------------------------------------------------
 
-;; Runs odd, aligned, empty-expert, capacity-drop, and backward kernels under compute-sanitizer.
+;; Runs odd, aligned, empty-expert, capacity-drop, route-counts, and backward kernels under compute-sanitizer.
 (def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (ok "no-tf32" (rt/rt-set-tf32 sess nil))
   (test-fwd-grid! sess "san-odd" (list 'f32 'bf16 'f16) (list 'swiglu 'relu) 17 13 5 2 11 0 'rand)
   (test-fwd-grid! sess "san-aln" (list 'f32 'bf16 'f16) (list 'swiglu) 32 64 8 2 64 12 'rand)
   (test-fwd-grid! sess "san-emp" (list 'f32) (list 'swiglu) 17 13 5 2 11 0 'empty)
+  (test-route-counts-cell! sess "san-e64-k8" 67 64 8 401)
+  (test-route-counts-cell! sess "san-e1-k1" 257 1 1 403)
+  (test-route-counts-cell! sess "san-e33-t1031" 1031 33 2 407)
   (test-bwd-cell! sess "san-bwd-odd" 'f32 17 13 5 2)
   (test-bwd-cell! sess "san-bwd-aln" 'bf16 32 64 8 2)
   t)
 
-;; Runs sanitize-work! under compute-sanitizer --tool <tool> with ALIEN_ML_PLAN_CGRAPH=1.
-(def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
+;; Runs sanitize-work! under compute-sanitizer --tool <tool> with optional extra flags and ALIEN_ML_PLAN_CGRAPH=1.
+(def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str) (extra str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((log (sh/path-join dir (cat tool ".log")))
          (path (sh/path-join dir (cat "cuda-" tool)))
+         (xflags (if (equal extra "") "" (cat " " extra)))
          (_w (check (cat "write " tool " launcher")
                     (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" cs
-                                               "' --tool " tool " --log-file '" log "' '"
+                                               "' --tool " tool xflags " --log-file '" log "' '"
                                                (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
          (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
          (_b (check (cat "compute-sanitizer " tool " backend==cuda") (equal (rt/rtsession-backend sess) "cuda")))
@@ -976,7 +1017,7 @@
            (if (equal tool "racecheck")
              (s/contains txt "RACECHECK SUMMARY: 0 hazards")
              (s/contains txt "ERROR SUMMARY: 0 errors")))
-    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards)"))
+    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool xflags " clean (0 errors/hazards)"))
     t))
 
 ;; Opt-in Gate 3 (ALIEN_CR17_SANITIZE=1).
@@ -989,9 +1030,10 @@
     (cond ((not (equal (sh/getenv-or "ALIEN_CR17_SANITIZE" "") "1"))
            (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR17_SANITIZE=1)"))
           ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found"))
-          (t (sanitize-tool! dir bin cs "memcheck")
-             (sanitize-tool! dir bin cs "racecheck")
-             (sanitize-tool! dir bin cs "initcheck")))
+          (t (sanitize-tool! dir bin cs "memcheck" "")
+             (sanitize-tool! dir bin cs "racecheck" "--racecheck-detect-level info")
+             (sanitize-tool! dir bin cs "initcheck" "")
+             (sanitize-tool! dir bin cs "synccheck" "")))
     t))
 
 ;; ---------------------------------------------------------------------------

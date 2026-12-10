@@ -26,7 +26,9 @@ Workloads (6 OSS RecSys & 16-bit sequence-op families, 33 cells):
 TF32 is disabled so strict-FP32 uses IEEE f32 GEMMs on both sides.
 Usage:
   ${ALIEN_TORCH_PYTHON:-python3} bench/ml/bench_a100_recsys_pt.py \
-    --windows 15 --warmup 5 --k-model 10 --k-seq 50 --parity-dir /tmp/recsys_parity --out /tmp/pt_recsys.json
+    --windows 15 --warmup 5 --k-model 10 --k-seq 50 \
+    [--only dlrm,dcnv2,mmoe,hstu,sparse_moe,seq_ops] \
+    [--parity-dir /tmp/recsys_parity] --out /tmp/pt_recsys.json
 """
 
 import argparse
@@ -150,10 +152,20 @@ def check_parity_multi(parity_dir: str, specs, out_dt: str, compute_dt: str = ""
 
 
 def time_batched_us(fn, warmup: int, windows: int, k: int) -> float:
-    """Measures median us/call over `windows` windows of `k` synchronized replays."""
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
+    """Measures median us/call over `windows` windows of `k` synchronized replays.
+
+    Matches bench_a100_recsys.aln symmetrically: runs a 250 ms single-replay GPU
+    boost-clock ramp followed by `warmup` batched `k`-replay warmups before window 0.
+    """
+    if warmup > 0:
+        t_end = time.perf_counter_ns() + 250_000_000
+        while time.perf_counter_ns() < t_end:
+            fn()
+            torch.cuda.synchronize()
+        for _ in range(warmup):
+            for _ in range(k):
+                fn()
+            torch.cuda.synchronize()
     times = []
     for _ in range(windows):
         torch.cuda.synchronize()
@@ -795,23 +807,54 @@ def detect_driver_version() -> str:
         return "unknown"
 
 
+VALID_FAMILIES = ("dlrm", "dcnv2", "mmoe", "hstu", "sparse_moe", "seq_ops")
+
+
+def parse_only_families(only_arg: str):
+    """Parses comma-separated --only families; fails closed on unknown/empty tokens."""
+    if only_arg == "":
+        return None
+    fams = []
+    for raw in only_arg.split(","):
+        tok = raw.strip()
+        if tok not in VALID_FAMILIES:
+            print(
+                f"bench_a100_recsys_pt: unknown --only family '{tok}' "
+                f"(valid: {', '.join(VALID_FAMILIES)})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if tok not in fams:
+            fams.append(tok)
+    return set(fams)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--windows", type=int, default=15)
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--k-model", type=int, default=10)
     ap.add_argument("--k-seq", type=int, default=50)
+    ap.add_argument("--only", default="")
     ap.add_argument("--parity-dir", default="")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
+    only_fams = parse_only_families(args.only)
+
     all_rows = []
-    all_rows.extend(bench_dlrm(args.windows, args.warmup, args.k_model, args.parity_dir))
-    all_rows.extend(bench_dcnv2(args.windows, args.warmup, args.k_model, args.parity_dir))
-    all_rows.extend(bench_mmoe(args.windows, args.warmup, args.k_model, args.parity_dir))
-    all_rows.extend(bench_hstu_stack(args.windows, args.warmup, args.k_model, args.parity_dir))
-    all_rows.extend(bench_sparse_moe(args.windows, args.warmup, args.k_model, args.parity_dir))
-    all_rows.extend(bench_seq_ops(args.windows, args.warmup, args.k_seq, args.parity_dir))
+    if only_fams is None or "dlrm" in only_fams:
+        all_rows.extend(bench_dlrm(args.windows, args.warmup, args.k_model, args.parity_dir))
+    if only_fams is None or "dcnv2" in only_fams:
+        all_rows.extend(bench_dcnv2(args.windows, args.warmup, args.k_model, args.parity_dir))
+    if only_fams is None or "mmoe" in only_fams:
+        all_rows.extend(bench_mmoe(args.windows, args.warmup, args.k_model, args.parity_dir))
+    if only_fams is None or "hstu" in only_fams:
+        all_rows.extend(bench_hstu_stack(args.windows, args.warmup, args.k_model, args.parity_dir))
+    if only_fams is None or "sparse_moe" in only_fams:
+        all_rows.extend(bench_sparse_moe(args.windows, args.warmup, args.k_model, args.parity_dir))
+    if only_fams is None or "seq_ops" in only_fams:
+        all_rows.extend(bench_seq_ops(args.windows, args.warmup, args.k_seq, args.parity_dir))
 
     props = torch.cuda.get_device_properties(0)
     payload = {
