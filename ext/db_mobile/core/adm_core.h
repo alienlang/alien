@@ -72,6 +72,7 @@ int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap,
 int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *user_ctx);
 int32_t adm_db_close(AdmDbHandle *h);
 int32_t adm_db_destroy(AdmShell *shell, const char *db_name);
+/* Return compiled profile level (0=local, 1=core, 2=search, 3=full), or -1 on invalid shell. */
 int32_t adm_db_profile_level(const AdmShell *shell);
 AdmStoreHandle *adm_db_store_handle(AdmDbHandle *h);
 
