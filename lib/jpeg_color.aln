@@ -10,10 +10,10 @@
 
   (import result :as res)
   (import image_ops :as ops)
-  (import media_exif :as mex)
+  (import media_exif_tiff :as mex)
 
   ;; ---------------------------------------------------------------------------
-  ;; EXIF APP1 TIFF IFD0 orientation parser (delegates to canonical lib/media_exif.aln)
+  ;; EXIF APP1 TIFF IFD0 orientation parser (delegates to canonical lib/media_exif_tiff.aln)
   ;; ---------------------------------------------------------------------------
 
   ;; Parses EXIF APP1 payload s[off..end) and returns orientation 1..8, or 0 if absent or malformed.
