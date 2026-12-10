@@ -503,22 +503,22 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Direct flat-string non-interlaced row decode for 8/16-bit non-palette non-tRNS images (R4 Up + W4B direct u8-vec).
+  ;; Caller guarantees len(raw) == h * (rb + 1), u8-vec-len(dst) == h * rb, rb > 0, and bpp in 1..8.
   (def- decode-direct-str-rows ((raw str) (pos i64) (dst !u8-vec) (y i64) (h i64) (rb i64)
                                 (bpp i64)) -> (res/Result u8-vec str)
     (if (fx>= y h)
       (res/Ok (ops/freeze-u8-local dst))
-      (let* ((row-off (fx* y rb))
-             (prev-off (fx- row-off rb))
-             (has-prev (fx> y 0)))
-        (match (pu/unfilter-check-str-u8 raw pos (u8-vec-len dst) row-off prev-off has-prev rb bpp)
-          ((res/Err e) (res/Err e))
-          ((res/Ok _)
-           (let* ((ft (byte raw pos))
-                  ((d1 !u8-vec)
-                   (if (and (fx= ft 2) has-prev)
-                     (u8-vec-byte-op 0 dst row-off raw (fx+ pos 1) dst prev-off rb)
-                     (pu/unfilter-str-to-u8-unchecked! raw pos dst row-off prev-off has-prev rb bpp))))
-             (decode-direct-str-rows raw (fx+ (fx+ pos 1) rb) d1 (fx+ y 1) h rb bpp)))))))
+      (let ((ft (byte raw pos)))
+        (if (fx> ft 4)
+          (res/Err "png: invalid scanline filter type")
+          (let* ((row-off (fx* y rb))
+                 (prev-off (fx- row-off rb))
+                 (has-prev (fx> y 0))
+                 ((d1 !u8-vec)
+                  (if (and (fx= ft 2) has-prev)
+                    (u8-vec-byte-op 0 dst row-off raw (fx+ pos 1) dst prev-off rb)
+                    (pu/unfilter-str-to-u8-unchecked! raw pos dst row-off prev-off has-prev rb bpp))))
+            (decode-direct-str-rows raw (fx+ (fx+ pos 1) rb) d1 (fx+ y 1) h rb bpp))))))
 
   ;; Returns t iff every byte in raw[x..end) is strictly below plte-n (skipped when plte-n == 256).
   (def- plte8-row-ok? ((raw str) (x i64) (end i64) (pn i64)) -> bool
@@ -592,11 +592,14 @@
             (match (pu/unfilter-str-row raw pos pstr (fx> y 0) w 1)
               ((res/Err e) (res/Err e))
               ((res/Ok row)
-               (match (expand-flat-row sp ec row w obpp)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok erow)
-                  (let (((d1 !u8-vec) (u8-vec-copy-str dst (fx* y out-rb) erow)))
-                    (decode-plte8-str-rows sp ec raw (fx+ si w) row -1 d1 (fx+ y 1) w h obpp out-rb)))))))))))
+               (let ((pn (pngspec-plte-n sp)))
+                 (if (and (fx< pn 256) (not (plte8-row-ok? row 0 w pn)))
+                   (res/Err "png: palette index out of range")
+                   (let (((d1 !u8-vec)
+                          (if (pngspec-has-trns sp)
+                            (expand-plte8-rgba-u8! row (expandctx-ptab ec) 0 w dst (fx* y out-rb))
+                            (expand-plte8-rgb-u8! row (expandctx-ptab ec) 0 w dst (fx* y out-rb)))))
+                     (decode-plte8-str-rows sp ec raw (fx+ si w) row -1 d1 (fx+ y 1) w h obpp out-rb)))))))))))
 
   ;; Flat-string non-interlaced row decode for palette, sub-byte, and tRNS images (zero str-to-chunks copy).
   (def- decode-nonint-str-rows ((sp PngSpec) (ec ExpandCtx) (raw str) (pos i64) (prev str) (dst !u8-vec)
