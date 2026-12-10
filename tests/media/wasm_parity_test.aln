@@ -46,6 +46,18 @@
   (let ((raw (read-file path)))
     (bytes-to-hex-go raw 0 (len raw) (strbuf-new (fxshl (len raw) 1)))))
 
+;; Splits a long lowercase hex string into a multiline (cat "..." ...) Alien expression with <= 512 B literals.
+(def- split-hex-lit ((hx str) (pos i64) (n i64) (acc (list str))) -> str
+  (if (fx>= pos n)
+    (cat "(cat\n" (string-join (reverse acc) "\n") ")")
+    (let ((end (if (fx< (fx+ pos 512) n) (fx+ pos 512) n)))
+      (split-hex-lit hx end n (cons (cat "  \"" (sub hx pos end) "\"") acc)))))
+
+;; Reads a binary fixture and returns an Alien string expression of its lowercase hex.
+(def- read-hex-expr ((path str)) -> str !fs-ro
+  (let ((hx (read-hex-fixture path)))
+    (if (fx<= (len hx) 512) (cat "\"" hx "\"") (split-hex-lit hx 0 (len hx) nil))))
+
 ;; Pure hex decoder prelude helper embedded only when a probe needs hex fixtures.
 (def- probe-hex-dec-fn () -> str
   (cat "(def- pdec-n ((c i64)) -> i64 (if (fx< c 58) (fx- c 48) (fx- c 87)))\n"
@@ -84,7 +96,7 @@
        "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefffffdffffffffff"
        "ffffffffffffffffffffffffff07"))
 
-;; Promoted codec probes (9 probes: png_geom, png_unfilter, png_zlib, png_filter, png, webp_lossless, webp_w7_parity, webp_w7_soak, deflate_w4_parity).
+;; Promoted codec probes (12 probes covering PNG, WebP lossless/lossy/anim, DEFLATE).
 (def- promoted-codec-probes () -> (list (list str)) !fs-ro
   (let ((hx-c11 (read-hex-fixture "tests/data/media/vp8l_cache11_len15.webp"))
         (hx-p6 (read-hex-fixture "tests/data/media/vp8l_photo_m6.webp"))
@@ -227,6 +239,42 @@
                "(r-err (ds-probe-drain (ds/zlib-stream-init (cat zb \"X\") 0 (fx+ zn 1) 128) 3 7 (strbuf-new 128) 500))) "
                "(cat r-ok \"|\" (if (equal r-32k w32) (cat \"32k:\" (psha r-32k)) (cat \"32k-bad:\" r-32k)) \"|\" r-cap \"|\" r-err))")
           "1722d11ce4d147bca9b79261c379ecac985e02bfdade93f4f5177970d06bb9ed"))))
+
+;; Promoted W10 JPEG decode & encode probes (covering jpeg_huff, jpeg_idct, jpeg_color, jpeg_scan, jpeg, jpeg_enc_geom, jpeg_fdct, jpeg_enc).
+(def- promoted-jpeg-probes () -> (list (list str)) !fs-ro
+  (let ((hx-j256 (read-hex-expr "tests/data/image/jpg_scale_256.jpg"))
+        (hx-jprg (read-hex-expr "tests/data/image/jpg_prog_420.jpg")))
+  (list
+    (list "jpeg_decode"
+          (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n" (probe-hex-dec-fn))
+          (cat "(let* ((e0 (match (jd/jpeg-decode \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e))) "
+               "(dec1 (lambda ((hx str)) (match (jd/jpeg-decode (phex-dec hx)) ((res/Err e) (error e)) "
+               "((res/Ok d) (let* ((im (jd/jpegdecoded-image d)) (b (img/image-bytes im))) "
+               "(cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \"x\" (str (img/image-channels im)) \":\" "
+               "(psha (bytes-from-tvec b 0 (u8-vec-len b)))))))))) "
+               "(cat e0 \"|\" (dec1 " hx-j256 ") \"|\" (dec1 " hx-jprg ")))")
+          "819b62958e75952e0e17f139578525eb45b1015da56fcd748e5d2f992ad5124e")
+    (list "jpeg_encode"
+          (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n"
+               "(import jpeg_enc_geom :as eg)\n(import jpeg_fdct :as fd)\n(import jpeg_enc :as je)\n"
+               "(def- je-mk-rgb ((v !u8-vec) (i i64) (n i64)) -> u8-vec\n"
+               "  (if (fx>= i n) v\n"
+               "    (let* ((p (fx/ i 3)) (y (fxshr p 5)) (x (fxand p 31))\n"
+               "           (r (fxand (fx+ 40 (fx* x 6)) 255)) (g (fxand (fx+ 50 (fx* y 7)) 255))\n"
+               "           (b (fxand (fx+ 60 (fx* (fx+ x y) 3)) 255))\n"
+               "           ((v1 !u8-vec) (u8-vec-set v i r)) ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) g)))\n"
+               "      (je-mk-rgb (u8-vec-set v2 (fx+ i 2) b) (fx+ i 3) n))))\n")
+          (cat "(let* ((qs (eg/jpeg-enc-qscale 16 75)) "
+               "(ko (eg/jpeg-enc-huff-kraft-ok 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) "
+               "(z0 (i64-vec-ref (fd/zz-to-nat-vec) 1)) "
+               "(im (match (img/image-make 32 24 3 8 (je-mk-rgb (u8-vec-make 2304 0) 0 2304)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+               "(e0 (match (je/jpeg-encode im 0) ((res/Ok _) \"bad\") ((res/Err e) e))) "
+               "(j1 (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536)) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(j2 (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 t 0 65536)) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(d1 (match (jd/jpeg-decode j1) ((res/Ok d) (let ((b (img/image-bytes (jd/jpegdecoded-image d)))) (psha (bytes-from-tvec b 0 (u8-vec-len b))))) ((res/Err e) (error e)))) "
+               "(d2 (match (jd/jpeg-decode j2) ((res/Ok d) (let ((b (img/image-bytes (jd/jpegdecoded-image d)))) (psha (bytes-from-tvec b 0 (u8-vec-len b))))) ((res/Err e) (error e))))) "
+               "(cat (str qs) \":\" (if ko \"1\" \"0\") \":\" (str z0) \"|\" e0 \"|\" (psha j1) \"|\" d1 \"|\" (psha j2) \"|\" d2))")
+          "dfa13529345fa984b7cb98dc14ce4baa865ea4da5d22d87147756f61aab9d8db"))))
 
 ;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
 (def- promoted-media-probes () -> (list (list str))
@@ -372,9 +420,9 @@
                "(cat (str wb) \":\" (step (step (step \"soak40m\"))))))))")
           "560297030b6a3eba5a72e3e571a3be2a8909e1b759d70cae490e9d9ea534a28a")))
 
-;; All 19 promoted Wasm32 parity probes.
+;; All 26 promoted Wasm32 parity probes (covering 29 promoted modules).
 (def- promoted-probes () -> (list (list str)) !fs-ro
-  (append (promoted-codec-probes) (promoted-media-probes)))
+  (append (promoted-codec-probes) (append (promoted-jpeg-probes) (promoted-media-probes))))
 
 ;; Writes native / wasm32-wasi probe source that prints canonical MEDIA_WASM_PARITY <tag> <64-hex>\n.
 (def- wasi-probe-src ((tag str) (imps str) (expr str)) -> str
@@ -413,6 +461,12 @@
        "  if (rc !== 0) { console.error('web main rc=' + rc); process.exit(1); }\n"
        "  const ptr = inst.exports.transcript_ptr() | 0;\n"
        "  const len = inst.exports.transcript_len() | 0;\n"
+       "  if (typeof inst.exports.alien_exit_code === 'function' && inst.exports.alien_exit_code() !== 0) {\n"
+       "    console.error('web alien_exit_code=' + inst.exports.alien_exit_code()); process.exit(1);\n"
+       "  }\n"
+       "  if (typeof inst.exports.alien_last_error === 'function' && inst.exports.alien_last_error() !== 0) {\n"
+       "    console.error('web alien_last_error=' + inst.exports.alien_last_error()); process.exit(1);\n"
+       "  }\n"
        "  const mem = inst.exports.memory;\n"
        "  if (!mem || mem.buffer.byteLength > MAX_BYTES) { console.error('web mem cap exceeded: ' + (mem ? mem.buffer.byteLength : 0) + ' > ' + MAX_BYTES); process.exit(1); }\n"
        "  if (ptr < 0 || len <= 0 || len > 256 || len > mem.buffer.byteLength - ptr) {\n"
@@ -966,6 +1020,140 @@
            (progn (print "[PASS] Wasm32 ffi-read-cstr OOB check: non-NUL at top-1 => -2, NUL at top-1 => 0") 0)
            tot))))))
 
+;; Pure Alien helper injected into 512-page JPEG decode probes to synthesize minimal valid Baseline/Progressive JPEGs.
+(def- jpeg-synth-prelude () -> str
+  (cat "(def- jb2 ((hi i64) (lo i64)) -> str (cat (bytes-byte hi) (bytes-byte lo)))\n"
+       "(def- j-mk-synth ((w i64) (h i64) (hv1 i64) (prog bool) (scan-n i64)) -> str\n"
+       "  (let* ((dqt (cat (jb2 255 219) (jb2 0 67) (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 1) 0 64)))\n"
+       "         (sof (cat (jb2 255 (if prog 194 192)) (jb2 0 17) (bytes-byte 8)\n"
+       "                   (jb2 (fxand (fxshr h 8) 255) (fxand h 255)) (jb2 (fxand (fxshr w 8) 255) (fxand w 255))\n"
+       "                   (bytes-byte 3) (bytes-byte 1) (bytes-byte hv1) (bytes-byte 0)\n"
+       "                   (bytes-byte 2) (bytes-byte 17) (bytes-byte 0) (bytes-byte 3) (bytes-byte 17) (bytes-byte 0)))\n"
+       "         (z15 (bytes-from-tvec (u8-vec-make 15 0) 0 15))\n"
+       "         (dht-dc (cat (jb2 255 196) (jb2 0 20) (bytes-byte 0) (bytes-byte 1) z15 (bytes-byte 0)))\n"
+       "         (dht-ac (if prog \"\" (cat (jb2 255 196) (jb2 0 20) (bytes-byte 16) (bytes-byte 1) z15 (bytes-byte 0))))\n"
+       "         (sos (cat (jb2 255 218) (jb2 0 12) (bytes-byte 3) (jb2 1 0) (jb2 2 0) (jb2 3 0)\n"
+       "                   (bytes-byte 0) (bytes-byte (if prog 0 63)) (bytes-byte 0)))\n"
+       "         (dat (if (fx> scan-n 0) (bytes-from-tvec (u8-vec-make scan-n 0) 0 scan-n) \"\")))\n"
+       "    (cat (jb2 255 216) dqt sof dht-dc dht-ac sos dat (jb2 255 217))))\n"))
+
+;; Runs one fresh-instance --wasm-max-pages 512 (32 MiB) JPEG probe on native + Node + Bun.
+(def- run-jpeg-512-case ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))
+                         (tag str) (imps str) (expr str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wasi-src (sh/path-join tmp (cat tag "_nat.aln")))
+         (web-src (sh/path-join tmp (cat tag "_web.aln")))
+         (wasm (sh/path-join tmp (cat tag "_web.wasm")))
+         (_ (write-file wasi-src (wasi-probe-src tag imps expr)))
+         (_ (write-file web-src (web-probe-src tag imps expr)))
+         (nat (run-native-probe alien tmp tag wasi-src))
+         (b (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--wasm-max-pages" "512"
+                               "--strict-types" "--caps" "ffi" "--lib-dir" "lib"
+                               "--file" web-src "--out-obj" wasm) "")))
+    (cond
+      ((fx= (len nat) 0) (progn (print (cat "[FAIL] jpeg 512p native ref " tag " failed")) 1))
+      ((not (= (at b 0) 0)) (progn (print (cat "[FAIL] jpeg 512p build " tag ": " (s/trim (cat (at b 2) (at b 1))))) 1))
+      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+       (progn (print (cat "[SKIP] jpeg 512p " tag ": no node/bun runtime found")) 0))
+      (t
+       (let* ((run1 (lambda ((eng (pair str str)) (nm str))
+                      (if (not (equal (car eng) "ok"))
+                        0
+                        (let ((r (sh/exec-cmd (list (cdr eng) js "wasm32-web" wasm nat "512") "")))
+                          (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] jpeg 512p " nm " " tag ": " (s/trim (at r 2)))) 1))))))
+              (f (+ (run1 node-st "node") (run1 bun-st "bun"))))
+         (if (= f 0) (progn (print (cat "[PASS] jpeg 512p " tag ": " nat)) 0) f))))))
+
+;; Runs all 5 tight 512-page (32 MiB) JPEG decode & encode admission checks per Wave 10 Addendum §5.5.
+(def- run-jpeg-w10-512-checks ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dec-imps (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n" (jpeg-synth-prelude)))
+         (e-base (cat "(let* ((raw (j-mk-synth 1024 960 17 nil 11520)) "
+                      "(_ (if (fx> (len raw) 1048576) (error \"in-cap\") 0)) "
+                      "(opts (jd/jpeg-opts (img/image-limits 4096 4096 8388608 3145728) nil))) "
+                      "(match (jd/jpeg-decode-opts raw opts) ((res/Err e) (error e)) "
+                      "((res/Ok d) (let* ((im (jd/jpegdecoded-image d)) (b (img/image-bytes im))) "
+                      "(cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b))))))))"))
+         (e-prog (cat "(let* ((raw (j-mk-synth 720 640 34 t 1350)) "
+                      "(_ (if (fx> (len raw) 1048576) (error \"in-cap\") 0)) "
+                      "(opts (jd/jpeg-opts (img/image-limits 4096 4096 8388608 3145728) nil))) "
+                      "(match (jd/jpeg-decode-opts raw opts) ((res/Err e) (error e)) "
+                      "((res/Ok d) (let* ((im (jd/jpegdecoded-image d)) (b (img/image-bytes im))) "
+                      "(cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b))))))))"))
+         (e-ref (cat "(let* ((o3m (jd/jpeg-opts (img/image-limits 4096 4096 8388608 3145728) nil)) "
+                     "(o32 (jd/jpeg-opts (img/image-limits 4096 4096 8388608 33554432) nil)) "
+                     "(r1 (match (jd/jpeg-decode-opts (j-mk-synth 2048 2040 17 nil 0) o3m) ((res/Ok _) (error \"r1\")) ((res/Err e) e))) "
+                     "(r2 (match (jd/jpeg-decode-opts (j-mk-synth 4096 4096 17 nil 0) o32) ((res/Ok _) (error \"r2\")) ((res/Err e) e))) "
+                     "(r3 (match (jd/jpeg-decode-opts (j-mk-synth 3000 2500 17 t 0) o32) ((res/Ok _) (error \"r3\")) ((res/Err e) e)))) "
+                     "(cat r1 \"|\" r2 \"|\" r3))"))
+         (enc-imps (cat "(import result :as res)\n(import image :as img)\n(import jpeg_enc :as je)\n"
+                        "(def- je-rng ((s i64)) -> i64\n"
+                        "  (let* ((a (fxxor s (fxshr s 12))) (b (fxxor a (fxshl (fxand a 562949953421311) 11))) (c (fxxor b (fxshr b 27))))\n"
+                        "    (fxand (fx+ (fx* c 2685821) 1) 1152921504606846975)))\n"
+                        "(def- je-fill ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec\n"
+                        "  (if (fx>= i n) v (let ((ns (je-rng s))) (je-fill (u8-vec-set v i (fxand ns 255)) (fx+ i 1) n ns))))\n"
+                        "(def- je-grad ((v !u8-vec) (i i64) (n i64)) -> u8-vec\n"
+                        "  (if (fx>= i n) v (je-grad (u8-vec-set v i (fxand (fx+ 64 (fxshr i 5)) 255)) (fx+ i 1) n)))\n"))
+         (e-enc-ok (cat "(let* ((im (match (img/image-make 640 480 3 8 (je-grad (u8-vec-make 921600 0) 0 921600)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+                        "(opts (je/jpeg-enc-opts 75 'y420 nil 0 4194304))) "
+                        "(match (je/jpeg-encode-opts im opts) ((res/Err e) (error e)) "
+                        "((res/Ok jpg) (cat (str (len jpg)) \":\" (psha jpg)))))"))
+         (e-enc-ref (cat "(let* ((im (match (img/image-make 64 64 3 8 (je-fill (u8-vec-make 12288 0) 0 12288 20261210)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+                         "(opts (je/jpeg-enc-opts 95 'y444 nil 0 1024))) "
+                         "(match (je/jpeg-encode-opts im opts) ((res/Ok _) (error \"expected-err\")) "
+                         "((res/Err e) (if (equal e \"jpeg: encoded output exceeds max-output-bytes\") e (error e)))))")))
+    (+ (+ (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_base_1024x960" dec-imps e-base)
+          (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_prog_720x640" dec-imps e-prog))
+       (+ (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_dec_refusals" dec-imps e-ref)
+          (+ (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_enc_640x480" enc-imps e-enc-ok)
+             (run-jpeg-512-case alien tmp js node-st bun-st "jpeg_512_enc_refusal" enc-imps e-enc-ref))))))
+
+;; Runs the standard 4096-page 20-call same-instance JPEG decode+encode soak on Node and Bun (§5.5).
+(def- run-jpeg-w10-soak20 ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp "jpeg_soak20_web.aln"))
+         (wasm (sh/path-join tmp "jpeg_soak20_web.wasm"))
+         (sjs (sh/path-join tmp "run_jpeg_soak20.js"))
+         (_ (write-file src
+              (cat "(import result :as res)\n(import image :as img)\n(import jpeg :as jd)\n(import jpeg_enc :as je)\n"
+                   "(def- fill-s ((v !u8-vec) (i i64) (n i64) (k i64)) -> u8-vec\n"
+                   "  (if (fx>= i n) v (fill-s (u8-vec-set v i (fxand (fx+ (fx* i 3) (fx* k 17)) 255)) (fx+ i 1) n k)))\n"
+                   "(def jpeg-soak-step ((k i64)) -> i64\n"
+                   "  (let* ((im (match (img/image-make 128 96 3 8 (fill-s (u8-vec-make 36864 0) 0 36864 k)) ((res/Ok x) x) ((res/Err _) (error \"im\"))))\n"
+                   "         (opts (je/jpeg-enc-opts 75 'y420 (fx= (fxand k 1) 1) 0 262144)))\n"
+                   "    (match (je/jpeg-encode-opts im opts)\n"
+                   "      ((res/Err _) -1)\n"
+                   "      ((res/Ok jpg)\n"
+                   "       (match (jd/jpeg-decode jpg)\n"
+                   "         ((res/Err _) -2)\n"
+                   "         ((res/Ok d) (let ((o (jd/jpegdecoded-image d))) (if (and (fx= (img/image-width o) 128) (fx= (img/image-height o) 96)) 0 -3))))))))\n"
+                   "(export-c \"jpeg_soak_step\" jpeg-soak-step ((k i64)) -> i64)\n"
+                   "(def main () -> i64 0)\n")))
+         (_ (write-file sjs
+              (cat "const fs = require('fs');\n"
+                   "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+                   "const inst = new WebAssembly.Instance(mod, {});\n"
+                   "const ex = inst.exports, mem = ex.memory;\n"
+                   "for (let k = 0; k < 20; k++) {\n"
+                   "  const rc = ex.jpeg_soak_step(BigInt(k));\n"
+                   "  if (rc !== 0n) { console.error('soak iter ' + k + ' rc=' + rc); process.exit(1); }\n"
+                   "  if (typeof ex.alien_exit_code === 'function' && ex.alien_exit_code() !== 0) { console.error('soak exit_code'); process.exit(1); }\n"
+                   "  if (typeof ex.alien_last_error === 'function' && ex.alien_last_error() !== 0) { console.error('soak last_error'); process.exit(1); }\n"
+                   "  if (mem.buffer.byteLength > 4096 * 65536) { console.error('soak >4096 pages'); process.exit(1); }\n"
+                   "}\n"
+                   "console.log('JPEG_SOAK20_OK pages=' + (mem.buffer.byteLength / 65536));\n")))
+         (b (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--wasm-max-pages" "4096"
+                               "--strict-types" "--caps" "ffi" "--lib-dir" "lib" "--file" src "--out-obj" wasm) "")))
+    (cond
+      ((not (= (at b 0) 0)) (progn (print (cat "[FAIL] jpeg soak20 build: " (s/trim (cat (at b 2) (at b 1))))) 1))
+      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+       (progn (print "[SKIP] jpeg 4096p 20-call soak: no node/bun runtime found") 0))
+      (t
+       (let* ((run1 (lambda ((eng (pair str str)) (nm str))
+                      (if (not (equal (car eng) "ok"))
+                        0
+                        (let ((r (sh/exec-cmd (list (cdr eng) sjs wasm) "")))
+                          (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] jpeg soak20 " nm ": " (s/trim (at r 2)))) 1))))))
+              (f (+ (run1 node-st "node") (run1 bun-st "bun"))))
+         (if (= f 0) (progn (print "[PASS] wasm32 4096-page 20-call same-instance JPEG decode+encode soak") 0) f))))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -987,10 +1175,12 @@
                          0))
              (f-512 (if (= eng-fail 0) (run-deferred-512-check alien tmp js node-st bun-st) 0))
              (f-w4m (if (= eng-fail 0) (run-w4-mem-checks alien tmp js node-st bun-st) 0))
+             (f-j512 (if (= eng-fail 0) (run-jpeg-w10-512-checks alien tmp js node-st bun-st) 0))
+             (f-jsoak (if (= eng-fail 0) (run-jpeg-w10-soak20 alien tmp node-st bun-st) 0))
              (f-h4 (if (= eng-fail 0) (run-h4-demo-check alien tmp node-st bun-st) 0))
              (f-cstr (if (= eng-fail 0) (run-ffi-cstr-oob-check alien tmp node-st bun-st) 0))
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
-             (tot (+ eng-fail (+ f-probes (+ f-512 (+ f-w4m (+ f-h4 (+ f-cstr (nth 0 f-neg-l)))))))))
+             (tot (+ eng-fail (+ f-probes (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (nth 0 f-neg-l)))))))))))
         (if (= tot 0)
-          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=21 cells=4 h4=1 neg=4") 0)
+          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=29 cells=4 h4=1 neg=4") 0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
