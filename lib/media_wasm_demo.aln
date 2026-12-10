@@ -79,7 +79,13 @@
                                    stages
                                    rsz))))))))
 
-  ;; Phase 2 execution after Phase 1 overhead check: reads Y/UV, admits, runs serial pipeline, writes RGBA.
+  ;; Executes bands b..bands-1 of an already-admitted PipePlan into a (vec u8-vec).
+  (def- run-plan-bands ((plan mp/PipePlan) (b i64) (bands i64) (v (vec u8-vec))) -> (vec u8-vec)
+    (if (fx>= b bands)
+      v
+      (run-plan-bands plan (fx+ b 1) bands (vec-set v b (mp/pipeline-exec-band plan b)))))
+
+  ;; Phase 2 execution after Phase 1 overhead check: reads Y/UV, admits once, runs bands, writes RGBA.
   (def- process-phase2 ((st WasmDemoState) (y-ptr int) (y-stride i64) (y-span i64)
                         (uv-ptr int) (uv-stride i64) (uv-span i64)
                         (src-w i64) (src-h i64) (uv-w i64) (uv-h i64)
@@ -102,16 +108,17 @@
                   (bands (if (and (fx>= dst-h 8) (fx>= (fx* src-w src-h) 262144)) 8 1)))
               (match (mp/pipeline-admit src-frame spec bands nil flim plim)
                 ((res/Err e) (fail-with st -3 e))
-                ((res/Ok _)
-                 (match (mp/pipeline-run-bands src-frame spec bands flim plim)
-                   ((res/Err e) (fail-with st -4 e))
-                   ((res/Ok out-frame)
-                    (let ((obuf (mf/frame-buffer out-frame 0)))
-                      (if (not (fx= (u8-vec-len obuf) dst-bytes))
-                        (fail-with st -4 "media_wasm: output byte length mismatch")
-                        (progn
-                          (ffi-write-bytes dst-ptr dst-cap obuf)
-                          (ok-with st dst-bytes)))))))))))))))
+                ((res/Ok plan)
+                 (let ((bouts (run-plan-bands plan 0 bands (vec-make bands (u8-vec-make 0 0)))))
+                   (match (mp/pipeline-assemble-bands plan bouts flim)
+                     ((res/Err e) (fail-with st -4 e))
+                     ((res/Ok out-frame)
+                      (let ((obuf (mf/frame-buffer out-frame 0)))
+                        (if (not (fx= (u8-vec-len obuf) dst-bytes))
+                          (fail-with st -4 "media_wasm: output byte length mismatch")
+                          (progn
+                            (ffi-write-bytes dst-ptr dst-cap obuf)
+                            (ok-with st dst-bytes))))))))))))))))
 
   ;; Eagerly initializes cached lut-g5-reference-33 and clears last-error; returns 0.
   (def media-wasm-init () -> i64 (!ffi)
@@ -156,11 +163,13 @@
                      (if (fx>= b-overhead max-b)
                        (fail-with st -3 "media_wasm: Phase 1 composed overhead exceeds 64 MiB")
                        (progn
-                         ;; Record OOB diagnostic before Wasm32 ffi-ptr-add live memory.size checks.
+                         ;; Record OOB diagnostic before Wasm32 ffi-ptr-add live memory.size checks
+                         ;; (caught by export-c :on-error -2); clear immediately once all 3 spans pass.
                          (fail-with st -2 "media_wasm: linear-memory span OOB")
                          (ffi-ptr-add y-ptr y-span)
                          (ffi-ptr-add uv-ptr uv-span)
                          (ffi-ptr-add dst-ptr dst-bytes)
+                         (ok-with st 0)
                          (process-phase2 st y-ptr y-stride y-span uv-ptr uv-stride uv-span
                                          src-w src-h uv-w uv-h preset-id frame-seed
                                          dst-ptr dst-cap dst-w dst-h dst-bytes b-overhead))))))))))))))
