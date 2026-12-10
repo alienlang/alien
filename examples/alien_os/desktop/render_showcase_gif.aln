@@ -1,0 +1,250 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; examples/alien_os/desktop/render_showcase_gif.aln -- Pure-Alien GIF89a showcase builder.
+;;;
+;;; Decodes live Headless Chromium PNG frames listed in <frames-dir>/manifest.txt,
+;;; downscales cleanly (default 2x: 1280x800 -> 640x400 via area averaging), encodes a
+;;; compact infinite-loop GIF89a with per-frame delays via lib/gif_encode, and provides
+;;; a self-contained --check gate verifying magic, dimensions, frame count, and size cap.
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import image :as img)
+(import image_codec :as codec)
+(import png :as png)
+(import gif_encode :as gif)
+
+;; Default output path for the committed AlienOS Desktop showcase GIF.
+(def- default-gif-path () -> str
+  "docs/assets/alien-os-desktop-showcase.gif")
+
+;; Read little-endian unsigned 16-bit integer at byte offset off of s.
+(def- u16le ((b str) (off i64)) -> i64
+  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+;; Abort with a clear diagnostic message when cond is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "render_showcase_gif: " msg))))
+
+;; Skip a chain of GIF sub-blocks starting at pos, returning the byte index after the 0x00 terminator.
+(def- skip-sub-blocks ((b str) (pos i64) (n i64)) -> i64
+  (if (fx>= pos n)
+    -1
+    (let ((sz (byte b pos)))
+      (cond
+        ((fx= sz 0) (fx+ pos 1))
+        ((fx> (fx+ (fx+ pos 1) sz) n) -1)
+        (t (skip-sub-blocks b (fx+ (fx+ pos 1) sz) n))))))
+
+;; Walk GIF89a block stream from pos and return total image descriptor frame count (-1 on corrupt stream).
+(def- count-gif-frames ((b str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    -1
+    (let ((tag (byte b pos)))
+      (cond
+        ((fx= tag 59) acc)
+        ((fx= tag 33)
+         (if (fx>= (fx+ pos 2) n) -1
+           (let ((nxt (skip-sub-blocks b (fx+ pos 2) n)))
+             (if (fx< nxt 0) -1 (count-gif-frames b nxt n acc)))))
+        ((fx= tag 44)
+         (if (fx> (fx+ pos 10) n) -1
+           (let* ((pf (byte b (fx+ pos 9)))
+                  (lct (if (fx= (fxand pf 128) 128) (fx* 3 (fxshl 1 (fx+ (fxand pf 7) 1))) 0))
+                  (lzw-start (fx+ (fx+ pos 10) lct)))
+             (if (fx>= (fx+ lzw-start 1) n) -1
+               (let ((nxt (skip-sub-blocks b (fx+ lzw-start 1) n)))
+                 (if (fx< nxt 0) -1 (count-gif-frames b nxt n (fx+ acc 1))))))))
+        (t -1)))))
+
+;; Validate GIF89a magic, trailer, dimensions (>= 600x300), frame count (>= 20), and size (<= 1.5 MB).
+(def- check-gif-file ((path str)) -> i64 (!io !fs-ro)
+  (let* ((raw (read-file path))
+         (n (len raw)))
+    (need (fx>= n 32) (cat "file too small: " path))
+    (need (equal (sub raw 0 6) "GIF89a") "missing GIF89a header")
+    (need (fx= (byte raw (fx- n 1)) 59) "missing 0x3B GIF trailer")
+    (let* ((w (u16le raw 6))
+           (h (u16le raw 8))
+           (pf (byte raw 10))
+           (gct (if (fx= (fxand pf 128) 128) (fx* 3 (fxshl 1 (fx+ (fxand pf 7) 1))) 0))
+           (frames (count-gif-frames raw (fx+ 13 gct) n 0)))
+      (need (and (fx>= w 600) (fx>= h 300)) (cat "unexpected dimensions: " (str w) "x" (str h)))
+      (need (fx>= frames 20) (cat "too few frames: " (str frames)))
+      (need (fx<= n 1500000) (cat "GIF exceeds 1,500,000 B ceiling: " (str n)))
+      (print (cat "[PASS] render_showcase_gif --check: " path " (" (str w) "x" (str h) ", "
+                  (str frames) " frames, " (str n) " B)"))
+      0)))
+
+;; Maximum allowed manifest.txt byte size (64 KiB).
+(def- max-manifest-bytes () -> i64 65536)
+
+;; Maximum allowed frame count in a showcase manifest.
+(def- max-frame-count () -> i64 256)
+
+;; Maximum allowed per-PNG file size in bytes (8 MiB).
+(def- max-png-bytes () -> i64 8388608)
+
+;; True when byte b is in [A-Za-z0-9._-].
+(def- fname-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 46)
+      (fx= b 95)
+      (fx= b 45)))
+
+;; Verify every byte in s[i..n) is an allowed filename character.
+(def- fname-bytes-ok-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fname-byte-p (byte s i))) nil)
+    (t (fname-bytes-ok-p s (fx+ i 1) n))))
+
+;; Validate manifest filename as a plain basename matching ^[A-Za-z0-9_-][A-Za-z0-9._-]*\.png$ (<= 128 chars, no "..").
+(def- valid-png-basename-p ((name str)) -> bool
+  (let ((n (len name)))
+    (and (fx>= n 5)
+         (fx<= n 128)
+         (not (fx= (byte name 0) 46))
+         (fname-bytes-ok-p name 0 n)
+         (fx< (string-find name ".." 0) 0)
+         (string-eq-at name (fx- n 4) ".png"))))
+
+;; True when s[i..n) consists solely of ASCII decimal digits 0-9.
+(def- ascii-digits-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (ascii-digits-loop s (fx+ i 1) n))
+    (t nil)))
+
+;; Safely parse a bounded positive ASCII integer in [lo, hi], aborting on non-digits or overflow.
+(def- parse-bounded-int ((raw str) (max-digits i64) (lo i64) (hi i64) (label str)) -> i64
+  (let ((n (len raw)))
+    (need (and (fx>= n 1) (fx<= n max-digits) (ascii-digits-loop raw 0 n))
+          (cat "invalid " label ": " raw))
+    (let ((v (int raw)))
+      (need (and (fx>= v lo) (fx<= v hi))
+            (cat label " out of range [" (str lo) ".." (str hi) "]: " raw))
+      v)))
+
+;; Parse non-empty manifest lines of the form "<filename> <delay_cs>" into validated (pair name delay) list.
+(def- parse-manifest-lines ((lines (list str)) (cnt i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (parse-manifest-lines (cdr lines) cnt acc)
+        (let ((parts (s/split-ws ln)))
+          (need (fx= (length parts) 2) (cat "malformed manifest line: " ln))
+          (need (fx< cnt (max-frame-count)) "manifest exceeds 256 frame limit")
+          (let* ((name (s/trim (car parts)))
+                 (dly-s (s/trim (car (cdr parts))))
+                 (_vn (need (valid-png-basename-p name) (cat "invalid manifest filename: " name)))
+                 (dly (parse-bounded-int dly-s 5 1 65535 "frame delay")))
+            (parse-manifest-lines (cdr lines) (fx+ cnt 1) (cons (cons name dly) acc))))))))
+
+;; Resolve and validate a regular non-symlink file strictly inside dir-real with byte size <= max-bytes.
+(def- resolve-confined-file ((dir-real str) (fname str) (max-bytes i64)) -> str (!fs-ro !exec)
+  (let* ((fpath (sh/path-join dir-real fname))
+         (_ns (need (not (sh/symlink-p fpath)) (cat "refusing symlink: " fpath)))
+         (_rf (need (sh/file-p fpath) (cat "not a regular file: " fpath)))
+         (f-real (sh/realpath-existing fpath))
+         (_ok (need (stringp f-real) (cat "cannot resolve file: " fpath)))
+         (pfx (if (equal dir-real "/") "/" (cat dir-real "/")))
+         (_in (need (and (fx> (len f-real) (len pfx)) (string-eq-at f-real 0 pfx))
+                    (cat "path escapes frames-dir: " fname)))
+         (fsz (sh/file-size f-real))
+         (_sz (need (and (not (null fsz)) (fx> fsz 0) (fx<= fsz max-bytes))
+                    (cat "file size out of bounds (1.." (str max-bytes) " B): " fname))))
+    f-real))
+
+;; Decode and optionally downscale one confined PNG frame to RGB8 for compact crisp UI GIF encoding.
+(def- load-one-frame ((dir-real str) (fname str) (scale i64)) -> img/Image (!fs-ro !exec)
+  (let* ((fpath (resolve-confined-file dir-real fname (max-png-bytes)))
+         (raw (read-file fpath))
+         (_sz (need (fx<= (len raw) (max-png-bytes)) (cat "PNG exceeds 8 MiB cap: " fname)))
+         (dr (png/png-decode-image raw)))
+    (match dr
+      ((res/Err e) (error (cat "PNG decode failed for " fpath ": " e)))
+      ((res/Ok im0)
+       (match (img/image-to-rgb im0)
+         ((res/Err e) (error (cat "RGB conversion failed for " fpath ": " e)))
+         ((res/Ok rgb)
+          (let ((w0 (img/image-width rgb)) (h0 (img/image-height rgb)))
+            (if (fx<= scale 1)
+              rgb
+              (let ((nw (fx/ w0 scale)) (nh (fx/ h0 scale)))
+                (need (and (fx> nw 0) (fx> nh 0)) "invalid downscale factor")
+                (match (img/image-resize-area rgb nw nh)
+                  ((res/Err e) (error (cat "resize failed for " fpath ": " e)))
+                  ((res/Ok im1) im1)))))))))))
+
+;; Decode all manifest frames into parallel (images, delays) lists, enforcing uniform (w, h) across all frames.
+(def- load-all-frames ((dir-real str) (entries (list (pair str i64))) (scale i64)
+                       (exp-w i64) (exp-h i64) (imgs (list img/Image)) (dlys (list i64)))
+    -> (pair (list img/Image) (list i64)) (!fs-ro !exec)
+  (if (null entries)
+    (cons (reverse imgs) (reverse dlys))
+    (let* ((e (car entries))
+           (im (load-one-frame dir-real (car e) scale))
+           (iw (img/image-width im))
+           (ih (img/image-height im)))
+      (if (fx> exp-w 0)
+        (need (and (fx= iw exp-w) (fx= ih exp-h))
+              (cat "non-uniform frame dimensions for " (car e) ": " (str iw) "x" (str ih)
+                   " != " (str exp-w) "x" (str exp-h)))
+        t)
+      (load-all-frames dir-real (cdr entries) scale
+                       (if (fx> exp-w 0) exp-w iw) (if (fx> exp-h 0) exp-h ih)
+                       (cons im imgs) (cons (cdr e) dlys)))))
+
+;; Encode manifest PNG frames into an infinite-loop GIF89a at out-path and verify the written file.
+(def- build-gif ((frames-dir str) (out-path str) (scale i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir-real (sh/realpath-existing frames-dir))
+         (_dr (need (and (stringp dir-real) (sh/dir-p dir-real)) (cat "invalid frames-dir: " frames-dir)))
+         (mpath (resolve-confined-file dir-real "manifest.txt" (max-manifest-bytes)))
+         (mraw (read-file mpath))
+         (_ms (need (fx<= (len mraw) (max-manifest-bytes)) "manifest.txt exceeds 64 KiB cap"))
+         (entries (parse-manifest-lines (s/split-lines mraw) 0 nil))
+         (_ne (need (and (fx>= (length entries) 1) (fx<= (length entries) (max-frame-count)))
+                    "manifest.txt must have 1..256 frames"))
+         (loaded (load-all-frames dir-real entries scale 0 0 nil nil))
+         (imgs (car loaded))
+         (dlys (cdr loaded))
+         (lim (codec/codec-limits 1280 800 1024000 4194304 16777216 256 65536))
+         (enc (gif/encode imgs dlys 0 nil lim)))
+    (match enc
+      ((res/Err e) (error (cat "GIF encode failed: " e)))
+      ((res/Ok bytes)
+       (write-file out-path bytes)
+       (print (cat "[OK] Wrote " out-path " (" (str (img/image-width (car imgs))) "x"
+                   (str (img/image-height (car imgs))) ", " (str (length imgs))
+                   " frames, " (str (len bytes)) " B)"))
+       (check-gif-file out-path)))))
+
+;; Parse CLI arguments into a config map (mode, frames-dir, out, gif, scale).
+(def- parse-args ((args (list str)) (cfg (map str any))) -> (map str any)
+  (if (null args)
+    cfg
+    (let ((a (car args)) (tl (cdr args)))
+      (cond
+        ((equal a "--check") (parse-args tl (put cfg "mode" "check")))
+        ((and (equal a "--frames-dir") (not (null tl))) (parse-args (cdr tl) (put cfg "frames_dir" (car tl))))
+        ((and (equal a "--out") (not (null tl))) (parse-args (cdr tl) (put cfg "out" (car tl))))
+        ((and (equal a "--gif") (not (null tl))) (parse-args (cdr tl) (put cfg "gif" (car tl))))
+        ((and (equal a "--scale") (not (null tl)))
+         (parse-args (cdr tl) (put cfg "scale" (parse-bounded-int (s/trim (car tl)) 2 1 16 "scale"))))
+        (t (error (cat "render_showcase_gif: unknown argument " a)))))))
+
+;; CLI entry point: supports --frames-dir/--out/[--scale] and --check [--gif <path>].
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cfg (parse-args (cdr (sys-argv))
+                          (map "mode" "build" "frames_dir" "" "out" (default-gif-path)
+                               "gif" (default-gif-path) "scale" 2)))
+         (mode (get cfg "mode")))
+    (if (equal mode "check")
+      (check-gif-file (get cfg "gif"))
+      (let ((fdir (get cfg "frames_dir")))
+        (need (fx> (len fdir) 0) "missing --frames-dir <dir>")
+        (build-gif fdir (get cfg "out") (get cfg "scale"))))))

@@ -1,0 +1,984 @@
+;;; lib/ml/cuda_recsys_hstu.aln -- Pure-Alien BF16/F16 TensorCore Fused HSTU Sequential Attention PTX.
+;;;
+;;; Implements Zhai et al. (ICML 2024) Hierarchical Sequential Transduction Unit (HSTU) pointwise
+;;; SiLU attention: O = (SiLU(Q K^T * scale + rab) * alpha) V with zero O(L^2) HBM materialization
+;;; in both forward and backward passes. 100% pure (--caps none, zero !dyn, zero bra-dot-uni).
+;;;
+;;; 18-kernel catalog ({bf16, f16} x D in {32, 64, 128} x {fwd, bwd_dq, bwd_dkv}):
+;;;   * hstu_tc_fwd_{bf16,f16}_d{32,64,128}:     single-pass TensorCore mma.sync.m16n8k16 + cp.async
+;;;     with causal early-exit, jagged per-request seq_lens[B], and optional relative bias rab.
+;;;   * hstu_tc_bwd_dq_{bf16,f16}_d{32,64,128}:  zero-atomic TensorCore dQ (recomputes S, SiLU'(S) on-chip).
+;;;   * hstu_tc_bwd_dkv_{bf16,f16}_d{32,64,128}: zero-atomic TensorCore (dK, dV) with exact A/B/A determinism.
+;;;
+;;; ABI contract:
+;;;   * Layout: BHLD [B, H, L, D] contiguous; D in {32, 64, 128}; L in 1..65535.
+;;;   * seq_lens [B] i32 (used when has_seqlens=1; clamped to [0, L]; when 0, ptr must still be >= 1 elem).
+;;;   * rab [H_rab, L, L] f32: rab_mode=0 (none), 1 (shared [1, L, L]), 2 (per-head [H, L, L]).
+;;;   * Launch guards trap fail-closed (CUDA 719) before any global/SMEM access on invalid dims,
+;;;     non-finite scale/alpha, undersized p_*_len element counts (64-bit checked), or misaligned ptrs.
+
+(module ml.cuda_recsys_hstu
+  (import ml.cuda_moe_route_fused :as mr)
+  (import ml.bin_codec :as bc)
+  (export HstuCfg make-hstucfg hstucfg-p
+          hstucfg-dt hstucfg-b hstucfg-h hstucfg-l hstucfg-d
+          hstucfg-causal hstucfg-has-seqlens hstucfg-rab-mode hstucfg-scale hstucfg-alpha
+          HstuKSpec make-hstukspec hstukspec-p hstukspec-name hstukspec-ptx hstukspec-threads
+          HstuPlan make-hstuplan hstuplan-p
+          hstuplan-lines hstuplan-out-regs hstuplan-out-names hstuplan-regs
+          HstuHandle make-hstuhandle hstuhandle-p hstuhandle-pid hstuhandle-plan hstuhandle-kids
+          hstu-dt-ok-p hstu-dim-ok-p hstu-arch-ok-p hstu-rab-mode-ok-p hstu-cfg-ok-p
+          hstu-threads hstu-grid
+          hstu-fwd-name hstu-bwd-dq-name hstu-bwd-dkv-name
+          hstu-fwd-ptx-for hstu-fwd-ptx
+          hstu-bwd-dq-ptx-for hstu-bwd-dq-ptx
+          hstu-bwd-dkv-ptx-for hstu-bwd-dkv-ptx
+          hstu-all-kernels-for
+          hstu-fwd-input-keys hstu-train-input-keys
+          hstu-fwd-kernels-for hstu-train-kernels-for
+          hstu-fwd-plan-build hstu-train-plan-build
+          hstu-fwd-plan-compile-for! hstu-fwd-plan-compile!
+          hstu-train-plan-compile-for! hstu-train-plan-compile!
+          hstu-plan-run! hstu-plan-free!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configs, Validation, Geometry, and Naming
+  ;; ---------------------------------------------------------------------------
+
+  ;; HSTU config: dt ('bf16/'f16), shape [b, h, l, d], causal flag, jagged seq_lens flag,
+  ;; rab-mode ('none/'shared/'per-head), qk scale, and pointwise SiLU output multiplier alpha.
+  (struct HstuCfg
+    (dt sym) (b i64) (h i64) (l i64) (d i64)
+    (causal bool) (has-seqlens bool) (rab-mode sym) (scale f64) (alpha f64))
+
+  ;; One PTX kernel spec: entry symbol, PTX source, and threads per CTA.
+  (struct HstuKSpec (name str) (ptx str) (threads i64))
+
+  ;; Compiled PLAN_CREATE plan payload.
+  (struct HstuPlan (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+
+  ;; Live compiled CUDA-Graph handle.
+  (struct HstuHandle (pid i64) (plan HstuPlan) (kids (map str i64)))
+
+  ;; Ceiling division of positive a by positive b.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; True when dt is a supported TensorCore 16-bit floating dtype ('bf16 or 'f16).
+  (def hstu-dt-ok-p ((dt sym)) -> bool
+    (or (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True when d is a supported head dimension (32, 64, or 128).
+  (def hstu-dim-ok-p ((d i64)) -> bool
+    (or (fx= d 32) (fx= d 64) (fx= d 128)))
+
+  ;; True when arch is a supported PTX target ("sm_80" or "sm_90").
+  (def hstu-arch-ok-p ((arch str)) -> bool
+    (or (equal arch "sm_80") (equal arch "sm_90")))
+
+  ;; True when rm is a supported relative attention bias mode ('none, 'shared, or 'per-head).
+  (def hstu-rab-mode-ok-p ((rm sym)) -> bool
+    (or (eq rm 'none) (eq rm 'shared) (eq rm 'per-head)))
+
+  ;; Encodes rab-mode symbol as u32 flag (0=none, 1=shared, 2=per-head).
+  (def- rab-mode-code ((rm sym)) -> i64
+    (cond ((eq rm 'shared) 1) ((eq rm 'per-head) 2) (t 0)))
+
+  ;; True when x rounds to a finite positive float32 value (> 0 and < +Inf).
+  (def- f32-pos-finite-p ((x f64)) -> bool
+    (and (f64> x 7.006492321624085e-46) (f64< x 3.4028235677973366e38)))
+
+  ;; True when cfg satisfies all shape, mode, f32-finite scalar, and 32-bit element ceilings.
+  (def hstu-cfg-ok-p ((c HstuCfg)) -> bool
+    (let ((b (hstucfg-b c)) (h (hstucfg-h c)) (l (hstucfg-l c)) (d (hstucfg-d c))
+          (rm (hstucfg-rab-mode c)) (sc (hstucfg-scale c)) (al (hstucfg-alpha c)))
+      (and (hstu-dt-ok-p (hstucfg-dt c))
+           (hstu-dim-ok-p d)
+           (hstu-rab-mode-ok-p rm)
+           (fx> b 0) (fx<= b 65535)
+           (fx> h 0) (fx<= h 65535)
+           (fx> l 0) (fx<= l 65535)
+           (fx<= (fx* (fx* b h) (fx* l d)) 2147483647)
+           (or (not (eq rm 'per-head)) (fx<= (fx* h (fx* l l)) 4294967295))
+           (f32-pos-finite-p sc)
+           (f32-pos-finite-p al))))
+
+  ;; Validates arch, dtype, and head dim, failing closed with an error.
+  (def- check-kargs! ((who str) (arch str) (dt sym) (d i64)) -> bool
+    (cond
+      ((not (hstu-arch-ok-p arch)) (error (cat who ": unsupported arch " arch)))
+      ((not (hstu-dt-ok-p dt)) (error (cat who ": unsupported dtype " (str dt))))
+      ((not (hstu-dim-ok-p d)) (error (cat who ": unsupported head dim " (str d))))
+      (t t)))
+
+  ;; Validates HstuCfg, failing closed with an error.
+  (def- check-cfg! ((who str) (c HstuCfg)) -> bool
+    (if (hstu-cfg-ok-p c) t (error (cat who ": invalid HstuCfg"))))
+
+  ;; Block thread count for all HSTU TensorCore kernels (2 warps = 64 threads).
+  (def hstu-threads () -> i64 64)
+
+  ;; Launch grid (B, H, ceil(L/32)) for HSTU forward and backward kernels.
+  (def hstu-grid ((b i64) (h i64) (l i64)) -> (list i64)
+    (list b h (ceil-div l 32)))
+
+  ;; Canonical PTX entry symbol names.
+  (def hstu-fwd-name ((dt sym) (d i64)) -> str
+    (let ((_ (check-kargs! "hstu-fwd-name" "sm_80" dt d)))
+      (cat "alien_hstu_tc_fwd_" (str dt) "_d" (str d))))
+
+  (def hstu-bwd-dq-name ((dt sym) (d i64)) -> str
+    (let ((_ (check-kargs! "hstu-bwd-dq-name" "sm_80" dt d)))
+      (cat "alien_hstu_tc_bwd_dq_" (str dt) "_d" (str d))))
+
+  (def hstu-bwd-dkv-name ((dt sym) (d i64)) -> str
+    (let ((_ (check-kargs! "hstu-bwd-dkv-name" "sm_80" dt d)))
+      (cat "alien_hstu_tc_bwd_dkv_" (str dt) "_d" (str d))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PTX Emission Primitives
+  ;; ---------------------------------------------------------------------------
+
+  (def- ins ((s str)) -> str (cat "  " s ";"))
+
+  (def- map-ins ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (ins (car xs)) (map-ins (cdr xs)))))
+
+  (def- lfor-rec ((i i64) (n i64) (f (fn (i64) (list str)))) -> (list str)
+    (if (fx>= i n) nil (append (funcall f i) (lfor-rec (fx+ i 1) n f))))
+
+  (def- lfor ((n i64) (f (fn (i64) (list str)))) -> (list str)
+    (lfor-rec 0 n f))
+
+  (def- rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
+
+  (def- rg4 ((pfx str) (b i64)) -> str
+    (cat "{" (rg pfx b) ", " (rg pfx (fx+ b 1)) ", " (rg pfx (fx+ b 2)) ", " (rg pfx (fx+ b 3)) "}"))
+
+  (def- ptx-mod ((arch str) (entry (list str))) -> str
+    (let ((ver (if (equal arch "sm_90") ".version 8.0" ".version 7.1"))
+          (tgt (if (equal arch "sm_90") ".target sm_90" ".target sm_80")))
+      (cat (string-join (append (list ver tgt ".address_size 64" "") entry) "\n") "\n")))
+
+  (def- decl-params ((ps (list any))) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (cons (cond ((eq k 'u32) (cat ".param .u32 p_" n))
+                    ((eq k 'f32) (cat ".param .f32 p_" n))
+                    (t (cat ".param .u64 p_" n ", .param .u64 p_" n "_len")))
+              (decl-params (cdr ps))))))
+
+  (def- load-params ((ps (list any)) (rd i64) (ru i64) (rf i64)) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (cond
+          ((eq k 'u32) (cons (ins (cat "ld.param.u32 " (rg "r" ru) ", [p_" n "]"))
+                             (load-params (cdr ps) rd (fx+ ru 1) rf)))
+          ((eq k 'f32) (cons (ins (cat "ld.param.f32 " (rg "f" rf) ", [p_" n "]"))
+                             (load-params (cdr ps) rd ru (fx+ rf 1))))
+          (t (let ((reg (rg "rd" rd)) (lreg (rg "rd" (fx+ rd 10))))
+               (append (list (ins (cat "ld.param.u64 " reg ", [p_" n "]"))
+                             (ins (cat "cvta.to.global.u64 " reg ", " reg))
+                             (ins (cat "ld.param.u64 " lreg ", [p_" n "_len]")))
+                       (load-params (cdr ps) (fx+ rd 1) ru rf))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fail-Closed 719 Guards & Coordinate Setup
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks 64-bit product of fs fits in u32 (<= 2^32-1) and every slice len >= product.
+  (def- chk-prod-u32 ((fs (list str)) (len-regs (list str))) -> (list str)
+    (let* ((head-l (let ((f0 (car fs)))
+                     (if (equal (sub f0 0 1) "%")
+                       (list (ins (cat "cvt.u64.u32 %rd36, " f0)))
+                       (list (ins (cat "mov.u64 %rd36, " f0))))))
+           (mul-l (lfor (fx- (length fs) 1)
+                        (lambda ((i i64)) -> (list str)
+                          (let ((fi (at fs (fx+ i 1))))
+                            (append (if (equal (sub fi 0 1) "%")
+                                      (list (ins (cat "cvt.u64.u32 %rd37, " fi))
+                                            (ins "mul.lo.u64 %rd36, %rd36, %rd37"))
+                                      (list (ins (cat "mul.lo.u64 %rd36, %rd36, " fi))))
+                                    (list (ins "setp.gt.u64 %p29, %rd36, 4294967295")
+                                          (ins "or.pred %p28, %p28, %p29")))))))
+           (cmp-l (lfor (length len-regs)
+                        (lambda ((i i64)) -> (list str)
+                          (list (ins (cat "setp.lt.u64 %p29, " (at len-regs i) ", %rd36"))
+                                (ins "or.pred %p28, %p28, %p29"))))))
+      (append head-l mul-l cmp-l)))
+
+  (def- chk-align ((ptrs (list (pair str i64)))) -> (list str)
+    (if (null ptrs) nil
+      (let ((p (car (car ptrs))) (m (cdr (car ptrs))))
+        (append (list (ins (cat "and.b64 %rd38, " p ", " (str m)))
+                      (ins "setp.ne.u64 %p29, %rd38, 0")
+                      (ins "or.pred %p28, %p28, %p29"))
+                (chk-align (cdr ptrs))))))
+
+  ;; Shared launch guards.
+  ;; Expects u32 params: %r10=B, %r11=H, %r12=L, %r13=causal(0..1), %r14=has_seqlens(0..1),
+  ;; %r15=rab_mode(0..2); f32 %f0=scale (>0, finite), %f1=alpha (>0, finite).
+  (def- hstu-guards ((d i64) (bhld-lens (list str)) (sl-ptr str) (sl-len str)
+                     (rab-ptr str) (rab-len str) (aligns (list (pair str i64)))) -> (list str)
+    (append
+      (map-ins (list
+        "mov.u32 %r50, %ntid.x" "setp.ne.u32 %p28, %r50, 64"
+        "mov.u32 %r50, %ntid.y" "setp.ne.u32 %p29, %r50, 1" "or.pred %p28, %p28, %p29"
+        "mov.u32 %r50, %ntid.z" "setp.ne.u32 %p29, %r50, 1" "or.pred %p28, %p28, %p29"
+        "setp.eq.u32 %p29, %r10, 0" "or.pred %p28, %p28, %p29"
+        "setp.eq.u32 %p29, %r11, 0" "or.pred %p28, %p28, %p29"
+        "setp.gt.u32 %p29, %r11, 65535" "or.pred %p28, %p28, %p29"
+        "setp.eq.u32 %p29, %r12, 0" "or.pred %p28, %p28, %p29"
+        "setp.gt.u32 %p29, %r12, 65535" "or.pred %p28, %p28, %p29"
+        "setp.gt.u32 %p29, %r13, 1" "or.pred %p28, %p28, %p29"
+        "setp.gt.u32 %p29, %r14, 1" "or.pred %p28, %p28, %p29"
+        "setp.gt.u32 %p29, %r15, 2" "or.pred %p28, %p28, %p29"
+        "mov.u32 %r50, %nctaid.x" "setp.ne.u32 %p29, %r50, %r10" "or.pred %p28, %p28, %p29"
+        "mov.u32 %r50, %nctaid.y" "setp.ne.u32 %p29, %r50, %r11" "or.pred %p28, %p28, %p29"
+        "add.u32 %r51, %r12, 31" "shr.u32 %r51, %r51, 5"
+        "mov.u32 %r50, %nctaid.z" "setp.ne.u32 %p29, %r50, %r51" "or.pred %p28, %p28, %p29"
+        "setp.leu.f32 %p29, %f0, 0f00000000" "or.pred %p28, %p28, %p29"
+        "setp.geu.f32 %p29, %f0, 0f7F800000" "or.pred %p28, %p28, %p29"
+        "setp.leu.f32 %p29, %f1, 0f00000000" "or.pred %p28, %p28, %p29"
+        "setp.geu.f32 %p29, %f1, 0f7F800000" "or.pred %p28, %p28, %p29"))
+      (chk-prod-u32 (list "%r10" "%r11" "%r12" (str d)) bhld-lens)
+      ;; seq_lens length & 4B alignment check when has_seqlens == 1
+      (map-ins (list
+        "setp.ne.u32 %p27, %r14, 0"
+        "cvt.u64.u32 %rd36, %r10"
+        (cat "setp.lt.u64 %p29, " sl-len ", %rd36")
+        "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"
+        (cat "and.b64 %rd38, " sl-ptr ", 3")
+        "setp.ne.u64 %p29, %rd38, 0" "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"
+        ;; rab length & 4B alignment check when rab_mode != 0 (1 -> L*L; 2 -> H*L*L)
+        "setp.ne.u32 %p27, %r15, 0"
+        "setp.eq.u32 %p26, %r15, 2"
+        "selp.u32 %r52, %r11, 1, %p26"
+        "cvt.u64.u32 %rd36, %r52"
+        "cvt.u64.u32 %rd37, %r12"
+        "mul.lo.u64 %rd36, %rd36, %rd37"
+        "mul.lo.u64 %rd36, %rd36, %rd37"
+        "setp.gt.u64 %p29, %rd36, 4294967295" "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"
+        (cat "setp.lt.u64 %p29, " rab-len ", %rd36")
+        "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"
+        (cat "and.b64 %rd38, " rab-ptr ", 3")
+        "setp.ne.u64 %p29, %rd38, 0" "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"))
+      (chk-align aligns)
+      (list (ins "@%p28 trap"))))
+
+  ;; Sets up warp/lane/tile coords, BHLD head byte offset (%rd31), RAB head base (%rd32),
+  ;; effective sequence length (%r16 = clamped seq_lens[b] if has_seqlens else L),
+  ;; and tile staging coords (%r21 = tid>>2 [0..15], %r22 = (tid&3)*16, %rd35 = (tid&3)*16).
+  (def- hstu-setup-coords ((d i64) (rd-sl str) (rd-rab str)) -> (list str)
+    (let ((d2 (str (fx* d 2)))
+          (rs (fx+ (fx* d 2) 16)))
+      (append
+        (map-ins (list
+          "mov.b16 %h7, 0"
+          "mov.u32 %r0, %tid.x" "shr.u32 %r1, %r0, 5" "and.b32 %r2, %r0, 31"
+          "and.b32 %r3, %r2, 3" "shr.u32 %r4, %r2, 2"
+          "mov.u32 %r5, %ctaid.x" "mov.u32 %r6, %ctaid.y"
+          "mov.u32 %r7, %ctaid.z" "shl.b32 %r7, %r7, 5"
+          "mov.u32 %r8, hstu_smem"
+          "shr.u32 %r21, %r0, 2" "and.b32 %r22, %r0, 3" "shl.b32 %r22, %r22, 4"
+          "cvt.u64.u32 %rd35, %r22"
+          (cat "mov.u32 %r18, " d2)
+          ;; BHLD head byte offset = ((b * H + h) * L) * (2*D)
+          "mad.lo.u32 %r50, %r5, %r11, %r6"
+          "mul.wide.u32 %rd31, %r50, %r12"
+          (cat "mul.lo.u64 %rd31, %rd31, " d2)
+          ;; RAB head base = (rab_mode == 2 ? h : 0) * L * L * 4
+          "setp.eq.u32 %p26, %r15, 2"
+          "selp.u32 %r51, %r6, 0, %p26"
+          "mul.wide.u32 %rd32, %r51, %r12"
+          "cvt.u64.u32 %rd37, %r12"
+          "mul.lo.u64 %rd32, %rd32, %rd37"
+          "shl.b64 %rd32, %rd32, 2"
+          (cat "add.u64 %rd32, " rd-rab ", %rd32")
+          ;; Effective sequence length %r16 = clamp(seq_lens[b], 0, L) when has_seqlens != 0
+          "mov.u32 %r16, %r12"
+          "setp.ne.u32 %p19, %r14, 0"
+          "@!%p19 bra L_SL_DONE"
+          "mul.wide.u32 %rd38, %r5, 4"
+          (cat "add.u64 %rd38, " rd-sl ", %rd38")
+          "ld.global.nc.s32 %r52, [%rd38]"
+          "max.s32 %r52, %r52, 0"
+          "min.u32 %r16, %r52, %r12"))
+        (list "L_SL_DONE:")
+        (map-ins (list
+          ;; Predicates for causal (%p16) and rab (%p17)
+          "setp.ne.u32 %p16, %r13, 0"
+          "setp.ne.u32 %p17, %r15, 0"
+          ;; ldmatrix SMEM base offsets (row stride rs = 2*D + 16)
+          "shl.b32 %r26, %r1, 4"
+          "and.b32 %r27, %r2, 15"
+          "shr.u32 %r28, %r2, 4" "shl.b32 %r28, %r28, 4"
+          (cat "mul.lo.u32 %r25, %r27, " (str rs)) "add.u32 %r25, %r25, %r28"
+          "add.u32 %r29, %r27, %r26" (cat "mul.lo.u32 %r23, %r29, " (str rs)) "add.u32 %r23, %r23, %r28"
+          "and.b32 %r29, %r2, 7" "shr.u32 %r30, %r2, 4" "shl.b32 %r30, %r30, 3"
+          "add.u32 %r29, %r29, %r30" (cat "mul.lo.u32 %r24, %r29, " (str rs))
+          "shr.u32 %r30, %r2, 3" "and.b32 %r30, %r30, 1" "shl.b32 %r30, %r30, 4"
+          "add.u32 %r24, %r24, %r30")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared TensorCore Tile Load, MMA, and Store Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Stages a 32xD tile from global `base-reg` at `row-base` (< %r16) into SMEM at `smem-off`.
+  ;; Out-of-bounds rows (>= %r16) are zero-filled without touching global memory.
+  (def- tc-stage-tile ((tag str) (d i64) (base-reg str) (row-base str) (smem-off i64)
+                      (align-pred str) (async bool)) -> (list str)
+    (let ((rs (fx+ (fx* d 2) 16))
+          (dw (fx/ d 32)))
+      (append
+        (lfor 2 (lambda ((ri i64)) -> (list str)
+                  (let ((rtag (cat tag "_" (str ri)))
+                        (roff (str (fx* ri 16))))
+                    (append
+                      (map-ins (list
+                        (cat "add.u32 %r53, %r21, " roff)
+                        (cat "add.u32 %r54, " row-base ", %r53")
+                        "setp.lt.u32 %p1, %r54, %r16"
+                        (cat "mul.lo.u32 %r55, %r53, " (str rs))
+                        "add.u32 %r55, %r55, %r22" "add.u32 %r55, %r55, %r8"
+                        (cat "add.u32 %r55, %r55, " (str smem-off))
+                        "mul.wide.u32 %rd43, %r54, %r18"
+                        (cat "add.u64 %rd43, " base-reg ", %rd43")
+                        "add.u64 %rd43, %rd43, %rd35"
+                        (cat "@!" align-pred " bra L_sc_" rtag)))
+                      (if async
+                        (append
+                          (map-ins (list (cat "selp.u64 %rd43, %rd43, " base-reg ", %p1")
+                                         "selp.u32 %r56, 16, 0, %p1"))
+                          (lfor dw (lambda ((di i64)) -> (list str)
+                                     (let ((bo (str (fx* di 64))))
+                                       (list (ins (cat "cp.async.cg.shared.global [%r55+" bo "], [%rd43+" bo "], 16, %r56")))))))
+                        (lfor dw (lambda ((di i64)) -> (list str)
+                                   (let ((bo (str (fx* di 64))))
+                                     (map-ins (list
+                                       "mov.u32 %w0, 0" "mov.u32 %w1, 0" "mov.u32 %w2, 0" "mov.u32 %w3, 0"
+                                       (cat "@%p1 ld.global.nc.v4.u32 {%w0, %w1, %w2, %w3}, [%rd43+" bo "]")
+                                       (cat "st.shared.v4.u32 [%r55+" bo "], {%w0, %w1, %w2, %w3}")))))))
+                      (list (ins (cat "bra L_sd_" rtag)) (cat "L_sc_" rtag ":"))
+                      (map-ins (list "mov.u32 %r56, 0" (cat "mov.u32 %r57, " (str (fx* dw 8)))))
+                      (list (cat "L_sl_" rtag ":")
+                            "  .pragma \"nounroll\";"
+                            (ins "setp.ge.u32 %p3, %r56, %r57")
+                            (ins (cat "@%p3 bra L_sd_" rtag))
+                            (ins "shr.u32 %r58, %r56, 3") (ins "shl.b32 %r58, %r58, 6")
+                            (ins "and.b32 %r59, %r56, 7") (ins "shl.b32 %r59, %r59, 1")
+                            (ins "add.u32 %r58, %r58, %r59")
+                            (ins "cvt.u64.u32 %rd44, %r58") (ins "add.u64 %rd44, %rd43, %rd44")
+                            (ins "add.u32 %r59, %r55, %r58")
+                            (ins "mov.b16 %h0, 0")
+                            (ins "@%p1 ld.global.nc.b16 %h0, [%rd44]")
+                            (ins "st.shared.b16 [%r59], %h0")
+                            (ins "add.u32 %r56, %r56, 1")
+                            (ins (cat "bra L_sl_" rtag))
+                            (cat "L_sd_" rtag ":"))))))
+        (if async (list (ins "cp.async.commit_group")) nil))))
+
+  ;; A(reg %areg[0..4*nk-1]) @ B(smem at b-off)^T -> %dst[0..15] (16x32).
+  (def- tc-reg-a-smem-bt ((dt sym) (d i64) (areg str) (b-off i64) (dst str)) -> (list str)
+    (let ((mma (cat "mma.sync.aligned.m16n8k16.row.col.f32." (str dt) "." (str dt) ".f32"))
+          (rs (fx+ (fx* d 2) 16)) (nk (fx/ d 16)))
+      (append
+        (lfor 16 (lambda ((i i64)) -> (list str) (list (ins (cat "mov.f32 " (rg dst i) ", 0f00000000")))))
+        (lfor nk (lambda ((ks i64)) -> (list str)
+                   (let ((af (rg4 areg (fx* ks 4)))
+                         (bo0 (str (fx+ b-off (fx* ks 32))))
+                         (bo1 (str (fx* 16 rs))))
+                     (map-ins (list
+                       (cat "add.u32 %r50, %r8, %r24") (cat "add.u32 %r50, %r50, " bo0)
+                       "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%w0, %w1, %w2, %w3}, [%r50]"
+                       (cat mma " " (rg4 dst 0) ", " af ", {%w0, %w1}, " (rg4 dst 0))
+                       (cat mma " " (rg4 dst 4) ", " af ", {%w2, %w3}, " (rg4 dst 4))
+                       (cat "add.u32 %r50, %r50, " bo1)
+                       "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%w0, %w1, %w2, %w3}, [%r50]"
+                       (cat mma " " (rg4 dst 8) ", " af ", {%w0, %w1}, " (rg4 dst 8))
+                       (cat mma " " (rg4 dst 12) ", " af ", {%w2, %w3}, " (rg4 dst 12))))))))))
+
+  ;; A(smem at a-off) @ B(smem at b-off)^T -> %dst[0..15] (16x32).
+  (def- tc-smem-a-smem-bt ((dt sym) (d i64) (a-off i64) (b-off i64) (dst str)) -> (list str)
+    (let ((mma (cat "mma.sync.aligned.m16n8k16.row.col.f32." (str dt) "." (str dt) ".f32"))
+          (rs (fx+ (fx* d 2) 16)) (nk (fx/ d 16)))
+      (append
+        (lfor 16 (lambda ((i i64)) -> (list str) (list (ins (cat "mov.f32 " (rg dst i) ", 0f00000000")))))
+        (lfor nk (lambda ((ks i64)) -> (list str)
+                   (let ((ao (str (fx+ a-off (fx* ks 32))))
+                         (bo0 (str (fx+ b-off (fx* ks 32))))
+                         (bo1 (str (fx* 16 rs))))
+                     (map-ins (list
+                       (cat "add.u32 %r50, %r8, %r23") (cat "add.u32 %r50, %r50, " ao)
+                       "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%w4, %w5, %w6, %w7}, [%r50]"
+                       (cat "add.u32 %r50, %r8, %r24") (cat "add.u32 %r50, %r50, " bo0)
+                       "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%w0, %w1, %w2, %w3}, [%r50]"
+                       (cat mma " " (rg4 dst 0) ", {%w4, %w5, %w6, %w7}, {%w0, %w1}, " (rg4 dst 0))
+                       (cat mma " " (rg4 dst 4) ", {%w4, %w5, %w6, %w7}, {%w2, %w3}, " (rg4 dst 4))
+                       (cat "add.u32 %r50, %r50, " bo1)
+                       "ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%w0, %w1, %w2, %w3}, [%r50]"
+                       (cat mma " " (rg4 dst 8) ", {%w4, %w5, %w6, %w7}, {%w0, %w1}, " (rg4 dst 8))
+                       (cat mma " " (rg4 dst 12) ", {%w4, %w5, %w6, %w7}, {%w2, %w3}, " (rg4 dst 12))))))))))
+
+  ;; Packs %src[0..15] (f32 C-fragment) into %pw[0..7] (bf16/f16 A-fragment).
+  (def- tc-pack-c->a ((dt sym) (src str)) -> (list str)
+    (let ((cvt (cat "cvt.rn." (str dt) "x2.f32 ")))
+      (lfor 8 (lambda ((i i64)) -> (list str)
+                (list (ins (cat cvt (rg "pw" i) ", " (rg src (fx+ (fx* i 2) 1)) ", " (rg src (fx* i 2)))))))))
+
+  ;; P(%pw[0..7], 16x32) @ V(smem at v-off, 32xD) += %acc[0..D/2-1].
+  (def- tc-pv-accum ((dt sym) (d i64) (v-off i64) (acc str)) -> (list str)
+    (let ((mma (cat "mma.sync.aligned.m16n8k16.row.col.f32." (str dt) "." (str dt) ".f32"))
+          (rs (fx+ (fx* d 2) 16)) (np (fx/ d 16)))
+      (lfor 2 (lambda ((ks i64)) -> (list str)
+                (let ((pw (rg4 "pw" (fx* ks 4)))
+                      (vbase (fx+ v-off (fx* ks (fx* 16 rs)))))
+                  (lfor np (lambda ((dp i64)) -> (list str)
+                             (let ((o0 (rg4 acc (fx* (fx* dp 2) 4)))
+                                   (o1 (rg4 acc (fx* (fx+ (fx* dp 2) 1) 4)))
+                                   (off (str (fx+ vbase (fx* dp 32)))))
+                               (map-ins (list
+                                 "add.u32 %r50, %r8, %r25" (cat "add.u32 %r50, %r50, " off)
+                                 "ldmatrix.sync.aligned.x4.trans.m8n8.shared.b16 {%w0, %w1, %w2, %w3}, [%r50]"
+                                 (cat mma " " o0 ", " pw ", {%w0, %w1}, " o0)
+                                 (cat mma " " o1 ", " pw ", {%w2, %w3}, " o1)))))))))))
+
+  ;; Stores %acc[0..D/2-1] (16xD fragment for row0=%r31, row1=%r32; preds %p10/%p11, 4B align p-align).
+  (def- tc-store-frag ((tag str) (dt sym) (d i64) (base-reg str) (acc str)
+                       (p-align str) (scale-reg str)) -> (list str)
+    (let ((cvt (cat "cvt.rn." (str dt) "x2.f32 ")) (nt (fx/ d 8)))
+      (append
+        (if (fx> (len scale-reg) 0)
+          (lfor (fx/ d 2) (lambda ((i i64)) -> (list str)
+                            (list (ins (cat "mul.rn.f32 " (rg acc i) ", " (rg acc i) ", " scale-reg)))))
+          nil)
+        (map-ins (list
+          "shl.b32 %r50, %r3, 2" "cvt.u64.u32 %rd45, %r50"
+          "mul.wide.u32 %rd42, %r31, %r18" (cat "add.u64 %rd42, " base-reg ", %rd42")
+          "add.u64 %rd42, %rd42, %rd45"
+          "mul.wide.u32 %rd43, %r32, %r18" (cat "add.u64 %rd43, " base-reg ", %rd43")
+          "add.u64 %rd43, %rd43, %rd45"
+          (cat "@!" p-align " bra L_ep_sc_" tag)))
+        (lfor nt (lambda ((t0 i64)) -> (list str)
+                   (let ((b (fx* t0 4)) (bo (str (fx* t0 16))))
+                     (map-ins (list
+                       (cat cvt "%w0, " (rg acc (fx+ b 1)) ", " (rg acc b))
+                       (cat "@%p10 st.global.b32 [%rd42+" bo "], %w0")
+                       (cat cvt "%w1, " (rg acc (fx+ b 3)) ", " (rg acc (fx+ b 2)))
+                       (cat "@%p11 st.global.b32 [%rd43+" bo "], %w1"))))))
+        (list (ins (cat "bra L_ep_done_" tag)) (cat "L_ep_sc_" tag ":"))
+        (lfor nt (lambda ((t0 i64)) -> (list str)
+                   (let ((b (fx* t0 4)) (b0 (str (fx* t0 16))) (b1 (str (fx+ (fx* t0 16) 2))))
+                     (map-ins (list
+                       (cat cvt "%w0, " (rg acc (fx+ b 1)) ", " (rg acc b))
+                       "mov.b32 {%h0, %h1}, %w0"
+                       (cat "@%p10 st.global.b16 [%rd42+" b0 "], %h0")
+                       (cat "@%p10 st.global.b16 [%rd42+" b1 "], %h1")
+                       (cat cvt "%w1, " (rg acc (fx+ b 3)) ", " (rg acc (fx+ b 2)))
+                       "mov.b32 {%h0, %h1}, %w1"
+                       (cat "@%p11 st.global.b16 [%rd43+" b0 "], %h0")
+                       (cat "@%p11 st.global.b16 [%rd43+" b1 "], %h1"))))))
+        (list (cat "L_ep_done_" tag ":")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pointwise HSTU SiLU + Causal/Jagged Mask + Optional RAB Transforms
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits IEEE-clean f32 sigmoid(%f10 = sig(sreg)) via ex2.approx + rcp.approx:
+  ;; finite s <= -88.7 -> ex2=+Inf -> rcp=+0.0 (exact 0 SiLU); finite s >= 88.7 -> 1.0; preserves NaN.
+  (def- emit-sigmoid-f10 ((sreg str)) -> (list str)
+    (map-ins (list
+      (cat "mul.rn.f32 %f10, " sreg ", 0fBFB8AA3B")       ;; -s * log2(e)
+      "ex2.approx.f32 %f10, %f10"
+      "add.rn.f32 %f10, %f10, 0f3F800000"
+      "rcp.approx.f32 %f10, %f10")))
+
+  ;; Forward pointwise transform on one element `sreg` at (row=q_idx, col=k_idx) with valid pred `pv`:
+  ;;   s = s * %f0 + (rab_mode ? rab[q_idx * L + k_idx] : 0)
+  ;;   a = pv ? (s * sig(s) * %f1) : 0.0
+  (def- hstu-elem-fwd ((sreg str) (qreg str) (kreg str) (pv str)) -> (list str)
+    (append
+      (map-ins (list
+        (cat "mul.rn.f32 " sreg ", " sreg ", %f0")
+        (cat "and.pred %p7, %p17, " pv)
+        "mov.f32 %f11, 0f00000000"
+        (cat "mad.lo.u32 %r55, " qreg ", %r12, " kreg)
+        "mul.wide.u32 %rd43, %r55, 4" "add.u64 %rd43, %rd32, %rd43"
+        "@%p7 ld.global.nc.f32 %f11, [%rd43]"
+        (cat "add.rn.f32 " sreg ", " sreg ", %f11")))
+      (emit-sigmoid-f10 sreg)
+      (map-ins (list
+        (cat "mul.rn.f32 %f11, " sreg ", %f10")
+        "mul.rn.f32 %f11, %f11, %f1"
+        (cat "selp.f32 " sreg ", %f11, 0f00000000, " pv)))))
+
+  ;; Emits Forward SiLU + Causal/Jagged Mask + optional RAB across all 16 elements of %s[0..15].
+  (def- hstu-apply-fwd-tile ((transposed bool)) -> (list str)
+    (lfor 4 (lambda ((nt i64)) -> (list str)
+              (let ((b (fx* nt 4)) (co (str (fx* nt 8))))
+                (append
+                  (map-ins (list
+                    "shl.b32 %r50, %r3, 1" "add.u32 %r50, %r50, %r33"
+                    (cat "add.u32 %r50, %r50, " co)
+                    "add.u32 %r51, %r50, 1"
+                    "setp.lt.u32 %p1, %r50, %r16"
+                    "setp.lt.u32 %p2, %r51, %r16"
+                    (if transposed "setp.le.u32 %p3, %r31, %r50" "setp.le.u32 %p3, %r50, %r31")
+                    "not.pred %p8, %p16" "or.pred %p3, %p3, %p8" "and.pred %p3, %p3, %p12" "and.pred %p3, %p3, %p1"
+                    (if transposed "setp.le.u32 %p4, %r31, %r51" "setp.le.u32 %p4, %r51, %r31")
+                    "or.pred %p4, %p4, %p8" "and.pred %p4, %p4, %p12" "and.pred %p4, %p4, %p2"
+                    (if transposed "setp.le.u32 %p5, %r32, %r50" "setp.le.u32 %p5, %r50, %r32")
+                    "or.pred %p5, %p5, %p8" "and.pred %p5, %p5, %p13" "and.pred %p5, %p5, %p1"
+                    (if transposed "setp.le.u32 %p6, %r32, %r51" "setp.le.u32 %p6, %r51, %r32")
+                    "or.pred %p6, %p6, %p8" "and.pred %p6, %p6, %p13" "and.pred %p6, %p6, %p2"))
+                  (hstu-elem-fwd (rg "s" b) (if transposed "%r50" "%r31") (if transposed "%r31" "%r50") "%p3")
+                  (hstu-elem-fwd (rg "s" (fx+ b 1)) (if transposed "%r51" "%r31") (if transposed "%r31" "%r51") "%p4")
+                  (hstu-elem-fwd (rg "s" (fx+ b 2)) (if transposed "%r50" "%r32") (if transposed "%r32" "%r50") "%p5")
+                  (hstu-elem-fwd (rg "s" (fx+ b 3)) (if transposed "%r51" "%r32") (if transposed "%r32" "%r51") "%p6"))))))
+
+  ;; Backward pointwise dS element: dS = pv ? (da * alpha * SiLU'(s) * scale) : 0.0 -> dreg.
+  (def- hstu-elem-bwd ((sreg str) (dreg str) (pv str)) -> (list str)
+    (append
+      (emit-sigmoid-f10 sreg)
+      (map-ins (list
+        "sub.rn.f32 %f11, 0f3F800000, %f10"
+        (cat "fma.rn.f32 %f11, " sreg ", %f11, 0f3F800000")
+        "mul.rn.f32 %f11, %f10, %f11"
+        (cat "mul.rn.f32 %f11, " dreg ", %f11")
+        "mul.rn.f32 %f11, %f11, %f2"
+        (cat "selp.f32 " dreg ", %f11, 0f00000000, " pv)))))
+
+  ;; Computes pre-act S[0..15] -> stores S[0..15] to sScr (4096 B at `scr-off`), and when `make-a` is true
+  ;; also transforms %s[0..15] into A = pv ? (S * sig(S) * alpha) : 0.0 (skipped by bwd_dq to avoid dead work).
+  (def- hstu-save-s-and-make-a ((scr-off i64) (transposed bool) (make-a bool)) -> (list str)
+    (lfor 4 (lambda ((nt i64)) -> (list str)
+              (let ((b (fx* nt 4)) (co (str (fx* nt 8))))
+                (append
+                  (map-ins (list
+                    "shl.b32 %r50, %r3, 1" "add.u32 %r50, %r50, %r33" (cat "add.u32 %r50, %r50, " co)
+                    "add.u32 %r51, %r50, 1"
+                    "setp.lt.u32 %p1, %r50, %r16" "setp.lt.u32 %p2, %r51, %r16"
+                    "not.pred %p8, %p16"
+                    (if transposed "setp.le.u32 %p3, %r31, %r50" "setp.le.u32 %p3, %r50, %r31")
+                    "or.pred %p3, %p3, %p8" "and.pred %p3, %p3, %p12" "and.pred %p3, %p3, %p1"
+                    (if transposed "setp.le.u32 %p4, %r31, %r51" "setp.le.u32 %p4, %r51, %r31")
+                    "or.pred %p4, %p4, %p8" "and.pred %p4, %p4, %p12" "and.pred %p4, %p4, %p2"
+                    (if transposed "setp.le.u32 %p5, %r32, %r50" "setp.le.u32 %p5, %r50, %r32")
+                    "or.pred %p5, %p5, %p8" "and.pred %p5, %p5, %p13" "and.pred %p5, %p5, %p1"
+                    (if transposed "setp.le.u32 %p6, %r32, %r51" "setp.le.u32 %p6, %r51, %r32")
+                    "or.pred %p6, %p6, %p8" "and.pred %p6, %p6, %p13" "and.pred %p6, %p6, %p2"
+                    "shl.b32 %r56, %r0, 6" "add.u32 %r56, %r8, %r56"
+                    (cat "add.u32 %r56, %r56, " (str (fx+ scr-off (fx* nt 16))))))
+                  (lfor 4 (lambda ((k i64)) -> (list str)
+                            (let ((sr (rg "s" (fx+ b k)))
+                                  (qr (if transposed (if (fx= (fxmod k 2) 0) "%r50" "%r51") (if (fx< k 2) "%r31" "%r32")))
+                                  (kr (if transposed (if (fx< k 2) "%r31" "%r32") (if (fx= (fxmod k 2) 0) "%r50" "%r51")))
+                                  (pv (at (list "%p3" "%p4" "%p5" "%p6") k))
+                                  (so (str (fx* k 4))))
+                              (append
+                                (map-ins (list
+                                  (cat "mul.rn.f32 " sr ", " sr ", %f0")
+                                  (cat "and.pred %p7, %p17, " pv)
+                                  "mov.f32 %f11, 0f00000000"
+                                  (cat "mad.lo.u32 %r55, " qr ", %r12, " kr)
+                                  "mul.wide.u32 %rd43, %r55, 4" "add.u64 %rd43, %rd32, %rd43"
+                                  "@%p7 ld.global.nc.f32 %f11, [%rd43]"
+                                  (cat "add.rn.f32 " sr ", " sr ", %f11")
+                                  (cat "st.shared.f32 [%r56+" so "], " sr)))
+                                (if make-a
+                                  (append
+                                    (emit-sigmoid-f10 sr)
+                                    (map-ins (list
+                                      (cat "mul.rn.f32 %f11, " sr ", %f10")
+                                      "mul.rn.f32 %f11, %f11, %f1"
+                                      (cat "selp.f32 " sr ", %f11, 0f00000000, " pv))))
+                                  nil))))))))))
+
+  ;; Transforms dA in %s[0..15] -> dS in %s[0..15] using saved S in sScr at `scr-off`.
+  (def- hstu-apply-bwd-from-scr ((scr-off i64) (transposed bool)) -> (list str)
+    (lfor 4 (lambda ((nt i64)) -> (list str)
+              (let ((b (fx* nt 4)) (co (str (fx* nt 8))))
+                (append
+                  (map-ins (list
+                    "shl.b32 %r50, %r3, 1" "add.u32 %r50, %r50, %r33" (cat "add.u32 %r50, %r50, " co)
+                    "add.u32 %r51, %r50, 1"
+                    "setp.lt.u32 %p1, %r50, %r16" "setp.lt.u32 %p2, %r51, %r16"
+                    "not.pred %p8, %p16"
+                    (if transposed "setp.le.u32 %p3, %r31, %r50" "setp.le.u32 %p3, %r50, %r31")
+                    "or.pred %p3, %p3, %p8" "and.pred %p3, %p3, %p12" "and.pred %p3, %p3, %p1"
+                    (if transposed "setp.le.u32 %p4, %r31, %r51" "setp.le.u32 %p4, %r51, %r31")
+                    "or.pred %p4, %p4, %p8" "and.pred %p4, %p4, %p12" "and.pred %p4, %p4, %p2"
+                    (if transposed "setp.le.u32 %p5, %r32, %r50" "setp.le.u32 %p5, %r50, %r32")
+                    "or.pred %p5, %p5, %p8" "and.pred %p5, %p5, %p13" "and.pred %p5, %p5, %p1"
+                    (if transposed "setp.le.u32 %p6, %r32, %r51" "setp.le.u32 %p6, %r51, %r32")
+                    "or.pred %p6, %p6, %p8" "and.pred %p6, %p6, %p13" "and.pred %p6, %p6, %p2"
+                    "shl.b32 %r56, %r0, 6" "add.u32 %r56, %r8, %r56"
+                    (cat "add.u32 %r56, %r56, " (str (fx+ scr-off (fx* nt 16))))))
+                  (lfor 4 (lambda ((k i64)) -> (list str)
+                            (let ((dr (rg "s" (fx+ b k)))
+                                  (pv (at (list "%p3" "%p4" "%p5" "%p6") k))
+                                  (so (str (fx* k 4))))
+                              (append
+                                (list (ins (cat "ld.shared.f32 %f12, [%r56+" so "]")))
+                                (hstu-elem-bwd "%f12" dr pv))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: HSTU TensorCore Forward (0 O(L^2) HBM, causal + jagged early-exit)
+  ;; ---------------------------------------------------------------------------
+
+  (def hstu-fwd-ptx-for ((arch str) (dt sym) (d i64)) -> str
+    (let* ((_ (check-kargs! "hstu-fwd-ptx-for" arch dt d))
+           (rs (fx+ (fx* d 2) 16))
+           (tsz (fx* 32 rs))
+           (smem-sz (fx* 2 tsz))
+           (nqa (fx/ d 4))
+           (no (fx/ d 2))
+           (ps (list (cons 'ptr "q") (cons 'ptr "k") (cons 'ptr "v")
+                     (cons 'ptr "seq_lens") (cons 'ptr "rab") (cons 'ptr "o")
+                     (cons 'u32 "b") (cons 'u32 "h") (cons 'u32 "l")
+                     (cons 'u32 "causal") (cons 'u32 "has_seqlens") (cons 'u32 "rab_mode")
+                     (cons 'f32 "scale") (cons 'f32 "alpha")))
+           (aligns (list (cons "%rd0" 1) (cons "%rd1" 1) (cons "%rd2" 1) (cons "%rd5" 1))))
+      (ptx-mod arch
+        (append
+          (list (cat ".visible .entry " (hstu-fwd-name dt d) "(" (string-join (decl-params ps) ", ") ")")
+                ".maxntid 64, 1, 1"
+                "{"
+                "  .reg .pred %p<32>;" "  .reg .b16 %h<8>;"
+                (cat "  .reg .b32 %r<64>, %w<8>, %pw<8>, %qa<" (str nqa) ">;")
+                (cat "  .reg .f32 %f<16>, %s<16>, %o<" (str no) ">;")
+                "  .reg .b64 %rd<48>;"
+                (cat "  .shared .align 16 .b8 hstu_smem[" (str smem-sz) "];"))
+          (load-params ps 0 10 0)
+          (hstu-guards d (list "%rd10" "%rd11" "%rd12" "%rd15") "%rd3" "%rd13" "%rd4" "%rd14" aligns)
+          (hstu-setup-coords d "%rd3" "%rd4")
+          (map-ins (list
+            "add.u64 %rd20, %rd0, %rd31" "add.u64 %rd21, %rd1, %rd31"
+            "add.u64 %rd22, %rd2, %rd31" "add.u64 %rd25, %rd5, %rd31"
+            "and.b64 %rd42, %rd20, 15" "setp.eq.u64 %p20, %rd42, 0"
+            "and.b64 %rd42, %rd21, 15" "setp.eq.u64 %p21, %rd42, 0"
+            "and.b64 %rd42, %rd22, 15" "setp.eq.u64 %p22, %rd42, 0"
+            "and.b64 %rd42, %rd25, 3"  "setp.eq.u64 %p25, %rd42, 0"
+            "add.u32 %r31, %r7, %r26" "add.u32 %r31, %r31, %r4" "add.u32 %r32, %r31, 8"
+            "setp.lt.u32 %p10, %r31, %r12" "setp.lt.u32 %p11, %r32, %r12"
+            "setp.lt.u32 %p12, %r31, %r16" "setp.lt.u32 %p13, %r32, %r16"
+            "add.u32 %r34, %r7, 32" "min.u32 %r34, %r34, %r16"
+            "selp.u32 %r34, %r34, %r16, %p16"))
+          ;; Stage Q tile once -> load into registers %qa[0..nqa-1] (frees SMEM for K/V!)
+          (tc-stage-tile "fq" d "%rd20" "%r7" 0 "%p20" nil)
+          (list (ins "bar.sync 0"))
+          (lfor (fx/ d 16) (lambda ((ks i64)) -> (list str)
+                             (map-ins (list
+                               "add.u32 %r50, %r8, %r23"
+                               (cat "add.u32 %r50, %r50, " (str (fx* ks 32)))
+                               (cat "ldmatrix.sync.aligned.x4.m8n8.shared.b16 " (rg4 "qa" (fx* ks 4)) ", [%r50]")))))
+          (list (ins "bar.sync 0"))
+          (lfor no (lambda ((i i64)) -> (list str) (list (ins (cat "mov.f32 " (rg "o" i) ", 0f00000000")))))
+          (list (ins "mov.u32 %r33, 0") "L_fkv:"
+                (ins "setp.ge.u32 %p0, %r33, %r34") (ins "@%p0 bra L_fkv_done"))
+          (tc-stage-tile "fk" d "%rd21" "%r33" 0 "%p21" t)
+          (tc-stage-tile "fv" d "%rd22" "%r33" tsz "%p22" t)
+          (map-ins (list "cp.async.wait_group 1" "bar.sync 0"))
+          (tc-reg-a-smem-bt dt d "qa" 0 "s")
+          (hstu-apply-fwd-tile nil)
+          (tc-pack-c->a dt "s")
+          (map-ins (list "cp.async.wait_group 0" "bar.sync 0"))
+          (tc-pv-accum dt d tsz "o")
+          (list (ins "bar.sync 0") (ins "add.u32 %r33, %r33, 32") (ins "bra L_fkv") "L_fkv_done:")
+          (tc-store-frag "fo" dt d "%rd25" "o" "%p25" "")
+          (list (ins "ret") "}")))))
+
+  (def hstu-fwd-ptx ((dt sym) (d i64)) -> str (hstu-fwd-ptx-for "sm_80" dt d))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: HSTU TensorCore Backward dQ (0 atomics, 0 O(L^2) HBM)
+  ;; ---------------------------------------------------------------------------
+
+  (def hstu-bwd-dq-ptx-for ((arch str) (dt sym) (d i64)) -> str
+    (let* ((_ (check-kargs! "hstu-bwd-dq-ptx-for" arch dt d))
+           (rs (fx+ (fx* d 2) 16))
+           (tsz (fx* 32 rs))
+           (scr-off (fx* 4 tsz))
+           (smem-sz (fx+ scr-off 4096))
+           (no (fx/ d 2))
+           (ps (list (cons 'ptr "q") (cons 'ptr "k") (cons 'ptr "v") (cons 'ptr "do")
+                     (cons 'ptr "seq_lens") (cons 'ptr "rab") (cons 'ptr "dq")
+                     (cons 'u32 "b") (cons 'u32 "h") (cons 'u32 "l")
+                     (cons 'u32 "causal") (cons 'u32 "has_seqlens") (cons 'u32 "rab_mode")
+                     (cons 'f32 "scale") (cons 'f32 "alpha")))
+           (aligns (list (cons "%rd0" 1) (cons "%rd1" 1) (cons "%rd2" 1) (cons "%rd3" 1) (cons "%rd6" 1))))
+      (ptx-mod arch
+        (append
+          (list (cat ".visible .entry " (hstu-bwd-dq-name dt d) "(" (string-join (decl-params ps) ", ") ")")
+                ".maxntid 64, 1, 1"
+                "{"
+                "  .reg .pred %p<32>;" "  .reg .b16 %h<8>;"
+                "  .reg .b32 %r<64>, %w<8>, %pw<8>;"
+                (cat "  .reg .f32 %f<16>, %s<16>, %dq<" (str no) ">;")
+                "  .reg .b64 %rd<48>;"
+                (cat "  .shared .align 16 .b8 hstu_smem[" (str smem-sz) "];"))
+          (load-params ps 0 10 0)
+          (hstu-guards d (list "%rd10" "%rd11" "%rd12" "%rd13" "%rd16") "%rd4" "%rd14" "%rd5" "%rd15" aligns)
+          (hstu-setup-coords d "%rd4" "%rd5")
+          (map-ins (list
+            "mul.rn.f32 %f2, %f0, %f1"
+            "add.u64 %rd20, %rd0, %rd31" "add.u64 %rd21, %rd1, %rd31"
+            "add.u64 %rd22, %rd2, %rd31" "add.u64 %rd23, %rd3, %rd31"
+            "add.u64 %rd26, %rd6, %rd31"
+            "and.b64 %rd42, %rd20, 15" "setp.eq.u64 %p20, %rd42, 0"
+            "and.b64 %rd42, %rd21, 15" "setp.eq.u64 %p21, %rd42, 0"
+            "and.b64 %rd42, %rd22, 15" "setp.eq.u64 %p22, %rd42, 0"
+            "and.b64 %rd42, %rd23, 15" "setp.eq.u64 %p23, %rd42, 0"
+            "and.b64 %rd42, %rd26, 3"  "setp.eq.u64 %p26, %rd42, 0"
+            "add.u32 %r31, %r7, %r26" "add.u32 %r31, %r31, %r4" "add.u32 %r32, %r31, 8"
+            "setp.lt.u32 %p10, %r31, %r12" "setp.lt.u32 %p11, %r32, %r12"
+            "setp.lt.u32 %p12, %r31, %r16" "setp.lt.u32 %p13, %r32, %r16"
+            "add.u32 %r34, %r7, 32" "min.u32 %r34, %r34, %r16"
+            "selp.u32 %r34, %r34, %r16, %p16"))
+          (tc-stage-tile "bq" d "%rd20" "%r7" 0 "%p20" nil)
+          (tc-stage-tile "bdo" d "%rd23" "%r7" tsz "%p23" nil)
+          (list (ins "bar.sync 0"))
+          (lfor no (lambda ((i i64)) -> (list str) (list (ins (cat "mov.f32 " (rg "dq" i) ", 0f00000000")))))
+          (list (ins "mov.u32 %r33, 0") "L_dqkv:"
+                (ins "setp.ge.u32 %p0, %r33, %r34") (ins "@%p0 bra L_dqkv_done"))
+          (tc-stage-tile "dqk" d "%rd21" "%r33" (fx* 2 tsz) "%p21" t)
+          (tc-stage-tile "dqv" d "%rd22" "%r33" (fx* 3 tsz) "%p22" t)
+          (map-ins (list "cp.async.wait_group 1" "bar.sync 0"))
+          (tc-smem-a-smem-bt dt d 0 (fx* 2 tsz) "s")
+          (hstu-save-s-and-make-a scr-off nil nil)
+          (map-ins (list "cp.async.wait_group 0" "bar.sync 0"))
+          (tc-smem-a-smem-bt dt d tsz (fx* 3 tsz) "s")
+          (hstu-apply-bwd-from-scr scr-off nil)
+          (tc-pack-c->a dt "s")
+          (tc-pv-accum dt d (fx* 2 tsz) "dq")
+          (list (ins "bar.sync 0") (ins "add.u32 %r33, %r33, 32") (ins "bra L_dqkv") "L_dqkv_done:")
+          (tc-store-frag "bdq" dt d "%rd26" "dq" "%p26" "")
+          (list (ins "ret") "}")))))
+
+  (def hstu-bwd-dq-ptx ((dt sym) (d i64)) -> str (hstu-bwd-dq-ptx-for "sm_80" dt d))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: HSTU TensorCore Backward (dK, dV) (0 atomics, exact A/B/A)
+  ;; ---------------------------------------------------------------------------
+
+  (def hstu-bwd-dkv-ptx-for ((arch str) (dt sym) (d i64)) -> str
+    (let* ((_ (check-kargs! "hstu-bwd-dkv-ptx-for" arch dt d))
+           (rs (fx+ (fx* d 2) 16))
+           (tsz (fx* 32 rs))
+           (scr-off (fx* 4 tsz))
+           (smem-sz (fx+ scr-off 4096))
+           (no (fx/ d 2))
+           (ps (list (cons 'ptr "q") (cons 'ptr "k") (cons 'ptr "v") (cons 'ptr "do")
+                     (cons 'ptr "seq_lens") (cons 'ptr "rab") (cons 'ptr "dk") (cons 'ptr "dv")
+                     (cons 'u32 "b") (cons 'u32 "h") (cons 'u32 "l")
+                     (cons 'u32 "causal") (cons 'u32 "has_seqlens") (cons 'u32 "rab_mode")
+                     (cons 'f32 "scale") (cons 'f32 "alpha")))
+           (aligns (list (cons "%rd0" 1) (cons "%rd1" 1) (cons "%rd2" 1) (cons "%rd3" 1)
+                         (cons "%rd6" 1) (cons "%rd7" 1))))
+      (ptx-mod arch
+        (append
+          (list (cat ".visible .entry " (hstu-bwd-dkv-name dt d) "(" (string-join (decl-params ps) ", ") ")")
+                ".maxntid 64, 1, 1"
+                "{"
+                "  .reg .pred %p<32>;" "  .reg .b16 %h<8>;"
+                "  .reg .b32 %r<64>, %w<8>, %pw<8>;"
+                (cat "  .reg .f32 %f<16>, %s<16>, %dk<" (str no) ">, %dv<" (str no) ">;")
+                "  .reg .b64 %rd<48>;"
+                (cat "  .shared .align 16 .b8 hstu_smem[" (str smem-sz) "];"))
+          (load-params ps 0 10 0)
+          (hstu-guards d (list "%rd10" "%rd11" "%rd12" "%rd13" "%rd16" "%rd17") "%rd4" "%rd14" "%rd5" "%rd15" aligns)
+          (hstu-setup-coords d "%rd4" "%rd5")
+          (map-ins (list
+            "add.u64 %rd21, %rd1, %rd31" "add.u64 %rd22, %rd2, %rd31"
+            "and.b64 %rd42, %rd21, 15" "setp.eq.u64 %p21, %rd42, 0"
+            "and.b64 %rd42, %rd22, 15" "setp.eq.u64 %p22, %rd42, 0"))
+          (tc-stage-tile "kk" d "%rd21" "%r7" 0 "%p21" nil)
+          (tc-stage-tile "kv" d "%rd22" "%r7" tsz "%p22" nil)
+          ;; Keep only %rd31, %rd32 live across loop; reload p_q / p_do / p_dk / p_dv on demand (-12 regs!)
+          (map-ins (list
+            "bar.sync 0"
+            "mul.rn.f32 %f2, %f0, %f1"
+            "add.u32 %r31, %r7, %r26" "add.u32 %r31, %r31, %r4" "add.u32 %r32, %r31, 8"
+            "setp.lt.u32 %p12, %r31, %r16" "setp.lt.u32 %p13, %r32, %r16"))
+          (lfor no (lambda ((i i64)) -> (list str)
+                     (list (ins (cat "mov.f32 " (rg "dk" i) ", 0f00000000"))
+                           (ins (cat "mov.f32 " (rg "dv" i) ", 0f00000000")))))
+          (list (ins "selp.u32 %r33, %r7, 0, %p16") "L_kvq:"
+                (ins "setp.ge.u32 %p0, %r33, %r16") (ins "@%p0 bra L_kvq_done"))
+          (map-ins (list
+            "ld.param.u64 %rd40, [p_q]" "cvta.to.global.u64 %rd40, %rd40" "add.u64 %rd40, %rd40, %rd31"
+            "and.b64 %rd42, %rd40, 15" "setp.eq.u64 %p20, %rd42, 0"))
+          (tc-stage-tile "kq"  d "%rd40" "%r33" (fx* 2 tsz) "%p20" t)
+          (map-ins (list
+            "ld.param.u64 %rd41, [p_do]" "cvta.to.global.u64 %rd41, %rd41" "add.u64 %rd41, %rd41, %rd31"
+            "and.b64 %rd42, %rd41, 15" "setp.eq.u64 %p23, %rd42, 0"))
+          (tc-stage-tile "kdo" d "%rd41" "%r33" (fx* 3 tsz) "%p23" t)
+          (map-ins (list "cp.async.wait_group 1" "bar.sync 0"))
+          (tc-smem-a-smem-bt dt d 0 (fx* 2 tsz) "s")
+          (hstu-save-s-and-make-a scr-off t t)
+          (tc-pack-c->a dt "s")
+          (map-ins (list "cp.async.wait_group 0" "bar.sync 0"))
+          (tc-pv-accum dt d (fx* 3 tsz) "dv")
+          (tc-smem-a-smem-bt dt d tsz (fx* 3 tsz) "s")
+          (hstu-apply-bwd-from-scr scr-off t)
+          (tc-pack-c->a dt "s")
+          (tc-pv-accum dt d (fx* 2 tsz) "dk")
+          (list (ins "bar.sync 0") (ins "add.u32 %r33, %r33, 32") (ins "bra L_kvq") "L_kvq_done:")
+          (map-ins (list
+            "setp.lt.u32 %p10, %r31, %r12" "setp.lt.u32 %p11, %r32, %r12"
+            "ld.param.u64 %rd26, [p_dk]" "cvta.to.global.u64 %rd26, %rd26" "add.u64 %rd26, %rd26, %rd31"
+            "and.b64 %rd42, %rd26, 3" "setp.eq.u64 %p25, %rd42, 0"
+            "ld.param.u64 %rd27, [p_dv]" "cvta.to.global.u64 %rd27, %rd27" "add.u64 %rd27, %rd27, %rd31"
+            "and.b64 %rd42, %rd27, 3" "setp.eq.u64 %p26, %rd42, 0"))
+          (tc-store-frag "bdk" dt d "%rd26" "dk" "%p25" "")
+          (tc-store-frag "bdv" dt d "%rd27" "dv" "%p26" "")
+          (list (ins "ret") "}")))))
+
+  (def hstu-bwd-dkv-ptx ((dt sym) (d i64)) -> str (hstu-bwd-dkv-ptx-for "sm_80" dt d))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Full 18-Kernel Catalog & CUDA-Graph PLAN_CREATE Builders
+  ;; ---------------------------------------------------------------------------
+
+  (def- kspecs-for-dt-d ((arch str) (dt sym) (d i64)) -> (list HstuKSpec)
+    (list (make-hstukspec (hstu-fwd-name dt d) (hstu-fwd-ptx-for arch dt d) 64)
+          (make-hstukspec (hstu-bwd-dq-name dt d) (hstu-bwd-dq-ptx-for arch dt d) 64)
+          (make-hstukspec (hstu-bwd-dkv-name dt d) (hstu-bwd-dkv-ptx-for arch dt d) 64)))
+
+  (def- kspecs-for-dt ((arch str) (dt sym)) -> (list HstuKSpec)
+    (append (kspecs-for-dt-d arch dt 32)
+            (append (kspecs-for-dt-d arch dt 64) (kspecs-for-dt-d arch dt 128))))
+
+  (def hstu-all-kernels-for ((arch str)) -> (list HstuKSpec)
+    (let ((_ (if (hstu-arch-ok-p arch) t (error (cat "hstu-all-kernels-for: bad arch " arch)))))
+      (append (kspecs-for-dt arch 'bf16) (kspecs-for-dt arch 'f16))))
+
+  (def- u32a ((n i64)) -> str (cat "s:u32:" (str n)))
+  (def- f32a ((x f64)) -> str (cat "s:f32:" (str x)))
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+
+  (def hstu-fwd-input-keys () -> (list str) (list "q" "k" "v" "seq_lens" "rab"))
+  (def hstu-train-input-keys () -> (list str) (list "q" "k" "v" "d_out" "seq_lens" "rab"))
+
+  (def hstu-fwd-kernels-for ((arch str) (c HstuCfg)) -> (list HstuKSpec)
+    (let ((_ (check-cfg! "hstu-fwd-kernels-for" c)) (dt (hstucfg-dt c)) (d (hstucfg-d c)))
+      (list (make-hstukspec (hstu-fwd-name dt d) (hstu-fwd-ptx-for arch dt d) 64))))
+
+  (def hstu-train-kernels-for ((arch str) (c HstuCfg)) -> (list HstuKSpec)
+    (let ((_ (check-cfg! "hstu-train-kernels-for" c)) (dt (hstucfg-dt c)) (d (hstucfg-d c)))
+      (list (make-hstukspec (hstu-fwd-name dt d) (hstu-fwd-ptx-for arch dt d) 64)
+            (make-hstukspec (hstu-bwd-dq-name dt d) (hstu-bwd-dq-ptx-for arch dt d) 64)
+            (make-hstukspec (hstu-bwd-dkv-name dt d) (hstu-bwd-dkv-ptx-for arch dt d) 64))))
+
+  (def hstu-fwd-plan-build ((c HstuCfg) (refs (map str str)) (kids (map str i64))) -> HstuPlan
+    (let* ((_ (check-cfg! "hstu-fwd-plan-build" c))
+           (dt (hstucfg-dt c)) (b (hstucfg-b c)) (h (hstucfg-h c)) (l (hstucfg-l c)) (d (hstucfg-d c))
+           (n (fx* (fx* b h) (fx* l d)))
+           (q-r (mr/pe-ref-of "hstu-plan" refs "q"))
+           (k-r (mr/pe-ref-of "hstu-plan" refs "k"))
+           (v-r (mr/pe-ref-of "hstu-plan" refs "v"))
+           (sl-r (mr/pe-ref-of "hstu-plan" refs "seq_lens"))
+           (rb-r (mr/pe-ref-of "hstu-plan" refs "rab"))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) dt n nil))
+           (o-reg (mr/pe-last-reg p1))
+           (p2 (mr/pe-klaunch "hstu-plan" p1 kids (hstu-fwd-name dt d) (hstu-grid b h l) 64
+                              (list (rd dt q-r) (rd dt k-r) (rd dt v-r)
+                                    (rd 'i32 sl-r) (rd 'f32 rb-r) (wr dt (mr/pe-rref o-reg))
+                                    (u32a b) (u32a h) (u32a l)
+                                    (u32a (if (hstucfg-causal c) 1 0))
+                                    (u32a (if (hstucfg-has-seqlens c) 1 0))
+                                    (u32a (rab-mode-code (hstucfg-rab-mode c)))
+                                    (f32a (hstucfg-scale c)) (f32a (hstucfg-alpha c))))))
+      (make-hstuplan (reverse (mr/mpe-rev p2)) (list o-reg) (list "out") (put (map) "out" o-reg))))
+
+  (def hstu-train-plan-build ((c HstuCfg) (refs (map str str)) (kids (map str i64))) -> HstuPlan
+    (let* ((_ (check-cfg! "hstu-train-plan-build" c))
+           (dt (hstucfg-dt c)) (b (hstucfg-b c)) (h (hstucfg-h c)) (l (hstucfg-l c)) (d (hstucfg-d c))
+           (n (fx* (fx* b h) (fx* l d)))
+           (grid (hstu-grid b h l))
+           (q-r (mr/pe-ref-of "hstu-plan" refs "q"))
+           (k-r (mr/pe-ref-of "hstu-plan" refs "k"))
+           (v-r (mr/pe-ref-of "hstu-plan" refs "v"))
+           (do-r (mr/pe-ref-of "hstu-plan" refs "d_out"))
+           (sl-r (mr/pe-ref-of "hstu-plan" refs "seq_lens"))
+           (rb-r (mr/pe-ref-of "hstu-plan" refs "rab"))
+           (sc-tail (list (u32a b) (u32a h) (u32a l)
+                          (u32a (if (hstucfg-causal c) 1 0))
+                          (u32a (if (hstucfg-has-seqlens c) 1 0))
+                          (u32a (rab-mode-code (hstucfg-rab-mode c)))
+                          (f32a (hstucfg-scale c)) (f32a (hstucfg-alpha c))))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) dt n nil))
+           (o-reg (mr/pe-last-reg p1))
+           (p2 (mr/pe-klaunch "hstu-plan" p1 kids (hstu-fwd-name dt d) grid 64
+                              (append (list (rd dt q-r) (rd dt k-r) (rd dt v-r)
+                                            (rd 'i32 sl-r) (rd 'f32 rb-r) (wr dt (mr/pe-rref o-reg)))
+                                      sc-tail)))
+           (p3 (mr/pe-alloc p2 dt n nil))
+           (dq-reg (mr/pe-last-reg p3))
+           (p4 (mr/pe-klaunch "hstu-plan" p3 kids (hstu-bwd-dq-name dt d) grid 64
+                              (append (list (rd dt q-r) (rd dt k-r) (rd dt v-r) (rd dt do-r)
+                                            (rd 'i32 sl-r) (rd 'f32 rb-r) (wr dt (mr/pe-rref dq-reg)))
+                                      sc-tail)))
+           (p5 (mr/pe-alloc p4 dt n nil))
+           (dk-reg (mr/pe-last-reg p5))
+           (p6 (mr/pe-alloc p5 dt n nil))
+           (dv-reg (mr/pe-last-reg p6))
+           (p7 (mr/pe-klaunch "hstu-plan" p6 kids (hstu-bwd-dkv-name dt d) grid 64
+                              (append (list (rd dt q-r) (rd dt k-r) (rd dt v-r) (rd dt do-r)
+                                            (rd 'i32 sl-r) (rd 'f32 rb-r)
+                                            (wr dt (mr/pe-rref dk-reg)) (wr dt (mr/pe-rref dv-reg)))
+                                      sc-tail)))
+           (rmap (put (put (put (put (map) "out" o-reg) "dq" dq-reg) "dk" dk-reg) "dv" dv-reg)))
+      (make-hstuplan (reverse (mr/mpe-rev p7))
+                     (list o-reg dq-reg dk-reg dv-reg)
+                     (list "out" "dq" "dk" "dv") rmap)))
+
+  (def- (load-kspecs! !e) ((load-k (fn (str str i64) (pair sym any) !e)) (ks (list HstuKSpec))
+                           (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks)) (r (funcall load-k (hstukspec-name k) (hstukspec-ptx k) (hstukspec-threads k))))
+        (if (eq (car r) 'err) r (load-kspecs! load-k (cdr ks) (put acc (hstukspec-name k) (cdr r)))))))
+
+  (def (hstu-fwd-plan-compile-for! !e)
+    ((arch str)
+     (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c HstuCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (hstu-fwd-kernels-for arch c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (hstu-fwd-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (hstuplan-out-regs pl) (hstuplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-hstuhandle (cdr pr) pl kids)))))))
+
+  (def (hstu-fwd-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c HstuCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (hstu-fwd-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
+
+  (def (hstu-train-plan-compile-for! !e)
+    ((arch str)
+     (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c HstuCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (hstu-train-kernels-for arch c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (hstu-train-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (hstuplan-out-regs pl) (hstuplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-hstuhandle (cdr pr) pl kids)))))))
+
+  (def (hstu-train-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c HstuCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (hstu-train-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
+
+  (def (hstu-plan-run! !e)
+    ((plan-r (fn (i64 (list i64) (list i64)) (pair sym any) !e))
+     (h HstuHandle) (in-hs (list i64)) (prev (list i64))) -> (pair sym any) !e
+    (funcall plan-r (hstuhandle-pid h) in-hs prev))
+
+  (def (hstu-plan-free! !e)
+    ((plan-f (fn (i64) (pair sym any) !e)) (h HstuHandle)) -> (pair sym any) !e
+    (funcall plan-f (hstuhandle-pid h))))

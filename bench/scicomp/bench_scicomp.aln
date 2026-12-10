@@ -1,0 +1,194 @@
+;;; bench/scicomp/bench_scicomp.aln -- Alien -O2 benchmark arm for sparse, ode and interp
+;;; Usage: build/alien -O2 --strict-types --lib-dir lib --file bench/scicomp/bench_scicomp.aln --bin <bin>
+;;;        <bin> --call main -- <workload> <reps>
+;;;
+;;; Workloads (identical inputs and algorithms in bench/scicomp/baseline.{c,rs,go} and baseline_scipy.py):
+;;;   pcg_poisson200   Jacobi-preconditioned CG on the 2D Poisson 200x200 system (40,000 unknowns, 199,200 nnz),
+;;;                    b = 1, x0 = 0, stopping at ||r|| <= 1e-10 ||b||.
+;;;   spmv_1c / spmv_8c  100 CSR SpMVs of the same matrix (one core; eight row strips via pmap-vec).
+;;;   vdp_rodas3       Van der Pol mu = 1000 on [0, 3000] with RODAS3 and the analytic Jacobian (rtol 1e-6, atol 1e-9).
+;;;   lorenz_rk45      20 Lorenz trajectories on [0, 20] with Dormand-Prince RK45 (rtol 1e-9, atol 1e-12).
+;;;   spline_100k      not-a-knot cubic spline build on 100,000 knots plus 500,000 sorted evaluations.
+;;;   quad_1000        1,000 adaptive GK15 integrals of 1 / (1 + c x^2) + sqrt(x) to 1e-10.
+;;; Prints "WORKLOAD <w> MS <ms per rep> CHECKSUM <ck> RESIDUAL <res>".
+
+(import result :as r)
+(import sparse :as sp)
+(import ode :as ode)
+(import interp :as ip)
+
+;; Unwraps an Ok value or raises.
+(def- (ok a) ((res (r/Result a str))) -> a
+  (match res ((r/Ok v) v) ((r/Err m) (error m))))
+
+;; Prints the result line with the per-rep time.
+(def- emit ((name str) (ns i64) (reps i64) (ck f64) (res f64)) -> i64 !io
+  (progn
+    (print (cat "WORKLOAD " name " MS " (f64->str (f64/ (f64 ns) (f64* (f64 reps) 1000000.0))) " CHECKSUM " (f64->str ck)
+                " RESIDUAL " (f64->str res)))
+    0))
+
+;; Sum of all lanes.
+(def- vsum ((v f64-vec)) -> f64
+  (f64-vec-sum v))
+
+;; Repeats PCG solves.
+(def- pcg-reps ((a sp/CsrMatrix) (b f64-vec) (k i64) (last sp/SolveResult)) -> sp/SolveResult
+  (if (fx<= k 0)
+    last
+    (pcg-reps a b (fx- k 1) (ok (sp/sparse-pcg a b (f64-vec-make 0 0.0) 'jacobi (sp/solve-opts 1.0e-10 0.0 10000 30))))))
+
+;; Jacobi PCG on Poisson 200x200.
+(def- run-pcg ((reps i64)) -> i64 !io
+  (let* ((a (ok (sp/csr-poisson-2d 200 200)))
+         (b (f64-vec-make 40000 1.0))
+         (warm (ok (sp/sparse-pcg a b (f64-vec-make 0 0.0) 'jacobi (sp/solve-opts 1.0e-10 0.0 10000 30))))
+         (t0 (sys-time-ns))
+         (sr (pcg-reps a b reps warm))
+         (t1 (sys-time-ns)))
+    (emit "pcg_poisson200" (fx- t1 t0) reps (f64+ (vsum (sp/solveresult-x sr)) (f64 (sp/solveresult-iterations sr)))
+          (f64/ (sp/solveresult-residual sr) 200.0))))
+
+;; 100 SpMVs per rep, accumulating one lane of each result.
+(def- spmv-loop ((a sp/CsrMatrix) (x f64-vec) (k i64) (par-p bool) (acc f64)) -> f64
+  (if (fx<= k 0)
+    acc
+    (let ((y (ok (if par-p (sp/csr-spmv-par a x) (sp/csr-spmv a x)))))
+      (spmv-loop a x (fx- k 1) par-p (f64+ acc (f64-vec-ref y (fxmod (fx* k 7919) 40000)))))))
+
+;; SpMV x lanes 1 + 0.1 (k mod 7).
+(def- spmv-x ((v !f64-vec) (k i64)) -> f64-vec
+  (if (fx>= k 40000) v (spmv-x (f64-vec-set v k (f64+ 1.0 (f64* 0.1 (f64 (fxmod k 7))))) (fx+ k 1))))
+
+;; 1c / 8c SpMV throughput.
+(def- run-spmv ((name str) (par-p bool) (reps i64)) -> i64 !io
+  (let* ((a (ok (sp/csr-poisson-2d 200 200)))
+         (x (spmv-x (f64-vec-make 40000 0.0) 0))
+         (_w (spmv-loop a x 10 par-p 0.0))
+         (t0 (sys-time-ns))
+         (ck (spmv-loop a x (fx* 100 reps) par-p 0.0))
+         (t1 (sys-time-ns)))
+    (emit name (fx- t1 t0) reps (f64+ ck (vsum (ok (sp/csr-spmv a x)))) 0.0)))
+
+;; Van der Pol (mu = 1000).
+(def- vdp ((tt f64) (y f64-vec)) -> f64-vec
+  (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+    (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 b) 1 (f64- (f64* 1000.0 (f64* (f64- 1.0 (f64* a a)) b)) a))))
+
+;; Van der Pol (mu = 1000) Jacobian.
+(def- vdp-jac ((tt f64) (y f64-vec)) -> f64-vec
+  (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 1 1.0) 2 (f64- (f64* -2000.0 (f64* a b)) 1.0)) 3
+                 (f64* 1000.0 (f64- 1.0 (f64* a a))))))
+
+;; One stiff integration.
+(def- vdp-once () -> ode/OdeResult
+  (ok (ode/ode-rosenbrock-jac vdp vdp-jac 0.0 3000.0 (f64-vec-from-list (list 2.0 0.0)) (f64-vec-from-list (list 3000.0))
+                              (ode/ode-opts-full 1.0e-6 1.0e-9 1000000 (f64/ 1.0 0.0) 0.0 0.0))))
+
+;; Repeats the stiff integration.
+(def- vdp-reps ((k i64) (last ode/OdeResult)) -> ode/OdeResult
+  (if (fx<= k 0) last (vdp-reps (fx- k 1) (vdp-once))))
+
+;; RODAS3 on Van der Pol mu = 1000.
+(def- run-vdp ((reps i64)) -> i64 !io
+  (let* ((w (vdp-once))
+         (t0 (sys-time-ns))
+         (o (vdp-reps reps w))
+         (t1 (sys-time-ns))
+         (y (ode/oderesult-y o)))
+    (emit "vdp_rodas3" (fx- t1 t0) reps (f64+ (f64-vec-ref y 0) (f64* 1.0e-6 (f64 (ode/oderesult-naccept o)))) 0.0)))
+
+;; Lorenz system.
+(def- lorenz ((tt f64) (y f64-vec)) -> f64-vec
+  (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)) (c (f64-vec-ref y 2)))
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 (f64* 10.0 (f64- b a))) 1 (f64- (f64* a (f64- 28.0 c)) b)) 2
+                 (f64- (f64* a b) (f64* (f64/ 8.0 3.0) c)))))
+
+;; Sums the final states of 20 Lorenz trajectories with x0 = 1 + 0.01 k.
+(def- lorenz-batch ((k i64) (acc f64) (steps i64)) -> (pair f64 i64)
+  (if (fx>= k 20)
+    (cons acc steps)
+    (let* ((o (ok (ode/ode-rk45 lorenz 0.0 20.0 (f64-vec-from-list (list (f64+ 1.0 (f64* 0.01 (f64 k))) 1.0 1.0))
+                                (f64-vec-from-list (list 20.0)) (ode/ode-opts-full 1.0e-9 1.0e-12 1000000 (f64/ 1.0 0.0) 0.0 0.0))))
+           (y (ode/oderesult-y o)))
+      (lorenz-batch (fx+ k 1) (f64+ acc (f64+ (f64+ (f64-vec-ref y 0) (f64-vec-ref y 1)) (f64-vec-ref y 2)))
+                    (fx+ steps (ode/oderesult-naccept o))))))
+
+;; Repeats the Lorenz batch.
+(def- lorenz-reps ((k i64) (last (pair f64 i64))) -> (pair f64 i64)
+  (if (fx<= k 0) last (lorenz-reps (fx- k 1) (lorenz-batch 0 0.0 0))))
+
+;; RK45 Lorenz batch.
+(def- run-lorenz ((reps i64)) -> i64 !io
+  (let* ((w (lorenz-batch 0 0.0 0))
+         (t0 (sys-time-ns))
+         (o (lorenz-reps reps w))
+         (t1 (sys-time-ns)))
+    (emit "lorenz_rk45" (fx- t1 t0) reps (f64+ (car o) (f64* 1.0e-6 (f64 (cdr o)))) 0.0)))
+
+;; Knots x_i = i + 0.25 ((7919 i) mod 13) / 13 and values y_i = 0.01 (i mod 97) + 0.003 ((31 i) mod 89).
+(def- knots ((x !f64-vec) (y !f64-vec) (i i64) (n i64)) -> (pair f64-vec f64-vec)
+  (if (fx>= i n)
+    (cons x y)
+    (knots (f64-vec-set x i (f64+ (f64 i) (f64/ (f64* 0.25 (f64 (fxmod (fx* 7919 i) 13))) 13.0)))
+           (f64-vec-set y i (f64+ (f64* 0.01 (f64 (fxmod i 97))) (f64* 0.003 (f64 (fxmod (fx* 31 i) 89)))))
+           (fx+ i 1) n)))
+
+;; Sorted query lanes x0 + (x_{n-1} - x0) j / m.
+(def- queries ((q !f64-vec) (j i64) (m i64) (a f64) (b f64)) -> f64-vec
+  (if (fx>= j m) q (queries (f64-vec-set q j (f64+ a (f64/ (f64* (f64- b a) (f64 j)) (f64 m)))) (fx+ j 1) m a b)))
+
+;; Repeats build + evaluation.
+(def- spline-reps ((x f64-vec) (y f64-vec) (q f64-vec) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0)
+    acc
+    (spline-reps x y q (fx- k 1) (f64-vec-sum (ip/spline-eval-vec (ok (ip/cubic-spline x y 'not-a-knot)) q)))))
+
+;; 100k-knot spline build plus 500k evaluations.
+(def- run-spline ((reps i64)) -> i64 !io
+  (let* ((xy (knots (f64-vec-make 100000 0.0) (f64-vec-make 100000 0.0) 0 100000))
+         (x (car xy))
+         (q (queries (f64-vec-make 500000 0.0) 0 500000 (f64-vec-ref x 0) (f64-vec-ref x 99999)))
+         (_w (spline-reps x (cdr xy) q 1 0.0))
+         (t0 (sys-time-ns))
+         (ck (spline-reps x (cdr xy) q reps 0.0))
+         (t1 (sys-time-ns)))
+    (emit "spline_100k" (fx- t1 t0) reps ck 0.0)))
+
+;; Sums 1,000 integrals over [0, 1 + k / 100] of 1 / (1 + c_k x^2) + sqrt(x), c_k = 1 + 0.01 k.
+(def- quad-batch ((k i64) (acc f64)) -> f64
+  (if (fx>= k 1000)
+    acc
+    (let* ((c (f64+ 1.0 (f64* 0.01 (f64 k))))
+           (q (ok (ip/quad (lambda ((x f64)) -> f64 (f64+ (f64/ 1.0 (f64+ 1.0 (f64* c (f64* x x)))) (f64sqrt x)))
+                           0.0 (f64+ 1.0 (f64/ (f64 k) 100.0)) 1.0e-10 1.0e-10 200))))
+      (quad-batch (fx+ k 1) (f64+ acc (ip/quadresult-value q))))))
+
+;; Repeats the quadrature batch.
+(def- quad-reps ((k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc (quad-reps (fx- k 1) (quad-batch 0 0.0))))
+
+;; 1,000 adaptive integrals.
+(def- run-quad ((reps i64)) -> i64 !io
+  (let* ((_w (quad-batch 0 0.0))
+         (t0 (sys-time-ns))
+         (ck (quad-reps reps 0.0))
+         (t1 (sys-time-ns)))
+    (emit "quad_1000" (fx- t1 t0) reps ck 0.0)))
+
+;; Dispatches the requested workload and repetition count from CLI args.
+(def main () -> i64 !io
+  (let* ((args (cli-args))
+         (wl (if (pairp args) (car args) "pcg_poisson200"))
+         (reps0 (if (and (pairp args) (pairp (cdr args))) (string-to-number (cadr args)) 3))
+         (reps (if (and (fixnump reps0) (fx> reps0 0)) reps0 3)))
+    (cond
+      ((equal wl "pcg_poisson200") (run-pcg reps))
+      ((equal wl "spmv_1c") (run-spmv "spmv_1c" nil reps))
+      ((equal wl "spmv_8c") (run-spmv "spmv_8c" t reps))
+      ((equal wl "vdp_rodas3") (run-vdp reps))
+      ((equal wl "lorenz_rk45") (run-lorenz reps))
+      ((equal wl "spline_100k") (run-spline reps))
+      ((equal wl "quad_1000") (run-quad reps))
+      (t (error (cat "unknown workload: " wl))))))

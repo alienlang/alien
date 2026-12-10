@@ -1,0 +1,237 @@
+#!/usr/bin/env alien-run
+;;; Exercise the native FFI streaming parsers without needing a C host.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print compilable fixture definitions, one per line.
+(def- fixture-source ((forms (list any))) -> str
+  (if (null forms) "" (cat (format-sexp (car forms)) "\n" (fixture-source (cdr forms)))))
+
+;; Build the native fixture for exact-copy, parser, and error parity checks.
+(def- parser-source () -> str
+  (fixture-source
+    '((def- check ((ok bool) (msg str)) -> bool !io
+        (if ok t (progn (print-err msg) nil)))
+      (def- payload ((p int) (i i64) (n i64)) -> bool !ffi
+        (if (= i n) t
+          (progn (ffi-write-u8 p i (+ 65 (fxmod i 26))) (payload p (+ i 1) n))))
+      (def- bytes-match ((p int) (off i64) (n i64) (i i64)) -> bool !ffi
+        (if (= i 128) t
+          (and (= (ffi-read-u8 p i) (if (and (>= i off) (< i (+ off n))) (+ 65 (fxmod (- i off) 26)) 165))
+               (bytes-match p off n (+ i 1)))))
+      (def- json-length ((src int) (dst int) (n i64) (end int) (cap int)) -> bool !ffi
+        (ffi-memset src 63 128)
+        (ffi-memset dst 165 128)
+        (ffi-write-u8 src 3 34)
+        (payload (ffi-ptr-add src 4) 0 n)
+        (ffi-write-u8 src (+ 4 n) 34)
+        (and (= (ffi-scan-copy-json-str dst 9 cap src 3 end) (+ 5 n))
+             (bytes-match dst 9 n 0)))
+      (def- json-lengths ((src int) (dst int) (ns (list i64))) -> bool (!ffi !io)
+        (if (null ns) t
+          (let ((n (car ns)))
+            (and (check (json-length src dst n (+ n 5) (+ 9 n)) (cat "tight string length " (str n)))
+                 (check (json-length src dst n 128 128) (cat "padded string length " (str n)))
+                 (json-lengths src dst (cdr ns))))))
+      (def- json-error ((src int) (dst int) (off int) (end int) (special int) (b int) (cap int) (want int)) -> bool (!ffi !io)
+        (ffi-memset src 120 128)
+        (ffi-memset dst 165 128)
+        (ffi-write-u8 src 3 34)
+        (ffi-write-u8 src special b)
+        (check (and (= (ffi-scan-copy-json-str dst 9 cap src off end) want)
+                    (bytes-match dst 0 0 0))
+               (cat "string error " (str want) " at byte " (str special) ": " (str b))))
+      (def- json-errors ((p int) (q int)) -> bool (!ffi !io)
+        (and (json-error p q 3 3 3 34 128 -2)
+             (json-error p q 0 128 6 34 128 -2)
+             (json-error p q 3 128 4 97 128 -2)
+             (json-error p q 3 21 21 34 128 -2)
+             (json-error p q 3 128 6 92 128 -1)
+             (json-error p q 3 128 36 92 128 -1)
+             (json-error p q 3 128 7 31 128 -1)
+             (json-error p q 3 128 43 0 128 -1)
+             (json-error p q 3 128 8 128 128 -1)
+             (json-error p q 3 128 60 255 128 -1)
+             (json-error p q 3 128 9 34 13 -4)
+             (json-error p q 3 128 70 34 74 -4)))
+      (def- overlap-bytes ((p int) (dst i64) (n i64) (i i64)) -> bool !ffi
+        (if (= i 128) t
+          (and (= (ffi-read-u8 p i)
+                  (cond
+                    ((and (>= i dst) (< i (+ dst n))) (+ 65 (fxmod (- i dst) 26)))
+                    ((or (= i 19) (= i (+ 20 n))) 34)
+                    ((and (>= i 20) (< i (+ 20 n))) (+ 65 (fxmod (- i 20) 26)))
+                    (t 165)))
+               (overlap-bytes p dst n (+ i 1)))))
+      (def- overlap ((p int) (dst i64) (n i64)) -> bool (!ffi !io)
+        (ffi-memset p 165 128)
+        (ffi-write-u8 p 19 34)
+        (payload (ffi-ptr-add p 20) 0 n)
+        (ffi-write-u8 p (+ 20 n) 34)
+        (check (and (= (ffi-scan-copy-json-str p dst 128 p 19 128) (+ 21 n))
+                    (overlap-bytes p dst n 0))
+               (cat "overlap length " (str n) " destination " (str dst))))
+      (def- number-case ((p int) (q int) (input str) (next int) (value int)) -> bool (!ffi !io)
+        (ffi-write-bytes p 128 (cat "xx" input))
+        (ffi-memset q 165 128)
+        (ffi-write-i64 q 9 4321)
+        (check (and (= (ffi-parse-i64-to p 2 (+ 2 (len input)) (ffi-ptr-add q 10) -1) next)
+                    (= (ffi-read-i64 q 9) value)
+                    (= (ffi-read-u8 q 8) 165) (= (ffi-read-u8 q 17) 165))
+               (cat "number case: " (format-sexp input))))
+      (def- numbers ((p int) (q int)) -> bool (!ffi !io)
+        (and (number-case p q "0" 3 0)
+             (number-case p q "-0," 4 0)
+             (number-case p q "1}" 3 1)
+             (number-case p q "-1 " 4 -1)
+             (number-case p q "42," 4 42)
+             (number-case p q "-42}" 5 -42)
+             (number-case p q "1765001234" 12 1765001234)
+             (number-case p q "9876543210123 " 15 9876543210123)
+             (number-case p q "9223372036854775807}" 21 9223372036854775807)
+             (number-case p q "-9223372036854775808" 22 -9223372036854775808)
+             (number-case p q "18446744073709551616" 22 0)
+             (number-case p q "" -2 4321)
+             (number-case p q "-" -2 4321)
+             (number-case p q "abc" -2 4321)
+             (number-case p q "-abc" -2 4321)
+             (number-case p q "+1" -2 4321)))
+      (def- trapped ((r any) (kind str)) -> bool
+        (and (eq (at r 0) 'err) (>= (string-find (at r 1) kind 0) 0)))
+      (def- bad-json ((p int)) -> bool (!ffi !try !io)
+        (and (check (trapped (xa-try (lambda () (ffi-scan-copy-json-str 0 0 0 p 0 0))) "null pointer") "JSON null")
+             (check (trapped (xa-try (lambda () (ffi-scan-copy-json-str p -1 0 p 0 0))) "out of bounds") "JSON negative offset")
+             (check (trapped (xa-try (lambda () (ffi-scan-copy-json-str p 3 2 p 0 0))) "out of bounds") "JSON reversed cap")
+             (check (trapped (xa-try (lambda () (ffi-scan-copy-json-str p 0 0 p 0 4611686018427387904))) "out of bounds") "JSON BigInt bound")
+             (check (trapped (xa-try (lambda () (ffi-scan-copy-json-str 18446744073709551615 0 1 p 0 0))) "overflow") "JSON destination wrap")
+             (check (trapped (xa-try (lambda () (ffi-scan-copy-json-str p 0 0 18446744073709551615 0 1))) "overflow") "JSON source wrap")
+             (check (= (ffi-scan-copy-json-str 2305843009213693952 0 0 2305843009213693952 0 0) -2) "JSON empty BigInt spans")))
+      (def- bad-number ((p int)) -> bool (!ffi !try !io)
+        (and (check (trapped (xa-try (lambda () (ffi-parse-i64-to 0 0 0 p 0))) "null pointer") "number null")
+             (check (trapped (xa-try (lambda () (ffi-parse-i64-to p 1 0 p 0))) "out of bounds") "number reversed span")
+             (check (trapped (xa-try (lambda () (ffi-parse-i64-to p 0 4611686018427387904 p 0))) "out of bounds") "number BigInt bound")
+             (check (trapped (xa-try (lambda () (ffi-parse-i64-to p 0 0 p (- 0 p)))) "null pointer") "number computed null")
+             (check (trapped (xa-try (lambda () (ffi-parse-i64-to 18446744073709551615 0 1 p 0))) "overflow") "number source wrap")
+             (check (trapped (xa-try (lambda () (ffi-parse-i64-to p 0 0 18446744073709551608 0))) "overflow") "number output end wrap")
+             (check (= (ffi-parse-i64-to 2305843009213693952 0 0 2305843009213693952 0) -2) "number empty BigInt spans")
+             (progn
+               (ffi-write-u8 p 0 55)
+               (check (and (= (ffi-parse-i64-to p 0 1 (+ p 2305843009213693952) -2305843009213693952) 1)
+                           (= (ffi-read-i64 p 0) 7)) "number valid rebased BigInt output"))))
+      (def xa-cli-main () -> i64 (!io !ffi !try)
+        (let* ((p (ffi-alloc-buf 128)) (q (ffi-alloc-buf 128))
+               (ok (and (json-lengths p q '(0 1 2 3 4 5 7 8 9 15 16 17 24 31 32 33 64))
+                        (json-errors p q) (overlap p 21 7) (overlap p 18 13)
+                        (overlap p 22 64) (overlap p 18 64) (overlap p 20 64)
+                        (numbers p q) (bad-json p) (bad-number p))))
+          (ffi-free-buf q 128)
+          (ffi-free-buf p 128)
+          (if ok (progn (print "W6C_PARSERS_OK") 0) 1))))))
+
+;; Test the runtime gate by applying native closures inside Tier-1 through rt_apply_list.
+(def- sandbox-source () -> str
+  (fixture-source
+    '((def xa-jit-compile-sandbox ((forms any) (symbols any) (base i64) (caps any)) -> any
+        (let* ((apply-addr (cdr (assoc "rt_apply_list" symbols)))
+               (data-off 65536)
+               (data-addr (+ base data-off))
+               ;; Return stub at offset 0; movabs $rt_apply_list,%rax; jmp *%rax at offset 16.
+               (text (bytes-concat
+                      (list (bytes-byte 195) (bytes-u64 0) (bytes-u32 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                            (bytes-byte 72) (bytes-byte 184) (bytes-u64 apply-addr) (bytes-byte 255) (bytes-byte 224))))
+               (data (bytes-concat
+                      (list "run" (bytes-u32 0) (bytes-byte 0) (bytes-u64 10272) (bytes-u64 (+ base 16))
+                            (bytes-u64 2) (bytes-u64 0) (bytes-u64 7) (bytes-u64 data-addr)
+                            (bytes-u64 (+ data-addr 8)) (bytes-u64 2)
+                            (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+          (list (+ data-off (len data)) data-off base (+ data-addr 48)
+                (+ data-addr 96) (+ data-addr 96) (list text (- (len text) data-off) data))))
+      (def- denied ((closure any) (args (list int))) -> bool (!jit !io)
+        (let ((r (xa-jit-sandbox '("rt_apply_list" 2) "run" (list closure args) "none" 1048576 100000)))
+          (if (and (eq (at r 0) 'err) (equal (at r 1) "Capability violation")) t
+            (progn (print-err (format-sexp r)) nil))))
+      (def xa-cli-main () -> i64 (!io !jit !ffi !dyn)
+        ;; Invalid pointers must yield the capability error before validation runs.
+        (if (and (denied ffi-scan-copy-json-str '(0 0 0 0 0 0)) (denied ffi-parse-i64-to '(0 0 0 0 0)))
+          (progn (print "W6C_SANDBOX_OK") 0)
+          1)))))
+
+;; Run one subprocess and report its full diagnostic on failure.
+(def- run ((label str) (cmd (list str)) (expected str)) -> bool (!io !exec)
+  (let* ((r (sys-exec cmd ""))
+         (ok (and (= (nth 0 r) 0) (or (equal expected "") (equal (s/trim (nth 1 r)) expected)))))
+    (if ok (print (cat "[PASS] " label))
+      (print-err (cat "[FAIL] " label ": " (str (nth 0 r)) "\n" (nth 1 r) (nth 2 r))))
+    ok))
+
+;; Match only actual disassembled instructions and reject any x86-64 stack frame or ordinary call.
+(def- frameless ((dump str) (obj str) (sym str)) -> bool (!io !exec)
+  (run (cat "frameless " sym)
+       (list "sh" "-c"
+             "out=$(\"$1\" -d --disassemble=\"$2\" \"$3\") || exit 1; printf '%s\\n' \"$out\" | grep -F \"<$2>:\" >/dev/null || exit 1; if printf '%s\\n' \"$out\" | grep -E '[[:space:]](push[qwl]?|call[qwl]?)[[:space:]]|[[:space:]]sub[qwl]?[[:space:]].*%rsp'; then exit 1; fi"
+             "sh" dump sym obj) ""))
+
+;; Test emitted machine code separately from native program execution.
+(def- disassembly ((src str) (obj str)) -> bool (!io !fs-ro !exec)
+  (let ((dump (sh/which "objdump")))
+    (if (null dump)
+      (progn (print "[SKIP] x86-64 frameless disassembly: objdump not found") t)
+      (and (run "x86-64 object" (list "build/alien" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" obj) "")
+           (frameless dump obj "rt_ffi_scan_copy_json_str")
+           (frameless dump obj "rt_ffi_scan_copy_json_str_long")
+           (frameless dump obj "rt_ffi_json_copy_span")
+           (frameless dump obj "rt_ffi_parse_i64_to")))))
+
+;; Assert that the interpreter recognizes these names but refuses foreign memory operations.
+(def- eval-refuses ((name str) (args str)) -> bool (!io !exec)
+  (let* ((r (sys-exec (list "build/alien-eval" "--eval" (cat "(" name " " args ")")) ""))
+         (msg (cat (nth 1 r) (nth 2 r)))
+         (ok (and (not (= (nth 0 r) 0)) (s/contains msg "cannot execute foreign memory builtin") (s/contains msg name))))
+    (if ok (print (cat "[PASS] alien-eval refuses " name)) (print-err msg))
+    ok))
+
+;; Cross-build and, where available, run exactly the same AArch64 Linux binaries.
+(def- linux-mode ((src str) (out str) (target str) (opt str) (runner (list str))) -> bool (!io !exec)
+  (and (run (cat target " " opt " compile")
+         (list "build/alien" opt "--target" target "--file" src "--out-elf" out) "")
+       (if (null runner)
+         (progn (print (cat "[SKIP] " target " " opt " run: qemu-aarch64 not found")) t)
+         (run (cat target " " opt " run") (append runner (list out)) "W6C_PARSERS_OK"))))
+
+;; Run native, emulated, sandbox, and disassembly gates using private temporary files.
+(def- run-suite ((tmp str)) -> bool (!io !fs !exec)
+  (let* ((src (cat tmp "/parser.aln")) (sb (cat tmp "/sandbox.aln"))
+         (o1 (cat tmp "/parser-o1")) (o2 (cat tmp "/parser-o2"))
+         (a64 (cat tmp "/parser-a64")) (qemu (sh/which "qemu-aarch64"))
+         (arm-runner (if (null qemu) nil (list "timeout" "120" qemu)))
+         (native-runner (list "timeout" "120")))
+    (write-file src (parser-source))
+    (write-file sb (sandbox-source))
+    (let* ((x1 (linux-mode src o1 "x86-64-linux" "-O1" native-runner))
+           (x2 (linux-mode src o2 "x86-64-linux" "-O2" native-runner))
+           (gc (and x2 (run "x86-64 GC64K" (append native-runner (list o2 "--gc-size" "65536")) "W6C_PARSERS_OK")))
+           (a1 (linux-mode src a64 "aarch64-linux" "-O1" arm-runner))
+           (a2 (linux-mode src a64 "aarch64-linux" "-O2" arm-runner))
+           (arm-gc (if (null arm-runner)
+                     (progn (print "[SKIP] AArch64 GC64K: qemu-aarch64 not found") t)
+                     (and a2 (run "AArch64 GC64K" (append arm-runner (list a64 "--gc-size" "65536")) "W6C_PARSERS_OK"))))
+           (apple (run "aarch64-apple-darwin cross-compile"
+                    (list "build/alien" "-O2" "--target" "aarch64-apple-darwin" "--file" src "--out-obj" (cat tmp "/apple.o")) ""))
+           (sb-bin (cat tmp "/sandbox"))
+           (sb-ok (and (run "Tier-1 fixture compile" (list "build/alien" "-O2" "--file" sb "--out-elf" sb-bin) "")
+                       (run "Tier-1 runtime refuses both FFI closures before validation"
+                         (append native-runner (list sb-bin)) "W6C_SANDBOX_OK")))
+           (e1 (eval-refuses "ffi-scan-copy-json-str" "1 0 0 1 0 0"))
+           (e2 (eval-refuses "ffi-parse-i64-to" "1 0 0 1 0"))
+           (dis (disassembly src (cat tmp "/parser.o"))))
+      (and x1 x2 gc a1 a2 arm-gc apple sb-ok e1 e2 dis))))
+
+;; Keep inputs and outputs available for diagnosis when any gate fails.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((tmp (sh/mktemp-dir "alien-ffi-streaming")))
+    (cond
+      ((null tmp)
+       (progn (print-err "could not create a private test directory") 1))
+      ((run-suite tmp) (progn (sys-exec (list "rm" "-rf" "--" tmp) "") 0))
+      (t (progn (print-err (cat "test files retained at " tmp)) 1)))))

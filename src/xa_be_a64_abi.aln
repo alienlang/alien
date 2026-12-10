@@ -1,0 +1,2975 @@
+;;; src/xa_be_a64_abi.aln -- AArch64 Runtime ABI Descriptors, Register Map, Frame Layout, Low-Level Emitter & MIR Builder (sections 2-4)
+;;; Shard of the AArch64 AIR-L backend kit (src/xa_be_a64.aln holds the module overview and shard list);
+;;; pure Stage-0, xa-be-a64- namespace.
+
+;;; ============================================================================
+;;; 2. Runtime ABI Descriptors, Register Map & Counted Frame Layout
+;;; ============================================================================
+
+;; Return the 38 caller-saved AArch64 registers (x0..x15, d0..d7, d16..d29) clobbered across calls.
+(def xa-be-a64-c-clobbers () -> xa-be-a64-str-list
+  '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7"
+    "x8" "x9" "x10" "x11" "x12" "x13" "x14" "x15"
+    "d0" "d1" "d2" "d3" "d4" "d5" "d6" "d7"
+    "d16" "d17" "d18" "d19" "d20" "d21" "d22" "d23"
+    "d24" "d25" "d26" "d27" "d28" "d29"))
+
+;; Identify runtime functions using the variadic `(x0=argc, x1=argv_ptr)` ABI rather than fixed arg regs.
+(def xa-be-a64-rt-variadic-p ((rt-name str)) -> bool
+  (case (len rt-name)
+    (8 (or (equal rt-name "rt_b_vec") (equal rt-name "rt_b_add")
+           (equal rt-name "rt_b_sub") (equal rt-name "rt_b_mul")))
+    (9 (equal rt-name "rt_b_list"))
+    (10 (or (equal rt-name "rt_b_print") (equal rt-name "rt_b_apply") (equal rt-name "rt_b_error")))
+    (11 (equal rt-name "rt_b_append"))
+    (12 (or (equal rt-name "rt_b_funcall") (equal rt-name "rt_b_map_new")))
+    (13 (equal rt-name "rt_b_fx_sub_v"))
+    (14 (equal rt-name "rt_b_print_err"))
+    (18 (equal rt-name "rt_b_string_append"))
+    (19 (equal rt-name "rt_b_xa_jit_sandbox"))
+    (25 (equal rt-name "rt_b_xa_jit_sandbox_stats"))
+    (28 (equal rt-name "rt_b_xa_jit_sandbox_isolated"))
+    (else nil)))
+
+;; Whitelist runtime helpers proven not to allocate or trigger GC so call.rt sites need no safepoint.
+(def xa-be-a64-rt-nogc-p ((rt-name str)) -> bool
+  (if (or (xa-word-rt-nogc-p rt-name) (xa-air-ffi-nogc-p rt-name)) t (case (len rt-name)
+    (6 (equal rt-name "rt_cmp"))
+    (7 (or (equal rt-name "rt_b_eq") (equal rt-name "rt_b_lt") (equal rt-name "rt_b_gt")
+           (equal rt-name "rt_b_le") (equal rt-name "rt_b_ge")))
+    (8 (or (equal rt-name "rt_b_not") (equal rt-name "rt_cmp_i")
+           (equal rt-name "rt_b_len") (equal rt-name "rt_b_nth")))
+    (9 (or (equal rt-name "rt_b_fxor") (equal rt-name "rt_b_null") (equal rt-name "rt_b_vecp")
+           (equal rt-name "rt_b_mapp") (equal rt-name "rt_b_pidp") (equal rt-name "rt_b_f64p")))
+    (10 (or (equal rt-name "rt_b_fx_lt") (equal rt-name "rt_b_fx_gt") (equal rt-name "rt_b_fx_le")
+            (equal rt-name "rt_b_fx_ge") (equal rt-name "rt_b_fx_eq") (equal rt-name "rt_b_fxand")
+            (equal rt-name "rt_b_fxxor") (equal rt-name "rt_b_fxshl") (equal rt-name "rt_b_fxshr")
+            (equal rt-name "rt_b_pairp") (equal rt-name "rt_b_equal") (equal rt-name "rt_el_core")))
+    (11 (or (equal rt-name "rt_b_fx_add") (equal rt-name "rt_b_fx_sub") (equal rt-name "rt_b_fx_mul")
+            (equal rt-name "rt_b_fx_div") (equal rt-name "rt_b_fx_mod") (equal rt-name "rt_b_slicep")
+            (equal rt-name "rt_b_length") (equal rt-name "rt_b_f64_lt") (equal rt-name "rt_b_f64_gt")
+            (equal rt-name "rt_b_f64_eq") (equal rt-name "rt_rem_slot") (equal rt-name "rt_b_num_eq")
+            (equal rt-name "rt_f64_both")))
+    (12 (or (equal rt-name "rt_b_symbolp") (equal rt-name "rt_b_stringp") (equal rt-name "rt_b_numberp")
+            (equal rt-name "rt_b_futurep") (equal rt-name "rt_b_u8_vecp") (equal rt-name "rt_b_vec_len")
+            (equal rt-name "rt_b_map_len") (equal rt-name "rt_slice_chk") (equal rt-name "rt_b_map_has")
+            (equal rt-name "rt_b_map_get") (equal rt-name "rt_f64_unbox") (equal rt-name "rt_crc32c_hw")))
+    (13 (or (equal rt-name "rt_b_fx_sub_v") (equal rt-name "rt_b_f64_vecp") (equal rt-name "rt_b_i64_vecp")
+            (equal rt-name "rt_b_f32_vecp") (equal rt-name "rt_b_i32_vecp") (equal rt-name "rt_equal_bool")
+            (equal rt-name "rt_b_slice_eq") (equal rt-name "rt_val_to_i64") (equal rt-name "rt_ryu_ent_mv")
+            (equal rt-name "rt_ryu_format")))
+    (14 (or (equal rt-name "rt_b_functionp") (equal rt-name "rt_b_slice_len") (equal rt-name "rt_b_char_code")
+            (equal rt-name "rt_b_slice_ref") (equal rt-name "rt_arena_enter") (equal rt-name "rt_big_cmp_abs")))
+    (15 (or (equal rt-name "rt_b_u8_vec_len") (equal rt-name "rt_b_u8_vec_ref") (equal rt-name "rt_b_u8_vec_sum")
+            (equal rt-name "rt_str_range_eq") (equal rt-name "rt_b_bytes_byte") (equal rt-name "rt_b_unix_close")))
+    (16 (or (equal rt-name "rt_b_f64_vec_len") (equal rt-name "rt_b_i64_vec_len") (equal rt-name "rt_b_f32_vec_len")
+            (equal rt-name "rt_b_i32_vec_len") (equal rt-name "rt_b_string_find") (equal rt-name "rt_b_i32_vec_ref")
+            (equal rt-name "rt_b_u8_vec_find") (equal rt-name "rt_b_map_get_raw") (equal rt-name "rt_b_map_has_raw")
+            (equal rt-name "rt_arena_exit_mv")))
+    (17 (or (equal rt-name "rt_b_char_code_at") (equal rt-name "rt_b_string_eq_at")
+            (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_val_to_raw_i64")
+            (equal rt-name "rt_w1d_in_nursery")))
+    (18 (or (equal rt-name "rt_b_string_length") (equal rt-name "rt_b_bytes_skip_ws")
+            (equal rt-name "rt_arena_unwind_to") (equal rt-name "rt_b_recv_deadline")
+            (equal rt-name "rt_b_f64_vec_sum_u") (equal rt-name "rt_b_f64_vec_dot_u")))
+    (19 (or (equal rt-name "rt_b_recv_stash_put") (equal rt-name "rt_b_shm_ring_close")
+            (equal rt-name "rt_w1d_vec_writable")))
+    (20 (or (equal rt-name "rt_map_get_str_range") (equal rt-name "rt_b_map_get_sym_raw")
+            (equal rt-name "rt_b_map_has_sym_raw") (equal rt-name "rt_b_bytes_find_byte")
+            (equal rt-name "rt_b_recv_stash_take") (equal rt-name "rt_b_shm_ring_attach")
+            (equal rt-name "rt_sha1_blocks_shani")))
+    (22 (equal rt-name "rt_sha256_blocks_shani"))
+    (24 (equal rt-name "rt_arena_unwind_to_depth"))
+    (25 (equal rt-name "rt_b_bytes_find_non_ascii"))
+    (28 (equal rt-name "rt_b_bytes_find_html_special"))
+    (else nil))))
+
+;; Length-bucketed O(1) lookup table for all fixed-arity AArch64 runtime helpers (0, 1, 2, 3, 4, or 7 args; -1 if unknown).
+(def xa-be-a64-rt-fixed-arity-1 (rt-name)
+  (cond ((xa-word-rt-arity2-p rt-name) 2) ((xa-word-rt-arity1-p rt-name) 1) ((xa-word-rt-arity4-p rt-name) 4)
+        ((xa-word-rt-arity3-p rt-name) 3) ((xa-word-rt-arity5-p rt-name) 5) ((xa-word-rt-arity6-p rt-name) 6)
+        ((xa-word-rt-arity7-p rt-name) 7) ((xa-word-rt-arity8-p rt-name) 8)
+        (t (case (len rt-name)
+    (6
+     (cond
+       ((equal rt-name "rt_neg") 1)
+       ((equal rt-name "rt_cmp") 2)
+       (t -1)))
+    (7
+     (if (or (equal rt-name "rt_add2") (equal rt-name "rt_b_at") (equal rt-name "rt_b_eq")
+             (equal rt-name "rt_b_ge") (equal rt-name "rt_b_gt") (equal rt-name "rt_b_le")
+             (equal rt-name "rt_b_lt") (equal rt-name "rt_div2") (equal rt-name "rt_mod2")
+             (equal rt-name "rt_mul2") (equal rt-name "rt_sub2"))
+       2
+       -1))
+    (8
+     (cond
+       ((or (equal rt-name "rt_alloc") (equal rt-name "rt_b_car") (equal rt-name "rt_b_cdr")
+            (equal rt-name "rt_b_f64") (equal rt-name "rt_b_int") (equal rt-name "rt_b_len")
+            (equal rt-name "rt_b_not") (equal rt-name "rt_b_str") (equal rt-name "rt_b_sym"))
+        1)
+       ((or (equal rt-name "rt_b_elt") (equal rt-name "rt_b_nth") (equal rt-name "rt_cmp_i")) 2)
+       ((equal rt-name "rt_b_put") 3)
+       (t -1)))
+    (9
+     (cond
+       ((or (equal rt-name "rt_b_recv") (equal rt-name "rt_b_self")) 0)
+       ((or (equal rt-name "rt_b_caar") (equal rt-name "rt_b_cadr") (equal rt-name "rt_b_cdar")
+            (equal rt-name "rt_b_cddr") (equal rt-name "rt_b_f64p") (equal rt-name "rt_b_mapp")
+            (equal rt-name "rt_b_null") (equal rt-name "rt_b_pidp") (equal rt-name "rt_b_vecp"))
+        1)
+       ((or (equal rt-name "rt_b_cons") (equal rt-name "rt_b_fxor")
+            (equal rt-name "rt_b_pmap") (equal rt-name "rt_b_send"))
+        2)
+       (t -1)))
+    (10
+     (cond
+       ((or (equal rt-name "rt_b_force") (equal rt-name "rt_b_pairp") (equal rt-name "rt_f64_box")) 1)
+       ((or (equal rt-name "rt_b_assoc") (equal rt-name "rt_b_equal") (equal rt-name "rt_b_fx_eq")
+            (equal rt-name "rt_b_fx_ge") (equal rt-name "rt_b_fx_gt") (equal rt-name "rt_b_fx_le")
+            (equal rt-name "rt_b_fx_lt") (equal rt-name "rt_b_fxand") (equal rt-name "rt_b_fxshl")
+            (equal rt-name "rt_b_fxshr") (equal rt-name "rt_b_fxxor") (equal rt-name "rt_b_spawn"))
+        2)
+       ((equal rt-name "rt_b_slice") 3)
+       ((equal rt-name "rt_b_pfold") 4)
+       (t -1)))
+    (11
+     (cond
+       ((or (equal rt-name "rt_b_future") (equal rt-name "rt_b_length") (equal rt-name "rt_b_sha256")
+            (equal rt-name "rt_b_slicep") (equal rt-name "rt_b_xa_try"))
+        1)
+       ((or (equal rt-name "rt_b_f64_eq") (equal rt-name "rt_b_f64_gt") (equal rt-name "rt_b_f64_lt")
+            (equal rt-name "rt_b_fx_add") (equal rt-name "rt_b_fx_div") (equal rt-name "rt_b_fx_mod")
+            (equal rt-name "rt_b_fx_mul") (equal rt-name "rt_b_fx_sub") (equal rt-name "rt_b_member")
+            (equal rt-name "rt_b_num_eq") (equal rt-name "rt_rem_slot"))
+        2)
+       ((equal rt-name "rt_call_clo") 3)
+       (t -1)))
+    (12
+     (cond
+       ((or (equal rt-name "rt_b_futurep") (equal rt-name "rt_b_map_len") (equal rt-name "rt_b_monitor")
+            (equal rt-name "rt_b_numberp") (equal rt-name "rt_b_par_run") (equal rt-name "rt_b_reverse")
+            (equal rt-name "rt_b_stringp") (equal rt-name "rt_b_symbolp") (equal rt-name "rt_b_u8_vecp")
+            (equal rt-name "rt_b_vec_len") (equal rt-name "rt_f64_unbox"))
+        1)
+       ((or (equal rt-name "rt_b_f64_add") (equal rt-name "rt_b_f64_div") (equal rt-name "rt_b_f64_mul")
+            (equal rt-name "rt_b_f64_sub") (equal rt-name "rt_b_map_del") (equal rt-name "rt_b_map_get")
+            (equal rt-name "rt_b_map_has") (equal rt-name "rt_b_vec_ref") (equal rt-name "rt_vref_f64s")
+            (equal rt-name "rt_vref_i64s") (equal rt-name "rt_add2_fold") (equal rt-name "rt_sub2_fold")
+            (equal rt-name "rt_mul2_fold"))
+        2)
+       ((or (equal rt-name "rt_b_map_put") (equal rt-name "rt_b_vec_set") (equal rt-name "rt_slice_chk")
+            (equal rt-name "rt_crc32c_hw"))
+        3)
+       ((equal rt-name "rt_alloc_clo") 4)
+       (t -1)))
+    (13
+     (cond
+       ((or (equal rt-name "rt_b_cli_args") (equal rt-name "rt_b_make_map") (equal rt-name "rt_b_sys_argv")) 0)
+       ((or (equal rt-name "rt_arena_exit") (equal rt-name "rt_b_f32_vecp") (equal rt-name "rt_b_f64_sqrt")
+            (equal rt-name "rt_b_f64_vecp") (equal rt-name "rt_b_i32_vecp") (equal rt-name "rt_b_i64_vecp")
+            (equal rt-name "rt_b_map_keys") (equal rt-name "rt_b_sys_stat") (equal rt-name "rt_i64_to_val")
+            (equal rt-name "rt_sb_longjmp") (equal rt-name "rt_u64_to_val") (equal rt-name "rt_val_to_i64"))
+        1)
+       ((or (equal rt-name "rt_b_make_pid") (equal rt-name "rt_b_pmap_vec") (equal rt-name "rt_b_slice_eq")
+            (equal rt-name "rt_b_sys_exec") (equal rt-name "rt_equal_bool"))
+        2)
+       ((or (equal rt-name "rt_b_map_fold") (equal rt-name "rt_ryu_format")) 3)
+       (t -1)))
+    (14
+     (cond
+       ((or (equal rt-name "rt_arena_enter") (equal rt-name "rt_b_read_line")) 0)
+       ((or (equal rt-name "rt_b_bytes_u32") (equal rt-name "rt_b_bytes_u64") (equal rt-name "rt_b_char_code")
+            (equal rt-name "rt_b_functionp") (equal rt-name "rt_b_mmap_file") (equal rt-name "rt_b_print_str")
+            (equal rt-name "rt_b_proc_wait") (equal rt-name "rt_b_read_file") (equal rt-name "rt_b_slice_len")
+            (equal rt-name "rt_b_sys_lstat") (equal rt-name "rt_b_sys_mkdir"))
+        1)
+       ((or (equal rt-name "rt_b_map_merge") (equal rt-name "rt_b_slice_ref")
+            (equal rt-name "rt_cstr_to_num") (equal rt-name "rt_str_append2"))
+        2)
+       ((equal rt-name "rt_b_substring") 3)
+       (t -1)))
+    (15
+     (cond
+       ((equal rt-name "rt_b_sys_getcwd") 0)
+       ((or (equal rt-name "rt_b_bytes_byte") (equal rt-name "rt_b_f64_to_int") (equal rt-name "rt_b_f64_to_str")
+            (equal rt-name "rt_b_parse_lisp") (equal rt-name "rt_b_proc_spawn") (equal rt-name "rt_b_sys_unlink")
+            (equal rt-name "rt_b_u8_vec_len") (equal rt-name "rt_b_u8_vec_sum") (equal rt-name "rt_b_unix_close")
+            (equal rt-name "rt_f64_box_slow") (equal rt-name "rt_fbip_reverse"))
+        1)
+       ((or (equal rt-name "rt_b_proc_write") (equal rt-name "rt_b_string_ref") (equal rt-name "rt_b_sys_rename")
+            (equal rt-name "rt_b_u8_vec_ref") (equal rt-name "rt_b_unix_write") (equal rt-name "rt_b_write_file")
+            (equal rt-name "rt_call_clo_vec"))
+        2)
+       ((or (equal rt-name "rt_b_u8_vec_set") (equal rt-name "rt_fbip_map_put") (equal rt-name "rt_fbip_vec_set")) 3)
+       ((or (equal rt-name "rt_clone_thread") (equal rt-name "rt_str_range_eq")) 4)
+       (t -1)))
+    (16
+     (cond
+       ((or (equal rt-name "rt_arena_exit_mv") (equal rt-name "rt_b_sys_time_ns") (equal rt-name "rt_ffi_state_get")) 0)
+       ((or (equal rt-name "rt_b_f32_vec_len") (equal rt-name "rt_b_f32_vec_sum") (equal rt-name "rt_b_f64_vec_len")
+            (equal rt-name "rt_b_f64_vec_sum") (equal rt-name "rt_b_format_sexp") (equal rt-name "rt_b_i32_vec_len")
+            (equal rt-name "rt_b_i32_vec_sum") (equal rt-name "rt_b_i64_vec_len") (equal rt-name "rt_b_i64_vec_sum")
+            (equal rt-name "rt_b_sys_readdir") (equal rt-name "rt_b_unix_accept") (equal rt-name "rt_b_unix_listen")
+            (equal rt-name "rt_ffi_state_set") (equal rt-name "rt_unwind_return"))
+        1)
+       ((or (equal rt-name "rt_b_append_file") (equal rt-name "rt_b_f32_vec_add") (equal rt-name "rt_b_f32_vec_dot")
+            (equal rt-name "rt_b_f32_vec_ref") (equal rt-name "rt_b_f64_vec_add") (equal rt-name "rt_b_f64_vec_dot")
+            (equal rt-name "rt_b_f64_vec_mul") (equal rt-name "rt_b_f64_vec_ref") (equal rt-name "rt_b_hmac_sha256")
+            (equal rt-name "rt_b_i32_vec_add") (equal rt-name "rt_b_i32_vec_dot") (equal rt-name "rt_b_i32_vec_ref")
+            (equal rt-name "rt_b_i64_vec_ref") (equal rt-name "rt_b_map_get_raw") (equal rt-name "rt_b_map_has_raw")
+            (equal rt-name "rt_b_node_listen") (equal rt-name "rt_b_string_join") (equal rt-name "rt_b_u8_vec_make"))
+        2)
+       ((or (equal rt-name "rt_b_f32_vec_set") (equal rt-name "rt_b_f64_vec_set") (equal rt-name "rt_b_i32_vec_set")
+            (equal rt-name "rt_b_i64_vec_set") (equal rt-name "rt_b_string_find") (equal rt-name "rt_b_u8_vec_find")
+            (equal rt-name "rt_b_xa_jit_call"))
+        3)
+       (t -1)))
+    (else (xa-be-a64-rt-fixed-arity-1-g2 rt-name))))))
+
+;; Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
+;; respect the function size cap; it also holds the original fallback.
+(def- xa-be-a64-rt-fixed-arity-1-g2 (rt-name)
+  (case (len rt-name)
+    (17
+     (cond
+       ((or (equal rt-name "rt_b_bytes_concat") (equal rt-name "rt_b_recv_timeout") (equal rt-name "rt_b_sys_readlink")
+            (equal rt-name "rt_b_unix_connect") (equal rt-name "rt_b_write_stdout") (equal rt-name "rt_f64_to_str_raw")
+            (equal rt-name "rt_ffi_handle_new") (equal rt-name "rt_ffi_handle_get")
+            (equal rt-name "rt_val_to_raw_i64"))
+        1)
+       ((or (equal rt-name "rt_b_bytes_i64_at") (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_b_bytes_u64_at")
+            (equal rt-name "rt_b_bytes_find_non_ascii")
+            (equal rt-name "rt_b_char_code_at") (equal rt-name "rt_b_f32_vec_make") (equal rt-name "rt_b_i32_vec_make")
+            (equal rt-name "rt_b_i64_vec_make") (equal rt-name "rt_ffi_handle_set")
+            (equal rt-name "rt_ffi_handle_put"))
+        2)
+       ((or (equal rt-name "rt_b_f64_vec_axpy") (equal rt-name "rt_b_node_connect") (equal rt-name "rt_b_string_eq_at")) 3)
+       (t -1)))
+    (18
+     (cond
+       ((or (equal rt-name "rt_b_print_err_str") (equal rt-name "rt_b_recv_deadline")
+            (equal rt-name "rt_b_recv_mbox_raw") (equal rt-name "rt_b_string_length")
+            (equal rt-name "rt_b_f64_vec_sum_u") (equal rt-name "rt_ffi_handle_free")
+            (equal rt-name "rt_ffi_handle_take"))
+        1)
+       ((or (equal rt-name "rt_arena_unwind_to") (equal rt-name "rt_b_bytes_skip_ws")
+            (equal rt-name "rt_b_f32_vec_scale") (equal rt-name "rt_b_f64_vec_scale") (equal rt-name "rt_b_write_elf_raw")
+            (equal rt-name "rt_b_f64_vec_dot_u"))
+        2)
+       ((equal rt-name "rt_b_shm_ring_call") 3)
+       (t -1)))
+    (19
+     (cond
+       ((or (equal rt-name "rt_b_format_program") (equal rt-name "rt_b_map_from_pairs")
+            (equal rt-name "rt_b_proc_read_line") (equal rt-name "rt_b_recv_stash_put")
+            (equal rt-name "rt_b_shm_ring_close") (equal rt-name "rt_b_unix_read_line"))
+        1)
+       ((or (equal rt-name "rt_str_range_to_str") (equal rt-name "rt_str_range_to_sym")) 3)
+       ((equal rt-name "rt_jit_invoke_tramp") 7)
+       ;; GPR arguments only (as on x86-64): the f64 scalar travels in d0
+       ((equal rt-name "rt_b_f64_vec_axpy_u") 2)
+       (t -1)))
+    (20
+     (cond
+       ((equal rt-name "rt_b_recv_stash_take") 0)
+       ((or (equal rt-name "rt_b_shm_ring_attach") (equal rt-name "rt_b_slice_to_string")
+            (equal rt-name "rt_b_slice_to_symbol") (equal rt-name "rt_b_string_downcase")
+            (equal rt-name "rt_b_f64_vec_scale_u") (equal rt-name "rt_ffi_handle_poison")) 1)
+       ((or (equal rt-name "rt_b_bytes_scan_atom") (equal rt-name "rt_b_map_get_sym_raw") (equal rt-name "rt_b_map_has_sym_raw")) 2)
+       ((or (equal rt-name "rt_b_bytes_find_byte") (equal rt-name "rt_b_bytes_patch_u32")
+            (equal rt-name "rt_ffi_f64_dot_ptr_u") (equal rt-name "rt_sha1_blocks_shani")) 3)
+       ((equal rt-name "rt_map_get_str_range") 4)
+       (t -1)))
+    (21
+     (cond
+       ((equal rt-name "rt_b_sys_wall_seconds") 0)
+       ((or (equal rt-name "rt_b_number_to_string") (equal rt-name "rt_b_string_to_number")
+            (equal rt-name "rt_b_string_to_symbol") (equal rt-name "rt_b_symbol_to_string")
+            (equal rt-name "rt_b_u8_vec_from_list") (equal rt-name "rt_ffi_handle_valid_p"))
+        1)
+       ((equal rt-name "rt_b_bytes_write_file") 3)
+       (t -1)))
+    (22
+     (cond
+       ((or (equal rt-name "rt_b_f32_vec_from_list") (equal rt-name "rt_b_f64_vec_from_list")
+            (equal rt-name "rt_b_i32_vec_from_list") (equal rt-name "rt_b_i64_vec_from_list"))
+        1)
+       ((equal rt-name "rt_fbip_f64_vec_axpy_u") 2)
+       ((equal rt-name "rt_sha256_blocks_shani") 3)
+       (t -1)))
+    (23 (if (equal rt-name "rt_b_unix_write_bounded") 3 -1))
+    (24 (if (equal rt-name "rt_arena_unwind_to_depth") 2 -1))
+    (27 (if (equal rt-name "rt_b_unix_read_line_bounded") 3 -1))
+    (28 (if (equal rt-name "rt_b_bytes_find_html_special") 2 -1))
+    (else -1)))
+
+;; Legacy alias forwarding to O(1) length-bucketed `xa-be-a64-rt-fixed-arity-1`.
+(def xa-be-a64-rt-fixed-arity-2 (rt-name)
+  (xa-be-a64-rt-fixed-arity-1 rt-name))
+
+;; Build the AArch64 runtime ABI descriptor `(name arity variadic-p gc-p clobbers kind)`.
+(def xa-be-a64-rt-abi (rt-name)
+  (let* ((var-p (xa-be-a64-rt-variadic-p rt-name))
+         (arity (if var-p -1 (xa-be-a64-rt-fixed-arity-1 rt-name)))
+         (gc-p (not (xa-be-a64-rt-nogc-p rt-name)))
+         (clobs (xa-be-a64-c-clobbers))
+         (kind (if var-p 'variadic 'fixed)))
+    (list rt-name arity var-p gc-p clobs kind)))
+
+;; Map an AArch64 GPR name (`"x0"`..`"x30"`, `"sp"`) to register number 0..31, or -1.
+(def xa-be-a64-gpr-id (rname)
+  (if (not (stringp rname))
+    -1
+    (let ((n (len rname)))
+      (cond
+        ((fx= n 2)
+         (let ((c0 (at rname 0)) (c1 (at rname 1)))
+           (cond
+             ((and (fx= c0 120) (fx>= c1 48) (fx<= c1 57)) (fx- c1 48))
+             ((and (fx= c0 115) (fx= c1 112)) 31)
+             (t -1))))
+        ((and (fx= n 3) (fx= (at rname 0) 120))
+         (let ((c1 (at rname 1)) (c2 (at rname 2)))
+           (cond
+             ((and (fx= c1 49) (fx>= c2 48) (fx<= c2 57)) (fx+ 10 (fx- c2 48)))
+             ((and (fx= c1 50) (fx>= c2 48) (fx<= c2 57)) (fx+ 20 (fx- c2 48)))
+             ((and (fx= c1 51) (fx= c2 48)) 30)
+             (t -1))))
+        (t -1)))))
+
+;; Map an AArch64 FP/SIMD register name (`"d0"`..`"d31"`) to register number 0..31, or -1.
+(def xa-be-a64-fpr-id (rname)
+  (if (not (stringp rname))
+    -1
+    (let ((n (len rname)))
+      (cond
+        ((and (fx= n 2) (fx= (at rname 0) 100))
+         (let ((c1 (at rname 1)))
+           (if (and (fx>= c1 48) (fx<= c1 57)) (fx- c1 48) -1)))
+        ((and (fx= n 3) (fx= (at rname 0) 100))
+         (let ((c1 (at rname 1)) (c2 (at rname 2)))
+           (cond
+             ((and (fx= c1 49) (fx>= c2 48) (fx<= c2 57)) (fx+ 10 (fx- c2 48)))
+             ((and (fx= c1 50) (fx>= c2 48) (fx<= c2 57)) (fx+ 20 (fx- c2 48)))
+             ((and (fx= c1 51) (or (fx= c2 48) (fx= c2 49))) (fx+ 30 (fx- c2 48)))
+             (t -1))))
+        (t -1)))))
+
+;; Frame descriptor (28-element vector, indices 0..27):
+;; (vec 'a64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
+;;      stage-start saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs
+;;      raw-off-map tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
+;;      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes csp-call-sites)
+;; Frame accessor: whether the prologue writes a GC-scanned slot count at `[x29 - 8]`.
+(def xa-be-a64-fr-counted-p (fr) (at fr 1))
+;; Frame accessor: whether the leaf function omits `stp x29, x30` and stack frame allocation.
+(def xa-be-a64-fr-frameless-p (fr) (at fr 2))
+;; Frame accessor: number of RA-allocated GC spill slots plus saved callee-root slots.
+(def xa-be-a64-fr-n-gc-ra (fr) (at fr 3))
+;; Frame accessor: peak GC-rooted staging slots needed for variadic/closure calls, closures, or arena exits.
+(def xa-be-a64-fr-max-stage (fr) (at fr 4))
+;; Frame accessor: total GC-scanned slots below `[x29 - 8]`, padded so `(1 + n-tot)` is even for 16B alignment.
+(def xa-be-a64-fr-n-tot (fr) (at fr 5))
+;; Frame accessor: starting GC-slot index of the reusable call/closure staging area.
+(def xa-be-a64-fr-stage-start (fr) (at fr 6))
+;; Frame accessor: callee-saved GC-root GPR names (`x19..x22`) preserved by this function.
+(def xa-be-a64-fr-saved-roots (fr) (at fr 7))
+;; Frame accessor: `(reg . fp-off)` save offsets for callee-saved root GPRs in uncounted frames.
+(def xa-be-a64-fr-saved-raw-offs (fr) (at fr 8))
+;; Frame accessor: `(reg . fp-off)` save offsets for raw callee-saved GPRs (`x23..x25`).
+(def xa-be-a64-fr-saved-rawsave (fr) (at fr 9))
+;; Frame accessor: `(reg . fp-off)` save offsets for callee-saved FP registers (`d8..d15`).
+(def xa-be-a64-fr-saved-fpsave (fr) (at fr 10))
+;; Frame accessor: map from RA raw/SIMD spill slot index to negative `x29` byte offset.
+(def xa-be-a64-fr-raw-map (fr) (at fr 11))
+;; Frame accessor: negative `x29` offset of 16B-aligned backend scratch slot tmp0.
+(def xa-be-a64-fr-tmp0 (fr) (at fr 12))
+;; Frame accessor: negative `x29` offset of 16B-aligned backend scratch slot tmp1.
+(def xa-be-a64-fr-tmp1 (fr) (at fr 13))
+;; Frame accessor: negative `x29` offset of 16B-aligned backend scratch slot tmp2.
+(def xa-be-a64-fr-tmp2 (fr) (at fr 14))
+;; Frame accessor: negative `x29` offset of 16B-aligned backend scratch slot tmp3.
+(def xa-be-a64-fr-tmp3 (fr) (at fr 15))
+;; Frame accessor: total 16B-aligned bytes subtracted from `sp` below saved `(x29, x30)`.
+(def xa-be-a64-fr-tot-below (fr) (at fr 16))
+;; Frame accessor: map from vreg id to normalized representation (`"val"`, `"f64"`, `"simd"`, etc.).
+(def xa-be-a64-fr-vrep-m (fr) (at fr 17))
+;; Frame accessor: whether any vreg uses 128-bit SIMD, forcing 16-byte Q-register saves/moves.
+(def xa-be-a64-fr-has-simd (fr) (at fr 18))
+;; Frame accessor: lookup set of live vreg ids used to elide stores to dead parameters/destinations.
+(def xa-be-a64-fr-live-m (fr) (at fr 19))
+;; Frame accessor: profiler function id from `(prof-fid N)`, or nil when unprofiled.
+(def xa-be-a64-fr-prof-fid (fr) (at fr 20))
+;; Frame accessor: negative `x29` offset of the 8-byte `CNTVCT_EL0` entry timestamp slot.
+(def xa-be-a64-fr-prof-off (fr) (at fr 21))
+;; Frame accessor: lowest negative `x29` offset anchoring `l.alloca` raw stack buffers.
+(def xa-be-a64-fr-alloca-base (fr) (at fr 22))
+;; Frame accessor: map from `l.alloca` destination vreg name to offset relative to `alloca-base`.
+(def xa-be-a64-fr-alloca-map (fr) (at fr 23))
+;; Frame accessor: byte offset below `x29` immediately after spills and optional profiler slot.
+(def xa-be-a64-fr-pos-after-prof (fr) (at fr 24))
+;; Frame accessor: pre-resolved `vname -> xloc` operand map built once per function.
+(def xa-be-a64-fr-xloc-map (fr) (at fr 25))
+;; Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+;; frame trimming never shrinks it.
+(def xa-be-a64-fr-tier2-out-bytes (fr) (if (fx> (vec-len fr) 26) (at fr 26) 0))
+
+;; Frame accessor: the cold-safepoint call sites `((ins . saves) ...)` of xa-be-a64-csp-call-sites (nil for hand-built
+;; frames, which hold no cold-safepoint call).
+(def xa-be-a64-fr-csp-call-sites (fr) (if (fx> (vec-len fr) 27) (at fr 27) nil))
+
+;; Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
+(def xa-be-a64-attr-flag-p (attrs key)
+  (let ((h (xa-air-v-get-attr attrs key)))
+    (if (null h)
+      (xa-air-v-has-attr-p attrs key)
+      (not (null (cdr h))))))
+
+;; Validate that all switch arms have fixnum-sized integer keys and compute their `[min, max]` range.
+(def xa-be-a64-switch-jtbl-scan (arms mn mx n)
+  (if (null arms)
+    (list n mn mx)
+    (let ((key (xa-air-v-op-arg1 (car arms))))
+      (if (or (not (numberp key)) (f64p key)
+              (not (xa-be-a64-fixnum-fits key)))
+        nil
+        (let ((nmn (if (or (null mn) (< key mn)) key mn))
+              (nmx (if (or (null mx) (> key mx)) key mx)))
+          (xa-be-a64-switch-jtbl-scan (cdr arms) nmn nmx (fx+ n 1)))))))
+
+;; Check if a switch qualifies for dense jump-table dispatch (>=4 integer arms, span <= 256, dense)
+;; and return its jump-table metadata.
+(def xa-be-a64-switch-jtbl-info (args valtbl)
+  (if (not (pairp args))
+    nil
+    (let* ((op-scrut (car args))
+           (sty (xa-air-v-op-type op-scrut valtbl))
+           (scrut-val-p (xa-air-v-type-is-p sty "val"))
+           (rev-rest (reverse (cdr args)))
+           (def-bref (car rev-rest))
+           (arms (reverse (cdr rev-rest)))
+           (sc (xa-be-a64-switch-jtbl-scan arms nil nil 0)))
+      (if (null sc)
+        nil
+        (let* ((n (nth 0 sc))
+               (mn (nth 1 sc))
+               (mx (nth 2 sc))
+               (span (+ (- mx mn) 1)))
+          (if (and (fx>= n 4) (> span 0) (<= span 256) (<= span (+ (fx* 2 n) 8)))
+            (list op-scrut scrut-val-p mn span arms def-bref)
+            nil))))))
+
+;; Find the maximum raw spill slot index across allocated vregs and mark which indices are 16B SIMD slots.
+(def xa-be-a64-scan-raw-slots (vregs i n loc-map simd-m max-idx)
+  (if (fx>= i n)
+    (cons simd-m max-idx)
+    (let* ((vr (vec-ref vregs i))
+           (vid (xa-air-ra-vreg-id vr))
+           (rep (xa-air-ra-vreg-rep vr))
+           (loc (xa-be-a64-ra-loc loc-map vid)))
+      (if (and (not (null loc)) (xa-air-ra-raw-slot-p loc))
+        (let* ((sidx (nth 1 loc))
+               (nmax (if (fx> sidx max-idx) sidx max-idx))
+               (nsm (if (equal rep "simd") (put simd-m sidx t) simd-m)))
+          (xa-be-a64-scan-raw-slots vregs (fx+ i 1) n loc-map nsm nmax))
+        (xa-be-a64-scan-raw-slots vregs (fx+ i 1) n loc-map simd-m max-idx)))))
+
+;; Detect whether any MIR vreg has `"simd"` representation so FPR moves preserve all 128 bits.
+(def xa-be-a64-vregs-has-simd-p (vregs i n)
+  (cond
+    ((fx>= i n) nil)
+    ((equal (xa-air-ra-vreg-rep (vec-ref vregs i)) "simd") t)
+    (t (xa-be-a64-vregs-has-simd-p vregs (fx+ i 1) n))))
+
+;; Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots.
+(def xa-be-a64-split-raw-slots ((i i64) (max-idx i64) simd-m (s16-acc xa-be-a64-i64-list) (s8-acc xa-be-a64-i64-list)) -> (pair xa-be-a64-i64-list xa-be-a64-i64-list)
+  (cond
+    ((fx> i max-idx) (cons (reverse s16-acc) (reverse s8-acc)))
+    ((has simd-m i)
+     (xa-be-a64-split-raw-slots (fx+ i 1) max-idx simd-m (cons i s16-acc) s8-acc))
+    (t
+     (xa-be-a64-split-raw-slots (fx+ i 1) max-idx simd-m s16-acc (cons i s8-acc)))))
+
+;; Assign 16-byte-aligned negative `x29` offsets to SIMD spill slots.
+(def xa-be-a64-map-16b-slots ((slots xa-be-a64-i64-list) (base-pos i64) (m xa-be-a64-slot-map)) -> xa-be-a64-slot-map
+  (if (null slots)
+    m
+    (let ((npos (fx+ base-pos 16)))
+      (xa-be-a64-map-16b-slots (cdr slots) npos (put m (car slots) (fx- 0 npos))))))
+
+;; Assign 8-byte negative `x29` offsets to scalar raw spill slots.
+(def xa-be-a64-map-8b-slots ((slots xa-be-a64-i64-list) (base-pos i64) (m xa-be-a64-slot-map)) -> xa-be-a64-slot-map
+  (if (null slots)
+    m
+    (let ((npos (fx+ base-pos 8)))
+      (xa-be-a64-map-8b-slots (cdr slots) npos (put m (car slots) (fx- 0 npos))))))
+
+;; Extract callee-saved GC-root register names from RA's `saved-roots` descriptor list.
+(def xa-be-a64-extract-root-regs (saved-roots (acc xa-be-a64-str-list)) -> xa-be-a64-str-list
+  (if (null saved-roots)
+    (reverse acc)
+    (let* ((it (car saved-roots))
+           (r (if (pairp it) (cdr it) it)))
+      (xa-be-a64-extract-root-regs (cdr saved-roots) (cons r acc)))))
+
+;; Assign 8-byte negative `x29` save offsets to a list of callee-saved register names.
+(def xa-be-a64-map-saved-regs ((regs xa-be-a64-str-list) (base-pos i64) (acc xa-be-a64-reg-off-list)) -> xa-be-a64-reg-off-list
+  (if (null regs)
+    (reverse acc)
+    (let ((npos (fx+ base-pos 8)))
+      (xa-be-a64-map-saved-regs (cdr regs) npos (cons (cons (car regs) (fx- 0 npos)) acc)))))
+
+;; Count GPR versus FP/SIMD function parameters.
+(def xa-be-a64-count-params-kinds (params (gcnt i64) (fcnt i64)) -> xa-be-a64-i64-pair
+  (if (null params)
+    (cons gcnt fcnt)
+    (let* ((pty (xa-air-v-param-type (car params)))
+           (rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (if (null pty) "val" pty)))))
+      (if (or (eq rk 'fp) (eq rk 'simd))
+        (xa-be-a64-count-params-kinds (cdr params) gcnt (fx+ fcnt 1))
+        (xa-be-a64-count-params-kinds (cdr params) (fx+ gcnt 1) fcnt)))))
+
+;; Count GPR versus FP/SIMD arguments to detect register-ABI overflow (>8 GPR or >8 FPR).
+(def xa-be-a64-count-args-kinds (args (gcnt i64) (fcnt i64) valtbl) -> xa-be-a64-i64-pair
+  (if (null args)
+    (cons gcnt fcnt)
+    (let* ((oty (xa-air-v-op-type (car args) valtbl))
+           (rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (if (null oty) "val" oty)))))
+      (if (or (eq rk 'fp) (eq rk 'simd))
+        (xa-be-a64-count-args-kinds (cdr args) gcnt (fx+ fcnt 1) valtbl)
+        (xa-be-a64-count-args-kinds (cdr args) (fx+ gcnt 1) fcnt valtbl)))))
+
+;; Scan all blocks and terminators to determine if the function makes any call (disqualifying frameless leaves).
+(def xa-be-a64-fn-has-any-call-p (blks i n)
+  (if (fx>= i n)
+    nil
+    (let* ((blk (xa-air-v-blk-at blks i))
+           (insts (xa-air-blk-insts blk))
+           (ni (xa-air-v-ninsts insts))
+           (term (xa-air-blk-term blk))
+           (tm-op (if (null term) "" (str (xa-air-term-op term)))))
+      (if (or (xa-be-a64-insts-have-call-p insts 0 ni)
+              (equal tm-op "tailcall.clo")
+              (equal tm-op "tailcall.rt")
+              (equal tm-op "h.catch-ret")
+              (and (equal tm-op "trap")
+                   (pairp (xa-air-term-args term))
+                   (equal (str (xa-air-v-op-arg1 (car (xa-air-term-args term)))) "user")))
+        t
+        (xa-be-a64-fn-has-any-call-p blks (fx+ i 1) n)))))
+
+;; Check whether a block contains any `call.ext.raw` instruction.
+(def xa-be-a64-blk-has-raw-ext-p (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((equal (str (xa-air-inst-op (xa-air-v-inst-at insts i))) "call.ext.raw")
+     t)
+    (t (xa-be-a64-blk-has-raw-ext-p insts (fx+ i 1) n))))
+
+;; Check whether any block in `blks` contains `call.ext.raw`.
+(def xa-be-a64-blks-have-raw-ext-p (blks i n)
+  (if (fx>= i n)
+    nil
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (if (xa-be-a64-blk-has-raw-ext-p insts 0 (xa-air-v-ninsts insts))
+        t
+        (xa-be-a64-blks-have-raw-ext-p blks (fx+ i 1) n)))))
+
+;; Return true when `air-fn` runs without an Alien TC (`no-tc` attr or `noguard` + `call.ext.raw`),
+;; so `ret` must never touch `[x28 + 224]`.
+(def xa-be-a64-fn-no-tc-p (air-fn)
+  (let ((fattrs (xa-air-fn-attrs air-fn)))
+    (or (xa-air-v-has-attr-p fattrs "no-tc")
+        (and (xa-air-v-has-attr-p fattrs "noguard")
+             (let ((blks (xa-air-fn-blocks air-fn)))
+               (xa-be-a64-blks-have-raw-ext-p blks 0 (xa-air-v-nblks blks)))))))
+
+;; Check whether a block contains any call, allocation, write barrier, arena, catch, or memset op.
+(def xa-be-a64-insts-have-call-p (insts i n)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)))
+      (if (or (equal op "call") (equal op "call.u") (equal op "call.clo")
+              (equal op "call.rt") (equal op "call.ext") (equal op "call.ext.raw")
+              (equal op "h.mv.call")
+              (equal op "l.alloc") (equal op "l.alloc.fill") (equal op "l.store.wb")
+              (equal op "h.arena.enter") (equal op "h.arena.exit")
+              (equal op "h.catch.enter") (equal op "l.memset")
+              (and (equal op "h.clo.new") (fx> (xa-list-len args) 1)))
+        t
+        (xa-be-a64-insts-have-call-p insts (fx+ i 1) n)))))
+
+;; Compute peak GC-rooted staging slots required by one instruction across a safepoint.
+(def xa-be-a64-inst-stage-need (ins)
+  (let ((op (str (xa-air-inst-op ins)))
+        (args (xa-air-inst-args ins))
+        (dsts (xa-air-inst-dsts ins)))
+    (cond
+      ((or (equal op "call.clo") (equal op "h.mv.call"))
+       (xa-be-a64-max2 0 (fx- (xa-list-len args) 1)))
+      ((equal op "call.rt")
+       (let ((rt-name (xa-air-v-callee-name args)))
+         (if (and (stringp rt-name) (xa-be-a64-rt-variadic-p rt-name))
+           (xa-be-a64-max2 0 (fx- (xa-list-len args) 1))
+           0)))
+      ((equal op "h.arena.exit")
+       (if (fx> (xa-list-len dsts) 1) (xa-list-len args) 0))
+      ((and (equal op "h.clo.new") (fx> (xa-list-len args) 1))
+       (xa-list-len args))
+      ((equal op "l.alloc.fill") 1)
+      (t 0))))
+
+;; Compute GC-rooted staging slots required by `tailcall.clo`, variadic `tailcall.rt`, or user `trap`.
+(def xa-be-a64-term-stage-need (term)
+  (if (null term)
+    0
+    (let ((op (str (xa-air-term-op term)))
+          (args (xa-air-term-args term)))
+      (cond
+        ((equal op "tailcall.clo") (xa-be-a64-max2 0 (fx- (xa-list-len args) 1)))
+        ((equal op "tailcall.rt")
+         (let ((rt-name (xa-air-v-callee-name args)))
+           (if (and (stringp rt-name) (xa-be-a64-rt-variadic-p rt-name))
+             (xa-be-a64-max2 0 (fx- (xa-list-len args) 1))
+             0)))
+        ((equal op "trap")
+         (if (and (pairp args) (equal (str (xa-air-v-op-arg1 (car args))) "user"))
+           (xa-be-a64-max2 0 (fx- (xa-list-len args) 1))
+           0))
+        (t 0)))))
+
+;; Compute the maximum staging slot requirement across a block's instructions.
+(def xa-be-a64-blk-max-stage (insts i n mx)
+  (if (fx>= i n)
+    mx
+    (let ((need (xa-be-a64-inst-stage-need (xa-air-v-inst-at insts i))))
+      (xa-be-a64-blk-max-stage insts (fx+ i 1) n (xa-be-a64-max2 mx need)))))
+
+;; Compute the peak GC-rooted staging slot count across all blocks and terminators of a function.
+(def xa-be-a64-fn-max-stage (blks i n mx)
+  (if (fx>= i n)
+    mx
+    (let* ((blk (xa-air-v-blk-at blks i))
+           (insts (xa-air-blk-insts blk))
+           (m1 (xa-be-a64-blk-max-stage insts 0 (xa-air-v-ninsts insts) mx))
+           (m2 (xa-be-a64-term-stage-need (xa-air-blk-term blk))))
+      (xa-be-a64-fn-max-stage blks (fx+ i 1) n (xa-be-a64-max2 m1 m2)))))
+
+;; Check whether a resolved parallel-copy move list references frame-relative scratch slots.
+(def xa-be-a64-movs-need-tmp-p (movs)
+  (cond
+    ((null movs) nil)
+    ((let ((d (nth 1 (car movs)))
+           (s (nth 2 (car movs))))
+       (or (and (pairp d) (or (eq (car d) 'scratch-slot) (eq (car d) 'fp-tmp) (eq (car d) 'fp-tmp2)
+                              (eq (car d) 'simd-tmp) (eq (car d) 'simd-tmp2)))
+           (and (pairp s) (or (eq (car s) 'scratch-slot) (eq (car s) 'fp-tmp) (eq (car s) 'fp-tmp2)
+                              (eq (car s) 'simd-tmp) (eq (car s) 'simd-tmp2)))))
+     t)
+    (t (xa-be-a64-movs-need-tmp-p (cdr movs)))))
+
+;; Check whether any RA parallel copy in the function requires frame scratch slots.
+(def xa-be-a64-parcopies-need-tmp-p (pcs)
+  (cond
+    ((null pcs) nil)
+    ((xa-be-a64-movs-need-tmp-p (nth 2 (car pcs))) t)
+    (t (xa-be-a64-parcopies-need-tmp-p (cdr pcs)))))
+
+;; Detect terminators (>8 GPR / >=2 FP tailcalls, jump-table switches, MV ret) that may need `x29` scratch slots.
+(def xa-be-a64-term-may-use-tmp-p (tm valtbl)
+  (if (null tm)
+    nil
+    (let ((op (str (xa-air-term-op tm)))
+          (args (xa-air-term-args tm)))
+      (or (and (or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
+               (pairp args)
+               (let ((kc (xa-be-a64-count-args-kinds (cdr args) 0 0 valtbl)))
+                 (or (fx> (car kc) 8) (fx>= (cdr kc) 2))))
+          (and (equal op "switch")
+               (pairp args)
+               (or (not (eq (xa-air-v-op-tag (car args)) 'var))
+                   (not (null (xa-be-a64-switch-jtbl-info args valtbl)))))
+          (and (equal op "ret") (fx> (xa-list-len args) 1))))))
+
+;; Check whether any block terminator in a function may require frame scratch slots.
+(def xa-be-a64-fn-uses-tmp-p (blks i n valtbl)
+  (if (fx>= i n)
+    nil
+    (let ((blk (xa-air-v-blk-at blks i)))
+      (if (xa-be-a64-term-may-use-tmp-p (xa-air-blk-term blk) valtbl)
+        t
+        (xa-be-a64-fn-uses-tmp-p blks (fx+ i 1) n valtbl)))))
+
+;; Build a lookup set of vreg ids with valid live-interval starts (filtering unused params/defs).
+(def xa-be-a64-live-vids-map (ivs m)
+  (if (null ivs)
+    m
+    (let* ((iv (car ivs))
+           (s (xa-air-ra-iv-start iv)))
+      (xa-be-a64-live-vids-map (cdr ivs)
+        (if (fx>= s 0) (put m (xa-air-ra-iv-vid iv) t) m)))))
+
+;; Single-pass scan for `(list max-stage has-call has-sw has-fp)` over all A64 blocks/instructions.
+(def xa-be-a64-scan-blk-frame (insts i n mx hc hfp)
+  (if (fx>= i n)
+    (list mx hc hfp)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-be-a64-op-str (xa-air-inst-op ins)))
+           (c0 (if (fx> (len op) 0) (char-code-at op 0) 0)))
+      (cond
+        ((fx= c0 108)
+         (let ((c2 (if (fx> (len op) 2) (char-code-at op 2) 0)))
+           (cond
+             ((and (fx= c2 97) (equal op "l.alloc"))
+              (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx t hfp))
+             ((and (fx= c2 97) (equal op "l.alloc.fill"))
+              (xa-be-a64-scan-blk-frame insts (fx+ i 1) n (xa-be-a64-max2 mx 1) t hfp))
+             ((or (and (fx= c2 115) (equal op "l.store.wb"))
+                  (and (fx= c2 109) (equal op "l.memset")))
+              (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx t hfp))
+             ((and (fx= c2 102) (equal op "l.fp.get"))
+              (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx hc t))
+             (t (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx hc hfp)))))
+        ((fx= c0 99)
+         (cond
+           ((or (equal op "call") (equal op "call.u") (equal op "call.ext") (equal op "call.ext.raw"))
+            (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx t hfp))
+           ((equal op "call.clo")
+            (let ((need (xa-be-a64-max2 0 (fx- (xa-list-len (xa-air-inst-args ins)) 1))))
+              (xa-be-a64-scan-blk-frame insts (fx+ i 1) n (xa-be-a64-max2 mx need) t hfp)))
+           ((equal op "call.rt")
+            (let* ((args (xa-air-inst-args ins))
+                   (rt-name (xa-air-v-callee-name args))
+                   (need (if (and (stringp rt-name) (xa-be-a64-rt-variadic-p rt-name))
+                           (xa-be-a64-max2 0 (fx- (xa-list-len args) 1))
+                           0)))
+              (xa-be-a64-scan-blk-frame insts (fx+ i 1) n (xa-be-a64-max2 mx need) t hfp)))
+           (t (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx hc hfp))))
+        ((fx= c0 104)
+         (cond
+           ((equal op "h.mv.call")
+            (let ((need (xa-be-a64-max2 0 (fx- (xa-list-len (xa-air-inst-args ins)) 1))))
+              (xa-be-a64-scan-blk-frame insts (fx+ i 1) n (xa-be-a64-max2 mx need) t hfp)))
+           ((equal op "h.arena.exit")
+            (let ((need (if (fx> (xa-list-len (xa-air-inst-dsts ins)) 1) (xa-list-len (xa-air-inst-args ins)) 0)))
+              (xa-be-a64-scan-blk-frame insts (fx+ i 1) n (xa-be-a64-max2 mx need) t hfp)))
+           ((equal op "h.clo.new")
+            (let ((na (xa-list-len (xa-air-inst-args ins))))
+              (if (fx> na 1)
+                (xa-be-a64-scan-blk-frame insts (fx+ i 1) n (xa-be-a64-max2 mx na) t hfp)
+                (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx hc hfp))))
+           ((or (equal op "h.arena.enter") (equal op "h.catch.enter"))
+            (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx t hfp))
+           (t (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx hc hfp))))
+        (t (xa-be-a64-scan-blk-frame insts (fx+ i 1) n mx hc hfp))))))
+
+;; Scan all blocks for peak staging slots, call presence, switch presence, and `l.fp.get` usage in one pass.
+(def xa-be-a64-scan-fn-frame (blks i n mx hc hsw hfp)
+  (if (fx>= i n)
+    (list mx hc hsw hfp)
+    (let* ((blk (xa-air-v-blk-at blks i))
+           (insts (xa-air-blk-insts blk))
+           (r1 (xa-be-a64-scan-blk-frame insts 0 (xa-air-v-ninsts insts) mx hc hfp))
+           (mx1 (nth 0 r1))
+           (hc1 (nth 1 r1))
+           (hfp1 (nth 2 r1))
+           (term (xa-air-blk-term blk)))
+      (if (null term)
+        (xa-be-a64-scan-fn-frame blks (fx+ i 1) n mx1 hc1 hsw hfp1)
+        (let ((tm-op (xa-be-a64-op-str (xa-air-term-op term))))
+          (cond
+            ((or (equal tm-op "tailcall.clo") (equal tm-op "tailcall.rt"))
+             (let ((tneed (xa-be-a64-term-stage-need term)))
+               (xa-be-a64-scan-fn-frame blks (fx+ i 1) n (xa-be-a64-max2 mx1 tneed) t hsw hfp1)))
+            ((equal tm-op "trap")
+             (let* ((targs (xa-air-term-args term))
+                    (user-p (and (pairp targs) (equal (xa-be-a64-op-str (xa-air-v-op-arg1 (car targs))) "user")))
+                    (tneed (if user-p (xa-be-a64-max2 0 (fx- (xa-list-len targs) 1)) 0)))
+               (xa-be-a64-scan-fn-frame blks (fx+ i 1) n (xa-be-a64-max2 mx1 tneed) (or hc1 user-p) hsw hfp1)))
+            ((equal tm-op "h.catch-ret")
+             (xa-be-a64-scan-fn-frame blks (fx+ i 1) n mx1 t hsw hfp1))
+            ((equal tm-op "switch")
+             (xa-be-a64-scan-fn-frame blks (fx+ i 1) n mx1 hc1 t hfp1))
+            (t (xa-be-a64-scan-fn-frame blks (fx+ i 1) n mx1 hc1 hsw hfp1))))))))
+
+;; Read a vreg's allocated location from the dense RA result, or a legacy fixture map.
+(def xa-be-a64-ra-loc (locs vid)
+  (cond
+    ((vecp locs) (if (null vid) nil (vec-ref locs vid)))
+    (t (get locs vid))))
+
+;; Resolve static locations once in vreg order, including nil for unallocated registers.
+(def- xa-be-a64-build-xlocs (vregs i n locs fr acc)
+  (if (fx>= i n)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((vr (vec-ref vregs i))
+           (loc (xa-be-a64-ra-loc locs (xa-air-ra-vreg-id vr)))
+           (xloc (if (null loc) nil
+                   (xa-be-a64-resolve-loc-typed loc (equal (xa-air-ra-vreg-rep vr) "simd") fr))))
+      (xa-be-a64-build-xlocs vregs (fx+ i 1) n locs fr (cons xloc acc)))))
+
+;; Compute the complete 16B-aligned AArch64 stack frame layout using a precomputed `(max-stage has-call has-sw has-fp)` scan.
+(def xa-be-a64-build-frame-with-scan (air-fn mfn ra-res vrep-m fscan force-frame-p)
+  (let* ((blks (xa-air-fn-blocks air-fn))
+         (nb (xa-air-v-nblks blks))
+         (vregs (xa-air-ra-mfn-vregs mfn))
+         (nv (vec-len vregs))
+         (loc-map (or (xa-air-ra-res-loc-vec ra-res) (xa-air-ra-res-loc-map ra-res)))
+         (ra-counted (xa-air-ra-res-counted-p ra-res))
+         (ra-ngc (xa-air-ra-res-n-gc-slots ra-res))
+         (fscan1 (if (null fscan) (xa-be-a64-scan-fn-frame blks 0 nb 0 nil nil nil) fscan))
+         (max-stage (nth 0 fscan1))
+         (has-call (nth 1 fscan1))
+         (has-simd (xa-be-a64-vregs-has-simd-p vregs 0 nv))
+         (live-m (xa-be-a64-live-vids-map (xa-air-ra-ivinfo-ivs (xa-air-ra-res-ivinfo ra-res)) (map)))
+         (saved-roots (xa-be-a64-extract-root-regs (xa-air-ra-res-saved-roots ra-res) nil))
+         (saved-rawsave (xa-air-ra-res-saved-rawsave ra-res))
+         (saved-fpsave (xa-air-ra-res-saved-fpsave ra-res))
+         (k-roots (xa-list-len saved-roots))
+         (eff-counted (or ra-counted (fx> max-stage 0)))
+         (eff-ngc-ra (if eff-counted (if ra-counted ra-ngc k-roots) 0))
+         (n-tot0 (if eff-counted (fx+ eff-ngc-ra max-stage) 0))
+         ;; Keep (1 + n-tot) even on AArch64 so GC area is 16-byte aligned
+         (n-tot (if (and eff-counted (fx= (fxmod (fx+ 1 n-tot0) 2) 1))
+                  (fx+ n-tot0 1)
+                  n-tot0))
+         (stage-start eff-ngc-ra)
+         (rscan (xa-be-a64-scan-raw-slots vregs 0 nv loc-map (map) -1))
+         (simd-m (car rscan))
+         (max-raw-idx (xa-be-a64-plan-max-raw (xa-air-ra-res-save-plan ra-res) (cdr rscan)))
+         (has-raw (fx>= max-raw-idx 0))
+         (prof-h (xa-air-v-get-attr (xa-air-fn-attrs air-fn) "prof-fid"))
+         (prof-fid (if (and (not (null prof-h)) (numberp (cdr prof-h))) (cdr prof-h) nil))
+         (alloca-scan (xa-air-ra-scan-allocas air-fn))
+         (total-alloca-bytes (car alloca-scan))
+         (alloca-offs-map (cdr alloca-scan))
+         (has-alloca (fx> total-alloca-bytes 0))
+         (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr"))
+         (t2-out (xa-be-a64-tier2-out-bytes air-fn))
+         (can-frameless-base (and (not force-frame-p)
+                                  (fx= t2-out 0)
+                                  (not (xa-be-a64-tier2-in-p air-fn))
+                                  (not eff-counted)
+                                  (not isr-p)
+                                  (not has-call)
+                                  (not has-simd)
+                                  (null saved-roots)
+                                  (null saved-rawsave)
+                                  (null saved-fpsave)
+                                  (not has-raw)
+                                  (null prof-fid)
+                                  (not has-alloca)))
+         (frameless-p (and can-frameless-base
+                           (not (xa-be-a64-parcopies-need-tmp-p (xa-air-ra-res-parcopies ra-res)))
+                           (not (xa-be-a64-fn-uses-tmp-p blks 0 nb (xa-air-fn-valtbl air-fn)))))
+         (rsplit (if has-raw (xa-be-a64-split-raw-slots 0 max-raw-idx simd-m nil nil) (cons nil nil)))
+         (s16 (car rsplit))
+         (s8 (cdr rsplit))
+         (n16 (xa-list-len s16))
+         (n8 (xa-list-len s8))
+         ;; [x29 - 8] = N, [x29 - 16 .. -8*(n-tot+1)] = GC slots
+         (top-used (fx* 8 (fx+ 1 n-tot)))
+         (pos-after-16
+           (if (fx> n16 0)
+             (let ((first16 (xa-be-a64-align-up top-used 16)))
+               (fx+ first16 (fx* 16 n16)))
+             top-used))
+         (rmap0
+           (if (fx> n16 0)
+             (xa-be-a64-map-16b-slots s16 (xa-be-a64-align-up top-used 16) (map))
+             (map)))
+         (saved-raw-regs
+           (cond
+             (eff-counted nil)
+             (isr-p
+              (xa-append-fast saved-roots
+                '("x16" "x17" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8" "x9" "x10" "x11" "x12" "x13" "x14" "x15")))
+             (t saved-roots)))
+         (saved-raw-offs (xa-be-a64-map-saved-regs saved-raw-regs pos-after-16 nil))
+         (pos-after-rr (fx+ pos-after-16 (fx* 8 (xa-list-len saved-raw-regs))))
+         (saved-rawsave-offs (xa-be-a64-map-saved-regs saved-rawsave pos-after-rr nil))
+         (pos-after-rs (fx+ pos-after-rr (fx* 8 (xa-list-len saved-rawsave))))
+         (saved-fpsave-offs (xa-be-a64-map-saved-regs saved-fpsave pos-after-rs nil))
+         (pos-after-fs (fx+ pos-after-rs (fx* 8 (xa-list-len saved-fpsave))))
+         (rmap1 (xa-be-a64-map-8b-slots s8 pos-after-fs rmap0))
+         (pos-after-8 (fx+ pos-after-fs (fx* 8 n8)))
+         (prof-off (if (null prof-fid) 0 (fx- 0 (fx+ pos-after-8 8))))
+         (pos-after-prof (if (null prof-fid) pos-after-8 (fx+ pos-after-8 8)))
+         (tmp-base (xa-be-a64-align-up pos-after-prof 16))
+         (tmp0-off (fx- 0 (fx+ tmp-base 16)))
+         (tmp1-off (fx- 0 (fx+ tmp-base 32)))
+         (tmp2-off (fx- 0 (fx+ tmp-base 48)))
+         (tmp3-off (fx- 0 (fx+ tmp-base 64)))
+         (alloca-start-pos (xa-be-a64-align-up (fx+ tmp-base 64) 16))
+         (alloca-end-pos (xa-be-a64-align-up (fx+ alloca-start-pos total-alloca-bytes) 16))
+         (alloca-base-fp-off (if has-alloca (fx- 0 alloca-end-pos) 0))
+         (total-below
+           (cond
+             (frameless-p 0)
+             (has-alloca (fx+ alloca-end-pos t2-out))
+             (t (fx+ (xa-be-a64-align-up (fx+ tmp-base 64) 16) t2-out))))
+         (fr (vec 'a64-frame
+             eff-counted frameless-p eff-ngc-ra max-stage n-tot stage-start
+             saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs rmap1
+             tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
+             prof-fid prof-off alloca-base-fp-off alloca-offs-map pos-after-prof nil t2-out
+             (xa-be-a64-csp-call-sites air-fn ra-res))))
+    (put fr 25 (xa-be-a64-build-xlocs vregs 0 nv loc-map fr nil))))
+
+;; Compute the complete 16B-aligned AArch64 stack frame layout: counted GC area, callee-saved
+;; roots/raw/FP regs, 16B SIMD + 8B raw spill offsets, tmp0..tmp3, prof slot, and l.alloca area.
+(def xa-be-a64-build-frame-opts (air-fn mfn ra-res vrep-m force-frame-p)
+  (xa-be-a64-build-frame-with-scan air-fn mfn ra-res vrep-m nil force-frame-p))
+
+;; Build an AArch64 frame descriptor allowing optimistic frameless leaf emission.
+(def xa-be-a64-build-frame (air-fn mfn ra-res vrep-m)
+  (xa-be-a64-build-frame-opts air-fn mfn ra-res vrep-m nil))
+
+;; Convert an RA location (reg name, gc-slot, raw/simd-slot, scratch/tmp) into a concrete AArch64 operand.
+(def xa-be-a64-resolve-loc-typed (loc simd-p fr)
+  (cond
+    ((stringp loc)
+     (let ((gid (xa-be-a64-gpr-id loc)))
+       (if (fx>= gid 0)
+         (cons 'gpr gid)
+         (let ((fid (xa-be-a64-fpr-id loc)))
+           (if (fx>= fid 0)
+             (cons 'fpr fid)
+             (error (cat "Unknown A64 register: " loc)))))))
+    ((pairp loc)
+     (let ((tag (car loc)))
+       (cond
+         ((eq tag 'gc-slot)
+          (cons 'mem (fx- -16 (fx* 8 (nth 1 loc)))))
+         ((eq tag 'raw-slot)
+          (let ((off (get (xa-be-a64-fr-raw-map fr) (nth 1 loc))))
+            (if (null off)
+              (error (cat "Missing raw-slot offset: " (str (nth 1 loc))))
+              (cons (if simd-p 'mem-simd 'mem) off))))
+         ((eq tag 'simd-slot)
+          (let ((off (get (xa-be-a64-fr-raw-map fr) (nth 1 loc))))
+            (if (null off)
+              (error (cat "Missing simd-slot offset: " (str (nth 1 loc))))
+              (cons 'mem-simd off))))
+         ((eq tag 'scratch-slot) (cons 'mem (xa-be-a64-fr-tmp0 fr)))
+         ((eq tag 'fp-tmp) (cons 'mem-16tmp (xa-be-a64-fr-tmp0 fr)))
+         ((eq tag 'fp-tmp2) (cons 'mem-16tmp (xa-be-a64-fr-tmp1 fr)))
+         ((eq tag 'simd-tmp) (cons 'mem-simd (xa-be-a64-fr-tmp0 fr)))
+         ((eq tag 'simd-tmp2) (cons 'mem-simd (xa-be-a64-fr-tmp1 fr)))
+         (t (error (cat "Unsupported A64 loc: " (format-sexp loc)))))))
+    (t (error (cat "Invalid A64 loc: " (format-sexp loc))))))
+
+;; Resolve an RA location to a non-SIMD concrete AArch64 operand.
+(def xa-be-a64-resolve-loc (loc fr)
+  (xa-be-a64-resolve-loc-typed loc nil fr))
+
+;; Compute the `x29` byte offset for counted GC slot `s`: `-16 - 8*s` (below `[x29 - 8]` slot count).
+(def xa-be-a64-gc-slot-off (s) (fx- -16 (fx* 8 s)))
+
+;; Compute the `x29` byte offset for reusable GC staging slot `idx`.
+(def xa-be-a64-stage-slot-off (fr idx)
+  (xa-be-a64-gc-slot-off (fx+ (xa-be-a64-fr-stage-start fr) idx)))
+
+;; Return the lowest `x29` offset of a reverse-staged argv array so `[argv + 8*j]` increases with `j`.
+(def xa-be-a64-stage-argv-off (fr argc)
+  (xa-be-a64-gc-slot-off (fx+ (xa-be-a64-fr-stage-start fr) (fx- argc 1))))
+
+;;; ============================================================================
+;;; 3. Low-Level AArch64 Emitter & Zero-Clobber Operand Helpers
+;;; ============================================================================
+
+;; State threaded through codegen: (list acc cold-acc cmod)
+;; Prepend one AArch64 IR instruction onto the hot code accumulator.
+(def xa-be-a64-emit (ins st)
+  (cons (cons ins (car st)) (cdr st)))
+
+;; Prepend one AArch64 IR instruction onto the out-of-line cold code accumulator.
+(def xa-be-a64-emit-cold (ins st)
+  (let ((t1 (cdr st)))
+    (cons (car st) (cons (cons ins (car t1)) (cdr t1)))))
+
+;; Allocate a fresh numeric/local code label from `cmod` while preserving codegen accumulators.
+(def xa-be-a64-new-lbl (pfx st)
+  (let* ((t1 (cdr st))
+         (lp (xa-cmod-label pfx (car (cdr t1)))))
+    (cons (car lp)
+      (cons (car st) (cons (car t1) (cons (cdr lp) nil))))))
+
+;; Allocate a unique parallel-safe static data label carrying the module's object prefix.
+(def xa-be-a64-new-data-lbl (pfx st)
+  (let* ((t1 (cdr st))
+         (lp (xa-cmod-next-id (car (cdr t1))))
+         (cm1 (cdr lp)))
+    (cons (xa-obj-sym pfx (car lp) cm1) (cons (car st) (cons (car t1) (cons cm1 nil))))))
+
+;; Emit a 64-bit immediate load into `reg` directly onto codegen state.
+(def xa-be-a64-emit-imm64 (reg val st)
+  (cons (xa-be-a64-emit-imm64-onto reg val (car st)) (cdr st)))
+
+;; Emit `rd = rn + off` directly onto codegen state.
+(def xa-be-a64-emit-add-off (rd rn off tmp st)
+  (cons (xa-be-a64-emit-add-off-onto rd rn off tmp (car st)) (cdr st)))
+
+;; Emit a typed load from `[rn + off]` directly onto codegen state.
+(def xa-be-a64-emit-load-off (wk rt rn off tmp-hint st)
+  (cons (xa-be-a64-emit-load-off-onto wk rt rn off tmp-hint (car st)) (cdr st)))
+
+;; Emit a typed store to `[rn + off]` directly onto codegen state.
+(def xa-be-a64-emit-store-off (wk rt rn off tmp-hint st)
+  (cons (xa-be-a64-emit-store-off-onto wk rt rn off tmp-hint (car st)) (cdr st)))
+
+;; Emit a logical bitmask operation (immediate or materialized via `tmp`) onto codegen state.
+(def xa-be-a64-emit-bitm (bm-op rr-op rd rn val tmp st)
+  (cons (xa-be-a64-emit-bitm-op-onto bm-op rr-op rd rn val tmp (car st)) (cdr st)))
+
+;; Extract the GPR number (0..30) from a resolved operand, or -1 if memory/FPR.
+(def xa-be-a64-op-gpr-id (xloc)
+  (if (and (pairp xloc) (eq (car xloc) 'gpr)) (cdr xloc) -1))
+
+;; Extract the FPR/SIMD register number (0..31) from a resolved operand, or -1 if memory/GPR.
+(def xa-be-a64-op-fpr-id (xloc)
+  (if (and (pairp xloc) (eq (car xloc) 'fpr)) (cdr xloc) -1))
+
+;; Return the first candidate register id not in the forbidden list (defaulting to x8).
+(def xa-be-a64-pick-temp-loop ((cands xa-be-a64-i64-list) (forbid xa-be-a64-i64-list)) -> i64
+  (cond
+    ((null cands) 8)
+    ((xa-be-a64-in-list-p (car cands) forbid)
+     (xa-be-a64-pick-temp-loop (cdr cands) forbid))
+    (t (car cands))))
+
+;; Scratch temps from caller-saved x8..x15, x0..x7 (never x16/x17/x18/x26..x31)
+(def xa-be-a64-pick-gpr-temp ((forbid xa-be-a64-i64-list)) -> i64
+  (xa-be-a64-pick-temp-loop '(11 12 13 14 15 8 9 10 0 1 2 3 4 5 6 7) forbid))
+
+;; Pick a temporary caller-saved FPR outside the forbidden list (preferring d29..d22, never d30/d31).
+(def xa-be-a64-pick-fpr-temp ((forbid xa-be-a64-i64-list)) -> i64
+  (xa-be-a64-pick-temp-loop '(29 28 27 26 25 24 23 22 0 1 2 3 4 5) forbid))
+
+;; Load a resolved GPR, any `x29`-relative slot (8 bytes, the low lane of a 16-byte `mem-simd`/`mem-16tmp` slot such as
+;; a parcopy FP cycle temp), or FPR operand into GPR `reg`; a dead (nil) location is a no-op, anything else fails closed.
+(def xa-be-a64-load-gpr (xloc reg st)
+  (let ((tag (car xloc))
+        (val (cdr xloc)))
+    (cond
+      ((eq tag 'gpr)
+       (if (fx= val reg) st (xa-be-a64-emit (list 'mov-rr reg val) st)))
+      ((or (eq tag 'mem) (eq tag 'mem-simd) (eq tag 'mem-16tmp))
+       (xa-be-a64-emit-load-off 'x reg 29 val (if (fx= reg 17) 16 17) st))
+      ((eq tag 'fpr)
+       (xa-be-a64-emit (list 'fmov-xd reg val) st))
+      ((null tag) st)
+      (t (error (cat "a64: GPR load from unsupported location " (format-sexp xloc)))))))
+
+;; Store GPR `reg` into a resolved GPR, any `x29`-relative slot (8 bytes, including `mem-simd`/`mem-16tmp`), or FPR,
+;; preserving `x16` via a temporary stack push if storing `x17` to a deep frame offset; nil is a no-op, else fail closed.
+(def xa-be-a64-store-gpr (xloc reg st)
+  (let ((tag (car xloc))
+        (val (cdr xloc)))
+    (cond
+      ((eq tag 'gpr)
+       (if (fx= val reg) st (xa-be-a64-emit (list 'mov-rr val reg) st)))
+      ((or (eq tag 'mem) (eq tag 'mem-simd) (eq tag 'mem-16tmp))
+       (if (and (fx= reg 17) (not (xa-be-a64-off-direct-p val 8)))
+         (->> st
+           (xa-be-a64-emit (list 'sub-i 31 31 16))
+           (xa-be-a64-emit (list 'str-x 16 31 0))
+           (xa-be-a64-emit-add-off 16 29 val 16)
+           (xa-be-a64-emit (list 'str-x 17 16 0))
+           (xa-be-a64-emit (list 'ldr-x 16 31 0))
+           (xa-be-a64-emit (list 'add-i 31 31 16)))
+         (xa-be-a64-emit-store-off 'x reg 29 val (if (fx= reg 17) 16 17) st)))
+      ((eq tag 'fpr)
+       (xa-be-a64-emit (list 'fmov-dx val reg) st))
+      ((null tag) st)
+      (t (error (cat "a64: GPR store to unsupported location " (format-sexp xloc)))))))
+
+;; Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active. A dead
+;; (nil) location is a no-op and any unknown location fails closed.
+(def xa-be-a64-load-fpr (xloc freg fr st)
+  (let ((tag (car xloc))
+        (val (cdr xloc)))
+    (cond
+      ((eq tag 'fpr)
+       (cond
+         ((fx= val freg) st)
+         ((xa-be-a64-fr-has-simd fr) (xa-be-a64-emit (list 'v-mov freg val) st))
+         (t (xa-be-a64-emit (list 'fmov-dd freg val) st))))
+      ((eq tag 'mem)
+       (xa-be-a64-emit-load-off 'd freg 29 val 17 st))
+      ((or (eq tag 'mem-simd) (eq tag 'mem-16tmp))
+       (xa-be-a64-emit-load-off 'q freg 29 val 17 st))
+      ((eq tag 'gpr)
+       (xa-be-a64-emit (list 'fmov-dx freg val) st))
+      ((null tag) st)
+      (t (error (cat "a64: FPR load from unsupported location " (format-sexp xloc)))))))
+
+;; Save an FPR to `[base + off]` using 16B `str-q`/`stur-q` when SIMD is active, else 8B `str-d`/`stur-d`.
+(def xa-be-a64-fpr-save-st (fr base off freg st)
+  (xa-be-a64-emit-store-off (if (xa-be-a64-fr-has-simd fr) 'q 'd) freg base off 17 st))
+
+;; Restore an FPR from `[base + off]` using 16B `ldr-q`/`ldur-q` when SIMD is active, else 8B `ldr-d`/`ldur-d`.
+(def xa-be-a64-fpr-rest-st (fr freg base off st)
+  (xa-be-a64-emit-load-off (if (xa-be-a64-fr-has-simd fr) 'q 'd) freg base off 17 st))
+
+;; Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active. A dead (nil)
+;; location is a no-op and any unknown location fails closed.
+(def xa-be-a64-store-fpr (xloc freg fr st)
+  (let ((tag (car xloc))
+        (val (cdr xloc)))
+    (cond
+      ((eq tag 'fpr)
+       (cond
+         ((fx= val freg) st)
+         ((xa-be-a64-fr-has-simd fr) (xa-be-a64-emit (list 'v-mov val freg) st))
+         (t (xa-be-a64-emit (list 'fmov-dd val freg) st))))
+      ((eq tag 'mem)
+       (xa-be-a64-emit-store-off 'd freg 29 val 17 st))
+      ((or (eq tag 'mem-simd) (eq tag 'mem-16tmp))
+       (xa-be-a64-emit-store-off 'q freg 29 val 17 st))
+      ((eq tag 'gpr)
+       (xa-be-a64-emit (list 'fmov-xd val freg) st))
+      ((null tag) st)
+      (t (error (cat "a64: FPR store to unsupported location " (format-sexp xloc)))))))
+
+;; Never clobbers x16 (parcopy cycle temp)!
+;; Emit a move between any two resolved AArch64 locations (routing mem-to-mem via x17 or q30)
+;; while strictly preserving parcopy cycle temporary `x16`.
+(def xa-be-a64-mov-xloc (dst-xloc src-xloc fr st)
+  (if (equal dst-xloc src-xloc)
+    st
+    (let ((dt (car dst-xloc))
+          (dv (cdr dst-xloc))
+          (s-t (car src-xloc))
+          (sv (cdr src-xloc)))
+      (cond
+        ((eq dt 'gpr) (xa-be-a64-load-gpr src-xloc dv st))
+        ((eq s-t 'gpr) (xa-be-a64-store-gpr dst-xloc sv st))
+        ((eq dt 'fpr) (xa-be-a64-load-fpr src-xloc dv fr st))
+        ((eq s-t 'fpr) (xa-be-a64-store-fpr dst-xloc sv fr st))
+        ((and (or (eq dt 'mem-simd) (eq dt 'mem-16tmp))
+              (or (eq s-t 'mem-simd) (eq s-t 'mem-16tmp)))
+         (if (and (xa-be-a64-off-direct-p sv 16) (xa-be-a64-off-direct-p dv 16))
+           (->> st
+             (xa-be-a64-emit-load-off 'q 30 29 sv 17)
+             (xa-be-a64-emit-store-off 'q 30 29 dv 17))
+           (->> st
+             (xa-be-a64-emit (list 'sub-i 31 31 16))
+             (xa-be-a64-emit (list 'str-x 16 31 0))
+             (xa-be-a64-emit-load-off 'q 30 29 sv 17)
+             (xa-be-a64-emit-store-off 'q 30 29 dv 17)
+             (xa-be-a64-emit (list 'ldr-x 16 31 0))
+             (xa-be-a64-emit (list 'add-i 31 31 16)))))
+        (t
+         ;; mem-to-mem 8B via x17 (preserving x16!)
+         (let ((st1 (xa-be-a64-emit-load-off 'x 17 29 sv 17 st)))
+           (if (xa-be-a64-off-direct-p dv 8)
+             (xa-be-a64-emit-store-off 'x 17 29 dv 17 st1)
+             (->> st1
+               (xa-be-a64-emit (list 'sub-i 31 31 16))
+               (xa-be-a64-emit (list 'str-x 16 31 0))
+               (xa-be-a64-emit-add-off 16 29 dv 16)
+               (xa-be-a64-emit (list 'str-x 17 16 0))
+               (xa-be-a64-emit (list 'ldr-x 16 31 0))
+               (xa-be-a64-emit (list 'add-i 31 31 16))))))))))
+
+;; Fast O(1) resolver for 0- and 1-move parallel copies, delegating 2+ moves to `xa-air-ra-resolve-parcopy`.
+(def xa-be-a64-resolve-parcopy-fast (pairs)
+  (cond
+    ((null pairs) nil)
+    ((null (cdr pairs))
+     (let ((p (car pairs)))
+       (if (equal (car p) (cdr p))
+         nil
+         (list (list 'mov (car p) (cdr p))))))
+    (t (xa-air-ra-resolve-parcopy pairs "x16"))))
+
+;; Lower a cycle-free RA parallel-copy move list into AArch64 instructions.
+(def xa-be-a64-emit-parcopy-movs (movs fr st)
+  (if (null movs)
+    st
+    (let* ((m (car movs))
+           (dloc (xa-be-a64-resolve-loc (nth 1 m) fr))
+           (sloc (xa-be-a64-resolve-loc (nth 2 m) fr)))
+      (xa-be-a64-emit-parcopy-movs (cdr movs) fr (xa-be-a64-mov-xloc dloc sloc fr st)))))
+
+;; Emit an 8B-aligned immutable f64 heap box (header 4312 + bits) in `.data` and load its tag-5 pointer.
+(def xa-be-a64-emit-static-f64-box (bits reg st)
+  (let* ((lp (xa-be-a64-new-data-lbl "xba_df64_" st))
+         (lbl (car lp))
+         (st1 (cdr lp)))
+    (->>
+      (->> (nth 2 st1)
+        (xa-cmod-emit-data (list 50))
+        (xa-cmod-emit-data (list 0 lbl))
+        (xa-cmod-emit-data (list 46 4312))
+        (xa-cmod-emit-data (list 46 bits)))
+      (list (nth 0 st1) (nth 1 st1))
+      (xa-be-a64-emit (list 'adr-lbl-add reg lbl 5)))))
+
+;; Append a raw string .data record: 8-aligned label, the bytes, then 1..8 NULs so it stays NUL-terminated AND ends
+;; 8-aligned. Records after it assume an aligned start (a static closure at an odd address tags as 5, "Not callable").
+(def xa-be-a64-emit-raw-str-data (lbl payload cm)
+  (let ((n (len payload)))
+    (->> cm
+      (xa-cmod-emit-data (list 50))
+      (xa-cmod-emit-data (list 0 lbl))
+      (xa-cmod-emit-data (list 48 payload))
+      (xa-cmod-emit-data (list 49 (- (xa-be-a64-align-up (+ n 1) 8) n))))))
+
+;; Self-test helper: a (data "rs" "raw" s) operand of every length n..0, materialized by xa-be-a64-load-const-reg and laid
+;; out by the AArch64 data pipeline from an odd offset, must get an 8-aligned label and >= 1 NUL, and end 8-aligned.
+(def xa-be-a64-raw-str-align-ok-p (n)
+  (if (< n 0)
+    t
+    (let* ((dm (xa-sb-put "rs" (list "raw" (sub "0123456789abcdefghijklmnopqrstuvwxyz" 0 n)) (map)))
+           (st (xa-be-a64-load-const-reg (list 'imm-data "rs") 0 nil dm (list nil nil (xa-cmod-new))))
+           (forms (xa-be-a64-x86data-to-a64-loop (reverse (xa-cmod-xcmdata (nth 2 st))) nil))
+           (lay (xa-be-a64-layout-loop forms 3 0 nil (map)))
+           (li (nth 1 forms)))
+      (if (and (eq (car li) 'lbl)
+               (= (xa-be-a64-lookup-lbl (nth 1 li) (cdr lay) nil) 8)
+               (= (car lay) (+ 8 (xa-be-a64-align-up (+ n 1) 8))))
+        (xa-be-a64-raw-str-align-ok-p (- n 1))
+        nil))))
+
+;; Self-test helper: an xa-rt-data-bclo static closure record, converted and laid out like AArch64 .data from an odd
+;; offset, must self-align to 8 (its tagged value is address + 4) and span exactly 40 bytes.
+(def xa-be-a64-bclo-align-ok-p ()
+  (let ((lay (xa-be-a64-layout-loop (xa-be-a64-x86data-to-a64-loop (reverse (xa-rt-data-bclo "c" "f" 1 nil)) nil)
+               3 0 nil (map))))
+    (and (= (xa-be-a64-lookup-lbl "c" (cdr lay) nil) 8) (= (car lay) 48))))
+
+;; Pack a list of bytes little-endian into 64-bit data words in the module data section.
+(def xa-be-a64-emit-byte-list-data (xs cm)
+  (if (null xs)
+    cm
+    (let* ((b0 (fxand (car xs) 255))
+           (r1 (cdr xs))
+           (b1 (if (pairp r1) (fxand (car r1) 255) 0))
+           (r2 (if (pairp r1) (cdr r1) nil))
+           (b2 (if (pairp r2) (fxand (car r2) 255) 0))
+           (r3 (if (pairp r2) (cdr r2) nil))
+           (b3 (if (pairp r3) (fxand (car r3) 255) 0))
+           (r4 (if (pairp r3) (cdr r3) nil))
+           (b4 (if (pairp r4) (fxand (car r4) 255) 0))
+           (r5 (if (pairp r4) (cdr r4) nil))
+           (b5 (if (pairp r5) (fxand (car r5) 255) 0))
+           (r6 (if (pairp r5) (cdr r5) nil))
+           (b6 (if (pairp r6) (fxand (car r6) 255) 0))
+           (r7 (if (pairp r6) (cdr r6) nil))
+           (b7 (if (pairp r7) (fxand (car r7) 255) 0))
+           (rest (if (pairp r7) (cdr r7) nil))
+           (lo32 (+ b0 (+ (* b1 256) (+ (* b2 65536) (* b3 16777216)))))
+           (hi32 (+ b4 (+ (* b5 256) (+ (* b6 65536) (* b7 16777216)))))
+           (qw (xa-be-a64-u64-to-i64 (+ lo32 (* hi32 4294967296)))))
+      (xa-be-a64-emit-byte-list-data rest (xa-cmod-emit-data (list 46 qw) cm)))))
+
+;; Emit a sequence of 64-bit integer words into the module data section.
+(def xa-be-a64-emit-i64-list-data (xs cm)
+  (if (null xs)
+    cm
+    (xa-be-a64-emit-i64-list-data (cdr xs) (xa-cmod-emit-data (list 46 (car xs)) cm))))
+
+;; Pack pairs of 32-bit integers little-endian into 64-bit words in the module data section.
+(def xa-be-a64-emit-i32-list-data (xs cm)
+  (if (null xs)
+    cm
+    (let* ((w0 (mod (+ (car xs) 4294967296) 4294967296))
+           (w1 (if (pairp (cdr xs)) (mod (+ (car (cdr xs)) 4294967296) 4294967296) 0))
+           (rest (if (pairp (cdr xs)) (cdr (cdr xs)) nil))
+           (qw (xa-be-a64-u64-to-i64 (+ w0 (* w1 4294967296)))))
+      (xa-be-a64-emit-i32-list-data rest (xa-cmod-emit-data (list 46 qw) cm)))))
+
+;; Load constant operand into GPR `reg` (reg != x17 if cmod load/adr needed)
+(def xa-be-a64-load-const-reg (op reg box-int-p data-map st)
+  (let ((tag (xa-air-v-op-tag op))
+        (a1 (xa-air-v-op-arg1 op)))
+    (cond
+      ((eq tag 'imm-nil) (xa-be-a64-emit (list 'movz reg 7 0) st))
+      ((eq tag 'imm-t)
+       (xa-be-a64-emit (list 'adr-ldr-x reg "rt_val_t") st))
+      ((eq tag 'imm-i)
+       (if box-int-p
+         (if (xa-be-a64-fixnum-fits a1)
+           (xa-be-a64-emit-imm64 reg (* a1 8) st)
+           (let* ((pair (xa-cmod-intern-big (number-to-string a1) (nth 2 st)))
+                  (lbl (xa-obj-sym "xbig_" (car pair) (cdr pair)))
+                  (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
+             (xa-be-a64-emit (list 'adr-ldr-x reg lbl) st1)))
+         (xa-be-a64-emit-imm64 reg a1 st)))
+      ((eq tag 'imm-sym)
+       (let ((low (string-downcase a1)))
+         (if (equal low "t")
+           (xa-be-a64-emit (list 'adr-ldr-x reg "rt_val_t") st)
+           (let* ((pair (xa-cmod-intern-sym low (nth 2 st)))
+                  (lbl (xa-obj-sym "xsym_" (car pair) (cdr pair)))
+                  (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
+             (xa-be-a64-emit (list 'adr-ldr-x reg lbl) st1)))))
+      ((eq tag 'imm-str)
+       (if (fx= (len a1) 0)
+         (xa-be-a64-emit (list 'adr-ldr-x reg "rt_val_empty_str") st)
+         (let* ((pair (xa-cmod-intern-str a1 (nth 2 st)))
+                (lbl (xa-obj-sym "xstr_" (car pair) (cdr pair)))
+                (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
+           (xa-be-a64-emit (list 'adr-lbl-add reg lbl 2) st1))))
+      ((eq tag 'imm-f)
+       (let ((spbits (xa-be-a64-float-special-bits a1)))
+         (cond
+           ((not (null spbits))
+            (if box-int-p
+              (xa-be-a64-emit-static-f64-box spbits reg st)
+              (xa-be-a64-emit-imm64 reg spbits st)))
+           ((xa-air-hex-imm-p a1)
+            (let ((hbits (xa-be-a64-parse-hex-i64 a1)))
+              (if box-int-p
+                (xa-be-a64-emit-static-f64-box hbits reg st)
+                (xa-be-a64-emit-imm64 reg hbits st))))
+           (t
+            (let ((bits (xa-be-a64-f64-to-bits (f64 a1))))
+              (if box-int-p
+                (xa-be-a64-emit-static-f64-box bits reg st)
+                (xa-be-a64-emit-imm64 reg bits st)))))))
+      ((eq tag 'imm-data)
+       (let ((entry (if (null data-map) nil (get data-map a1))))
+         (if (null entry)
+           (xa-be-a64-emit (list 'movz reg 7 0) st)
+           (let ((kind (nth 0 entry))
+                 (payload (nth 1 entry)))
+             (cond
+               ((equal kind "string")
+                (xa-be-a64-load-const-reg (list 'imm-str payload) reg box-int-p data-map st))
+               ((equal kind "bytes")
+                (if (stringp payload)
+                  (xa-be-a64-load-const-reg (list 'imm-str payload) reg box-int-p data-map st)
+                  (let* ((lp (xa-be-a64-new-data-lbl "xba_db_" st))
+                         (lbl (car lp))
+                         (st1 (cdr lp))
+                         (bs (xa-be-a64-vec-to-list payload))
+                         (n (xa-list-len bs))
+                         (aligned (xa-be-a64-align-up (+ 17 n) 8))
+                         (hdr (+ 16 (* aligned 256)))
+                         (cm0 (->> (nth 2 st1)
+                                (xa-cmod-emit-data (list 50))
+                                (xa-cmod-emit-data (list 0 lbl))
+                                (xa-cmod-emit-data (list 46 hdr))
+                                (xa-cmod-emit-data (list 46 n))
+                                (xa-be-a64-emit-byte-list-data bs)))
+                         (cm1 (if (fx= (mod n 8) 0) (xa-cmod-emit-data (list 46 0) cm0) cm0)))
+                    (xa-be-a64-emit (list 'adr-lbl-add reg lbl 2) (list (nth 0 st1) (nth 1 st1) cm1)))))
+               ((equal kind "raw")
+                (cond
+                  ((numberp payload) (xa-be-a64-emit-imm64 reg payload st))
+                  ((stringp payload)
+                   (let* ((lp (xa-be-a64-new-data-lbl "xba_dr_" st))
+                          (lbl (car lp))
+                          (st1 (cdr lp))
+                          (cm1 (xa-be-a64-emit-raw-str-data lbl payload (nth 2 st1))))
+                     (xa-be-a64-emit (list 'adr-lbl reg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
+                  ((or (pairp payload) (vecp payload))
+                   (let* ((lp (xa-be-a64-new-data-lbl "xba_dr_" st))
+                          (lbl (car lp))
+                          (st1 (cdr lp))
+                          (bs (xa-be-a64-vec-to-list payload))
+                          (cm1 (xa-be-a64-emit-byte-list-data bs
+                                 (xa-cmod-emit-data (list 0 lbl) (xa-cmod-emit-data (list 50) (nth 2 st1))))))
+                     (xa-be-a64-emit (list 'adr-lbl reg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))
+                  (t (xa-be-a64-emit (list 'movz reg 0 0) st))))
+               ((equal kind "symbol")
+                (xa-be-a64-load-const-reg (list 'imm-sym (str payload)) reg box-int-p data-map st))
+               ((equal kind "bigint")
+                (let* ((dec (if (stringp payload) payload (number-to-string payload)))
+                       (pair (xa-cmod-intern-big dec (nth 2 st)))
+                       (lbl (xa-obj-sym "xbig_" (car pair) (cdr pair)))
+                       (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
+                  (xa-be-a64-emit (list 'adr-ldr-x reg lbl) st1)))
+               ((equal kind "f64")
+                (let ((s (if (f64p payload) (f64->str payload) (str payload))))
+                  (if (and box-int-p (f64p payload) (null (xa-be-a64-float-special-bits s)))
+                    (let* ((pair (xa-be-a64-data-quote kind a1 payload (nth 2 st)))
+                           (lbl (xa-obj-sym "xq_" (car pair) (cdr pair)))
+                           (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
+                      (xa-be-a64-emit (list 'adr-ldr-x reg lbl) st1))
+                    (xa-be-a64-load-const-reg (list 'imm-f s) reg box-int-p data-map st))))
+               ((or (equal kind "u8-vec") (equal kind "i32-vec") (equal kind "i64-vec"))
+                (let* ((lp (xa-be-a64-new-data-lbl "xba_dtv_" st))
+                       (lbl (car lp))
+                       (st1 (cdr lp))
+                       (xs (if (null payload) nil (xa-be-a64-vec-to-list payload)))
+                       (n (xa-list-len xs))
+                       (knum (cond ((equal kind "u8-vec") 248) ((equal kind "i32-vec") 184) (t 136)))
+                       (eb (cond ((equal kind "u8-vec") 1) ((equal kind "i32-vec") 4) (t 8)))
+                       (aligned (xa-be-a64-align-up (+ 16 (* n eb)) 8))
+                       (hdr (+ knum (* aligned 256)))
+                       (cm1 (->> (nth 2 st1)
+                              (xa-cmod-emit-data (list 50))
+                              (xa-cmod-emit-data (list 0 lbl))
+                              (xa-cmod-emit-data (list 46 hdr))
+                              (xa-cmod-emit-data (list 46 n)))))
+                  (->>
+                    (cond
+                      ((equal kind "u8-vec") (xa-be-a64-emit-byte-list-data xs cm1))
+                      ((equal kind "i32-vec") (xa-be-a64-emit-i32-list-data xs cm1))
+                      (t (xa-be-a64-emit-i64-list-data xs cm1)))
+                    (list (nth 0 st1) (nth 1 st1))
+                    (xa-be-a64-emit (list 'adr-lbl-add reg lbl 5)))))
+               ((or (equal kind "pair") (equal kind "vec") (equal kind "map"))
+                (let* ((cm (nth 2 st))
+                       (pair (xa-be-a64-data-quote kind a1 payload cm))
+                       (lbl (xa-obj-sym "xq_" (car pair) (cdr pair)))
+                       (st1 (list (nth 0 st) (nth 1 st) (cdr pair))))
+                  (xa-be-a64-emit (list 'adr-ldr-x reg lbl) st1)))
+               (t (xa-be-a64-emit (list 'movz reg 7 0) st)))))))
+      (t (xa-be-a64-emit (list 'movz reg 7 0) st)))))
+
+;; Look up an AIR vreg's concrete AArch64 operand by id, preserving missing-vreg diagnostics.
+(def xa-be-a64-vreg-loc (vname loc-map vmap fr)
+  (let ((vid (xa-air-ra-vmap-get vmap vname)))
+    (if (null vid)
+      (error (cat "Unknown AIR vreg: " vname))
+      (let* ((tbl (at fr 25))
+             (xloc (if (vecp tbl) (vec-ref tbl vid) (get tbl vname))))
+        (if (not (null xloc))
+          xloc
+          (let ((loc (xa-be-a64-ra-loc loc-map vid)))
+            (if (null loc)
+              (error (cat "Unallocated AIR vreg: " vname))
+              (xa-be-a64-resolve-loc-typed loc (equal (xa-air-ra-vrep-get (xa-be-a64-fr-vrep-m fr) vid) "simd") fr))))))))
+
+;; Load either a vreg or a constant AIR operand into target GPR `reg`.
+(def xa-be-a64-load-op-gpr (op reg loc-map vmap fr box-int-p data-map st)
+  (if (eq (xa-air-v-op-tag op) 'var)
+    (xa-be-a64-load-gpr (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) reg st)
+    (xa-be-a64-load-const-reg op reg box-int-p data-map st)))
+
+;; Load a vreg or constant AIR operand into FPR `freg`; f64 immediates take the shortest `movi`/`fmov #imm`/pool form and
+;; other constants are staged through `tmp-gpr` (see `xa-be-a64-load-const-fpr`).
+(def xa-be-a64-load-op-fpr-with-tmp (op freg tmp-gpr loc-map vmap fr data-map st)
+  (let ((tag (xa-air-v-op-tag op)))
+    (if (eq tag 'var)
+      (xa-be-a64-load-fpr (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr) freg fr st)
+      (xa-be-a64-load-const-fpr op freg tmp-gpr data-map st))))
+
+;; Load a vreg or constant AIR operand into FPR `freg` using default scratch `x16`.
+(def xa-be-a64-load-op-fpr (op freg loc-map vmap fr data-map st)
+  (xa-be-a64-load-op-fpr-with-tmp op freg 16 loc-map vmap fr data-map st))
+
+;; Materialize a constant AIR operand into a GPR or memory destination (routing mem stores through `x16`).
+(def xa-be-a64-store-const-xloc (dst-xloc op box-int-p data-map st)
+  (if (eq (car dst-xloc) 'gpr)
+    (xa-be-a64-load-const-reg op (cdr dst-xloc) box-int-p data-map st)
+    (->> st
+      (xa-be-a64-load-const-reg op 16 box-int-p data-map)
+      (xa-be-a64-store-gpr dst-xloc 16))))
+
+;; Move any AIR operand (vreg or constant) into any resolved AArch64 destination.
+(def xa-be-a64-move-op-to-xloc (dst-xloc op loc-map vmap fr box-int-p data-map st)
+  (cond
+    ((eq (xa-air-v-op-tag op) 'var)
+     (let ((sloc (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr)))
+       (xa-be-a64-mov-xloc dst-xloc sloc fr st)))
+    ((eq (car dst-xloc) 'fpr)
+     (xa-be-a64-load-op-fpr op (cdr dst-xloc) loc-map vmap fr data-map st))
+    (t (xa-be-a64-store-const-xloc dst-xloc op box-int-p data-map st))))
+
+;;; ============================================================================
+;;; 4. AArch64 MIR Builder (xa-be-a64-build-mir)
+;;; ============================================================================
+
+;; Classify an AIR-L opcode's fixed AArch64 input register constraint family (0 none, 1 memcpy/memset, 2 l.sys).
+(def xa-be-a64-mir-use-kind (opstr)
+  (let ((n (len opstr)))
+    (if (or (fx< n 5) (not (fx= (at opstr 0) 108)))
+      0
+      (case (at opstr 2)
+        (109 (if (or (equal opstr "l.memcpy") (equal opstr "l.memset")) 1 0))
+        (115 (if (equal opstr "l.sys") 2 0))
+        (else 0)))))
+
+;; Bundle per-instruction AArch64 RA use-constraint parameters (op name, arg/ret regs, FP regs, call flag).
+(def xa-be-a64-mir-mk-use-cfg (opstr target fixed-call-p ret-p lay)
+  (let* ((ukind (if fixed-call-p 0 (xa-be-a64-mir-use-kind opstr)))
+         (arg-regs (if fixed-call-p (if ret-p (xa-air-ra-tgt-rets target) (xa-air-ra-tgt-args target)) nil))
+         (n-targs (if (null arg-regs) 0 (xa-list-len arg-regs)))
+         (tfp (if fixed-call-p (xa-air-ra-tgt-fp target) nil)))
+    (list ukind arg-regs tfp fixed-call-p n-targs lay ret-p)))
+
+;; Fast O(1) first-byte check whether a normalized RA representation string is `"f64"`, `"f32"`, or `"simd"`.
+(def xa-be-a64-rep-fp-simd-p (rh)
+  (and (not (null rh))
+       (let ((c0 (at rh 0)))
+         (or (and (fx= c0 102) (or (equal rh "f64") (equal rh "f32")))
+             (and (fx= c0 115) (equal rh "simd"))))))
+
+;; Fast-path operand use builder for integer/val-only functions (no FP/SIMD vregs, skips `vrep-m` lookups).
+(def- xa-be-a64-mir-add-uses-nofixed-int (raw-args vmap acc)
+  (if (null raw-args)
+    (reverse acc)
+    (let ((a (car raw-args)))
+      (if (not (eq (xa-air-v-op-tag a) 'var))
+        (xa-be-a64-mir-add-uses-nofixed-int (cdr raw-args) vmap acc)
+        (let ((vid (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 a))))
+          (if (null vid)
+            (xa-be-a64-mir-add-uses-nofixed-int (cdr raw-args) vmap acc)
+            (xa-be-a64-mir-add-uses-nofixed-int (cdr raw-args) vmap
+              (cons (xa-air-ra-mk-use vid 'any) acc))))))))
+
+;; Fast path translating AIR operand uses with no fixed-register constraints into `'any`/`'fp` MIR use descriptors.
+(def xa-be-a64-mir-add-uses-nofixed (raw-args vmap vrep-m acc)
+  (cond
+    ((null vrep-m) (xa-be-a64-mir-add-uses-nofixed-int raw-args vmap acc))
+    ((null raw-args) (reverse acc))
+    (t
+     (let ((a (car raw-args)))
+       (if (not (eq (xa-air-v-op-tag a) 'var))
+         (xa-be-a64-mir-add-uses-nofixed (cdr raw-args) vmap vrep-m acc)
+         (let ((vid (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 a))))
+           (if (null vid)
+             (xa-be-a64-mir-add-uses-nofixed (cdr raw-args) vmap vrep-m acc)
+             (let ((con (if (xa-be-a64-rep-fp-simd-p (xa-air-ra-vrep-get vrep-m vid)) 'fp 'any)))
+               (xa-be-a64-mir-add-uses-nofixed (cdr raw-args) vmap vrep-m
+                 (cons (xa-air-ra-mk-use vid con) acc))))))))))
+
+;; Translate AIR operand uses into AArch64 RA constraints (x0..x7 / d0..d7 for calls/rets,
+;; x0..x2 for memcpy/memset, x8+x0..x5 for Linux AArch64 syscalls), relaxing duplicate fixed vreg uses.
+(def xa-be-a64-mir-add-uses-raw (raw-args raw-idx vmap vrep-m ucfg gidx fidx fixed-seen acc)
+  (if (null raw-args)
+    (reverse acc)
+    (let ((a (car raw-args)))
+      (if (not (eq (xa-air-v-op-tag a) 'var))
+        (xa-be-a64-mir-add-uses-raw (cdr raw-args) (fx+ raw-idx 1) vmap vrep-m ucfg gidx fidx fixed-seen acc)
+        (let ((vid (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 a))))
+          (if (null vid)
+            (xa-be-a64-mir-add-uses-raw (cdr raw-args) (fx+ raw-idx 1) vmap vrep-m ucfg gidx fidx fixed-seen acc)
+            (let* ((fp-or-simd (and (not (null vrep-m)) (xa-be-a64-rep-fp-simd-p (xa-air-ra-vrep-get vrep-m vid))))
+                   (ukind (nth 0 ucfg))
+                   (targs (nth 1 ucfg))
+                   (tfp (nth 2 ucfg))
+                   (fixed-call-p (nth 3 ucfg))
+                   (n-targs (nth 4 ucfg))
+                   (con-raw
+                     (cond
+                       (fixed-call-p
+                        (cond
+                          (fp-or-simd
+                           (if (if (nth 6 ucfg) (xa-air-int-fp-ret-reg-p (nth 5 ucfg) fidx) (xa-air-int-fp-arg-reg-p (nth 5 ucfg) fidx))
+                             (list 'fixed (nth fidx tfp))
+                             'fp))
+                          (t
+                           (if (fx< gidx n-targs) (list 'fixed (nth gidx targs)) 'any))))
+                       ((and (fx= ukind 1) (fx< raw-idx 3))
+                        (list 'fixed (nth raw-idx '("x0" "x1" "x2"))))
+                       ((and (fx= ukind 2) (fx< raw-idx 7))
+                        (list 'fixed (nth raw-idx '("x8" "x0" "x1" "x2" "x3" "x4" "x5"))))
+                       (fp-or-simd 'fp)
+                       (t 'any)))
+                   (is-fixed (and (pairp con-raw) (eq (car con-raw) 'fixed)))
+                   (dup-fixed (and is-fixed (not (null fixed-seen)) (has fixed-seen vid)))
+                   (con (if dup-fixed (if fp-or-simd 'fp 'any) con-raw))
+                   (fseen1 (if (and is-fixed (not dup-fixed))
+                             (put (if (null fixed-seen) (map) fixed-seen) vid t)
+                             fixed-seen))
+                   (gidx1 (if (and fixed-call-p (not fp-or-simd)) (fx+ gidx 1) gidx))
+                   (fidx1 (if (and fixed-call-p fp-or-simd) (fx+ fidx 1) fidx)))
+              (xa-be-a64-mir-add-uses-raw
+                (cdr raw-args) (fx+ raw-idx 1) vmap vrep-m ucfg gidx1 fidx1 fseen1
+                (cons (xa-air-ra-mk-use vid con) acc)))))))))
+
+;; Attach AArch64 RA definition constraints (x0 for `l.sys`, x0..x7 / d0..d7 for calls/rets) to instruction defs.
+(def xa-be-a64-mir-build-defs-loop (dvids idx vrep-m sys-p trets n-trets tfp call-or-ret gidx fidx acc lay)
+  (if (null dvids)
+    (reverse acc)
+    (let* ((vid (car dvids))
+           (fp-or-simd (and (not (null vrep-m)) (xa-be-a64-rep-fp-simd-p (xa-air-ra-vrep-get vrep-m vid))))
+           (con
+             (cond
+               ((and (fx= idx 0) sys-p) (list 'fixed "x0"))
+               (call-or-ret
+                (cond
+                  (fp-or-simd (if (xa-air-int-fp-ret-reg-p lay fidx) (list 'fixed (nth fidx tfp)) 'fp))
+                  (t (if (fx< gidx n-trets) (list 'fixed (nth gidx trets)) 'any))))
+               (fp-or-simd 'fp)
+               (t 'any)))
+           (gidx1 (if (and call-or-ret (not fp-or-simd)) (fx+ gidx 1) gidx))
+           (fidx1 (if (and call-or-ret fp-or-simd) (fx+ fidx 1) fidx)))
+      (xa-be-a64-mir-build-defs-loop
+        (cdr dvids) (fx+ idx 1) vrep-m sys-p trets n-trets tfp call-or-ret gidx1 fidx1
+        (cons (xa-air-ra-mk-def vid con) acc) lay))))
+
+;; Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers (the
+;; result half of the call's layout `lay`, nil for today's convention).
+(def xa-be-a64-mir-build-defs (dvids idx vrep-m opstr target call-p ret-p gidx fidx acc lay)
+  (let* ((call-or-ret (or call-p ret-p))
+         (sys-p (and (not call-or-ret) (equal opstr "l.sys")))
+         (trets (if call-or-ret (xa-air-ra-tgt-rets target) nil))
+         (n-trets (if call-or-ret (xa-list-len trets) 0))
+         (tfp (if call-or-ret (xa-air-ra-tgt-fp target) nil)))
+    (xa-be-a64-mir-build-defs-loop dvids idx vrep-m sys-p trets n-trets tfp call-or-ret gidx fidx acc lay)))
+
+;; Check whether any vreg in a function carries an FP or SIMD representation so integer-only functions skip `vrep-m` lookups.
+(def- xa-be-a64-vregs-has-fp-p (vregs i n)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-be-a64-rep-fp-simd-p (vec-ref (vec-ref vregs i) 2)) t)
+    (t (xa-be-a64-vregs-has-fp-p vregs (fx+ i 1) n))))
+
+;; Return true when plain `l.alloc` arguments qualify for the constant-size bump-pointer fast path.
+(def xa-be-a64-alloc-const-fast-p (args)
+  (if (or (null args) (null (cdr args)))
+    nil
+    (let* ((op-sz (nth 0 args))
+           (op-hdr (nth 1 args))
+           (sz-imm-p (and (eq (xa-air-v-op-tag op-sz) 'imm-i)
+                          (xa-be-a64-i32-fits (xa-air-v-op-arg1 op-sz))))
+           (imm-raw-sz (if sz-imm-p (xa-air-v-op-arg1 op-sz) 0)))
+      (and sz-imm-p
+           (fx> imm-raw-sz 0)
+           (fx<= imm-raw-sz 536870912)
+           (fx= (fxmod imm-raw-sz 8) 0)
+           (eq (xa-air-v-op-tag op-hdr) 'imm-i)))))
+
+;; Lower one AIR instruction into an RA MIR instruction with safepoint/call/arena/catch flags and clobbers.
+(def xa-be-a64-mir-inst (ins vmap vrep-m target all-caller-clobs)
+  (let* ((opstr (xa-be-a64-op-str (xa-air-inst-op ins)))
+         (c0 (if (fx> (len opstr) 0) (char-code-at opstr 0) 0)))
+    (xa-be-a64-mir-inst-op ins opstr c0 vmap vrep-m target all-caller-clobs)))
+
+;; Build MIR defs for a normal non-call non-syscall instruction without loop allocation on 0/1 integer defs.
+(def- xa-be-a64-mir-plain-defs (def-vids vrep-m)
+  (cond
+    ((null def-vids) nil)
+    ((and (null vrep-m) (null (cdr def-vids))) (list (xa-air-ra-mk-def (car def-vids) 'any)))
+    (t (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m nil nil 0 nil nil 0 0 nil nil))))
+
+;; Lower one AIR instruction using its already-decoded opcode string and leading byte without symbol interning.
+(def- xa-be-a64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs)
+  (let* ((raw-args (xa-air-inst-args ins))
+         (dsts (xa-air-inst-dsts ins))
+         (def-vids
+           (cond
+             ((null dsts) nil)
+             ((null (cdr dsts))
+              (let ((dv (xa-air-ra-vmap-get vmap (xa-air-v-dst-name (car dsts)))))
+                (if (null dv) nil (list dv))))
+             (t (xa-air-ra-bridge-dst-vids dsts vmap nil)))))
+    (cond
+      ((fx= c0 108)
+       (let ((c2 (if (fx> (len opstr) 2) (char-code-at opstr 2) 0)))
+         (cond
+           ((and (fx= c2 99) (equal opstr "l.clo.self"))
+            (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) nil nil 0))
+           ((and (fx= c2 97) (equal opstr "l.alloc"))
+            (let* ((cold-const-p (xa-be-a64-alloc-const-fast-p raw-args))
+                   (clobbers (if cold-const-p nil '("x0" "x1")))
+                   (uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
+                   (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
+              (xa-air-ra-mk-minst opstr uses defs clobbers 257)))
+           ((and (fx= c2 97) (equal opstr "l.alloc.fill"))
+            (let ((uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
+                  (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
+              (xa-air-ra-mk-minst opstr uses defs all-caller-clobs 1)))
+           ((and (fx= c2 115) (equal opstr "l.store.wb"))
+            (xa-air-ra-mk-minst opstr (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil) nil all-caller-clobs 0))
+           ((and (fx= c2 109) (or (equal opstr "l.memcpy") (equal opstr "l.memset")))
+            (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(1 nil nil nil 0) 0 0 nil nil))
+                  (clobbers (if (equal opstr "l.memset") all-caller-clobs '("x0" "x1" "x2" "x3"))))
+              (xa-air-ra-mk-minst opstr uses nil clobbers 0)))
+           ((and (fx= c2 115) (equal opstr "l.sys"))
+            (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(2 nil nil nil 0) 0 0 nil nil))
+                  (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m t nil 0 nil nil 0 0 nil nil))))
+              (xa-air-ra-mk-minst opstr uses defs '("x0" "x1" "x2" "x3" "x4" "x5" "x8") 0)))
+           ((and (fx= c2 105) (equal opstr "l.isa"))
+            (let* ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa"))
+                   (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) ""))
+                   (clobbers
+                     (cond
+                       ((or (equal kind "a64-hvc0") (equal kind "a64-smc0")) (cons "flags" all-caller-clobs))
+                       ((or (equal kind "a64-rndr") (equal kind "a64-rndrrs")) '("flags"))
+                       (t nil)))
+                   (uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
+                   (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
+              (xa-air-ra-mk-minst opstr uses defs clobbers 0)))
+           (t
+            (let ((uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
+                  (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
+              (xa-air-ra-mk-minst opstr uses defs nil 0))))))
+      ((or (fx= c0 118)
+           (and (fx= c0 104) (or (equal opstr "h.const") (equal opstr "h.refine"))))
+       (let ((uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
+             (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
+         (xa-air-ra-mk-minst opstr uses defs nil 0)))
+      ((and (fx= c0 99) (equal opstr "call.ext"))
+       (let* ((cargs (if (and (pairp raw-args) (pairp (cdr raw-args))) (cddr raw-args) nil))
+              (uses (xa-be-a64-mir-add-uses-nofixed cargs vmap vrep-m nil))
+              (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil nil)))
+              (clobs (xa-append-fast all-caller-clobs (xa-air-ra-tgt-root target))))
+         (xa-air-ra-mk-minst opstr uses defs clobs 3)))
+      ((and (fx= c0 99) (equal opstr "call.ext.raw"))
+       (let* ((cargs (if (and (pairp raw-args) (pairp (cdr raw-args))) (cddr raw-args) nil))
+              (uses (xa-be-a64-mir-add-uses-nofixed cargs vmap vrep-m nil))
+              (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil nil))))
+         (xa-air-ra-mk-minst opstr uses defs all-caller-clobs 2)))
+      (t
+       (let* ((attrs (xa-air-inst-attrs ins))
+              (call-p (if (fx= c0 99)
+                        (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo") (equal opstr "call.rt"))
+                        (equal opstr "h.mv.call")))
+              (clo-call-p (or (equal opstr "call.clo") (equal opstr "h.mv.call")))
+              (rt-call-p (and (fx= c0 99) (equal opstr "call.rt")))
+              (rt-callee (if (and rt-call-p (pairp raw-args)) (xa-air-v-callee-name raw-args) nil))
+              (rt-gc-p (if (null rt-callee) t (not (xa-be-a64-rt-nogc-p rt-callee))))
+              (nogc-call-p
+                (and rt-call-p
+                     (or (not rt-gc-p)
+                         (and (pairp attrs)
+                              (let ((ng-attr (xa-air-v-get-attr attrs "nogc")))
+                                (and (not (null ng-attr)) (not (null (cdr ng-attr)))
+                                     (fx= (fxand (cdr (xa-air-v-attr-eff-mask attrs 0 nil)) 28) 0)))))
+                     (or (null attrs) (null (xa-air-v-has-attr-p attrs "safepoint")))))
+              (arena-enter-p (and (fx= c0 104) (equal opstr "h.arena.enter")))
+              (arena-exit-p (and (fx= c0 104) (equal opstr "h.arena.exit")))
+              (catch-enter-p (and (fx= c0 104) (equal opstr "h.catch.enter")))
+              (catch-exit-p (and (fx= c0 104) (equal opstr "h.catch.exit")))
+              (clo-new-sp-p (and (fx= c0 104) (equal opstr "h.clo.new") (fx> (xa-list-len raw-args) 1)))
+              (safepoint-p (or (and call-p (not nogc-call-p))
+                               arena-exit-p
+                               catch-enter-p
+                               clo-new-sp-p
+                               (and (fx= c0 104) (xa-air-ra-bridge-is-h-gc-op-p opstr))))
+              (f0 (if safepoint-p 1 0))
+              (f1 (if call-p (fxor f0 2) f0))
+              (f4 (if arena-enter-p (fxor f1 16) f1))
+              (f5 (if arena-exit-p (fxor f4 32) f4))
+              (f6 (if catch-enter-p (fxor f5 64) f5))
+              (flags (if catch-exit-p (fxor f6 128) f6))
+              (clobbers (if (or call-p arena-exit-p safepoint-p arena-enter-p) all-caller-clobs nil))
+              (var-rt-p (and rt-call-p (not (null rt-callee)) (xa-be-a64-rt-variadic-p rt-callee)))
+              (lay (if call-p (xa-air-int-call-layout ins target) nil))
+              (fixed-call-p (and call-p (not clo-call-p) (not var-rt-p)))
+              (uses (if fixed-call-p
+                      (let ((ucfg (xa-be-a64-mir-mk-use-cfg opstr target t nil lay)))
+                        (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m ucfg 0 0 nil nil))
+                      (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil)))
+              (defs (if (null def-vids)
+                      nil
+                      (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target call-p nil 0 0 nil lay))))
+         (xa-air-ra-mk-minst opstr uses defs clobbers flags))))))
+
+;; Collect `l.clo.self` destination vreg ids in one block so closure-self is captured from `x9` at entry.
+(def xa-be-a64-collect-clo-self-insts (insts i n vmap acc)
+  (if (fx>= i n)
+    acc
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-air-inst-op ins)))
+      (if (or (eq op 'l.clo.self) (equal op "l.clo.self"))
+        (let ((dvids (xa-air-ra-bridge-dst-vids (xa-air-inst-dsts ins) vmap nil)))
+          (xa-be-a64-collect-clo-self-insts insts (fx+ i 1) n vmap (xa-rev-prepend dvids acc)))
+        (xa-be-a64-collect-clo-self-insts insts (fx+ i 1) n vmap acc)))))
+
+;; Scan all blocks for `l.clo.self` destinations to attach them to the entry block's live parameters.
+(def xa-be-a64-collect-clo-self-blks (blocks i n vmap acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((blk (xa-air-v-blk-at blocks i))
+           (insts (xa-air-blk-insts blk))
+           (acc1 (xa-be-a64-collect-clo-self-insts insts 0 (xa-air-v-ninsts insts) vmap acc)))
+      (xa-be-a64-collect-clo-self-blks blocks (fx+ i 1) n vmap acc1))))
+
+;; Lower a block's AIR instructions into a list of RA MIR instructions.
+(def xa-be-a64-mir-insts-loop (insts i n vmap vrep-m target all-caller-clobs acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (xa-be-a64-mir-insts-loop
+      insts (fx+ i 1) n vmap vrep-m target all-caller-clobs
+      (cons (xa-be-a64-mir-inst (xa-air-v-inst-at insts i) vmap vrep-m target all-caller-clobs) acc))))
+
+;; Lower a block's AIR instructions into reversed RA MIR order while collecting flag bitmask (bit 512 for `h.case`)
+;; and `l.clo.self` destination vreg ids in one pass.
+(def- xa-be-a64-mir-insts-rev-cs (insts i n vmap vrep-m target all-caller-clobs acc fmask cs-acc)
+  (if (fx>= i n)
+    (list acc fmask cs-acc)
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-be-a64-op-str (xa-air-inst-op ins)))
+           (c0 (if (fx> (len op) 0) (char-code-at op 0) 0))
+           (mi (xa-be-a64-mir-inst-op ins op c0 vmap vrep-m target all-caller-clobs))
+           (cs1 (if (and (fx= c0 108) (fx> (len op) 2) (fx= (char-code-at op 2) 99) (equal op "l.clo.self"))
+                  (xa-rev-prepend (xa-air-ra-bridge-dst-vids (xa-air-inst-dsts ins) vmap nil) cs-acc)
+                  cs-acc))
+           (extra (if (and (fx= c0 104) (equal op "h.case")) 512 0)))
+      (xa-be-a64-mir-insts-rev-cs
+        insts (fx+ i 1) n vmap vrep-m target all-caller-clobs
+        (cons mi acc)
+        (fxor fmask (fxor (xa-air-ra-minst-flags mi) extra))
+        cs1))))
+
+;; Lower a block's AIR instructions into reversed RA MIR order while OR-ing their safepoint/call/catch flag bitmask.
+(def xa-be-a64-mir-insts-rev (insts i n vmap vrep-m target all-caller-clobs acc fmask)
+  (let ((r (xa-be-a64-mir-insts-rev-cs insts i n vmap vrep-m target all-caller-clobs acc fmask nil)))
+    (cons (car r) (cadr r))))
+
+;; Lower all AIR blocks and terminators into RA MIR blocks while collecting `l.clo.self` vreg ids,
+;; `h.case` hints, frame-retaining tailcall safepoints, and abnormal catch edges in a single pass.
+(def- xa-be-a64-mir-blocks-loop-cs (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs blk-acc sp-p catch-p cs-acc fn-lay)
+  (if (fx>= i n)
+    (let* ((cs-vids (if (null cs-acc) nil (reverse cs-acc)))
+           (mblks0 (xa-air-list-to-vec (reverse blk-acc)))
+           (mblks (if (and (pairp cs-vids) (fx> (vec-len mblks0) 0))
+                    (let ((b0 (vec-ref mblks0 0)))
+                      (put mblks0 0 (put b0 3 (xa-append-fast (vec-ref b0 3) cs-vids))))
+                    mblks0)))
+      (list mblks sp-p catch-p cs-vids))
+    (let* ((blk (xa-air-v-blk-at blocks i))
+           (bname (xa-air-blk-name blk))
+           (battrs (xa-air-blk-attrs blk))
+           (cold-p (and (pairp battrs) (xa-air-v-has-attr-p battrs "cold")))
+           (handler-p (and (pairp battrs) (xa-air-v-has-attr-p battrs "handler")))
+           (params (vec-ref bpvids i))
+           (insts (xa-air-blk-insts blk))
+           (ni (xa-air-v-ninsts insts))
+           (mi-res (xa-be-a64-mir-insts-rev-cs insts 0 ni vmap vrep-m target all-caller-clobs nil 0 cs-acc))
+           (minsts-rev (nth 0 mi-res))
+           (body-fmask (nth 1 mi-res))
+           (cs-acc1 (nth 2 mi-res))
+           (tm (xa-air-blk-term blk))
+           (tm-op (xa-be-a64-op-str (xa-air-term-op tm)))
+           (tm-args (xa-air-term-args tm))
+           (tcall-p (xa-air-v-tailcall-op-p tm-op))
+           (clo-tcall-p (equal tm-op "tailcall.clo"))
+           (ret-p (equal tm-op "ret"))
+           (cret-p (equal tm-op "h.catch-ret"))
+           (user-trap-p (and (equal tm-op "trap")
+                             (pairp tm-args)
+                             (equal (xa-be-a64-op-str (xa-air-v-op-arg1 (car tm-args))) "user")))
+           (var-trt-p (and (equal tm-op "tailcall.rt") (pairp tm-args)
+                           (xa-be-a64-rt-variadic-p (xa-air-v-callee-name tm-args))))
+           (tm-fixed-call-p (and (or ret-p tcall-p) (not clo-tcall-p) (not var-trt-p)))
+           (tm-uses (if tm-fixed-call-p
+                      (let ((tm-ucfg (xa-be-a64-mir-mk-use-cfg tm-op target t ret-p (xa-air-int-term-layout tm tm-op fn-lay target))))
+                        (xa-be-a64-mir-add-uses-raw tm-args 0 vmap vrep-m tm-ucfg 0 0 nil nil))
+                      (xa-be-a64-mir-add-uses-nofixed tm-args vmap vrep-m nil)))
+           ;; Closure fallback and variadic RT dispatch call with this
+           ;; frame intact, even when no argv slots are needed.
+           (tm-flags (fxor (if tcall-p 2 0)
+                           (if (or clo-tcall-p var-trt-p cret-p user-trap-p) 1 0)))
+           (tm-minst (xa-air-ra-mk-minst tm-op tm-uses nil nil tm-flags))
+           (minsts (reverse (cons tm-minst minsts-rev)))
+           (all-fmask (fxor body-fmask tm-flags))
+           (hcase-refs (if (fx= (fxand body-fmask 512) 0)
+                         (cons nil nil)
+                         (xa-air-ra-bridge-hcase-refs-insts insts 0 ni bmap bpvids vmap nil nil)))
+           (trefs (xa-air-ra-bridge-blk-refs-loop tm-args bmap bpvids vmap nil nil))
+           (abn-succs (get abn-edges-m i))
+           (norm-succs (xa-air-ra-iset-from-list
+                         (if (null (car hcase-refs)) (car trefs) (xa-append-fast (car hcase-refs) (car trefs)))))
+           (succs (if (null abn-succs) norm-succs (xa-air-ra-iset-union abn-succs norm-succs)))
+           (ecs (if (null (cdr hcase-refs)) (cdr trefs) (xa-append-fast (cdr hcase-refs) (cdr trefs))))
+           (ce-targets (if (not (fx= (fxand body-fmask 64) 0))
+                         (xa-air-ra-bridge-catch-enters-insts insts 0 ni bmap nil)
+                         nil))
+           (blk-catch (or handler-p (not (fx= (fxand all-fmask 192) 0)) cret-p))
+           (blk-sp (or blk-catch (not (fx= (fxand all-fmask 1) 0))))
+           (mblk (if (null abn-succs)
+                   (xa-air-ra-mk-mblk-hc i bname cold-p handler-p params minsts succs ecs ce-targets)
+                   (xa-air-ra-mk-mblk-hca i bname cold-p handler-p params minsts succs ecs ce-targets norm-succs))))
+      (xa-be-a64-mir-blocks-loop-cs
+        blocks (fx+ i 1) n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs
+        (cons mblk blk-acc)
+        (or sp-p blk-sp)
+        (or catch-p blk-catch)
+        cs-acc1 fn-lay))))
+
+;; Lower all AIR blocks and terminators into RA MIR blocks, marking frame-retaining tailcalls
+;; (`tailcall.clo`, variadic `tailcall.rt`) as safepoints and attaching abnormal catch edges.
+(def xa-be-a64-mir-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs clo-self-vids blk-acc sp-p catch-p)
+  (let* ((res (xa-be-a64-mir-blocks-loop-cs blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs blk-acc sp-p catch-p nil nil))
+         (mblks0 (nth 0 res))
+         (mblks (if (and (pairp clo-self-vids) (null (nth 3 res)) (fx> (vec-len mblks0) 0))
+                  (let ((b0 (vec-ref mblks0 0)))
+                    (put mblks0 0 (put b0 3 (xa-append-fast (vec-ref b0 3) clo-self-vids))))
+                  mblks0)))
+    (list mblks (nth 1 res) (nth 2 res))))
+
+;; Fast pre-check for any `handler` block so catch-reachability worklist is skipped in non-catching functions.
+(def xa-be-a64-any-handler-blk-p (blocks i n)
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-v-has-attr-p (xa-air-blk-attrs (xa-air-v-blk-at blocks i)) "handler")
+     t)
+    (t (xa-be-a64-any-handler-blk-p blocks (fx+ i 1) n))))
+
+;; Read vreg use count from either a dense `(vmap . i64-vec)` pair or a legacy HAMT map (nil when 0/absent).
+(def xa-be-a64-use-cnt-get (use-cnt vname)
+  (if (mapp use-cnt)
+    (get use-cnt vname)
+    (let ((vid (xa-air-ra-vmap-get (car use-cnt) vname)))
+      (if (null vid)
+        nil
+        (let ((c (i64-vec-ref (cdr use-cnt) vid)))
+          (if (fx> c 0) c nil))))))
+
+;; Test whether `vname` has at least one recorded use in either a dense `(vmap . i64-vec)` pair or a legacy HAMT map.
+(def xa-be-a64-use-cnt-has (use-cnt vname)
+  (if (mapp use-cnt)
+    (has use-cnt vname)
+    (let ((vid (xa-air-ra-vmap-get (car use-cnt) vname)))
+      (and (not (null vid)) (fx> (i64-vec-ref (cdr use-cnt) vid) 0)))))
+
+;; Single self-tail-recursive 6-arg scanner counting all vreg uses across all blocks directly into mutable `!i64-vec` `uvec`
+;; (`binfo = (vec blks nb vmap)`, `iinfo = (cons insts ni)`). Zero HAMT allocations and zero cross-function `!i64-vec` calls.
+(def- xa-be-a64-count-fn-uses-loop (binfo bi iinfo ii ops (uvec !i64-vec))
+  (cond
+    ((pairp ops)
+     (let* ((op (car ops))
+            (rest (cdr ops))
+            (tag (xa-air-v-op-tag op)))
+       (cond
+         ((eq tag 'var)
+          (let ((vid (xa-air-ra-vmap-get (at binfo 2) (xa-air-v-op-arg1 op))))
+            (xa-be-a64-count-fn-uses-loop binfo bi iinfo ii rest
+              (if (null vid) uvec (i64-vec-set uvec vid (fx+ (i64-vec-ref uvec vid) 1))))))
+         ((eq tag 'blk-ref)
+          (let ((ba (xa-air-v-op-arg2 op)))
+            (xa-be-a64-count-fn-uses-loop binfo bi iinfo ii (if (null ba) rest (xa-append-fast ba rest)) uvec)))
+         ((eq tag 'sw-arm)
+          (let ((ba (xa-air-v-op-arg2 (xa-air-v-op-arg2 op))))
+            (xa-be-a64-count-fn-uses-loop binfo bi iinfo ii (if (null ba) rest (xa-append-fast ba rest)) uvec)))
+         (t (xa-be-a64-count-fn-uses-loop binfo bi iinfo ii rest uvec)))))
+    ((and (not (null iinfo)) (fx< ii (cdr iinfo)))
+     (xa-be-a64-count-fn-uses-loop binfo bi iinfo (fx+ ii 1)
+       (xa-air-inst-args (xa-air-v-inst-at (car iinfo) ii)) uvec))
+    ((not (null iinfo))
+     (let ((tm (xa-air-blk-term (xa-air-v-blk-at (at binfo 0) bi))))
+       (xa-be-a64-count-fn-uses-loop binfo (fx+ bi 1) nil 0 (if (null tm) nil (xa-air-term-args tm)) uvec)))
+    ((fx< bi (at binfo 1))
+     (let* ((blk (xa-air-v-blk-at (at binfo 0) bi))
+            (insts (xa-air-blk-insts blk))
+            (ni (xa-air-v-ninsts insts)))
+       (if (fx> ni 0)
+         (xa-be-a64-count-fn-uses-loop binfo bi (cons insts ni) 1
+           (xa-air-inst-args (xa-air-v-inst-at insts 0)) uvec)
+         (let ((tm (xa-air-blk-term blk)))
+           (xa-be-a64-count-fn-uses-loop binfo (fx+ bi 1) nil 0 (if (null tm) nil (xa-air-term-args tm)) uvec)))))
+    (t uvec)))
+
+;; Accumulate per-vreg use counts across all blocks into a dense `!i64-vec` with zero HAMT allocations.
+(def xa-be-a64-count-fn-uses-v (blks nblks vmap n-vregs)
+  (xa-be-a64-count-fn-uses-loop (vec blks nblks vmap) 0 nil 0 nil (i64-vec-make n-vregs 0)))
+
+;; Update fused `(mx hc hfp cmap)` scan tuple for one instruction during MIR lowering (zero allocation on plain ALU/mem ops).
+(def- xa-be-a64-mir-scan-inst (ins op c0 valtbl fn-lbl-map sc)
+  (cond
+    ((fx= c0 108)
+     (let ((c2 (if (fx> (len op) 2) (char-code-at op 2) 0)))
+       (cond
+         ((and (fx= c2 97) (equal op "l.alloc"))
+          (list (nth 0 sc) t (nth 2 sc) (xa-be-a64-call-use-put (nth 3 sc) "rt_alloc" 1)))
+         ((and (fx= c2 97) (equal op "l.alloc.fill"))
+          (list (xa-be-a64-max2 (nth 0 sc) 1) t (nth 2 sc)
+            (xa-be-a64-call-use-put (xa-be-a64-call-use-put (nth 3 sc) "rt_alloc" 1) "rt_rem_slot" 3)))
+         ((and (fx= c2 115) (equal op "l.store.wb"))
+          (list (nth 0 sc) t (nth 2 sc) (xa-be-a64-call-use-put (nth 3 sc) "rt_rem_slot" 3)))
+         ((and (fx= c2 109) (equal op "l.memset"))
+          (if (nth 1 sc) sc (list (nth 0 sc) t (nth 2 sc) (nth 3 sc))))
+         ((and (fx= c2 102) (equal op "l.fp.get"))
+          (if (nth 2 sc) sc (list (nth 0 sc) (nth 1 sc) t (nth 3 sc))))
+         (t sc))))
+    ((fx= c0 99)
+     (let ((args (xa-air-inst-args ins)))
+       (cond
+         ((or (equal op "call") (equal op "call.u"))
+          (let ((flbl (xa-be-a64-fn-lbl (xa-air-v-callee-name args) fn-lbl-map)))
+            (list (nth 0 sc) t (nth 2 sc)
+              (xa-be-a64-call-use-put (nth 3 sc) flbl (xa-be-a64-args-gpr-mask (cdr args) valtbl)))))
+         ((or (equal op "call.ext") (equal op "call.ext.raw"))
+          (if (nth 1 sc) sc (list (nth 0 sc) t (nth 2 sc) (nth 3 sc))))
+         ((equal op "call.rt")
+          (let* ((rt-name (xa-air-v-callee-name args))
+                 (var-p (and (stringp rt-name) (xa-be-a64-rt-variadic-p rt-name)))
+                 (need (if var-p (xa-be-a64-max2 0 (fx- (xa-list-len args) 1)) 0))
+                 (cm1 (if (stringp rt-name)
+                        (xa-be-a64-call-use-put (nth 3 sc) rt-name (if var-p 3 (xa-be-a64-args-gpr-mask (cdr args) valtbl)))
+                        (nth 3 sc))))
+            (list (xa-be-a64-max2 (nth 0 sc) need) t (nth 2 sc) cm1)))
+         ((equal op "call.clo")
+          (let ((need (xa-be-a64-max2 0 (fx- (xa-list-len args) 1))))
+            (list (xa-be-a64-max2 (nth 0 sc) need) t (nth 2 sc) (xa-be-a64-call-use-put (nth 3 sc) "rt_call_clo" 7))))
+         (t sc))))
+    ((fx= c0 104)
+     (let ((args (xa-air-inst-args ins)))
+       (cond
+         ((equal op "h.mv.call")
+          (let ((need (xa-be-a64-max2 0 (fx- (xa-list-len args) 1))))
+            (list (xa-be-a64-max2 (nth 0 sc) need) t (nth 2 sc) (xa-be-a64-call-use-put (nth 3 sc) "rt_call_clo" 7))))
+         ((equal op "h.arena.enter")
+          (list (nth 0 sc) t (nth 2 sc) (xa-be-a64-call-use-put (nth 3 sc) "rt_arena_enter" 0)))
+         ((equal op "h.arena.exit")
+          (let* ((mv-p (fx> (xa-list-len (xa-air-inst-dsts ins)) 1))
+                 (need (if mv-p (xa-list-len args) 0)))
+            (list (xa-be-a64-max2 (nth 0 sc) need) t (nth 2 sc)
+              (xa-be-a64-call-use-put (nth 3 sc) (if mv-p "rt_arena_exit_mv" "rt_arena_exit") (if mv-p 0 1)))))
+         ((equal op "h.clo.new")
+          (let ((na (xa-list-len args)))
+            (if (fx> na 1)
+              (list (xa-be-a64-max2 (nth 0 sc) na) t (nth 2 sc)
+                (xa-be-a64-call-use-put (xa-be-a64-call-use-put (nth 3 sc) "rt_alloc_clo" 15) "rt_rem_slot" 3))
+              sc)))
+         ((equal op "h.catch.enter")
+          (if (nth 1 sc) sc (list (nth 0 sc) t (nth 2 sc) (nth 3 sc))))
+         (t sc))))
+    (t sc)))
+
+;; Compact 7-arg fused MIR + frame/callee-mask instruction loop
+;; (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay csp-ok)`); bit 1024 of
+;; the seed `fmask` marks a cold block whose safepoint calls become cold safepoints (xa-be-a64-mir-cold-call).
+(def- xa-be-a64-mir-insts-rev-scan (insts i n menv acc fmask cs-sc)
+  (if (fx>= i n)
+    (list acc fmask (car cs-sc) (cdr cs-sc))
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-be-a64-op-str (xa-air-inst-op ins)))
+           (c0 (if (fx> (len op) 0) (char-code-at op 0) 0))
+           (vmap (at menv 3))
+           (mi0 (xa-be-a64-nhr-demote-call (xa-be-a64-mir-inst-op ins op c0 vmap (at menv 4) (at menv 6) (at menv 7))
+                  ins op c0 (at menv 10)))
+           (mi (if (fx= (fxand fmask 1024) 0) mi0 (xa-be-a64-mir-cold-call op mi0)))
+           (cs0 (car cs-sc))
+           (sc0 (cdr cs-sc))
+           (cs1 (if (and (fx= c0 108) (fx> (len op) 2) (fx= (char-code-at op 2) 99) (equal op "l.clo.self"))
+                  (xa-rev-prepend (xa-air-ra-bridge-dst-vids (xa-air-inst-dsts ins) vmap nil) cs0)
+                  cs0))
+           (sc1 (xa-be-a64-mir-scan-inst ins op c0 (at menv 8) (at menv 9) sc0))
+           (extra (if (and (fx= c0 104) (equal op "h.case")) 512 0)))
+      (xa-be-a64-mir-insts-rev-scan insts (fx+ i 1) n menv
+        (cons mi acc)
+        (fxor fmask (fxor (xa-air-ra-minst-flags mi) extra))
+        (if (and (eq cs1 cs0) (eq sc1 sc0)) cs-sc (cons cs1 sc1))))))
+
+;; Compact 7-arg fused MIR + frame/callee-mask block loop skipping `blk-refs-loop` on non-CFG terminators.
+;; `bflags`: bit 0 = `sp-p`, bit 1 = `catch-p`, bit 2 = `has-sw`.
+(def- xa-be-a64-mir-blocks-loop-scan (i n menv blk-acc bflags cs-acc sc)
+  (if (fx>= i n)
+    (let* ((cs-vids (if (null cs-acc) nil (reverse cs-acc)))
+           (mblks0 (xa-air-list-to-vec (reverse blk-acc)))
+           (mblks (if (and (pairp cs-vids) (fx> (vec-len mblks0) 0))
+                    (let ((b0 (vec-ref mblks0 0)))
+                      (put mblks0 0 (put b0 3 (xa-append-fast (vec-ref b0 3) cs-vids))))
+                    mblks0)))
+      (list mblks (not (fx= (fxand bflags 1) 0)) (not (fx= (fxand bflags 2) 0)) cs-vids
+        (list (nth 0 sc) (nth 1 sc) (not (fx= (fxand bflags 4) 0)) (nth 2 sc))
+        (nth 3 sc)))
+    (let* ((blocks (at menv 0))
+           (bmap (at menv 1))
+           (bpvids (at menv 2))
+           (vmap (at menv 3))
+           (vrep-m (at menv 4))
+           (abn-edges-m (at menv 5))
+           (target (at menv 6))
+           (valtbl (at menv 8))
+           (fn-lbl-map (at menv 9))
+           (blk (xa-air-v-blk-at blocks i))
+           (bname (xa-air-blk-name blk))
+           (battrs (xa-air-blk-attrs blk))
+           (cold-p (and (pairp battrs) (xa-air-v-has-attr-p battrs "cold")))
+           (handler-p (and (pairp battrs) (xa-air-v-has-attr-p battrs "handler")))
+           (params (vec-ref bpvids i))
+           (insts (xa-air-blk-insts blk))
+           (ni (xa-air-v-ninsts insts))
+           (mi-res (xa-be-a64-mir-insts-rev-scan insts 0 ni menv nil
+                     (if (and cold-p (fx> (vec-len menv) 12) (at menv 12)) 1024 0) (cons cs-acc sc)))
+           (minsts-rev (nth 0 mi-res))
+           (body-fmask (nth 1 mi-res))
+           (cs-acc1 (nth 2 mi-res))
+           (sc1 (nth 3 mi-res))
+           (tm (xa-air-blk-term blk))
+           (tm-op (xa-be-a64-op-str (xa-air-term-op tm)))
+           (tm-args (xa-air-term-args tm))
+           (tc0 (if (fx> (len tm-op) 0) (char-code-at tm-op 0) 0))
+           (tcall-p (and (fx= tc0 116) (xa-air-v-tailcall-op-p tm-op)))
+           (clo-tcall-p (and tcall-p (equal tm-op "tailcall.clo")))
+           (ret-p (and (fx= tc0 114) (equal tm-op "ret")))
+           (cret-p (and (fx= tc0 104) (equal tm-op "h.catch-ret")))
+           (user-trap-p (and (fx= tc0 116) (equal tm-op "trap")
+                             (pairp tm-args)
+                             (equal (xa-be-a64-op-str (xa-air-v-op-arg1 (car tm-args))) "user")))
+           (var-trt-p (and tcall-p (equal tm-op "tailcall.rt") (pairp tm-args)
+                           (xa-be-a64-rt-variadic-p (xa-air-v-callee-name tm-args))))
+           (tm-fixed-call-p (and (or ret-p tcall-p) (not clo-tcall-p) (not var-trt-p)))
+           (tm-uses (if tm-fixed-call-p
+                      (let ((tm-ucfg (xa-be-a64-mir-mk-use-cfg tm-op target t ret-p (xa-air-int-term-layout tm tm-op (at menv 11) target))))
+                        (xa-be-a64-mir-add-uses-raw tm-args 0 vmap vrep-m tm-ucfg 0 0 nil nil))
+                      (xa-be-a64-mir-add-uses-nofixed tm-args vmap vrep-m nil)))
+           (tm-flags (fxor (if tcall-p 2 0)
+                           (if (or clo-tcall-p var-trt-p cret-p user-trap-p) 1 0)))
+           (tm-minst (xa-air-ra-mk-minst tm-op tm-uses nil nil tm-flags))
+           (minsts (reverse (cons tm-minst minsts-rev)))
+           (all-fmask (fxor body-fmask tm-flags))
+           (hcase-refs (if (fx= (fxand body-fmask 512) 0)
+                         (cons nil nil)
+                         (xa-air-ra-bridge-hcase-refs-insts insts 0 ni bmap bpvids vmap nil nil)))
+           (has-cfg-p (or (and (fx= tc0 98) (equal tm-op "br"))
+                          (and (fx= tc0 106) (equal tm-op "jump"))
+                          (and (fx= tc0 115) (equal tm-op "switch"))))
+           (trefs (if has-cfg-p
+                    (xa-air-ra-bridge-blk-refs-loop tm-args bmap bpvids vmap nil nil)
+                    (cons nil nil)))
+           (abn-succs (get abn-edges-m i))
+           (norm-succs (xa-air-ra-iset-from-list
+                         (if (null (car hcase-refs)) (car trefs) (xa-append-fast (car hcase-refs) (car trefs)))))
+           (succs (if (null abn-succs) norm-succs (xa-air-ra-iset-union abn-succs norm-succs)))
+           (ecs (if (null (cdr hcase-refs)) (cdr trefs) (xa-append-fast (cdr hcase-refs) (cdr trefs))))
+           (ce-targets (if (not (fx= (fxand body-fmask 64) 0))
+                         (xa-air-ra-bridge-catch-enters-insts insts 0 ni bmap nil)
+                         nil))
+           (blk-catch (or handler-p (not (fx= (fxand all-fmask 192) 0)) cret-p))
+           (blk-sp (or blk-catch (not (fx= (fxand all-fmask 1) 0))))
+           (is-sw (and (fx= tc0 115) (equal tm-op "switch")))
+           (bf1 (fxor bflags (fxor (if blk-sp 1 0) (fxor (if blk-catch 2 0) (if is-sw 4 0)))))
+           (sc2 (cond
+                  (tcall-p
+                   (cond
+                     ((or (equal tm-op "tailcall") (equal tm-op "tailcall.u"))
+                      (let ((flbl (xa-be-a64-fn-lbl (xa-air-v-callee-name tm-args) fn-lbl-map)))
+                        (list (nth 0 sc1) (nth 1 sc1) (nth 2 sc1)
+                          (xa-be-a64-call-use-put (nth 3 sc1) flbl (xa-be-a64-args-gpr-mask (cdr tm-args) valtbl)))))
+                     (clo-tcall-p
+                      (let ((tneed (xa-be-a64-max2 0 (fx- (xa-list-len tm-args) 1))))
+                        (list (xa-be-a64-max2 (nth 0 sc1) tneed) t (nth 2 sc1)
+                          (xa-be-a64-call-use-put (nth 3 sc1) "rt_call_clo" 7))))
+                     ((equal tm-op "tailcall.rt")
+                      (let* ((rt-name (xa-air-v-callee-name tm-args))
+                             (tneed (if var-trt-p (xa-be-a64-max2 0 (fx- (xa-list-len tm-args) 1)) 0))
+                             (cm2 (if (stringp rt-name)
+                                    (xa-be-a64-call-use-put (nth 3 sc1) rt-name
+                                      (if var-trt-p 3 (xa-be-a64-args-gpr-mask (cdr tm-args) valtbl)))
+                                    (nth 3 sc1))))
+                        (list (xa-be-a64-max2 (nth 0 sc1) tneed) t (nth 2 sc1) cm2)))
+                     (t sc1)))
+                  (user-trap-p
+                   (let ((tneed (xa-be-a64-max2 0 (fx- (xa-list-len tm-args) 1))))
+                     (list (xa-be-a64-max2 (nth 0 sc1) tneed) t (nth 2 sc1)
+                       (xa-be-a64-call-use-put (nth 3 sc1) "rt_b_error" 3))))
+                  (cret-p
+                   (list (nth 0 sc1) t (nth 2 sc1) (xa-be-a64-call-use-put (nth 3 sc1) "rt_arena_unwind_to" 3)))
+                  (t sc1)))
+           (mblk (if (null abn-succs)
+                   (xa-air-ra-mk-mblk-hc i bname cold-p handler-p params minsts succs ecs ce-targets)
+                   (xa-air-ra-mk-mblk-hca i bname cold-p handler-p params minsts succs ecs ce-targets norm-succs))))
+      (xa-be-a64-mir-blocks-loop-scan (fx+ i 1) n menv (cons mblk blk-acc) bf1 cs-acc1 sc2))))
+
+;; Build AArch64 MIR together with fused frame scan `(max-stage has-call has-sw has-fp)` and `call-use-m` in one pass.
+(def xa-be-a64-build-mir-with-scan (air-fn target fn-lbl-map)
+  (xa-be-a64-build-mir-with-scan-nhr air-fn target fn-lbl-map nil))
+
+;; `xa-be-a64-build-mir-with-scan` with an NHR callee map `nhr-m`: direct calls to its members are not GC safepoints.
+(def xa-be-a64-build-mir-with-scan-nhr (air-fn target fn-lbl-map nhr-m)
+  (xa-be-a64-build-mir-with-scan-nhr-csp air-fn target fn-lbl-map nhr-m t))
+
+;; `xa-be-a64-build-mir-with-scan-nhr` whose cold-block calls become cold safepoints only when the compile mode admits
+;; them (`csp-on`, xa-be-a64-csp-mode-ok-p) and the function passes xa-be-a64-cold-csp-ok-p.
+(def xa-be-a64-build-mir-with-scan-nhr-csp (air-fn target fn-lbl-map nhr-m csp-on)
+  (let* ((blocks (xa-air-fn-blocks air-fn))
+         (nblks (xa-air-v-nblks blocks))
+         (valtbl (xa-air-fn-valtbl air-fn))
+         (vars (xa-air-v-ordered-vars air-fn))
+         (vr (xa-air-ra-bridge-vregs-v vars valtbl))
+         (vmap (nth 0 vr))
+         (vrep-m (nth 1 vr))
+         (vregs (nth 2 vr))
+         (bmap (xa-air-ra-bridge-blk-map-loop blocks 0 nblks (map)))
+         (bpvids (xa-air-ra-bridge-blk-param-vids-loop blocks 0 nblks vmap nil))
+         (abn-edges-m (if (or (fx= nblks 0)
+                              (not (xa-be-a64-any-handler-blk-p blocks 0 nblks)))
+                        (map)
+                        (xa-air-ra-bridge-catch-wl
+                          (xa-air-ra-q-push 0 (cons nil nil))
+                          (put (map) 0 t)
+                          blocks bmap (put (map) 0 nil) (map))))
+         (all-caller-clobs (xa-air-ra-tgt-all-caller target))
+         (mir-vrep-m (if (xa-be-a64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
+         (menv (vec blocks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs valtbl fn-lbl-map nhr-m
+                    (xa-air-int-fn-layout air-fn target) (and csp-on (xa-be-a64-cold-csp-ok-p air-fn))))
+         (bres (xa-be-a64-mir-blocks-loop-scan 0 nblks menv nil 0 nil (list 0 nil nil (map)))))
+    (list
+      (xa-air-ra-mk-mfn
+        (xa-air-fn-name air-fn)
+        vregs
+        (nth 0 bres)
+        (nth 1 bres)
+        (nth 2 bres)
+        (xa-air-fn-attrs air-fn))
+      vmap
+      vrep-m
+      bmap
+      (nth 3 bres)
+      (nth 4 bres)
+      (nth 5 bres))))
+
+;; Build the AArch64 MIR function, vreg/block maps, representation map, and closure-self vregs for RA.
+(def xa-be-a64-build-mir (air-fn target)
+  (let* ((blocks (xa-air-fn-blocks air-fn))
+         (nblks (xa-air-v-nblks blocks))
+         (valtbl (xa-air-fn-valtbl air-fn))
+         (vars (xa-air-v-ordered-vars air-fn))
+         (vr (xa-air-ra-bridge-vregs-v vars valtbl))
+         (vmap (nth 0 vr))
+         (vrep-m (nth 1 vr))
+         (vregs (nth 2 vr))
+         (bmap (xa-air-ra-bridge-blk-map-loop blocks 0 nblks (map)))
+         (bpvids (xa-air-ra-bridge-blk-param-vids-loop blocks 0 nblks vmap nil))
+         (abn-edges-m (if (or (fx= nblks 0)
+                              (not (xa-be-a64-any-handler-blk-p blocks 0 nblks)))
+                        (map)
+                        (xa-air-ra-bridge-catch-wl
+                          (xa-air-ra-q-push 0 (cons nil nil))
+                          (put (map) 0 t)
+                          blocks bmap (put (map) 0 nil) (map))))
+         (all-caller-clobs (xa-air-ra-tgt-all-caller target))
+         (mir-vrep-m (if (xa-be-a64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
+         (bres (xa-be-a64-mir-blocks-loop-cs blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nil nil nil nil
+                 (xa-air-int-fn-layout air-fn target))))
+    (list
+      (xa-air-ra-mk-mfn
+        (xa-air-fn-name air-fn)
+        vregs
+        (nth 0 bres)
+        (nth 1 bres)
+        (nth 2 bres)
+        (xa-air-fn-attrs air-fn))
+      vmap
+      vrep-m
+      bmap
+      (nth 3 bres))))
+
+;;; ============================================================================
+;;; Call lowering dispatch (moved from xa-be-a64-lower-inst-op; W13-A owns the cold-safepoint wrapping)
+;;; ============================================================================
+
+;; Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`). A cold-safepoint call (MIR flag
+;; 256, bound to its RA save plan by xa-be-a64-csp-call-sites) is wrapped inline on the main stream: saves before the
+;; argument staging, then the ordinary call and result capture, then reloads and the GC save-slot nil scrub.
+(def xa-be-a64-lower-inst-op-c (ins ctx st opstr args dsts valtbl)
+  (let ((saves (xa-be-a64-csp-site-saves (xa-be-a64-fr-csp-call-sites (at ctx 4)) ins)))
+    (if (null saves)
+      (xa-be-a64-lower-call-core ins ctx st opstr args dsts valtbl)
+      (let* ((fr (at ctx 4))
+             (st1 (list (xa-be-a64-emit-csp-saves-cold-onto saves fr (nth 0 st)) (nth 1 st) (nth 2 st)))
+             (st2 (xa-be-a64-lower-call-core ins ctx st1 opstr args dsts valtbl))
+             (h1 (xa-be-a64-emit-csp-reloads-cold-onto saves fr (nth 0 st2))))
+        (list (xa-be-a64-emit-csp-scrub-gc-cold-onto saves fr nil h1) (nth 1 st2) (nth 2 st2))))))
+
+;; Ordinary lowering of one AIR `c` instruction; direct calls stage arguments and receive results only through the
+;; B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+(def xa-be-a64-lower-call-core (ins ctx st opstr args dsts valtbl)
+  (let ((fn-lbl-map (at ctx 0))
+        (data-map (at ctx 1))
+        (loc-map (at ctx 2))
+        (vmap (at ctx 3))
+        (fr (at ctx 4)))
+    (cond
+      ((or (equal opstr "call") (equal opstr "call.u"))
+       (let* ((cname (xa-air-v-callee-name args))
+              (flbl (xa-be-a64-fn-lbl cname fn-lbl-map))
+              (use-cnt-m (at ctx 8))
+              (st0 (if (xa-be-a64-dsts-need-mv-p dsts use-cnt-m nil)
+                     (xa-be-a64-emit (list 'str-x 31 28 224) st)
+                     st))
+              (st1 (->> st0
+                     (xa-be-a64-call-stage-args ins args valtbl loc-map vmap fr data-map)
+                     (xa-be-a64-emit (list 'bl flbl)))))
+         (xa-be-a64-call-recv ins dsts loc-map vmap fr use-cnt-m st1)))
+      ((equal opstr "call.rt")
+       (xa-be-a64-emit-call-rt-ex dsts args loc-map vmap fr valtbl data-map (at ctx 8) st))
+      ((or (equal opstr "call.ext") (equal opstr "call.ext.raw"))
+       (let* ((cmod-c (if (fx> (vec-len ctx) 13) (at ctx 13) nil))
+              (td (if (null cmod-c) nil (xa-cmod-target-desc cmod-c))))
+         (xa-be-a64-emit-call-ext (equal opstr "call.ext.raw") dsts args loc-map vmap fr valtbl data-map cmod-c td st)))
+      ((equal opstr "call.clo")
+       (xa-be-a64-emit-call-clo-ex dsts args loc-map vmap fr valtbl data-map (at ctx 8) st))
+      (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr))))))
+
+;;; ============================================================================
+;;; Cold-path safepoint calls (W13-A, phase A1)
+;;; ============================================================================
+;;; A `call`, `call.u` or `call.rt` in a `cold` block whose MIR safepoint bit is still set after the NHR demotion becomes
+;;; a cold safepoint (MIR flag 256) with no clobber set: the allocator keeps the values live across it in their
+;;; registers on the hot path and the save plan stores the caller-saved ones into counted GC save slots (`val`) or raw
+;;; save slots (`i64`, `f64`) around the call itself. Functions with a handler, catch or arena region (an unwind into
+;;; the frame would skip the reload), ISR leaves, preemptive-ACR functions and `nogc` / NHR-demoted calls stay ordinary.
+
+;; True for an AIR opcode string A1 may turn into a cold safepoint call.
+(def xa-be-a64-csp-call-op-p (op)
+  (or (equal op "call") (equal op "call.u") (equal op "call.rt")))
+
+;; True when instructions [i, n) open no catch or arena region (`h.catch.enter`, `h.arena.enter`, `h.arena.exit`).
+(def xa-be-a64-csp-insts-ok-p (insts i n)
+  (cond
+    ((fx>= i n) t)
+    ((let ((op (xa-be-a64-op-str (xa-air-inst-op (xa-air-v-inst-at insts i)))))
+       (or (equal op "h.catch.enter") (equal op "h.arena.enter") (equal op "h.arena.exit")))
+     nil)
+    (t (xa-be-a64-csp-insts-ok-p insts (fx+ i 1) n))))
+
+;; True when blocks [i, n) hold no `handler` block and no catch or arena region.
+(def xa-be-a64-csp-blks-ok-p (blocks i n)
+  (cond
+    ((fx>= i n) t)
+    ((let ((ba (xa-air-blk-attrs (xa-air-v-blk-at blocks i))))
+       (and (pairp ba) (xa-air-v-has-attr-p ba "handler")))
+     nil)
+    ((not (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks i))))
+            (xa-be-a64-csp-insts-ok-p insts 0 (xa-air-v-ninsts insts))))
+     nil)
+    (t (xa-be-a64-csp-blks-ok-p blocks (fx+ i 1) n))))
+
+;; Count the instructions of blocks [i, n) that are `eq` to `ins` (shared instruction objects bind ambiguously).
+(def xa-be-a64-csp-count-eq (blocks i n ins k)
+  (if (fx>= i n)
+    k
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blocks i))))
+      (xa-be-a64-csp-count-eq blocks (fx+ i 1) n ins (xa-be-a64-csp-count-eq-insts insts 0 (xa-air-v-ninsts insts) ins k)))))
+
+;; Count the instructions of insts[i, n) that are `eq` to `ins`, added to `k`.
+(def xa-be-a64-csp-count-eq-insts (insts i n ins k)
+  (cond
+    ((fx>= i n) k)
+    ((eq (xa-air-v-inst-at insts i) ins) (xa-be-a64-csp-count-eq-insts insts (fx+ i 1) n ins (fx+ k 1)))
+    (t (xa-be-a64-csp-count-eq-insts insts (fx+ i 1) n ins k))))
+
+;; True when no candidate call in insts[i, n) (a cold block's instructions) is an instruction object shared with another
+;; position of `blocks`; the emitter binds a call to its save plan by object identity, so sharing turns conversion off.
+(def xa-be-a64-csp-cold-unshared-p (insts i n blocks nb)
+  (cond
+    ((fx>= i n) t)
+    ((let ((ins (xa-air-v-inst-at insts i)))
+       (and (xa-be-a64-csp-call-op-p (xa-be-a64-op-str (xa-air-inst-op ins)))
+            (fx> (xa-be-a64-csp-count-eq blocks 0 nb ins 0) 1)))
+     nil)
+    (t (xa-be-a64-csp-cold-unshared-p insts (fx+ i 1) n blocks nb))))
+
+;; True when every cold block of [i, n) satisfies xa-be-a64-csp-cold-unshared-p.
+(def xa-be-a64-csp-blks-unshared-p (blocks i n)
+  (cond
+    ((fx>= i n) t)
+    ((let ((blk (xa-air-v-blk-at blocks i)))
+       (and (pairp (xa-air-blk-attrs blk)) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold")
+            (not (xa-be-a64-csp-cold-unshared-p (xa-air-blk-insts blk) 0 (xa-air-v-ninsts (xa-air-blk-insts blk))
+                   blocks n))))
+     nil)
+    (t (xa-be-a64-csp-blks-unshared-p blocks (fx+ i 1) n))))
+
+;; Function-level gate of A1 cold-safepoint calls: no handler, catch or arena region, no ISR or preemptive-ACR attribute,
+;; and no cold candidate call sharing its instruction object with another position.
+(def xa-be-a64-cold-csp-ok-p (air-fn)
+  (let* ((attrs (xa-air-fn-attrs air-fn))
+         (blocks (xa-air-fn-blocks air-fn))
+         (nb (xa-air-v-nblks blocks)))
+    (and (not (xa-air-v-has-attr-p attrs "isr"))
+         (not (xa-air-v-has-attr-p attrs "acr-preempt"))
+         (xa-be-a64-csp-blks-ok-p blocks 0 nb)
+         (xa-be-a64-csp-blks-unshared-p blocks 0 nb))))
+
+;; Compile-mode gate of A1 cold-safepoint calls: off for the O(N) fast allocator and sandboxed compiles (`fast-ra-p`,
+;; the sandbox flag) and for every ACR compile (preemptive by its cflags, cooperative by the ACR builtin closure labels
+;; xa-acr-rt-bclo-fn-lbls adds to its function label map), whose cold calls stay ordinary calls.
+(def xa-be-a64-csp-mode-ok-p (cmod fast-ra-p fn-lbl-map)
+  (not (or fast-ra-p (xa-cmod-sandbox-p cmod) (xa-cmod-acr-preempt-p cmod)
+           (and (not (null fn-lbl-map)) (not (numberp fn-lbl-map)) (not (null (get fn-lbl-map "__acr_b_self")))))))
+
+;; Turn the MIR of a `call`, `call.u` or `call.rt` in a cold block into a cold safepoint (flag 256, no clobbers) when its
+;; safepoint bit `1` survived NHR demotion and its call bit `2` is set; every other instruction is returned unchanged.
+(def xa-be-a64-mir-cold-call (op mi)
+  (let ((fl (xa-air-ra-minst-flags mi)))
+    (if (and (fx= (fxand fl 259) 3) (xa-be-a64-csp-call-op-p op))
+      (xa-air-ra-mk-minst (vec-ref mi 0) (vec-ref mi 1) (vec-ref mi 2) nil (fxor fl 256))
+      mi)))
+
+;; Save entries bound to the AIR call object `ins` in the frame's cold-safepoint call sites, or nil.
+(def xa-be-a64-csp-site-saves (sites ins)
+  (cond
+    ((null sites) nil)
+    ((eq (car (car sites)) ins) (cdr (car sites)))
+    (t (xa-be-a64-csp-site-saves (cdr sites) ins))))
+
+;; Walk insts[i, n) of one block starting at linear position `bstart`: `(sites . bound)` with each call whose position
+;; `bstart + 2*(i+1)` holds a plan entry in `pm` consed onto `sites`, and every bound position (call or `l.alloc`)
+;; counted in `bound`.
+(def xa-be-a64-csp-sites-insts (insts i n bstart pm sites bound)
+  (if (fx>= i n)
+    (cons sites bound)
+    (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
+           (saves (get pm ipos)))
+      (if (null saves)
+        (xa-be-a64-csp-sites-insts insts (fx+ i 1) n bstart pm sites bound)
+        (let* ((ins (xa-air-v-inst-at insts i))
+               (op (xa-be-a64-op-str (xa-air-inst-op ins))))
+          (cond
+            ((xa-be-a64-csp-call-op-p op)
+             (xa-be-a64-csp-sites-insts insts (fx+ i 1) n bstart pm (cons (cons ins saves) sites) (fx+ bound 1)))
+            ((equal op "l.alloc") (xa-be-a64-csp-sites-insts insts (fx+ i 1) n bstart pm sites (fx+ bound 1)))
+            (t (xa-be-a64-csp-sites-insts insts (fx+ i 1) n bstart pm sites bound))))))))
+
+;; Walk blocks [i, n) with xa-be-a64-csp-sites-insts using the RA block spans `spans`.
+(def xa-be-a64-csp-sites-blks (blocks i n spans pm acc)
+  (if (fx>= i n)
+    acc
+    (let ((bs (get spans i))
+          (insts (xa-air-blk-insts (xa-air-v-blk-at blocks i))))
+      (xa-be-a64-csp-sites-blks blocks (fx+ i 1) n spans pm
+        (if (null bs)
+          acc
+          (xa-be-a64-csp-sites-insts insts 0 (xa-air-v-ninsts insts) (car bs) pm (car acc) (cdr acc)))))))
+
+;; Bind every cold-safepoint call of `air-fn` to its RA save entries: `((ins . saves) ...)`, nil without a save plan.
+;; Fails the compile when a plan position names no `l.alloc` and no A1 call, so a plan can never be silently dropped.
+(def xa-be-a64-csp-call-sites (air-fn ra-res)
+  (let ((plan (xa-air-ra-res-save-plan ra-res)))
+    (if (null plan)
+      nil
+      (let* ((pm (xa-be-a64-save-plan-map plan (map)))
+             (blocks (xa-air-fn-blocks air-fn))
+             (r (xa-be-a64-csp-sites-blks blocks 0 (xa-air-v-nblks blocks)
+                  (xa-air-ra-ivinfo-blk-spans (xa-air-ra-res-ivinfo ra-res)) pm (cons nil 0))))
+        (if (fx= (cdr r) (map-len pm))
+          (car r)
+          (error (cat "A64 cold safepoint: save plan position bound to no l.alloc or call in "
+                      (xa-air-fn-name air-fn))))))))
+
+;; Collect all rodata pool labels referenced by `adr-lbl`/`adrp`/`add-lo12` in AArch64 MIR `insts`.
+(def xa-be-a64-t2-collect-ro-lbls (insts acc)
+  (if (null insts)
+    acc
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) nil))
+           (lbl (cond
+                  ((and (or (eq op 'adr-lbl) (eq op 'adrp)) (fx>= (xa-list-len ins) 3) (stringp (nth 2 ins)))
+                   (nth 2 ins))
+                  ((and (eq op 'add-lo12) (fx>= (xa-list-len ins) 4) (stringp (nth 3 ins)))
+                   (nth 3 ins))
+                  (t nil))))
+      (xa-be-a64-t2-collect-ro-lbls (cdr insts) (if (stringp lbl) (put acc lbl t) acc)))))
+
+;; Scan reversed `xcmdata` for immutable 8B AArch64 pool entries `(50) (0 lbl) (46 bits)` whose `lbl` is in `want`.
+(def xa-be-a64-t2-rodata-scan (xs want seen acc)
+  (if (null xs)
+    acc
+    (let ((d0 (car xs)) (r1 (cdr xs)))
+      (if (and (pairp d0) (eq (car d0) 46) (numberp (cadr d0))
+               (pairp r1) (pairp (car r1)) (eq (car (car r1)) 0) (stringp (cadr (car r1)))
+               (has want (cadr (car r1))) (not (has seen (cadr (car r1))))
+               (pairp (cdr r1)) (equal (car (cdr r1)) '(50)))
+        (let* ((lbl (cadr (car r1)))
+               (bits (cadr d0))
+               (row (cat " (" (cat (xa-ir-sexp-esc lbl) (cat " " (cat (str bits) ")"))))))
+          (xa-be-a64-t2-rodata-scan (cdr r1) want (put seen lbl t) (cat row acc)))
+        (xa-be-a64-t2-rodata-scan r1 want seen acc)))))
+
+;; Format optional ` (rodata (LBL BITS) ...)` evidence section for AArch64 rodata constants referenced in `ir-list`.
+(def xa-be-a64-t2-fmt-rodata (ir-list xcmdata)
+  (if (null xcmdata)
+    ""
+    (let ((want (xa-be-a64-t2-collect-ro-lbls ir-list (map))))
+      (if (fx= (map-len want) 0)
+        ""
+        (let ((rows (xa-be-a64-t2-rodata-scan xcmdata want (map) "")))
+          (if (equal rows "") "" (cat " (rodata" (cat rows ")"))))))))
+
+;;; ============================================================================
+;;; Versioned AArch64 MIR dump root and `csp-v1` evidence (W13-A + W13-B)
+;;; ============================================================================
+;;; Every `-v2` entry carries `(ev 1 (csp-v1 N PEND (imap) (def) (use) (calls ...) (site ...) ...) [(air-fn ...) (tier2-v1 ...) [(rodata ...)]])`.
+
+;; Root symbol of AArch64 MIR dumps: the versioned `xa-air-a64-mir-dump-v2` whose entries carry mandatory evidence.
+(def xa-be-a64-mir-dump-root () "xa-air-a64-mir-dump-v2")
+
+;; Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: combines the `csp-v1`
+;; section with xa-be-a64-tier2-dump-ev and optional `(rodata ...)` for Tier-2 out-slot pool constants.
+(def xa-be-a64-mir-dump-ev-data (afn ir-list xcmdata)
+  (let* ((t2 (if (null afn) "" (xa-be-a64-tier2-dump-ev afn ir-list)))
+         (csp (xa-be-a64-csp-ev-text (xa-air-list-to-vec ir-list)))
+         (ro (if (and (not (equal t2 "")) (fx> (xa-be-a64-tier2-out-bytes afn) 0))
+               (xa-be-a64-t2-fmt-rodata ir-list xcmdata)
+               "")))
+    (cat " (ev 1 " (cat csp (if (equal t2 "") ")" (cat " " (cat t2 (cat ro ")"))))))))
+
+;; Text appended to one AArch64 dump entry for AIR function `afn` and its final MIR `ir-list` without rodata pool data.
+(def xa-be-a64-mir-dump-ev (afn ir-list)
+  (xa-be-a64-mir-dump-ev-data afn ir-list nil))
+
+;; Header of a Typed Alien-S AArch64 MIR dump in `mode`: the versioned `-v2` root with no AIR-H and no AIR-L text (the
+;; verified module `air-l` is a privileged Layer-0 module, which alien-ir-verify refuses to check as user AIR-L), so its
+;; entries carry the AIR-free csp-v1 evidence (empty binding, no site).
+(def xa-be-a64-mir-dump-head (mode air-h air-l)
+  (cat "(xa-air-a64-mir-dump-v2 \"" (cat mode "\" nil nil\n")))
+
+;; True for a machine instruction that ends a straight-line run: a label, branch, call, return or trap.
+(def xa-be-a64-csp-ev-cut-p (ins)
+  (case (car ins)
+    ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far ret br bl blr brk) t)
+    (else nil)))
+
+;; Noreturn routine set of the evidence (`bl` of one followed by `brk #0` is a `(rt trap)`): every `rt_err_*` and the
+;; bounds, divide, stack, fuel, capability, out-of-memory and fatal traps. alien-ir-verify keeps the same set.
+(def xa-be-a64-csp-ev-noreturn-p (lbl)
+  (and (stringp lbl)
+       (or (and (fx>= (len lbl) 7) (string-eq-at lbl 0 "rt_err_"))
+           (equal lbl "rt_prim_oob") (equal lbl "rt_prim_oob_val") (equal lbl "rt_div_zero")
+           (equal lbl "rt_sb_stack_err") (equal lbl "rt_sandbox_fuel_err") (equal lbl "rt_sb_cap_err")
+           (equal lbl "rt_gc_oom") (equal lbl "rt_fatal_str"))))
+
+;; Constant held by GPR `r` at index `k` from a `movz`/`movk` chain in v[i, k) of a prologue region (xzr is 0), or -1
+;; when unknown; an `add`/`sub` into `r` forgets it.
+(def xa-be-a64-csp-ev-const (v i k r acc)
+  (cond
+    ((fx= r 31) 0)
+    ((fx>= i k) acc)
+    (t
+     (let ((ins (at v i)))
+       (xa-be-a64-csp-ev-const v (fx+ i 1) k r
+         (cond
+           ((and (eq (car ins) 'movz) (equal (nth 1 ins) r)) (fxshl (nth 2 ins) (fx* 16 (nth 3 ins))))
+           ((and (eq (car ins) 'movk) (equal (nth 1 ins) r) (fx>= acc 0))
+            (fxor (fx- acc (fxand acc (fxshl 65535 (fx* 16 (nth 3 ins))))) (fxshl (nth 2 ins) (fx* 16 (nth 3 ins)))))
+           ((and (or (eq (car ins) 'add-i) (eq (car ins) 'sub-i) (eq (car ins) 'sub-i12)) (equal (nth 1 ins) r)) -1)
+           (t acc)))))))
+
+;; Index of the first `(stp-pre 29 30 31 -2)` frame push in v[i, n), or -1.
+(def xa-be-a64-csp-ev-push (v i n)
+  (cond
+    ((fx>= i n) -1)
+    ((equal (at v i) '(stp-pre 29 30 31 -2)) i)
+    (t (xa-be-a64-csp-ev-push v (fx+ i 1) n))))
+
+;; `(base lo . hi)` byte span of a store (stur/str x/d/w/h/b/s/q, stp-off, stp-d-off, stp-q-off), else nil.
+(def xa-be-a64-csp-ev-st-span (ins)
+  (case (car ins)
+    ((stur-x str-x stur-d str-d) (cons (nth 2 ins) (cons (nth 3 ins) (fx+ (nth 3 ins) 8))))
+    ((stur-w str-w stur-s str-s) (cons (nth 2 ins) (cons (nth 3 ins) (fx+ (nth 3 ins) 4))))
+    ((stur-h str-h) (cons (nth 2 ins) (cons (nth 3 ins) (fx+ (nth 3 ins) 2))))
+    ((stur-b str-b) (cons (nth 2 ins) (cons (nth 3 ins) (fx+ (nth 3 ins) 1))))
+    ((stur-q str-q) (cons (nth 2 ins) (cons (nth 3 ins) (fx+ (nth 3 ins) 16))))
+    ((stp-off stp-d-off) (cons (nth 3 ins) (cons (fx* 8 (nth 4 ins)) (fx+ (fx* 8 (nth 4 ins)) 16))))
+    (stp-q-off (cons (nth 3 ins) (cons (fx* 16 (nth 4 ins)) (fx+ (fx* 16 (nth 4 ins)) 32))))
+    (else nil)))
+
+;; Association pair of key `k` in alist `xs`, or nil.
+(def xa-be-a64-csp-ev-assq (k xs)
+  (cond ((null xs) nil) ((equal (car (car xs)) k) (car xs)) (t (xa-be-a64-csp-ev-assq k (cdr xs)))))
+
+;; `(lo . hi)` x29-relative span of store `ins` under the x29-derived address registers `xb`, or nil.
+(def xa-be-a64-csp-ev-fspan (ins xb)
+  (let* ((sp (xa-be-a64-csp-ev-st-span ins))
+         (base (if (pairp sp) (car sp) -1))
+         (hit (xa-be-a64-csp-ev-assq base xb))
+         (adj (cond ((equal base 29) 0) ((pairp hit) (cdr hit)) (t nil))))
+    (if (null adj) nil (cons (fx+ adj (car (cdr sp))) (fx+ adj (cdr (cdr sp)))))))
+
+;; `xb` without the entries of register `r` (order kept).
+(def xa-be-a64-csp-ev-xb-drop (r xb)
+  (xa-be-a64-csp-ev-xb-drop-acc r xb nil))
+
+;; Tail loop of xa-be-a64-csp-ev-xb-drop accumulating the kept entries in reverse on `acc`.
+(def xa-be-a64-csp-ev-xb-drop-acc (r xb acc)
+  (cond
+    ((null xb) (reverse acc))
+    ((equal (car (car xb)) r) (xa-be-a64-csp-ev-xb-drop-acc r (cdr xb) acc))
+    (t (xa-be-a64-csp-ev-xb-drop-acc r (cdr xb) (cons (car xb) acc)))))
+
+;; `xb` after a prologue-region instruction: `add-i`/`sub-i`/`add-i12`/`sub-i12 x16|x17, base, #imm` from x29 or a
+;; recorded x16/x17 frame address record a frame address (`i12` forms shifted by 12); any other write of x16/x17
+;; forgets one. alien-ir-verify tracks the same addresses.
+(def xa-be-a64-csp-ev-xb-step (ins xb)
+  (let* ((op (car ins))
+         (d (nth 1 ins))
+         (sc (if (or (eq op 'add-i12) (eq op 'sub-i12)) 4096 1))
+         (b (cond ((not (numberp (nth 2 ins))) nil) ((fx= (nth 2 ins) 29) 0)
+                  (t (let ((h (xa-be-a64-csp-ev-assq (nth 2 ins) xb))) (if (pairp h) (cdr h) nil))))))
+    (cond
+      ((not (or (equal d 16) (equal d 17))) xb)
+      ((and (not (null b)) (or (eq op 'add-i) (eq op 'add-i12)))
+       (cons (cons d (fx+ b (fx* sc (nth 3 ins)))) (xa-be-a64-csp-ev-xb-drop d xb)))
+      ((and (not (null b)) (or (eq op 'sub-i) (eq op 'sub-i12)))
+       (cons (cons d (fx- b (fx* sc (nth 3 ins)))) (xa-be-a64-csp-ev-xb-drop d xb)))
+      ((pairp (xa-be-a64-csp-ev-st-span ins)) xb)
+      (t (xa-be-a64-csp-ev-xb-drop d xb)))))
+
+;; True when vector register `r` holds a nil vector at `j`: its last `v-dup-gpr` in v(p, j] reads a GPR holding 7.
+(def xa-be-a64-csp-ev-vnil-p (v p j r)
+  (cond
+    ((fx<= j p) nil)
+    ((let ((ins (at v j))) (and (eq (car ins) 'v-dup-gpr) (equal (nth 2 ins) r)))
+     (fx= (xa-be-a64-csp-ev-const v (fx+ p 1) j (nth 3 (at v j)) -1) 7))
+    (t (xa-be-a64-csp-ev-vnil-p v p (fx- j 1) r))))
+
+;; True when GPR `r` may source the prologue word at x29 offset `woff` (nil when unknown) at index `i` (push at `p`):
+;; `xzr`, a callee-saved GPR `x19..x25`, or `x16`/`x17` holding nil (7), or any known constant for the header word.
+(def xa-be-a64-csp-ev-pro-src-ok (v p i r woff)
+  (cond
+    ((not (numberp r)) nil)
+    ((or (fx= r 31) (and (fx>= r 19) (fx<= r 25))) t)
+    ((or (fx= r 16) (fx= r 17))
+     (let ((c (xa-be-a64-csp-ev-const v (fx+ p 1) i r -1))) (if (equal woff -8) (fx>= c 0) (fx= c 7))))
+    (t nil)))
+
+;; True for a callee-saved FP register `d8..d15`.
+(def xa-be-a64-csp-ev-fpsave-p (r)
+  (and (numberp r) (fx>= r 8) (fx<= r 15)))
+
+;; True for a non-store instruction of the frame-setup sequence: frame pointer and stack adjustments, `x16`/`x17`
+;; constants and frame addresses, and the nil vector.
+(def xa-be-a64-csp-ev-pro-op-p (ins)
+  (case (car ins)
+    (mov-rr (equal ins '(mov-rr 29 31)))
+    ((sub-i sub-i12) (or (and (equal (nth 1 ins) 31) (equal (nth 2 ins) 31))
+                         (and (or (equal (nth 1 ins) 16) (equal (nth 1 ins) 17)) (equal (nth 2 ins) 29))))
+    (add-i (and (or (equal (nth 1 ins) 16) (equal (nth 1 ins) 17)) (equal (nth 2 ins) 29)))
+    (sub-ext (and (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)))
+    ((movz movk) (or (equal (nth 1 ins) 16) (equal (nth 1 ins) 17)))
+    (v-dup-gpr (or (equal (nth 3 ins) 16) (equal (nth 3 ins) 17)))
+    (else nil)))
+
+;; True for the instruction at `i` of the prologue region of the push at `p` (`xb`: x29-derived address registers): a
+;; frame-setup operation (xa-be-a64-csp-ev-pro-op-p), a frame store of prologue sources (xa-be-a64-csp-ev-pro-src-ok,
+;; `d8..d15`, nil vectors) or the uncounted `stp Rt, xzr, [x29, #-16]` raw save. alien-ir-verify recognizes the same
+;; region.
+(def xa-be-a64-csp-ev-pro-p (v p i xb)
+  (let* ((ins (at v i))
+         (fs (xa-be-a64-csp-ev-fspan ins xb))
+         (w0 (if (pairp fs) (car fs) nil))
+         (w1 (if (pairp fs) (fx+ (car fs) 8) nil)))
+    (case (car ins)
+      ((stur-x str-x) (and (pairp fs) (xa-be-a64-csp-ev-pro-src-ok v p i (nth 1 ins) w0)))
+      (stp-off (and (pairp fs)
+                    (or (and (equal (nth 2 ins) 31) (equal (nth 3 ins) 29) (equal (nth 4 ins) -2))
+                        (and (xa-be-a64-csp-ev-pro-src-ok v p i (nth 1 ins) w0)
+                             (xa-be-a64-csp-ev-pro-src-ok v p i (nth 2 ins) w1)))))
+      ((stur-d str-d) (and (pairp fs) (xa-be-a64-csp-ev-fpsave-p (nth 1 ins))))
+      (stp-d-off (and (pairp fs) (xa-be-a64-csp-ev-fpsave-p (nth 1 ins)) (xa-be-a64-csp-ev-fpsave-p (nth 2 ins))))
+      ((stur-q str-q) (and (pairp fs) (xa-be-a64-csp-ev-vnil-p v p (fx- i 1) (nth 1 ins))))
+      (stp-q-off (and (pairp fs) (xa-be-a64-csp-ev-vnil-p v p (fx- i 1) (nth 1 ins))
+                      (xa-be-a64-csp-ev-vnil-p v p (fx- i 1) (nth 2 ins))))
+      (else (xa-be-a64-csp-ev-pro-op-p ins)))))
+
+;; First index at or after `i` outside the prologue region of the push at `p`, or n.
+(def xa-be-a64-csp-ev-pro-end (v p i n xb)
+  (cond
+    ((fx>= i n) n)
+    ((xa-be-a64-csp-ev-pro-p v p i xb) (xa-be-a64-csp-ev-pro-end v p (fx+ i 1) n (xa-be-a64-csp-ev-xb-step (at v i) xb)))
+    (t i)))
+
+;; Index of the count-header store (span covering `[x29 - 8, x29)`) in the region v[i, e), or -1.
+(def xa-be-a64-csp-ev-hdr (v i e xb)
+  (if (fx>= i e)
+    -1
+    (let ((fs (xa-be-a64-csp-ev-fspan (at v i) xb)))
+      (if (and (pairp fs) (fx< (car fs) 0) (fx> (cdr fs) -8))
+        i
+        (xa-be-a64-csp-ev-hdr v (fx+ i 1) e (xa-be-a64-csp-ev-xb-step (at v i) xb))))))
+
+;; Index of the last store into `[x29 - 8*(N+1), x29)` in the region v[i, e), at least `last`.
+(def xa-be-a64-csp-ev-pend (v i e nn last xb)
+  (if (fx>= i e)
+    last
+    (let ((fs (xa-be-a64-csp-ev-fspan (at v i) xb)))
+      (xa-be-a64-csp-ev-pend v (fx+ i 1) e nn
+        (if (and (pairp fs) (fx< (car fs) 0) (fx> (cdr fs) (fx* -8 (fx+ nn 1)))) i last)
+        (xa-be-a64-csp-ev-xb-step (at v i) xb)))))
+
+;; Slot count written by the header store at `h` (push at `p`): the constant of `Rt2` of `stp Rt1, Rt2, [x29, #-16]`
+;; or of `Rt` of `stur Rt, [x29, #-8]`, else 0.
+(def xa-be-a64-csp-ev-hdr-count (v p h)
+  (let ((ins (at v h)))
+    (cond
+      ((and (eq (car ins) 'stp-off) (equal (nth 3 ins) 29) (equal (nth 4 ins) -2))
+       (xa-be-a64-csp-ev-const v (fx+ p 1) h (nth 2 ins) -1))
+      ((and (eq (car ins) 'stur-x) (equal (nth 2 ins) 29) (equal (nth 3 ins) -8))
+       (xa-be-a64-csp-ev-const v (fx+ p 1) h (nth 1 ins) -1))
+      (t 0))))
+
+;; `(N . PEND)` of the first counted prologue region of v[i, n) (from a frame push): the slot count its header writes
+;; and the index of its last footprint store, or `(0 . -1)` when no region writes a count (frameless, uncounted, bare
+;; trap pads).
+(def xa-be-a64-csp-ev-frame-from (v i n)
+  (let* ((p (xa-be-a64-csp-ev-push v i n))
+         (e (if (fx< p 0) -1 (xa-be-a64-csp-ev-pro-end v p (fx+ p 1) n nil)))
+         (h (if (fx< p 0) -1 (xa-be-a64-csp-ev-hdr v (fx+ p 1) e nil)))
+         (nn (if (fx< h 0) 0 (xa-be-a64-csp-ev-hdr-count v p h))))
+    (cond
+      ((fx< p 0) (cons 0 -1))
+      ((fx> nn 0) (cons nn (xa-be-a64-csp-ev-pend v (fx+ p 1) e nn h nil)))
+      (t (xa-be-a64-csp-ev-frame-from v (fx+ p 1) n)))))
+
+;; `(N . PEND)` of machine vector `v` (xa-be-a64-csp-ev-frame-from over the whole vector).
+(def xa-be-a64-csp-ev-frame (v)
+  (xa-be-a64-csp-ev-frame-from v 0 (vec-len v)))
+
+;; True when v[i, ...) reaches `ret` through straight-line code, with no label, call, trap or branch.
+(def xa-be-a64-csp-ev-ret-ahead-p (v i n)
+  (cond
+    ((fx>= i n) nil)
+    ((eq (car (at v i)) 'ret) t)
+    ((xa-be-a64-csp-ev-cut-p (at v i)) nil)
+    (t (xa-be-a64-csp-ev-ret-ahead-p v (fx+ i 1) n))))
+
+;; True when the instructions after the `bl rt_b_error` at `k - 1` are the stage-slot scrub (`movz x16, #7`, X stores
+;; of x16 to the frame, single, pair or through the far-offset `sub x17, x29, #k` address) followed by the exact
+;; forwarding epilogue of xa-be-a64-emit-mv-fwd-epilogue (`ldr x16, [x28, #224]`, `cmp x16, x29`, `b.ne L`, the marker
+;; forward, `L:`) and straight-line code to `ret`. alien-ir-verify applies the same rule.
+(def xa-be-a64-csp-ev-fwd-p (v k n)
+  (let ((j (xa-be-a64-csp-ev-scrub-end v k n)))
+    (and (fx< (fx+ j 5) n)
+         (equal (at v j) '(ldr-x 16 28 224)) (equal (at v (fx+ j 1)) '(cmp-r 16 29))
+         (eq (car (at v (fx+ j 2))) 'bcond) (equal (nth 1 (at v (fx+ j 2))) "ne")
+         (equal (at v (fx+ j 3)) '(ldr-x 16 29 0)) (equal (at v (fx+ j 4)) '(str-x 16 28 224))
+         (equal (at v (fx+ j 5)) (list 'lbl (nth 2 (at v (fx+ j 2)))))
+         (xa-be-a64-csp-ev-ret-ahead-p v (fx+ j 6) n))))
+
+;; Index after the stage-slot scrub starting at `k` (xa-be-a64-csp-ev-fwd-p).
+(def xa-be-a64-csp-ev-scrub-end (v k n)
+  (if (fx>= k n)
+    k
+    (let ((ins (at v k)))
+      (cond
+        ((equal ins '(movz 16 7 0)) (xa-be-a64-csp-ev-scrub-end v (fx+ k 1) n))
+        ((and (or (eq (car ins) 'stur-x) (eq (car ins) 'str-x)) (equal (nth 1 ins) 16) (equal (nth 2 ins) 29))
+         (xa-be-a64-csp-ev-scrub-end v (fx+ k 1) n))
+        ((and (eq (car ins) 'stp-off) (equal (nth 1 ins) 16) (equal (nth 2 ins) 16) (equal (nth 3 ins) 29))
+         (xa-be-a64-csp-ev-scrub-end v (fx+ k 1) n))
+        ((and (or (eq (car ins) 'sub-i) (eq (car ins) 'sub-i12)) (equal (nth 1 ins) 17) (equal (nth 2 ins) 29) (fx< (fx+ k 1) n)
+              (let ((nx (at v (fx+ k 1))))
+                (and (or (eq (car nx) 'stur-x) (eq (car nx) 'str-x)) (equal (nth 1 nx) 16) (equal (nth 2 nx) 17))))
+         (xa-be-a64-csp-ev-scrub-end v (fx+ k 2) n))
+        (t k)))))
+
+;; Origin text of the call at index `k` of `v` (`n` instructions): `(rt trap)`, `(rt trap-user)`, `(rt alloc)`,
+;; `(call "sym")` or `(icall)`.
+(def xa-be-a64-csp-ev-origin (v k n)
+  (let* ((ins (at v k))
+         (tgt (nth 1 ins)))
+    (cond
+      ((eq (car ins) 'blr) "(icall)")
+      ((and (xa-be-a64-csp-ev-noreturn-p tgt) (fx< (fx+ k 1) n) (eq (car (at v (fx+ k 1))) 'brk)) "(rt trap)")
+      ((and (equal tgt "rt_b_error") (xa-be-a64-csp-ev-fwd-p v (fx+ k 1) n)) "(rt trap-user)")
+      ((equal tgt "rt_alloc") "(rt alloc)")
+      ((stringp tgt) (cat "(call " (cat (xa-ir-sexp-esc tgt) ")")))
+      (t "(icall)"))))
+
+;; Text of the `(calls ...)` records of every `bl` / `blr` in v[i, n), accumulated in reverse on `acc`.
+(def xa-be-a64-csp-ev-calls (v i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((op (car (at v i))))
+      (if (or (eq op 'bl) (eq op 'blr))
+        (let ((o (xa-be-a64-csp-ev-origin v i n)))
+          (xa-be-a64-csp-ev-calls v (fx+ i 1) n
+            (cons (cat " (" (cat (str i) (cat " " (cat o (if (string-eq-at o 0 "(rt trap") " 0)" " 1)"))))) acc)))
+        (xa-be-a64-csp-ev-calls v (fx+ i 1) n acc)))))
+
+;; True for a caller-saved register `(kind . id)` a save plan may hold (`x0..x15`, `d0..d7`, `d16..d31`).
+(def xa-be-a64-csp-ev-cs-p (kind r)
+  (and (numberp r) (fx>= r 0)
+       (if (eq kind 'x) (fx<= r 15) (and (fx<= r 31) (or (fx<= r 7) (fx>= r 16))))))
+
+;; `xb` (x29-relative address registers) after `ins`: moves and immediate adds and subtracts from x29 or a recorded
+;; register record an exact offset (`i12` forms shifted by 12), any other write of a register drops it, labels clear all.
+(def xa-be-a64-csp-ev-axb (ins xb)
+  (let* ((op (car ins))
+         (d (nth 1 ins))
+         (b (if (numberp (nth 2 ins)) (if (fx= (nth 2 ins) 29) 0 (let ((h (xa-be-a64-csp-ev-assq (nth 2 ins) xb))) (if (pairp h) (cdr h) nil))) nil))
+         (k (cond ((or (eq op 'add-i12) (eq op 'sub-i12)) (fx* (nth 3 ins) 4096)) ((or (eq op 'add-i) (eq op 'sub-i)) (nth 3 ins)) (t 0))))
+    (cond
+      ((eq op 'lbl) nil)
+      ((or (eq op 'bl) (eq op 'blr)) nil)
+      ((and (numberp d) (fx< d 29) (not (null b)) (or (eq op 'mov-rr) (eq op 'add-i) (eq op 'add-i12)))
+       (cons (cons d (fx+ b k)) (xa-be-a64-csp-ev-xb-drop d xb)))
+      ((and (numberp d) (fx< d 29) (not (null b)) (or (eq op 'sub-i) (eq op 'sub-i12)))
+       (cons (cons d (fx- b k)) (xa-be-a64-csp-ev-xb-drop d xb)))
+      ((and (numberp d) (pairp (xa-be-a64-csp-ev-assq d xb)) (not (pairp (xa-be-a64-csp-ev-st-span ins))))
+       (xa-be-a64-csp-ev-xb-drop d xb))
+      (t xb))))
+
+;; Frame span vectors `(vec stores loads)` of v[j, n): `stores[j] = (lo . hi)` and `loads[j] = (off . width)` for the
+;; frame accesses through x29 or an adjacent x29-relative address register (alien-ir-verify recognizes the same spans).
+(def xa-be-a64-csp-ev-spans (v j n xb sa la)
+  (if (fx>= j n)
+    (vec (xa-air-list-to-vec (reverse sa)) (xa-air-list-to-vec (reverse la)))
+    (let* ((ins (at v j))
+           (ss (xa-be-a64-csp-ev-st-span ins))
+           (sb (if (pairp ss) (if (equal (car ss) 29) 0 (let ((h (xa-be-a64-csp-ev-assq (car ss) xb))) (if (pairp h) (cdr h) nil))) nil))
+           (ls (xa-be-a64-csp-ev-ld-span ins))
+           (lb (if (pairp ls) (if (equal (car ls) 29) 0 (let ((h (xa-be-a64-csp-ev-assq (car ls) xb))) (if (pairp h) (cdr h) nil))) nil)))
+      (xa-be-a64-csp-ev-spans v (fx+ j 1) n (xa-be-a64-csp-ev-axb ins xb)
+        (cons (if (null sb) nil (cons (fx+ sb (car (cdr ss))) (fx+ sb (cdr (cdr ss))))) sa)
+        (cons (if (null lb) nil (cons (fx+ lb (car (cdr ls))) (cdr (cdr ls)))) la)))))
+
+;; True for a multi-value receiver label or branch to one (`.Lmvsng_`, `.Lmvdon_`, `.Lmv8n_`), which a site scan walks
+;; across.
+(def xa-be-a64-csp-ev-mv-cut-p (ins)
+  (let ((l (cond ((eq (car ins) 'lbl) (nth 1 ins)) ((or (eq (car ins) 'b) (eq (car ins) 'b-far)) (nth 1 ins))
+                 ((or (eq (car ins) 'bcond) (eq (car ins) 'bcond-far)) (nth 2 ins)) (t nil))))
+    (and (stringp l) (or (string-eq-at l 0 ".Lmvsng_") (string-eq-at l 0 ".Lmvdon_") (string-eq-at l 0 ".Lmv8n_")))))
+
+;; True for an instruction that ends a site scan (a cut other than a multi-value receiver label or branch).
+(def xa-be-a64-csp-ev-scut-p (ins)
+  (and (xa-be-a64-csp-ev-cut-p ins) (not (xa-be-a64-csp-ev-mv-cut-p ins))))
+
+;; Entries `((kind id off) ...)` of the caller-saved registers that the 8-byte frame access at `j` stores (`ld-p` nil)
+;; or loads (`ld-p` t), from the span vectors `sp`: X and D singles and pairs.
+(def xa-be-a64-csp-ev-acc-ents (v sp j ld-p)
+  (let* ((ins (at v j))
+         (op (car ins))
+         (s (vec-ref (vec-ref sp (if ld-p 1 0)) j))
+         (xs (if ld-p '(ldur-x ldr-x) '(stur-x str-x)))
+         (ds (if ld-p '(ldur-d ldr-d) '(stur-d str-d)))
+         (kind (cond ((member op xs) 'x) ((member op ds) 'd)
+                     ((eq op (if ld-p 'ldp-off 'stp-off)) 'xp) ((eq op (if ld-p 'ldp-d-off 'stp-d-off)) 'dp) (t nil))))
+    (cond
+      ((or (null kind) (not (pairp s))) nil)
+      ((or (eq kind 'x) (eq kind 'd))
+       (if (xa-be-a64-csp-ev-cs-p kind (nth 1 ins)) (list (list kind (nth 1 ins) (car s))) nil))
+      (t
+       (let* ((k (if (eq kind 'xp) 'x 'd))
+              (e1 (if (xa-be-a64-csp-ev-cs-p k (nth 1 ins)) (list (list k (nth 1 ins) (car s))) nil)))
+         (if (xa-be-a64-csp-ev-cs-p k (nth 2 ins)) (cons (list k (nth 2 ins) (fx+ (car s) 8)) e1) e1))))))
+
+;; Saved entries of v[i, k), accumulated on `acc`.
+(def xa-be-a64-csp-ev-saves (v sp i k acc)
+  (if (fx>= i k) acc (xa-be-a64-csp-ev-saves v sp (fx+ i 1) k (xa-append-fast (xa-be-a64-csp-ev-acc-ents v sp i nil) acc))))
+
+;; First index of the site scan containing `k` (just after the previous site cut).
+(def xa-be-a64-csp-ev-run-start (v k)
+  (if (or (fx< k 0) (xa-be-a64-csp-ev-scut-p (at v k))) (fx+ k 1) (xa-be-a64-csp-ev-run-start v (fx- k 1))))
+
+;; True when the span `s` (`(lo . hi)`, or `(off . width)` when `w-p`) overlaps the word `[off, off + 8)`.
+(def xa-be-a64-csp-ev-sp-hits-p (s off w-p)
+  (and (pairp s) (fx< (car s) (fx+ off 8)) (fx> (if w-p (fx+ (car s) (cdr s)) (cdr s)) off)))
+
+;; `(base off . width)` of an immediate-offset load (single, pair, acquire), else nil.
+(def xa-be-a64-csp-ev-ld-span (ins)
+  (case (car ins)
+    ((ldr-x ldur-x ldr-d ldur-d) (cons (nth 2 ins) (cons (nth 3 ins) 8)))
+    ((ldr-w ldur-w ldrsw-x ldursw-x ldr-s ldur-s) (cons (nth 2 ins) (cons (nth 3 ins) 4)))
+    ((ldr-h ldur-h ldrsh-x ldursh-x) (cons (nth 2 ins) (cons (nth 3 ins) 2)))
+    ((ldr-b ldur-b ldrsb-x ldursb-x) (cons (nth 2 ins) (cons (nth 3 ins) 1)))
+    ((ldr-q ldur-q) (cons (nth 2 ins) (cons (nth 3 ins) 16)))
+    ((ldp-off ldp-d-off) (cons (nth 3 ins) (cons (fx* 8 (nth 4 ins)) 16)))
+    (ldp-q-off (cons (nth 3 ins) (cons (fx* 16 (nth 4 ins)) 32)))
+    (else nil)))
+
+;; Register stored to the frame word `off` by the X store at `j` (single or either half of a pair), or -1.
+(def xa-be-a64-csp-ev-word-src (v sp j off)
+  (let ((ins (at v j))
+        (s (vec-ref (vec-ref sp 0) j)))
+    (cond
+      ((not (pairp s)) -1)
+      ((and (or (eq (car ins) 'stur-x) (eq (car ins) 'str-x)) (fx= (car s) off)) (nth 1 ins))
+      ((and (eq (car ins) 'stp-off) (fx= (car s) off)) (nth 1 ins))
+      ((and (eq (car ins) 'stp-off) (fx= (fx+ (car s) 8) off)) (nth 2 ins))
+      (t -1))))
+
+;; Index of the last store to the word `off` in v[s, j], or -1.
+(def xa-be-a64-csp-ev-last-store (sp j s off)
+  (cond
+    ((fx< j s) -1)
+    ((xa-be-a64-csp-ev-sp-hits-p (vec-ref (vec-ref sp 0) j) off nil) j)
+    (t (xa-be-a64-csp-ev-last-store sp (fx- j 1) s off))))
+
+;; True when no load in v[i, k) reads the word `off`.
+(def xa-be-a64-csp-ev-no-load-p (sp i k off)
+  (cond
+    ((fx>= i k) t)
+    ((xa-be-a64-csp-ev-sp-hits-p (vec-ref (vec-ref sp 1) i) off t) nil)
+    (t (xa-be-a64-csp-ev-no-load-p sp (fx+ i 1) k off))))
+
+;; Index of the first instruction from `j` in its site scan that loads (`any-p`) or stores the word `off`, or -1.
+(def xa-be-a64-csp-ev-first-touch (v sp j n off any-p)
+  (cond
+    ((or (fx>= j n) (xa-be-a64-csp-ev-scut-p (at v j))) -1)
+    ((or (and any-p (xa-be-a64-csp-ev-sp-hits-p (vec-ref (vec-ref sp 1) j) off t))
+         (xa-be-a64-csp-ev-sp-hits-p (vec-ref (vec-ref sp 0) j) off nil))
+     j)
+    (t (xa-be-a64-csp-ev-first-touch v sp (fx+ j 1) n off any-p))))
+
+;; True when entry `e` = `(kind id off)` is a cold-safepoint save of the `bl` at `k` (run start `s`): its word's last
+;; store before the call is the save and no load reads it before the call, the first access after the call is the
+;; reload, and (GC slot, `gc-p`) the first store after the reload is the nil scrub from `x16` / `x17`.
+(def xa-be-a64-csp-ev-site-p (v sp k s n e gc-p)
+  (let* ((off (nth 2 e))
+         (si (xa-be-a64-csp-ev-last-store sp (fx- k 1) s off))
+         (ri (if (and (fx>= si 0) (member e (xa-be-a64-csp-ev-acc-ents v sp si nil))
+                      (xa-be-a64-csp-ev-no-load-p sp (fx+ si 1) k off))
+               (xa-be-a64-csp-ev-first-touch v sp (fx+ k 1) n off t)
+               -1))
+         (ok (and (fx>= ri 0) (member e (xa-be-a64-csp-ev-acc-ents v sp ri t))))
+         (sc (if (and ok gc-p) (xa-be-a64-csp-ev-first-touch v sp (fx+ ri 1) n off nil) 0)))
+    (cond
+      ((not ok) nil)
+      ((not gc-p) t)
+      ((fx< sc 0) nil)
+      (t (let ((r (xa-be-a64-csp-ev-word-src v sp sc off)))
+           (and (or (equal r 16) (equal r 17)) (xa-be-a64-csp-ev-nil-src-p v (fx- sc 1) k r)))))))
+
+;; True when GPR `r` holds nil at the scrub store after `lo` (the call): scanning back from `j`, a `(movz r 7 0)` comes before any
+;; instruction other than a store or an address computation into another register that names `r` (a syntactic rule
+;; alien-ir-verify applies identically).
+(def xa-be-a64-csp-ev-nil-src-p (v j lo r)
+  (cond
+    ((fx<= j lo) nil)
+    ((equal (at v j) (list 'movz r 7 0)) t)
+    ((pairp (xa-be-a64-csp-ev-st-span (at v j))) (xa-be-a64-csp-ev-nil-src-p v (fx- j 1) lo r))
+    ((equal (nth 1 (at v j)) r) nil)
+    (t (xa-be-a64-csp-ev-nil-src-p v (fx- j 1) lo r))))
+
+;; Class of a plan entry `(kind id off)`: `fp` for a D register, `val` for a counted GC slot word, `raw` otherwise.
+(def xa-be-a64-csp-ev-class (e nn)
+  (cond
+    ((eq (nth 0 e) 'd) "fp")
+    ((and (fx> nn 0) (fx<= (nth 2 e) -16) (fx>= (nth 2 e) (fx* -8 (fx+ nn 1)))) "val")
+    (t "raw")))
+
+;; Plan entries of the saved entries `ss` of the `bl` at `k` (run start `s`) that are cold-safepoint saves, deduplicated.
+(def xa-be-a64-csp-ev-plan (ss v sp k s n nn acc)
+  (if (null ss)
+    acc
+    (let ((e (car ss)))
+      (xa-be-a64-csp-ev-plan (cdr ss) v sp k s n nn
+        (if (and (not (member e acc))
+                 (xa-be-a64-csp-ev-site-p v sp k s n e (equal (xa-be-a64-csp-ev-class e nn) "val")))
+          (cons e acc)
+          acc)))))
+
+;; Text of plan entries `es`, accumulated on `acc`.
+(def xa-be-a64-csp-ev-plan-text (es nn acc)
+  (if (null es)
+    acc
+    (let ((e (car es)))
+      (xa-be-a64-csp-ev-plan-text (cdr es) nn
+        (cons (cat " (\"" (cat (str (nth 0 e)) (cat (str (nth 1 e))
+                (cat "\" " (cat (xa-be-a64-csp-ev-class e nn) (cat " " (cat (str (nth 2 e)) ")")))))))
+          acc)))))
+
+;; Text of the `(site ...)` records of every `bl` in v[i, n) outside `skip` (the ordinary AIR calls, whose frame
+;; stores and loads are spills) with a non-empty recognized save plan, on `acc`.
+(def xa-be-a64-csp-ev-sites (v sp i n nn acc skip)
+  (cond
+    ((fx>= i n) acc)
+    ((and (eq (car (at v i)) 'bl) (not (has skip i)))
+     (let* ((s (xa-be-a64-csp-ev-run-start v (fx- i 1)))
+            (pl (xa-be-a64-csp-ev-plan (xa-be-a64-csp-ev-saves v sp s i nil) v sp i s n nn nil)))
+       (xa-be-a64-csp-ev-sites v sp (fx+ i 1) n nn
+         (if (null pl)
+           acc
+           (cons (cat " (site " (cat (str i) (cat " (plan" (cat (xa-join-rev (xa-be-a64-csp-ev-plan-text pl nn nil)) "))"))))
+             acc))
+         skip)))
+    (t (xa-be-a64-csp-ev-sites v sp (fx+ i 1) n nn acc skip))))
+
+;; Full `(csp-v1 ...)` section text of one machine vector `v`.
+(def xa-be-a64-csp-ev-text (v)
+  (let* ((n (vec-len v))
+         (fp (xa-be-a64-csp-ev-frame v))
+         (calls (xa-be-a64-csp-ev-calls v 0 n nil))
+         (sites (xa-be-a64-csp-ev-sites v (xa-be-a64-csp-ev-spans v 0 n nil nil nil) 0 n (car fp) nil (map))))
+    (cat "(csp-v1 " (cat (str (car fp)) (cat " " (cat (str (cdr fp))
+      (cat " (imap) (def) (use) (calls" (cat (xa-join-rev calls) (cat ")" (cat (xa-join-rev sites) ")"))))))))))

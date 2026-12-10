@@ -1,0 +1,1511 @@
+# Alien Benchmarks & Performance
+
+Head-to-head benchmark charts and auto-updated tables comparing **7 languages**: **Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Node.js**, **Erlang/OTP (BEAM)**, and **Python (CPython)**.
+
+Covers the 4-workload **Mini-Alien** core, **6-Language ACR Concurrency & HTTP/1.1**, and **Alien-ML** (CPU, NVIDIA A100-80GB, 4xA100 Multi-GPU & Quantized Inference).
+
+Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **AlienDW**, **AlienTouch**), **Workload 5: Lean 4 Verifiability**, and **Token Efficiency & Footprint**.
+
+> **Related docs:** [README](../README.md) · [Docs Index](README.md) · [Language Guide](language-guide.md) · [Alien-ML Guide](ML-GUIDE.md) · [Concurrency Guide](concurrency-guide.md)
+> [ACR Runtime](ACR.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmark Methodology](../bench/BENCHMARK.md)
+
+## Table of Contents
+
+1. [Overview & Methodology](#1-overview--methodology)
+2. [Compile Time](#2-compile-time)
+3. [Runtime Comparison](#3-runtime-comparison)
+4. [Concurrency Comparison (`--acr`, 6 Languages)](#4-concurrency-comparison---acr-6-languages)
+5. [Alien-ML Benchmarks (vs. PyTorch & Quantized Inference)](#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)
+   - [5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard](#51-nvidia-a100-80gb-60-cell-llama-3-inference-scorecard)
+   - [5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard](#52-192-vcpu-amd-epyc-genoa-scale-llm-inference-scorecard)
+   - [5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload](#53-multi-gpu-4xa100-40gb-pcie-collectives-tp2tp4-dp4-fsdp--zero-copy-dlpack-offload)
+   - [5.4 NVIDIA A100-40GB RecSys & 16-Bit Sequence-Op Benchmarks](#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)
+   - [5.5 Multi-GPU 70B Live Serving, RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Scorecards](#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards)
+   - [Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW](#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw)
+     - [Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)](#built-in-cryptography-crypto-pqc--classical-vs-openssl-359--go-1273)
+     - [Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)](#mobile-media-codecs-png-webp_lossless-vs-libpng-1659-wuffs--libwebp-160)
+6. [Workload 5: Lean 4 Formal Verifiability](#6-workload-5-lean-4-formal-verifiability)
+7. [Token Efficiency, Code & Binary Footprint](#7-token-efficiency-code--binary-footprint)
+   - [7.1 Agent Token Efficiency & Code Compactness](#71-agent-token-efficiency--code-compactness)
+   - [7.2 Code & Compiled Binary Footprint](#72-code--compiled-binary-footprint)
+8. [AlienBrowser Benchmarks (AML vs Legacy & 5-Engine Scorecard)](#8-alienbrowser-benchmarks-aml-vs-legacy--5-engine-scorecard)
+9. [Additional A/B Harnesses](#9-additional-ab-harnesses)
+10. [Reproducing & Auto-Updating](#10-reproducing--auto-updating)
+
+---
+
+## 1. Overview & Methodology
+
+> **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers on this page are a point-in-time snapshot and may continue to improve as optimizations land.
+
+All combined and responsive Light/Dark charts plus auto-generated tables in Sections 2–7 (including built-in cryptography, AlienDB, AlienWeb, TechEmpower, AlienMVC, AlienDW, AlienOS, and Alien-ML A100/H100/B300 GPU) are built by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln).
+
+Pure Alien (zero Python) managing 224 outputs: 12 combined SVGs, 208 responsive Light/Dark per-panel SVGs, and 4 Markdown files:
+
+- **36 source benchmark JSONs**:
+  - Core, concurrency & crypto: [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/crypto/results.json`](../bench/crypto/results.json).
+  - Alien-ML core & LLM: [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json), [`bench/ml/results_a100_multigpu.json`](../bench/ml/results_a100_multigpu.json), [`bench/ml/results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json), [`bench/ml/results_msl_4xgb300_blackwell_oss.json`](../bench/ml/results_msl_4xgb300_blackwell_oss.json).
+  - Alien-ML RecSys & tabular: [`bench/ml/results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), [`bench/ml/results_a100_tabular.json`](../bench/ml/results_a100_tabular.json), [`bench/ml/results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json), [`bench/ml/results_a100_gbdt_oblivious.json`](../bench/ml/results_a100_gbdt_oblivious.json), [`bench/ml/results_a100_gbdt_hist_leafwise.json`](../bench/ml/results_a100_gbdt_hist_leafwise.json), [`bench/ml/results_a100_gbdt_multitask.json`](../bench/ml/results_a100_gbdt_multitask.json), [`bench/ml/results_a100_recsys_loss.json`](../bench/ml/results_a100_recsys_loss.json), [`bench/ml/results_a100_listwise_attn.json`](../bench/ml/results_a100_listwise_attn.json), [`bench/ml/results_a100_recsys_hstu.json`](../bench/ml/results_a100_recsys_hstu.json).
+  - Alien-ML pipelines & fused ops: [`bench/ml/results_a100_recsys_e2e.json`](../bench/ml/results_a100_recsys_e2e.json), [`bench/ml/results_a100_recsys_sparse_emb.json`](../bench/ml/results_a100_recsys_sparse_emb.json), [`bench/ml/results_a100_recsys_mmoe.json`](../bench/ml/results_a100_recsys_mmoe.json), [`bench/ml/results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json), [`bench/ml/results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json), [`bench/ml/results_a100_fp8_quant_fused.json`](../bench/ml/results_a100_fp8_quant_fused.json), [`bench/ml/results_a100_recsys_fused_ln.json`](../bench/ml/results_a100_recsys_fused_ln.json).
+  - Alien-ML optimizer & transformer ops: [`bench/ml/results_a100_recsys_adamw_fused.json`](../bench/ml/results_a100_recsys_adamw_fused.json), [`bench/ml/results_a100_fused_swiglu.json`](../bench/ml/results_a100_fused_swiglu.json), [`bench/ml/results_a100_fused_qkv_rope.json`](../bench/ml/results_a100_fused_qkv_rope.json).
+  - Stack suites: [`bench/db/results.json`](../bench/db/results.json), [`bench/web/results.json`](../bench/web/results.json), [`bench/web/techempower/results.json`](../bench/web/techempower/results.json), [`bench/web/mvc/results.json`](../bench/web/mvc/results.json), [`bench/dw/results.json`](../bench/dw/results.json).
+  - AlienOS: [`bench/alien_os/results.json`](../bench/alien_os/results.json), [`bench/alien_os/kvm_md_results.json`](../bench/alien_os/kvm_md_results.json), [`bench/alien_os/density_results.json`](../bench/alien_os/density_results.json).
+  - Formal verification: [`bench/verify/verif_results.json`](../bench/verify/verif_results.json).
+- **Bit-for-bit output parity**:
+  - Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Node.js`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload.
+  - All 10 arms are asserted to emit **100% identical stdout**.
+- **No artificial handicaps**:
+  - **C**: chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`.
+  - **Rust**: `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`.
+  - **Go**: native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`.
+  - **Node.js**: persistent 32-way HAMT, `node:worker_threads`, and `new Function`.
+  - **Erlang**: BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`.
+  - **Python**: iterative regex parsing, `ProcessPoolExecutor`, and `exec`.
+  - **Alien**: 1-token defaults with gradual type hints, 32-way HAMT, [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), scoped [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena), and static zero-libc ELF64 emission.
+- **Full methodology**: See [`bench/BENCHMARK.md`](../bench/BENCHMARK.md) for the measurement protocol and an honest trade-off analysis, and [`bench/SPEC.md`](../bench/SPEC.md) for the exact workload specification.
+
+---
+
+## 2. Compile Time
+
+Cold build latency across all 7 languages for the full macro-free Mini-Alien core (see [Section 7](#7-token-efficiency-code--binary-footprint) for per-language LOC and token counts). Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
+
+> **Macros:** compile times are measured after macro expansion, which Alien caches by content hash, so the benchmark never rewards hand-unrolled or bloated code.
+> No Mini-Alien implementation defines macros (Alien and every baseline; C keeps only `_POSIX_C_SOURCE` and Rust calls only standard-library macros such as `println!`).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-compile-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-compile-light.svg"><img src="assets/bench/lang-compile-light.svg" alt="Compile Time (ms)" width="390"></picture>
+</p>
+
+---
+
+## 3. Runtime Comparison
+
+Steady-state runtime across all 7 languages on the Mini-Alien workloads. The table and summary below are regenerated from the latest full `make bench` run.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-parse-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-parse-light.svg"><img src="assets/bench/lang-parse-light.svg" alt="Runtime: parse-audit (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-eval-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-eval-light.svg"><img src="assets/bench/lang-eval-light.svg" alt="Runtime: eval-symbolic (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-parallel-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-parallel-light.svg"><img src="assets/bench/lang-parallel-light.svg" alt="Runtime: parallel-batch (ms)" width="390"></picture>
+</p>
+
+<!-- BENCH:STEADY_SUMMARY:START -->
+- **Compiled rivals (2.95M-node corpus):** Alien `-O2` beats `rustc -O` by **2.0x–5.6x** (**25.0 ms** vs 140.6 ms on `parallel-batch`), `gcc -O2` by **1.3x–2.7x**, and Go by **1.2x–3.2x**.
+- **Managed & dynamic rivals:** Beats Node.js by **3.0x–16.7x**, Erlang/BEAM by **6.3x–15.9x**, and Python by **15.0x–40.8x** across steady-state workloads.
+- **Cold compile speed:** Compiles **9.2x–58.1x faster** than C `-O2` / Rust `-O`, **1.8x faster** than Go (`-O1`), and **7.7x–20.1x faster** than Erlang `erlc`.
+<!-- BENCH:STEADY_SUMMARY:END -->
+
+<details>
+<summary>Full 7-language steady-state runtime table</summary>
+
+<!-- BENCH:STEADY_TABLE:START -->
+- **`parse-audit` (`2,952,359` nodes):**
+  - **Alien `-O2`:** **152.42 ms**
+  - **Alien `-O1`:** 292.70 ms
+  - **C `-O2`:** 196.41 ms
+  - **Go (`go1.27.3`):** 176.34 ms
+  - **Rust `-O`:** 353.04 ms
+  - **Node.js (v22):** 454.58 ms
+  - **Erlang (BEAM OTP 27):** 959.95 ms
+  - **Python (CPython 3.14):** 2,286.92 ms
+  - **C `-O0` / Rust `-O0`:** 426.1 / 1,447.9 ms
+- **`eval-symbolic` (`50k` TCO + HAMT):**
+  - **Alien `-O2`:** **9.54 ms**
+  - **Alien `-O1`:** 10.06 ms
+  - **C `-O2`:** 12.34 ms
+  - **Go (`go1.27.3`):** 22.45 ms
+  - **Rust `-O`:** 18.69 ms
+  - **Node.js (v22):** 158.97 ms
+  - **Erlang (BEAM OTP 27):** 127.10 ms
+  - **Python (CPython 3.14):** 327.13 ms
+  - **C `-O0` / Rust `-O0`:** 22.2 / 72.9 ms
+- **`parallel-batch` (`72` files, `6,126,716` nodes, 4c):**
+  - **Alien `-O2`:** **24.96 ms**
+  - **Alien `-O1`:** 27.81 ms
+  - **C `-O2`:** 68.61 ms
+  - **Go (`go1.27.3`):** 80.27 ms
+  - **Rust `-O`:** 140.55 ms
+  - **Node.js (v22):** 322.29 ms
+  - **Erlang (BEAM OTP 27):** 396.11 ms
+  - **Python (CPython 3.14):** 1,018.03 ms
+  - **C `-O0` / Rust `-O0`:** 190.3 / 467.4 ms
+- **`live-codegen` (`20` fns x `50k`)<sup>1</sup>:**
+  - **Alien `-O1`:** **26.65 ms** *(1-shot 38.49)*
+  - **C `-O2`:** 707.12 ms
+  - **Go (`go1.27.3`):** 9,723.80 ms
+  - **Rust `-O`:** 2,697.33 ms
+  - **Node.js (v22):** 110.25 ms
+  - **Erlang (BEAM OTP 27):** 273.84 ms
+  - **Python (CPython 3.14):** 132.95 ms
+  - **C `-O0` / Rust `-O0`:** 703.4 / 2,714.2 ms
+
+Verified bit-for-bit identical stdout across all 10 execution arms (7 languages):
+- `parse-audit`: `AUDIT defuns=22341 forms=22444 nodes=2952359 issues=32979`
+- `eval-symbolic`: `EVAL (420999161 1700250 (1500 31497000) 156500)`
+- `parallel-batch`: `PAR files=72 defuns=47828 forms=48888 nodes=6126716`
+- `live-codegen`: `CODEGEN n=20 checksum=13525010`
+<!-- BENCH:STEADY_TABLE:END -->
+
+</details>
+
+<sup>1</sup> *`live-codegen` methodology note: `live-codegen` measures dynamic-codegen latency rather than general compiler throughput (Node.js and Python have no separate AOT step, `n/a`).*
+
+- *Dynamic arms*: Alien runs an in-process W^X JIT (host compile time excluded from steady-state; `1-shot` is `--jit-aln`); Erlang compiles in-VM (`compile:forms` + `code:load_binary`); Node.js uses `new Function`; Python uses `exec`.
+- *AOT arms*: C, Rust, and Go fork `cc`/`rustc`/`go build -buildmode=plugin` + `dlopen` for the 20 generated functions.
+
+---
+
+### Fork/join result handoff
+
+[`pmap_handoff.aln`](../bench/pmap_handoff.aln) times result construction and transfer, excluding validation and process startup. Use a fixed CPU affinity and alternate baseline and candidate runs.
+
+- **Arguments `(kind bytes-per-task batches tasks)`**: `0` is a scalar, `1` is a string, `2`–`6` are `i64`, `f64`, `u8`, `i32`, and `f32` packed vectors, and `7` is a nested result.
+
+```sh
+build/alien -O2 --file bench/pmap_handoff.aln --bin /tmp/pmap-handoff
+for bytes in 131072 262144 524288 786432 1048576 2097152 8388608; do
+  taskset -c 0-7 /tmp/pmap-handoff --call main --args "(4 $bytes 32 8)"
+done
+build/alien -O2 --file bench/pmap_handoff_retained.aln --bin /tmp/pmap-retained
+taskset -c 0-7 /tmp/pmap-retained --call main --args '(131072 400 64)'
+/tmp/pmap-retained --call wire --args '(25600)'
+```
+
+The retained join keeps 25,600 results (3.125 GiB of payload) live. The `wire` case keeps the same number of distinct 8 KiB shared binaries live, isolating the hold table from the join's 1 MiB snapshot threshold.
+
+[`pmap_alloc_scaling.aln`](../bench/pmap_alloc_scaling.aln) separates the cost of allocating inside a task from returning what it allocated, printing best and total round times in microseconds.
+
+- **Arguments `(mode items lanes rounds)`**: `0` is pure arithmetic; `1` fills a `lanes`-lane `f64-vec` (2048 lanes = 16 KiB) and returns only its sum; `2` returns the vector itself; `3` and `4` do the same after a chain of 8 whole-vector ops.
+
+Compare one core with eight:
+
+```sh
+build/alien -O2 --file bench/pmap_alloc_scaling.aln --bin /tmp/pmap-scale
+for cpus in 0 0-7; do
+  taskset -c $cpus /tmp/pmap-scale --call main --args '(2 64 2048 2000)'
+done
+```
+
+Task results are packed into per-worker output arenas and the caller copies large batches back in parallel ([Zero-Copy Borrowed Fork-Join Parallelism](internals.md#zero-copy-borrowed-fork-join-parallelism)).
+
+In steady state, returning a medium vector makes no system call and retained results scale close to transient ones.
+
+Best round time (median of 5 runs on a 192-vCPU AMD EPYC Genoa KVM guest) reaches **4.1x–7.1x** scaling on 8 cores:
+
+- Pure arithmetic: **6.1x**
+- Transient 16 KiB vectors: **7.1x**
+- Retained 16–64 KiB vectors: **4.1x–5.2x**
+
+<details><summary>8-core pmap_alloc_scaling table</summary>
+
+- **Pure arithmetic (`0 64 2048`):**
+  - **1 core:** 135 µs
+  - **8 cores:** 22 µs
+  - **Speedup:** 6.1x
+- **Transient 16 KiB (`1 64 2048`):**
+  - **1 core:** 307 µs
+  - **8 cores:** 43 µs
+  - **Speedup:** 7.1x
+- **Retained 16 KiB (`2 64 2048`):**
+  - **1 core:** 224 µs
+  - **8 cores:** 55 µs
+  - **Speedup:** 4.1x
+- **Retained 16 KiB (`2 126 2048`):**
+  - **1 core:** 434 µs
+  - **8 cores:** 103 µs
+  - **Speedup:** 4.2x
+- **Retained 16 KiB, chunked (`2 256 2048`):**
+  - **1 core:** 1,000 µs
+  - **8 cores:** 201 µs
+  - **Speedup:** 5.0x
+- **Retained 64 KiB (`2 64 8192`):**
+  - **1 core:** 855 µs
+  - **8 cores:** 166 µs
+  - **Speedup:** 5.2x
+
+</details>
+
+## 4. Concurrency Comparison (`--acr`, 6 Languages)
+
+Head-to-head comparison of Alien's opt-in [`--acr`](ACR.md) M:N green-actor runtime (`-O2`, 4 workers) against **Go**, **Erlang/BEAM**, **Node.js**, **C (`pthreads`/`epoll`)**, and **Rust (`std`)**, using standard libraries only with zero external packages and bit-for-bit verified checksums.
+
+See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.md), [methodology](../bench/acr/conc_bench/README.md), and [raw JSON results](../bench/acr/conc_bench/results.json).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-1-light.svg"><img src="assets/bench/conc-1-light.svg" alt="Actor Ping-Pong (ns/hop)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-2-light.svg"><img src="assets/bench/conc-2-light.svg" alt="HTTP/1.1 Keep-Alive (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-3-light.svg"><img src="assets/bench/conc-3-light.svg" alt="1,000-Actor Ring (ns/hop)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-4-light.svg"><img src="assets/bench/conc-4-light.svg" alt="Actor Churn (us/actor)" width="390"></picture>
+</p>
+
+<!-- BENCH:CONCURRENCY_SUMMARY:START -->
+- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **71.0 ns/hop** (**2.23x** Go, **1.92x** Node.js, **5.22x** Erlang, **85x–97x** C/Rust; **1.54 MB** VmHWM).
+- **Ring & actor churn:** `ring` at **95.5 ns/hop** (**2.02x** Go, **2.55x** Node.js, **5.06x** Erlang); `churn` at **0.46 us/actor** (**7.33x** Erlang, **45.2x–67.5x** C/Rust).
+- **HTTP/1.1 keep-alive:** Delivers **679.6k req/s** (**3.16x** Go `net/http`, **2.82x** Erlang, **6.89x** Node.js) with actor-per-connection isolation.
+- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **0.61 KB/actor** (vs Go 2.80, Node.js 2.86, Erlang 3.97 KB/actor; C/Rust hit OS-thread limits at 1,000).
+<!-- BENCH:CONCURRENCY_SUMMARY:END -->
+
+<details>
+<summary>Full 6-language ACR concurrency table</summary>
+
+<!-- BENCH:CONCURRENCY_TABLE:START -->
+- **`pingpong` (`100k` rounds / `200k` hops):**
+  - **Metric:** ns/hop (wall ms)
+  - **Alien ACR:** **70.98** (14.19 ms)
+  - **Go (`go1.27.3`):** 158.16 (31.63 ms)
+  - **Erlang (`OTP-27`):** 370.61 (74.12 ms)
+  - **Node.js (`v22.23.4`):** 136.45 (27.29 ms)
+  - **C (`pthreads`/`epoll`):** 6,032.28 (1,206.46 ms)
+  - **Rust (`std`):** 6,868.19 (1,373.64 ms)
+- **`ring` (`N=1,000`, `M=100` / `100k` hops):**
+  - **Metric:** ns/hop (wall ms)
+  - **Alien ACR:** **95.47** (9.54 ms)
+  - **Go (`go1.27.3`):** 192.40 (19.24 ms)
+  - **Erlang (`OTP-27`):** 483.13 (48.31 ms)
+  - **Node.js (`v22.23.4`):** 243.58 (24.36 ms)
+  - **C (`pthreads`/`epoll`):** 14,423.47 (1,442.35 ms)
+  - **Rust (`std`):** 14,379.87 (1,437.99 ms)
+- **`fanout` (live barrier + sum `1..N`):**
+  - **Metric:** wall ms / VmHWM (`KB/actor`)
+  - **Alien ACR:** **37.37 ms / 30,720 KB** (0.61 KB/act, N=50k)
+  - **Go (`go1.27.3`):** 101.80 ms / 139,860 KB (2.80 KB/act, N=50k)
+  - **Erlang (`OTP-27`):** 236.40 ms / 198,288 KB (3.97 KB/act, N=50k)
+  - **Node.js (`v22.23.4`):** 126.73 ms / 143,240 KB (2.86 KB/act, N=50k)
+  - **C (`pthreads`/`epoll`):** 39.85 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit)
+  - **Rust (`std`):** 49.79 ms / 4,620 KB (4.62 KB/act, N=1k OS-limit)
+- **`churn` (`N=10,000`, `batch=64`):**
+  - **Metric:** us/actor (wall ms)
+  - **Alien ACR:** **0.46** (4.65 ms)
+  - **Go (`go1.27.3`):** 0.93 (9.29 ms)
+  - **Erlang (`OTP-27`):** 3.42 (34.16 ms)
+  - **Node.js (`v22.23.4`):** 0.75 (7.45 ms)
+  - **C (`pthreads`/`epoll`):** 21.07 (210.72 ms)
+  - **Rust (`std`):** 31.43 (314.34 ms)
+- **`http_ka` (`64x200` = `12,800` reqs):**
+  - **Metric:** req/s (`p50` / `p99` us, server VmHWM)
+  - **Alien ACR:** 679,602.7 (82.9 / 212.1 us, 4,300 KB)
+  - **Go (`go1.27.3`):** 214,939.3 (227.3 / 1,078.7 us, 14,352 KB)
+  - **Erlang (`OTP-27`):** 240,742.9 (254.2 / 426.5 us, 73,040 KB)
+  - **Node.js (`v22.23.4`):** 98,657.2 (438.8 / 2,066.8 us, 330,484 KB)
+  - **C (`pthreads`/`epoll`):** 612,396.5 (70.1 / 194.5 us, 2,192 KB)
+  - **Rust (`std`):** **758,359.4** (66.5 / 232.1 us, 3,324 KB)
+- **`http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`):**
+  - **Metric:** req/s (`p50` / `p99` us, server VmHWM)
+  - **Alien ACR:** 638,209.9 (84.8 / 241.1 us, 3,800 KB)
+  - **Go (`go1.27.3`):** 219,768.8 (219.5 / 1,053.7 us, 13,776 KB)
+  - **Erlang (`OTP-27`):** 213,519.2 (240.3 / 498.6 us, 73,064 KB)
+  - **Node.js (`v22.23.4`):** 97,610.0 (442.2 / 1,989.8 us, 327,388 KB)
+  - **C (`pthreads`/`epoll`):** 599,555.8 (79.6 / 229.9 us, 2,200 KB)
+  - **Rust (`std`):** **733,129.1** (66.8 / 298.4 us, 3,416 KB)
+
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `b5344cf4d`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+<!-- BENCH:CONCURRENCY_TABLE:END -->
+
+</details>
+
+> The separate [protocol and scale scorecard](../bench/acr/proto_bench/README.md) records 155 checksum-verified samples across ten default workloads, including fresh and resumed TLS 1.3, gRPC over TLS and h2c, Raft, up to 500,000 live actors, and an Alien-only HTTP/3 showcase. The `https-psk` rates include each language's native client.
+
+---
+
+## 5. Alien-ML Benchmarks (vs. PyTorch & Quantized Inference)
+
+Measured CPU training, fused kernel, and quantized LLM inference benchmarks for Alien-ML (`ml`) compared against PyTorch MKL and across `FP32`/`Q8_0`/`Q8_VNNI`/`Q4_G32` decode modes.
+
+- **Memory metric note**: Alien-ML `peak_bytes` is the daemon tensor-pool peak, whereas PyTorch reports full-process RSS.
+- **Docs & runners**: [Alien-ML User Guide](ML-GUIDE.md), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and [`bench/ml/bench_infer.aln`](../bench/ml/bench_infer.aln).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-1-light.svg"><img src="assets/bench/ml-1-light.svg" alt="Alien-ML vs PyTorch CPU: Core Ops and Training (ms)" width="390"></picture>
+</p>
+
+<!-- BENCH:ML_BENCH_SUMMARY:START -->
+- **Graph compile (AMD EPYC-Genoa Processor, 8 threads, 0 leaked handles):** Compiles graph plans **695x–14,590x faster** than PyTorch `2.15.0+cpu` (**0.031–0.117 ms** vs 52.8–1,711 ms).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.45x faster** (**1,024 GF/s** vs 417 GF/s) and fused RMSNorm+GELU **2.19x faster** (**0.014 ms** vs 0.030 ms).
+- **Training & KV decode:** Runs MiniGPT training step **3.01x faster** (**1.45 ms** vs 4.37 ms) and GPT-2 KV decode **2.79x faster** (**0.098 ms/tok** vs 0.275 ms/tok).
+<!-- BENCH:ML_BENCH_SUMMARY:END -->
+
+<details>
+<summary>Full Alien-ML CPU & quantized inference tables</summary>
+
+<!-- BENCH:ML_BENCH_TABLE:START -->
+#### Alien-ML vs. PyTorch (`2.15.0+cpu`) (CPU Training, Fusion & Graph Compilation)
+
+- **`gemm_f32_256` (single):**
+  - **Alien-ML:** **0.033 ms (1024 GF/s)**
+  - **PyTorch (`2.15.0+cpu`):** 0.080 ms (417 GF/s)
+  - **Comparison:** **2.45x faster single**
+  - **Alien-ML tensor-pool peak:** 6.00 MiB
+  - **PyTorch process RSS:** 240.9 MiB
+- **`gemm_f32_256` (batch-8):**
+  - **Alien-ML:** **0.201 ms (1338 GF/s)**
+  - **PyTorch (`2.15.0+cpu`):** 0.464 ms (578 GF/s)
+  - **Comparison:** **2.31x faster batch-8**
+  - **Alien-ML tensor-pool peak:** 6.00 MiB
+  - **PyTorch process RSS:** 240.9 MiB
+- **`fused_rmsnorm_gelu_block` (eager, unfused):**
+  - **Alien-ML:** **0.054 ms**
+  - **PyTorch (`2.15.0+cpu`):** 0.110 ms
+  - **Comparison:** **2.05x faster eager**
+  - **Alien-ML tensor-pool peak:** 0.44 MiB
+  - **PyTorch process RSS:** 409.0 MiB
+- **`fused_rmsnorm_gelu_block` (fused):**
+  - **Alien-ML:** **0.014 ms** (29 -> 1 launches)
+  - **PyTorch (`2.15.0+cpu`):** 0.030 ms
+  - **Comparison:** **2.19x faster fused**
+  - **Alien-ML tensor-pool peak:** 0.44 MiB
+  - **PyTorch process RSS:** 409.0 MiB
+- **`fused_rmsnorm_gelu_block` (graph compile):**
+  - **Alien-ML:** **0.117 ms**
+  - **PyTorch (`2.15.0+cpu`):** 1,711 ms
+  - **Comparison:** **14,590x faster**
+  - **Alien-ML tensor-pool peak:** 0.44 MiB
+  - **PyTorch process RSS:** 409.0 MiB
+- **`cold_compile_plan` (1st):**
+  - **Alien-ML:** **0.086 ms**
+  - **PyTorch (`2.15.0+cpu`):** 59.6 ms
+  - **Comparison:** **695x faster**
+  - **Alien-ML tensor-pool peak:** 0 B
+  - **PyTorch process RSS:** 414.3 MiB
+- **`cold_compile_plan` (median):**
+  - **Alien-ML:** **0.031 ms**
+  - **PyTorch (`2.15.0+cpu`):** 52.8 ms
+  - **Comparison:** **1,686x faster**
+  - **Alien-ML tensor-pool peak:** 0 B
+  - **PyTorch process RSS:** 414.3 MiB
+- **`gpt2_kv_decode` (16 tok):**
+  - **Alien-ML:** **0.098 ms/tok (10,154 tok/s)**
+  - **PyTorch (`2.15.0+cpu`):** 0.275 ms/tok (3,634 tok/s)
+  - **Comparison:** **2.79x faster** (1.57x vs recompute)
+  - **Alien-ML tensor-pool peak:** 0.51 MiB
+  - **PyTorch process RSS:** 409.0 MiB
+- **`minigpt_step_small` (64 tok/step):**
+  - **Alien-ML:** **1.45 ms (44,078 tok/s)**
+  - **PyTorch (`2.15.0+cpu`):** 4.37 ms (14,635 tok/s)
+  - **Comparison:** **3.01x faster**
+  - **Alien-ML tensor-pool peak:** 2.63 MiB
+  - **PyTorch process RSS:** 320.4 MiB
+
+*Memory note: `Alien-ML tensor-pool peak` measures the daemon tensor-pool allocator peak, while `PyTorch process RSS` measures full-process `ru_maxrss`; they measure different quantities and are not a like-for-like comparison.*
+
+#### Alien-ML Quantized Inference, Radix Prefix Cache & CoW Fork (`llama`, 2L / `d=128`)
+
+- **FP32:**
+  - **Metric:** 0.14 ms TTFT / 0.03 ms TPOT (29,215 tok/s)
+  - **Storage / Speedup:** 1,152 KiB (1.00x)
+  - **Notes:** Baseline weights
+- **Q8_0:**
+  - **Metric:** 0.16 ms TTFT / 0.03 ms TPOT (36,326 tok/s)
+  - **Storage / Speedup:** 296 KiB (3.89x)
+  - **Notes:** 74% smaller linear weights
+- **Q8_VNNI:**
+  - **Metric:** 0.11 ms TTFT / 0.02 ms TPOT (**45,320 tok/s**)
+  - **Storage / Speedup:** 296 KiB (3.89x)
+  - **Notes:** AVX-512 VNNI int8 path
+- **Q4_G32:**
+  - **Metric:** 0.15 ms TTFT / 0.03 ms TPOT (33,845 tok/s)
+  - **Storage / Speedup:** **180 KiB (6.40x)**
+  - **Notes:** 84% smaller linear weights
+- **Radix Prefix Cache (32-tok prefix):**
+  - **Metric:** 0.62 ms cold -> **0.08 ms** warm TTFT
+  - **Storage / Speedup:** **8.12x faster**
+  - **Notes:** 88% lower warm TTFT
+- **CoW Fork Rollouts (4x8 tok, 23 shared):**
+  - **Metric:** 1.51 ms indep -> **1.08 ms** fork
+  - **Storage / Speedup:** **1.39x faster**
+  - **Notes:** Copy-on-write KV sharing
+- **Speculative Decode (Q4 draft `k=4` -> FP32):**
+  - **Metric:** 1.27 ms vs **0.76 ms** FP32 ref (12 tok)
+  - **Storage / Speedup:** 0.60x
+  - **Notes:** Exact speculative-decode parity verified
+
+*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `6c67009c2`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
+<!-- BENCH:ML_BENCH_TABLE:END -->
+
+</details>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-inf-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-inf-1-light.svg"><img src="assets/bench/ml-inf-1-light.svg" alt="Alien-ML Quantized Decode by Mode" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-inf-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-inf-2-light.svg"><img src="assets/bench/ml-inf-2-light.svg" alt="Alien-ML Quantized Weights, Prefix Cache and CoW Fork" width="390"></picture>
+</p>
+
+<!-- BENCH:ML_INFER_SUMMARY:START -->
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **8.12x** with radix prefix caching (`0.08` vs `0.62 ms`), and speeds up CoW fork rollouts by **1.39x** (`1.08` vs `1.51 ms`).
+<!-- BENCH:ML_INFER_SUMMARY:END -->
+
+### 5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
+
+Measured on `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per arm, median with `[min, max]` interval overlap / `<3%` tie rule; raw JSON: [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json)).
+
+Baseline: PyTorch `2.17.0a0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + Triton `3.8.0` + FlashAttn-2 + cuBLAS `13.5.1`).
+
+- **Overall 60-cell scorecard:** **53 Alien wins / 7 ties / 0 PyTorch wins**.
+- **By phase:**
+  - Decode: **35 wins / 1 tie / 0 losses**
+  - Prefill: **18 wins / 6 ties / 0 losses**
+- **By precision:**
+  - `W8A16`: **15 wins / 0 ties / 0 losses**
+  - `W4A16`: **15 wins / 0 ties / 0 losses**
+  - `BF16`: **13 wins / 2 ties / 0 losses**
+  - Strict IEEE `FP32`: **10 wins / 5 ties / 0 losses**
+- **Correctness & memory:** **7/7** numerical parity cases PASS (`f32`/`bf16`/`w8a16`/`w4a16` on `1B`, `f32`/`bf16` on `3B`, `bf16` on `8B`, all non-tie top-1 exact, `active_handles == 0` across all 3 runs).
+
+<details>
+<summary>Full 60-cell NVIDIA A100-80GB Llama-3 inference table</summary>
+
+- **Llama-3 1B `BF16`:**
+  - **Prefill `S=128` (ms):** 2.89 vs 3.13 (1.08x tie)
+  - **Prefill `S=512` (ms):** **6.06** vs 7.13 (**1.18x**)
+  - **Decode `B=1` (ms/tok):** **2.07** vs 2.66 (**1.28x**)
+  - **Decode `B=8` (ms/step):** **2.62** vs 2.82 (**1.08x**)
+  - **Decode `B=32` (ms/step):** **2.69** vs 3.19 (**1.19x**)
+- **Llama-3 1B `W8A16`:**
+  - **Prefill `S=128` (ms):** **4.70** vs 8.83 (**1.88x**)
+  - **Prefill `S=512` (ms):** **11.06** vs 12.42 (**1.12x**)
+  - **Decode `B=1` (ms/tok):** **1.71** vs 2.31 (**1.35x**)
+  - **Decode `B=8` (ms/step):** **1.95** vs 2.37 (**1.21x**)
+  - **Decode `B=32` (ms/step):** **2.71** vs 3.36 (**1.24x**)
+- **Llama-3 1B `W4A16`:**
+  - **Prefill `S=128` (ms):** **4.75** vs 14.80 (**3.12x**)
+  - **Prefill `S=512` (ms):** **15.30** vs 55.97 (**3.66x**)
+  - **Decode `B=1` (ms/tok):** **1.38** vs 1.64 (**1.19x**)
+  - **Decode `B=8` (ms/step):** **2.05** vs 2.50 (**1.22x**)
+  - **Decode `B=32` (ms/step):** **2.77** vs 6.10 (**2.20x**)
+- **Llama-3 1B `FP32`:**
+  - **Prefill `S=128` (ms):** 18.05 vs 18.16 (1.01x tie)
+  - **Prefill `S=512` (ms):** **60.74** vs 62.73 (**1.03x**)
+  - **Decode `B=1` (ms/tok):** **3.87** vs 4.36 (**1.13x**)
+  - **Decode `B=8` (ms/step):** **6.41** vs 7.94 (**1.24x**)
+  - **Decode `B=32` (ms/step):** **7.22** vs 10.49 (**1.45x**)
+- **Llama-3 3B `BF16`:**
+  - **Prefill `S=128` (ms):** **6.63** vs 7.32 (**1.10x**)
+  - **Prefill `S=512` (ms):** **15.14** vs 15.76 (**1.04x**)
+  - **Decode `B=1` (ms/tok):** **4.86** vs 5.77 (**1.19x**)
+  - **Decode `B=8` (ms/step):** **5.85** vs 6.27 (**1.07x**)
+  - **Decode `B=32` (ms/step):** **6.06** vs 6.95 (**1.15x**)
+- **Llama-3 3B `W8A16`:**
+  - **Prefill `S=128` (ms):** **10.62** vs 20.22 (**1.90x**)
+  - **Prefill `S=512` (ms):** **25.98** vs 30.35 (**1.17x**)
+  - **Decode `B=1` (ms/tok):** **3.56** vs 4.66 (**1.31x**)
+  - **Decode `B=8` (ms/step):** **3.92** vs 4.93 (**1.26x**)
+  - **Decode `B=32` (ms/step):** **5.74** vs 6.89 (**1.20x**)
+- **Llama-3 3B `W4A16`:**
+  - **Prefill `S=128` (ms):** **11.06** vs 41.19 (**3.72x**)
+  - **Prefill `S=512` (ms):** **39.24** vs 159.17 (**4.06x**)
+  - **Decode `B=1` (ms/tok):** **2.69** vs 3.32 (**1.23x**)
+  - **Decode `B=8` (ms/step):** **3.99** vs 5.76 (**1.45x**)
+  - **Decode `B=32` (ms/step):** **5.95** vs 12.51 (**2.10x**)
+- **Llama-3 3B `FP32`:**
+  - **Prefill `S=128` (ms):** 46.60 vs 47.70 (1.02x tie)
+  - **Prefill `S=512` (ms):** 175.19 vs 173.77 (0.99x tie)
+  - **Decode `B=1` (ms/tok):** **9.17** vs 10.08 (**1.10x**)
+  - **Decode `B=8` (ms/step):** **15.51** vs 16.88 (**1.09x**)
+  - **Decode `B=32` (ms/step):** **17.36** vs 23.21 (**1.34x**)
+- **Llama-3 8B `BF16`:**
+  - **Prefill `S=128` (ms):** **13.80** vs 15.53 (**1.12x**)
+  - **Prefill `S=512` (ms):** **33.52** vs 34.62 (**1.03x**)
+  - **Decode `B=1` (ms/tok):** **10.04** vs 11.24 (**1.12x**)
+  - **Decode `B=8` (ms/step):** 11.05 vs 11.00 (0.99x tie)
+  - **Decode `B=32` (ms/step):** **12.04** vs 13.31 (**1.10x**)
+- **Llama-3 8B `W8A16`:**
+  - **Prefill `S=128` (ms):** **22.11** vs 48.29 (**2.18x**)
+  - **Prefill `S=512` (ms):** **59.83** vs 69.20 (**1.16x**)
+  - **Decode `B=1` (ms/tok):** **6.43** vs 8.62 (**1.34x**)
+  - **Decode `B=8` (ms/step):** **7.45** vs 8.88 (**1.19x**)
+  - **Decode `B=32` (ms/step):** **10.09** vs 11.21 (**1.11x**)
+- **Llama-3 8B `W4A16`:**
+  - **Prefill `S=128` (ms):** **24.66** vs 99.94 (**4.05x**)
+  - **Prefill `S=512` (ms):** **93.22** vs 389.82 (**4.18x**)
+  - **Decode `B=1` (ms/tok):** **4.88** vs 6.02 (**1.24x**)
+  - **Decode `B=8` (ms/step):** **7.05** vs 10.16 (**1.44x**)
+  - **Decode `B=32` (ms/step):** **10.60** vs 27.63 (**2.61x**)
+- **Llama-3 8B `FP32`:**
+  - **Prefill `S=128` (ms):** 111.61 vs 110.92 (0.99x tie)
+  - **Prefill `S=512` (ms):** 420.89 vs 417.41 (0.99x tie)
+  - **Decode `B=1` (ms/tok):** **19.92** vs 20.67 (**1.04x**)
+  - **Decode `B=8` (ms/step):** **32.67** vs 35.29 (**1.08x**)
+  - **Decode `B=32` (ms/step):** **37.07** vs 45.75 (**1.23x**)
+
+</details>
+
+- **Tie band**: All 7 inference ties (`1B BF16 S=128`, `1B FP32 S=128`, `3B FP32 S=128/S=512`, `8B BF16 B=8`, `8B FP32 S=128/S=512`) fall within the 3% / overlapping-interval tie band.
+- **Single-GPU A100 LLM pre-training** ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json)):
+  - `gpt-f32` (1/8) is a parity-verified win at **128.56 ms** (`1.007x` vs PyTorch 2.17, `1.057x` vs JAX 0.12.1).
+  - All 7 BF16 cells (`gpt-bf16`, `350m-b4`, `350m-b8`, `1b-v32k`, `1b-v128k`, `8b-block`, `8b-4layer`) currently record `parity_failed` on strict 5-step gradient parity (timing-only `1.080x-1.281x` vs PyTorch / `1.070x-1.184x` vs JAX; BF16 parity is in progress and no BF16 training wins are claimed here).
+
+### 5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard
+
+Measured on a 192-vCPU AMD EPYC-Genoa CPU host across Llama-3.2 `1B` and `3B` at `8` and `16` threads (prompt length `32`, `16` generated tokens, `5` reps, full-vocab `128,256` `FP32` and `BF16` parity PASS across all 4 presets; raw JSON: [`bench/ml/results_scale.json`](../bench/ml/results_scale.json)).
+
+- **Overall 144-cell same-precision scorecard**: **140 / 144 Alien wins (`97.2%`)** against PyTorch oneDNN and `torch.compile`.
+- **100% clean sweeps**: All `BF16` cells (`40/40`), all `Q8_VNNI` cells (`24/24`), all `Q4_G32` cells (`16/16`), and all `B=4` continuous-batching cells (`32/32`).
+
+<details>
+<summary>Full 192-vCPU AMD EPYC-Genoa scale LLM inference table</summary>
+
+- **1B 8T:**
+  - **`BF16` B=1 TTFT:** **36.24 ms** vs 66.45 ms oneDNN (**1.83x**)
+  - **`BF16` B=1 TPOT:** **20.05 ms** vs 22.58 ms oneDNN (**1.13x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **32.31** / **21.27 ms** vs 48.20 / 24.04 ms (`int8_onednn_head`)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **31.04** / **16.88 ms** (59.2 tok/s)
+  - **`B=4` Continuous Batch `BF16`:** **179.1 tok/s** vs 92.8 (**1.93x**)
+  - **`B=4` Continuous Batch `INT8`:** **181.4 tok/s** vs 136.9 (**1.33x**)
+- **1B 16T:**
+  - **`BF16` B=1 TTFT:** **26.05 ms** vs 41.96 ms compile (**1.61x**)
+  - **`BF16` B=1 TPOT:** **17.45 ms** vs 18.71 ms eager (**1.07x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **25.78** / **17.62 ms** vs 36.25 / 18.34 ms (`int8_onednn_head`)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **21.32** / **14.29 ms** (70.0 tok/s)
+  - **`B=4` Continuous Batch `BF16`:** **242.0 tok/s** vs 123.8 (**1.95x**)
+  - **`B=4` Continuous Batch `INT8`:** **244.3 tok/s** vs 182.6 (**1.34x**)
+- **3B 8T:**
+  - **`BF16` B=1 TTFT:** **89.84 ms** vs 165.22 ms compile (**1.84x**)
+  - **`BF16` B=1 TPOT:** **38.18 ms** vs 55.29 ms oneDNN (**1.45x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **64.28** / **30.60 ms** vs 100.60 / 43.33 ms (`int8_onednn_head`)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **67.98** / **33.12 ms** (30.2 tok/s)
+  - **`B=4` Continuous Batch `BF16`:** **71.1 tok/s** vs 38.9 (**1.83x**)
+  - **`B=4` Continuous Batch `INT8`:** **110.6 tok/s** vs 77.3 (**1.43x**)
+- **3B 16T:**
+  - **`BF16` B=1 TTFT:** **58.62 ms** vs 98.67 ms compile (**1.68x**)
+  - **`BF16` B=1 TPOT:** **35.89 ms** vs 41.96 ms eager (**1.17x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **48.23** / **29.65 ms** vs 78.77 / 36.82 ms (`int8_onednn_head`)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **42.44** / **22.43 ms** (44.6 tok/s)
+  - **`B=4` Continuous Batch `BF16`:** **97.6 tok/s** vs 56.2 (**1.74x**)
+  - **`B=4` Continuous Batch `INT8`:** **125.5 tok/s** vs 97.9 (**1.28x**)
+
+</details>
+
+*Honest accounting of the 4 remaining losses out of 144 cells (`q8_0` is scored against same-precision PyTorch `int8`):*
+
+- **`3B 8T B=1 q8_0` (FP32-activation) TTFT**: `167.48` vs `139.94 ms` PyTorch `int8` (`+19.7%`); Alien `q8_vnni` runs `64.28 ms` (**2.18x** faster than PyTorch `int8` and **1.57x** faster than `int8_onednn_head`).
+- **`3B 16T B=1 fp32` TPOT**: `83.46` vs `81.39 ms` `fp32_onednn` (`+2.5%`).
+- **`3B 16T` continuous-batch `B=1 fp32` step**: `76.36` vs `72.17 ms` (`+5.8%`).
+- **`1B 16T` continuous-batch `B=1 fp32` step**: `32.57` vs `28.87 ms` (`+12.8%` step latency / `-11.3%` throughput).
+
+### 5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload
+
+Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.17.0a0` with CUDA Graphs + `symm_mem` `one_shot_all_reduce` + matched `NCCL_P2P_LEVEL`, `active_handles == 0`; raw JSON: [`bench/ml/results_a100_multigpu.json`](../bench/ml/results_a100_multigpu.json)).
+
+- **Small-message `BF16` AllReduce (`<= 512 KB`):**
+  - P2P IPC (`W=2`): **1.16x–1.36x** faster than PyTorch `symm_mem` (up to **3.71x** vs NCCL).
+  - Host-SHM DDIO (`W=4`): **1.15x–3.19x** faster than `symm_mem` and **2.94x–8.59x** faster than NCCL.
+- **Tensor Parallel & Overlapped `DP4` FSDP:**
+  - Llama-3 8B `TP2`: **1.07x–1.21x** faster across all 5 cells.
+  - Llama-3 8B `TP4`: **1.05x–3.70x** faster across all 5 cells.
+  - 16L 1B `DP4` FSDP: **1,081.08** vs **1,086.01 ms** (**1.005x**, full-math parity).
+- **Zero-Copy DLPack CPU Offload (`8` threads, 0 copies):**
+  - Reward scoring: **1.66x** vs `qint8`, **8.23x** vs `fp32`.
+  - Batched TBE prep: **1.18x** (`fp32`) / **1.07x** (`int8`).
+  - ANN Top-K: **1.52x** Flat / **4.02x** HNSW.
+  - Fused RMSNorm+SwiGLU: **2.16x** compile / **3.01x** eager.
+
+<details>
+<summary>Full 4xA100-40GB multi-GPU collectives, TP/FSDP & DLPack offload table</summary>
+
+- **W=2 BF16 AllReduce (P2P IPC):**
+  - **Configuration:** `4 KB` / `16 KB`
+  - **Alien-ML:** **17.79** / **21.73 us**
+  - **PyTorch (`2.17.0a0`):** 22.51 / 29.64 us (`symm_mem`)
+  - **Speedup:** **1.27x** / **1.36x**
+  - **Notes:** **3.71x** / **3.64x** vs PyTorch NCCL (`65.92` / `79.05 us`)
+- **W=2 BF16 AllReduce (P2P IPC):**
+  - **Configuration:** `64 KB` / `256 KB`
+  - **Alien-ML:** **42.22** / **109.10 us**
+  - **PyTorch (`2.17.0a0`):** 53.90 / 126.95 us (`symm_mem`)
+  - **Speedup:** **1.28x** / **1.16x**
+  - **Notes:** **2.33x** / **1.36x** vs PyTorch NCCL (`98.44` / `147.85 us`)
+- **W=4 BF16 AllReduce (SHM DDIO):**
+  - **Configuration:** `4 KB` / `16 KB`
+  - **Alien-ML:** **37.68** / **47.81 us**
+  - **PyTorch (`2.17.0a0`):** 43.45 / 152.67 us (`symm_mem`)
+  - **Speedup:** **1.15x** / **3.19x**
+  - **Notes:** **8.59x** / **7.17x** vs PyTorch NCCL (`323.80` / `342.58 us`)
+- **W=4 BF16 AllReduce (SHM DDIO):**
+  - **Configuration:** `64 KB` / `256 KB`
+  - **Alien-ML:** **84.55** / **219.66 us**
+  - **PyTorch (`2.17.0a0`):** 580.27 / 644.79 us (NCCL)
+  - **Speedup:** **6.86x** / **2.94x**
+  - **Notes:** Zero-copy Host-SHM DDIO `<= 512 KB`
+- **Llama-3 8B `TP2` (`BF16`):**
+  - **Configuration:** `B=1` / `B=8` / `B=32`
+  - **Alien-ML:** **8.85** / **10.22** / **15.36 ms**
+  - **PyTorch (`2.17.0a0`):** 9.72 / 12.32 / 17.94 ms
+  - **Speedup:** **1.10x** / **1.21x** / **1.17x**
+  - **Notes:** Prefill `S=128`/`S=512`: **1.14x** / **1.07x** (`30.24` / `104.01 ms`)
+- **Llama-3 8B `TP4` (`BF16`):**
+  - **Configuration:** `B=1` / `B=8` / `B=32`
+  - **Alien-ML:** **7.11** / **10.01** / **19.01 ms**
+  - **PyTorch (`2.17.0a0`):** 10.72 / 37.04 / 43.18 ms
+  - **Speedup:** **1.51x** / **3.70x** / **2.27x**
+  - **Notes:** Prefill `S=128`/`S=512`: **1.08x** / **1.05x** (`60.44` / `128.96 ms`)
+- **Overlapped `DP4` FSDP (16L 1B):**
+  - **Configuration:** `B=2/GPU`, `S=512` (4,096 tok)
+  - **Alien-ML:** **1,081.08 ms** (3,788.8 tok/s)
+  - **PyTorch (`2.17.0a0`):** 1,086.01 ms (3,771.6 tok/s)
+  - **Speedup:** **1.005x**
+  - **Notes:** Full-math fwd+bwd parity (`1.2e-6` layer-15 grad sumsq rel diff)
+- **DLPack CPU: Reward Scoring:**
+  - **Configuration:** `[32,2048] x [2048,2048]^T` (`q8_vnni`)
+  - **Alien-ML:** **0.233 ms**
+  - **PyTorch (`2.17.0a0`):** 0.386 ms (`qint8`) / 1.917 ms (`fp32`)
+  - **Speedup:** **1.66x** / **8.23x**
+  - **Notes:** 0 copies, pointer-verified, `8` threads
+- **DLPack CPU: Batched TBE Prep:**
+  - **Configuration:** `T=28, V=16384, D=64, B=256, L=20`
+  - **Alien-ML:** **0.309 ms** (`fp32`) / **0.341 ms** (`int8`)
+  - **PyTorch (`2.17.0a0`):** 0.364 ms (fused `embedding_bag`)
+  - **Speedup:** **1.18x** / **1.07x**
+  - **Notes:** `0.0` max abs diff (`fp32`), `0.0056` rel err (`int8`)
+- **DLPack CPU: ANN Top-K:**
+  - **Configuration:** `N=50000, D=128, Q=32, K=10`
+  - **Alien-ML:** **1.778 ms** (Flat) / **0.672 ms** (HNSW)
+  - **PyTorch (`2.17.0a0`):** 2.702 ms (PyTorch exact)
+  - **Speedup:** **1.52x** / **4.02x**
+  - **Notes:** `0.0` score diff (Flat), `0.9875` recall@10 (HNSW)
+- **DLPack CPU: RMSNorm+SwiGLU:**
+  - **Configuration:** `[256,2048]` fused `BATCH_INLINE`
+  - **Alien-ML:** **0.215 ms**
+  - **PyTorch (`2.17.0a0`):** 0.464 ms (`compile`) / 0.649 ms (eager)
+  - **Speedup:** **2.16x** / **3.01x**
+  - **Notes:** `2e-6` max abs diff, `0` leaked handles
+
+</details>
+
+*Honest note on large NCCL buffers (`> 512 KB`: `1 MB`, `16 MB`, `64 MB`):* both Alien and PyTorch dispatch to NCCL and track closely (`0.963x-1.064x`; Alien leads 5, ties 2, PyTorch leads 11 out of 18 cells).
+
+- PyTorch holds a `<4%` edge on several large NCCL sizes (`11/18` cells; largest delta: `W=4` `1 MB` ReduceScatter at `606.93` vs `584.49 us`, `0.963x`, and `W=4` `1 MB`/`16 MB`/`64 MB` AllReduce at `0.978x-0.984x`).
+
+### 5.4 NVIDIA A100-40GB RecSys & 16-Bit Sequence-Op Benchmarks
+
+Measured on `NVIDIA A100-PG509-200` (`40 GiB`, `sm_80`, TF32 disabled for strict IEEE `FP32`) using cell-wise medians across independent full passes on a quiet GPU (3 passes for the 33 fused/sequence cells, 5 passes for the 10 interleaved `PLAN_RUN` cells) on bit-identical seeded random inputs against the fastest valid PyTorch `2.17.0a0` mode per cell across six modes (`eager`, manual `CUDAGraph` on static buffers, `torch.compile(default)`, `torch.compile(max-autotune-no-cudagraphs)`, `torch.compile(reduce-overhead)`, and `torch.compile(max-autotune-no-cudagraphs)` captured in a manual static `torch.cuda.CUDAGraph`; compile modes that hit Dynamo recompile limits are rejected; multi-pass PyTorch selection takes the per-mode median across passes and then the minimum across valid modes). Sparse MoE evaluates three PyTorch arms: routed sorted dispatch (3 non-graph modes), fixed-capacity `[E, 1280, D]` batched-matmul dispatch (`1.25x` capacity factor, `0` dropped tokens, all 6 modes including `compile+cudagraph`), and dense-masked static-shape dispatch (all 6 modes), taking the fastest valid arm; DLRM sparse-Adagrad train is eager-only because `nonzero()` cannot be graph-captured. Two matched host wall-clock timing protocols are used:
+- **33 high-batch fused & 16-bit sequence-op cells:** 3-run median of `15` batched steady-state windows (`K=10` synchronized GPU replays for full models and `K=50` static CUDA-Graph replays for 16-bit sequence ops; Sparse MoE and DCN-V2 cells were refreshed with 3 symmetric paired passes using an identical 250 ms single-replay GPU boost-clock ramp plus 5 batched K-replay warmups on both Alien and PyTorch), verified by live relative L2 parity (`3.29e-8` to `6.27e-7` on forward/single-grad `FP32`, `1.28e-7` to `5.54e-3` on forward/single-grad `BF16`/`F16`, and full-chain 5-gradient parity across `d_x`, `d_w_exp`, `d_w_gate`, `d_w_t0`, `d_w_t1` on MMoE train: `1.57e-3` `FP32`, `1.32e-2` `F16`, `3.69e-2` `BF16`).
+- **10 interleaved `PLAN_RUN` cells:** 5-run median of `5` alternating rounds of `50` per-call synchronized runs on both sides (DLRM sparse-Adagrad train is eager-only because `nonzero()` cannot be graph-captured), verified by max relative error `|a-b|/(1+|b|)` (`2.59e-8` to `6.83e-7`).
+
+Overall across `43` cells (`3.0%` tie rule): **18 Alien wins, 8 ties, 17 PyTorch wins**, with **43/43 live GPU output parity PASS**. Raw JSON: [`bench/ml/results_a100_recsys.json`](../bench/ml/results_a100_recsys.json), merged via [`bench/ml/merge_a100_recsys.aln`](../bench/ml/merge_a100_recsys.aln), charts rebuilt via [`tools/scripts/gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-1-light.svg"><img src="assets/bench/ml-recsys-1-light.svg" alt="A100-40GB: RecSys Infer (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-2-light.svg"><img src="assets/bench/ml-recsys-2-light.svg" alt="A100-40GB: RecSys Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-3-light.svg"><img src="assets/bench/ml-recsys-3-light.svg" alt="A100-40GB: 16-Bit Seq Ops (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-4-light.svg"><img src="assets/bench/ml-recsys-4-light.svg" alt="A100-40GB: Interleaved PLAN_RUN" width="390"></picture>
+</p>
+
+- **Interleaved `PLAN_RUN` DLRM & HSTU (`4` Alien wins, `0` ties, `6` PyTorch wins, [`bench/ml/bench_gpu_recsys_plan.aln`](../bench/ml/bench_gpu_recsys_plan.aln)):**
+  - **DLRM `B=32` (`26` tables x `20k` x `64`):** `103.6 us` (`FP32`, `0.79x` vs `81.5 us` `compile+cudagraph`), `86.4 us` (`INT8`, `0.89x` vs `77.1 us` `compile+cudagraph`), **323.9 us** (train step with sparse row-wise Adagrad, **11.31x** vs `3,664.8 us` PyTorch eager-only).
+  - **DLRM `B=256`:** `125.3 us` (`FP32`, `0.86x` vs `107.3 us` `compile+cudagraph`; note: `dlrm_b256_infer_f32` exhibits bimodal A100 latency of `~109-139 us` across passes, and we conservatively report the live 5-pass median), `125.3 us` (`INT8`, `0.87x` vs `108.8 us` `compile+cudagraph`), **428.4 us** (train step with sparse row-wise Adagrad, **8.77x** vs `3,756.9 us` PyTorch eager-only).
+  - **Jagged HSTU (`Dm=128`, `H=2`, `Dh=64`):** `124.4 us` (`B=16 S=32` infer, `0.85x` vs `105.9 us` `compile+cudagraph`) / `462.7 us` (train, `0.85x` vs `392.3 us` `compile+cudagraph`); **348.9 us** (`B=64 S=128` infer, **1.19x** vs `416.5 us` `compile+cudagraph`) / **1,167.0 us** (train, **1.07x** vs `1,252.2 us` `compile+cudagraph`).
+- **High-Batch (`B=4096`) Fused RecSys vs Best-of-6 PyTorch ([`bench/ml/bench_a100_recsys.aln`](../bench/ml/bench_a100_recsys.aln)):**
+  - **DLRM Fused (`5` Alien wins, `1` PyTorch win, `26` tables, `D=64`):** **221.9 us** `BF16` infer (**1.42x** vs `315.1 us` `compile+cudagraph`), **213.7 us** `F16` infer (**1.46x** vs `312.8 us`), **603.9 us** strict-`FP32` infer (**1.98x** vs `1,195.5 us` `torch.compile(max-autotune-no-cudagraphs)`), **416.4 us** `BF16` train (**2.13x** vs `888.4 us` `compile+cudagraph`), and **1,207.4 us** strict-`FP32` train (**1.11x** vs `1,342.7 us` `compile+cudagraph`); PyTorch `compile+cudagraph` holds a small lead on `F16` train (`389.3` vs `410.7 us`, `0.95x`).
+  - **DCN-V2 Fused (`1` Alien win, `5` PyTorch wins, `D=512`, `L=4`):** **1,718.5 us** strict-`FP32` train with `D->1` head + BCE (**1.11x** vs `1,900.2 us` `compile+cudagraph`); PyTorch `compile+cudagraph` leads `FP32` infer (`586.4` vs `619.2 us`, `0.95x`), `BF16`/`F16` infer (`81.6`/`80.9` vs `87.6`/`89.0 us`, `0.91x-0.93x`), and params-only `BF16`/`F16` train (`260.5`/`249.3` vs `293.7`/`294.9 us`, `0.85x-0.89x`).
+  - **MMoE Packed Fused (`1` Alien win, `2` ties, `3` PyTorch wins, `D_in=1024`, `E=8`, `T=4`):** Alien leads strict-`FP32` infer (**2,269.6** vs `2,342.5 us`, **1.03x**) and ties `BF16`/`F16` train (**802.9** vs `809.4 us`, **1.01x** tie; **797.8** vs `800.8 us`, **1.00x** tie, with full-chain parity verified across all 5 output gradients `d_x`, `d_w_exp`, `d_w_gate`, `d_w_t0`, `d_w_t1`); PyTorch `compile+cudagraph` holds a `4.4%-6.4%` edge on `FP32` train (`7,055.0` vs `7,366.1 us`, `0.96x`) and `BF16`/`F16` infer (`237.9`/`236.9` vs `251.7`/`252.0 us`, `0.94x-0.95x`).
+  - **Jagged HSTU Stack (`2` Alien wins, `0` PyTorch wins, `B=64`, `S=128`, `L=4`, `Dm=256`):** Alien leads both `BF16` (**315.6 us**, **1.20x** vs `379.0 us` `compile+cudagraph`) and strict-`FP32` (**1,784.1 us**, **1.09x** vs `1,939.4 us` `compile+cudagraph`) using strided-QKVU Flash-HSTU and fused warp Gate-LN.
+  - **Sparse MoE v2 (`3` Alien wins, `0` ties, `0` PyTorch wins, `T=4096`, `E=8`, `K=2`, `SwiGLU` infer):** Against all three PyTorch Sparse MoE arms (routed sorted dispatch, fixed-capacity `[E, 1280, D]` batched-matmul dispatch with `0` dropped tokens across all 6 modes including `compile+cudagraph`, and dense-masked static-shape dispatch) on identical seeded random router logits with symmetric 250 ms boost-clock warmup, count-skipping Sparse MoE v2 leads all three dtypes: strict-`FP32` (**1,576.7 us**, **1.21x** vs `1,910.2 us` `torch.compile(default)(cap-padded)`), `BF16` (**210.7 us**, **1.19x** vs `251.4 us` `compile+cudagraph(cap-padded)`), and `F16` (**213.9 us**, **1.25x** vs `266.7 us` `compile+cudagraph(cap-padded)`).
+- **16-Bit Sequence Ops (`[65536, 384]`, `BF16` & `F16`, `2` Alien wins, `6` ties, `2` PyTorch wins):**
+  - Static CUDA-Graph replays (`K=50`) vs best-of-6 PyTorch (`compile+cudagraph`): Alien leads `ln_dwdb` (**79.7 / 79.4 us**, **1.16x / 1.17x** vs `92.7 / 93.3 us`), ties within `0.7%-1.9%` at the HBM2 bandwidth wall on `ln_fwd` (`79.5 / 79.3` vs `78.0 / 78.7 us`), `bar_silu` (`116.8 / 116.6` vs `115.3 / 115.3 us`), and `ams_silu` (`150.8 / 150.8` vs `149.6 / 149.7 us`), and trails PyTorch on `colsum` (`46.1 / 45.5` vs `42.2 / 42.2 us`, `0.92x-0.93x`).
+- **Correctness:** All `43/43` cells pass live GPU output parity against PyTorch on bit-identical seeded random inputs (`2.59e-8` to `6.83e-7` max relative error `|a-b|/(1+|b|)` on the `10` interleaved cells; `3.29e-8` to `6.27e-7` relative L2 on forward/single-grad fused `FP32`, `1.28e-7` to `5.54e-3` on forward/single-grad fused `BF16`/`F16`, and `1.57e-3` `FP32` / `1.32e-2` `F16` / `3.69e-2` `BF16` worst-case across all 5 full-chain MMoE training gradients).
+
+### 5.5 Multi-GPU 70B Live Serving, RL, Speculative Decoding, Sparse MoE (EP=4/EP=8) & Multimodal Scorecards
+
+- **2x NVIDIA H100 80GB HBM3 NV18 (`sm_90a`, Hopper 3-WG Persistent FA3, 70B TP2 & 8B FSDP2 vs PyTorch `2.11.0+cu128` + Triton `3.6.0` + NCCL `2.28.9`; [`results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json)):**
+  - Persistent Hopper FA3 (`D=128`, `H=32 / H_kv=8`, shared random weights): peaks at **665.4 TFLOPS** `BF16` (**1.06x** full / **1.07x** causal at `S=16384`; **1.03x / 1.01x** at `S=8192`) and **750.5 TFLOPS** `FP8` (**1.19x** full / **1.26x** causal at `S=16384`; **1.20x-1.21x** at `S=8192`). PyTorch SDPA leads `S=2048` (`0.96x-0.97x` BF16, `0.90x-0.95x` FP8).
+  - Dense GEMM, Grouped GEMM & fused ops (`sm_90a`): Persistent Grouped GEMM hits `600.2-823.2 TF` BF16 (`0.90x-0.97x`) and `1,169.2-1,381.0 TF` FP8 (`0.95x-1.01x`, leading `G1` FP8); cuBLASLt dense GEMM ranges `0.95x-1.00x` `BF16` and `0.98x-1.07x` `FP8` (peaking **1,330.5 TF**, **1.07x** at `8192^3`, PyTorch leads `8192^3` BF16 `0.95x`); decode GEMV hits **3.03 TB/s** (**1.04x**) and SwiGLU ties (`1.00x`), while PyTorch leads `residual_rmsnorm` (`0.94x`).
+  - 70B TP2 NV18 decode (`BF16 cos 0.99994`, **0** PyTorch wins across all 6 configs): `BF16` **26.11 ms** `B=1` (`38.30 tok/s`, **1.25x**), **28.70 ms** `B=8` (`278.8 tok/s`, **1.15x**), and **29.43 ms** `B=32` (`1,087.3 tok/s`, **1.18x**); `FP8` **16.24 ms** `B=1` (`61.57 tok/s`, **1.29x**), **17.35 ms** `B=8` (`461.0 tok/s`, **1.23x**), and **19.03 ms** `B=32` (`1,681.8 tok/s`, **1.21x**); `W4A16` **12.92 ms** `B=1` (`77.43 tok/s`) / **16.84 ms** `B=8` (`475.1 tok/s`).
+  - 70B TP2 NV18 prefill (`cos 0.99936-0.99995`, **0** PyTorch wins): `BF16` **69.47 ms** `S=512` (**1.04x**) and **255.49 ms** `S=2048` (**1.02x**, `565.9 TF/gpu`); `FP8` **43.83 ms** `S=512` (**1.07x**, `824.7 TF/gpu`) and **156.31 ms** `S=2048` (**1.03x**, **925.0 TF/gpu**).
+  - 8B `32L` FSDP2 NV18 training (`fwd cos 0.99996`, `grad cos 0.99998`, **0** PyTorch wins across all 4 cells): `BF16` **226.1 ms** `S=2048` (**1.21x**, `379.4 TF/gpu`) and **406.2 ms** `S=4096` (**1.04x**, `422.3 TF/gpu`); `FP8` **216.7 ms** `S=2048` (**1.22x**, `395.9 TF/gpu`) and **384.4 ms** `S=4096` (**1.04x**, **446.2 TF/gpu**).
+- **4x NVIDIA B300 277 GiB HBM3e NVLink-5 + Grace aarch64 (`sm_103`, matched random inputs, PyTorch `2.9.0.dev20250828+cu130` (Inductor + CUDA Graphs) + NCCL `2.27.7`; [`results_msl_4xgb300_blackwell_oss.json`](../bench/ml/results_msl_4xgb300_blackwell_oss.json)):**
+  - Overall: **1.01x** geomean over **38** scored cells (**20** Alien wins, **18** PyTorch leads; the FP8 attention cell is excluded because the PyTorch side runs BF16 SDPA on FP8-rounded inputs), `0` leaked Alien handles, `3` timed trials per cell.
+  - Method: bit-identical `FILL_RAND` weights and activations (PyTorch regenerates the same bytes), native aarch64-linux Alien-ML binary vs PyTorch `2.9.0.dev20250828+cu130` (Inductor + CUDA Graphs) + NCCL `2.27.7`, one-shot all-reduce transport `p2p`, shared-weight 2-layer CP4 parity (step-0 loss `7.0258` vs `7.0257`, loss within `1%`, grad-norm within `5%`, `loaded_master_params=true`).
+  - Roofline GEMM (`4096^3` to `8192x28672x8192`): `BF16` **0.99x-1.01x** (peak **1,943 TF**), `FP8` **1.00x-1.16x** (peak **3,857 TF**), `NVFP4` **0.79x-0.99x** (peak **7,616 TF**), `MXFP4` (UE8M0 scales re-encoded to NVFP4) **1.00x-1.02x**; PyTorch `_scaled_mm` leads the small `NVFP4` `4096^3` cell (`0.79x`).
+  - M=1 NVFP4 GEMV (`28672x8192`, tcgen05 with `M` padded to 16): **0.0328 ms** (**1.25x** vs PyTorch `_scaled_mm` padded to `M=16`, `4.03 TB/s`).
+  - FlashAttention-2 (`D=128`, `32/8` GQA, causal): Alien reaches **303 TF** `BF16` but PyTorch SDPA leads every attention cell (`BF16` **0.71x**, `FP8` **0.61x** vs BF16 SDPA at **403 TF**).
+  - 70B single GPU (full `80L`, `BF16` weights fit in `132 GiB`): decode `B=1/8/32` **26.27 ms** / **23.28 ms** / **26.00 ms** (**1.18x** / **1.40x** / **1.53x**), prefill `S=512` **50.87 ms** (**1.26x**).
+  - 70B single-GPU NVFP4 (`40 GiB` peak): decode `B=1` **14.05 ms** (**1.40x**) and prefill `S=512` **22.38 ms** (**2.50x**).
+  - 405B single GPU (full `126L` NVFP4, `226 GiB` peak on one `277 GiB` GPU, PyTorch also fits): decode `B=1` **47.43 ms** (**1.16x**), prefill `S=512` **91.32 ms** (**2.04x**); PyTorch leads decode `B=8` (`59.43 ms` vs `87.37 ms`, `0.68x`).
+  - TP4 over NVLink-5: 70B `BF16` decode `B=1/8` **11.93 ms** / **11.88 ms** (**1.52x** / **1.62x**), `B=32` **12.42 ms** (**1.66x**), prefill `S=512` **1.44x**, 405B `BF16` decode `B=1/8` **1.24x** / **1.01x**.
+  - All-reduce (`16 KiB` to `512 KiB`, one-shot `p2p`): `1.00x` at `16-64 KiB` (**0.0222 ms** at `16 KiB`), PyTorch/NCCL leads at `256-512 KiB` (`0.68x-0.71x`).
+  - Training (8B Llama, fp32 master weights with BF16 compute, global-norm clip, decoupled AdamW): DP4 `S=2048` **203.4 ms** vs `276.9 ms` (**1.36x**, peak `111` vs `175 GiB`); ring-CP4 (`16L` at `S=32K/64K`, `8L` at `S=128K`) PyTorch leads at `0.48x` / `0.31x` / `0.24x`, so Alien-ML ring context-parallel training is slower than the PyTorch zigzag-ring FA2 baseline today.
+  - PyTorch DP4 step breakdown (one extra untimed step, GPU ms): forward **31.8 ms**, backward with overlapped DDP all-reduce **123.2 ms**, global-norm clip **19.4 ms**, AdamW **109.7 ms**. The PyTorch optimizer is the faster of fused and foreach AdamW, timed once per run on `0.252B` fp32 parameters (`foreach` chosen: fused **11.8 ms** vs foreach **3.9 ms** per step). Timed loops contain no per-step host sync and no extra loss collective.
+  - Verification on the same host and binaries: live `sm_103` parity and safety suite passes, `compute-sanitizer 13.0` `memcheck`/`initcheck`/`synccheck`/`racecheck` report `0` errors, and the committed JSON is validated against the SHA-256 of all 4 benchmark sources by `tests/ml/m15_msl_4xgb300_blackwell_oss_parity_test.aln`.
+- **4xA100-SXM4-80GB (PCIe-only) Live Concurrent OpenAI HTTP/SSE Serving (`Llama-3.3-70B-Instruct` AutoAWQ W4A16 g128 vs vLLM `0.34.0` & SGLang `1.0.0`; [`results_msl_4gpu_live_serving_oss.json`](../bench/ml/results_msl_4gpu_live_serving_oss.json)):**
+  - Cold start & memory: **19.33 s** cold start (**4.69x** faster than vLLM `90.63 s`, **6.49x** faster than SGLang `125.53 s`) at **49.45 GiB/GPU** peak VRAM (`-30.7%` vs vLLM `71.38 GiB`, `-29.7%` vs SGLang `70.34 GiB`, `0` handle leaks).
+  - `C=1` interactive (`~512`-tok prompt, `128` out): **50.60 tok/s** (**1.10x** vLLM `46.09`, **1.05x** SGLang `48.40`), TTFT p50 **591.8 ms** (**1.03x** both), TPOT p50 **15.26 ms** (**1.12x** vLLM, **1.05x** SGLang), ITL p99 **15.51 ms** (**1.15x** vLLM, **1.07x** SGLang).
+  - `C=8` prefix cache (`~512`-tok shared system + `~64`-tok unique): **259.42 tok/s** (**1.18x** vLLM `220.31`, **1.08x** SGLang `240.39`), TTFT p50 **512.1 ms** (**1.51x** vLLM `771.2`, **1.15x** SGLang `589.7`), E2EL p50 **3,924.0 ms** (**1.18x** vLLM, **1.08x** SGLang), ITL p99 **27.25 ms** (**1.15x** vLLM `31.37`, **1.09x** SGLang `29.64 ms`), and worst-request max ITL p50 **27.37 ms** (**1.16x** vLLM `31.67`, **1.26x** SGLang `34.58 ms`).
+  - `C=32` saturated (`128..512`-tok unique prompts): **232.07 tok/s** (**1.03x** vLLM `224.81`, **1.02x** SGLang `227.99`), TTFT p50 **6,675.6 ms** (`0.99x` vLLM `6,609.9`, **1.22x** SGLang `8,138.4`), E2EL p50 **16,225.4 ms** (**1.12x** vLLM, **1.11x** SGLang), and worst-request max ITL p50 **127.53 ms** (**16.70x** lower stall than vLLM `2,130.1 ms`, **22.09x** lower than SGLang `2,816.6 ms`; overall ITL p99 `127.27 ms` vs vLLM `2,128.52` / SGLang `75.33 ms`).
+- **4xA100-SXM4-80GB (PCIe-only) Live Concurrent OpenAI HTTP/SSE Serving (`Qwen3-235B-A22B-GPTQ-Int4`, 94L 128E top-8 MoE vs vLLM `0.34.0` & SGLang `1.0.0` default flags; [`results_msl_4gpu_235b_live_serving_oss.json`](../bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):**
+  - Cold start & memory: **43.93 s** cold start (**4.36x** faster than vLLM `191.65 s`, **3.71x** faster than SGLang `163.10 s`) at **38.39 GiB/GPU** peak VRAM (`-46.1%` vs vLLM `71.26 GiB`, `-45.9%` vs SGLang `71.02 GiB`, `0` handle leaks).
+  - `C=1` interactive (`~512`-tok prompt, `128` out): **64.40 tok/s** (**1.24x** vLLM `51.85`, **1.14x** SGLang `56.66`), TPOT p50 **12.50 ms** (**1.32x** vLLM, **1.18x** SGLang), E2EL p50 **1,987.1 ms** (**1.24x** vLLM, **1.14x** SGLang; TTFT p50 `398.6 ms` vs `378.9` / `385.2 ms`).
+  - `C=8` prefix cache: **288.00 tok/s** (**1.15x** vLLM `251.39`, **1.07x** SGLang `269.18`), TTFT p50 **386.9 ms** (**1.36x** vLLM `526.0`, **1.09x** SGLang `420.1`), ITL p99 **25.85 ms** (**1.13x** vLLM `29.33`, **1.09x** SGLang `28.08`), and worst-request max ITL p50 **25.90 ms** (**1.13x** vLLM, **1.26x** SGLang; max `26.08 ms` vs `395.0` / `77.7 ms`).
+  - `C=32` saturated: **314.16 tok/s** (#1 vs vLLM `312.79` and SGLang `309.64`), TTFT p50 **3,693.4 ms** (**1.05x** vLLM `3,888.0`, **1.29x** SGLang `4,771.6`), E2EL p50 **12,727.5 ms** (**1.02x** vLLM, **1.04x** SGLang), and worst-request max ITL p50 **308.87 ms** (**3.94x** lower stall than vLLM `1,217.4 ms`, **5.42x** lower than SGLang `1,674.2 ms`; TPOT p50 `69.04 ms` vs vLLM `71.85` / SGLang `66.45 ms`, ITL p99 `308.58 ms` vs vLLM `1,215.74` / SGLang `76.07 ms`).
+- **8xA100-40GB TP8 `BF16` Llama-3 70B, FSDP8 Pre-Training & 16K-128K Ring Attention FA2 (`16/16` wins vs PyTorch `2.8.0+cu128` + NCCL `2.32.7`):**
+  - 8xA100 TP8 Llama-3 70B ([`results_8gpu_70b_oss.json`](../bench/ml/results_8gpu_70b_oss.json)): **1.49x** average speedup (**0** PyTorch wins): decode `S=512` `B=1` **19.57 ms** (`51.1 tok/s`, **1.61x**), `B=8` **30.02 ms** (`266.5 tok/s`, **1.45x**), `B=32` **63.99 ms** (`500.1 tok/s`, **1.41x**); prefill `S=128` **123.57 ms** (**1.41x**) and `S=512` **385.56 ms** (**1.55x**).
+  - 8xA100 `BF16` FSDP8 ZeRO-2 pre-training ([`results_8gpu_train_oss.json`](../bench/ml/results_8gpu_train_oss.json)): **1.46x** average speedup (**0** PyTorch FSDP2+`compile` wins): Llama-3 1B `S=512/1024` **571.1 / 572.0 ms** (**1.41x / 1.42x**), 3B **1,567.6 / 1,568.1 ms** (**1.50x / 1.45x**), and 8B-16L **1,883.6 / 1,903.4 ms** (**1.50x / 1.48x**).
+  - 8xA100 Zig-Zag Ring FA2 context-parallel training ([`results_msl_8gpu_cp_ring_oss.json`](../bench/ml/results_msl_8gpu_cp_ring_oss.json)): **2.36x** average speedup (**0** PyTorch wins): `CP=8` `16K` **990.9 ms** (**2.67x**), `32K` **1,585.3 ms** (**2.57x**), `64K` **2,784.8 ms** (**2.40x**), `128K` **6,280.7 ms** (**2.00x**), and `CP=4xDP=2` `32K` **2,173.8 ms** (**2.17x**; peak VRAM `14.5-20.2 GiB` vs PyTorch `13.6-15.3 GiB`, `0` handle leaks).
+- **4xA100-SXM4-80GB TP4 `BF16` Llama-3 70B Inference (vs PyTorch `2.8.0+cu128`; [`results_4gpu_70b_oss.json`](../bench/ml/results_4gpu_70b_oss.json)):**
+  - **1.29x** average speedup across all 5 decode/prefill configs (**0** PyTorch wins): decode `S=512` `B=1` **27.39 ms** (`36.51 tok/s`, **1.37x**), `B=8` **35.31 ms** (`226.55 tok/s`, **1.48x**), `B=32` **67.96 ms** (`470.86 tok/s`, **1.14x**); prefill `S=128` **129.51 ms** (**1.32x**) and `S=512` **506.27 ms** (**1.13x**).
+- **Single-GPU A100-80GB Native FP4 Frontier Models (`Gemma-4-31B` NVFP4 & `GPT-OSS-120B` MXFP4 vs PyTorch `2.6.0+cu124` `CUDAGraph`):**
+  - `Gemma-4-31B-IT` NVFP4 ([`results_msl_gemma4_31b_nvfp4_oss.json`](../bench/ml/results_msl_gemma4_31b_nvfp4_oss.json)): **1.68x** geomean speedup (**0** PyTorch wins) at **1.95x** less VRAM (`29.32` vs `57.25 GiB`): `B=1` **27.10 ms** (`36.9 tok/s`, **2.00x**), `B=8` **41.46 ms** (`192.9 tok/s`, **1.96x**), `B=32` **48.46 ms** (`660.3 tok/s`, **1.82x**), and `S=512` prefill **187.45 ms** (`2,731.4 tok/s`, **1.12x**).
+  - `GPT-OSS-120B` MXFP4 `128E top-4` (vs PyTorch + Triton `3.2.0`; [`results_msl_gpt_oss_120b_mxfp4_oss.json`](../bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json)): **1.90x** geomean speedup (**0** PyTorch+Triton wins) in `61.67 GiB` VRAM (`18.9 s` load vs `26.4 s`): `B=1` **7.35 ms** (`136.1 tok/s`, **1.72x**), `B=8` **17.50 ms** (`457.2 tok/s`, **2.23x**), `B=32` **38.59 ms** (`829.2 tok/s`, **1.92x**), and `S=512` prefill **130.89 ms** (`3,911.8 tok/s`, **1.77x**).
+- **8xA100-40GB EP=8 & 4xA100-40GB EP=4 Sparse MoE training (`Qwen3-30B-A3B`, 128E Top-8 vs PyTorch `2.8.0+cu128` + NCCL `2.27.3`):**
+  - 8xA100 EP=8 ([`results_msl_8gpu_ep8_moe_train_oss.json`](../bench/ml/results_msl_8gpu_ep8_moe_train_oss.json)): **1.65x-1.67x** faster across all 6 configs (`291.4 ms` vs `482.2 ms` on 8L `B=2 S=512`, up to `3,093.7 ms` vs `5,166.7 ms` on 48L `B=4 S=512`, **0** PyTorch wins).
+  - 4xA100 EP=4 ([`results_msl_4gpu_ep_moe_train_oss.json`](../bench/ml/results_msl_4gpu_ep_moe_train_oss.json)): **1.46x-1.68x** faster across all 6 configs (`269.4 ms` vs `452.0 ms` on 8L `B=2 S=512`, `1,645.7 ms` vs `2,682.9 ms` on 48L `B=2 S=512`, **0** PyTorch wins).
+- **4xA100-80GB TP4 Llama-3.3-70B Online RL (Zero-Copy DPO/GRPO & Long-CoT Reasoning RL):**
+  - DPO & GRPO ([`results_msl_4gpu_70b_grpo_oss.json`](../bench/ml/results_msl_4gpu_70b_grpo_oss.json)): precision-matched BF16+LoRA vs PyTorch BF16+LoRA (no activation checkpointing, full TP4 LoRA AllReduce & full-vocab argmax) wins all 5 configs (**0** PyTorch wins) with **1.29x** avg GRPO speedup (`1.26x-1.31x`), **1.21x** 5-cell avg (`1.08x-1.09x` DPO), and **1.45x** lower peak VRAM (`52.70` vs `76.65 GiB/GPU`; model VRAM `35.59` vs `34.61 GiB`, `0.97x`); companion AWQ W4A16 QLoRA mode delivers **1.39x** avg GRPO (`1.32x-1.46x`) at **2.81x** less model VRAM (`12.30 GiB/GPU`).
+  - Long-CoT Reasoning RL ([`results_msl_4gpu_70b_reasoning_rl_oss.json`](../bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json)): **1.52x** avg speedup (**1.63x** peak, **1.78x** rollout) across all 4 configs at **2.79x** less VRAM (**0** PyTorch wins).
+- **4xA100-80GB TP4 Llama-3.3-70B Lossless Speculative Decoding ([`results_msl_4gpu_70b_spec_oss.json`](../bench/ml/results_msl_4gpu_70b_spec_oss.json)):**
+  - **1.54x** geomean speedup over PyTorch across all 4 configs (**0** PyTorch wins).
+  - Peak lossless throughput **113.9 tok/s** (**1.59x** over `71.6 tok/s` autoregressive decode).
+- **Single-GPU A100-80GB Real Pretrained `Llama-3.1-8B` W4A16 & 500-Step Real-Corpus `BF16` Training ([`results_msl_real_weights_convergence_oss.json`](../bench/ml/results_msl_real_weights_convergence_oss.json)):**
+  - `Llama-3.1-8B` W4A16 g128 (`5.47 s` load+quant vs `6.04 s` PyTorch, `PPL 4.68` vs `4.67` PT W4 / `4.71` BF16 gold, `0.9985` logit cosine): `B=1` **4.66 ms** (**1.51x**), `B=8` **6.06 ms** (**2.13x**), and `B=32` **8.98 ms** (**3.55x**).
+  - Paired 500-step `BF16`+FP32-master training (`llama-6L-105M`, `0` NaNs, final loss `7.0415` vs `7.0430` [`0.0015` diff]): **13.71 ms/step** vs `17.40 ms/step` (**1.27x** steady-state, **3.17x** cold-to-500-steps `6.90 s` vs `21.88 s`).
+- **Single-GPU A100-80GB Multimodal Inference (`BF16` vs PyTorch `2.6.0+cu124` `torch.compile`; [`results_a100_multimodal_oss.json`](../bench/ml/results_a100_multimodal_oss.json)):**
+  - Whisper Large v3 (`1.55B`): **22.65x** (`B=1`, `196.2` vs `4,443.4 ms`), **14.77x** (`B=4`), **11.52x** (`B=8`).
+  - Qwen3-VL-8B ViT: **1.77x** (`224x224`), **1.65x** (`448x448`), **1.32x** (`768x512`), **1.13x** (`1024x1024`).
+  - Flux.1-Schnell (`12B`, dual-stream fusion): **1.20x** (`512` end-to-end, `378.0` vs `451.7 ms`) and **1.07x** (`1024` end-to-end, `1,419.1` vs `1,524.9 ms`).
+  - **0** PyTorch wins across all 9 multimodal configs (`active_handles == 0`).
+- **Single-GPU A100-40GB Tabular `PLE` & `Flash-NODE` Oblivious Trees (CUDA Graph vs PyTorch `2.8.0+cu128` Eager; [`results_a100_tabular.json`](../bench/ml/results_a100_tabular.json), charts rebuilt via [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln)):**
+  - Fused `PLE` (`B=4096, D_in=128, K=8`, fwd+bwd): `FP32` **153.7 us** (`60.4` fwd / `93.3` bwd vs `516.6 us`, **3.36x**), `BF16` **115.6 us** (`36.4` fwd / `79.2` bwd vs `859.2 us`, **7.44x**), and `BF16` + zero/one atom indicators (`D_out=1280`) **125.3 us** (`44.1` fwd / `81.3` bwd vs `875.5 us`, **6.99x**).
+  - `Flash-NODE` (`B=2048, D_in=259, M=160, d=6, C=3`, full step in 1 CUDA Graph): `FP32`+AdamW **1,150.9 us** (`55.6 ms` compile vs `4,342.4 us`, **3.77x**), `TF32`+AdamW **764.8 us** (`48.1 ms` compile vs `4,371.7 us`, **5.72x**), and `BF16` **622.9 us** (`33.4 ms` compile vs `3,964.0 us`, **6.36x**).
+  - `NODE` (`B=4096, D_in=256, M=128, d=6, C=8`, `BF16`): **899.0 us** (`60.0 ms` compile vs `4,597.6 us`, **5.11x**; **0** PyTorch wins across all 7 tabular cells).
+- **Single-GPU A100-40GB Fused GPU Oblivious GBDT (14 pure `--caps none` PTX kernels, 1 CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_oblivious.json`](../bench/ml/results_a100_gbdt_oblivious.json)):**
+  - Depth-6 tree training (`F=128`, 0 host syncs): `N=100k B=32` **2.79 ms** (**3.05x** CG, **3.87x** eager), `N=500k B=32` **7.85 ms** (**11.02x** CG, **11.09x** eager), `N=1M B=32` **13.29 ms** (**19.29x** CG, **19.30x** eager), `N=1M B=64` **13.42 ms** (**22.38x** CG, **21.05x** eager), and `N=5M B=32` **61.39 ms** (**34.44x** CG, **34.45x** eager).
+  - Branchless 100-tree depth-6 inference (`F=128`): `N=100k` **155.6 us** (**57.60x** CG `8.96 ms`, **417.04x** eager) and `N=1M` **1.15 ms** (`1,153.9 us`, **20.13x** CG `23.22 ms`, **55.72x** eager; **0** PyTorch wins across all 7 cells).
+- **Single-GPU A100-40GB Leaf-Wise GPU GBDT (`s64` histogram subtraction, 1 CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_hist_leafwise.json`](../bench/ml/results_a100_gbdt_hist_leafwise.json)):**
+  - 31-leaf (`max_depth=8`) tree training (`F=128`): `N=100k B=32` **2.70 ms** (**19.29x** CG, **21.65x** eager), `N=500k B=32` **7.50 ms** (**79.35x** CG, **79.04x** eager), `N=1M B=32` **11.93 ms** (**135.35x** CG, **135.77x** eager), `N=1M B=64` **11.56 ms** (**136.61x** CG, **136.12x** eager), and `N=5M B=32` **48.18 ms/tree** (**218.22x** CG, **218.26x** eager).
+  - 100-tree 31-leaf inference (`F=128`): `N=100k` **271.0 us** (**73.60x** CG `19.95 ms`, **416.52x** eager) and `N=1M` **1,982.9 us** (**29.96x** CG `59.41 ms`, **54.46x** eager; **0** PyTorch wins across all 7 cells).
+- **Single-GPU A100-40GB Multi-Task Vector-Leaf GPU GBDT (missing-value routing, 1 CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_multitask.json`](../bench/ml/results_a100_gbdt_multitask.json)):**
+  - Depth-6 multi-task training (`F=64`): `100k T=4` **11.81 ms** (**20.36x** CG, **20.78x** eager), `500k T=4` **48.67 ms** (**26.77x** CG), `500k T=8` **93.65 ms** (**24.58x** CG), `1M T=4` **100.27 ms** (**39.47x** CG, **40.27x** eager), and `1M T=8` **195.57 ms** (**36.03x** CG, **36.76x** eager).
+  - 100-tree 8-task single-traversal inference (`F=64`): `100k` **262.8 us** (**26.81x** CG `7.05 ms`, **160.89x** eager; `3.04B` task-preds/s) and `1M` **2,697.0 us** (**11.60x** CG `31.27 ms`, **15.74x** eager; **0** PyTorch wins across all 7 cells).
+- **Single-GPU A100-40GB Low-Rank `DCN-V2` Cross & TensorCore `Bilinear-FM` (CUDA Graph vs PyTorch `2.8.0+cu128` Eager & Manual CUDAGraph; [`results_a100_recsys_cross.json`](../bench/ml/results_a100_recsys_cross.json)):**
+  - Low-rank `DCN-V2` (`B=4096, L=2`, `BF16`): `D=1024, R=128` fwd **119.1 us** (**1.35x** vs CG `160.9 us`, **1.49x** vs eager), train **494.7 us** (`0.94x` CG `465.6 us`, **1.98x** vs eager), SiLU train **608.9 us** (`0.97x` CG `589.6 us`, **1.88x** vs eager), and `D=2048, R=256` train **953.2 us** (`1.00x` tie vs CG `954.3 us`, **1.05x** vs eager).
+  - TensorCore `Bilinear-FM` (`B=4096, D=1024, R=128`): `BF16` fwd **39.5 us** (`1.02x` tie vs CG `40.1 us`, **2.75x** vs eager), `BF16` train **124.2 us** (**1.40x** vs CG `173.3 us`, **5.01x** vs eager), and `FP32` train **282.9 us** (**1.26x** vs CG `357.6 us`, **2.58x** vs eager; **0** PyTorch wins on `BFM`).
+- **Single-GPU A100-40GB Multi-Task Fused `BCE` & `Focal` Loss+Grad (CUDA Graph vs PyTorch `2.8.0+cu128` Eager & Manual CUDAGraph; [`results_a100_recsys_loss.json`](../bench/ml/results_a100_recsys_loss.json)):**
+  - Multi-task `BCE` loss+grad: `F32 B=4096 T=7` **30.6 us** (**2.22x** vs CG `68.0 us`, **17.21x** vs eager), `BF16 B=4096 T=8` **29.3 us** (**2.94x** vs CG `86.2 us`, **19.69x** vs eager), and `F32 B=10240 T=3` **35.8 us** (**2.00x** vs CG `71.5 us`, **14.61x** vs eager).
+  - Multi-task sigmoid `Focal` loss+grad: `F32 B=4096 T=7` **28.7 us** (**3.25x** vs CG `93.2 us`, **26.19x** vs eager), `BF16 B=4096 T=8` **33.4 us** (**3.35x** vs CG `112.2 us`, **28.41x** vs eager), and `F32 B=10240 T=3` **32.1 us** (**3.01x** vs CG `96.5 us`, **31.44x** vs eager; **0** PyTorch wins across all 6 cells).
+- **Single-GPU A100-40GB Variable-Length Listwise Self-Attention & PMA Cross-Attention (`ALIEN_ML_PLAN_CG_PATCH=1` vs PyTorch `2.8.0+cu128`; [`results_a100_listwise_attn.json`](../bench/ml/results_a100_listwise_attn.json)):**
+  - Short-list self-attention (`B=2048, H=4, D=64`): `15x15 BF16` fwd **97.2 us** (**1.86x** CG, **1.96x** eager) / train **379.7 us** (**1.54x** CG, **1.58x** eager); `20x20 BF16` fwd **112.3 us** (**1.87x** CG, **1.97x** eager) / train **449.8 us** (**1.35x** CG, **1.58x** eager); `20x20 F32` train **867.3 us** (**1.69x** CG, **1.71x** eager).
+  - PMA cross-attention: `16x128 D=64 BF16` fwd **229.4 us** (**1.45x** CG, **1.48x** eager); `32x256 D=128 BF16` fwd **422.2 us** (**1.22x** CG, **1.24x** eager) / train **2,479.2 us** (**1.39x** CG, **1.40x** eager; **0** PyTorch wins across all 8 cells).
+- **Single-GPU A100-40GB End-to-End 4-Kernel Fused RecSys Ranking Pipeline (`PLE` + 2L `DCN-V2` + `Listwise Attn TC` + 8-Task Masked `BCE` in 1 CUDA Graph; [`results_a100_recsys_e2e.json`](../bench/ml/results_a100_recsys_e2e.json)):**
+  - Online serving (`L=20, T=8, BF16`): `B=16` **86.2 us** (`p50 87.0` / `p99 105.3 us`, **1.33x** CG, **6.76x** eager), `B=64` **105.7 us** (`605k req/s`, **1.28x** CG, **5.54x** eager), and `B=256` **171.1 us** (**1.50M req/s** / **29.9M cands/s**, **1.49x** CG, **3.55x** eager).
+  - Full training step (`L=20, T=8, BF16`): `B=256` **534.6 us** (`9.58M cands/s`, **1.20x** CG, **4.49x** eager) and `B=512` **856.1 us** (`11.96M cands/s`, `1.00x` tie vs CG `859.4 us`, **2.99x** eager).
+- **Single-GPU A100-40GB Fused Multi-Table Jagged `EmbeddingBag` & Sparse Adagrad (CUDA Graph vs PyTorch `2.8.0+cu128` `nn.ModuleList(EmbeddingBag)`; [`results_a100_recsys_sparse_emb.json`](../bench/ml/results_a100_recsys_sparse_emb.json)):**
+  - Forward: `T=26 B=512 D=64 BF16` **20.9 us** (**6.12x** CG, **36.77x** eager), `T=26 B=4096 D=64 BF16` **59.0 us** (**7.74x** CG, **12.39x** eager), `T=64 B=1024 D=64 BF16` **31.9 us** (**15.71x** CG, **58.01x** eager), and `T=26 B=2048 D=128 F32` **143.8 us** (**3.59x** CG, **5.42x** eager).
+  - Training (fwd + bwd + row-sparse Adagrad): `T=26 B=4096 D=64 BF16` **1,168.7 us** (**3.46x** CG, **6.49x** eager), `T=64 B=1024 D=64 BF16` **655.7 us** (**15.10x** CG, **26.51x** eager), and `T=26 B=2048 D=128 F32` **733.6 us** (**5.54x** CG, **10.52x** eager; **0** PyTorch wins across all 7 cells).
+- **Single-GPU A100-40GB Fused Multi-Task `MMoE` Softmax Gate & Combine (CUDA Graph vs PyTorch `2.8.0+cu128` `softmax + bmm`; [`results_a100_recsys_mmoe.json`](../bench/ml/results_a100_recsys_mmoe.json)):**
+  - Forward (`H=512`): `B=4096 T=4 E=6 BF16` **63.2 us** (**3.51x** CG, **3.59x** eager), `B=4096 T=7 E=6 BF16` **73.7 us** (**2.65x** CG, **3.15x** eager), `B=2048 T=15 E=8 BF16` **68.5 us** (**1.26x** CG, **1.32x** eager), and `B=2048 T=7 E=6 F32` **65.2 us** (**2.41x** CG, **2.44x** eager).
+  - Training (`H=512`): `B=4096 T=4 E=6 BF16` **173.5 us** (**2.84x** CG, **2.93x** eager), `B=4096 T=7 E=6 BF16` **203.5 us** (**2.08x** CG, **2.27x** eager), `B=2048 T=15 E=8 BF16` **212.0 us** (**1.18x** CG, **2.04x** eager), and `B=2048 T=7 E=6 F32` **189.9 us** (**2.60x** CG, **2.69x** eager; **0** PyTorch wins across all 8 cells).
+- **Single-GPU A100-40GB Full-Stack 6-Kernel Fused RecSys Pipeline (`T=26 EmbeddingBag` + `PLE` + 2L `DCN-V2` + `Listwise Attn` + `8x6 MMoE` + 8-Task `BCE` in 1 CUDA Graph; [`results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json)):**
+  - Online serving (`L=20, T=26, BF16`): `B=16` **145.4 us** (`110k req/s`, **1.98x** CG, **11.57x** eager), `B=64` **211.5 us** (`303k req/s`, **1.73x** CG, **8.17x** eager), and `B=256` **423.0 us** (**605k req/s**, **1.97x** CG, **3.99x** eager).
+  - Full training step (`L=20, T=26, BF16`): `B=128` **1,200.5 us** (`2.13M cands/s`, **4.23x** CG, **8.77x** eager) and `B=256` **1,969.7 us** (**2.60M cands/s**, **2.72x** CG, **6.07x** eager; **0** PyTorch wins across all 5 cells).
+- **Single-GPU A100-40GB Fused FP8 `E4M3FN` Quantization, Transpose & Dequant (CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_fp8_quant_fused.json`](../bench/ml/results_a100_fp8_quant_fused.json)):**
+  - Dual quant+transpose (`BF16 -> E4M3FN`): `4096x4096` **125.5 us** (`535 GB/s`, **5.01x** CG, **5.71x** eager), `8192x4096` **205.5 us** (`653 GB/s`, **5.92x** CG, **5.98x** eager), `4096x11008` **267.7 us** (`674 GB/s`, **6.12x** CG, **6.20x** eager), and transpose-only `4096x4096` **116.0 us** (**5.41x** CG, **5.54x** eager).
+  - Rowwise, tensor & dequant: rowwise `4096x4096` **70.0 us** (`719 GB/s`, **6.57x** CG, **6.79x** eager) / `16384x1024` **107.4 us** (**4.31x** CG, **4.46x** eager), tensor `4096x4096` **101.9 us** (**4.57x** CG, **4.69x** eager), and dequant `4096x4096` **53.6 us** (**939 GB/s**, **5.16x** CG, **5.24x** eager; **0** PyTorch wins across all 8 cells).
+- **Single-GPU A100-40GB Fused Residual+Bias+LayerNorm/RMSNorm+SiLU (CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_recsys_fused_ln.json`](../bench/ml/results_a100_recsys_fused_ln.json)):**
+  - Narrow `LN+SiLU` (`BF16`): `65536x128` fwd **75.4 us** (**3.13x** CG, **3.19x** eager) / train **240.2 us** (**3.61x** CG, **4.06x** eager), `32768x256` train **238.3 us** (**2.36x** CG, **2.40x** eager), and `16384x512` train **238.4 us** (**1.78x** CG, **1.97x** eager).
+  - Wide `LN/RMSNorm+SiLU` train (`BF16`): `8192x1024` **250.2 us** (**1.42x** CG, **1.63x** eager), `4096x2048` **261.2 us** (**1.24x** CG, **1.66x** eager), and `RMSNorm+SiLU` `16384x512` **226.2 us** (**5.06x** CG, **5.24x** eager; **0** PyTorch wins across all 7 cells).
+- **Single-GPU A100-40GB TensorCore Fused HSTU Sequential Attention (CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_recsys_hstu.json`](../bench/ml/results_a100_recsys_hstu.json)):**
+  - Forward (`BF16`, causal `H=4, D=64`): `L=128 B=64` **35.7 us** (**4.22x** CG, **5.59x** eager), `L=256 B=64` **76.0 us** (**9.27x** CG, **9.48x** eager), `L=512 B=32` jagged+RAB **118.1 us** (**12.81x** CG, **13.24x** eager), and `L=1024 B=16` **206.3 us** (**12.25x** CG, **12.32x** eager).
+  - Full training (`O, dQ, dK, dV`, `BF16`): `L=128 B=64` **139.9 us** (**2.24x** CG, **5.70x** eager), `L=256 B=32` jagged+RAB **183.2 us** (**4.45x** CG, **4.63x** eager), `L=512 D=64 B=32` **562.3 us** (**5.06x** CG, **5.11x** eager), and `L=512 D=128 B=16` **485.4 us** (**3.16x** CG, **3.22x** eager; **0** PyTorch wins across all 8 cells).
+- **Single-GPU A100-40GB Multi-Tensor Fused `AdamW` + Grad-Clip + BF16/FP8 Shadow (CUDA Graph vs PyTorch `2.8.0+cu128` `AdamW(fused=True)`; [`results_a100_recsys_adamw_fused.json`](../bench/ml/results_a100_recsys_adamw_fused.json)):**
+  - `BF16` shadow (`5` configs): `4M` clip **142.7 us** (**1.41x** CG, **2.25x** eager), `16M` clip **448.1 us** (**1.72x** CG), `16M` no-clip **407.5 us** (**1.39x** CG), `16M` FP32-grad **480.9 us** (**1.57x** CG), and `40M` clip **1,036.6 us** (**1.65x** CG, `1,213.9 GB/s`).
+  - Dual `BF16+FP8` shadow (`3` configs): `16M` **471.0 us** (**2.78x** CG, **2.84x** eager), `40M` **1,082.9 us** (**2.89x** CG & eager, `1,200.7 GB/s`), and `64M` **1,780.2 us** (**2.78x** CG, **2.80x** eager; **0** PyTorch wins across all 8 cells).
+- **Single-GPU A100-40GB Fused `SwiGLU`/`GeGLU` Fwd+Bwd+Bias (CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_fused_swiglu.json`](../bench/ml/results_a100_fused_swiglu.json)):**
+  - Forward (`BF16`): `4096x2048` **61.6 us** (**1.69x** CG), `4096x4096` **107.5 us** (**1.84x** CG), `8192x4096` + bias **181.9 us** (**3.39x** CG, **4.01x** eager, `1,106.6 GB/s`), and `GeGLU` `4096x4096` + bias **112.5 us** (**2.81x** CG).
+  - Full training (`BF16`): `4096x2048` **148.8 us** (**1.82x** CG), `4096x4096` **244.9 us** (**2.14x** CG, `1,096.0 GB/s`), `8192x4096` + bias **729.5 us** (**1.98x** CG), and `GeGLU` `4096x4096` + bias **425.8 us** (**1.74x** CG; **0** PyTorch wins across all 8 cells).
+- **Single-GPU A100-40GB Fused `QKV-Split` + `QK-Norm` + `RoPE` (CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_fused_qkv_rope.json`](../bench/ml/results_a100_fused_qkv_rope.json)):**
+  - Forward (`BF16`): `Llama3-8B N=4096` **221.6 us** (**4.13x** CG), `Qwen3-8B N=4096/8192` QK-Norm **252.3 / 470.8 us** (**6.05x / 6.57x** CG), `RecSys N=8192` QK-Norm **246.9 us** (**6.20x** CG), and `Gemma3 D=256` QK-Norm **176.7 us** (**10.73x** CG, **11.09x** eager).
+  - Full training (`BF16`): `Llama3-8B N=4096` **339.1 us** (**6.52x** CG), `Qwen3-8B N=4096/8192` **755.0 / 1,213.2 us** (**6.12x / 7.58x** CG), `RecSys N=8192` **592.1 us** (**7.82x** CG), and `Gemma3 D=256` **514.9 us** (**10.92x** CG, **11.24x** eager; **0** PyTorch wins across all 10 cells).
+- **Single-GPU A100-40GB 9-Module Full-Stack RecSys v2 (`HSTU` + `SwiGLU` + `AdamW` in 1 CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)):**
+  - Serving (`L=64`): `B=16` **218.0 us** (`73.4k req/s`, **1.85x** CG, **5.07x** eager), `B=64` **409.1 us** (`156.4k req/s`, **1.82x** CG, **2.68x** eager), and `B=128` **588.0 us** (`217.7k req/s`, **2.13x** CG, **2.27x** eager).
+  - Full training (`L=64` + fused AdamW): `B=32` **1,235.2 us** (`1.66M cands/s`, **1.43x** CG, **4.27x** eager) and `B=64` **2,033.4 us** (`2.01M cands/s`, **1.35x** CG, **2.80x** eager; **0** PyTorch wins across all 5 cells).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-1-light.svg"><img src="assets/bench/ml-tabular-1-light.svg" alt="A100-40GB: Fused GPU PLE (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-2-light.svg"><img src="assets/bench/ml-tabular-2-light.svg" alt="A100-40GB: Flash-NODE Trees (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-3-light.svg"><img src="assets/bench/ml-tabular-3-light.svg" alt="A100-40GB: Low-Rank DCN-V2 (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-4-light.svg"><img src="assets/bench/ml-tabular-4-light.svg" alt="A100-40GB: Bilinear-FM Cross (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-5-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-5-light.svg"><img src="assets/bench/ml-tabular-5-light.svg" alt="A100-40GB: GBDT Train (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-6-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-6-light.svg"><img src="assets/bench/ml-tabular-6-light.svg" alt="A100-40GB: GBDT Infer (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-7-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-7-light.svg"><img src="assets/bench/ml-tabular-7-light.svg" alt="A100-40GB: Leaf GBDT Train (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-8-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-8-light.svg"><img src="assets/bench/ml-tabular-8-light.svg" alt="A100-40GB: Leaf GBDT Infer (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-9-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-9-light.svg"><img src="assets/bench/ml-tabular-9-light.svg" alt="A100-40GB: MT-GBDT Train (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-tabular-10-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-tabular-10-light.svg"><img src="assets/bench/ml-tabular-10-light.svg" alt="A100-40GB: MT-GBDT Infer (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-loss-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-loss-1-light.svg"><img src="assets/bench/ml-recsys-loss-1-light.svg" alt="A100-40GB: Fused BCE Loss (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-loss-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-loss-2-light.svg"><img src="assets/bench/ml-recsys-loss-2-light.svg" alt="A100-40GB: Fused Focal Loss (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-attn-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-attn-1-light.svg"><img src="assets/bench/ml-recsys-attn-1-light.svg" alt="A100-40GB: Short-List Attn (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-attn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-attn-2-light.svg"><img src="assets/bench/ml-recsys-attn-2-light.svg" alt="A100-40GB: PMA Cross-Attn (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-e2e-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-e2e-1-light.svg"><img src="assets/bench/ml-recsys-e2e-1-light.svg" alt="A100-40GB: E2E RecSys Serve (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-e2e-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-e2e-2-light.svg"><img src="assets/bench/ml-recsys-e2e-2-light.svg" alt="A100-40GB: E2E RecSys Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-emb-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-emb-1-light.svg"><img src="assets/bench/ml-recsys-emb-1-light.svg" alt="A100-40GB: Sparse Emb Fwd (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-emb-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-emb-2-light.svg"><img src="assets/bench/ml-recsys-emb-2-light.svg" alt="A100-40GB: Sparse Emb Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-mmoe-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-mmoe-1-light.svg"><img src="assets/bench/ml-recsys-mmoe-1-light.svg" alt="A100-40GB: MMoE Gate Fwd (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-mmoe-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-mmoe-2-light.svg"><img src="assets/bench/ml-recsys-mmoe-2-light.svg" alt="A100-40GB: MMoE Gate Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-full-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-full-1-light.svg"><img src="assets/bench/ml-recsys-full-1-light.svg" alt="A100-40GB: 6-Kernel Serve (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-full-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-full-2-light.svg"><img src="assets/bench/ml-recsys-full-2-light.svg" alt="A100-40GB: 6-Kernel Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-full2-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-full2-1-light.svg"><img src="assets/bench/ml-recsys-full2-1-light.svg" alt="A100-40GB: 9-Mod Serve (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-full2-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-full2-2-light.svg"><img src="assets/bench/ml-recsys-full2-2-light.svg" alt="A100-40GB: 9-Mod Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-fp8-quant-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-fp8-quant-1-light.svg"><img src="assets/bench/ml-fp8-quant-1-light.svg" alt="A100-40GB: FP8 Dual Quant (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-fp8-quant-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-fp8-quant-2-light.svg"><img src="assets/bench/ml-fp8-quant-2-light.svg" alt="A100-40GB: FP8 Quant/Deq (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-ln-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-ln-1-light.svg"><img src="assets/bench/ml-recsys-ln-1-light.svg" alt="A100-40GB: Fused LN Narrow (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-ln-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-ln-2-light.svg"><img src="assets/bench/ml-recsys-ln-2-light.svg" alt="A100-40GB: Fused LN/RMS (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-hstu-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-hstu-1-light.svg"><img src="assets/bench/ml-recsys-hstu-1-light.svg" alt="A100-40GB: HSTU Attn Fwd (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-recsys-hstu-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-recsys-hstu-2-light.svg"><img src="assets/bench/ml-recsys-hstu-2-light.svg" alt="A100-40GB: HSTU Attn Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-adamw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-adamw-1-light.svg"><img src="assets/bench/ml-adamw-1-light.svg" alt="A100-40GB: AdamW BF16 (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-adamw-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-adamw-2-light.svg"><img src="assets/bench/ml-adamw-2-light.svg" alt="A100-40GB: AdamW BF16+FP8 (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-swiglu-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-swiglu-1-light.svg"><img src="assets/bench/ml-swiglu-1-light.svg" alt="A100-40GB: SwiGLU Fwd (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-swiglu-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-swiglu-2-light.svg"><img src="assets/bench/ml-swiglu-2-light.svg" alt="A100-40GB: SwiGLU Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-qkv-rope-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-qkv-rope-1-light.svg"><img src="assets/bench/ml-qkv-rope-1-light.svg" alt="A100-40GB: QKV+RoPE Fwd (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-qkv-rope-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-qkv-rope-2-light.svg"><img src="assets/bench/ml-qkv-rope-2-light.svg" alt="A100-40GB: QKV+RoPE Train (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-h100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-h100-1-light.svg"><img src="assets/bench/ml-h100-1-light.svg" alt="2xH100 NV18: 70B TP2 Decode (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-h100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-h100-2-light.svg"><img src="assets/bench/ml-h100-2-light.svg" alt="2xH100 NV18: 8B FSDP2 Train (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-b300-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-b300-1-light.svg"><img src="assets/bench/ml-b300-1-light.svg" alt="1xB300 288GB: 70B/405B (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-b300-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-b300-2-light.svg"><img src="assets/bench/ml-b300-2-light.svg" alt="4xB300 NVLink-5: TP4/DP4 (ms)" width="390"></picture>
+</p>
+
+### Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW
+
+In addition to the core language, concurrency, and CPU ML charts above, `update-bench-docs.aln` renders four linear-scale stack charts directly from checked-in benchmark JSONs:
+
+- **Alien-ML on NVIDIA A100-80GB & 4xA100-40GB** ([single-GPU JSON](../bench/ml/results_a100_infer.json), [multi-GPU JSON](../bench/ml/results_a100_multigpu.json), [ML Guide](ML-GUIDE.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels)):
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-1-light.svg"><img src="assets/bench/ml-a100-1-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-2-light.svg"><img src="assets/bench/ml-a100-2-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Prefill S=512 (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-3-light.svg"><img src="assets/bench/ml-a100-3-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Batched Decode B=8 (ms/step)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-4-light.svg"><img src="assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
+</p>
+
+- **AlienDB vs. 6 Open-Source Databases** ([raw JSON](../bench/db/results.json), [AlienDB Guide](ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware), [AlienDB Mobile results](../bench/db_mobile/results.json), [W3/W4 JSON](../bench/db_mobile/results_w3w4.json), [W7 vector JSON](../bench/db_mobile/results_w7_vector.json), [sizes JSON](../bench/db_mobile/results_sizes.json), [seal JSON](../bench/db_mobile/results_seal.json), [AlienDB Mobile Guide](ALIEN-DB-MOBILE-GUIDE.md)):
+  - **AlienDB Mobile (`-O1` profile gz9 footprints, `0` dead runtime leaks):** `local` **218.4 KiB** Wasm32 / **301.0 KiB** AArch64; `core` **301.8 KiB** Wasm32 / **397.4 KiB** AArch64; `search` **393.1 KiB** Wasm32 / **499.0 KiB** AArch64; `full` **455.9 KiB** Wasm32 / **573.1 KiB** AArch64.
+  - **AlienDB Mobile vs SQLite3 `3.34.1` WAL+FTS5 (`100k` docs, `8,000` keystrokes, exact parity):**
+    - Search, bulk load & batch leads: bulk load **7.01 s** (**1.63x** vs `11.44 s`), 1-2 char prefix **4.33 / 24.72 us** p50/p99 (**20.2x / 9.8x**), 3+ char prefix **3.19 / 41.29 us** p50/p99 (**19.5x / 34.4x**), static-rank 1-2 char **1.35 / 2.57 us** p50/p99 (**10,946x / 10,102x**), BM25 **11.67 / 159.33 us** p50/p99 (**30.3x / 394.4x**), 50-row range **2.95 us** (**3.26x**), and 1k-row update **0.47 ms** (**110.5x**).
+    - Durable POSIX WAL, sync & encryption (`results_w3w4.json`, `results_seal.json`): W3 PK read **0.79 us** p50 (**1.47x** SQLite3 `1.16 us`), single-row commit **0.271 ms** p50 / **0.407 ms** p99 (**3,484 ops/s** vs `3,006 ops/s`, **1.16x**), `13.31 ms` reopen (`17.5 MiB` RSS), `10k`-row `ADMC` W4 sync **74.63 ms** (**134.0k diff-rows/s**), and `ADME v1` **653.2 / 677.1 / 4,314.7 MB/s** seal/open/64 KiB chunk.
+    - Persistent HNSW vector & hybrid RRF (`results_w7_vector.json`, `ADMH-v1`, 10k vectors, bit-identical reopen): `dim=128` **0.056 ms** p50 (**17.2k QPS**, `99.4%` Recall@10, **1.62x** brute-force, **21.39 ms** reopen = **22.67x** rebuild, **0.157 ms** hybrid RRF); `dim=384` **0.119 ms** (**8.3k QPS**, `99.0%` Recall@10, **3.70x** brute-force, **52.61 ms** reopen = **17.72x** rebuild, **0.256 ms** hybrid RRF).
+    - SQLite3 leads: peak RSS at 100k docs (`8.8` vs `245.8 MiB` with zero-copy `RowSegView`; SQLite reopen `4.0 MiB` / `1.39 ms` vs `14.50 ms` zero-copy Alien view open and `4,086 ms` full-validate reopen) and W3 direct C-API 50-row range (`9.81` vs `14.91 us`) & 1k-row batch commit (`1.07` vs `1.87 ms`).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-sizes-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-mobile-sizes-light.svg"><img src="assets/bench/db-mobile-sizes-light.svg" alt="AlienDB Mobile profile binary sizes (Wasm32 vs AArch64 gzip-9 KiB)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-search-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-mobile-search-light.svg"><img src="assets/bench/db-mobile-search-light.svg" alt="AlienDB Mobile vs SQLite3 FTS5 100k matched keystroke search latency" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-open-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-mobile-open-light.svg"><img src="assets/bench/db-mobile-open-light.svg" alt="AlienDB Mobile vs SQLite3 100k load, open-view, and durable WAL OLTP" width="390"></picture>
+</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-1-light.svg"><img src="assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-2-light.svg"><img src="assets/bench/db-2-light.svg" alt="AlienDB: 50k Secondary Index (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-3-light.svg"><img src="assets/bench/db-3-light.svg" alt="AlienDB: 1M Columnar Agg (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-4-light.svg"><img src="assets/bench/db-4-light.svg" alt="AlienDB: 50k Bulk Load (ms)" width="390"></picture>
+</p>
+
+- **AlienWeb vs. C, Go & Node.js** ([raw JSON](../bench/web/results.json), [AlienWeb Guide](ALIEN-WEB-GUIDE.md#benchmarks-and-tuning)):
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-1-light.svg"><img src="assets/bench/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-2-light.svg"><img src="assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-3-light.svg"><img src="assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-4-light.svg"><img src="assets/bench/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
+</p>
+
+- **AlienDW vs. DuckDB, Polars, DataFusion & SQLite** ([raw JSON](../bench/dw/results.json), [AlienDW Guide](ALIEN-DW-GUIDE.md#5-benchmarks)):
+  - In the [6M-row direct-on-disk `io_uring` Parquet sweep](../bench/dw/bench_w8b_parquet_lake.aln) (pinned quiet Genoa cores, exact cell and scan parity across all 5 queries), Snappy PQ4 runs in **20.50 ms** (down from `37.85 ms`, `-45.8%`; beating DuckDB `24.84 ms`) and PQ3 runs in **5.15 ms**. Full 22-query TPC-H SF1 Dynamic AQL (`T=8`) completes in **489.1 ms** (**2.57x** faster than DuckDB `1,258 ms`, **1.35x** faster than DataFusion `660 ms`).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-1-light.svg"><img src="assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-2-light.svg"><img src="assets/bench/dw-2-light.svg" alt="AlienDW Q3: Top-20 Group-By (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-3-light.svg"><img src="assets/bench/dw-3-light.svg" alt="AlienDW Q4: Star Hash Join (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-4-light.svg"><img src="assets/bench/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
+</p>
+
+- **AlienTouch Live iOS 26.2 & Android 15 Iteration Suite:**
+  - **1-line `AMDP v1` live push:** **8.42 ms** iOS (`176 B` delta vs `2.42 s` warm SwiftUI rebuild+install+launch / `1.36 s` warm `swiftc`, **287x**) / **1.28 ms** Android (`104 B` delta vs `5.91 s` Android SDK rebuild+install+launch, **4,613x**).
+  - **10K scroll (p50):** **108.5 us** iOS / **452.5 us** Android.
+  - **Touch-to-frame (p50):** **34.0 us** iOS / **277.0 us** Android.
+  - **Live app shootout (`AlienPic`):** iOS cold-start **156.0 vs 178.1 ms** SwiftUI (`119.5 ms` zero-VM AOT) with **38.1 vs 49.2 MiB** peak RAM (`19.38 MiB` AOT); Android cold-start **203 vs 738 ms** Native SDK (`3.64x`) with **56.1 vs 90.3 MiB** peak PSS.
+  - **Direct ARM64 AOT & Web/PWA footprint:** **9.17 us** min / **9.79 us** p50 (`12.75 us` p99) pinch on Apple Silicon M4 Pro (**1.23x** p50 / **1.38x** p99 Clang `-O2`), **1.50 us** min / **1.58 us** p50 `w3_lazy10k` (**1.10x** p50 / **1.28x** p99 Clang `-O2`), **64.94 KiB** (`66,501 B` gz9) cold Web/PWA shell, and **425** public (**444** total) Init-only Lean 4 proofs.
+  - **Data & visuals:** [`app_shootout_report.json`](../bench/touch/app_shootout_report.json), [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json), [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
+- **AlienAudio Real-Time DSP (`Apple M4 Pro` arm64, `128` frames @ `48 kHz`, `0`-ULP parity; [`results_mac_a64.json`](../bench/audio_rt/results_mac_a64.json), [`results_w45.json`](../bench/audio_rt/results_w45.json), [Audio DSP Guide](AUDIO-DSP.md)):**
+  - **Freestanding C11 emitted DSP (`0` libc symbols, full public ABI) vs JUCE `8.0.6` product cohort:** `W1_biquad8` **1.36 us** (`1,962x` real-time, **2.64x** JUCE `3.59 us`), `W2_svf16` **0.83 us** (`3,220x` real-time, **2.49x** JUCE `2.06 us`), `W3_synth64` **17.25 us** (`155x` real-time, `1.01x` tie vs JUCE `17.38 us`), and `W6_comp_lim` **3.08 us** (`866x` real-time, **1.54x** JUCE `4.75 us`).
+  - **Direct AArch64 NEON (`a64_regalloc`, `7.3-17.2 KiB` Mach-O objects, 10/10 macOS `SIGPROF` `x29` backtraces, iOS `135.1 KiB` dylib / Android API-29 `116.0 KiB` `.so`):** `W1_biquad8` **1.95 us** (`1,365x` RTF, **1.84x** JUCE), `W2_svf16` **0.98 us** (`2,709x` RTF, **2.10x** JUCE / **1.35x** C++ scalar), `W6_comp_lim` **3.64 us** (`733x` RTF, **1.30x** JUCE), and `W3_synth64` `27.00 us` (`98.8x` RTF; JUCE `17.38 us`, bare C++ SIMD `0.78`/`15.94 us` on `W2`/`W3`).
+  - **Spectral, convolution & music chain (`48 kHz`, `128` frames, Linux C11 indicator / Node V8 Wasm32 SIMD128):** `W4` 1s stereo conv **37.54 / 34.47 us** (`71.0x / 77.4x` RT; dynamic `KTable` variant **37.22 / 34.33 us** in a **14.4 KB** `.wasm`, 56x smaller), `W5` stereo Freeverb **3.18 / 3.24 us** (`838.6x / 823.0x` RT in `6.0 KB` `.wasm`), and `W10a` music chain **38.42 / 57.31 us** (`69.4x / 46.5x` RT; `< 2e-5` max error).
+  - **Voice DSP vs WebRTC `1.3` (`100%` 6,400-frame VAD parity, `88.1-119.0 dB` NS SNR, `105.1-106.9 dB` AGC2 SNR, `50.84 dB` AEC ERLE / `37.38 dB` SI-SDR, 217 Lean 4 theorems, [Live DSP Studio](https://alienlang.github.io/alien/audio/), [Showcase GIF](assets/alien-audio-dsp-showcase.gif)):**
+    - Freestanding C11 leads every compared WebRTC `1.3` `-O3` benchmark: `W9` AEC vs WebRTC AEC3 **11.05 vs 77.93 us/10ms** (**7.05x** faster, `59.17 vs 29.51 dB` speech ERLE, `15.31 vs 10.22 dB` speech DT SI-SDR), `W7` VAD **0.98 vs 0.99 us** (16 kHz) and **3.43 vs 4.37 us** (48 kHz, **1.27x**), `W8` NS **4.39 vs 5.62 us** (16 kHz, **1.28x**) and **8.74 vs 12.91 us** (48 kHz, **1.48x**), and `W10b` full voice chain **7.17 vs 9.42 us** (16 kHz, **1.31x**) and **15.95 vs 25.00 us** (48 kHz, **1.57x**).
+    - Direct Node V8 `wasm32` SIMD128 (`4.63 us` `W8` 16 kHz, `6.98 us` `W10b` 16 kHz, `24.39 us` `W10b` 48 kHz) also beats native C++ WebRTC `1.3` on those three workloads; `W9` 16 kHz dual-filter AEC runs in **8.42 us** C11 / **14.14 us** `wasm32` (`950.2x / 565.9x` RT).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-mac-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/audio-rt-mac-light.svg"><img src="assets/bench/audio-rt-mac-light.svg" alt="Alien Audio DSP: Apple M4 Pro Direct NEON vs JUCE 8.0.6" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-voice-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/audio-rt-voice-light.svg"><img src="assets/bench/audio-rt-voice-light.svg" alt="Alien Audio DSP: Spectral and Voice vs WebRTC 1.3" width="390"></picture>
+</p>
+
+- **AlienGames Wasm32 Runtime, Footprint & Live Hot-Reload (`G1-G4`, bit-exact checksum parity; [`results.json`](../bench/games/results.json), [AlienGames Guide](ALIEN-GAMES-GUIDE.md), [Live 7-Game Showcase](https://alienlang.github.io/alien/games/)):**
+  - `G1` (`6,512` entities/tick x 300 ticks, checksum `6801931.0691`): on Node V8, Alien Wasm32 `-O2` runs in **13.33 ms** (`44.45 us/tick`, **1.12x** faster than Go Wasm `14.91 ms`), while JS `Float64Array` edges Node (`13.13 ms`, `0.98x`) and Bun JSC (`15.59` vs `19.57 ms`, `0.80x`; `c11`/`rust` Wasm & headless browser RAF skipped on host).
+  - `G2A` (`200` dynamic circles x 300 ticks, checksum `335502.0419`): Alien Wasm32 `-O2` runs in **102.57 us/tick** (`30.77 ms` Node V8, `162x` under 60 Hz budget; `146.16 us/tick` Bun JSC), while JS `Float64Array` (`65.71`/`56.30 us/tick`) and Go Wasm (`64.73 us/tick`) lead due to per-write Wasm vector checks in conditional `f64-vec-set` loops.
+  - `G3` (gzip-9 footprint): benchmark kernel **28.4 KiB** (`29,123 B`) vs Go Wasm `583.2 KiB` (**20.50x** smaller); 7 live 2D & 3D games **67.9-98.6 KiB** gz9 (*Plasma Rift* `67.9 KiB`, *Hyperion 3D* `81.0 KiB`) plus `11.8 KiB` host, `8.7 KiB` WebGL2 HDR+3D renderer, `4.2 KiB` synth64, and **44.4 KiB** `livec`.
+  - `G4` (compile & live mutation): *Saucer Breaker* compiles in **665.49 ms** `-O1` (`68.9 KiB` gz9) / **1,026.69 ms** `-O2` (`79.7 KiB` gz9); in-browser `AGMP v1` live edits (`100/100` applied) hit **0.216 ms** `livec` p50 and **2.138 ms** E2E p50 (`3.615 ms` p95, `6.835 ms` p99, `8.105 ms` max, `100%` within `16.67 ms`).
+- **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite:**
+  - Highest medians across all 5 endpoints vs Go, Bun, Node.js, and Python + SQLite (under ~120 host load; `/updates` ranges overlap with Bun and Go):
+    - `/json`: **357.9k req/s**
+    - `/db`: **276.7k req/s**
+    - `/queries?queries=20`: **174.8k req/s**
+    - `/fortunes`: **215.4k req/s**
+    - `/updates?queries=20`: **151.9k req/s** (1.33x Bun & Go medians)
+  - See [`bench/web/techempower/README.md`](../bench/web/techempower/README.md) and [`docs/assets/alienweb-benchmarks.svg`](assets/alienweb-benchmarks.svg).
+- **AlienOS (IPC, Layer-0, Bare-Metal `/dev/kvm`, K3 Multi-Domain MMU, K4 1,000-Domain Density & KVM Boot):**
+  - **IPC & Layer-0:** Pinned IPC **142.0 ns** (vs Go `373.3 ns`, `2.63x`); 4-CPU fan-out **10.10M req/s** (vs `6.81M`, `1.48x`); supervised recovery **3.65 us**; Layer-0 controls beat GCC `-O3` (`ring` `-9.1%`, `frame` `-4.6%`).
+  - **Bare-metal `/dev/kvm` Ring-3 -> Ring-0 `SYSCALL`/`SYSRET`:** **5/5** functional workloads beat bare-metal GCC `-O3` (`0.916x–0.998x` across 5 VMM procs: `cap_check` `0.916x`, `pte_map` `0.933x`, `ipc_send_recv` `0.954x`, `cap_mint_check_revoke` `0.979x`, `frame_alloc_free` `0.998x`; `null` control at `0.999x` ceiling).
+  - **K3 multi-domain hardware-MMU `/dev/kvm`:** `353.6 cyc` CR3+PCID IPC (`0.99x` C / `10.1x` Linux `pipe2`), `#PF` demand paging (`4.8x` Linux / `1.00x` C), fault+respawn (`106x` Linux), polled SMP IPC (`4.3%` faster than C `-O3`).
+  - **K4 1,000-domain density:** hardware KVM reaches READY in **23.7 ms** (**6.18x** Linux `146.1 ms`; fresh spot-check `25.28` vs `142.88 ms`, `5.65x`), plus 4-stage closed-loop RPC and 100-fault recovery storm.
+  - **Equal-width ACR vs Go ([`acr_go_results.json`](../bench/alien_os/density/acr_go_results.json)):** Compact ACR uses **1.83x–3.39x** less READY PSS than Go (44/44 paired rounds); Hot ACR beats Go on 1w/4w sweeps (`0.357`/`0.218 ms` vs `0.427`/`0.383 ms`, `1.20x`/`1.75x`); Default ACR leads 1w batch (`0.307` vs `0.416 ms`), while Go leads 4w batch (`0.512` vs `0.684 ms`).
+  - **KVM boot:**
+    - Selective dirty-page warm reset: **203.5 us** to banner, **221.2 us** to `ps`, **78.3 us** restore-only.
+    - Full warm reset: **761.5 us**; cold KVM boot: **1.67 ms**.
+  - **SMP + `virtio-net`:** **7/7** direct-call leaves beat GCC `-O3` (`0.933x` 31-round geomean; [SMP + Net guide](ALIEN-OS-SMP-NET.md), [`smp_net_results.json`](../bench/alien_os/smp_net_results.json), [`bench-os-smp-net.svg`](assets/bench-os-smp-net.svg)).
+  - **AlienNet (`-O2` native scalar roots, codec, HTTP/1.1, broker & T0/T1 footprint):**
+    - `os-net-zone-v4`: **5.11 ns** p50 (`10.54 ns` p99, target `< 10 ns`).
+    - `os-net-zone-v6`: **7.19 ns** p50 (`12.19 ns` p99, target `< 20 ns`).
+    - `os-net-tx-chunk-ok`: **20.33 ns** p50 (`35.44 ns` p99, target `< 30 ns`).
+    - `os-net-dial-allowed-core`: **42.08 ns** p50 (`56.70 ns` p99, target `< 60 ns` / `< 150 ns`).
+    - `l2l3-eth-build-padded` (50 B to 60 B): **24.24 ns** p50 (`36.15 ns` p99).
+    - `os-net-url-parse`: **81.46 ns** p50 (`133.60 ns` p99).
+    - `os-net-policy-validate` (`aosn1_demo_t2h`): **529.72 ns** p50 (`581.70 ns` p99).
+    - `os-net-http1-resp-feed` (200 OK head + body): **893.27 ns** p50 (`950.36 ns` p99).
+    - `net-broker-admit` (`S0..S1` request and name-gate admission): **1.66 us** p50 (`1.88 us` p99).
+    - Footprint: `T0` **0 B** network code/data; `T1` **16 KiB A.6 static data design budget** (`16,384 B`, **0 B** crypto); full standalone `embedded_net_udp.o` `3,051.5 KiB` `.text` / `527.2 KiB` `.data+.bss` (including Alien runtime, broker, FS store, and demo).
+    - Reproduce: `./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_bench.aln --bin /tmp/aliennet_bench_O2 && /tmp/aliennet_bench_O2 --write`.
+    - Source & runner: [`bench/alien_os/aliennet_bench.aln`](../bench/alien_os/aliennet_bench.aln), [`bench/alien_os/aliennet_results.json`](../bench/alien_os/aliennet_results.json).
+  - **Capstone 4-vCPU KVM vertical slice (`CAP-B1..CAP-B4`, `CAPSTONE_PQ_STAGE1=0`, `fsync_medium = tmpfs`, pinned CPUs `35,66,106,150`, `loadavg 62.52 -> 56.59`, `quiet_window = false`, `tsc_khz = 1,547,672`, `max_vcpu_tsc_skew_us = 0 us`, `tsc_skew_rtt_us = 1 us`; [Capstone benchmarks](../bench/alien_os/capstone/README.md), [`results.json`](../bench/alien_os/capstone/results.json), [chart](assets/bench-os-capstone-light.svg)):**
+    - `CAP-B1` (V1 cold boot to first dual-band frame): **52.01 ms** wall median (**42.03 ms** guest first flush; `22.49 ms` Stage-1 verify, `13.60 ms` service spawn).
+    - `CAP-B2` (V1 signed app vertical slice, `--tab-delay-ms 0`): **469.35 ms** total (medians: **450.20 ms** Root-11 protected exposure, **19.12 ms** OS execution excl. exposure).
+    - `CAP-B3` (4-vCPU hardware `#PF` `pf_vec=14` crash-reclaim-respawn, min-RTT offset-calibrated): **5.01 ms** median (IQR `4.90..5.04 ms`, p95 `5.20 ms`, `cap_b3_max_skew_us = 0 us`, `rtt = 0 us`).
+    - `CAP-B4` (V2.1 vTPM + `AOSKBLK1` CoW end-to-end feature cost): steady-state `S6` cold reboot **73.90 ms** wall median (**64.03 ms** guest first flush) and **18.99 ms** slice excl. exposure; first-boot `S0->S6` provisioning **114.79 ms** wall median and **17.88 ms** slice excl. exposure.
+    - `CAP-B4` (V2.1 true Ring-3 `SYS_KEYSTORE_OP` round-trip, `v21_b4_ring3`, 15x15 serialized `lfence; rdtsc; lfence` CPL=3 ops): `Ring-3 KS_OP_COUNTER_READ` (`SYSCALL` + `8 B` pinned copyout + `SYSRETQ`) **448 cycles** (**289 ns**), and `Ring-3 KS_OP_AOSK_SEAL_BLOCK` (`SYSCALL` + `4,056 B` copyin + bitsliced CT AES-256-GCM-SIV + SHA-256 + `4,096 B` pinned copyout + `SYSRETQ`) **200,203 cycles** (**129 us**).
+    - `CAP-B4` (V2.1 in-kernel Ring-0 leaf costs, `v21_w2_105`, 15x15 serialized `lfence; rdtsc; lfence` ops): `in-kernel kkeystore_syscall COUNTER_READ` (bypasses Ring-3 `SYSCALL`/copyout) **281 cycles** (**182 ns**), `in-kernel aosk_seal_sector` (`4,032 B` -> `4,096 B` `AOSKBLK1`, bitsliced constant-time AES-256-GCM-SIV) **156,425 cycles** (**101 us**), and `in-kernel TPM_H_FRESH 112 B NV commit` (CRB MMIO + persistent host `fsync` + `rename` + `dirsync` on `tmpfs`) **2,267,910 cycles** (**1.47 ms**).
+  - **HW-HAL Typed Alien-S leaves ([`alienhal_results.json`](../bench/alien_os/alienhal_results.json)):**
+    - TimePage seqlock read: **1.75 ns** p50 (`2.64 ns` p99) vs C11 `-O3` `1.69 ns` (`1.04x`, target `< 25 ns` met).
+    - NVMe 4K QD1 queue/SQE/CQE leaf: **38.22 ns** p50 (`53.66 ns` p99) vs fair inlined C11 `-O3` `43.90 ns` (**1.15x** faster).
+    - ACPI 8-table semantic walk leaf: **0.26 us** p50 (`0.41 us` p99) vs C11 `-O3` `0.31 us` (**1.19x** faster; pure Alien `1.33 us`).
+    - FDT 64 KiB scan leaf (650 nodes, 1,947 props, `< 1%` `FDT_NOP`): **13.05 us** p50 (`17.95 us` p99) vs fair SWAR C11 `-O3` `10.80 us` (`1.21x`; pure Alien `221.97 us`).
+    - `T3-Wasm` stripped footprint: **412.4 KiB** (`422,282 B` gz9 / `1,195,621 B` raw, `0` forbidden symbols in `T0`/`T1`).
+  - **Desktop compositor ([`desktop_results.json`](../bench/alien_os/desktop_results.json), byte-exact 1280x40 strip FNV-1a `4076434148887725` across all 4 targets):**
+    - Native x86-64: **9.23 us** 10% damage blit (**1.73x** faster than C11 `-O3` `15.98 us`, p99 `9.92 us` vs `34.18 us`), **133.99 us** 100% full-frame compose (**1.05x** faster than C11 `-O3` `140.19 us`), **8.67 us** 1-row L1 TCB strip self-check (**1.15x** faster than C11 full-strip `9.99 us`; C11 matched 1-row AVX2 `memcmp` `3.84 us`), **10.34 us** `Compact48` decode (**3.26x** speedup), **30 ns** `Root6` (`p99 31 ns`), **1.48 ms** still PNG encode, and **0.022 us** zero-alloc hit-test routing (**3.05x** p50 / **78x** p99 speedup).
+    - Wasm32 (Node v24): **15.49 us** 10% damage blit (**1.90x** faster p50, **1.48x** tighter p99 vs V8 JS `29.36 us`), **46.10 us** 1-row L1 strip self-check (**2.04x** faster p50, **32.3x** tighter p99 vs V8 JS `93.85 us` / `2,598.36 us`), **159.83 us** 100% full-frame compose, **76.66 us** `Compact48`, and **9.70 ms** still PNG encode.
+    - Wasm32 footprint: **287.4 KiB** (`294,248 B`) gzipped interactive desktop kernel (`812,779 B` raw, `--wasm-no-eh` with live `AOSD1` validation, `0` imports, `0` T2 symbol delta; live at [alienlang.github.io/alien/desktop/](https://alienlang.github.io/alien/desktop/)).
+  - **Verified boot, packages & keystore ([`bpk_results.json`](../bench/alien_os/bpk_results.json), [Design Spec](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md)):**
+    - Native x86-64 vs C11 `-O3` + OpenSSL `3.5.9`: hybrid signature verify **183.25 us** (`189.35 us` p99, **2.25x** faster than C11+OpenSSL `411.79 us`), single-copy 1 MiB `BlobRef` verify **0.82 ms** (`0.83 ms` C11+OpenSSL), `Stage-1` 2 MiB RAM E2E **2.61 ms**, 64-service Kahn plan **4.98 us** (`1.77 us` C11), and `os_init` launch **11.42 us**.
+    - Native micro-ops & scope: `AOSA1` decode **0.73 us**, `KDF` subkey **5.51 us**, and 5-root check **35.44 ns** (C11+OpenSSL leads at `0.43 us`, `2.94 us`, and `15.66 ns`; KVM/SPI-NOR/hardware TPM2 legs not run on host).
+    - `T3-Wasm` (Node `v24.19.0`): **143.4 KiB** (`146,859 B` gz9 / `339,139 B` raw) verified boot kernel, hybrid signature verify **1.32 ms** (`1.49 ms` p99), boot+init E2E **6.74 ms**, `AOSA1`+SHA-256 **8.87 us**, 5-root check **87.8 ns**, and **0 B** defined crypto symbols in `T0`/`T1` (streamed blob verify `20.63 ms/MiB`, above the `12 ms` target).
+  - **AlienFS (`-O2` native & Wasm32 persistence; [`alienfs_results.json`](../bench/alien_os/alienfs_results.json)):**
+    - Access & reads (`-O2` native / Wasm32): `op1` scalar decision **31.4 ns** / **99.8 ns**; `op2` wrapper chain **249.5 ns** / **1.41 us**; `op3` hot 4 KiB blob read **170.1 ns** / **2.47 us** (`op6` cold **3.50 us** / **71.05 us**).
+    - Log, snapshots & replay (`-O2` native / Wasm32): `op4` 128 B append **412.1 ns** / **3.55 us**; `op5` 4 KiB read **375.1 ns** / **2.63 us**; `op7` 1 KiB put **15.24 us** / **140.61 us**; `op8` 100-obj snapshot **28.26 us** / **163.56 us**; `op9` 100x1 KiB replay **3.70 ms** / **30.25 ms**.
+    - Typed Alien-S S2 leaves vs C11 `-O3` (7/7 MIR-verified): `cow_snapshot_pin` **4.38 ns** vs `4.49 ns` (**0.98x**), `hot_log_read_4k` **680.8 ns** vs `682.1 ns` (**1.00x**); C11 leads `aoslog_frame_verify` (`88.3` vs `95.7 ns`), `os_acc_fs_allowed` (`10.3` vs `12.0 ns`), and `hot_log_append` (`9.05` vs `12.11 ns`).
+    - Durability & footprint: **1.56x** write amplification on 1 KiB dirty log flush (**75.05 us** p50; `0 B` clean no-op); zero-import `t3_wasm` footprint **431.4 KiB** (`441,723 B` gz / `1,156,622 B` raw).
+  - **Formal proofs:** **215** public (`389` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](ALIEN-OS-FORMAL.md)), plus **49** public (`80` total) `unified_x64` extracted proofs and **92** public (`112` total) Capstone bridge proofs.
+  - **Reports:**
+    - IPC & KVM: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`results.json`](../bench/alien_os/kvm/results.json)).
+    - Multi-domain & density: [`bench/alien_os/kvm_md/README.md`](../bench/alien_os/kvm_md/README.md) ([`kvm_md_results.json`](../bench/alien_os/kvm_md_results.json)), [`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md) ([`density_results.json`](../bench/alien_os/density_results.json)).
+    - KVM boot: [`docs/ALIEN-OS-BOOT.md`](ALIEN-OS-BOOT.md) ([`boot_results.json`](../examples/alien_os/boot_x64/boot_results.json)).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-1-light.svg"><img src="assets/bench/os-1-light.svg" alt="AlienOS: Scheduled IPC Ping-Pong" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-2-light.svg"><img src="assets/bench/os-2-light.svg" alt="AlienOS: 4-Worker Fan-Out / Fan-In" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-3-light.svg"><img src="assets/bench/os-3-light.svg" alt="AlienOS: Crash and Replacement" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-4-light.svg"><img src="assets/bench/os-4-light.svg" alt="AlienOS: Layer-0 Primitives vs C -O3" width="390"></picture>
+</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-kvm-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-kvm-1-light.svg"><img src="assets/bench/os-kvm-1-light.svg" alt="AlienOS KVM HW-MMU: CR3+PCID IPC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-kvm-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-kvm-2-light.svg"><img src="assets/bench/os-kvm-2-light.svg" alt="AlienOS KVM HW-MMU: Demand Page Fault" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-kvm-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-kvm-3-light.svg"><img src="assets/bench/os-kvm-3-light.svg" alt="AlienOS KVM HW-MMU: Fault and Respawn" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-kvm-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-kvm-4-light.svg"><img src="assets/bench/os-kvm-4-light.svg" alt="AlienOS KVM HW-MMU: Cross-Core Poll IPC" width="390"></picture>
+</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-1-light.svg"><img src="assets/bench/os-den-1-light.svg" alt="AlienOS: 1,000 Domains Launch Time" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-2-light.svg"><img src="assets/bench/os-den-2-light.svg" alt="AlienOS: 1,000 Domains Live PSS Footprint" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-3-light.svg"><img src="assets/bench/os-den-3-light.svg" alt="AlienOS: 50k 4-Stage RPC Throughput" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-den-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-den-4-light.svg"><img src="assets/bench/os-den-4-light.svg" alt="AlienOS: 100-Domain Fault Storm Recovery" width="390"></picture>
+</p>
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench-aliennet-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench-aliennet-light.svg"><img src="assets/bench-aliennet-light.svg" alt="AlienNet Native -O2 Benchmarks" width="390"></picture>
+</p>
+
+#### Built-in Cryptography (`crypto`, PQC & Classical vs OpenSSL 3.5.9 & Go 1.27.3)
+
+Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 163`, 7 interleaved rounds, SHA-256 digest-matched across all 16 OpenSSL and 15 Go workloads). Alien is **faster or equal to both OpenSSL 3.5.9 and Go 1.27.3 on all 16/16 workloads** (strictly faster than OpenSSL on 16/16 up to **3.46x**, and faster or equal to Go on 15/15 up to **4.73x**). See [`bench/crypto/results.json`](../bench/crypto/results.json), [`bench/crypto/README.md`](../bench/crypto/README.md), and [`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md):
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/crypto-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/crypto-1-light.svg"><img src="assets/bench/crypto-1-light.svg" alt="Alien Crypto: Post-Quantum ML-KEM-768 and ML-DSA-65 vs OpenSSL and Go (ops/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/crypto-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/crypto-2-light.svg"><img src="assets/bench/crypto-2-light.svg" alt="Alien Crypto: Classical Hashes and AEAD vs OpenSSL and Go (MB/s)" width="390"></picture>
+</p>
+
+- **Post-quantum ML-KEM-768, ML-DSA-65 & FIPS 205 SLH-DSA (ops/s, expanded keys matching OpenSSL `EVP_PKEY` and Go key objects):**
+  - ML-KEM-768 keygen: **32,668 ops/s** (**1.83x** OpenSSL, **2.40x** Go)
+  - ML-KEM-768 encapsulation: **60,521 ops/s** (**2.54x** OpenSSL, **4.73x** Go)
+  - ML-KEM-768 decapsulation: **39,333 ops/s** (**2.46x** OpenSSL, **3.20x** Go)
+  - ML-DSA-65 sign: **1,574 ops/s** (**1.80x** OpenSSL, **1.40x** Go)
+  - ML-DSA-65 verify: **16,486 ops/s** (**3.46x** OpenSSL, **3.83x** Go)
+  - SLH-DSA-SHAKE-128f (FIPS 205, 4-lane AVX2 Keccak): **666 ops/s** keygen (**1.30x** OpenSSL), **25.7 ops/s** sign (**1.13x** OpenSSL), **286 ops/s** verify (`0.79x`)
+- **Classical hashes, AEAD & ECC (MB/s or ops/s; AEAD rows time 16 KiB seal + open pairs with pre-expanded keys and reused buffers):**
+  - AES-256-GCM-SIV (16 KiB, RFC 8452, ZMM VAES + VPCLMULQDQ): **7,743 MB/s** (**22.6x** faster than OpenSSL 3.5.9's 342 MB/s)
+  - AES-128-GCM / AES-256-GCM: **4,344 / 3,902 MB/s** (**1.03x / 1.07x** OpenSSL; **2.08x / 2.03x** Go)
+  - ChaCha20-Poly1305 (AVX-512 IFMA): **1,598 MB/s** (**1.17x** OpenSSL)
+  - SHA-256 / SHA-512 / SHA3-256: **1,423 / 727 / 499 MB/s** (SHA-256 **1.01x** OpenSSL / `1.00x` Go; SHA-512 **1.07x** OpenSSL / **1.20x** Go; SHA3-256 **1.26x** OpenSSL / **1.50x** Go)
+  - X25519: **13,917 ops/s** (**1.22x** OpenSSL, **1.58x** Go)
+  - Ed25519: **53,330 ops/s** sign (**2.53x** OpenSSL, **1.48x** Go) and **18,242 ops/s** verify (**2.40x** OpenSSL, **1.18x** Go)
+  - P-256: **37,328 ops/s** sign (**1.05x** OpenSSL, **1.28x** Go) and **13,618 ops/s** verify (**1.02x** OpenSSL, **1.23x** Go)
+- **Security disclaimer (new & still hardening):**
+  - Alien's built-in cryptography stack is new and still hardening. It has **not yet undergone an independent external cryptographic audit** and is **not FIPS 140-3 validated** ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
+  - Internally verified with **27** Lean 4.36.0 crypto proof files (`0 sorry`, `0 axiom`, `#print axioms` audited), `160` `--ct-leaf` machine-code leaf checks, `1,004` + `20` two-level CT-taint checks, `SecretSlot` non-moving `MADV_DONTDUMP`/`MADV_WIPEONFORK` key storage, and OpenSSL 3.5.9 differential parity (`make verify-crypto`).
+
+#### Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)
+
+Generated by [`bench/media/gen_charts.aln`](../bench/media/gen_charts.aln) from [`bench/media/results.json`](../bench/media/results.json); reproduce with [`bench/media/run.aln`](../bench/media/run.aln) (see [`bench/media/README.md`](../bench/media/README.md)).
+
+<!-- BENCH:MEDIA:START -->
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/media/media-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/media/media-1-light.svg"><img src="assets/bench/media/media-1-light.svg" alt="Mobile media: PNG decode, Alien vs libpng and Wuffs (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/media/media-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/media/media-2-light.svg"><img src="assets/bench/media/media-2-light.svg" alt="Mobile media: PNG encode, Alien vs libpng (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/media/media-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/media/media-3-light.svg"><img src="assets/bench/media/media-3-light.svg" alt="Mobile media: lossless WebP decode and encode, Alien vs libwebp (ms)" width="390"></picture>
+</p>
+
+- **Scope:** the frozen 19-row scored set of the [mobile media design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves) (W1 18-row set + W8 VP8 lossy `photo1080_q75`).
+  - Alien at `-O2`, library tree `a1de071b44d1`.
+  - Pinned libpng 1.6.59 (zlib 1.3.1), Wuffs 0.4.0-alpha.12, and libwebp 1.6.0.
+  - One pinned AMD EPYC-Genoa Processor core, 3 rotated rounds.
+  - Every row has identical plain and sanitized parity (bytes and geometry) before timing.
+- **PNG decode:** Alien takes **0.95x to 1.51x** the libpng time across 8 rows.
+- **PNG encode:** Alien takes **0.60x to 1.17x** the libpng time across 4 rows.
+- **Lossless WebP decode:** Alien takes **1.63x to 1.92x** the libwebp time across 3 rows.
+- **Lossy WebP decode (`VP8 `):** Alien takes **3.63x** the libwebp time on `photo1080_q75` (0-diff YUV + RGBA parity vs SIMD-disabled libwebp 1.6.0).
+- **Lossless WebP encode time:** Alien takes **1.02x to 1.60x** the libwebp preset 0 time (`exact = 1`).
+- **Lossless WebP encode size:** Alien's files are **0.86x to 0.97x** the preset 0 size.
+- **Camera pipeline (1080p NV21 to 720p RGBA8):** `camera/w5_static_1080p_grade_to_720p` takes **30.37 ms** (1 core, serial `media_pipeline`) and **17.63 ms** (4 cores, stock `media_par`, bit-identical output SHA-256 `0777c96fd030`).
+  - 1080p building blocks (1 core, R4 SIMD + pure Alien): `nv21-rgba` **5.74 ms** reused / **6.39 ms** fresh (`identical` to libyuv `MaskCpuFlags(1)` C path), `bilinear-720p` **8.97 ms**, `box-480x270` **3.97 ms**, `rgba-gray` **2.15 ms**.
+  - Promoted `wasm32` parity verified on pinned Node `v24.19.0` and Bun `1.3.11` across all 21 promoted modules + H4 camera demo and 4 cells.
+- **Status:** exploratory (Section 9.3), so these are exploratory measurements, not published results:
+  - Host load was above 10% in 19 of 19 rows.
+  - The CV was 3% or more in 19 of 19 rows.
+- **Data:** raw samples, report-only rows, oracle classes, fault tests, and memory telemetry are in [`bench/media/results.json`](../bench/media/results.json).
+<!-- BENCH:MEDIA:END -->
+
+---
+
+## 6. Workload 5: Lean 4 Formal Verifiability
+
+**Why measure formal verifiability?** Unit tests only verify sampled inputs; formal verification in **Lean 4** mathematically proves invariants (bounds safety, algebraic laws, security rules, termination) across **every possible input**.
+
+This benchmark measures how much friction each language adds when proving real code correct.
+
+Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` blocks, no signed-overflow UB, plus managed GC) let [`build/alien-lean`](../tools/xa_lean.aln) mechanically extract unmodified Alien source directly into kernel-checked **Lean 4** (`0 sorry`, `0 sorryAx`):
+
+- Eliminates the manual heap, aliasing, framing, and `int64_t` overflow hypotheses required to verify C11, and avoids static mutation/pointer/unsafe/FFI hazards found in Erlang, Node.js, Python, Rust, Go, and C11.
+- Concrete proofs: [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean) (13 auto-proved "freebie" theorems) and [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) (8 universal theorems over [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean)).
+- Guide: [Why Formal Verification & Example Workflows](verification-and-security.md#why-formal-verification-and-why-lean-4).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-1-light.svg"><img src="assets/bench/verif-1-light.svg" alt="Formal Verifiability: Handwritten Lean 4 Proof LOC" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-2-light.svg"><img src="assets/bench/verif-2-light.svg" alt="Formal Verifiability: Manual Proof Hypotheses" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-3-light.svg"><img src="assets/bench/verif-3-light.svg" alt="Formal Verifiability: Static Verification Hazards" width="390"></picture>
+</p>
+
+- **Static audit:** **0** counted hazards in Alien vs `2` (Erlang), `106` (Python), `146` (Rust), `342` (Go), `526` (Node.js), and `968` (C11).
+- **Lean 4.36.0 proof effort:**
+  - **103** vs `524` handwritten Lean LOC (**5.09x** less).
+  - **1** vs `53` manual hypotheses (**53.0x** fewer).
+  - **512** kernel-checked theorems in `make verify` (`0 sorry`).
+
+<details>
+<summary>Full 7-language verification-surface & Lean 4 proof tables</summary>
+
+<!-- BENCH:VERIF_TABLE:START -->
+#### Static Verification-Surface Audit (`bench/mini_alien.*`, All 7 Languages)
+
+- **Total LOC / Functions:**
+  - **Alien:** **1,318 / 79**
+  - **Erlang/OTP:** 1,642 / 83
+  - **Python:** 1,641 / 95
+  - **Rust:** 2,458 / 44
+  - **Go:** 3,182 / 73
+  - **Node.js:** 1,899 / 71
+  - **C11:** 2,839 / 90
+- **Mutable globals:**
+  - **Alien:** **0**
+  - **Erlang/OTP:** 0
+  - **Python:** 2
+  - **Rust:** 0
+  - **Go:** 6
+  - **Node.js:** 2
+  - **C11:** 0 *(1 atomic)*
+- **Mutating bindings / `RefCell`:**
+  - **Alien:** **0**
+  - **Erlang/OTP:** 0
+  - **Python:** 103 mut sites
+  - **Rust:** 124 `mut` + 10 `RefCell`
+  - **Go:** 316 mut sites
+  - **Node.js:** 523 mut sites
+  - **C11:** unmanaged
+- **Raw ptr derefs / `malloc`+`free`:**
+  - **Alien:** **0 / 0**
+  - **Erlang/OTP:** 0 / 0
+  - **Python:** 0 / 0
+  - **Rust:** 1 / 0
+  - **Go:** 17 / 0
+  - **Node.js:** 0 / 0
+  - **C11:** 716 / 18
+- **`unsafe` blocks / FFI (`dlopen`/plugin):**
+  - **Alien:** **0 / 0**
+  - **Erlang/OTP:** 0 / 0
+  - **Python:** 0 / 0
+  - **Rust:** 2 / 9
+  - **Go:** 0 / 1
+  - **Node.js:** 0 / 0
+  - **C11:** ALL* / 4
+- **Signed `int64_t` overflow UB sites:**
+  - **Alien:** **0**
+  - **Erlang/OTP:** 0
+  - **Python:** 0
+  - **Rust:** 0
+  - **Go:** 0
+  - **Node.js:** 0
+  - **C11:** 230
+- **Dynamic `exec`/`eval`:**
+  - **Alien:** **0**
+  - **Erlang/OTP:** 2
+  - **Python:** 1
+  - **Rust:** 0
+  - **Go:** 2
+  - **Node.js:** 1
+  - **C11:** 0
+- **Total counted hazards:**
+  - **Alien:** **0**
+  - **Erlang/OTP:** 2
+  - **Python:** 106
+  - **Rust:** 146
+  - **Go:** 342
+  - **Node.js:** 526
+  - **C11:** 968
+- **GC managed:**
+  - **Alien:** **YES**
+  - **Erlang/OTP:** YES
+  - **Python:** YES
+  - **Rust:** no
+  - **Go:** YES
+  - **Node.js:** YES
+  - **C11:** no
+- **Compiler pure enforcement:**
+  - **Alien:** **YES**
+  - **Erlang/OTP:** no
+  - **Python:** no
+  - **Rust:** no
+  - **Go:** no
+  - **Node.js:** no
+  - **C11:** no
+- **Direct 1-to-1 Lean 4 extraction:**
+  - **Alien:** **YES (`3.81 ms`)**
+  - **Erlang/OTP:** no
+  - **Python:** no
+  - **Rust:** no *(Charon/Aeneas)*
+  - **Go:** no
+  - **Node.js:** no
+  - **C11:** no *(CompCert/VST)*
+
+*\*C11 has no safe/unsafe boundary; raw pointers and undefined behavior apply throughout.*
+
+#### Live Lean 4.36.0 Kernel Proof Comparison (7/7 Universal Theorems)
+
+- **Mechanical AST -> Lean 4 extraction:**
+  - **Alien:** **3.81 ms** *(2,125 LOC auto)*
+  - **C11 Machine Model:** manual
+  - **Ratio (C11 / Alien):** automated
+- **Handwritten Lean 4 proof/model LOC:**
+  - **Alien:** **103 LOC** *(77 code LOC)*
+  - **C11 Machine Model:** 524 LOC *(433 code LOC)*
+  - **Ratio (C11 / Alien):** **5.09x** *(5.62x code)*
+- **Total Lean LOC (auto + handwritten):**
+  - **Alien:** 2,228 LOC
+  - **C11 Machine Model:** 524 LOC
+  - **Ratio (C11 / Alien):** 0.24x
+- **Side-condition hypotheses (7 thms):**
+  - **Alien:** **1** *(`k1 != k2` only)*
+  - **C11 Machine Model:** 53 *(ptr/alias/frame/UB)*
+  - **Ratio (C11 / Alien):** **53.0x**
+- **Kernel result (`#print axioms`):**
+  - **Alien:** **7/7 PASS (+1 cor.) (`0 sorry`)**
+  - **C11 Machine Model:** 7/7 PASS (`0 sorry`)
+  - **Ratio (C11 / Alien):** exact parity
+
+In addition to the 7 benchmark theorems, `make verify` kernel-checks **512 formal theorems** across 6 compiler/security/GC/actor/macro suites (including **53/53** certified E-graph optimizer laws) with **0 `sorry`** and **0 `sorryAx`**.
+<!-- BENCH:VERIF_TABLE:END -->
+
+</details>
+
+---
+
+## 7. Token Efficiency, Code & Binary Footprint
+
+### 7.1 Agent Token Efficiency & Code Compactness
+
+Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/lifetime boilerplate), and hygienic macros give Alien the lowest estimated LLM token cost, non-comment LOC, code byte size, and gzip entropy across all 7 implementations ([`bench/mini_alien.aln`](../bench/mini_alien.aln)).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/tokens-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/tokens-1-light.svg"><img src="assets/bench/tokens-1-light.svg" alt="Agent Token Efficiency: Est. LLM Tokens" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/tokens-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/tokens-2-light.svg"><img src="assets/bench/tokens-2-light.svg" alt="Agent Token Efficiency: Non-Comment Code LOC" width="390"></picture>
+</p>
+
+<details>
+<summary>Full 7-language token efficiency & code compactness table</summary>
+
+<!-- BENCH:TOKEN_TABLE:START -->
+- **Alien (`mini_alien.aln`):**
+  - **Code LOC:** **1,177**
+  - **Code Bytes:** **47.9 KB**
+  - **Est. LLM Tokens (`chars/4`):** **11,964**
+  - **Lex Tokens:** 12,599
+  - **Gzip Entropy:** **9.1 KB**
+  - **Ratio vs Alien:** **1.00x**
+- **Python (`mini_alien.py`):**
+  - **Code LOC:** 1,356
+  - **Code Bytes:** 49.3 KB
+  - **Est. LLM Tokens (`chars/4`):** 12,326
+  - **Lex Tokens:** 10,383
+  - **Gzip Entropy:** 10.4 KB
+  - **Ratio vs Alien:** 1.03x
+- **Erlang (`mini_alien.erl`):**
+  - **Code LOC:** 1,498
+  - **Code Bytes:** 62.1 KB
+  - **Est. LLM Tokens (`chars/4`):** 15,538
+  - **Lex Tokens:** 17,412
+  - **Gzip Entropy:** 11.0 KB
+  - **Ratio vs Alien:** 1.30x
+- **Node.js (`mini_alien.js`):**
+  - **Code LOC:** 1,754
+  - **Code Bytes:** 70.2 KB
+  - **Est. LLM Tokens (`chars/4`):** 17,548
+  - **Lex Tokens:** 18,900
+  - **Gzip Entropy:** 15.6 KB
+  - **Ratio vs Alien:** 1.47x
+- **Go (`mini_alien.go`):**
+  - **Code LOC:** 2,969
+  - **Code Bytes:** 73.0 KB
+  - **Est. LLM Tokens (`chars/4`):** 18,258
+  - **Lex Tokens:** 20,058
+  - **Gzip Entropy:** 17.5 KB
+  - **Ratio vs Alien:** 1.53x
+- **Rust (`mini_alien.rs`):**
+  - **Code LOC:** 2,327
+  - **Code Bytes:** 88.3 KB
+  - **Est. LLM Tokens (`chars/4`):** 22,070
+  - **Lex Tokens:** 17,546
+  - **Gzip Entropy:** 15.0 KB
+  - **Ratio vs Alien:** 1.84x
+- **C11 (`mini_alien.c`):**
+  - **Code LOC:** 2,558
+  - **Code Bytes:** 90.2 KB
+  - **Est. LLM Tokens (`chars/4`):** 22,546
+  - **Lex Tokens:** 20,880
+  - **Gzip Entropy:** 17.9 KB
+  - **Ratio vs Alien:** 1.88x
+
+*Comments are stripped before measuring `Code LOC`, `Code Bytes`, `Est. LLM Tokens`, `Lex Tokens`, and `Gzip Entropy`. Note that S-expression parentheses are counted individually in `Lex Tokens` (where Python (`mini_alien.py`) is lowest) while Alien has the fewest non-comment LOC, code bytes, estimated LLM tokens, and compressed gzip entropy across all 7 languages.*
+<!-- BENCH:TOKEN_TABLE:END -->
+
+</details>
+
+### 7.2 Code & Compiled Binary Footprint
+
+Alien compiles to compact, standalone static zero-libc native ELF64 executables (`363-371 KB`): `~15x` smaller than Go (`5.65 MB`) and `~29x` smaller than Rust (`10.84 MB`), behind only dynamically linked C (`65 KB`).
+
+Erlang's `38 KB` `.beam` artifact is bytecode requiring the full BEAM VM rather than a standalone native binary.
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-1-light.svg"><img src="assets/bench/code-1-light.svg" alt="Source Size: Total LOC and Est. Tokens" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-2-light.svg"><img src="assets/bench/code-2-light.svg" alt="Standalone Native Binary Size" width="390"></picture>
+</p>
+
+<details>
+<summary>Full 7-language compile time, source & binary footprint table</summary>
+
+<!-- BENCH:CODE_TABLE:START -->
+- **Alien (`-O1`):**
+  - **Compile (med):** **39.63 ms**
+  - **Compile (min):** 39.48 ms
+  - **Binary / Bytecode:** **362.9 KB**
+  - **Deps / Runtime:** **static (0 libc)**
+  - **Source LOC:** **1,318**
+  - **Source Bytes:** **51.9 KB**
+  - **Est. LLM Tokens:** **~12,968**
+- **Alien (`-O2`):**
+  - **Compile (med):** **104.10 ms**
+  - **Compile (min):** 102.92 ms
+  - **Binary / Bytecode:** **371.4 KB**
+  - **Deps / Runtime:** **static (0 libc)**
+  - **Source LOC:** **1,318**
+  - **Source Bytes:** **51.9 KB**
+  - **Est. LLM Tokens:** **~12,968**
+- **Go (`go1.27.3`):**
+  - **Compile (med):** 72.05 ms
+  - **Compile (min):** 63.59 ms
+  - **Binary / Bytecode:** 5.65 MB
+  - **Deps / Runtime:** dynamic (1 libs)
+  - **Source LOC:** 3,182
+  - **Source Bytes:** 76.1 KB
+  - **Est. LLM Tokens:** ~19,025
+- **Erlang (`erlc`, BEAM OTP 27):**
+  - **Compile (med):** 797.56 ms
+  - **Compile (min):** 777.75 ms
+  - **Binary / Bytecode:** 38.1 KB (.beam)
+  - **Deps / Runtime:** BEAM OTP 27 (VM required)
+  - **Source LOC:** 1,642
+  - **Source Bytes:** 65.3 KB
+  - **Est. LLM Tokens:** ~16,336
+- **C11 (`gcc -O0`):**
+  - **Compile (med):** 185.48 ms
+  - **Compile (min):** 181.12 ms
+  - **Binary / Bytecode:** 71.1 KB
+  - **Deps / Runtime:** dynamic (1 libs)
+  - **Source LOC:** 2,839
+  - **Source Bytes:** 94.2 KB
+  - **Est. LLM Tokens:** ~23,562
+- **C11 (`gcc -O2`):**
+  - **Compile (med):** 962.10 ms
+  - **Compile (min):** 952.36 ms
+  - **Binary / Bytecode:** 64.9 KB
+  - **Deps / Runtime:** dynamic (1 libs)
+  - **Source LOC:** 2,839
+  - **Source Bytes:** 94.2 KB
+  - **Est. LLM Tokens:** ~23,562
+- **Rust (`rustc -O0`):**
+  - **Compile (med):** 484.37 ms
+  - **Compile (min):** 472.32 ms
+  - **Binary / Bytecode:** 11.28 MB
+  - **Deps / Runtime:** dynamic (2 libs)
+  - **Source LOC:** 2,458
+  - **Source Bytes:** 90.3 KB
+  - **Est. LLM Tokens:** ~22,587
+- **Rust (`rustc -O`):**
+  - **Compile (med):** 2,303.76 ms
+  - **Compile (min):** 2,242.95 ms
+  - **Binary / Bytecode:** 10.84 MB
+  - **Deps / Runtime:** dynamic (2 libs)
+  - **Source LOC:** 2,458
+  - **Source Bytes:** 90.3 KB
+  - **Est. LLM Tokens:** ~22,587
+- **Node.js (v22.23.4):**
+  - **Compile (med):** n/a
+  - **Compile (min):** n/a
+  - **Binary / Bytecode:** n/a
+  - **Deps / Runtime:** Node.js v22.23.4
+  - **Source LOC:** 1,899
+  - **Source Bytes:** 72.7 KB
+  - **Est. LLM Tokens:** ~18,167
+- **Python (CPython 3.14.10):**
+  - **Compile (med):** n/a
+  - **Compile (min):** n/a
+  - **Binary / Bytecode:** n/a
+  - **Deps / Runtime:** CPython 3.14.10
+  - **Source LOC:** 1,641
+  - **Source Bytes:** 52.8 KB
+  - **Est. LLM Tokens:** ~13,197
+<!-- BENCH:CODE_TABLE:END -->
+
+</details>
+
+---
+
+## 8. AlienBrowser Benchmarks (AML vs Legacy & 5-Engine Scorecard)
+
+Measured across 5 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card / ~1,000-node interactive page, `1280x720` RGBA; full tables and baselines in [`bench/browser/README.md`](../bench/browser/README.md)):
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-1-light.svg"><img src="assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-2-light.svg"><img src="assets/browser/browser-2-light.svg" alt="AlienBrowser: AML vs Legacy Pipeline" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-3-light.svg"><img src="assets/browser/browser-3-light.svg" alt="AlienBrowser: Tab Isolation Recycle" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-4-light.svg"><img src="assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactivity" width="390"></picture>
+</p>
+
+- **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs):
+  - **AlienBrowser (`-O2`):** **98 us** (`10,204 FPS`; fresh+tiles `223 us`)
+  - **C11 (`-O3`):** 222 us | **Rust (`-O3`):** 279 us | **Bun (JSC):** 1,322 us | **Node.js (V8):** 1,623 us
+  - **Result:** **#1** (**2.27x** C11, **2.85x** Rust, **13.5x** Bun, **16.6x** Node)
+- **Dirty-Tile Repaint** (1/15 tile, full fidelity):
+  - **AlienBrowser (`-O2`):** **9 us** (`111,111 FPS`)
+  - **C11 (`-O3`):** 30 us (`11 us` flat) | **Rust (`-O3`):** 35 us (`11 us` flat) | **Bun (JSC):** 106 us | **Node.js (V8):** 213 us
+  - **Result:** **#1** (**3.33x** C11, **3.89x** Rust, **11.8x** Bun, **23.7x** Node; **1.22x** faster than flat `11 us`)
+- **20-Domain Tab Recycle** (AlienOS `os_ref` reference-model `DRAIN_SLOT` vs OS proc/VM ctx):
+  - **AlienBrowser (`-O2`):** **7 us** idle-slot `os_ref` recycle (0 queued frames) | **91 us** loaded-queue drained recycle (2 queued outbound IPC frames on `ch-tab-0-svc` and `ch-tab-0-comp`, `2.02x` faster via cap-table identity reuse & empty-queue short-circuiting while exercising full `ipc_recv`, `mem_unmap`, and crash/recovery/respawn)
+  - **Reference OS process / VM context baselines:** Bun (JSC) `124 us` (`vm`) | C11 (`-O3`) `125 us` (`fork`) | Rust (`-O3`) `378 us` (`Command`) | Node.js (V8) `509 us` (`vm`)
+  - **Scope note:** C11/Rust/Bun/Node baselines measure OS process or VM teardown rather than in-process reference-kernel slots, so no cross-paradigm speedup ratio is claimed
+- **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`):
+  - **AlienBrowser (`-O2`):** **57 ns** (`AMLV1`) / **70 ns** (`JBC`, compile+run `2 us`)
+  - **C11 (`-O3`):** 42 ns (unsandboxed) | **Rust (`-O3`):** 33 ns (unsandboxed) | **Node.js (V8):** 297 ns | **Bun (JSC):** 480 ns
+  - **Result:** **#1 vs VMs** (`AMLV1` **5.21x** V8 & **8.42x** JSC; `JBC` **4.24x** V8 & **6.86x** JSC; **3,000x** over `210 us` AST)
+- **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4):
+  - **AlienBrowser (`-O2`):** **191 us** (`35 us` parse, `27 us` layout, `98 us` paint) vs Legacy `323 us` (`125 us` parse, `19 us` layout, `81 us` paint); on Apple M4 Pro native ARM64 beats Apple `WKWebView` by **3.27x-3.34x** cold TTFR (`65.6-68.3 ms` vs `215.7-223.4 ms`) and **1.91x-2.13x** warm TTFR (`3.99-4.20 ms` vs `7.79-8.96 ms`, **72/72** paired wins)
+  - **Result:** **1.69x faster** cold frame & **3.57x faster** parse vs Legacy (after **4.14x** Legacy parse & **2.26x** Legacy E2E acceleration); **3.27x-3.34x** cold / **1.91x-2.13x** warm TTFR vs Apple WKWebView on M4 Pro
+- **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB):
+  - **AlienBrowser (`-O2`):** **3.27 ms** (`3,083 us` H3 + `191 us` frame = `3,274 us`)
+  - **Result:** Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame
+- **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile):
+  - **AlienBrowser (`-O2`):** **1 us** layout / **10 us** E2E (**100,000 live DOM+pixel updates/sec**)
+- **6 Stripped Zero-Import Wasm32 Profiles & Native Mobile AOT:**
+  - **Wasm32 Sizes (`gzip -9`, `0` imports each):** **1.29 MiB** (**`507.2 KiB`** gz9, `-74.3%` cold gz / `-74.8%` raw vs Full, 0 cold JS/media/persist/AI fetches) Lean Web (+**1.39 MiB** / `531.4 KiB` gz9 Lazy JS + **3.33 MiB** / `1,281.7 KiB` gz9 Lazy Media & Tools) / **5.11 MiB** (`1.93 MiB` gz9, 53 exports) Full / **836.9 KiB** (`315.5 KiB` gz9) Slim / **439.5 KiB** (`172.4 KiB` gz9, `11.4x` gz / `11.9x` raw smaller than Full) Core
+  - **Native Mobile AOT (`--release --aot-only --a11y-strict`, `lint-a11y = 0`):** Direct iOS `arm64` Mach-O **37,454 B** (`14,390 B` gz9, **-19.4%** raw / **-21.9%** gz9 smaller than `46,464 B` / `18,417 B` gz9 Apple Clang `-O2`), Android `AArch64` ELF64 **43,320 B** (`14,913 B` gz9), Wasm32 AOT **16,714 B** (`7,168 B` gz9), `app.c` **179,571 B** (`17,750 B` gz9); portable bytecode `app.ambc` (`--release --a11y-strict`) **11,659 B** (`5,740 B` gz9)
+  - **Runtime:** `0` Wasm imports (`53` Full exports; `51 KiB` gz SIL OFL 1.1 TTFs; `8.5 ms` cold 3-TTF boot; iOS 17.2 iPhone 15 Pro Simulator Mobile Safari `?v=16.0`: `42 ms` cold / `3 ms` warm boot, `19 ms` lazy JS boot, `27 ms` render, 0 cold JS & 0 cold media fetches; `0.00 MB` soak drift, `54.00 MB` peak)
+
+
+## 9. Additional A/B Harnesses
+
+Interleaved harnesses compare two compiler builds, or Alien against other languages, on focused workloads; each benchmark prints a checksum, digest prefix or certified answer so the results can be compared:
+
+- **[`bench/audio_rt/run_bench.aln`](../bench/audio_rt/run_bench.aln)**:
+  - *Measures*: Real-time audio DSP kernels (biquad, SVF, 64-voice synth, compressor/limiter) vs matched C++17 scalar/SIMD and pinned JUCE 8.0.6 across Linux x86-64, V8/JSC Wasm32 SIMD128, and Apple Silicon M4 Pro with 0-ULP parity ([`bench/audio_rt/README.md`](../bench/audio_rt/README.md)).
+  - *Usage*: `bench/audio_rt/run_bench.aln --iters 15000 --warmup 2000 --rounds 3`
+- **[`bench/f64_bench_run.aln`](../bench/f64_bench_run.aln)**:
+  - *Measures*: Ryu `f64` printing, Eisel-Lemire parsing, and shortest round-trips ([`bench/f64_bench.aln`](../bench/f64_bench.aln)).
+  - *Usage*: `bench/f64_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]`
+- **[`bench/hmac_bench_run.aln`](../bench/hmac_bench_run.aln)**:
+  - *Measures*: SHA-256/HMAC-SHA256 on 64 MiB bulk data and 300,000 small messages ([`bench/hmac_bench.aln`](../bench/hmac_bench.aln)).
+  - *Usage*: `bench/hmac_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]`
+- **[`bench/map_key_prepare.aln`](../bench/map_key_prepare.aln)**:
+  - *Measures*: One `map-keys` call over keys that share an `n`-node graph.
+  - *Usage*: compile it, then run `--call bench-deep --args '(8192)'`
+- **[`bench/sat/run.aln`](../bench/sat/run.aln)**:
+  - *Measures*: Pure CDCL SAT ([`sat`](../lib/README.md#sat-sataln)) vs C `-O3`, Go, Node.js and Python implementations of the same search (identical conflict, decision and propagation counts) on 21 instances (3-SAT, pigeonhole, Tseitin, chessboard, Ramsey, Sudoku, N-Queens, coloring, multiplier miters).
+  - Every answer is certified before timing ([`bench/sat/README.md`](../bench/sat/README.md)).
+  - *Usage*: `bench/sat/run.aln [--reps N] [--pin CPU] [--quick] [--baseline-rev REV]`
+- **[`bench/sat/differential.aln`](../bench/sat/differential.aln)**:
+  - *Measures*: `sat` soundness across 1,013 instances at `-O1`, `-O2`, GC64K and AArch64 against the C comparator (optionally ASan+UBSan), the legacy API and a baseline revision, plus hostile DIMACS/DRAT fuzzing.
+  - *Usage*: `bench/sat/differential.aln [--count N] [--sanitize] [--baseline-rev REV] [--fuzz N]`
+- **[`bench/slp_multistore_bench.aln`](../bench/slp_multistore_bench.aln)**:
+  - *Measures*: SLP loops that store two to four vectors per iteration (in-place complex multiply, a three-vector rotation, four outputs from one source, a 4x-unrolled two-vector update) and a one-store stencil whose invariant coefficient is the first operand (the commuted hoisted broadcast), over 4096-element `f64-vec`s.
+  - Prints kernel time only (the copies that restore unique vectors between repetitions are not timed) and the checksum bits, so two compiler builds can be compared directly.
+  - *Usage*: compile it with `build/alien -O2`, then run `--call main -- <cmul|rot3|four|unr2|bcast> [reps]`
+- **[`bench/strbuf_hoist_bench_run.aln`](../bench/strbuf_hoist_bench_run.aln)**:
+  - *Measures*: `strbuf-push-byte!` and `strbuf-push-u56!` masking loops into fresh builders and a bulk append, each over 64 MiB of output from 64 KiB or 1 MiB payloads, ending in the consumed-builder `strbuf-to-str` ([`bench/strbuf_hoist_bench.aln`](../bench/strbuf_hoist_bench.aln)).
+  - Reports kernel time, `--gc-stats` `ALLOC_BYTES`, and (with `perf`) user-mode instructions per arm; checksums cross-checked.
+  - *Usage*: `PIN=4 bench/strbuf_hoist_bench_run.aln [--reps N] [--compiler PATH] [--against PATH]`
+- **[`bench/word_bench_run.aln`](../bench/word_bench_run.aln)**:
+  - *Measures*: One build comparing `bytes-u56-at` word scan, `strbuf-push-u56!` word append, and `fxmulhi` multiply chain against former idioms and `gcc -O2` ([`bench/word_bench.aln`](../bench/word_bench.aln), [`bench/word_bench.c`](../bench/word_bench.c)); kernel time only, checksums cross-checked.
+  - *Usage*: `PIN=4 bench/word_bench_run.aln [--reps N] [--compiler PATH]`
+
+---
+
+## 10. Reproducing & Auto-Updating
+
+Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 224 managed outputs (12 combined SVGs, 208 responsive Light/Dark SVGs, and 4 Markdown files) whenever full results are written (unless `UPDATE_BENCH_DOCS=0`).
+
+For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
+
+```bash
+make all                                                               # Build self-hosted compiler + all 15 native tools
+make bench                                                             # Workloads 1-4 across 7 languages (writes bench/results.json + updates charts/docs)
+./bench/acr/conc_bench/run_conc_bench.sh                               # 6-language ACR concurrency suite (writes bench/acr/conc_bench/results.json + updates charts/docs)
+./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer # Alien-ML CPU + quantized inference (matched 8-thread CPU run; updates docs if path resolves to <repo>/bench/ml/results.json)
+make verify                                                            # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
+make update-bench-docs                                                 # Regenerate all 224 managed outputs (12 combined SVGs + 208 responsive Light/Dark SVGs + 4 Markdown docs)
+```
+
+Check whether committed charts and tables match the latest JSON data (pure Alien, zero Python):
+
+```bash
+PATH="$PWD/build:$PATH" ./tools/scripts/update-bench-docs.aln --check
+```
+
+Pass `UPDATE_BENCH_DOCS=0` to run benchmark scripts without modifying docs:
+[`./bench/run_bench.aln`](../bench/run_bench.aln), [`./bench/acr/conc_bench/run_conc_bench.sh`](../bench/acr/conc_bench/run_conc_bench.sh), [`./bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), or [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln).

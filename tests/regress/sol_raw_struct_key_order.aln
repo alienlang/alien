@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+(struct Pt (x i64) (y i64))
+(struct Fp (x f64) (y f64))
+
+;; Compare numeric fields at either index, including comparisons with boxed equivalents.
+(def main ()
+  (let ((n (f64 "nan")) (q (f64/ 0.0 0.0)))
+    (list (map-keys (map (make-pt 10 0) 'a '#(__struct_pt 3 0) 'b
+                        (make-pt 2 10) 'c (make-pt 2 2) 'd))
+          (map-keys (map (make-fp 10.0 0.0) 'a '#(__struct_fp 3.0 0.0) 'b
+                        (make-fp 2.0 10.0) 'c (make-fp 2.0 2.0) 'd))
+          (map-keys (map (make-fp n 9.0) 'a (make-fp q 8.0) 'b)))))

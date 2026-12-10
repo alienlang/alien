@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; F1: 22 nested calls of a generic `dup` instantiate exponentially large result types; the checker stops at the
+;; inferred-type size budget instead of exhausting host memory.
+(def (dup a) ((x a)) -> (pair a a) (cons x x))
+(def main ()
+  (len (list (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup (dup 1)))))))))))))))))))))))))

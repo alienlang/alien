@@ -1,0 +1,634 @@
+;;; tests/markdown_test.aln -- Pure --caps none --strict-types suite for lib/markdown.aln
+;;; Covers CommonMark + GFM blocks & inlines, typed AST inspection, 35+ XSS attack payloads,
+;;; anti-ReDoS adversarial inputs, resource caps (max-bytes, max-depth, max-output-bytes),
+;;; heading slugification / TOC extraction, plain text extraction, and HTML well-formedness.
+
+(import markdown :as md)
+(import result :as r)
+
+;; Asserts a boolean condition and halts with a clear label on failure.
+(def- check ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Unwraps an Ok HTML result or fails immediately with the unexpected error text.
+(def- ok-html ((res (r/Result str str)) (label str)) -> str
+  (match res
+    ((r/Ok html) html)
+    ((r/Err e) (error (cat "FAIL: " label " -> unexpected Err: " e)))))
+
+;; Unwraps an Ok block AST result or fails immediately with the unexpected error text.
+(def- ok-ast ((res (r/Result (list md/MdBlock) str)) (label str)) -> (list md/MdBlock)
+  (match res
+    ((r/Ok blocks) blocks)
+    ((r/Err e) (error (cat "FAIL: " label " -> unexpected Err: " e)))))
+
+;; Asserts that res is an Err whose message starts with "markdown: " and contains needle.
+(def- (check-err a) ((res (r/Result a str)) (needle str) (label str)) -> bool
+  (match res
+    ((r/Ok _) (error (cat "FAIL: " label " -> expected Err containing " needle ", got Ok")))
+    ((r/Err e)
+     (check (and (string-eq-at e 0 "markdown: ") (fx>= (string-find e needle 0) 0))
+       (cat label " (got Err: " e ")")))))
+
+;; Renders Markdown with default options and asserts exact HTML equality.
+(def- check-html ((src str) (want str) (label str)) -> bool
+  (let ((got (ok-html (md/md-to-html src) label)))
+    (check (equal got want) (cat label "\n  want: " (format-sexp want) "\n  got:  " (format-sexp got)))))
+
+;; Repeats string s exactly n times in O(n * len(s)) using strbuf.
+(def- repeat-str-loop ((sb !strbuf) (s str) (n i64)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-str-loop (strbuf-push-str! sb s) s (fx- n 1))))
+
+;; Returns n copies of s.
+(def- repeat-str ((s str) (n i64)) -> str
+  (repeat-str-loop (strbuf-new (fx* (len s) n)) s n))
+
+;; True when needle appears anywhere in haystack (ASCII case-insensitive).
+(def- contains-ci-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find (string-downcase hay) (string-downcase needle) 0) 0))
+
+;; ---------------------------------------------------------------------------
+;; Pure HTML well-formedness checker (verifies balanced tags & quoted attrs)
+;; ---------------------------------------------------------------------------
+
+;; Scans to the end of a tag name starting at i.
+(def- scan-tag-name ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (byte s i)))
+      (if (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)))
+        (scan-tag-name s (fx+ i 1) n)
+        i))))
+
+;; Scans past tag attributes up to '>', verifying double-quoted attribute values contain no raw '<'.
+(def- scan-tag-close ((s str) (i i64) (n i64) (in-q bool)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((c (byte s i)))
+      (cond
+        (in-q
+         (cond
+           ((fx= c 34) (scan-tag-close s (fx+ i 1) n nil))
+           ((fx= c 60) -1)
+           (t (scan-tag-close s (fx+ i 1) n t))))
+        ((fx= c 62) i)
+        ((fx= c 34) (scan-tag-close s (fx+ i 1) n t))
+        ((fx= c 60) -1)
+        (t (scan-tag-close s (fx+ i 1) n nil))))))
+
+;; True for HTML void elements emitted by markdown.
+(def- void-tag-p ((nm str)) -> bool
+  (or (equal nm "hr") (equal nm "br") (equal nm "img") (equal nm "input")))
+
+;; True for tags explicitly allowed in safe Markdown HTML output.
+(def- allowed-tag-p ((nm str)) -> bool
+  (or (equal nm "h1") (equal nm "h2") (equal nm "h3") (equal nm "h4") (equal nm "h5") (equal nm "h6")
+      (equal nm "p") (equal nm "pre") (equal nm "code") (equal nm "blockquote")
+      (equal nm "ul") (equal nm "ol") (equal nm "li")
+      (equal nm "table") (equal nm "thead") (equal nm "tbody") (equal nm "tr") (equal nm "th") (equal nm "td")
+      (equal nm "hr") (equal nm "br") (equal nm "em") (equal nm "strong") (equal nm "del")
+      (equal nm "a") (equal nm "img") (equal nm "input")))
+
+;; True for attribute names explicitly allowed in safe Markdown HTML output (never on* handlers).
+(def- allowed-attr-p ((nm str)) -> bool
+  (or (equal nm "href") (equal nm "src") (equal nm "alt") (equal nm "title")
+      (equal nm "class") (equal nm "id") (equal nm "align") (equal nm "start")
+      (equal nm "type") (equal nm "disabled") (equal nm "checked")))
+
+;; Scans forward past ASCII spaces inside a tag header.
+(def- skip-sp ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (byte s i) 32)) (skip-sp s (fx+ i 1) n) i))
+
+;; Scans an attribute name ([a-z0-9-]+).
+(def- scan-attr-name ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    i
+    (let ((c (byte s i)))
+      (if (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 45))
+        (scan-attr-name s (fx+ i 1) n)
+        i))))
+
+;; Verifies every attribute inside a tag [i..end) is double-quoted, allowlisted, and URL-safe for href/src.
+(def- audit-tag-attrs ((s str) (i i64) (end i64)) -> bool
+  (let ((p (skip-sp s i end)))
+    (if (fx>= p end)
+      t
+      (let* ((ne (scan-attr-name s p end))
+             (aname (sub s p ne)))
+        (if (or (fx= (len aname) 0) (not (allowed-attr-p aname))
+                (fx>= (fx+ ne 1) end)
+                (not (fx= (byte s ne) 61))
+                (not (fx= (byte s (fx+ ne 1)) 34)))
+          nil
+          (let ((qend (bytes-find-byte-in s (fx+ ne 2) end 34)))
+            (if (fx< qend 0)
+              nil
+              (let ((aval (sub s (fx+ ne 2) qend)))
+                (if (and (or (equal aname "href") (equal aname "src"))
+                         (not (md/md-safe-url? aval)))
+                  nil
+                  (audit-tag-attrs s (fx+ qend 1) end))))))))))
+
+;; Verifies tag balance, strict tag/attribute allowlists, URL safety on href/src, and no raw '<'.
+(def- html-well-formed-loop ((s str) (i i64) (n i64) (stk (list str))) -> bool
+  (if (fx>= i n)
+    (null stk)
+    (let ((lt (bytes-find-byte-in s i n 60)))
+      (cond
+        ((fx< lt 0) (null stk))
+        ((fx>= (fx+ lt 1) n) nil)
+        (t
+         (let ((closing (fx= (byte s (fx+ lt 1)) 47))
+               (tstart (if (fx= (byte s (fx+ lt 1)) 47) (fx+ lt 2) (fx+ lt 1))))
+           (let* ((tend (scan-tag-name s tstart n))
+                  (nm (sub s tstart tend))
+                  (gt (scan-tag-close s tend n nil)))
+             (if (or (fx= (len nm) 0) (fx< gt 0) (not (allowed-tag-p nm)))
+               nil
+               (let* ((self-close (and (fx> gt tend) (fx= (byte s (fx- gt 1)) 47)))
+                      (attr-end (if self-close (fx- gt 1) gt)))
+                 (cond
+                   ((not (audit-tag-attrs s tend attr-end)) nil)
+                   (closing
+                    (if (and (fx= tend gt) (pairp stk) (equal (car stk) nm))
+                      (html-well-formed-loop s (fx+ gt 1) n (cdr stk))
+                      nil))
+                   ((void-tag-p nm)
+                    (and self-close (html-well-formed-loop s (fx+ gt 1) n stk)))
+                   (t
+                    (html-well-formed-loop s (fx+ gt 1) n (cons nm stk)))))))))))))
+
+;; Returns t iff rendered HTML has balanced allowlisted tags and no stray '<'.
+(def- html-well-formed-p ((html str)) -> bool
+  (html-well-formed-loop html 0 (len html) nil))
+
+;; ---------------------------------------------------------------------------
+;; 1. Block-level CommonMark + GFM tests
+;; ---------------------------------------------------------------------------
+
+;; Tests ATX headings (#..######), closing hashes, Setext headings, and thematic breaks.
+(def- t-headings-and-breaks () -> bool
+  (and
+    (check-html "# Hello" "<h1>Hello</h1>\n" "atx h1")
+    (check-html "## Two ##" "<h2>Two</h2>\n" "atx h2 closing hashes")
+    (check-html "### Three ###   " "<h3>Three</h3>\n" "atx h3 closing hashes trailing spaces")
+    (check-html "#### Four \\###" "<h4>Four ###</h4>\n" "atx escaped closing hashes")
+    (check-html "##### Five" "<h5>Five</h5>\n" "atx h5")
+    (check-html "###### Six" "<h6>Six</h6>\n" "atx h6")
+    (check-html "####### Seven is para" "<p>####### Seven is para</p>\n" "7 hashes not heading")
+    (check-html "#NoSpace" "<p>#NoSpace</p>\n" "missing space after #")
+    (check-html "#" "<h1></h1>\n" "empty h1")
+    (check-html "Setext One\n====" "<h1>Setext One</h1>\n" "setext h1")
+    (check-html "Setext Two\n----" "<h2>Setext Two</h2>\n" "setext h2")
+    (check-html "Line 1\nLine 2\n===" "<h1>Line 1\nLine 2</h1>\n" "multiline setext h1")
+    (check-html "===" "<p>===</p>\n" "bare === is paragraph")
+    (check-html "---" "<hr />\n" "hr dashes")
+    (check-html "***" "<hr />\n" "hr stars")
+    (check-html "___" "<hr />\n" "hr underscores")
+    (check-html " - - - " "<hr />\n" "hr spaced dashes")
+    (check-html "Para\n\n---" "<p>Para</p>\n<hr />\n" "hr after blank line")))
+
+;; Tests fenced (backtick, tilde, longer-fence nesting, info escaping) and indented code blocks.
+(def- t-code-blocks () -> bool
+  (and
+    (check-html "```rust\nfn main() {}\n```"
+      "<pre><code class=\"language-rust\">fn main() {}\n</code></pre>\n" "fenced backtick with lang")
+    (check-html "~~~python extra ignored\nx = 1 < 2 & 3\n~~~"
+      "<pre><code class=\"language-python\">x = 1 &lt; 2 &amp; 3\n</code></pre>\n" "fenced tilde escaping")
+    (check-html "````markdown\n```js\nalert(1)\n```\n````"
+      "<pre><code class=\"language-markdown\">```js\nalert(1)\n```\n</code></pre>\n" "longer fence nesting")
+    (check-html "  ```\n  line1\n    line2\n  ```"
+      "<pre><code>line1\n  line2\n</code></pre>\n" "fence indent stripping")
+    (check-html "```\nunclosed"
+      "<pre><code>unclosed\n</code></pre>\n" "unclosed fence extends to EOF")
+    (check-html "```not`fence```\n"
+      "<p><code>not`fence</code></p>\n" "backtick in info string is inline code")
+    (check-html "    code 1\n      code 2\n\n    code 3"
+      "<pre><code>code 1\n  code 2\n\ncode 3\n</code></pre>\n" "indented code block")
+    (check-html "Para\n    not code"
+      "<p>Para\nnot code</p>\n" "indented code cannot interrupt paragraph")
+    (check-html "\tcode via tab"
+      "<pre><code>code via tab\n</code></pre>\n" "tab indented code block")))
+
+;; Tests blockquotes (nested, lazy continuation, containing lists and code).
+(def- t-blockquotes () -> bool
+  (and
+    (check-html "> hello" "<blockquote>\n<p>hello</p>\n</blockquote>\n" "simple blockquote")
+    (check-html "> a\n> b" "<blockquote>\n<p>a\nb</p>\n</blockquote>\n" "multiline blockquote")
+    (check-html "> a\nlazy" "<blockquote>\n<p>a\nlazy</p>\n</blockquote>\n" "blockquote lazy continuation")
+    (check-html "> # Heading\noutside" "<blockquote>\n<h1>Heading</h1>\n</blockquote>\n<p>outside</p>\n"
+      "no lazy continuation after heading")
+    (check-html "> > nested\n> > > deep"
+      "<blockquote>\n<blockquote>\n<p>nested</p>\n<blockquote>\n<p>deep</p>\n</blockquote>\n</blockquote>\n</blockquote>\n"
+      "nested blockquotes")
+    (check-html ">>>triple"
+      "<blockquote>\n<blockquote>\n<blockquote>\n<p>triple</p>\n</blockquote>\n</blockquote>\n</blockquote>\n"
+      "compact triple blockquote")))
+
+;; Tests unordered/ordered lists, tight vs loose, start numbers, nesting, and GFM task lists.
+(def- t-lists-and-tasks () -> bool
+  (and
+    (check-html "- a\n- b\n- c" "<ul>\n<li>a</li>\n<li>b</li>\n<li>c</li>\n</ul>\n" "tight ul")
+    (check-html "- a\n\n- b" "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n" "loose ul")
+    (check-html "1. one\n2. two" "<ol>\n<li>one</li>\n<li>two</li>\n</ol>\n" "tight ol start 1")
+    (check-html "3) three\n4) four" "<ol start=\"3\">\n<li>three</li>\n<li>four</li>\n</ol>\n" "ol custom start")
+    (check-html "- a\n* b" "<ul>\n<li>a</li>\n</ul>\n<ul>\n<li>b</li>\n</ul>\n" "different list markers split lists")
+    (check-html "- outer\n  - inner 1\n  - inner 2\n- outer 2"
+      "<ul>\n<li>outer\n<ul>\n<li>inner 1</li>\n<li>inner 2</li>\n</ul>\n</li>\n<li>outer 2</li>\n</ul>\n"
+      "nested ul")
+    (check-html "- [ ] todo\n- [x] **done**\n- [X] ALSO\n- plain"
+      "<ul>\n<li><input type=\"checkbox\" disabled=\"\" /> todo</li>\n<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> <strong>done</strong></li>\n<li><input type=\"checkbox\" checked=\"\" disabled=\"\" /> ALSO</li>\n<li>plain</li>\n</ul>\n"
+      "gfm task list")
+    (check-html "- \\[ ] not a task"
+      "<ul>\n<li>[ ] not a task</li>\n</ul>\n" "escaped task bracket is plain text")))
+
+;; Tests GFM pipe tables with column alignments, escaped pipes, inline formatting, and row padding/truncation.
+(def- t-tables () -> bool
+  (and
+    (check-html "| Name | Left | Center | Right |\n| --- | :--- | :---: | ---: |\n| *a* | `b\\|c` | ~~d~~ | 1 |\n| short |"
+      "<table>\n<thead>\n<tr>\n<th>Name</th>\n<th align=\"left\">Left</th>\n<th align=\"center\">Center</th>\n<th align=\"right\">Right</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><em>a</em></td>\n<td align=\"left\"><code>b|c</code></td>\n<td align=\"center\"><del>d</del></td>\n<td align=\"right\">1</td>\n</tr>\n<tr>\n<td>short</td>\n<td align=\"left\"></td>\n<td align=\"center\"></td>\n<td align=\"right\"></td>\n</tr>\n</tbody>\n</table>\n"
+      "gfm aligned table with escapes and padding")
+    (check-html "A | B\n---|---\n1 | 2 | extra"
+      "<table>\n<thead>\n<tr>\n<th>A</th>\n<th>B</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table>\n"
+      "gfm table without outer pipes and extra cell truncated")
+    (check-html "| Only Header |\n| :--- |"
+      "<table>\n<thead>\n<tr>\n<th align=\"left\">Only Header</th>\n</tr>\n</thead>\n</table>\n"
+      "gfm table with empty body omits tbody")))
+
+;; ---------------------------------------------------------------------------
+;; 2. Inline CommonMark + GFM tests
+;; ---------------------------------------------------------------------------
+
+;; Tests backslash escapes, code spans, emphasis, strong, strikethrough, breaks, links, refs, images, autolinks.
+(def- t-inlines () -> bool
+  (and
+    (check-html "\\*not emph\\* and \\`not code\\`" "<p>*not emph* and `not code`</p>\n" "backslash escapes")
+    (check-html "`code` and `` `nested` `` and `` a ` b ``"
+      "<p><code>code</code> and <code>`nested`</code> and <code>a ` b</code></p>\n" "code spans multi-backtick")
+    (check-html "`` ``" "<p><code> </code></p>\n" "all-spaces code span keeps space")
+    (check-html "*emph* _emph2_ **strong** __strong2__ ***both*** ~~strike~~"
+      "<p><em>emph</em> <em>emph2</em> <strong>strong</strong> <strong>strong2</strong> <em><strong>both</strong></em> <del>strike</del></p>\n"
+      "emphasis strong and strikethrough")
+    (check-html "foo_bar_baz and foo*bar*baz"
+      "<p>foo_bar_baz and foo<em>bar</em>baz</p>\n" "intraword underscore vs star")
+    (check-html "**foo *bar*** and ***foo* bar**"
+      "<p><strong>foo <em>bar</em></strong> and <strong><em>foo</em> bar</strong></p>\n" "nested emphasis combinations")
+    (check-html "a  \nb\\\nc\nd"
+      "<p>a<br />\nb<br />\nc\nd</p>\n" "hard and soft breaks")
+    (check-html "[Alien](https://example.com \"Title\")"
+      "<p><a href=\"https://example.com\" title=\"Title\">Alien</a></p>\n" "inline link with title")
+    (check-html "[parens](https://en.wikipedia.org/wiki/Foo_(bar))"
+      "<p><a href=\"https://en.wikipedia.org/wiki/Foo_(bar)\">parens</a></p>\n" "balanced parens in link dest")
+    (check-html "[angle](<https://example.com/a b> 'single')"
+      "<p><a href=\"https://example.com/a b\" title=\"single\">angle</a></p>\n" "angle dest and single-quoted title")
+    (check-html "![Logo](https://example.com/logo.png \"Brand\")"
+      "<p><img src=\"https://example.com/logo.png\" alt=\"Logo\" title=\"Brand\" /></p>\n" "inline image")
+    (check-html "![*nested* **alt**](/img.png)"
+      "<p><img src=\"/img.png\" alt=\"nested alt\" /></p>\n" "image alt extracts plain text")
+    (check-html "[![badge](/b.svg)](https://example.com)"
+      "<p><a href=\"https://example.com\"><img src=\"/b.svg\" alt=\"badge\" /></a></p>\n" "image inside link")
+    (check-html "[outer [inner](https://a.test)](https://b.test)"
+      "<p>[outer <a href=\"https://a.test\">inner</a>](https://b.test)</p>\n" "no nested links")
+    (check-html "See [full][Ref One], [collapsed][], and [short].\n\n[ref   one]: https://one.test \"One\"\n[collapsed]: https://two.test\n[short]: https://three.test\n[short]: https://ignored.test"
+      "<p>See <a href=\"https://one.test\" title=\"One\">full</a>, <a href=\"https://two.test\">collapsed</a>, and <a href=\"https://three.test\">short</a>.</p>\n"
+      "forward full collapsed and shortcut ref links with first-wins")
+    (check-html "Visit <https://example.com/a?x=1&y=2> or <mailto:hi@example.com> or <hi@example.com>"
+      "<p>Visit <a href=\"https://example.com/a?x=1&amp;y=2\">https://example.com/a?x=1&amp;y=2</a> or <a href=\"mailto:hi@example.com\">mailto:hi@example.com</a> or <a href=\"mailto:hi@example.com\">hi@example.com</a></p>\n"
+      "uri and email autolinks")
+    (check-html "&copy; &amp; &#65; &#x42; &lt;tag&gt;"
+      "<p>© &amp; A B &lt;tag&gt;</p>\n" "html entities decoded and safely re-escaped")))
+
+;; ---------------------------------------------------------------------------
+;; 3. Typed AST, heading slugs, TOC extraction, plain text, and options
+;; ---------------------------------------------------------------------------
+
+;; Verifies typed AST constructors, heading slug deduplication, TOC extraction, and plain text.
+(def- t-ast-toc-opts () -> bool
+  (let* ((doc "# Overview\n\nHello *world*!\n\n## Overview\n\n> ### Deep **Title**!\n\n- [x] task\n\n---\n")
+         (blocks (ok-ast (md/md-parse doc) "ast parse"))
+         (toc (md/md-extract-headings blocks))
+         (opts-ids (md/make-mdopts (md/md-default-max-bytes) 64 (md/md-default-max-output-bytes) t nil))
+         (opts-br (md/make-mdopts (md/md-default-max-bytes) 64 (md/md-default-max-output-bytes) nil t))
+         (html-ids (ok-html (md/md-to-html-opts doc opts-ids) "heading ids"))
+         (html-br (ok-html (md/md-to-html-opts "line1\nline2" opts-br) "hard breaks opt"))
+         (plain (md/md-plain-text blocks)))
+    (and
+      (check (fx= (len blocks) 6) "ast top-level block count")
+      (check (match (car blocks) ((md/MdHeading lvl _) (fx= lvl 1)) (_ nil)) "first block is MdHeading 1")
+      (check (fx= (len toc) 3) "toc extracts 3 headings including inside blockquote")
+      (check (equal (md/mdheadinginfo-id (at toc 0)) "overview") "toc slug 0")
+      (check (equal (md/mdheadinginfo-id (at toc 1)) "overview-1") "toc slug 1 deduplicated")
+      (check (equal (md/mdheadinginfo-id (at toc 2)) "deep-title") "toc slug 2")
+      (check (equal (md/mdheadinginfo-text (at toc 2)) "Deep Title!") "toc plain text")
+      (check (equal (md/md-slugify "  API & Usage (v2) -- Fast!  ") "api-usage-v2-fast") "slugify cleanup")
+      (check (equal (md/md-slugify "!!!") "section") "slugify fallback")
+      (check (fx>= (string-find html-ids "<h1 id=\"overview\">Overview</h1>" 0) 0) "rendered h1 id")
+      (check (fx>= (string-find html-ids "<h2 id=\"overview-1\">Overview</h2>" 0) 0) "rendered h2 dedup id")
+      (check (fx>= (string-find html-ids "<h3 id=\"deep-title\">Deep <strong>Title</strong>!</h3>" 0) 0) "rendered h3 id")
+      (check (equal html-br "<p>line1<br />\nline2</p>\n") "hard-breaks option")
+      (check (fx>= (string-find plain "Hello world!" 0) 0) "plain text includes paragraph")
+      (check (html-well-formed-p html-ids) "heading-ids HTML well-formed"))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Security-first XSS defense (35+ attack payloads & URL allowlist)
+;; ---------------------------------------------------------------------------
+
+;; Verifies one XSS Markdown payload produces safe, well-formed HTML with only allowlisted tags/attrs and safe URLs.
+(def- check-xss-payload ((payload str) (label str)) -> bool
+  (let ((html (ok-html (md/md-to-html payload) (cat "xss " label))))
+    (and
+      (check (html-well-formed-p html) (cat "xss audit & well-formed: " label " -> " html))
+      (check (not (contains-ci-p html "<script")) (cat "xss no <script: " label))
+      (check (not (contains-ci-p html "<iframe")) (cat "xss no <iframe: " label))
+      (check (not (contains-ci-p html "<svg")) (cat "xss no <svg: " label))
+      (check (not (contains-ci-p html "<style")) (cat "xss no <style: " label))
+      (check (not (contains-ci-p html "<object")) (cat "xss no <object: " label))
+      (check (not (contains-ci-p html "<!--")) (cat "xss no html comment: " label))
+      (check (not (contains-ci-p html "href=\"javascript:")) (cat "xss no href=javascript: " label))
+      (check (not (contains-ci-p html "href=\"vbscript:")) (cat "xss no href=vbscript: " label))
+      (check (not (contains-ci-p html "href=\"data:")) (cat "xss no href=data: " label))
+      (check (not (contains-ci-p html "href=\"//")) (cat "xss no protocol-relative href: " label))
+      (check (not (contains-ci-p html "src=\"javascript:")) (cat "xss no src=javascript: " label))
+      (check (not (contains-ci-p html "src=\"data:")) (cat "xss no src=data: " label))
+      (check (not (contains-ci-p html "src=\"//")) (cat "xss no protocol-relative src: " label)))))
+
+;; Tests md-safe-url? directly plus 36 distinct XSS attack payloads across links, images, refs, code info, raw HTML.
+(def- t-xss-security () -> bool
+  (and
+    ;; Direct allowlist positive cases
+    (check (md/md-safe-url? "https://example.com/a?b=1&c=2#top") "safe https")
+    (check (md/md-safe-url? "HTTP://EXAMPLE.COM/path") "safe HTTP uppercase")
+    (check (md/md-safe-url? "mailto:alice@example.com") "safe mailto")
+    (check (md/md-safe-url? "#section-1") "safe fragment")
+    (check (md/md-safe-url? "/docs/guide.html") "safe abs path")
+    (check (md/md-safe-url? "./dir/file:colon.txt") "safe rel path with colon after slash")
+    (check (md/md-safe-url? "../up/page.html") "safe parent path")
+    (check (md/md-safe-url? "?page=2") "safe query")
+    (check (md/md-safe-url? "") "safe empty")
+    ;; Direct allowlist negative cases
+    (check (not (md/md-safe-url? "javascript:alert(1)")) "block javascript:")
+    (check (not (md/md-safe-url? "JaVaScRiPt:alert(1)")) "block mixed-case JaVaScRiPt:")
+    (check (not (md/md-safe-url? "vbscript:msgbox(1)")) "block vbscript:")
+    (check (not (md/md-safe-url? "data:text/html,<script>alert(1)</script>")) "block data:")
+    (check (not (md/md-safe-url? "data:image/svg+xml,<svg onload=alert(1)>")) "block data svg")
+    (check (not (md/md-safe-url? (cat (bytes-byte 1) "javascript:alert(1)"))) "block \\x01javascript:")
+    (check (not (md/md-safe-url? "\tjavascript:alert(1)")) "block tab javascript:")
+    (check (not (md/md-safe-url? "\njavascript:alert(1)")) "block lf javascript:")
+    (check (not (md/md-safe-url? " javascript:alert(1)")) "block leading space javascript:")
+    (check (not (md/md-safe-url? (cat "java" (bytes-byte 0) "script:alert(1)"))) "block NUL javascript:")
+    (check (not (md/md-safe-url? "&#106;avascript:alert(1)")) "block decimal entity javascript:")
+    (check (not (md/md-safe-url? "&#x6a;avascript:alert(1)")) "block hex entity javascript:")
+    (check (not (md/md-safe-url? "&#000000000000000000106;avascript:alert(1)")) "block zero-padded entity javascript:")
+    (check (not (md/md-safe-url? "&#106avascript:alert(1)")) "block semicolon-less entity javascript:")
+    (check (not (md/md-safe-url? "javascript&colon;alert(1)")) "block &colon; javascript:")
+    (check (not (md/md-safe-url? "javascript&#58;alert(1)")) "block &#58; javascript:")
+    (check (not (md/md-safe-url? "java&#x09;script:alert(1)")) "block &#x09; tab entity javascript:")
+    (check (not (md/md-safe-url? "&amp;#106;avascript:alert(1)")) "block double-encoded entity javascript:")
+    (check (not (md/md-safe-url? "&#38;#106;avascript:alert(1)")) "block numeric double-encoded entity javascript:")
+    (check (not (md/md-safe-url? "&amp;amp;amp;amp;amp;#106;avascript:alert(1)")) "block 6-layer entity smuggling")
+    (check (not (md/md-safe-url? "//evil.com/xss.js")) "block protocol-relative //")
+    (check (not (md/md-safe-url? "/\\evil.com/xss.js")) "block /\\ protocol-relative")
+    (check (not (md/md-safe-url? "\\\\evil.com/xss.js")) "block \\\\ protocol-relative")
+    (check (not (md/md-safe-url? "&#47;&#47;evil.com")) "block entity //evil.com")
+    (check (not (md/md-safe-url? "http:evil.com")) "block http: without //")
+    (check (not (md/md-safe-url? "file:///etc/passwd")) "block file:")
+    (check (not (md/md-safe-url? "blob:https://example.com/1")) "block blob:")
+    (check (not (md/md-safe-url? "https://example.com/\nfoo")) "block embedded newline in url")
+    ;; 36 Markdown XSS payloads end-to-end
+    (check-xss-payload "<script>alert(1)</script>" "01 raw script")
+    (check-xss-payload "<SCRIPT SRC=//evil.com/x.js></SCRIPT>" "02 upper script")
+    (check-xss-payload "<img src=x onerror=alert(1)>" "03 raw img onerror")
+    (check-xss-payload "<svg/onload=alert(1)>" "04 raw svg onload")
+    (check-xss-payload "<iframe src=\"javascript:alert(1)\"></iframe>" "05 raw iframe")
+    (check-xss-payload "<!-- <script>alert(1)</script> -->" "06 html comment")
+    (check-xss-payload "<style>body{background:url(javascript:alert(1))}</style>" "07 raw style")
+    (check-xss-payload "<object data=\"data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==\"></object>" "08 raw object")
+    (check-xss-payload "[click](javascript:alert(1))" "09 link javascript:")
+    (check-xss-payload "[click](JaVaScRiPt:alert(1))" "10 link mixed-case javascript:")
+    (check-xss-payload "[click](vbscript:msgbox(1))" "11 link vbscript:")
+    (check-xss-payload "[click](data:text/html,<script>alert(1)</script>)" "12 link data:text/html")
+    (check-xss-payload "[click](&#106;avascript:alert(1))" "13 link decimal entity javascript")
+    (check-xss-payload "[click](&#x6A;avascript:alert(1))" "14 link hex entity javascript")
+    (check-xss-payload "[click](javascript&colon;alert(1))" "15 link &colon; javascript")
+    (check-xss-payload "[click](java&#x09;script:alert(1))" "16 link tab entity javascript")
+    (check-xss-payload "[click](java&#x0a;script:alert(1))" "17 link lf entity javascript")
+    (check-xss-payload "[click](&amp;#106;avascript:alert(1))" "18 link double-encoded entity")
+    (check-xss-payload (cat "[click](<" (bytes-byte 1) "javascript:alert(1)>)") "19 link ctrl-byte prefix")
+    (check-xss-payload "[click](<\tjavascript:alert(1)>)" "20 link tab prefix")
+    (check-xss-payload (cat "[click](java" (bytes-byte 0) "script:alert(1))") "21 link NUL byte")
+    (check-xss-payload "[click](//evil.com/steal)" "22 link protocol-relative")
+    (check-xss-payload "[click](/\\evil.com/steal)" "23 link slash-backslash")
+    (check-xss-payload "![x](javascript:alert(1))" "24 img javascript:")
+    (check-xss-payload "![x](data:image/svg+xml,<svg onload=alert(1)>)" "25 img data svg")
+    (check-xss-payload "![x](//evil.com/track.gif)" "26 img protocol-relative")
+    (check-xss-payload "[x](https://example.com \"a\\\" onclick=\\\"alert(1)\")" "27 title quote breakout")
+    (check-xss-payload "![a\" onerror=\"alert(1)](https://example.com/a.png)" "28 alt quote breakout")
+    (check-xss-payload "[x](<https://example.com/\" onclick=\"alert(1)>)" "29 href quote breakout")
+    (check-xss-payload "```js\" onclick=\"alert(1)\ncode\n```" "30 fence lang quote breakout")
+    (check-xss-payload "<javascript:alert(1)>" "31 autolink javascript:")
+    (check-xss-payload "<data:text/html,hi>" "32 autolink data:")
+    (check-xss-payload "[ref]\n\n[ref]: javascript:alert(1)" "33 ref link javascript:")
+    (check-xss-payload "[ref]\n\n[ref]: &#106;avascript:alert(1)" "34 ref link entity javascript:")
+    (check-xss-payload "| [x](javascript:alert(1)) | <script>1</script> |\n| --- | --- |\n| ![a](data:text/html,x) | ok |" "35 table xss")
+    (check-xss-payload "> - [x] [bad](JaVaScRiPt:alert(1)) <img src=x onerror=alert(1)>" "36 nested bq task xss")
+    ;; Defense-in-depth: hand-constructed AST with malicious URL is STILL sanitized at render time!
+    (let* ((evil-ast (list (md/MdParagraph (list (md/MdLink "javascript:alert(1)" "\" onclick=\"x" (list (md/MdText "hi")))
+                                                 (md/MdImage "data:image/svg+xml,<svg>" "\" onerror=\"y" "")))))
+           (rendered (ok-html (md/md-render-html evil-ast) "direct ast sanitize")))
+      (and (check (equal rendered
+                    "<p><a href=\"\" title=\"&quot; onclick=&quot;x\">hi</a><img src=\"\" alt=\"&quot; onerror=&quot;y\" /></p>\n")
+             (cat "direct AST URL sanitization: got " rendered))
+           (check (html-well-formed-p rendered) "direct AST well-formed")))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Resource caps and anti-ReDoS correctness (pure --caps none)
+;; ---------------------------------------------------------------------------
+
+;; Tests max-bytes, max-depth (blockquotes, lists, emphasis, images, direct AST), max-output-bytes, and invalid opts.
+(def- t-limits () -> bool
+  (let* ((small-in (md/make-mdopts 10 64 65536 nil nil))
+         (small-depth (md/make-mdopts 65536 4 65536 nil nil))
+         (small-out (md/make-mdopts 65536 64 12 nil nil))
+         (bad-mb (md/make-mdopts -1 64 65536 nil nil))
+         (bad-md0 (md/make-mdopts 65536 0 65536 nil nil))
+         (bad-mdhi (md/make-mdopts 65536 999 65536 nil nil))
+         (bad-mo (md/make-mdopts 65536 64 -1 nil nil))
+         (big-mo (md/make-mdopts 65536 64 999999999 nil nil)))
+    (and
+      (check-err (md/md-parse-opts "01234567890" small-in) "max-bytes" "input exceeds max-bytes")
+      (check (r/ok-p (md/md-parse-opts "0123456789" small-in)) "input at exact max-bytes")
+      (check-err (md/md-parse-opts "> > > > > too deep" small-depth) "max depth" "blockquote exceeds max-depth")
+      (check (r/ok-p (md/md-parse-opts "> > > > ok" small-depth)) "blockquote at exact max-depth")
+      (check-err (md/md-parse-opts "- a\n  - b\n    - c\n      - d\n        - e" small-depth) "max depth" "list exceeds max-depth")
+      (check-err (md/md-parse-opts "*a *b *c *d *e* d* c* b* a*" small-depth) "max depth" "emphasis exceeds max-depth")
+      (check-err (md/md-parse-opts (repeat-str ">" 10000) (md/md-default-opts)) "max depth" "10k > rejected cleanly")
+      (check-err (md/md-to-html-opts "hello world!!" small-out) "max-output-bytes" "html exceeds max-output-bytes")
+      (check-err (md/md-to-html-opts "&&&&" small-out) "max-output-bytes" "entity expansion capped")
+      (check-err (md/md-parse-opts "hi" bad-mb) "invalid max-bytes" "negative max-bytes")
+      (check-err (md/md-parse-opts "hi" bad-md0) "invalid max-depth" "zero max-depth")
+      (check-err (md/md-parse-opts "hi" bad-mdhi) "invalid max-depth" "excessive max-depth")
+      (check-err (md/md-to-html-opts "hi" bad-mo) "invalid max-output-bytes" "negative max-output-bytes")
+      (check (equal (ok-html (md/md-to-html-opts "ok" big-mo) "clamp >64MiB cap") "<p>ok</p>\n") "clamp output cap")
+      ;; Direct AST deeper than max-depth fails cleanly in md-render-html-opts without raising
+      (let ((deep-ast (list (md/MdBlockQuote (list (md/MdBlockQuote (list (md/MdBlockQuote
+                        (list (md/MdBlockQuote (list (md/MdBlockQuote nil))))))))))))
+        (check-err (md/md-render-html-opts deep-ast small-depth) "max depth" "render deep AST fails cleanly"))
+      ;; URL 64 KiB length ceiling in md-safe-url?
+      (check (md/md-safe-url? (cat "https://a.test/" (repeat-str "a" 65521))) "exact 65536 B URL accepted")
+      (check (not (md/md-safe-url? (cat "https://a.test/" (repeat-str "a" 65522)))) "65537 B URL rejected")
+      ;; HIGH-2: GFM wide-header table padding bomb fails cleanly at table cell cap without OOM
+      (check-err (md/md-to-html (cat "|" (repeat-str "a|" 10000) "\n|" (repeat-str "-|" 10000) "\n" (repeat-str "x\n" 20000)))
+        "table cell limit" "80KB 10k-col x 20k-row table bomb rejected cleanly")
+      ;; HIGH-3: exact 2,396,744 *_ repeats return clean Err instead of uncaught Vector size out of range
+      (check-err (md/md-to-html (repeat-str "*_" 2396744)) "too many emphasis delimiters"
+        "2396744 *_ repeats return clean Err")
+      ;; MEDIUM: nested blockquote and list lazy continuation correctness (including interleaved > lines)
+      (check-html "> > a\nx\ny\n> b"
+        "<blockquote>\n<blockquote>\n<p>a\nx\ny\nb</p>\n</blockquote>\n</blockquote>\n"
+        "nested blockquote lazy chunk followed by outer > line")
+      (check-html "> > a\nx\n---"
+        "<blockquote>\n<blockquote>\n<p>a\nx</p>\n</blockquote>\n</blockquote>\n<hr />\n"
+        "nested blockquote lazy chunk stops before ---")
+      (check-html "- - a\nx\ny"
+        "<ul>\n<li>\n<ul>\n<li>a\nx\ny</li>\n</ul>\n</li>\n</ul>\n"
+        "nested list lazy continuation chunk"))))
+
+;; Tests large 10,000-byte anti-ReDoS adversarial patterns finish cleanly with exact output.
+(def- t-redos-correctness () -> bool
+  (let* ((s-stars (repeat-str "*" 10000))
+         (s-brks (repeat-str "[" 10000))
+         (s-ticks (repeat-str "`" 10000))
+         (s-nested-brks (cat (repeat-str "[" 5000) (repeat-str "]" 5000)))
+         (s-open-em (repeat-str "*a " 3000))
+         (s-close-em (repeat-str "a* " 3000))
+         (s-link-bomb (cat (repeat-str "[" 4000) (repeat-str "[x](https://a.test)" 200)))
+         (s-tail-bomb (cat (repeat-str "[a](" 2000) ")"))
+         (h-stars (ok-html (md/md-to-html s-stars) "10k stars"))
+         (h-brks (ok-html (md/md-to-html s-brks) "10k brackets"))
+         (h-ticks (ok-html (md/md-to-html s-ticks) "10k backticks"))
+         (h-nested (ok-html (md/md-to-html s-nested-brks) "5k nested brackets"))
+         (h-open (ok-html (md/md-to-html s-open-em) "3k open emph"))
+         (h-close (ok-html (md/md-to-html s-close-em) "3k close emph"))
+         (h-lbm (ok-html (md/md-to-html s-link-bomb) "4k outer + 200 links"))
+         (h-tbm (ok-html (md/md-to-html s-tail-bomb) "2k inline link tails")))
+    (and
+      (check (equal h-stars (cat "<hr />\n")) "10k stars is thematic break")
+      (check (equal (ok-html (md/md-to-html (cat "x " s-stars)) "x + 10k stars") (cat "<p>x " s-stars "</p>\n"))
+        "x + 10k stars stays literal")
+      (check (equal h-brks (cat "<p>" s-brks "</p>\n")) "10k brackets literal")
+      (check (equal h-ticks "<pre><code></code></pre>\n") "10k backticks is empty fence")
+      (check (equal (ok-html (md/md-to-html (cat "x " s-ticks)) "x + 10k backticks") (cat "<p>x " s-ticks "</p>\n"))
+        "x + 10k backticks stays literal")
+      (check (equal h-nested (cat "<p>" s-nested-brks "</p>\n")) "5k nested brackets literal")
+      (check (and (html-well-formed-p h-open) (html-well-formed-p h-close)
+                  (html-well-formed-p h-lbm) (html-well-formed-p h-tbm))
+        "all ReDoS outputs well-formed"))))
+
+;; An autolink closes any earlier link opener, but does not close image descriptions.
+(def test-autolink-nesting () -> bool
+  (and
+    (check-html "[see <https://example.org>](/doc)"
+      "<p>[see <a href=\"https://example.org\">https://example.org</a>](/doc)</p>\n" "URI autolink wins over outer link")
+    (check-html "[see <me@example.org>][doc]\n\n[doc]: /doc"
+      "<p>[see <a href=\"mailto:me@example.org\">me@example.org</a>]<a href=\"/doc\">doc</a></p>\n"
+      "email autolink wins over outer reference; following shortcut is independent")
+    (check-html "![see <https://example.org>](/img)"
+      "<p><img src=\"/img\" alt=\"see https://example.org\" /></p>\n" "autolink text is preserved inside an image description")))
+
+;; CommonMark email domains are DNS-style labels; dots are allowed in the local part.
+(def test-email-autolink-domain () -> bool
+  (and
+    (check-html "<me@-example.org> <me@example-.org> <me@example..org>"
+      "<p>&lt;me@-example.org&gt; &lt;me@example-.org&gt; &lt;me@example..org&gt;</p>\n" "invalid domain labels stay literal")
+    (check-html "<.me@example.org> <me@local>"
+      "<p><a href=\"mailto:.me@example.org\">.me@example.org</a> <a href=\"mailto:me@local\">me@local</a></p>\n" "valid CommonMark email autolinks")
+    (let* ((label (repeat-str "a" 63))
+           (addr (cat "me@" label ".org")))
+      (and (check-html (cat "<" addr ">") (cat "<p><a href=\"mailto:" addr "\">" addr "</a></p>\n") "63-byte domain label")
+           (check-html (cat "<me@x" label ".org>") (cat "<p>&lt;me@x" label ".org&gt;</p>\n") "64-byte domain label")))))
+
+;; In GFM tables, the backslash directly before a pipe escapes it regardless of preceding backslashes.
+(def test-table-pipe-parity () -> bool
+  (and (check-html "first | second\n--- | ---\na\\\\|b\nc\\|d | e\n| `a\\\\|b` | [x\\\\|z](y) |\nf | y\\\\|"
+         (cat "<table>\n<thead>\n<tr>\n<th>first</th>\n<th>second</th>\n</tr>\n</thead>\n<tbody>\n"
+              "<tr>\n<td>a|b</td>\n<td></td>\n</tr>\n<tr>\n<td>c|d</td>\n<td>e</td>\n</tr>\n"
+              "<tr>\n<td><code>a\\|b</code></td>\n<td><a href=\"y\">x|z</a></td>\n</tr>\n"
+              "<tr>\n<td>f</td>\n<td>y|</td>\n</tr>\n</tbody>\n</table>\n")
+         "GFM escaped pipes in text, code, links, and at end of row")
+       (check-html "a\\\\|b\n--|--" "<p>a\\|b\n--|--</p>\n" "escaped header pipe does not create a second cell")))
+
+;; GFM strikethrough pairs matching runs of one or two tildes, never longer or mismatched runs.
+(def test-single-tilde-strike () -> bool
+  (and (check-html "~one~ and ~~two~~" "<p><del>one</del> and <del>two</del></p>\n" "GFM single and double tilde pairs")
+       (check-html "~no~~\n\n~~no~" "<p>~no~~</p>\n<p>~~no~</p>\n" "mismatched runs stay literal")
+       (check-html "~a ~~b~" "<p>~a ~~b~</p>\n" "mismatched opener blocks an earlier opener")
+       (check-html "~a *b~~ c*" "<p>~a *b~~ c*</p>\n" "mismatched runs disable intervening delimiters")
+       (check-html "~1~ ~2~~ ~~3~ ~~4~~" "<p><del>1</del> ~2~~ ~~3~ <del>4</del></p>\n" "mismatches leave surrounding strike pairs intact")
+       (check-html "~~.~(~.~ a~~" "<p><del>.<del>(</del>.~ a</del></p>\n" "tilde search bound preserves the outer matching pair")
+       (check-html "text ~~~no~~~" "<p>text ~~~no~~~</p>\n" "long inline tilde runs stay literal")))
+
+;; Repeats string s n times by doubling in O(log n) steps for multi-megabyte regression inputs.
+(def- repeat-fast ((s str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) s)
+    ((fx= (fxand n 1) 0) (repeat-fast (cat s s) (fxshr n 1)))
+    (t (cat s (repeat-fast (cat s s) (fxshr n 1))))))
+
+;; Regression tests for r16 text-format optimization review findings (HIGH-1, MEDIUM-2..4, LOW-6).
+(def test-r16-review-regressions () -> bool
+  (let* ((nl-over-8m (repeat-fast "\n" 8388609))
+         (stars-128 (repeat-fast "*" 128))
+         (stars-130 (repeat-fast "*" 130))
+         (stars-131072 (repeat-fast "*" 131072))
+         (stars-131074 (repeat-fast "*" 131074))
+         (pairs-250001 (repeat-fast "*a* " 250001))
+         (strong-250001 (repeat-fast "**a** " 250001)))
+    (and
+      ;; HIGH-1: > 8,388,608 lines under 16 MiB cap must not exceed the 33,554,432-element vector cap.
+      (check-html nl-over-8m "" "HIGH-1 8,388,609 newlines md-to-html")
+      (check (null (ok-ast (md/md-parse nl-over-8m) "HIGH-1 8,388,609 newlines md-parse"))
+        "HIGH-1 8,388,609 newlines parses to empty AST")
+      ;; MEDIUM-2: indented bullet lines (> 3 cols) remain lazy continuations of a preceding list item.
+      (check-html "-    a\n    -\n" "<ul>\n<li>a\n-</li>\n</ul>\n" "MEDIUM-2 dash list lazy continuation")
+      (check-html "1.   n\n    -\n" "<ol>\n<li>n\n-</li>\n</ol>\n" "MEDIUM-2 ordered list lazy continuation")
+      (check-html "10.  n\n    - x\n" "<ol start=\"10\">\n<li>n\n- x</li>\n</ol>\n" "MEDIUM-2 2-digit ordered lazy continuation")
+      (check-html "+    n\n\t-\n" "<ul>\n<li>n\n-</li>\n</ul>\n" "MEDIUM-2 tab-indented lazy continuation")
+      (check-html "> -    a\n>     -\n" "<blockquote>\n<ul>\n<li>a\n-</li>\n</ul>\n</blockquote>\n"
+        "MEDIUM-2 blockquote list lazy continuation")
+      ;; MEDIUM-3: huge nested star runs must never overflow packed open-count bits and must enforce max-depth.
+      (check (r/ok-p (md/md-to-html (cat stars-128 "a" stars-128))) "MEDIUM-3 64 nested strong stays within default depth")
+      (check-err (md/md-to-html (cat stars-130 "a" stars-130)) "max depth exceeded" "MEDIUM-3 65 nested strong exceeds depth")
+      (check-err (md/md-to-html (cat stars-131072 "a" stars-131072)) "max depth exceeded" "MEDIUM-3 131072 stars depth error")
+      (check-err (md/md-to-html (cat "*x " stars-131074 "a" stars-131074 " y*")) "max depth exceeded"
+        "MEDIUM-3 131074 stars inside emph depth error")
+      ;; MEDIUM-4: md-to-html fast path enforces the same 500,000 emphasis-delimiter cap as md-parse.
+      (check-err (md/md-to-html pairs-250001) "too many emphasis delimiters" "MEDIUM-4 md-to-html *a* delimiter cap")
+      (check-err (md/md-parse pairs-250001) "too many emphasis delimiters" "MEDIUM-4 md-parse *a* delimiter cap")
+      (check-err (md/md-to-html strong-250001) "too many emphasis delimiters" "MEDIUM-4 md-to-html **a** delimiter cap")
+      (check-err (md/md-parse strong-250001) "too many emphasis delimiters" "MEDIUM-4 md-parse **a** delimiter cap")
+      ;; LOW-6: lazy blockquote continuation line does not form a GFM table delimiter row (matches cmark-gfm).
+      (check-html "> a | b\n---|---\n" "<blockquote>\n<p>a | b\n---|---</p>\n</blockquote>\n"
+        "LOW-6 lazy blockquote line stays paragraph"))))
+
+;; Runs every test group and returns "ALL_TESTS_PASSED" on complete success.
+(def main () -> str
+  (if (and (test-autolink-nesting)
+           (test-email-autolink-domain)
+           (test-table-pipe-parity)
+           (test-single-tilde-strike)
+           (test-r16-review-regressions)
+           (t-headings-and-breaks)
+           (t-code-blocks)
+           (t-blockquotes)
+           (t-lists-and-tasks)
+           (t-tables)
+           (t-inlines)
+           (t-ast-toc-opts)
+           (t-xss-security)
+           (t-limits)
+           (t-redos-correctness))
+    "ALL_TESTS_PASSED"
+    (error "markdown_test failed")))

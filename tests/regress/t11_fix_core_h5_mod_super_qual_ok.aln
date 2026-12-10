@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 Core-H5: a `:super` clause written inside `(module m ...)`. Module flattening used to walk the
+;; trait body as a flat method list, so it qualified the supertrait spec `(m1/Eq a)` as if `m1/Eq` were a
+;; method name of `m` and rejected the whole declaration. The keyword and its spec name no method at all; only
+;; the supertrait's own name is resolved, in `m`'s scope.
+(module m1 (export Eq eqv) (trait (Eq a) (eqv ((x a) (y a)) -> bool)))
+(module m (export Ord cmp)
+  (import m1)
+  (trait (Ord a) :super (m1/Eq a) (cmp ((x a) (y a)) -> i64)))
+(import m1)
+(import m)
+
+(impl (m1/Eq i64) (def eqv ((x i64) (y i64)) -> bool (equal x y)))
+(impl (m/Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(def (ranked (a m/Ord)) ((x a) (y a)) -> i64 (if (eqv x y) 0 (cmp x y)))
+
+(def main () -> (list any) (list (eqv 1 1) (cmp 2 1) (ranked 7 7) (ranked 7 2)))

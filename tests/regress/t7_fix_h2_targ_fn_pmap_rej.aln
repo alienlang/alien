@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; H-2: the same laundering inside a pmap worker lambda is rejected.
+(def run-pure ((f (fn (i64) i64 ())) (x i64)) -> i64 (f x))
+(def g2 ((h (fn (any i64) i64 ())) (a any)) -> i64 (h a 1))
+(def dyn ((v any)) -> any v)
+(def io-inc ((x i64)) -> i64 !io (progn (print "IO-VIA-TARG-FN-PMAP") (+ x 1)))
+(def main () (!io !dyn !actors) (let ((g (dyn io-inc))) (pmap (lambda (x) (g2 run-pure g)) (list 1 2))))

@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A fix: a type variable never keeps the element types of a heterogeneous list literal, because it can
+;; later hold other lists: `pick` binds `a` from `(list 1 "a")`, yet its result may be `(x 2.5)`. Trusting the
+;; first literal's element types would type that result as `(list (or i64 str))`; the call is rejected instead.
+(def f ((xs (list (or i64 str)))) -> i64 (len xs))
+
+(def (pick a) ((c bool) (x a) (y a)) -> a (if c x y))
+
+(def main ((c bool)) -> i64 (f (pick c (list 1 "a") (list 'x 2.5))))

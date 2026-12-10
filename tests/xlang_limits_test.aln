@@ -1,0 +1,118 @@
+(import crypto :as crypto)
+(import sjson :as json)
+(import regex :as rx)
+(import result :as r)
+
+;; Build large strings without adding binary fixtures to the repository.
+(def- repeated ((byte-text str) (n i64)) -> str
+  (cond ((fx= n 0) "")
+        ((fx= n 1) byte-text)
+        (t (let ((half (repeated byte-text (fx/ n 2))))
+             (if (fx= (fxand n 1) 0) (cat half half) (cat half half byte-text))))))
+
+;; Fill the remaining fixture with ASCII A; the builder can represent input larger than the output limit.
+(def- fill-a ((n i64) (chunk str) (suffix str) (out !strbuf)) -> str
+  (if (fx<= n (len chunk))
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-slice! out chunk 0 n) suffix))
+    (fill-a (fx- n (len chunk)) chunk suffix (strbuf-push-str! out chunk))))
+
+;; Produce a fixture with optional invalid prefix and a selected terminal quantum.
+(def- raw-a ((prefix str) (n i64) (suffix str)) -> str
+  (let ((chunk (repeated "A" 1048576))
+        ((out !strbuf) (strbuf-push-str! (strbuf-new (fx+ n (fx+ (len prefix) (len suffix)))) prefix)))
+    (fill-a n chunk suffix out)))
+
+;; Compare the entire diagnostic, not just the presence of a size-related phrase.
+(def- limit-error? ((answer any)) -> bool
+  (and (eq (at answer 0) 'err)
+    (equal (at answer 1) "String length limit exceeded (limit 67108864 bytes)\n")))
+
+;; Check both sides of the limit, including a final delimiter and an escaped span crossing it.
+(def- json-limit () -> bool !try
+  (let* ((plain (repeated "a" 67108862))
+         (exact (json/encode plain)))
+    (and (fx= (len exact) 67108864) (fx= (byte exact 0) 34) (fx= (byte exact 67108863) 34)
+      (limit-error? (xa-try (lambda () (json/encode (cat plain "a")))))
+      (limit-error? (xa-try (lambda () (json/encode (vec (sub plain 0 67108861))))))
+      (limit-error? (xa-try (lambda () (json/encode (cat plain "\n")))))
+      (limit-error? (xa-try (lambda () (json/encode-pretty (cat plain "a"))))))))
+
+;; Ensure a large container reports the string limit, not the larger builder's bounds error.
+(def- json-container-limit () -> bool !try
+  (let ((full (repeated "a" 67108864)))
+    (limit-error? (xa-try (lambda () (json/encode (vec full full full full full)))))))
+
+;; Encode exactly 64 MiB, then reject one extra raw byte in every public Base64 dialect.
+(def- encode-limit () -> bool !try
+  (let* ((src (repeated "a" 50331648))
+         (encoded (crypto/base64-encode src))
+         (over (cat src "a")))
+    (and (fx= (len encoded) 67108864) (string-eq-at encoded 67108860 "YWFh")
+      (limit-error? (xa-try (lambda () (crypto/base64-encode over))))
+      (limit-error? (xa-try (lambda () (crypto/base64url-encode over))))
+      (limit-error? (xa-try (lambda () (crypto/base64url-nopad-encode over)))))))
+
+;; The larger raw-string APIs can supply 200 MiB; output sizing must fail before reserve.
+(def- encode-large-input () -> bool !try
+  (let ((src (raw-a "" 209715200 "")))
+    (limit-error? (xa-try (lambda () (crypto/base64-encode src))))))
+
+;; An exact-size decoded payload has 64 MiB of zero bytes, including the terminal quantum.
+(def- decoded-limit-ok? ((decoded (r/Result str str))) -> bool
+  (match decoded
+    ((r/Ok raw) (and (fx= (len raw) 67108864) (fx= (byte raw 0) 0) (fx= (byte raw 67108863) 0)))
+    ((r/Err _msg) nil)))
+
+;; Account for terminal '=' bytes, and preserve malformed input errors even above the output cap.
+(def- decode-limit () -> bool !try
+  (and (decoded-limit-ok? (crypto/base64-decode (raw-a "" 89478484 "AA==")))
+    (decoded-limit-ok? (crypto/base64url-nopad-decode (raw-a "" 89478484 "AA")))
+    (limit-error? (xa-try (lambda () (crypto/base64-decode (raw-a "" 89478484 "AAA=")))))
+    (limit-error? (xa-try (lambda () (crypto/base64url-nopad-decode (raw-a "" 89478484 "AAA")))))
+    (equal (crypto/base64-decode (raw-a "!" 89478483 "AAA=")) (r/Err "crypto: invalid base64 character"))
+    (equal (crypto/base64url-decode (raw-a "" 89478484 "AAB=")) (r/Err "crypto: non-canonical base64 padding"))
+    (equal (crypto/base64url-nopad-decode (raw-a "" 89478484 "AA+")) (r/Err "crypto: invalid base64url character"))))
+
+;; A 64 MiB malformed input below the decoded-output cap exercises the ordinary decode path.
+(def- invalid-input () -> str
+  (raw-a "!" 67108863 ""))
+
+;; Control run for ALLOC_BYTES: build and consume the same input without decoding.
+(def base64-alloc-control () -> str
+  (let ((s (invalid-input)))
+    (if (and (fx= (byte s 0) 33) (fx= (byte s 67108863) 65)) "BASE64_ALLOC_OK" "FAIL control input")))
+
+;; Only a small builder and table may be allocated before rejecting the first quantum.
+(def base64-alloc-reject () -> str
+  (if (equal (crypto/base64-decode (invalid-input)) (r/Err "crypto: invalid base64 character"))
+      "BASE64_ALLOC_OK" "FAIL first quantum"))
+
+;; Pure-literal regex $0 expansion must report the 64 MiB string limit before strbuf reserve (never OOB).
+(def- regex-elit-limit () -> bool !try
+  (match (rx/regex-compile (repeated "a" 64))
+    ((r/Err _e) nil)
+    ((r/Ok re)
+     (let* ((s (repeated "a" 64))
+            (tpl-over (repeated "$0" 5000000))
+            (tpl-exact (repeated "$0" 1048576))
+            (exact (rx/regex-replace re s tpl-exact))
+            ;; 2^20 - 1 copies of $0 plus 64 "$$" expand to exactly 64 MiB, but the O(1) bound exceeds it (exact pass).
+            (tpl-slow (cat (repeated "$0" 1048575) (repeated "$$" 64)))
+            (slow (rx/regex-replace re s tpl-slow))
+            ;; Group refs above $0 expand to "" for a pure literal, so 2^24 copies of $1 must not trip the limit.
+            (refs (rx/regex-replace re s (repeated "$1" 16777216))))
+       (and (fx= (len exact) 67108864)
+            (fx= (len slow) 67108864)
+            (fx= (len refs) 0)
+            (limit-error? (xa-try (lambda () (rx/regex-replace re s tpl-over))))
+            (limit-error? (xa-try (lambda () (rx/regex-replace re (cat "x" s) tpl-exact)))))))))
+
+;; Main checks all length and error boundaries; run the allocation cases separately for clean heap counters.
+(def main () -> str !try
+  (cond ((not (json-limit)) "FAIL JSON limit")
+        ((not (json-container-limit)) "FAIL JSON container limit")
+        ((not (encode-limit)) "FAIL Base64 encode limit")
+        ((not (encode-large-input)) "FAIL Base64 large input")
+        ((not (decode-limit)) "FAIL Base64 decode limit")
+        ((not (regex-elit-limit)) "FAIL Regex elit limit")
+        (t "EXP_XLANG_LIMITS_OK")))

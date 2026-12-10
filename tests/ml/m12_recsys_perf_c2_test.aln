@@ -1,0 +1,160 @@
+;;; Bit-exact live FeatureSpec parity and batch cleanup. PERF_C2_RT selects the daemon (default: the ext/ml build cache).
+(import ml.featprep :as fp)
+(import ml.featprep_rt :as prep)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.recsys :as rec)
+(import sh :as sh)
+(import str :as s)
+
+;; Stops on unexpected RPC errors with the daemon diagnostic.
+(def- ok ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cdr r))))
+
+;; Checks exact values (raw bytes for tensor comparisons).
+(def- same ((label str) (want any) (got any)) -> bool
+  (if (equal want got) t (error (cat label ": expected " (str want) "; got " (str got)))))
+
+;; Drops all handles owned by one result or fixture.
+(def- free! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (progn (ok (rt/rt-free sess (car hs))) (free! sess (cdr hs)))))
+
+;; Reports the daemon's live handle count, including inputs borrowed by a batch.
+(def- active ((sess rt/RtSession)) -> str (!io !net !try)
+  (get (ok (rt/rt-info sess)) "active_handles"))
+
+;; Downloads a handle verbatim for exact comparison (including signed zero).
+(def- raw ((sess rt/RtSession) (h i64)) -> str (!io !fs-ro !net !try)
+  (ok (rt/rt-download-bytes sess h)))
+
+;; Compares each sparse output with its standalone reference and checks offset sharing.
+(def- sparse-parity! ((sess rt/RtSession) (bags (list rec/CsrBag)) (refs (list i64)) (off i64)) -> bool
+  (!io !fs-ro !net !try)
+  (if (null refs) (same "sparse output count" nil bags)
+    (let ((bag (car bags)))
+      (same "shared offsets" off (ten/tensor-rt-handle (rec/csrbag-offsets bag)))
+      (same "sparse value bits" (raw sess (car refs)) (raw sess (ten/tensor-rt-handle (rec/csrbag-values bag))))
+      (sparse-parity! sess (cdr bags) (cdr refs) off))))
+
+;; Runs the same mixed scalar spec with uploaded and resident operands, including zero rows.
+(def- parity! ((sess rt/RtSession) (n i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (f64-vec-from-list '(2.0 -7.0 9.0 1.0 1.0 0.5 1.25 1.0e-9 -0.0 -9.0 9.0 0.0 0.0 0.0 0.0 1.0)))
+         (d0 (f32-vec-make n 7.25)) (d1 (f32-vec-make n -0.0))
+         (a (i64-vec-make n -4503599627370523)) (b (i64-vec-make n 13))
+         (text (if (fx= n 0) "" (cat (bytes-byte 0) ";r:0\n")))
+         (offsets (put (i64-vec-make (fx+ n 1) (len text)) 0 0))
+         (seed '(4294967295 . 4294967295))
+         (ah (ok (rt/rt-upload-i64 sess a))) (bh (ok (rt/rt-upload-i64 sess b)))
+         (vh (ok (prep/vocab-build! sess bh nil 1)))
+         (cfg-h (ok (rt/rt-upload-f64 sess cfg)))
+         (h0 (ok (rt/rt-upload-f32 sess d0))) (h1 (ok (rt/rt-upload-f32 sess d1)))
+         (oh (ok (rt/rt-upload-i64 sess offsets)))
+         (th (ok (rt/rt-upload-bytes sess 'u8 (len text) text)))
+         (dense (ok (prep/dense-transform! sess cfg-h (list h0 h1))))
+         (refs (list (ok (prep/hash-bucket! sess 'murmur32 '(17 . 0) 109 ah nil))
+                     (ok (prep/hashed-cross! sess seed 117 (list bh ah bh)))
+                     (ok (prep/vocab-remap! sess ah vh 31 seed))
+                     (ok (prep/hash-bucket! sess 'xxh64 seed 103 oh th))))
+         (spec (fp/make-featurespec
+                 (list (fp/make-densefeature "d0" (f64-vec-from-list '(2.0 -7.0 9.0 1.0 1.0 0.5 1.25 1.0e-9)))
+                       (fp/make-densefeature "d1" (f64-vec-from-list '(-0.0 -9.0 9.0 0.0 0.0 0.0 0.0 1.0))))
+                 (list (fp/make-sparsefeature 'ids '("a") 'murmur32 '(17 . 0) 109 0 0 nil nil)
+                       (fp/make-sparsefeature 'cross '("b" "a" "b") 'xxh64 seed 117 0 0 nil nil)
+                       (fp/make-sparsefeature 'vocab '("a") 'xxh64 seed 31 vh 0 nil nil)
+                       (fp/make-sparsefeature 'bytes '("text") 'xxh64 seed 103 0 0 nil nil))))
+         (cols (map "d0" d0 "d1" d1 "a" a "b" (ten/tensor-from-rt-handle bh 'i64 (list n 1))
+                    "text" (fp/make-bytecolumn offsets text)))
+         (live (active sess))
+         (out (ok (prep/featprep-run! sess spec cols n)))
+         (sparse (prep/featurebatch-sparse out))
+         (hs (prep/featurebatch-handles out))
+         (off (ten/tensor-rt-handle (rec/csrbag-offsets (car sparse))))
+         (identity (ok (rt/rt-arange sess 'i64 (fx+ n 1)))))
+    (same "dense bits" (raw sess dense) (raw sess (ten/tensor-rt-handle (prep/featurebatch-dense out))))
+    (same "identity offsets" (raw sess identity) (raw sess off))
+    (sparse-parity! sess sparse refs off)
+    (same "dense + 4 values + one shared offsets" 6 (len hs))
+    (free! sess (cons identity hs))
+    (same "no temporary handles after success" live (active sess))
+    (let* ((bad (put cols "text" (fp/make-bytecolumn (i64-vec-make (fx+ n 1) 1) text)))
+           (res (prep/featprep-run! sess spec bad n)))
+      (same "malformed offsets rejected after other ops" 'err (car res))
+      (same "no temporary handles after failure" live (active sess)))
+    (free! sess (append refs (list ah bh vh cfg-h h0 h1 oh th dense)))
+    (same "all fixtures freed" "0" (active sess))))
+
+;; Malformed hex fails inside the batch and releases both its partial result and earlier regs.
+(def- load-errors! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let ((r (rt/rt-batch-run sess nil '(0 1) '("LOAD_FEATURE f32 1 0000803f" "LOAD_FEATURE u8 1 0z"))))
+    (same "malformed hex error" 'err (car r))
+    (same "reached the decoder" t (s/ends-with (cdr r) "invalid batch feature payload byte"))
+    (same "malformed batch rolled back" "0" (active sess))))
+
+;; Bounded host lists keep stable suffix deduplication and expose exact output extents.
+(def- lists! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ids (ten/tensor-from-i64-list '(8) '(8 9 7 9 8 5 5 8)))
+         (offsets (ten/tensor-from-i64-list '(4) '(0 5 5 8)))
+         (bag (rec/make-csrbag 3 ids offsets nil))
+         (spec (fp/make-featurespec nil
+                 (list (fp/make-sparsefeature 'list '("jag") 'xxh64 '(0 . 0) 0 0 4 t t))))
+         (out (ok (prep/featprep-run! sess spec (map "jag" bag) 3)))
+         (csr (car (prep/featurebatch-sparse out)))
+         (v (rec/csrbag-values csr)) (o (rec/csrbag-offsets csr))
+         (hs (prep/featurebatch-handles out)))
+    (same "list nnz" '(5) (ten/tensor-shape v))
+    (same "list suffix bits" (i64-vec-from-list '(9 7 8 5 8))
+          (ok (rt/rt-download-i64 sess (ten/tensor-rt-handle v))))
+    (same "list offsets" (i64-vec-from-list '(0 3 3 5))
+          (ok (rt/rt-download-i64 sess (ten/tensor-rt-handle o))))
+    (same "no unused shared offsets" 3 (len hs))
+    (free! sess hs)
+    (same "list outputs released" "0" (active sess))))
+
+;; Large boxed IDs must use the existing error result rather than escape the call.
+(def- boxed-id! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((spec (fp/make-featurespec nil
+                 (list (fp/make-sparsefeature 'ids '("id") 'xxh64 '(0 . 0) 17 0 0 nil nil))))
+         (r (prep/featprep-run! sess spec (map "id" (i64-vec-from-list '(1152921504606846976))) 1)))
+    (same "boxed id error result" 'err (car r))
+    (same "boxed id error allocates no handles" "0" (active sess))))
+
+;; Exercises an odd-width small tile and the formerly parallel GEMV crossover.
+(def- dense-dispatch! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (ok (rt/rt-fill sess 'f32 256 0.25)))
+         (b (ok (rt/rt-fill sess 'f32 131072 0.125)))
+         (bias (ok (rt/rt-fill sess 'f32 512 0.5)))
+         (ops (list (cat "GEMM_EPI relu h:" (str a) " h:" (str b) " h:" (str bias) " none 1 512 256 0 0")
+                    (cat "GEMM_EPI relu h:" (str a) " h:" (str b) " h:" (str bias) " none 12 31 17 0 0")
+                    (cat "BMM h:" (str a) " h:" (str b) " 1 1 512 256 0 0")))
+         (hs (ok (rt/rt-batch-run sess nil '(0 1 2) ops)))
+         (gemv (ok (rt/rt-download-f32 sess (car hs))))
+         (small (ok (rt/rt-download-f32 sess (cadr hs))))
+         (bmm (ok (rt/rt-download-f32 sess (at hs 2)))))
+    (same "fused GEMV" (f32-vec-make 512 8.5) gemv)
+    (same "odd width fused tile" (f32-vec-make 372 1.03125) small)
+    (same "single-batch GEMV" (f32-vec-make 512 8.0) bmm)
+    (same "small dense ops never initialize the pool" "0" (get (ok (rt/rt-info sess)) "pool_threads"))
+    (free! sess (append hs (list a b bias)))
+    (same "dense results released" "0" (active sess))))
+
+;; Uses PERF_C2_RT when set, else the ext/ml build cache, which is rebuilt whenever any ext/ml source changes, so the
+;; suite never runs an absent or stale prebuilt build/ daemon.
+(def- daemon-bin! () -> str (!fs !fs-ro !exec)
+  (let ((env (sh/getenv-or "PERF_C2_RT" "")))
+    (if (fx> (len env) 0) env (ok (rt/rt-build-daemon "." nil)))))
+
+;; Checks multiple row counts and both the batching and general epoch paths.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((sess (ok (rt/rt-start (daemon-bin!) "cpu"))))
+    (load-errors! sess)
+    (dense-dispatch! sess)
+    (parity! sess 0)
+    (parity! sess 1)
+    (parity! sess 8)
+    (parity! sess 33)
+    (lists! sess)
+    (boxed-id! sess)
+    (ok (rt/rt-stop sess))
+    (print "M12_RECSYS_PERF_C2_ALL_PASSED")
+    0))

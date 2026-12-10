@@ -1,0 +1,718 @@
+;;; tests/multi_target/ffi_v2_test.aln -- FFI v2 (Phase 3 Track E) frontend, classifier, lowering, header and tool suite
+;;; Run from the repo root by appending to the assembled compiler and calling `fv2-main`:
+;;;   cat src/xa_compiler_all.aln tests/multi_target/ffi_v2_test.aln > /tmp/ffiv2_all.aln
+;;;   build/alien-compiler --call xa-compile-air-m4b-elf-packed --aln-file-arg /tmp/ffiv2_all.aln --out-elf /tmp/ffiv2_test
+;;;   /tmp/ffiv2_test --call fv2-main
+;;; Optional host tools (gcc, g++, clang, build/alien-fmt, build/alien) are preflighted; absent tools report [SKIP].
+
+;; Return a fresh `(pass fail skip)` counter vector.
+(def fv2-st0 () (vec 0 0 0))
+
+;; Record a PASS or FAIL for check `name`, printing `detail` on failure.
+(def fv2-ok (st name ok detail) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (vec (fx+ (at st 0) 1) (at st 1) (at st 2)))
+    (progn (print (cat "  [FAIL] " name ": " (str detail))) (vec (at st 0) (fx+ (at st 1) 1) (at st 2)))))
+
+;; Record a SKIP for check `name` with the reason `why` (never counted as a pass).
+(def fv2-skip (st name why) !io
+  (progn (print (cat "  [SKIP] " name ": " why)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1))))
+
+;; Return true when `needle` occurs in string `hay`.
+(def fv2-has (hay needle)
+  (and (stringp hay) (not (null (string-find hay needle 0))) (fx>= (string-find hay needle 0) 0)))
+
+;; Return true when an absolute path names an existing file.
+(def fv2-exists (path) !fs-ro
+  (not (null (sys-stat path))))
+
+;; Run 0-arg thunk `f` and return the error message string it raised, or nil when it succeeded.
+(def fv2-err-of (f) (!try !dyn)
+  (let ((r (xa-try f)))
+    (if (and (vecp r) (eq (at r 0) 'err)) (str (at r 1)) nil)))
+
+;; Check that thunk `f` raises an error whose message contains `substr`.
+(def fv2-expect-err (st name f substr) (!io !try !dyn)
+  (let ((m (fv2-err-of f)))
+    (fv2-ok st name (and (not (null m)) (fv2-has m substr))
+      (if (null m) "expected an error, but it succeeded" (cat "wrong error: " m)))))
+
+;; Check that thunk `f` completes without raising.
+(def fv2-expect-ok (st name f) (!io !try !dyn)
+  (let ((m (fv2-err-of f)))
+    (fv2-ok st name (null m) (cat "unexpected error: " (str m)))))
+
+;; Build a fresh analysis cmod for target `tgt-name` with `--out-obj` flag `out-obj-p`, optional `--caps` spec, and lib mode.
+(def fv2-mk-cmod (caps tgt-name out-obj-p lib-p)
+  (let* ((td (xa-tgt-lookup tgt-name))
+         (mt (xa-mt-opts-mk td out-obj-p lib-p "" 0 0))
+         (cspec (if (null caps) nil (xa-parse-caps-spec caps)))
+         (cf0 (list nil cspec nil nil nil nil nil nil nil mt))
+         (m0 (make-xa-cmod nil nil 0 (map) nil (map) nil nil nil (map) nil (map) nil (map) nil nil nil (map) (map) nil (map) nil "" t nil nil nil)))
+    (xa-cmod-set-cflags m0 cf0)))
+
+;; Run scan + function caps + module caps/FFI validation on `src` for `tgt-name`, returning the analyzed cmod.
+(def fv2-analyze (src caps tgt-name out-obj-p)
+  (let* ((m1 (xa-scan-top-loop (parse-lisp src) (fv2-mk-cmod caps tgt-name out-obj-p nil)))
+         (m2 (xa-check-fn-caps-mod m1 t)))
+    (xa-check-caps-mod m2)))
+
+;; Build `((p0 ty0) ...)` raw parameter source text from a list of type names.
+(def fv2-ps-src (tys idx acc)
+  (if (null tys)
+    (cat "(" acc ")")
+    (fv2-ps-src (cdr tys) (fx+ idx 1) (cat acc (if (fx= idx 0) "" " ") "(p" (str idx) " " (car tys) ")"))))
+
+;; Parse a list of type names into `((name . ty) ...)` FFI parameters via the real extern-c parser.
+(def fv2-params (tys)
+  (xa-ffi-ext-params (xa-ffi-parse-extern (car (parse-lisp (cat "(extern-c fv2-x \"fv2_x\" " (fv2-ps-src tys 0 "") " -> void)"))))))
+
+;; The 16 alternating i64/f64 parameter type list used by the mixed classification tables.
+(def fv2-mixed16 ()
+  (list "i64" "f64" "i64" "f64" "i64" "f64" "i64" "f64" "i64" "f64" "i64" "f64" "i64" "f64" "i64" "f64"))
+
+;; Compare one classification entry list against an expected `((idx class slot size) ...)` table.
+(def fv2-cls-eq (got want)
+  (equal got want))
+
+;; Group 1: per-ABI argument classification tables (SysV, Win64, Linux AAPCS64, Apple arm64 fixed + variadic).
+(def fv2-test-classify (st) (!io !try !dyn)
+  (let* ((m16 (fv2-params (fv2-mixed16)))
+         (sysv (xa-ffi-classify-args m16 (xa-tgt-lookup "x86-64-linux") 0))
+         (sysv-want (list (list 0 "gpr" 0 8) (list 1 "fpr" 0 8) (list 2 "gpr" 1 8) (list 3 "fpr" 1 8)
+                          (list 4 "gpr" 2 8) (list 5 "fpr" 2 8) (list 6 "gpr" 3 8) (list 7 "fpr" 3 8)
+                          (list 8 "gpr" 4 8) (list 9 "fpr" 4 8) (list 10 "gpr" 5 8) (list 11 "fpr" 5 8)
+                          (list 12 "stack" 0 8) (list 13 "fpr" 6 8) (list 14 "stack" 8 8) (list 15 "fpr" 7 8)))
+         (s1 (fv2-ok st "classify SysV x86-64 16 mixed i64/f64 (independent counters, 8B stack slots)"
+               (fv2-cls-eq sysv sysv-want) sysv))
+         (android-x64 (xa-ffi-classify-args m16 (xa-tgt-lookup "x86-64-linux-android") 0))
+         (s2 (fv2-ok s1 "classify x86-64 Android uses SysV" (fv2-cls-eq android-x64 sysv-want) android-x64))
+         (w64 (xa-ffi-classify-args m16 (xa-tgt-lookup "x86-64-pc-windows-msvc") 0))
+         (w64-want (list (list 0 "gpr" 0 8) (list 1 "fpr" 1 8) (list 2 "gpr" 2 8) (list 3 "fpr" 3 8)
+                         (list 4 "stack" 32 8) (list 5 "stack" 40 8) (list 6 "stack" 48 8) (list 7 "stack" 56 8)
+                         (list 8 "stack" 64 8) (list 9 "stack" 72 8) (list 10 "stack" 80 8) (list 11 "stack" 88 8)
+                         (list 12 "stack" 96 8) (list 13 "stack" 104 8) (list 14 "stack" 112 8) (list 15 "stack" 120 8)))
+         (s3 (fv2-ok s2 "classify Win64 16 mixed (positional slots, 4..15 at rsp+32+(slot-4)*8)"
+               (fv2-cls-eq w64 w64-want) w64))
+         (w64n (xa-ffi-classify-args (fv2-params (list "f32" "bool" "i32" "c-ptr" "bool" "u32")) (xa-tgt-lookup "x86-64-windows") 0))
+         (w64n-want (list (list 0 "fpr" 0 4) (list 1 "gpr" 1 1) (list 2 "gpr" 2 4) (list 3 "gpr" 3 8)
+                          (list 4 "stack" 32 1) (list 5 "stack" 40 4)))
+         (s4 (fv2-ok s3 "classify Win64 narrow types keep 8-byte positional stack slots" (fv2-cls-eq w64n w64n-want) w64n))
+         (a64l (xa-ffi-classify-args m16 (xa-tgt-lookup "aarch64-linux") 0))
+         (a64l-want (list (list 0 "gpr" 0 8) (list 1 "fpr" 0 8) (list 2 "gpr" 1 8) (list 3 "fpr" 1 8)
+                          (list 4 "gpr" 2 8) (list 5 "fpr" 2 8) (list 6 "gpr" 3 8) (list 7 "fpr" 3 8)
+                          (list 8 "gpr" 4 8) (list 9 "fpr" 4 8) (list 10 "gpr" 5 8) (list 11 "fpr" 5 8)
+                          (list 12 "gpr" 6 8) (list 13 "fpr" 6 8) (list 14 "gpr" 7 8) (list 15 "fpr" 7 8)))
+         (s5 (fv2-ok s4 "classify Linux AAPCS64 16 mixed fits x0..x7 + d0..d7" (fv2-cls-eq a64l a64l-want) a64l))
+         (ints12 (fv2-params (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "bool" "i32" "f64" "u64" "c-str" "f32" "i64" "f64")))
+         (a64l2 (xa-ffi-classify-args ints12 (xa-tgt-lookup "aarch64-linux-android") 0))
+         (a64l2-want (list (list 0 "gpr" 0 8) (list 1 "gpr" 1 8) (list 2 "gpr" 2 8) (list 3 "gpr" 3 8)
+                           (list 4 "gpr" 4 8) (list 5 "gpr" 5 8) (list 6 "gpr" 6 8) (list 7 "gpr" 7 8)
+                           (list 8 "stack" 0 1) (list 9 "stack" 8 4) (list 10 "fpr" 0 8) (list 11 "stack" 16 8)
+                           (list 12 "stack" 24 8) (list 13 "fpr" 1 4) (list 14 "stack" 32 8) (list 15 "fpr" 2 8)))
+         (s6 (fv2-ok s5 "classify Linux/Android AAPCS64 GPR overflow uses 8-byte stack slots" (fv2-cls-eq a64l2 a64l2-want) a64l2))
+         (apple (xa-ffi-classify-args ints12 (xa-tgt-lookup "aarch64-apple-darwin") 0))
+         (apple-want (list (list 0 "gpr" 0 8) (list 1 "gpr" 1 8) (list 2 "gpr" 2 8) (list 3 "gpr" 3 8)
+                           (list 4 "gpr" 4 8) (list 5 "gpr" 5 8) (list 6 "gpr" 6 8) (list 7 "gpr" 7 8)
+                           (list 8 "stack" 0 1) (list 9 "stack" 4 4) (list 10 "fpr" 0 8) (list 11 "stack" 8 8)
+                           (list 12 "stack" 16 8) (list 13 "fpr" 1 4) (list 14 "stack" 24 8) (list 15 "fpr" 2 8)))
+         (s7 (fv2-ok s6 "classify Apple arm64 packs naturally aligned fixed stack args (bool@0, i32@4)" (fv2-cls-eq apple apple-want) apple))
+         (packed (fv2-params (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "bool" "bool" "i32" "bool" "u32" "i64")))
+         (applep (xa-ffi-classify-args packed (xa-tgt-lookup "aarch64-apple-ios") 0))
+         (applep-want (list (list 0 "gpr" 0 8) (list 1 "gpr" 1 8) (list 2 "gpr" 2 8) (list 3 "gpr" 3 8)
+                            (list 4 "gpr" 4 8) (list 5 "gpr" 5 8) (list 6 "gpr" 6 8) (list 7 "gpr" 7 8)
+                            (list 8 "stack" 0 1) (list 9 "stack" 1 1) (list 10 "stack" 4 4) (list 11 "stack" 8 1)
+                            (list 12 "stack" 12 4) (list 13 "stack" 16 8)))
+         (s8 (fv2-ok s7 "classify Apple iOS packed bool/bool/i32/bool/u32/i64 stack args" (fv2-cls-eq applep applep-want) applep))
+         (var (fv2-params (list "c-str" "i64" "i64" "f64" "i64")))
+         (applev (xa-ffi-classify-args var (xa-tgt-lookup "aarch64-apple-darwin") 2))
+         (applev-want (list (list 0 "gpr" 0 8) (list 1 "gpr" 1 8) (list 2 "stack" 0 8) (list 3 "stack" 8 8) (list 4 "stack" 16 8)))
+         (s9 (fv2-ok s8 "classify Apple arm64 variadic args (idx >= nfixed) always use 8-byte stack slots" (fv2-cls-eq applev applev-want) applev))
+         (sysvv (xa-ffi-classify-args var (xa-tgt-lookup "x86-64-linux") 2))
+         (sysvv-want (list (list 0 "gpr" 0 8) (list 1 "gpr" 1 8) (list 2 "gpr" 2 8) (list 3 "fpr" 0 8) (list 4 "gpr" 3 8)))
+         (s10 (fv2-ok s9 "classify SysV variadic tail uses the same register counters" (fv2-cls-eq sysvv sysvv-want) sysvv))
+         (a64lv (xa-ffi-classify-args var (xa-tgt-lookup "aarch64-linux") 2))
+         (s11 (fv2-ok s10 "classify Linux AAPCS64 variadic tail stays in registers"
+                (fv2-cls-eq a64lv (list (list 0 "gpr" 0 8) (list 1 "gpr" 1 8) (list 2 "gpr" 2 8) (list 3 "fpr" 0 8) (list 4 "gpr" 3 8))) a64lv))
+         (s12 (fv2-ok s11 "classify 0 params is empty on every ABI"
+                (and (null (xa-ffi-classify-args nil (xa-tgt-lookup "x86-64-linux") 0))
+                     (null (xa-ffi-classify-args nil (xa-tgt-lookup "x86-64-pc-windows-msvc") 0))
+                     (null (xa-ffi-classify-args nil (xa-tgt-lookup "aarch64-linux") 0))
+                     (null (xa-ffi-classify-args nil (xa-tgt-lookup "aarch64-apple-darwin") 0)))
+                "non-empty"))
+         (cfnp (xa-ffi-ext-params (xa-ffi-parse-extern (car (parse-lisp "(extern-c c-ap \"c_ap\" ((f (c-fn ((a i64)) -> i64)) (x f32)) -> i64)")))))
+         (cfnc (xa-ffi-classify-args cfnp (xa-tgt-lookup "x86-64-linux") 0))
+         (s13 (fv2-ok s12 "classify c-fn callback params as 8-byte GPR pointers"
+                (fv2-cls-eq cfnc (list (list 0 "gpr" 0 8) (list 1 "fpr" 0 4))) cfnc))
+         (bare (xa-ffi-classify-args (list "i64" "f64" "bool") (xa-tgt-lookup "aarch64-apple-darwin") 0))
+         (s14 (fv2-ok s13 "classify accepts bare type-string lists"
+                (fv2-cls-eq bare (list (list 0 "gpr" 0 8) (list 1 "fpr" 0 8) (list 2 "gpr" 1 1))) bare))
+         (mixed (xa-ffi-classify-args (list 'f32 '(y . f64) '(z f32) '(b . bool) (list 'w "f64"))
+                  (xa-tgt-lookup "aarch64-apple-darwin") 0)))
+    (fv2-ok s14 "classify mixes bare, dotted, and list symbol/string types"
+      (fv2-cls-eq mixed (list (list 0 "fpr" 0 4) (list 1 "fpr" 1 8) (list 2 "fpr" 2 4)
+                         (list 3 "gpr" 0 1) (list 4 "fpr" 3 8))) mixed)))
+
+;; Group 2: recursive c-fn type AST parsing, structural equality, and parser-level negative cases.
+(def fv2-test-parse (st) (!io !try !dyn)
+  (let* ((d (xa-ffi-parse-extern (car (parse-lisp "(extern-c c-sort \"qsort_like\" ((base c-ptr) (n u64) (cmp (c-fn ((a c-ptr) (b c-ptr)) -> i32))) -> void)"))))
+         (cty (cdr (nth 2 (xa-ffi-ext-params d))))
+         (s1 (fv2-ok st "parse c-fn param into structured AST" (and (xa-ffi-c-fn-ty-p cty) (equal (xa-ffi-c-fn-ret cty) "i32")
+                                                                   (equal (xa-ffi-list-len (xa-ffi-c-fn-params cty)) 2)) cty))
+         (d2 (xa-ffi-parse-extern (car (parse-lisp "(extern-c c-sort2 \"qsort_like\" ((p c-ptr) (k u64) (f (c-fn ((x c-ptr) (y c-ptr)) -> i32))) -> void)"))))
+         (s2 (fv2-ok s1 "c-fn signatures compare structurally (names ignored)"
+               (xa-ffi-sigs-equal-p (xa-ffi-ext-params d) "void" (xa-ffi-ext-params d2) "void") "not equal"))
+         (d3 (xa-ffi-parse-extern (car (parse-lisp "(extern-c c-sort3 \"qsort_like\" ((p c-ptr) (k u64) (f (c-fn ((x c-ptr) (y c-ptr)) -> i64))) -> void)"))))
+         (s3 (fv2-ok s2 "c-fn signatures with different return types differ"
+               (null (xa-ffi-sigs-equal-p (xa-ffi-ext-params d) "void" (xa-ffi-ext-params d3) "void")) "equal"))
+         (s4 (fv2-expect-err s3 "reject 17 extern-c params"
+               (lambda () (xa-ffi-parse-extern (car (parse-lisp (cat "(extern-c c17 \"c17\" " (fv2-ps-src (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64") 0 "") " -> i64)")))))
+               "too many parameters (17, max 16)"))
+         (s5 (fv2-expect-err s4 "reject 17 export-c params"
+               (lambda () (xa-ffi-parse-export (car (parse-lisp (cat "(export-c \"e17\" f " (fv2-ps-src (list "i64" "i64" "i64" "i64" "i64" "i64" "i64" "i64" "f64" "f64" "f64" "f64" "f64" "f64" "f64" "f64" "f64") 0 "") " -> i64)")))))
+               "too many parameters (17, max 16)"))
+         (s6 (fv2-expect-err s5 "reject c-fn in export-c params"
+               (lambda () (xa-ffi-parse-export (car (parse-lisp "(export-c \"ef\" f ((cb (c-fn () -> void))) -> void)"))))
+               "only allowed in extern-c parameters"))
+         (s7 (fv2-expect-err s6 "reject nested c-fn member types"
+               (lambda () (xa-ffi-parse-extern (car (parse-lisp "(extern-c c1 \"c1\" ((f (c-fn ((g (c-fn () -> void))) -> void))) -> void)"))))
+               "nested c-fn"))
+         (s8 (fv2-expect-err s7 "reject c-fn return type"
+               (lambda () (xa-ffi-parse-extern (car (parse-lisp "(extern-c c1 \"c1\" () -> (c-fn () -> void))"))))
+               "not allowed as a return type"))
+         (s9 (fv2-expect-err s8 "reject c-str c-fn return type"
+               (lambda () (xa-ffi-parse-extern (car (parse-lisp "(extern-c c1 \"c1\" ((f (c-fn () -> c-str))) -> void)"))))
+               "c-str is param-only"))
+         (s10 (fv2-expect-err s9 "reject malformed c-fn (missing ->)"
+                (lambda () (xa-ffi-parse-extern (car (parse-lisp "(extern-c c1 \"c1\" ((f (c-fn ((a i64)) i64))) -> void)"))))
+                "c-fn"))
+         (s11 (fv2-expect-err s10 "reject lambda as ffi-callback target"
+                (lambda () (xa-ffi-parse-callback (car (parse-lisp "(ffi-callback (lambda (a) a) ((a i64)) -> i64)"))))
+                "lambdas/closures are not allowed"))
+         (s12 (fv2-expect-err s11 "reject c-fn inside ffi-callback params"
+                (lambda () (xa-ffi-parse-callback (car (parse-lisp "(ffi-callback f ((a (c-fn () -> void))) -> i64)"))))
+                "nested c-fn"))
+         (cb (xa-ffi-parse-callback (car (parse-lisp "(ffi-callback my-cb ((a-b i64) (class f64)) -> bool)"))))
+         (enc (xa-ffi-cb-encode cb))
+         (dec (xa-ffi-cb-decode enc))
+         (s13 (fv2-ok s12 "ffi-callback canonical encoding round-trips"
+                (and (xa-ffi-cb-canon-p enc) (equal (nth 1 dec) "my-cb") (equal (nth 3 dec) "bool")
+                     (xa-ffi-sigs-equal-p (nth 2 dec) "bool" (nth 2 cb) "bool"))
+                (list enc dec)))
+         (s14 (fv2-expect-err s13 "export-c cannot claim a callback trampoline label"
+                (lambda () (xa-ffi-collect-decls (parse-lisp "(export-c \"__alien_cb_0_add7\" f-run () -> i64)")))
+                "reserved internal prefix"))
+         (s15 (fv2-expect-err s14 "extern-c cannot name a callback trampoline"
+                (lambda () (xa-ffi-collect-decls (parse-lisp "(extern-c cb \"__alien_cb_0_add7\" () -> i64)")))
+                "reserved internal prefix")))
+    (fv2-expect-err s15 "extern-c cannot name an internal runtime routine"
+      (lambda () (xa-ffi-collect-decls (parse-lisp "(extern-c cb \"rt_lib_enter\" () -> i64)")))
+      "reserved internal prefix")))
+
+;; Source prelude declaring an extern-c taking a `c-fn` callback and two candidate Alien callback targets.
+(def fv2-cb-prelude ()
+  (cat "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64) (y i64)) -> i64)\n"
+       "(def add2 ((a i64) (b i64)) -> i64 (+ a b))\n"
+       "(def mul2 ((a i64) (b i64)) -> i64 (* a b))\n"
+       "(def add3 ((a i64) (b i64) (c i64)) -> i64 (+ a (+ b c)))\n"))
+
+;; Group 3: whole-module analysis of callbacks: descriptors, dedup, label format, export roots, and negative cases.
+(def fv2-test-analysis (st) (!io !try !dyn)
+  (let* ((ok-src (cat (fv2-cb-prelude)
+                      "(def run () -> i64 !ffi\n"
+                      "  (let* ((cb (ffi-callback add2 ((x i64) (y i64)) -> i64))\n"
+                      "         (r1 (c-apply cb 1 2))\n"
+                      "         (r2 (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i64) 3 4)))\n"
+                      "    (c-apply (ffi-callback mul2 ((a i64) (b i64)) -> i64) r1 r2)))\n"
+                      "(def dispatch ((k i64)) -> i64 (case k (ffi-callback 1) (t 2)))\n"
+                      "(def shadow-ok () -> i64 (let ((ffi-callback 5)) ffi-callback))\n"
+                      "(print (run))\n"))
+         (m (fv2-analyze ok-src nil "x86-64-linux" t))
+         (cbs (xa-ffi-collect-callbacks m))
+         (s1 (fv2-ok st "collect 2 deduplicated callback descriptors in frozen format"
+               (equal cbs (list (list "__alien_cb_0_add2" "add2" (list (list "x" "i64") (list "y" "i64")) "i64")
+                                (list "__alien_cb_1_mul2" "mul2" (list (list "a" "i64") (list "b" "i64")) "i64")))
+               cbs))
+         (s2 (fv2-ok s1 "callback targets are recorded as export roots"
+               (and (not (null (member "add2" (xa-cmod-xcmexports m)))) (not (null (member "mul2" (xa-cmod-xcmexports m)))))
+               (xa-cmod-xcmexports m)))
+         (s3 (fv2-ok s2 "case keys and let binders named ffi-callback are not rewritten" (not (null m)) "analysis failed"))
+         (s4 (fv2-ok s3 "callback-free modules collect no descriptors"
+               (null (xa-ffi-collect-callbacks (fv2-analyze "(def f (x) x) (print (f 1))" nil "x86-64-linux" t))) "non-empty"))
+         (m16 (cat "(extern-c c16 \"c16\" " (fv2-ps-src (fv2-mixed16) 0 "") " -> f64)\n"
+                   "(def s16 (a b c d e f g h i j k l m n o p) -> f64 1.0)\n"
+                   "(export-c \"al_s16\" s16 " (fv2-ps-src (fv2-mixed16) 0 "") " -> f64)\n"
+                   "(def r16 () -> f64 !ffi (c16 1 2.0 3 4.0 5 6.0 7 8.0 9 10.0 11 12.0 13 14.0 15 16.0))\n"))
+         (s5 (fv2-expect-ok s4 "16 mixed extern-c/export-c validate on x86-64 SysV" (lambda () (fv2-analyze m16 nil "x86-64-linux" t))))
+         (s6 (fv2-expect-ok s5 "16 mixed extern-c/export-c validate on Win64" (lambda () (fv2-analyze m16 nil "x86-64-pc-windows-msvc" t))))
+         (s7 (fv2-expect-ok s6 "16 mixed extern-c/export-c validate on Linux AAPCS64" (lambda () (fv2-analyze m16 nil "aarch64-linux" t))))
+         (s8 (fv2-expect-ok s7 "16 mixed extern-c/export-c validate on Apple arm64" (lambda () (fv2-analyze m16 nil "aarch64-apple-darwin" t))))
+         (s9 (fv2-expect-err s8 "reject ffi-callback without !ffi"
+               (lambda () (fv2-analyze (cat (fv2-cb-prelude) "(def run () -> i64 (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i64) 1 2))") nil "x86-64-linux" t))
+               "requires !ffi"))
+         (s10 (fv2-expect-err s9 "reject lambda passed to a c-fn parameter"
+                (lambda () (fv2-analyze (cat (fv2-cb-prelude) "(def run () -> i64 !ffi (c-apply (lambda (a b) (+ a b)) 1 2))") nil "x86-64-linux" t))
+                "lambda/closure cannot be passed as c-fn callback"))
+         (s11 (fv2-expect-err s10 "reject lambda ffi-callback target"
+                (lambda () (fv2-analyze (cat (fv2-cb-prelude) "(def run () -> i64 !ffi (c-apply (ffi-callback (lambda (a b) a) ((a i64) (b i64)) -> i64) 1 2))") nil "x86-64-linux" t))
+                "lambdas/closures are not allowed"))
+         (s12 (fv2-expect-err s11 "reject local closure binding as ffi-callback target"
+                (lambda () (fv2-analyze (cat (fv2-cb-prelude) "(def run () -> i64 !ffi (let ((add2 (lambda (a b) a))) (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i64) 1 2)))") nil "x86-64-linux" t))
+                "is a local binding"))
+         (s13 (fv2-expect-err s12 "reject callback signature mismatch at extern-c call"
+                (lambda () (fv2-analyze (cat (fv2-cb-prelude) "(def run () -> i64 !ffi (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i32) 1 2))") nil "x86-64-linux" t))
+                "ffi-callback signature mismatch"))
+         (s14 (fv2-expect-err s13 "reject let-bound callback signature mismatch"
+                (lambda () (fv2-analyze (cat (fv2-cb-prelude) "(def run () -> i64 !ffi (let ((cb (ffi-callback add2 ((a i64) (b u64)) -> i64))) (c-apply cb 1 2)))") nil "x86-64-linux" t))
+                "incompatible with FFI type u64"))
+         (s15 (fv2-expect-err s14 "reject callback arity mismatch vs target def"
+                (lambda () (fv2-analyze (cat (fv2-cb-prelude) "(def run () -> i64 !ffi (c-apply (ffi-callback add3 ((a i64) (b i64)) -> i64) 1 2))") nil "x86-64-linux" t))
+                "arity mismatch"))
+         (s16 (fv2-expect-err s15 "reject undefined callback target"
+                (lambda () (fv2-analyze (cat (fv2-cb-prelude) "(def run () -> i64 !ffi (c-apply (ffi-callback nope ((a i64) (b i64)) -> i64) 1 2))") nil "x86-64-linux" t))
+                "must be a defined top-level def function"))
+         (s17 (fv2-expect-err s16 "reject callback param type incompatible with target"
+                (lambda () (fv2-analyze (cat (fv2-cb-prelude) "(def run () -> i64 !ffi (c-apply (ffi-callback add2 ((a i64) (b f64)) -> i64) 1 2))") nil "x86-64-linux" t))
+                "incompatible with FFI type f64"))
+         (s18 (fv2-expect-err s17 "reject ffi-callback in static --out-elf mode"
+                (lambda () (fv2-analyze "(def add2 ((a i64) (b i64)) -> i64 (+ a b)) (def run () !ffi (ffi-callback add2 ((a i64) (b i64)) -> i64)) (print (run))" nil "x86-64-linux" nil))
+                "--out-obj"))
+         (s19 (fv2-expect-err s18 "reject ffi-callback under --caps none"
+                (lambda () (fv2-analyze "(def add2 ((a i64) (b i64)) -> i64 (+ a b)) (def run () !ffi (ffi-callback add2 ((a i64) (b i64)) -> i64)) (print (run))" "none" "x86-64-linux" t))
+                "ffi"))
+         (s20 (fv2-expect-err s19 "reject user-written internal __xa_ffi_cb"
+                (lambda () (xa-prep-forms-opts (parse-lisp "(def run () !ffi (__xa_ffi_cb \"x\" \"\" \"->i64\")) (print (run))") nil nil))
+                "Forbidden internal compiler op"))
+         (s21 (fv2-expect-err s20 "reject 17 extern-c params in a module"
+                (lambda () (fv2-analyze (cat "(extern-c c17 \"c17\" " (fv2-ps-src (cons "i64" (fv2-mixed16)) 0 "") " -> i64)") nil "x86-64-linux" t))
+                "max 16")))
+    s21))
+
+;; Check that only statically proven callback values can cross a typed C function-pointer boundary.
+(def fv2-test-callback-flow (st) (!io !try !dyn)
+  (let* ((src (fv2-cb-prelude))
+         (good "(ffi-callback add2 ((a i64) (b i64)) -> i64)")
+         (other "(ffi-callback mul2 ((a i64) (b i64)) -> i64)")
+         (bad "(ffi-callback add2 ((a i64) (b i64)) -> i32)")
+         (unknown "ffi-callback passed to c-fn parameter must be statically known on every path")
+         (s1 (fv2-expect-ok st "if and exhaustive cond prove all callback arms through let* aliases"
+               (lambda () (fv2-analyze (cat src "(def run (flag) !ffi (let* ((cb (if flag " good " " other ")) (alias cb)) (c-apply (cond (flag alias) (t " good ")) 1 2)))") nil "x86-64-linux" t))))
+         (s2 (fv2-expect-err s1 "reject mismatched callback inside if"
+               (lambda () (fv2-analyze (cat src "(def run (flag) !ffi (c-apply (if flag " bad " 0) 1 2))") nil "x86-64-linux" t)) unknown))
+         (s3 (fv2-expect-err s2 "reject mixed signatures inside cond even when let-bound"
+               (lambda () (fv2-analyze (cat src "(def run (flag) !ffi (let ((cb (cond (flag " good ") (t " bad ")))) (c-apply cb 1 2)))") nil "x86-64-linux" t)) unknown))
+         (s4 (fv2-expect-err s3 "reject non-exhaustive cond producing a callback"
+               (lambda () (fv2-analyze (cat src "(def run (flag) !ffi (c-apply (cond (flag " good ")) 1 2))") nil "x86-64-linux" t)) unknown))
+         (s5 (fv2-expect-err s4 "reject unknown function parameter even without any ffi-callback forms"
+               (lambda () (fv2-analyze (cat src "(def run (cb) !ffi (c-apply cb 1 2))") nil "x86-64-linux" t)) unknown))
+         (s6 (fv2-expect-err s5 "reject an unknown function result, even from a callback factory"
+               (lambda () (fv2-analyze (cat src "(def make-cb () !ffi " good ") (def run () !ffi (c-apply (make-cb) 1 2))") nil "x86-64-linux" t)) unknown))
+         (s7 (fv2-expect-err s6 "reject indirect calls to extern-c with c-fn parameters"
+               (lambda () (fv2-analyze (cat src "(def run () !ffi (funcall c-apply " good " 1 2))") nil "x86-64-linux" t)) "requires a direct call")))
+    (fv2-expect-ok s7 "let* initializers see aliases before later bindings shadow them"
+      (lambda () (fv2-analyze (cat src "(def run () !ffi (let* ((cb " good ") (r (c-apply cb 1 2)) (cb 0)) r))") nil "x86-64-linux" t)))))
+
+;; Reject dynamic arity at both kinds of C entry points, even if the lowered arity matches.
+(def fv2-test-target-arity (st) (!io !try !dyn)
+  (let* ((rest "(def vr (a &rest r) (+ a (car r)))\n")
+         (opt "(def opt (a &optional b) a)\n")
+         (want "target must have fixed arity")
+         (s1 (fv2-expect-err st "ffi-callback rejects &rest targets"
+               (lambda () (fv2-analyze (cat rest "(def run () !ffi (ffi-callback vr ((a i64) (b i64)) -> i64))") nil "x86-64-linux" t)) want))
+         (s2 (fv2-expect-err s1 "export-c rejects &rest targets"
+               (lambda () (fv2-analyze (cat rest "(export-c \"al_vr\" vr ((a i64) (b i64)) -> i64)") nil "x86-64-linux" t)) want))
+         (s3 (fv2-expect-err s2 "ffi-callback rejects &optional-marked targets"
+               (lambda () (fv2-analyze (cat opt "(def run () !ffi (ffi-callback opt ((a i64) (marker i64) (b i64)) -> i64))") nil "x86-64-linux" t)) want)))
+    (fv2-expect-err s3 "export-c rejects &optional-marked targets"
+      (lambda () (fv2-analyze (cat opt "(export-c \"al_opt\" opt ((a i64) (marker i64) (b i64)) -> i64)") nil "x86-64-linux" t)) want)))
+
+;; Group 4: AIR lowering emits `l.sym.addr` of the callback label boxed as c-ptr and passes the privileged verifier.
+(def fv2-test-lowering (st) (!io !try !dyn)
+  (let* ((src (cat (fv2-cb-prelude)
+                   "(def run ((n i64)) -> i64 !ffi (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i64) n 4))\n"
+                   "(def mk () !ffi (ffi-callback mul2 ((a i64) (b i64)) -> i64))\n"))
+         (lr (xa-air-lower-to-l-mod-forms "fv2_mod" (parse-lisp src) "xa_main"))
+         (s1 (fv2-ok st "AIR lowering of ffi-callback succeeds" (not (xa-air-err-p lr)) (if (xa-air-err-p lr) (cdr lr) "")))
+         (lmod (if (xa-air-err-p lr) nil (cdr lr)))
+         (vr (if (null lmod) (list nil "no module") (xa-air-verify-mod-opts lmod t)))
+         (s2 (fv2-ok s1 "lowered callback module passes privileged AIR verify" (car vr) (nth 1 vr)))
+         (txt (if (null lmod) "" (xa-air-print-mod lmod)))
+         (s3 (fv2-ok s2 "l.sym.addr of __alien_cb_0_add2 emitted" (fv2-has txt "l.sym.addr (sym __alien_cb_0_add2)") ""))
+         (s4 (fv2-ok s3 "second callback gets label __alien_cb_1_mul2" (fv2-has txt "l.sym.addr (sym __alien_cb_1_mul2)") ""))
+         (s5 (fv2-ok s4 "callback address boxed via rt_ffi_u64_to_val" (fv2-has txt "rt_ffi_u64_to_val") ""))
+         (s6 (fv2-ok s5 "c-fn argument marshalled as raw u64 for call.ext" (and (fv2-has txt "rt_ffi_val_to_u64") (fv2-has txt "call.ext (sym c_apply)")) "")))
+    s6))
+
+;; Return the extern/export declaration source used for header typedef generation.
+(def fv2-hdr-src ()
+  (cat "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64)) -> i64)\n"
+       "(extern-c c-apply2 \"c_apply2\" ((g (c-fn ((p i64) (q i64)) -> i64)) (h (c-fn () -> void))) -> void)\n"
+       "(extern-c c-sort \"c_sort\" ((base c-ptr) (cmp (c-fn ((a c-ptr) (b c-ptr)) -> i32)) (k (c-fn ((s c-str) (ok bool) (z f32)) -> f64))) -> void)\n"
+       "(export-c \"exact_add\" add2 ((a i64) (b i64)) -> i64)\n"
+       "(export-c \"exact_ping\" ping () -> void)\n"))
+
+;; Count non-overlapping occurrences of `needle` in `hay` from index `i`.
+(def fv2-count (hay needle i acc)
+  (let ((j (string-find hay needle i)))
+    (if (or (null j) (fx< j 0)) acc (fv2-count hay needle (fx+ j (len needle)) (fx+ acc 1)))))
+
+;; Run a compiler check command when its tool exists, recording PASS/FAIL, or SKIP when the tool is absent.
+(def fv2-tool-check (st name tool argv) (!io !fs-ro !exec)
+  (if (null (fv2-exists tool))
+    (fv2-skip st name (cat tool " not found"))
+    (let ((r (sys-exec argv "")))
+      (fv2-ok st name (fx= (nth 0 r) 0) (cat "rc=" (str (nth 0 r)) " " (nth 2 r))))))
+
+;; Group 5: deduplicated C99 callback typedefs, gcc/clang/g++ strict compiles, and module.modulemap shape.
+(def fv2-test-header (st tmp) (!io !fs !exec !try !dyn)
+  (let* ((decls (xa-ffi-collect-decls (parse-lisp (fv2-hdr-src))))
+         (h (xa-ffi-emit-header-ext (cdr decls) (car decls) "exact_"))
+         (h2 (xa-ffi-emit-header-ext (cdr decls) (car decls) "exact_"))
+         (s1 (fv2-ok st "header generation is deterministic" (equal h h2) ""))
+         (s2 (fv2-ok s1 "typedef for (i64,i64)->i64 emitted once (structural dedup)"
+               (and (fv2-has h "typedef int64_t (*exact_cb_0_t)(int64_t a, int64_t b);")
+                    (fx= (fv2-count h "typedef int64_t (*" 0 0) 1)
+                    (fx= (fv2-count h "typedef " 0 0) 4)
+                    (null (fv2-has h "(int64_t p, int64_t q)")))
+               h))
+         (s3 (fv2-ok s2 "0-arg callback typedef uses (void)" (fv2-has h "typedef void (*exact_cb_1_t)(void);") h))
+         (s4 (fv2-ok s3 "pointer/bool/c-str/f32 callback typedef spelled without nested declarators"
+               (and (fv2-has h "typedef int32_t (*exact_cb_2_t)(void *a, void *b);")
+                    (fv2-has h "typedef double (*exact_cb_3_t)(const char *s, bool ok, float z);"))
+               h))
+         (s5 (fv2-ok s4 "user exports still declared after typedefs"
+               (and (fv2-has h "int64_t exact_add(int64_t a, int64_t b);") (fv2-has h "void exact_ping(void);")) h))
+         (s6 (fv2-ok s5 "legacy xa-ffi-emit-header output is unchanged when no callbacks exist"
+               (equal (xa-ffi-emit-header (cdr decls) "exact_") (xa-ffi-emit-header-ext (cdr decls) nil "exact_")) ""))
+         (hp (cat tmp "/fv2_cb.h"))
+         (cp (cat tmp "/fv2_cb_use.c"))
+         (xp (cat tmp "/fv2_cb_use.cpp"))
+         (_w1 (write-file hp h))
+         (use (cat "#include \"" hp "\"\n"
+                   "static int64_t my_add(int64_t a, int64_t b) { return a + b; }\n"
+                   "static void my_ping(void) { }\n"
+                   "int fv2_use(void);\n"
+                   "int fv2_use(void) { exact_cb_0_t f = my_add; exact_cb_1_t g = my_ping; g(); return (int)f(1, 2); }\n"))
+         (_w2 (write-file cp use))
+         (_w3 (write-file xp use))
+         (s7 (fv2-tool-check s6 "header + callback typedef use compiles with gcc -std=c99 -Wall -Wextra -Werror -Wstrict-prototypes"
+               "/usr/bin/gcc" (list "/usr/bin/gcc" "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wstrict-prototypes" "-c" cp "-o" (cat tmp "/fv2_gcc.o"))))
+         (s8 (fv2-tool-check s7 "header + callback typedef use compiles with clang -std=c99 -Wall -Wextra -Werror -Wstrict-prototypes"
+               "/usr/bin/clang" (list "/usr/bin/clang" "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wstrict-prototypes" "-c" cp "-o" (cat tmp "/fv2_clang.o"))))
+         (s9 (fv2-tool-check s8 "header + callback typedef use compiles with g++ -std=c++17 -Wall -Wextra -Werror"
+               "/usr/bin/g++" (list "/usr/bin/g++" "-std=c++17" "-Wall" "-Wextra" "-Werror" "-c" xp "-o" (cat tmp "/fv2_gxx.o"))))
+         (mm (xa-ffi-emit-modulemap "ExactMarkdown" "exact.h"))
+         (s10 (fv2-ok s9 "module.modulemap shape"
+                (equal mm "module ExactMarkdown {\n  header \"exact.h\"\n  export *\n}\n") mm))
+         (s11 (fv2-expect-err s10 "modulemap rejects invalid module identifiers"
+                (lambda () (xa-ffi-emit-modulemap "bad-name" "x.h")) "invalid modulemap module name"))
+         (s12 (fv2-expect-err s11 "modulemap rejects empty header path"
+                (lambda () (xa-ffi-emit-modulemap "Ok" "")) "header path"))
+         (mdir (cat tmp "/fv2_mm"))
+         (_md (sys-exec (list "/usr/bin/mkdir" "-p" mdir) ""))
+         (_w4 (write-file (cat mdir "/fv2_cb.h") h))
+         (_w5 (write-file (cat mdir "/module.modulemap") (xa-ffi-emit-modulemap "FfiV2Cb" "fv2_cb.h")))
+         (_w6 (write-file (cat mdir "/use_mod.c") "#pragma clang module import FfiV2Cb\nint fv2_mod_use(void);\nint fv2_mod_use(void) { exact_cb_1_t g = 0; return g == 0; }\n"))
+         (s13 (fv2-tool-check s12 "clang -fmodules imports the generated module.modulemap"
+                "/usr/bin/clang" (list "/usr/bin/clang" "-fmodules" (cat "-fmodules-cache-path=" tmp "/fv2_mcache")
+                                       (cat "-I" mdir) "-fsyntax-only" (cat mdir "/use_mod.c")))))
+    s13))
+
+;; Compile headers with colliding C names and make invalid modulemaps fail at generation time.
+(def fv2-test-header-identifiers (st tmp) (!io !fs !exec !try !dyn)
+  (let* ((ds (xa-ffi-collect-decls (parse-lisp
+               (cat "(extern-c c-apply \"c_apply\" ((f (c-fn ((int64_t i64) (and i64) (|_Bool| i64) (requires i64)) -> i64))) -> i64)\n"
+                    "(export-c \"cb_0_t\" foo ((uint32_t i64) (or i64) (char16_t i64) (export i64)) -> i64)"))))
+         (h (xa-ffi-emit-header-ext (cdr ds) (car ds) ""))
+         (hp (cat tmp "/fv2_identifiers.h"))
+         (_w (write-file hp h))
+         (s1 (fv2-ok st "callback typedef skips the occupied export name without renaming the export"
+               (and (fv2-has h "typedef int64_t (*cb_1_t)(") (fv2-has h "int64_t cb_0_t(")) h))
+         (s2 (fv2-tool-check s1 "keyword- and typedef-safe header compiles as C99" "/usr/bin/gcc"
+               (list "/usr/bin/gcc" "-std=c99" "-Wall" "-Wextra" "-Werror" "-x" "c" "-fsyntax-only" hp)))
+         (s3 (fv2-tool-check s2 "keyword- and typedef-safe header compiles as C++17" "/usr/bin/g++"
+               (list "/usr/bin/g++" "-std=c++17" "-Wall" "-Wextra" "-Werror" "-x" "c++" "-fsyntax-only" hp)))
+         (s4 (fv2-expect-err s3 "reject a reserved public C++ symbol rather than changing its spelling"
+               (lambda () (xa-ffi-emit-header (cdr (xa-ffi-collect-decls (parse-lisp "(export-c \"requires\" f () -> i64)"))) ""))
+               "reserved C/C++ export name"))
+         (s5 (fv2-expect-err s4 "reject modulemap directive keywords as module names"
+               (lambda () (xa-ffi-emit-modulemap "framework" "x.h")) "invalid modulemap module name"))
+         (s6 (fv2-expect-err s5 "reject a double quote in a modulemap header path"
+               (lambda () (xa-ffi-emit-modulemap "Valid" "x\"y.h")) "modulemap header path"))
+         (s7 (fv2-expect-err s6 "reject a backslash in a modulemap header path"
+               (lambda () (xa-ffi-emit-modulemap "Valid" "x\\y.h")) "modulemap header path")))
+    (fv2-expect-err s7 "reject control bytes in a modulemap header path"
+      (lambda () (xa-ffi-emit-modulemap "Valid" "x\ny.h")) "modulemap header path")))
+
+;; Group 6: alien-fmt round-trips c-fn types and ffi-callback forms byte-for-byte (idempotent).
+(def fv2-test-fmt (st tmp) (!io !fs !exec)
+  (if (null (fv2-exists "build/alien-fmt"))
+    (fv2-skip st "alien-fmt c-fn/ffi-callback round-trip" "build/alien-fmt not found")
+    (let* ((src (cat ";; Apply a C callback.\n"
+                     "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64) (y i64)) -> i64)\n\n"
+                     ";; Add two ints.\n"
+                     "(def add2 ((a i64) (b i64)) -> i64\n  (+ a b))\n\n"
+                     ";; Run.\n"
+                     "(def run () -> i64 !ffi\n"
+                     "  (let* ((cb (ffi-callback add2 ((a i64) (b i64)) -> i64))\n"
+                     "         (r (c-apply cb 3 4)))\n"
+                     "    (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i64) r 1)))\n"))
+           (p (cat tmp "/fv2_fmt.aln"))
+           (_w (write-file p src))
+           (r1 (sys-exec (list "build/alien-fmt" p) ""))
+           (p2 (cat tmp "/fv2_fmt2.aln"))
+           (_w2 (write-file p2 (nth 1 r1)))
+           (r2 (sys-exec (list "build/alien-fmt" p2) "")))
+      (fv2-ok st "alien-fmt c-fn/ffi-callback round-trip is identity and idempotent"
+        (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (equal (nth 1 r1) src) (equal (nth 1 r2) src))
+        (cat "rc=" (str (nth 0 r1)) " out=" (nth 1 r1) (nth 2 r1))))))
+
+;; Exercise the Python renderer's callback rewrite at the boundary between code and reader data.
+(def fv2-test-render (st tmp) (!io !fs !exec)
+  (if (null (fv2-exists "build/alien-render"))
+    (fv2-skip st "render quasiquoted callbacks" "build/alien-render not found")
+    (let* ((p (cat tmp "/fv2_qq.aln"))
+           (_w (write-file p
+                 (cat "(def add2 (a) a)\n"
+                      "(def g (x) `(ffi-callback add2 ((a i64)) -> ,x))\n"
+                      "(def active () !ffi `(outer `(inner ,(ffi-callback add2 ((a i64)) -> i64)) ,(ffi-callback add2 ((a i64)) -> i64)))\n"
+                      "(def dispatch (x) (case x (((ffi-callback add2 ((a i64)) -> i64)) 7) (t 9)))\n")))
+           (r (sys-exec (list "build/alien-render" "--lang" "py" p) ""))
+           (out (nth 1 r))
+           (quoted "[sym(\"ffi-callback\"), sym(\"add2\"), [[sym(\"a\"), sym(\"i64\")]], sym(\"->\"), ")
+           (s1 (fv2-ok st "render preserves a quasiquoted ffi-callback and expands its unquote"
+                 (and (fx= (nth 0 r) 0) (fv2-has out (cat "return " quoted "x]"))) (cat out (nth 2 r))))
+           (s2 (fv2-ok s1 "render normalizes callbacks only in active unquotes"
+                 (and (fv2-has out (cat "[sym(\"unquote\"), " quoted "sym(\"i64\")]]"))
+                      (fx= (fv2-count out "ffi_callback(add2, \"i64->i64\")" 0 0) 1)) out)))
+      (fv2-ok s2 "render leaves case keys containing ffi-callback as data"
+        (fv2-has out (cat "if al_equal(__xar_case_k, " quoted "sym(\"i64\")])")) out))))
+
+;; Enforce the source-only callback form and normalize the `int` ABI spelling.
+(def fv2-test-form (st) (!io !try !dyn)
+  (let* ((src "(extern-c c-id \"c_id\" ((f (c-fn ((x int)) -> int)) (n int)) -> int)\n(def id ((x i64)) -> i64 x)\n(def run () !ffi (c-id (ffi-callback id ((x i64)) -> i64) 42))")
+         (s1 (fv2-expect-ok st "int is an i64 ABI alias in atomic and callback signatures"
+               (lambda () (fv2-analyze src nil "x86-64-linux" t))))
+         (s2 (fv2-expect-err s1 "cannot define a function named ffi-callback"
+               (lambda () (fv2-analyze "(def ffi-callback (x) x) (print 1)" nil "x86-64-linux" t)) "reserved form"))
+         (s3 (fv2-expect-err s2 "cannot declare an extern with the reserved Alien name ffi-callback"
+               (lambda () (xa-ffi-collect-decls (parse-lisp "(extern-c ffi-callback \"c_id\" () -> i64)"))) "reserved form")))
+    (fv2-ok s3 "internal callback instruction is not a callable runtime builtin"
+      (null (xa-builtin-info "__xa_ffi_cb")) "unexpected runtime entry")))
+
+;; Exercise the separate JIT and XAO drivers so unsupported modes fail before symbol resolution.
+(def fv2-test-callback-modes (st tmp) (!io !fs !exec)
+  (if (null (fv2-exists "build/alien"))
+    (fv2-skip st "callback JIT and XAO mode diagnostics" "build/alien not found")
+    (let* ((p (cat tmp "/fv2_obj_only.aln"))
+           (_w (write-file p "(def id (x) x) (def make-cb () !ffi (ffi-callback id ((x i64)) -> i64)) (print (make-cb))"))
+           (j (sys-exec (list "build/alien" "--jit-aln" p) ""))
+           (x (sys-exec (list "build/alien" "--auto-xao" "--file" p "--out-elf" (cat tmp "/fv2_out")) ""))
+           (want "ffi-callback requires --out-obj")
+           (s1 (fv2-ok st "JIT rejects ffi-callback before symbol resolution"
+                 (and (not (fx= (nth 0 j) 0)) (fv2-has (cat (nth 1 j) (nth 2 j)) want)) j)))
+      (fv2-ok s1 "auto-XAO ELF rejects ffi-callback before symbol resolution"
+        (and (not (fx= (nth 0 x) 0)) (fv2-has (cat (nth 1 x) (nth 2 x)) want)) x))))
+
+;; Return the Alien source for a live SysV stack-argument or callback case.
+(def fv2-live-src (tag)
+  (cond
+    ((equal tag "export16")
+     (cat "(def f-sum16 ((a i64) (b f64) (c i64) (d f64) (e i64) (f f64) (g i64) (h f64) (i i64) (j f64) (k i64) (l f64) (m i64) (n f64) (o i64) (p f64)) -> f64\n"
+          "  (f64+ (f64 (+ a (+ c (+ e (+ g (+ i (+ k (+ m (* 100 o))))))))) (f64+ b (f64+ d (f64+ f (f64+ h (f64+ j (f64+ l (f64+ n p)))))))))\n"
+          "(export-c \"al_case\" f-sum16 " (fv2-ps-src (fv2-mixed16) 0 "") " -> f64)\n"))
+    ((equal tag "extern16")
+     (cat "(extern-c c-sum16 \"c_sum16\" " (fv2-ps-src (fv2-mixed16) 0 "") " -> f64)\n"
+          "(def f-run () -> f64 !ffi (c-sum16 1 0.5 2 0.25 3 0.125 4 1.0 5 2.0 6 4.0 7 8.0 9 16.0))\n"
+          "(export-c \"al_case\" f-run () -> f64)\n"))
+    ((equal tag "extern9")
+     (cat "(extern-c c-mix9 \"c_mix9\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i32) (h bool) (i u32)) -> i64)\n"
+          "(def f-run () -> i64 !ffi (c-mix9 1 2 3 4 5 6 -7 t 9))\n"
+          "(export-c \"al_case\" f-run () -> i64)\n"))
+    ((equal tag "standalone")
+     (let ((ps "((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (i f64))"))
+       (cat "(extern-c c-apply8 \"c_apply8\" ((f (c-fn " ps " -> i64)) (n i64)) -> i64)\n"
+            "(def my-cb (a b c d e g h i) (+ a h))\n"
+            "(def main () (!io !ffi) (print 5) (print (c-apply8 (ffi-callback my-cb " ps " -> i64) 3)) 0)\n")))
+    ((equal tag "callback7")
+     (let ((ps "((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64))"))
+       (cat "(extern-c c-apply7 \"c_apply7\" ((fn (c-fn " ps " -> i64))) -> i64)\n"
+            "(def add7 (a b c d e f g) -> i64 (+ a (* 10 b) (* 100 c) (* 1000 d) (* 10000 e) (* 100000 f) (* 1000000 g)))\n"
+            "(def f-run () -> i64 !ffi (c-apply7 (ffi-callback add7 " ps " -> i64)))\n"
+            "(export-c \"al_case\" f-run () -> i64)\n")))
+    (t
+     (cat "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64) (y i64)) -> i64)\n"
+          "(def add2 ((a i64) (b i64)) -> i64 (+ a b))\n"
+          "(def f-run () -> i64 !ffi (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i64) 30 12))\n"
+          "(export-c \"al_case\" f-run () -> i64)\n"))))
+
+;; Return the C host for one live case: it defines the case's C callees and prints `FV2=<value>`.
+(def fv2-live-c (tag)
+  (if (equal tag "standalone")
+    (cat "#include <stdint.h>\n"
+         "typedef int64_t (*cb8)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, double);\n"
+         "int64_t c_apply8(cb8 f, int64_t n) {\n"
+         "  int64_t s = 0; for (int64_t i = 0; i < n; ++i) s += f(1, 2, 3, 4, 5, 6, 7+i, 0.5); return s; }\n")
+    (cat "#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n"
+       "int32_t alien_lib_init(void);\n"
+       (cond
+         ((equal tag "export16")
+          (cat "double al_case(int64_t a, double b, int64_t c, double d, int64_t e, double f, int64_t g, double h, int64_t i, double j, int64_t k, double l, int64_t m, double n, int64_t o, double p);\n"
+               "#define FV2_CALL printf(\"FV2=%.4f\\n\", al_case(1, 0.5, 2, 0.25, 3, 0.125, 4, 1.0, 5, 2.0, 6, 4.0, 7, 8.0, 9, 16.0))\n"))
+         ((equal tag "extern16")
+          (cat "double al_case(void);\n"
+               "double c_sum16(int64_t a, double b, int64_t c, double d, int64_t e, double f, int64_t g, double h, int64_t i, double j, int64_t k, double l, int64_t m, double n, int64_t o, double p);\n"
+               "double c_sum16(int64_t a, double b, int64_t c, double d, int64_t e, double f, int64_t g, double h, int64_t i, double j, int64_t k, double l, int64_t m, double n, int64_t o, double p) {\n"
+               "  return (double)(a + c + e + g + i + k + m + 100 * o) + b + d + f + h + j + l + n + p; }\n"
+               "#define FV2_CALL printf(\"FV2=%.4f\\n\", al_case())\n"))
+         ((equal tag "extern9")
+          (cat "int64_t al_case(void);\n"
+               "int64_t c_mix9(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int32_t g, bool h, uint32_t i);\n"
+               "int64_t c_mix9(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int32_t g, bool h, uint32_t i) {\n"
+               "  return a + b + c + d + e + f + 10 * g + (h ? 1000 : 0) + 100000 * (int64_t)i; }\n"
+               "#define FV2_CALL printf(\"FV2=%lld\\n\", (long long)al_case())\n"))
+         ((equal tag "callback7")
+          (cat "int64_t al_case(void);\n"
+               "typedef int64_t (*cb7)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);\n"
+               "int64_t c_apply7(cb7 fn) { return fn(1, 2, 3, 4, 5, 6, 7); }\n"
+               "#define FV2_CALL printf(\"FV2=%lld\\n\", (long long)al_case())\n"))
+         (t
+          (cat "int64_t al_case(void);\n"
+               "int64_t c_apply(int64_t (*fn)(int64_t, int64_t), int64_t x, int64_t y);\n"
+               "int64_t c_apply(int64_t (*fn)(int64_t, int64_t), int64_t x, int64_t y) { return fn(x, y) * 2; }\n"
+               "#define FV2_CALL printf(\"FV2=%lld\\n\", (long long)al_case())\n")))
+       "int main(void) {\n"
+       "  if (alien_lib_init() != 0) return 3;\n"
+       "  FV2_CALL;\n"
+       "  return 0; }\n")))
+
+;; Compile and link one SysV object, run its entry point, and require exact stdout.
+(def fv2-live-one (st tmp tag name want) (!io !fs !exec)
+  (let* ((ap (cat tmp "/fv2_" tag ".aln"))
+         (op (cat tmp "/fv2_" tag ".o"))
+         (cp (cat tmp "/fv2_" tag "_host.c"))
+         (ep (cat tmp "/fv2_" tag "_exe"))
+         (_w1 (write-file ap (fv2-live-src tag)))
+         (_w2 (write-file cp (fv2-live-c tag)))
+         (opts (list "build/alien" "--target" "x86-64-linux" "--out-obj" op "--file" ap))
+         (rc (sys-exec (if (equal tag "standalone") opts (append opts (list "--lib"))) ""))
+         (cmsg (cat (nth 1 rc) (nth 2 rc))))
+    (cond
+      ((not (fx= (nth 0 rc) 0))
+       (fv2-ok st name nil cmsg))
+      (t
+       (let* ((rl (sys-exec (list "/usr/bin/gcc" "-std=c99" "-Wall" "-Wextra" "-Werror" cp op "-lm" "-pthread" "-o" ep) ""))
+              (lmsg (cat (nth 1 rl) (nth 2 rl))))
+         (cond
+           ((not (fx= (nth 0 rl) 0))
+            (fv2-ok st name nil lmsg))
+           (t
+            (let ((r (sys-exec (list ep) "")))
+              (fv2-ok st name (and (fx= (nth 0 r) 0) (equal (nth 1 r) want))
+                (cat "rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r)))))))))))
+
+;; Special forms and reserved keywords that an extern-c binding must never shadow (mt2 r15 #7).
+(def fv2-special-names ()
+  (list "if" "let" "let*" "quote" "lambda" "cond" "setq" "progn" "def" "def-" "defmacro" "match" "case" "and" "or"
+        "while" "fn" "values" "future" "with-arena" "catch-return" "->>" "quasiquote" "export-c"))
+
+;; Collect the names that xa-ffi-parse-extern wrongly accepts as an extern-c alien-name (nil when all are rejected).
+(def fv2-special-accepted (names acc) (!try !dyn)
+  (if (null names)
+    acc
+    (let ((m (fv2-err-of (lambda () (xa-ffi-parse-extern (car (parse-lisp (cat "(extern-c " (car names) " \"c_x\" ((a i64)) -> i64)"))))))))
+      (fv2-special-accepted (cdr names)
+        (if (and (not (null m)) (fv2-has m "is a special form or reserved keyword")) acc (cons (car names) acc))))))
+
+;; Lower `d = l.cvt.f64.i64 s` (s an i64 local) through the wasm32 emitter into a local of valtype dvt; returns the
+;; instruction bytes in order.
+(def fv2-wasm-cvt-bytes (dty dvt)
+  (let* ((fx (put (put (put (put (map) "name" "t") "loc" (put (put (map) "d" 0) "s" 1))
+                       "lvt" (put (put (map) "d" dvt) "s" 126))
+               "valtbl" (put (map) "s" (list "s" "i64"))))
+         (ins (xa-air-mk-inst (list (list "d" dty)) "l.cvt.f64.i64" (list (list 'var "s")) nil nil nil)))
+    (reverse (car (xa-be-wasm-emit-unary ins "l.cvt.f64.i64" fx nil nil)))))
+
+;; Prelude for the first-class extern-c checks: a plain extern-c and one with a c-fn parameter.
+(def fv2-r15-prelude ()
+  (cat "(extern-c c-add \"c_add\" ((a i64) (b i64)) -> i64)\n"
+       "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64) (y i64)) -> i64)\n"))
+
+;; Group 9 (mt2 r15): 64-bit FFI types normalize to `any` (#1), special-form names and first-class extern-c values
+;; fail in the frontend with an FFI error (#7), and the wasm32 f32 convert stores straight into its f32 local (#9).
+(def fv2-test-mt2-r15 (st) (!io !try !dyn)
+  (let* ((cfn (cdr (nth 2 (xa-ffi-ext-params (xa-ffi-parse-extern (car (parse-lisp "(extern-c c-sort \"qsort_like\" ((base c-ptr) (n u64) (cmp (c-fn ((a c-ptr) (b c-ptr)) -> i32))) -> void)")))))))
+         (norms (list (xa-ffi-type-to-alien-norm "i64") (xa-ffi-type-to-alien-norm "u64") (xa-ffi-type-to-alien-norm "c-ptr")
+                      (xa-ffi-type-to-alien-norm cfn) (xa-ffi-type-to-alien-norm "i32") (xa-ffi-type-to-alien-norm "u32")
+                      (xa-ffi-type-to-alien-norm "f32") (xa-ffi-type-to-alien-norm "bool") (xa-ffi-type-to-alien-norm "c-str")))
+         (s1 (fv2-ok st "i64/u64/c-ptr/c-fn normalize to any (BigInt-capable); i32/u32 stay fixnum"
+               (equal norms (list 0 0 0 0 1 1 "f64" "bool" "str")) norms))
+         (m (fv2-analyze "(extern-c c-id \"c_id\" ((x i64) (y i32) (p c-ptr)) -> u64)\n(def run ((x any)) -> any !ffi (c-id x 1 x))\n"
+              nil "x86-64-linux" t))
+         (ft (xa-sb-get-val "c-id" (car (xa-cmod-typtbl m))))
+         (s2 (fv2-ok s1 "extern-c ftypes record (any int any) -> any for (i64 i32 c-ptr) -> u64"
+               (equal ft (cons (list 0 1 0) 0)) ft))
+         (bad (fv2-special-accepted (fv2-special-names) nil))
+         (s3 (fv2-ok s2 (cat "extern-c rejects " (str (len (fv2-special-names))) " special-form / reserved alien-names") (null bad) bad))
+         (s4 (fv2-expect-ok s3 "extern-c still accepts shadowable builtin names (map, +, list)"
+               (lambda () (xa-ffi-collect-decls (parse-lisp "(extern-c map \"c_map\" () -> i64) (extern-c + \"c_plus\" () -> i64) (extern-c list \"c_list\" () -> i64)")))))
+         (fc "is not a first-class function value")
+         (s5 (fv2-expect-err s4 "reject extern-c bound to a local and funcall'd under !dyn"
+               (lambda () (fv2-analyze (cat (fv2-r15-prelude) "(def run ((x i64)) -> i64 (!ffi !dyn) (let ((g c-add)) (funcall g x 1)))") nil "x86-64-linux" t))
+               fc))
+         (s6 (fv2-expect-err s5 "reject extern-c passed to a higher-order builtin"
+               (lambda () (fv2-analyze (cat (fv2-r15-prelude) "(def run ((v any)) -> any (!ffi !dyn) (map-vec c-add v))") nil "x86-64-linux" t))
+               fc))
+         (s7 (fv2-expect-err s6 "reject extern-c value captured inside a lambda body"
+               (lambda () (fv2-analyze (cat (fv2-r15-prelude) "(def run () -> any (!ffi !dyn) (lambda (y) (funcall c-add y 1)))") nil "x86-64-linux" t))
+               fc))
+         (s8 (fv2-expect-err s7 "a c-fn extern-c ->> step is checked as the direct call it expands to"
+               (lambda () (fv2-analyze (cat (fv2-r15-prelude) "(def run ((x i64)) -> i64 !ffi (->> x (c-apply 1)))") nil "x86-64-linux" t))
+               "must be statically known on every path"))
+         (s9 (fv2-expect-ok s8 "direct calls, ->> steps, quoted names, case keys and shadowing locals stay legal"
+               (lambda () (fv2-analyze (cat (fv2-r15-prelude)
+                                            "(def a ((x i64)) -> i64 !ffi (c-add x (c-add 1 2)))\n"
+                                            "(def b ((x i64)) -> i64 !ffi (->> x (c-add 1) (c-add 2)))\n"
+                                            "(def c () -> any (quote c-add))\n"
+                                            "(def d ((k any)) -> i64 (case k ((c-add) 1) (t 2)))\n"
+                                            "(def e ((x i64)) -> i64 (!ffi !dyn) (let ((c-add (lambda (p q) (* p q)))) (funcall c-add x 3)))\n")
+                        nil "x86-64-linux" t))))
+         (b32 (fv2-wasm-cvt-bytes "f32" 125))
+         (b64 (fv2-wasm-cvt-bytes "f64" 124)))
+    (fv2-ok s9 "wasm32 l.cvt.f64.i64: f32.convert_i64_s feeds the f32 local directly (no f32.demote_f64 on an f32)"
+      (and (equal b32 (list 32 1 180 33 0)) (equal b64 (list 32 1 185 33 0))) (list b32 b64))))
+
+;; Group 7: live SysV execution of 9/16-argument extern-c, 16-argument export-c and register/stack callbacks.
+(def fv2-test-live (st tmp) (!io !fs !exec)
+  (cond
+    ((null (fv2-exists "build/alien"))
+     (fv2-skip st "live x86-64 FFI v2 cases" "build/alien not found"))
+    ((null (fv2-exists "/usr/bin/gcc"))
+     (fv2-skip st "live x86-64 FFI v2 cases" "/usr/bin/gcc not found"))
+    (t
+     (let* ((s1 (fv2-live-one st tmp "export16" "live export-c with 16 mixed args (6 GPR + 8 FPR + 2 stack)" "FV2=959.8750\n"))
+            (s2 (fv2-live-one s1 tmp "extern16" "live extern-c with 16 mixed args" "FV2=959.8750\n"))
+            (s3 (fv2-live-one s2 tmp "extern9" "live extern-c with 9 args (i32/bool/u32 on the stack)" "FV2=900951\n"))
+            (s4 (fv2-live-one s3 tmp "callback" "live two-parameter ffi-callback through C (fn(30,12)*2)" "FV2=84\n"))
+            (s5 (fv2-live-one s4 tmp "callback7" "live seven-parameter ffi-callback (seventh argument on stack)" "FV2=7654321\n")))
+       (fv2-live-one s5 tmp "standalone" "standalone main runs and calls C with a callback" "5\n27\n")))))
+
+;; Strip one trailing newline from command output `s`.
+(def fv2-chomp (s)
+  (if (and (fx> (len s) 0) (fx= (at s (fx- (len s) 1)) 10)) (sub s 0 (fx- (len s) 1)) s))
+
+;; Entry point: run all FFI v2 groups, print the summary, and return 1 on any failure.
+(def fv2-main () (!io !fs !exec !try !dyn)
+  (let* ((tr (sys-exec (list "/usr/bin/mktemp" "-d" "--tmpdir" "fv2_test.XXXXXX") ""))
+         (tmp (fv2-chomp (nth 1 tr)))
+         (_p (print "=== FFI v2 frontend / classifier / lowering / header / tools suite ==="))
+         (s1 (fv2-test-classify (fv2-st0)))
+         (s2 (fv2-test-parse s1))
+         (s3 (fv2-test-target-arity (fv2-test-callback-flow (fv2-test-analysis s2))))
+         (s4 (fv2-test-lowering s3))
+         (s5 (fv2-test-header-identifiers (fv2-test-header s4 tmp) tmp))
+         (s6 (fv2-test-render (fv2-test-fmt s5 tmp) tmp))
+         (s7 (fv2-test-live (fv2-test-callback-modes (fv2-test-form s6) tmp) tmp))
+         (s8 (fv2-test-mt2-r15 s7)))
+    (print (cat "=== FFI v2: PASS=" (str (at s8 0)) " FAIL=" (str (at s8 1)) " SKIP=" (str (at s8 2)) " ==="))
+    (if (fx= (at s8 1) 0) 0 1)))

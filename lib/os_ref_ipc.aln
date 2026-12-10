@@ -1,0 +1,483 @@
+;;; lib/os_ref_ipc.aln -- AlienOS reference microkernel: linear frames, direct and staged IPC
+;;; (pure, --caps none)
+;;;
+;;; Frames move between domains under per-transfer handle ids `fid@k`. Direct moves queue the frame
+;;; for the receiver in one transition; staged moves reserve, then commit (or quarantine) or abort.
+;;; Specification: docs/ALIEN-OS-API.md section 6.
+
+(module os_ref_ipc
+  (export ipc-alloc-pages ipc-dma-alloc ipc-unmap ipc-frame-read ipc-send-move ipc-recv ipc-wait ipc-reserve-move
+          ipc-commit-detach ipc-abort-move ipc-crash-cleanup ipc-handle-check)
+
+  (import os_sys :as y)
+  (import os_ref :as r)
+  (import os_ref_index :as ci)
+  (import str :as s)
+
+  ;; Numeric part of a canonical `f<n>` frame id, or -1.
+  (def- frame-num ((fid str)) -> i64
+    (r/ref-frame-num fid))
+
+  ;; Resolve a handle id to its frame for the caller: `#(ok frame-or-error)` (section 6.3). The owner is checked first,
+  ;; so a caller that is neither the owner nor a tombstoned former owner learns nothing about a foreign frame.
+  (def ipc-handle-check ((st (map str any)) (p y/Principal) (h str)) -> (vec any)
+    (let* ((fid (y/os-handle-fid h)) (k (y/os-handle-gen h)) (n (frame-num fid))
+           (fr (get (get st "frames") fid)))
+      (cond ((or (fx< k 0) (fx< n 1)) (vec nil (y/os-err "ERR_ARG" "malformed frame handle")))
+            ((or (null fr) (not (equal (get fr "owner") (y/principal-dom p)))) (vec nil (foreign-handle-err fr p h k)))
+            ((or (equal (get fr "state") "free") (equal (get fr "state") "reclaimed"))
+             (vec nil (y/os-err "ERR_MOVED" (cat "frame " fid " is " (get fr "state")))))
+            ((fx< k (get fr "moves")) (vec nil (y/os-err "ERR_MOVED" (cat "handle " h " used after move"))))
+            ((fx> k (get fr "moves")) (vec nil (y/os-err "ERR_PERM" (cat h " was never issued"))))
+            ((equal (get fr "state") "staged") (vec nil (y/os-err "ERR_MOVED" (cat "handle " h " is staged for transfer"))))
+            ((equal (get fr "state") "queued") (vec nil (y/os-err "ERR_STATE" (cat "frame " fid " is queued; call ipc_recv"))))
+            (t (vec t fr)))))
+
+  ;; Store a frame record, keeping the held-frame index exact.
+  (def- put-frame ((st (map str any)) (fr (map str any))) -> (map str any)
+    (ci/put-frame st fr))
+
+  ;; Oldest evictable (free or reclaimed) frame id, or "", in one unsorted pass over the table (no key sort).
+  ;; Only states without a usable `evq` reach this scan.
+  (def- evict-pick ((frames (map str any))) -> str
+    (map-fold (lambda ((best str) (fid str) (fr (map str any))) -> str
+                (if (and (evictable-p fr) (or (equal best "") (fx< (frame-num fid) (frame-num best))))
+                  fid best))
+              "" frames))
+
+  ;; True for a frame in an evictable state (free or reclaimed; nothing ever leaves those states but eviction).
+  (def- evictable-p ((fr (map str any))) -> bool
+    (let ((s (get fr "state"))) (or (equal s "free") (equal s "reclaimed"))))
+
+  ;; Prepends the reverse of acc onto xs.
+  (def- rev-onto ((acc (list i64)) (xs (list i64))) -> (list i64)
+    (if (null acc) xs (rev-onto (cdr acc) (cons (car acc) xs))))
+
+  ;; Inserts n into the ascending list xs (no duplicates), copying only the prefix before n (depth <= frame table).
+  (def- evq-ins ((xs (list i64)) (n i64)) -> (list i64)
+    (cond ((null xs) (list n))
+          ((fx< n (car xs)) (cons n xs))
+          ((fx= n (car xs)) xs)
+          (t (cons (car xs) (evq-ins (cdr xs) n)))))
+
+  ;; Records that frame fid became evictable. `evq` holds `(0 n...)`, the ascending numbers of every evictable frame,
+  ;; so eviction takes the oldest one without sorting the frame table (a state without `evq` keeps the full scan).
+  (def- evq-add ((st (map str any)) (fid str)) -> (map str any)
+    (let ((q (get st "evq")))
+      (if (pairp q) (put st "evq" (cons 0 (evq-ins (cdr q) (frame-num fid)))) st)))
+
+  ;; Merge sorted evictable ids in one pass instead of repeatedly copying the old queue.
+  (def- evq-merge ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond ((null a) (rev-onto acc b))
+          ((null b) (rev-onto acc a))
+          ((fx< (car a) (car b)) (evq-merge (cdr a) b (cons (car a) acc)))
+          ((fx= (car a) (car b)) (evq-merge (cdr a) (cdr b) (cons (car a) acc)))
+          (t (evq-merge a (cdr b) (cons (car b) acc)))))
+
+  ;; Add reclaimed ids to the ordered eviction queue, with a fast path for a single reclaim.
+  (def- evq-add-all ((st (map str any)) (ns (list i64))) -> (map str any)
+    (let ((q (get st "evq")))
+      (cond ((or (null ns) (not (pairp q))) st)
+            ((null (cdr ns)) (put st "evq" (cons 0 (evq-ins (cdr q) (car ns)))))
+            (t (put st "evq" (cons 0 (evq-merge (cdr q) (s/sort-i64s ns) nil)))))))
+
+  ;; Evicts the oldest evictable frame from a full table: the head of `evq` when it names one; otherwise (no queue, or
+  ;; an empty or stale one) the ordered full scan. If that scan finds a victim `evq` missed, `evq` is dropped so later
+  ;; evictions keep scanning; when nothing is evictable, `evq` is kept. Returns the state without the victim, or nil
+  ;; when no frame is evictable.
+  (def- evict-oldest ((st (map str any)) (frames (map str any))) -> (? (map str any))
+    (let* ((q (get st "evq"))
+           (fid (if (and (pairp q) (pairp (cdr q))) (cat "f" (str (car (cdr q)))) ""))
+           (fr (if (equal fid "") nil (get frames fid))))
+      (if (and (not (null fr)) (evictable-p fr))
+        (ci/drop-frame (put st "evq" (cons 0 (cdr (cdr q)))) fid)
+        (let ((victim (evict-pick frames)))
+          (if (equal victim "")
+            nil
+            (ci/drop-frame (if (pairp q) (put st "evq" nil) st) victim))))))
+
+  ;; Allocate frames and fill the fresh handle vector in order; nil on exhaustion.
+  (def- alloc-loop ((st (map str any)) (owner str) (i i64) (label str) (data str) (pinned bool) (acc (!vec any))) -> (? (vec any))
+    (if (fx= i (len acc)) (vec st acc)
+      (let* ((frames (get st "frames"))
+             (room (if (fx< (map-len frames) (r/ref-limit st "frames")) st
+                     (evict-oldest st frames)))
+             (num (get st "next_frame")))
+        (if (or (null room) (fx>= num (y/os-ctr-max))) nil
+          (let* ((fid (cat "f" (str num)))
+                 (fr (map "id" fid "owner" owner "state" "owned" "moves" 0 "data" data "label" label "pinned" pinned))
+                 (st1 (put (put-frame room fr) "next_frame" (fx+ num 1)))
+                 ((next (!vec any)) (put acc i (y/os-handle-id fid 0))))
+            (alloc-loop st1 owner (fx+ i 1) label data pinned next))))))
+
+  ;; Validate allocation arguments, then `dom`'s live-frame quota (section 9.3): "" when acceptable. Shared by
+  ;; `mem_alloc_pages` and `dma_alloc_pinned`, so pinned DMA frames count against the same per-domain quota.
+  (def- alloc-err ((st (map str any)) (dom str) (n i64) (label str) (data any)) -> str
+    (cond ((or (fx< n 1) (fx> n 16)) (y/os-err "ERR_ARG" "page count must be 1..16"))
+          ((not (r/ref-name-p label)) (y/os-err "ERR_ARG" "label must be a 1..64 byte name"))
+          ((not (stringp data)) (y/os-err "ERR_ARG" "payload must be a string"))
+          ((fx> (len data) 4096) (y/os-err "ERR_SIZE" "payload exceeds 4096 bytes"))
+          (t (frame-quota-err st dom n))))
+
+  ;; mem_alloc_pages n label data.
+  (def ipc-alloc-pages ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((e (if (r/ref-arity-p args 3) (alloc-err st (y/principal-dom p) (r/ref-arg-int args 0) (r/ref-arg-str args 1) (at args 2)) (y/os-err "ERR_ARG" "mem_alloc_pages n label data"))))
+      (if (not (equal e "")) (vec st nil e)
+        (let ((a (alloc-loop st (y/principal-dom p) 0 (at args 1) (at args 2) nil (vec-make (at args 0) nil))))
+          (if (null a) (y/os-fail st "ERR_LIMIT" "frame table full")
+            (vec (r/ref-audit (at a 0) (cat "ALLOC " (str (at args 0)) " page(s) for " (y/principal-dom p))) t (at a 1)))))))
+
+  ;; dma_alloc_pinned slot n (W on a dma object).
+  (def ipc-dma-alloc ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let* ((n (r/ref-arg-int args 1))
+           (g (if (and (r/ref-arity-p args 2) (stringp (at args 0)))
+                (r/ref-kind-gate st p (at args 0) 2 "dma") (vec nil (y/os-err "ERR_ARG" "dma_alloc_pinned slot n"))))
+           (e (if (at g 0) (alloc-err st (y/principal-dom p) n "dma" "") (at g 1))))
+      (cond ((not (equal e "")) (vec st nil e))
+            (t (let ((a (alloc-loop st (y/principal-dom p) 0 "dma" "" t (vec-make n nil))))
+                 (if (null a) (y/os-fail st "ERR_LIMIT" "frame table full") (vec (at a 0) t (at a 1))))))))
+
+  ;; mem_unmap / ipc_release_frame handle: free a frame the caller currently owns.
+  (def ipc-unmap ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((chk (if (and (r/ref-arity-p args 1) (stringp (at args 0)))
+                 (ipc-handle-check st p (at args 0)) (vec nil (y/os-err "ERR_ARG" "release handle")))))
+      (if (not (at chk 0)) (vec st nil (at chk 1))
+        (vec (evq-add (put-frame st (put (put (at chk 1) "state" "free") "data" "")) (get (at chk 1) "id")) t t))))
+
+  ;; frame_read handle.
+  (def ipc-frame-read ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((chk (if (and (r/ref-arity-p args 1) (stringp (at args 0)))
+                 (ipc-handle-check st p (at args 0)) (vec nil (y/os-err "ERR_ARG" "frame_read handle")))))
+      (if (not (at chk 0)) (vec st nil (at chk 1)) (y/os-ok st (get (at chk 1) "data")))))
+
+  ;; Count queue entries plus reservations on channel `oid`; with no reservations at all the index is not consulted.
+  (def- chan-load ((st (map str any)) (oid str)) -> i64
+    (let ((xs (get st "xfers")) (n (len (get-or (get st "queues") oid (vec)))))
+      (if (fx= (map-len xs) 0) n
+        (let ((idx (ci/live st))) (fx+ n (if (null idx) (xfer-count xs oid) (ci/chan-count idx oid)))))))
+
+  ;; Count reservations on a channel in one pass without sorting the reservation table.
+  (def- xfer-count ((xs (map str any)) (oid str)) -> i64
+    (map-fold (lambda ((n i64) (k str) (x (map str any))) -> i64 (if (equal (get x "chan") oid) (fx+ n 1) n))
+              0 xs))
+
+  ;; True when `dst` is RUNNING and holds a valid durable V slot on channel `oid`.
+  (def- dst-recv-p ((st (map str any)) (dst str) (oid str)) -> bool
+    (let ((d (r/ref-dom st dst)))
+      (and (mapp d) (equal (get d "state") "RUNNING")
+           (let ((idx (ci/live st)))
+             (if (null idx) (recv-any st dst oid)
+               (fx> (ci/recv-count idx dst oid) 0))))))
+
+  ;; Search the slot table for a durable receive slot without sorting it; checks stop once one is found.
+  (def- recv-any ((st (map str any)) (dst str) (oid str)) -> bool
+    (map-fold (lambda ((hit bool) (k str) (c (map str any))) -> bool
+                (or hit (and (equal (get c "owner") dst) (equal (get c "obj") oid) (fx= (get c "flags") 0)
+                             (fx= (fxand (get c "rights") 16) 16) (r/ref-slot-valid-p st c))))
+              nil (get st "caps")))
+
+  ;; Shared send checks for direct and staged moves: `#(ok #(slot frame chan)-or-error)`.
+  (def- send-gate ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (if (not (and (r/ref-arity-p args 3) (stringp (at args 0)) (stringp (at args 1)) (stringp (at args 2))))
+      (vec nil (y/os-err "ERR_ARG" "send slot handle dst"))
+      (let* ((cid (at args 0)) (h (at args 1)) (dst (at args 2))
+             (chk (r/ref-slot-check st p cid 8)))
+        (if (not (at chk 0)) chk
+          (let* ((c (at chk 1)) (o (r/ref-obj st (get c "obj"))) (fc (ipc-handle-check st p h)))
+            (cond ((not (equal (get o "kind") "ipc-chan")) (vec nil (y/os-err "ERR_KIND" "slot is not a channel slot")))
+                  ((not (at fc 0)) fc)
+                  (t (let ((e (send-err st p c o (at fc 1) h dst)))
+                       (if (equal e "") (vec t (vec c (at fc 1) o)) (vec nil e))))))))))
+
+  ;; Destination, size, queue and counter checks for a send; "" when allowed.
+  (def- send-err ((st (map str any)) (p y/Principal) (c (map str any)) (o (map str any)) (fr (map str any)) (h str) (dst str)) -> str
+    (let ((allowed (get o "allowed_dst")))
+      (cond ((equal dst (y/principal-dom p)) (y/os-err "ERR_ARG" "self-send"))
+            ((and (not (null allowed)) (null (member dst allowed))) (y/os-err "ERR_DST" (cat dst " not in allowed_dst")))
+            ((not (dst-recv-p st dst (get o "id"))) (y/os-err "ERR_PERM" (cat dst " holds no valid receive slot or is not RUNNING")))
+            ((fx> (len (get fr "data")) (get o "max_bytes")) (y/os-err "ERR_SIZE" "payload exceeds channel max_bytes"))
+            ((fx>= (chan-load st (get o "id")) (r/ref-limit st "queue")) (y/os-err "ERR_LIMIT" "channel queue full"))
+            ((fx> (fx+ (get fr "moves") 2) (y/os-ctr-max)) (y/os-err "ERR_LIMIT" "frame move counter exhausted"))
+            (t (r/ref-scope-err st c h t)))))
+
+  ;; Admit a new send only when doing so preserves one sequence number per outstanding reservation.
+  (def- send-seq-room-p ((st (map str any))) -> bool
+    (fx< (fx+ (get st "next_ipc") (map-len (get st "xfers"))) (y/os-ctr-max)))
+
+  ;; Append an entry to a channel queue.
+  (def- enqueue ((st (map str any)) (oid str) (fid str) (dst str)) -> (vec any)
+    (let* ((seq (get st "next_ipc")) (q (get-or (get st "queues") oid (vec))))
+      (vec (put (put st "queues" (put (get st "queues") oid (y/os-vec-push q (map "seq" seq "fid" fid "dst" dst)))) "next_ipc" (fx+ seq 1))
+           seq)))
+
+  ;; ipc_send_move slot handle dst: direct move, queued for the receiver.
+  (def ipc-send-move ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((g (send-gate st p args)))
+      (cond ((not (at g 0)) (vec st nil (at g 1)))
+            ((not (send-seq-room-p st)) (y/os-fail st "ERR_LIMIT" "ipc sequence exhausted"))
+            (t (let* ((c (at (at g 1) 0)) (fr (at (at g 1) 1)) (o (at (at g 1) 2)) (dst (at args 2))
+                      (st1 (put-frame (r/ref-consume st c) (put (put (put (tomb-owner fr (y/principal-gen p) dst) "owner" dst) "state" "queued") "moves" (fx+ (get fr "moves") 1))))
+                      (q (enqueue st1 (get o "id") (get fr "id") dst)))
+                 (vec (r/ref-audit (at q 0) (cat "IPC MOVE " (get fr "id") " " (y/principal-dom p) " -> " dst)) t (at q 1)))))))
+
+  ;; Locate the oldest entry for `dst` directly in the queue, or -1 if there is none.
+  (def- first-dst ((q (vec any)) (dst str) (i i64)) -> i64
+    (cond ((fx>= i (len q)) -1)
+          ((equal (get (at q i) "dst") dst) i)
+          (t (first-dst q dst (fx+ i 1)))))
+
+  ;; Copy a queue into a fresh affine vector, skipping exactly the requested index.
+  (def- copy-except ((q (vec any)) (skip i64) (i i64) (out (!vec any))) -> (!vec any)
+    (if (fx>= i (len out)) out
+      (let (((next (!vec any)) (put out i (at q (if (fx< i skip) i (fx+ i 1))))))
+        (copy-except q skip (fx+ i 1) next))))
+
+  ;; Count queue entries addressed to `dst` without allocating a list.
+  (def- count-dst ((q (vec any)) (dst str) (i i64) (n i64)) -> i64
+    (if (fx>= i (len q)) n
+      (count-dst q dst (fx+ i 1) (if (equal (get (at q i) "dst") dst) (fx+ n 1) n))))
+
+  ;; Pop the first valid frame for this caller, removing stale matches without rechecking the slot.
+  (def- recv-next ((st (map str any)) (oid str) (dst str) (q (vec any))) -> (vec any)
+    (let ((i (first-dst q dst 0)))
+      (if (fx< i 0) (y/os-ok st nil)
+        (let* ((fr (get (get st "frames") (get (at q i) "fid")))
+               (rest (copy-except q i 0 (vec-make (fx- (len q) 1) nil)))
+               (next (put st "queues" (put (get st "queues") oid rest))))
+          (if (and (mapp fr) (equal (get fr "state") "queued") (equal (get fr "owner") dst))
+            (y/os-ok (put-frame next (put fr "state" "owned")) (y/os-handle-id (get fr "id") (get fr "moves")))
+            (recv-next next oid dst rest))))))
+
+  ;; ipc_recv slot: pop the caller's oldest queued frame, issuing a fresh handle (or nil).
+  (def ipc-recv ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((g (if (and (r/ref-arity-p args 1) (stringp (at args 0)))
+               (r/ref-kind-gate st p (at args 0) 16 "ipc-chan") (vec nil (y/os-err "ERR_ARG" "ipc_recv slot")))))
+      (if (not (at g 0)) (vec st nil (at g 1))
+        (let ((oid (get (at g 1) "obj")))
+          (recv-within-quota st oid (y/principal-dom p))))))
+
+  ;; ipc_wait slot: number of frames queued for the caller.
+  (def ipc-wait ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((g (if (and (r/ref-arity-p args 1) (stringp (at args 0)))
+               (r/ref-kind-gate st p (at args 0) 16 "ipc-chan") (vec nil (y/os-err "ERR_ARG" "ipc_wait slot")))))
+      (if (not (at g 0)) (vec st nil (at g 1))
+        (y/os-ok st (count-dst (get-or (get st "queues") (get (at g 1) "obj") (vec)) (y/principal-dom p) 0 0)))))
+
+  ;; ipc_reserve_move slot handle dst: stage a transfer; the sender handle is dead from here on.
+  (def ipc-reserve-move ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((g (send-gate st p args)))
+      (cond ((not (at g 0)) (vec st nil (at g 1)))
+            ((not (xfer-room-p st (y/principal-dom p))) (y/os-fail st "ERR_LIMIT" "sender holds its quota of pending reservations"))
+            ((not (r/ref-effect-room-p st 1)) (y/os-fail st "ERR_LIMIT" "effect queue full"))
+            ((not (send-seq-room-p st)) (y/os-fail st "ERR_LIMIT" "ipc sequence exhausted"))
+            (t (let* ((c (at (at g 1) 0)) (fr (at (at g 1) 1)) (o (at (at g 1) 2)) (dst (at args 2))
+                      (xid (cat "x:" (y/os-handle-id (get fr "id") (get fr "moves"))))
+                      (st1 (r/ref-consume st c)) (c1 (get (get st1 "caps") (get c "id")))
+                      (x (map "xfer" xid "fid" (get fr "id") "src" (y/principal-dom p) "src_gen" (y/principal-gen p) "dst" dst
+                              "dst_gen" (get (r/ref-dom st dst) "gen") "chan" (get o "id") "chan_epoch" (get o "epoch")
+                              "slot" (get c "id") "slot_epoch" (get c1 "slot_epoch")))
+                      (st2 (put-frame (ci/add-xfer st1 x) (put fr "state" "staged")))
+                      (st3 (r/ref-push-effect st2 "ipc_transfer" (list "xfer" xid "frame" (get fr "id") "src" (y/principal-dom p) "dst" dst))))
+                 (vec (r/ref-audit st3 (cat "IPC RESERVE " xid " -> " dst)) t xid))))))
+
+  ;; Look up a reservation owned by the calling instance: `#(ok xfer-or-error)`.
+  (def- xfer-check ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (if (not (and (r/ref-arity-p args 1) (stringp (at args 0))))
+      (vec nil (y/os-err "ERR_ARG" "transfer id expected"))
+      (let ((x (get-or (get st "xfers") (at args 0) nil)))
+        (cond ((null x) (vec nil (y/os-err "ERR_STATE" "no such staged transfer")))
+              ((or (not (equal (get x "src") (y/principal-dom p))) (not (fx= (get x "src_gen") (y/principal-gen p))))
+               (vec nil (y/os-err "ERR_PERM" "transfer belongs to another instance")))
+              (t (vec t x))))))
+
+  ;; Re-validate a reservation at commit; a one-shot slot consumed by this reservation still counts
+  ;; unless explicitly revoked or retired at the counter ceiling.
+  (def- commit-err ((st (map str any)) (x (map str any))) -> str
+    (let* ((c0 (get-or (get st "caps") (get x "slot") nil))
+           (c (if (and (mapp c0) (not (fx= (get c0 "flags") 0))
+                       (not (eq (get-or c0 "slot_retired" nil) t))
+                       (fx= (get c0 "slot_epoch") (get x "slot_epoch")))
+                (put c0 "active" t) c0))
+           (o (r/ref-obj st (get x "chan"))) (d (r/ref-dom st (get x "dst")))
+           (e (if (null c) (y/os-err "ERR_REVOKED" "sender slot evicted") (r/ref-chain-err st c 9))))
+      (cond ((not (equal e "")) e)
+            ((fx= (fxand (get c "rights") 8) 0) (y/os-err "ERR_RIGHTS" "staged sender slot lost the SEND right"))
+            ((or (null o) (not (eq (get o "active") t)) (not (fx= (get o "epoch") (get x "chan_epoch")))) (y/os-err "ERR_STALE" "channel epoch changed"))
+            ((or (null d) (not (fx= (get d "gen") (get x "dst_gen"))) (not (dst-recv-p st (get x "dst") (get x "chan"))))
+             (y/os-err "ERR_STALE" "destination instance or receive authority changed"))
+            (t ""))))
+
+  ;; ipc_commit_detach xfer: deliver, or quarantine the frame in kernel custody (a committed outcome).
+  (def ipc-commit-detach ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((xc (xfer-check st p args)))
+      (cond ((not (at xc 0)) (vec st nil (at xc 1)))
+            ((not (r/ref-effect-room-p st 1)) (y/os-fail st "ERR_LIMIT" "effect queue full"))
+            (t (let* ((x (at xc 1)) (e (commit-err st x)))
+                 (if (and (equal e "") (fx>= (get st "next_ipc") (y/os-ctr-max)))
+                   (y/os-fail st "ERR_LIMIT" "ipc sequence exhausted")
+                   (commit-transfer (ci/drop-xfer st x) x e)))))))
+
+  ;; Finish an admitted commit. Quarantine needs an effect id but no IPC sequence number.
+  (def- commit-transfer ((st (map str any)) (x (map str any)) (e str)) -> (vec any)
+    (let* ((fid (get x "fid")) (xid (get x "xfer"))
+           (fr (tomb-owner (get (get st "frames") fid) (get x "src_gen") (if (equal e "") (get x "dst") "kernel"))))
+      (if (equal e "")
+        (let* ((st1 (put-frame st (put (put (put fr "owner" (get x "dst")) "state" "queued") "moves" (fx+ (get fr "moves") 1))))
+               (q (enqueue st1 (get x "chan") fid (get x "dst"))))
+          (y/os-ok (r/ref-audit (at q 0) (cat "IPC COMMIT " xid)) (map "outcome" "committed" "seq" (at q 1))))
+        (let ((st1 (evq-add (put-frame st (reclaim fr)) fid)))
+          (y/os-ok (r/ref-push-effect (r/ref-audit st1 (cat "IPC QUARANTINE " xid))
+                                     "ipc_quarantine" (list "xfer" xid "frame" fid "reason" (y/os-err-code e)))
+                   (map "outcome" "quarantined" "error" e))))))
+
+  ;; ipc_abort_move xfer: return the staged frame to the sender under a fresh handle.
+  (def ipc-abort-move ((st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((xc (xfer-check st p args)))
+      (if (not (at xc 0)) (vec st nil (at xc 1))
+        (let* ((x (at xc 1)) (fr (get (get st "frames") (get x "fid"))) (k (fx+ (get fr "moves") 1))
+               (st1 (put-frame (ci/drop-xfer st x) (put (put fr "state" "owned") "moves" k))))
+          (y/os-ok (r/ref-audit st1 (cat "IPC ABORT " (get x "xfer"))) (y/os-handle-id (get fr "id") k))))))
+
+  ;; Reclaim one frame into kernel custody (a quarantined frame was tombstoned by commit; a crash adds no tombstone).
+  (def- reclaim ((fr (map str any))) -> (map str any)
+    (put (put (put fr "owner" "kernel") "state" "reclaimed") "data" ""))
+
+  ;; True for the frame states a crash moves into kernel custody.
+  (def- held-state-p ((s str)) -> bool
+    (or (equal s "owned") (equal s "queued") (equal s "staged")))
+
+  ;; Reclaim held, queued or staged frames without sorting or relooking up the table's entries.
+  ;; Updates affect disjoint keys, and evq-add-all inserts the collected ids in numeric order.
+  (def- crash-fold ((frames (map str any)) (dom str)) -> (vec any)
+    (map-fold (lambda ((acc (vec any)) (fid str) (fr (map str any))) -> (vec any)
+                (if (and (equal (get fr "owner") dom) (held-state-p (get fr "state")))
+                  (vec (put (at acc 0) fid (reclaim fr)) (cons (frame-num fid) (at acc 1)))
+                  acc))
+              (vec frames nil) frames))
+
+  ;; Reclaim `dom`'s frames among the indexed held set: `#(frames' numbers fids)`, or nil if any listed id is not a
+  ;; held frame (a corrupt index then falls back to the authoritative fold instead of being trusted).
+  (def- reclaim-held ((held (map str bool)) (frames (map str any)) (dom str)) -> any
+    (map-fold (lambda ((acc any) (fid str) (_x bool)) -> any
+                (let ((fr (if (null acc) nil (get frames fid))))
+                  (cond ((not (and (mapp fr) (held-state-p (get fr "state")))) nil)
+                        ((equal (get fr "owner") dom)
+                         (vec (put (at acc 0) fid (reclaim fr)) (cons (frame-num fid) (at acc 1)) (cons fid (at acc 2))))
+                        (t acc))))
+              (vec frames nil nil) held))
+
+  ;; Reclaim `dom`'s held frames: `#(st' reclaimed-numbers)`. Only frames in the held-frame index are visited
+  ;; (never the free and reclaimed ones awaiting eviction); a state without a valid index uses the full fold.
+  (def- crash-frames ((st (map str any)) (dom str)) -> (vec any)
+    (let* ((frames (get st "frames")) (held (ci/held-frames st))
+           (r (if (null held) nil (reclaim-held held frames dom))))
+      (cond ((null r) (let ((f (crash-fold frames dom))) (vec (put st "frames" (at f 0)) (at f 1))))
+            ((null (at r 1)) (vec st nil))
+            (t (vec (ci/reclaim-frames st (at r 0) (at r 2)) (at r 1))))))
+
+  ;; Drop reservations sent by `dom` (their frames were reclaimed).
+  (def- crash-xfers ((ks (list str)) (st (map str any)) (dom str)) -> (map str any)
+    (if (null ks) st
+      (let ((x (get (get st "xfers") (car ks))))
+        (crash-xfers (cdr ks) (if (equal (get x "src") dom) (ci/drop-xfer st x) st) dom))))
+
+  ;; Drop queue entries addressed to `dom` on every channel.
+  (def- crash-queues ((ks (list str)) (qs (map str any)) (dom str)) -> (map str any)
+    (if (null ks) qs
+      (let* ((oid (car ks)) (q (get qs oid)) (n (count-dst q dom 0 0)))
+        (crash-queues (cdr ks) (if (fx= n 0) qs (put qs oid (drop-dst q dom 0 0 (vec-make (fx- (len q) n) nil)))) dom))))
+
+  ;; Copy survivors in FIFO order into a fresh affine vector (length known from count-dst).
+  (def- drop-dst ((q (vec any)) (dom str) (i i64) (j i64) (out (!vec any))) -> (!vec any)
+    (if (fx>= j (len out)) out
+      (let ((entry (at q i)))
+        (if (equal (get entry "dst") dom) (drop-dst q dom (fx+ i 1) j out)
+          (let (((next (!vec any)) (put out j entry)))
+            (drop-dst q dom (fx+ i 1) (fx+ j 1) next))))))
+
+  ;; Section 6.4 crash handling for frames, reservations and queues (IRQ registrations die by generation check).
+  (def ipc-crash-cleanup ((st (map str any)) (dom str)) -> (map str any)
+    (let* ((xfers (get st "xfers"))
+           (next (if (fx= (map-len xfers) 0) st (crash-xfers (map-keys xfers) st dom)))
+           (fr (crash-frames next dom))
+           (qs (get (at fr 0) "queues"))
+           (queues (if (fx= (map-len qs) 0) qs (crash-queues (map-keys qs) qs dom))))
+      (evq-add-all (if (eq queues qs) (at fr 0) (put (at fr 0) "queues" queues)) (at fr 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Frame tombstones, per-domain frame quota and per-sender reservation cap (sections 6.3 and 9.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Record that the owner's live incarnation `gen` hands frame `fr` to `to` at its current generation (no-op when the
+  ;; owner stays): `tombs` maps each domain name to `#(incarnation last-generation-held)`, the only record that later
+  ;; lets that incarnation (and nobody else, not even its successor) be told ERR_MOVED, and that names a queued
+  ;; frame's sender for its quota.
+  (def- tomb-owner ((fr (map str any)) (gen i64) (to str)) -> (map str any)
+    (let ((old (get fr "owner")) (tombs (get fr "tombs")) (t1 (vec gen (get fr "moves"))))
+      (cond ((equal old to) fr)
+            ((null tombs) (put fr "tombs" (map old t1)))
+            (t (put fr "tombs" (put tombs old t1))))))
+
+  ;; Error for a handle whose frame is absent or owned by another domain: the tombstoned incarnation presenting a
+  ;; generation at most the last one it held (all provably dead) learns only that the handle moved; any other caller
+  ;; gets one uniform ERR_PERM, whether the frame is owned, queued, staged, free, reclaimed, evicted or was never
+  ;; issued, and whatever its move count.
+  (def- foreign-handle-err ((fr any) (p y/Principal) (h str) (k i64)) -> str
+    (let* ((t1 (if (mapp fr) (get-or (get-or fr "tombs" (map)) (y/principal-dom p) nil) nil))
+           (kept (if (and (vecp t1) (fx= (at t1 0) (y/principal-gen p))) (at t1 1) -1)))
+      (if (and (fx>= kept 0) (fx<= k kept)) (y/os-err "ERR_MOVED" (cat "handle " h " used after move"))
+        (y/os-err "ERR_PERM" (cat "frame handle " h " is not held by caller")))))
+
+  ;; Per-domain live-frame quota: `limits.dom_frames` when set (capped at the frame table), else half the table
+  ;; (128 of the default 256), so no single domain can exhaust the frame table for every other domain.
+  (def- dom-frame-quota ((st (map str any))) -> i64
+    (let* ((lim (get st "limits")) (n (get lim "frames")) (q (get lim "dom_frames")))
+      (if (and (fixnump q) (fx>= q 0)) (if (fx< q n) q n) (fx/ (fx+ n 1) 2))))
+
+  ;; True for a frame charged to `dom`: owned or staged by it, or queued by it (in flight, `dom`'s tombstone holds the
+  ;; frame's previous generation) until `ipc_recv` charges the receiver.
+  (def- custody-p ((fr any) (dom str)) -> bool
+    (and (mapp fr)
+         (let ((s (get fr "state")))
+           (cond ((equal s "queued")
+                  (let ((t1 (get-or (get-or fr "tombs" (map)) dom nil))) (and (vecp t1) (fx= (at t1 1) (fx- (get fr "moves") 1)))))
+                 ((or (equal s "owned") (equal s "staged")) (equal (get fr "owner") dom))
+                 (t nil)))))
+
+  ;; Frames in `dom`'s custody, visiting only the indexed held frames when that index describes `st`.
+  (def- custody-count ((st (map str any)) (held (? (map str bool))) (dom str)) -> i64
+    (let ((frames (get st "frames")))
+      (if (null held)
+        (map-fold (lambda ((c i64) (fid str) (fr any)) -> i64 (if (custody-p fr dom) (fx+ c 1) c)) 0 frames)
+        (map-fold (lambda ((c i64) (fid str) (_x bool)) -> i64 (if (custody-p (get frames fid) dom) (fx+ c 1) c)) 0 held))))
+
+  ;; "" when `dom` may take `n` more frames under its quota. While the whole frame table, or else every held frame,
+  ;; still fits the quota no per-domain count is needed, so the common allocation path stays O(1).
+  (def- frame-quota-err ((st (map str any)) (dom str) (n i64)) -> str
+    (let ((q (dom-frame-quota st)))
+      (if (fx<= (fx+ (map-len (get st "frames")) n) q) ""
+        (let ((held (ci/held-frames st)))
+          (if (and (not (null held)) (fx<= (fx+ (map-len held) n) q)) ""
+            (let ((used (custody-count st held dom)))
+              (if (fx<= (fx+ used n) q) ""
+                (y/os-err "ERR_LIMIT" (cat dom " holds " (str used) " of its " (str q) " frames")))))))))
+
+  ;; Per-sender cap on pending staged reservations: `limits.dom_xfers` when set (capped at the queue bound), else
+  ;; half the queue bound (32 of 64), so no single sender can pin a whole shared channel queue with reservations.
+  (def- dom-xfer-quota ((st (map str any))) -> i64
+    (let* ((lim (get st "limits")) (n (get lim "queue")) (q (get lim "dom_xfers")))
+      (if (and (fixnump q) (fx>= q 0)) (if (fx< q n) q n) (fx/ (fx+ n 1) 2))))
+
+  ;; True while `dom` holds fewer pending reservations than its cap (counted only when the table could reach it).
+  (def- xfer-room-p ((st (map str any)) (dom str)) -> bool
+    (let ((xs (get st "xfers")) (cap (dom-xfer-quota st)))
+      (or (fx< (map-len xs) cap)
+          (fx< (map-fold (lambda ((c i64) (k str) (x (map str any))) -> i64 (if (equal (get x "src") dom) (fx+ c 1) c)) 0 xs)
+               cap))))
+
+  ;; Deliver `dom`'s oldest queued frame on `oid` only within its quota: receiving moves the frame's charge from the
+  ;; sender to `dom`, so a full receiver gets ERR_LIMIT and the frame stays queued (state unchanged) until it releases.
+  (def- recv-within-quota ((st (map str any)) (oid str) (dom str)) -> (vec any)
+    (let* ((r (recv-next st oid dom (get-or (get st "queues") oid (vec))))
+           (e (if (null (at r 2)) "" (frame-quota-err st dom 1))))
+      (if (equal e "") r (vec st nil e)))))

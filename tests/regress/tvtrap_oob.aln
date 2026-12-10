@@ -1,0 +1,80 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; R16 typed-vector reads: when every failed check can only raise, the inline read's slow path is a never-returning
+;; cold trap (re-running the runtime reader) and a negative in-range index is rebased in a cold block that re-enters
+;; the load. Reads must keep every value and the exact error text in and out of `xa-try`: negative indices, MIN/MAX
+;; fixnum, BigInt and float indices, wrong receivers, constant indices, and `at` on proven and unproven receivers.
+
+;; Typed receivers and fixnum indices (the call-free trap form).
+(def- ri32 ((v i32-vec) (i i64)) -> i64 (i32-vec-ref v i))
+(def- ru8 ((v u8-vec) (i i64)) -> i64 (u8-vec-ref v i))
+(def- ri64 ((v i64-vec) (i i64)) -> i64 (i64-vec-ref v i))
+(def- rf64 ((v f64-vec) (i i64)) -> f64 (f64-vec-ref v i))
+(def- rf32 ((v f32-vec) (i i64)) -> f64 (f32-vec-ref v i))
+(def- at32 ((v i32-vec) (i i64)) -> i64 (at v i))
+(def- atu8 ((v u8-vec) (i i64)) -> i64 (at v i))
+(def- atf64 ((v f64-vec) (i i64)) -> f64 (at v i))
+;; Receivers and indices of unknown kind (guards trap into the same cold block).
+(def- dyn32 (v i) (i32-vec-ref v i))
+(def- dynu8 (v i) (u8-vec-ref v i))
+(def- dynat (v i) (at v i))
+(def- dynf64 (v i) (f64-vec-ref v i))
+(def- dyni64 (v i) (i64-vec-ref v i))
+;; `at` on a proven typed receiver with an index of unknown kind (a non-fixnum index raises out of bounds).
+(def- atk32 ((v i32-vec) i) (at v i))
+(def- atku8 ((v u8-vec) i) (at v i))
+;; Constant indices, in and out of bounds.
+(def- c32 ((v i32-vec)) -> i64 (fx+ (i32-vec-ref v 2) (i32-vec-ref v 0)))
+(def- cbig ((v i32-vec)) -> i64 (i32-vec-ref v 7))
+;; Fixnum arithmetic on `at` results of proven i32/u8 receivers (no tag test is needed).
+(def- mix ((v i32-vec) (u u8-vec) (i i64)) -> i64 (fx+ (fx* (at v i) 3) (fxand (at u i) 7)))
+
+;; The value of a successful thunk, or (err message) for a trap.
+(def- try1 (f) (!try) (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (list 'err (at r 1)))))
+
+(def main () (!try)
+  (let* ((v (i32-vec-from-list (list 10 -20 30 2147483647 -2147483648)))
+         (u (u8-vec-from-list (list 1 2 255)))
+         (w (i64-vec-from-list (list 5 -6 1152921504606846975 -1152921504606846976 9223372036854775807)))
+         (f (f64-vec-from-list (list 1.5 -2.5 3.25)))
+         (g (f32-vec-make 3 0.5))
+         (plain (vec 7 8 9))
+         (lst (list 4 5 6)))
+    (list
+      (list (ri32 v 0) (ri32 v -1) (ri32 v -5) (ri32 v 3) (ru8 u 2) (ru8 u -3) (ri64 w 2) (dyni64 w 4) (dyni64 w -1)
+            (ri64 w 3) (rf64 f -1) (rf32 g 2) (at32 v -2) (atu8 u -1) (atf64 f 1) (c32 v) (mix v u 2) (mix v u -1))
+      (try1 (lambda () (ri32 v 5)))
+      (try1 (lambda () (ri32 v -6)))
+      (try1 (lambda () (ri32 v 1152921504606846975)))
+      (try1 (lambda () (ri32 v -1152921504606846976)))
+      (try1 (lambda () (dyn32 v 1152921504606846976)))
+      (try1 (lambda () (dyn32 v 2.0)))
+      (try1 (lambda () (dyn32 u 0)))
+      (try1 (lambda () (dyn32 plain 0)))
+      (try1 (lambda () (dynu8 v 0)))
+      (try1 (lambda () (dynu8 u 3)))
+      (try1 (lambda () (dynu8 u -4)))
+      (try1 (lambda () (ru8 u 3)))
+      (try1 (lambda () (ri64 w 5)))
+      (try1 (lambda () (ri64 w -6)))
+      (try1 (lambda () (rf64 f 3)))
+      (try1 (lambda () (rf64 f -4)))
+      (try1 (lambda () (rf32 g 3)))
+      (try1 (lambda () (at32 v 5)))
+      (try1 (lambda () (atu8 u -4)))
+      (try1 (lambda () (atf64 f 9)))
+      (try1 (lambda () (dynat v 5)))
+      (try1 (lambda () (dynat plain 1)))
+      (try1 (lambda () (dynat lst 1)))
+      (try1 (lambda () (dynat "abc" 1)))
+      (try1 (lambda () (dynat plain 3)))
+      (try1 (lambda () (dynf64 v 0)))
+      (try1 (lambda () (dyni64 w 1152921504606846975)))
+      (try1 (lambda () (dyni64 w nil)))
+      (try1 (lambda () (cbig v)))
+      (try1 (lambda () (dyn32 nil 0)))
+      (try1 (lambda () (mix v u 3)))
+      (list (atk32 v -1) (atku8 u 1))
+      (try1 (lambda () (atk32 v 2.0)))
+      (try1 (lambda () (atk32 v 1152921504606846976)))
+      (try1 (lambda () (atku8 u nil)))
+      (try1 (lambda () (atku8 u -4))))))

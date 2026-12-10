@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Widened `(vec any)` from `vec-set` on a `vecp`-refined rigid parameter must not unify back to `a`.
+(def (same b) ((p b) (q b)) -> b q)
+
+;; Attempts to coerce a widened `vec-set` result back to rigid type parameter `a`.
+(def (forge a) ((x a)) -> a
+  (if (vecp x) (same x (vec-set x 0 "NOT-AN-INT")) x))
+
+;; Never reached: compilation must fail.
+(def main () -> i64 (+ 1 (vec-ref (forge (vec 42)) 0)))

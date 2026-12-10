@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+(module limits
+  (export def-between lower)
+  (def x () 999)
+  (def y () 999)
+  (def lower () 0)
+  (defmacro def-between (nm)
+    `(def ,nm ((x i64 (and (> x (lower)) (< x y))) (y i64 (> y x))) -> (i64 (>= result y))
+       (+ x y))))
+(import limits)
+(def-between sum-between)
+(def main () (sum-between 2 4))
+(def reject () (sum-between 4 2))

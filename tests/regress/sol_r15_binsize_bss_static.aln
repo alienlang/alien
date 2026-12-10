@@ -1,0 +1,36 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Read the actual x86-64 executable and exercise a relocated runtime table.
+
+;; Walk the load headers, requiring a file-backed RW segment with a large zero-fill tail (51,840 B of static runtime
+;; tables, without PAL-only data) and no WX loads.
+(def- valid-loads? ((elf str) (off i64) (left i64) (has-bss bool)) -> bool
+  (cond
+    ((fx= left 0) has-bss)
+    ((fx= (bytes-u32-at elf off) 1)
+     (let* ((flags (bytes-u32-at elf (fx+ off 4)))
+            (file-off (bytes-u64-at elf (fx+ off 8)))
+            (vaddr (bytes-u64-at elf (fx+ off 16)))
+            (filesz (bytes-u64-at elf (fx+ off 32)))
+            (memsz (bytes-u64-at elf (fx+ off 40)))
+            (align (bytes-u64-at elf (fx+ off 48))))
+       (and (not (fx= (fxand flags 3) 3)) (<= filesz memsz)
+            (<= (+ file-off filesz) (len elf)) (>= align 4096)
+            (= (mod file-off align) (mod vaddr align))
+            (valid-loads? elf (fx+ off 56) (fx- left 1)
+              (or has-bss (and (fx= flags 6) (> filesz 0) (>= (- memsz filesz) 51000)))))))
+    (t (valid-loads? elf (fx+ off 56) (fx- left 1) has-bss))))
+
+;; Validate that startup saw zeroed process slots, that a slot is writable, and that data and code still load.
+(def main () -> bool (!fs-ro !exec)
+  (let* ((elf (mmap-file "/proc/self/exe"))
+         (child (proc-spawn (list "/bin/cat")))
+         (_line (proc-write child "bss-ok\n"))
+         (_eof (proc-write child nil))
+         (line (proc-read-line child))
+         (status (proc-wait child)))
+    (and (equal line "bss-ok") (fx= status 0)
+         (fx= (bytes-u32-at elf 0) 1179403647)
+         (fx= (byte elf 18) 62)
+         (fx= (bytes-u64-at elf 32) 64)
+         (fx= (byte elf 54) 56)
+         (valid-loads? elf 64 (byte elf 56) nil))))

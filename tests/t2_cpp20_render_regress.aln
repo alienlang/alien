@@ -1,0 +1,239 @@
+#!/usr/bin/env alien-run
+;;; Regression suite for the C++20 renderer (`--lang cpp`), covering C-C1..C-C7,
+;;; C-H1..C-H9, C-M1..C-M4, O(N) deep-accessor rendering, and strict `-Wall -Wextra -Werror`
+;;; compilation across both `g++` and `clang++`.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print a named pass/fail line while propagating the boolean verdict.
+(def- cr-report ((ok bool) (name str)) -> bool !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
+
+;; Resolve an optional host C++20 compiler binary (`g++` or `clang++`) via standard bin paths.
+(def- cr-find-cxx ((name str)) -> str !fs-ro
+  (let ((p1 (cat "/usr/bin/" name))
+        (p2 (cat "/usr/local/bin/" name)))
+    (cond
+      ((sh/exec-p p1) p1)
+      ((sh/exec-p p2) p2)
+      (t ""))))
+
+;; Build a `depth`-deep nested `(pt-x ...)` expression string for C-C7 linear-time verification.
+(def- cr-nest-acc ((depth i64) (inner str)) -> str
+  (if (fx<= depth 0)
+    inner
+    (cr-nest-acc (fx- depth 1) (cat "(pt-x " inner ")"))))
+
+;; Render one Alien source file to a scratch `.cpp` file and compile it with `-std=c++20 -Wall -Wextra -Werror -fsyntax-only`.
+(def- cr-check-repo-file ((render str) (cxx str) (dir str) (tag str) (aln-path str)) -> bool (!io !fs !exec)
+  (let* ((cpp-path (sh/path-join dir (cat tag ".cpp")))
+         (rr (sh/exec-cmd (list render "--lang" "cpp" "--out" cpp-path aln-path) "")))
+    (if (not (fx= (at rr 0) 0))
+      (progn (print-err (cat "render failed for " aln-path ": " (at rr 2))) nil)
+      (let ((cr (sh/exec-cmd (list cxx "-std=c++20" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" cpp-path) "")))
+        (if (fx= (at cr 0) 0)
+          t
+          (progn (print-err (cat cxx " failed on " aln-path ":\n" (at cr 2))) nil))))))
+
+;; Verify every repo file in `paths` compiles cleanly under `cxx -std=c++20 -Wall -Wextra -Werror -fsyntax-only`.
+(def- cr-check-repo-files-loop ((render str) (cxx str) (dir str) (paths (list str)) (idx i64)) -> bool (!io !fs !exec)
+  (if (null paths)
+    t
+    (let ((ok (cr-check-repo-file render cxx dir (cat "repo_" (str idx)) (car paths))))
+      (and ok (cr-check-repo-files-loop render cxx dir (cdr paths) (fx+ idx 1))))))
+
+;; Check C-C7 O(N) rendering on a 24-deep nested struct accessor (previously O(2^N) > 10s).
+(def- cr-check-dos-linear ((render str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((aln-path (sh/path-join dir "dos24.aln"))
+         (cpp-path (sh/path-join dir "dos24.cpp"))
+         (src (cat "(struct Pt (x Pt))\n(def deep ((p Pt)) " (cr-nest-acc 24 "p") ")\n"))
+         (_w (write-file aln-path src))
+         (t0 (sys-time-ns))
+         (rr (sh/exec-cmd (list render "--lang" "cpp" "--out" cpp-path aln-path) ""))
+         (ms (/ (- (sys-time-ns) t0) 1000000)))
+    (and (fx= (at rr 0) 0)
+         (fx< ms 500)
+         (s/contains (read-file cpp-path) "p.x->x->x"))))
+
+;; Verify `examples/macros_demo.aln` renders native newtype + optional narrowing cleanly, a top-level expression
+;; emits `[]` (never `[&]`) namespace init, and `lib/str.aln` fails closed on C++ i64/int Convert erasure collision.
+(def- cr-check-macros-demo ((render str) (dir str)) -> bool (!fs !exec)
+  (let* ((cpp-path (sh/path-join dir "macros_demo.cpp"))
+         (rr (sh/exec-cmd (list render "--lang" "cpp" "--out" cpp-path "examples/macros_demo.aln") ""))
+         (init-aln (sh/path-join dir "ns_init.aln"))
+         (init-cpp (sh/path-join dir "ns_init.cpp"))
+         (_wi (write-file init-aln "(def inc1 ((x i64)) -> i64 (+ x 1))\n(inc1 41)\n"))
+         (ri (sh/exec-cmd (list render "--lang" "cpp" "--out" init-cpp init-aln) ""))
+         (rs (sh/exec-cmd (list render "--lang" "cpp" "lib/str.aln") "")))
+    (if (or (not (fx= (at rr 0) 0)) (not (fx= (at ri 0) 0)))
+      nil
+      (let ((out (read-file cpp-path))
+            (iout (read-file init-cpp)))
+        (and (s/contains out "struct Score {")
+             (not (s/contains out "= [&]() -> int {"))
+             (s/contains out "return std::nullopt;")
+             (s/contains out "return (*v);")
+             (s/contains iout "static const int xar_init_")
+             (s/contains iout "= []() -> int {")
+             (not (s/contains iout "= [&]() -> int {"))
+             (not (fx= (at rs 0) 0))
+             (s/contains (at rs 2) "collide after erasure in cpp"))))))
+
+;; Compile and execute a comprehensive C-C1..C-M4 Alien program under `cxx -std=c++20 -Wall -Wextra -Werror`.
+(def- cr-check-exec-suite ((render str) (cxx str) (dir str) (tag str)) -> bool (!io !fs !exec)
+  (let* ((aln-path (sh/path-join dir (cat tag ".aln")))
+         (cpp-path (sh/path-join dir (cat tag ".cpp")))
+         (exe-path (sh/path-join dir (cat tag ".bin")))
+         (src
+           (cat
+             ";; Line splice guard \\\n"
+             "(def splice-ok ((x i64)) -> i64 (+ x 2))\n"
+             "(data (Result ok err) (Ok (val ok)) (Err (err err)))\n"
+             "(def (unwrap ok err) ((r (Result ok err)) (fb ok)) -> ok\n"
+             "  (match r ((Ok v) v) ((Err _) fb)))\n"
+             "(struct Node (id i64) (next Node))\n"
+             "(def second-id ((n Node)) -> i64 (node-id (node-next n)))\n"
+             "(def make-add ((k i64)) -> (fn (i64) i64) (lambda ((x i64)) -> i64 (+ x k)))\n"
+             "(def dyn-sw (k) -> i64 (case k (0 10) (2 20) (else 30)))\n"
+             "(def sem-ok () -> i64\n"
+             "  (let ((c 0))\n"
+             "    (if (and (= (/ -7 2) -4) (= (mod -7 2) 1)\n"
+             "             (= (fxshl 1 65) 2) (= (fxshr -16 66) -4)\n"
+             "             (= (fxshl 1 62) 0) (= (fxshl 1 -1) 0)\n"
+             "             (= (fxshl 1 60) -1152921504606846976)\n"
+             "             (= (fx+ 1152921504606846975 1) -1152921504606846976)\n"
+             "             (= (fx- -1152921504606846976) -1152921504606846976)\n"
+             "             (= (fx/ -1152921504606846976 -1) -1152921504606846976)\n"
+             "             (equal nil nil) (not (equal \"hi\" nil)) (not (equal nil \"hi\"))\n"
+             "             (eq nil nil) (not (eq \"hi\" nil)) (not (eq nil \"hi\"))\n"
+             "             (not (null \"\")) (not (null (map)))\n"
+             "             (= (if (or) 1 2) 2)\n"
+             "             (< 0 (progn (setq c (+ c 1)) 5) 10) (= c 1))\n"
+             "      1 0)))\n"
+             "(def dyn-id (x) x)\n"
+             "(def tern-alval ((n i64)) -> i64\n"
+             "  (let* ((y (dyn-id n)) (z (if (= y 0) 7 y))) z))\n"
+             "(module m-top\n"
+             "  (def call-helper ((x i64)) -> i64 (late-helper x)))\n"
+             "(def early-fn ((x i64)) -> i64 (+ x 1))\n"
+             "(module m-inner\n"
+             "  (struct Inner (v i64)))\n"
+             "(struct OuterM (in m-inner/Inner))\n"
+             "(def late-helper ((x i64)) -> i64 (+ x 50))\n"
+             "(def outer-m-val ((o OuterM)) -> i64 (m-inner/inner-v (outerm-in o)))\n"
+             "(def two () (values 1 2))\n"
+             "(def bind1-mv () -> i64\n"
+             "  (bind (a) (two) (bind (b) (values 10 20) (+ a b))))\n"
+             "(data T2 (L2) (N2 (l T2) (v i64) (r T2)))\n"
+             "(def build2 ((n i64)) -> T2\n"
+             "  (if (<= n 0) (L2) (N2 (build2 (- n 1)) n (L2))))\n"
+             "(def sum2 ((t T2)) -> i64\n"
+             "  (match t ((L2) 0) ((N2 l v r) (+ (sum2 l) v (sum2 r)))))\n"
+             "(data (Tree a) (TLeaf) (TBranch (l (Tree a)) (v a) (r (Tree a))))\n"
+             "(def build-tree ((n i64)) -> (Tree i64)\n"
+             "  (if (<= n 0) (TLeaf) (TBranch (build-tree (- n 1)) n (TLeaf))))\n"
+             "(def (sum-tree a) ((t (Tree a))) -> i64\n"
+             "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n"
+             "(def dup () -> i64 1)\n"
+             "(def dup () -> i64 9)\n"
+             "(def kw-m ((k sym)) -> i64 (match k (:ok 7) (_ 0)))\n"
+             "(def mv-mixed-if ((c bool)) -> i64 (bind (a) (if c (values 10 20) 30) a))\n"
+             "(def mv-mixed-if-str ((c bool)) -> i64 (bind (a) (if c (values \"hello\" 20) \"yo\") (len a)))\n"
+             "(def mv-mixed-if-het ((c bool)) -> i64 (bind (a) (if c (values (dyn-id \"hello\") 20) \"yo\") (len a)))\n"
+             "(def len-alval-str ((s str)) -> i64 (let ((z (dyn-id s))) (len z)))\n"
+             "(def ret-mv-single () -> i64 (values 77 88))\n"
+             "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n"
+             "(def hide-val (x) x)\n"
+             "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n"
+             "(type OptCell (? (or str i64 f64)))\n"
+             "(def opt-cell-str (c) -> str (if (stringp c) c (str c)))\n"
+             "(def opt-filter-ne ((xs (list (? str))) (acc (list str))) -> (list str)\n"
+             "  (if (null xs)\n"
+             "    (reverse acc)\n"
+             "    (let ((x (car xs)))\n"
+             "      (cond\n"
+             "        ((null x) (opt-filter-ne (cdr xs) acc))\n"
+             "        ((fx> (len x) 0) (opt-filter-ne (cdr xs) (cons x acc)))\n"
+             "        (t (opt-filter-ne (cdr xs) acc))))))\n"
+             "(def opt-join-any ((xs (list any))) -> str (string-join (opt-filter-ne xs nil) \",\"))\n"
+             "(def opt-cell-use ((row (list OptCell))) -> str (opt-cell-str (car row)))\n"
+             "(def tag-list ((xs (list str))) (cons 'ok xs))\n"
+             "(def vec-truthy-check () -> i64 (if (and (not (null (vec))) (= (if (vec) 1 2) 1) (null (list))) 1 0))\n"
+             "(def opt-vec-null ((ov (? (vec i64)))) -> bool (null ov))\n"
+             "(def count-trues ((bs (list bool)) (acc i64)) -> i64\n"
+             "  (if (null bs) acc (count-trues (cdr bs) (if (car bs) (+ acc 1) acc))))\n"
+             "(def list-bool-truthy ((bs (list bool))) -> i64 (if bs 1 2))\n"))
+         (driver
+           (cat
+             "\n#include <cstdio>\n"
+             "int main() {\n"
+             "  int ok = 1;\n"
+             "  ok &= (splice_ok(40) == 42);\n"
+             "  ok &= (unwrap(Result<int64_t, std::string>(Ok<int64_t, std::string>{99}), int64_t{0}) == 99);\n"
+             "  ok &= (second_id(make_node(1, make_node(42, nullptr))) == 42);\n"
+             "  auto fn = make_add(15);\n"
+             "  ok &= (fn(27) == 42);\n"
+             "  ok &= (dyn_sw(int64_t{2}) == 20 && dyn_sw(AlVal(\"nope\")) == 30);\n"
+             "  ok &= (sem_ok() == 1 && dup() == 9 && kw_m(al_sym(\":ok\")) == 7);\n"
+             "  ok &= (tern_alval(0) == 7 && tern_alval(5) == 5);\n"
+             "  ok &= (m_top::call_helper(7) == 57 && early_fn(1) == 2 && outer_m_val(make_outerm(m_inner::make_inner(19))) == 19);\n"
+             "  ok &= (bind1_mv() == 11);\n"
+             "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10);\n"
+             "  ok &= (mv_mixed_if(true) == 10 && mv_mixed_if(false) == 30);\n"
+             "  ok &= (mv_mixed_if_str(true) == 5 && mv_mixed_if_str(false) == 2);\n"
+             "  ok &= (mv_mixed_if_het(true) == 5 && mv_mixed_if_het(false) == 2);\n"
+             "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n"
+             "  ok &= (ret_mv_single() == 77);\n"
+             "  ok &= (!check_tup_not_int());\n"
+             "  ok &= (opt_join_any(std::vector<AlVal>{AlVal(\"a\"), AlVal(nullptr), AlVal(\"\"), AlVal(\"bc\")}) == \"a,bc\");\n"
+             "  ok &= (opt_cell_use(std::vector<OptCell>{OptCell{AlVal(\"hi\")}}) == \"hi\");\n"
+             "  ok &= (opt_cell_use(std::vector<OptCell>{std::nullopt}) == \"nil\");\n"
+             "  (void)tag_list(std::vector<std::string>{\"x\"});\n"
+             "  ok &= (vec_truthy_check() == 1);\n"
+             "  ok &= (opt_vec_null(std::nullopt) && !opt_vec_null(std::vector<int64_t>{}));\n"
+             "  ok &= (count_trues(std::vector<bool>{true, false, true, true}, 0) == 3 && count_trues(std::vector<bool>{}, 0) == 0);\n"
+             "  ok &= (list_bool_truthy(std::vector<bool>{}) == 2 && list_bool_truthy(std::vector<bool>{false}) == 1);\n"
+             "  std::printf(ok ? \"OK\\n\" : \"FAIL\\n\");\n"
+             "  return ok ? 0 : 1;\n"
+             "}\n"))
+         (_w (write-file aln-path src))
+         (rr (sh/exec-cmd (list render "--lang" "cpp" "--annotate" aln-path) "")))
+    (if (not (fx= (at rr 0) 0))
+      nil
+      (let* ((_w2 (write-file cpp-path (cat (at rr 1) driver)))
+             (cr (sh/exec-cmd (list cxx "-std=c++20" "-Wall" "-Wextra" "-Werror" cpp-path "-o" exe-path) "")))
+        (if (not (fx= (at cr 0) 0))
+          (progn (print-err (cat cxx " compile failed:\n" (at cr 2))) nil)
+          (let ((xr (sh/exec-cmd (list exe-path) "")))
+            (and (fx= (at xr 0) 0) (equal (at xr 1) "OK\n"))))))))
+
+;; Run all C++20 renderer regression gates using `build/alien-render` plus optional `g++`/`clang++`.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((render (sh/abs-path "build/alien-render"))
+         (gpp (cr-find-cxx "g++"))
+         (clangpp (cr-find-cxx "clang++"))
+         (repo-files (list "lib/result.aln" "examples/linear_vecn_par_demo.aln" "lib/acr_net.aln"
+                           "tests/regress/opus_r6_datasys_gc_pairs.aln" "examples/hello_pure.aln"
+                           "examples/multicore_actors.aln" "examples/tcp_actors.aln" "bench/mini_alien.aln")))
+    (if (not (sh/exec-p render))
+      (progn (print-err "[FAIL] build/alien-render not found") 1)
+      (let ((dir (sh/mktemp-dir "alien-cpp20-regress")))
+        (if (null dir)
+          (progn (print-err "[FAIL] could not create temp dir") 1)
+          (let* ((ok-dos (cr-report (cr-check-dos-linear render dir) "C-C7 depth-24 nested struct accessor renders in O(N)"))
+                 (ok-md (cr-report (cr-check-macros-demo render dir) "C-C4 examples/macros_demo.aln emits [] namespace init & optional narrowing"))
+                 (ok-g-exec (if (equal gpp "")
+                              (progn (print "[SKIP] g++ exec suite: g++ not found") t)
+                              (cr-report (cr-check-exec-suite render gpp dir "g_exec") "g++ -std=c++20 -Wall -Wextra -Werror compile+run suite")))
+                 (ok-c-exec (if (equal clangpp "")
+                              (progn (print "[SKIP] clang++ exec suite: clang++ not found") t)
+                              (cr-report (cr-check-exec-suite render clangpp dir "c_exec") "clang++ -std=c++20 -Wall -Wextra -Werror compile+run suite")))
+                 (ok-g-repo (if (equal gpp "")
+                              (progn (print "[SKIP] g++ repo sweep: g++ not found") t)
+                              (cr-report (cr-check-repo-files-loop render gpp dir repo-files 0) "g++ -std=c++20 -Wall -Wextra -Werror repo files (8/8)")))
+                 (ok-c-repo (if (equal clangpp "")
+                              (progn (print "[SKIP] clang++ repo sweep: clang++ not found") t)
+                              (cr-report (cr-check-repo-files-loop render clangpp dir repo-files 100) "clang++ -std=c++20 -Wall -Wextra -Werror repo files (8/8)")))
+                 (_clean (sh/rm-rf dir)))
+            (if (and ok-dos ok-md ok-g-exec ok-c-exec ok-g-repo ok-c-repo) 0 1)))))))

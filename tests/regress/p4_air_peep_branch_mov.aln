@@ -1,0 +1,52 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression test for AIR RA edge-copy coalescing hints, x64/A64 peephole
+;; branch inversion across labels/align16, dead-mov and cached-reload folding,
+;; mov-0 -> xor across align16, and spilled-index SIB l.loadx/l.storex paths.
+
+(def high-pressure-sib ((n i64) (i i64) (v32 any) (v64 any) (v8 any)
+                        (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64
+  (if (fx>= i n)
+    (fx+ (fx+ (fx+ a b) (fx+ c d))
+         (fx+ (fx+ e f) (fx+ g h)))
+    (let* ((idx (fxmod i 16))
+           (x32 (i32-vec-ref v32 idx))
+           (x64 (i64-vec-ref v64 idx))
+           (x8 (u8-vec-ref v8 idx))
+           (v32b (i32-vec-set v32 idx (fx+ x32 (fx+ a 1))))
+           (v64b (i64-vec-set v64 idx (fx+ x64 (fx+ b 2))))
+           (v8b (u8-vec-set v8 idx (fxand (fx+ x8 (fx+ c 3)) 255)))
+           (s1 (i32-vec-ref v32b idx))
+           (s2 (i64-vec-ref v64b idx))
+           (s3 (u8-vec-ref v8b idx))
+           (na (fx+ a (if (fx= (fxand i 1) 0) s1 1)))
+           (nb (fx+ b (if (fx= (fxand i 2) 0) s2 2)))
+           (nc (fx+ c (if (fx= (fxand i 4) 0) s3 3)))
+           (nd (fx+ d (fx- i idx)))
+           (ne (fx+ e (if (fx> na nb) 1 -1)))
+           (nf (fx+ f (if (fx< nc nd) 2 -2)))
+           (ng (fx+ g (fxand (fx+ na nc) 7)))
+           (nh (fx+ h (fxand (fx+ nb nd) 15))))
+      (high-pressure-sib n (fx+ i 1) v32b v64b v8b na nb nc nd ne nf ng nh))))
+
+(def branch-chain ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((m (fxand i 7))
+           (delta (cond
+                    ((fx= m 0) 10)
+                    ((fx= m 1) 20)
+                    ((fx= m 2) 30)
+                    ((fx= m 3) 40)
+                    ((fx= m 4) 50)
+                    ((fx= m 5) 60)
+                    ((fx= m 6) 70)
+                    (t 80))))
+      (branch-chain (fx+ i 1) n (fx+ acc delta)))))
+
+(def main ()
+  (let* ((v32 (i32-vec-make 16 0))
+         (v64 (i64-vec-make 16 0))
+         (v8 (u8-vec-make 16 0))
+         (r1 (high-pressure-sib 32 0 v32 v64 v8 1 2 3 4 5 6 7 8))
+         (r2 (branch-chain 0 64 0)))
+    (list r1 r2)))

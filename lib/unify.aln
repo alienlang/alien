@@ -1,0 +1,1032 @@
+;;; lib/unify.aln -- Pure First-Order Robinson Unification with DAG-safe exact occurs check,
+;;; trailing undo-log substitutions, and bounded backtracking SLD resolution engine.
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises.
+;;; Imports only `result`.
+
+(module unify
+  (import result :as r)
+  (export UnifyLimits make-unifylimits unifylimits-p
+          unifylimits-max-depth unifylimits-max-steps unifylimits-max-solutions
+          unifylimits-max-vars unifylimits-max-term-nodes
+          unifylimits-with-max-depth unifylimits-with-max-steps unifylimits-with-max-solutions
+          unifylimits-with-max-vars unifylimits-with-max-term-nodes
+          default-unify-limits validate-unify-limits
+          Term TVar TAtom TInt TApp term-p
+          t-var t-atom t-int t-app t-app-vec t-nil t-cons t-list t-peano t-peano-to-int
+          term-eq term-eq-limits term-format term-format-limits term-parse term-parse-limits
+          Subst make-subst subst-p subst-bindings subst-trail subst-trail-len
+          subst-empty subst-mark subst-bind subst-undo subst-lookup
+          occurs-in? occurs-in-limits?
+          unify unify-limits unify-all unify-all-limits
+          apply-subst apply-subst-limits
+          Clause make-clause clause-p clause-head clause-body
+          SldProgram sldprogram-p sld-program-empty sld-add-fact sld-add-clause sld-build-program
+          sld-query sld-query-limits sld-query-all sld-query-all-limits
+          sld-query-goals-limits)
+
+  ;; Hard ceilings keeping memory and recursion strictly bounded.
+  (def- hard-max-depth () -> i64 4096)
+
+  ;; Hard ceiling on unification and SLD search steps.
+  (def- hard-max-steps () -> i64 10000000)
+
+  ;; Hard ceiling on solutions collected by sld-query-all.
+  (def- hard-max-solutions () -> i64 100000)
+
+  ;; Hard ceiling on variable bindings or renamed variables.
+  (def- hard-max-vars () -> i64 1000000)
+
+  ;; Hard ceiling on materialized term nodes in apply-subst / term-parse.
+  (def- hard-max-term-nodes () -> i64 2000000)
+
+  ;; Resource limits checked before allocations and recursive expansions.
+  (struct UnifyLimits
+    (max-depth int)
+    (max-steps int)
+    (max-solutions int)
+    (max-vars int)
+    (max-term-nodes int))
+
+  ;; First-order algebraic term representation (variable IDs and integer literals accept arbitrary int).
+  (data Term
+    (TVar (id int))
+    (TAtom (name str))
+    (TInt (val int))
+    (TApp (functor str) (args (vec Term))))
+
+  ;; Trailing substitution recording variable bindings and an undo trail storing previous values.
+  (struct Subst
+    (bindings (map int Term))
+    (trail (list (pair int (? Term))))
+    (trail-len i64))
+
+  ;; Horn clause head :- body1, ..., bodyk.
+  (struct Clause
+    (head Term)
+    (body (list Term)))
+
+  ;; Indexed logic program grouping clauses by functor/arity in declaration order.
+  (struct SldProgram
+    (clauses (list Clause))
+    (index (map str (list Clause))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Limits & Term constructors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default UnifyLimits suitable for recursive Prolog-style queries and untrusted inputs.
+  (def default-unify-limits () -> UnifyLimits
+    (make-unifylimits 128 100000 1000 65536 100000))
+
+  ;; Narrows a previously validated integer limit to i64 without risking a runtime fixnum trap.
+  (def- lim-i64 ((n int)) -> i64
+    (if (fixnump n) (fx+ n 0) 0))
+
+  ;; Clamps x to at most hi.
+  (def- clamp-hi ((x i64) (hi i64)) -> i64 (if (fx> x hi) hi x))
+
+  ;; Validates non-negative 61-bit fixnum UnifyLimits and clamps above hard ceilings.
+  (def validate-unify-limits ((lim UnifyLimits)) -> (r/Result UnifyLimits str)
+    (let ((md (unifylimits-max-depth lim))
+          (ms (unifylimits-max-steps lim))
+          (msol (unifylimits-max-solutions lim))
+          (mv (unifylimits-max-vars lim))
+          (mn (unifylimits-max-term-nodes lim)))
+      (if (not (and (fixnump md) (fixnump ms) (fixnump msol) (fixnump mv) (fixnump mn)))
+        (r/Err "unify: limits must be 61-bit fixnums")
+        (let ((nmd (fx+ md 0))
+              (nms (fx+ ms 0))
+              (nmsol (fx+ msol 0))
+              (nmv (fx+ mv 0))
+              (nmn (fx+ mn 0)))
+          (if (or (fx< nmd 0) (fx< nms 0) (fx< nmsol 0) (fx< nmv 0) (fx< nmn 0))
+            (r/Err "unify: limits must be non-negative")
+            (r/Ok (make-unifylimits
+                    (clamp-hi nmd (hard-max-depth))
+                    (clamp-hi nms (hard-max-steps))
+                    (clamp-hi nmsol (hard-max-solutions))
+                    (clamp-hi nmv (hard-max-vars))
+                    (clamp-hi nmn (hard-max-term-nodes)))))))))
+
+  ;; Constructs a logic variable with integer identifier id (accepts any int without raising).
+  (def t-var ((id int)) -> Term (TVar id))
+
+  ;; Constructs a 0-arity symbolic atom term.
+  (def t-atom ((name str)) -> Term (TAtom name))
+
+  ;; Constructs an integer constant term (accepts any int without raising).
+  (def t-int ((val int)) -> Term (TInt val))
+
+  ;; Constructs a compound functor application from a list of argument terms.
+  (def t-app ((functor str) (args (list Term))) -> Term (TApp functor (apply vec args)))
+
+  ;; Constructs a compound functor application from a vector of argument terms.
+  (def t-app-vec ((functor str) (args (vec Term))) -> Term (TApp functor args))
+
+  ;; Empty Prolog-style list atom "nil".
+  (def t-nil () -> Term (TAtom "nil"))
+
+  ;; Prolog-style list cons cell cons(h, tl).
+  (def t-cons ((h Term) (tl Term)) -> Term (TApp "cons" (vec h tl)))
+
+  ;; Builds a proper Prolog-style list term from an Alien list of Terms.
+  (def- t-list-rev ((rev-xs (list Term)) (acc Term)) -> Term
+    (if (null rev-xs) acc (t-list-rev (cdr rev-xs) (t-cons (car rev-xs) acc))))
+
+  ;; Builds a proper Prolog-style list term from xs.
+  (def t-list ((xs (list Term))) -> Term (t-list-rev (reverse xs) (t-nil)))
+
+  ;; Builds Peano numeral s^n(zero) iteratively (clamps negative n to zero).
+  (def- t-peano-loop ((n i64) (acc Term)) -> Term
+    (if (fx<= n 0) acc (t-peano-loop (fx- n 1) (TApp "s" (vec acc)))))
+
+  ;; Builds Peano numeral term for non-negative integer n (safe on wide/negative ints; capped at 100,000).
+  (def t-peano ((n int)) -> Term
+    (if (or (not (fixnump n)) (fx<= (fx+ n 0) 0))
+      (TAtom "zero")
+      (let ((k (fx+ n 0)))
+        (t-peano-loop (if (fx> k 100000) 100000 k) (TAtom "zero")))))
+
+  ;; Decodes a ground Peano numeral s^k(zero) back into Option i64 iteratively.
+  (def- t-peano-to-int-loop ((tm Term) (acc i64) (lim i64)) -> (r/Option i64)
+    (if (fx<= lim 0)
+      (r/None)
+      (match tm
+        ((TAtom nm) (if (equal nm "zero") (r/Some acc) (r/None)))
+        ((TApp fn args)
+         (if (and (equal fn "s") (fx= (vec-len args) 1))
+           (t-peano-to-int-loop (vec-ref args 0) (fx+ acc 1) (fx- lim 1))
+           (r/None)))
+        (_ (r/None)))))
+
+  ;; Decodes a ground Peano numeral term (up to 100,000 steps) into an Option i64.
+  (def t-peano-to-int ((tm Term)) -> (r/Option i64)
+    (t-peano-to-int-loop tm 0 100000))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Iterative term equality (identity fast path + step budget) and formatting
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pushes corresponding argument pairs a[i], b[i] onto worklist wl from i down to 0.
+  (def- push-eq-args ((a (vec Term)) (b (vec Term)) (i i64) (wl (list (pair Term Term))))
+    -> (list (pair Term Term))
+    (if (fx< i 0)
+      wl
+      (push-eq-args a b (fx- i 1) (cons (cons (vec-ref a i) (vec-ref b i)) wl))))
+
+  ;; Iterative structural equality over an explicit worklist with pointer-identity fast path & step budget.
+  (def- term-eq-work ((wl (list (pair Term Term))) (steps i64)) -> (r/Result bool str)
+    (cond
+      ((null wl) (r/Ok t))
+      ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
+      (t
+       (let ((a (car (car wl))) (b (cdr (car wl))) (rest (cdr wl)))
+         (if (eq a b)
+           (term-eq-work rest (fx- steps 1))
+           (match a
+             ((TVar ia)
+              (match b ((TVar ib) (if (= ia ib) (term-eq-work rest (fx- steps 1)) (r/Ok nil))) (_ (r/Ok nil))))
+             ((TAtom sa)
+              (match b ((TAtom sb) (if (equal sa sb) (term-eq-work rest (fx- steps 1)) (r/Ok nil))) (_ (r/Ok nil))))
+             ((TInt na)
+              (match b ((TInt nb) (if (= na nb) (term-eq-work rest (fx- steps 1)) (r/Ok nil))) (_ (r/Ok nil))))
+             ((TApp fa aa)
+              (match b
+                ((TApp fb ab)
+                 (if (and (equal fa fb) (fx= (vec-len aa) (vec-len ab)))
+                   (term-eq-work (push-eq-args aa ab (fx- (vec-len aa) 1) rest) (fx- steps 1))
+                   (r/Ok nil)))
+                (_ (r/Ok nil))))))))))
+
+  ;; Structural equality on Terms under explicit UnifyLimits step budget with O(1) shared-DAG identity shortcut.
+  (def term-eq-limits ((a Term) (b Term) (lim UnifyLimits)) -> (r/Result bool str)
+    (match (validate-unify-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vlim) (term-eq-work (list (cons a b)) (lim-i64 (unifylimits-max-steps vlim))))))
+
+  ;; Structural equality on Terms with O(1) shared-DAG identity fast path and bounded step budget (never hangs).
+  (def term-eq ((a Term) (b Term)) -> bool
+    (match (term-eq-work (list (cons a b)) 1000000)
+      ((r/Ok res) res)
+      ((r/Err _) nil)))
+
+  ;; Formatting worklist item for iterative term printing.
+  (data FmtOp
+    (FTerm (tm Term) (depth i64))
+    (FLit (txt str)))
+
+  ;; Pushes argument formatting commands in left-to-right order onto stack.
+  (def- push-fmt-args ((args (vec Term)) (i i64) (depth i64) (stk (list FmtOp))) -> (list FmtOp)
+    (if (fx< i 0)
+      stk
+      (let* ((s1 (cons (FTerm (vec-ref args i) depth) stk))
+             (s2 (if (fx> i 0) (cons (FLit ", ") s1) s1)))
+        (push-fmt-args args (fx- i 1) depth s2))))
+
+  ;; Iterative term formatter enforcing max-depth and max-term-nodes.
+  (def- fmt-term-loop ((stk (list FmtOp)) (sb !strbuf) (nodes i64) (md i64) (mn i64))
+    -> (r/Result str str)
+    (if (null stk)
+      (r/Ok (strbuf-to-str sb))
+      (let ((op (car stk)) (rest (cdr stk)))
+        (match op
+          ((FLit s) (fmt-term-loop rest (strbuf-push-str! sb s) nodes md mn))
+          ((FTerm tm d)
+           (cond
+             ((fx> d md) (r/Err "unify: max-depth exceeded"))
+             ((fx>= nodes mn) (r/Err "unify: max-term-nodes exceeded"))
+             (t
+              (match tm
+                ((TVar id)
+                 (fmt-term-loop rest (strbuf-push-str! (strbuf-push-byte! sb 88) (str id)) (fx+ nodes 1) md mn))
+                ((TAtom nm)
+                 (fmt-term-loop rest (strbuf-push-str! sb nm) (fx+ nodes 1) md mn))
+                ((TInt n)
+                 (fmt-term-loop rest (strbuf-push-str! sb (str n)) (fx+ nodes 1) md mn))
+                ((TApp fn args)
+                 (let* (((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb fn) 40))
+                        (s1 (cons (FLit ")") rest))
+                        (s2 (push-fmt-args args (fx- (vec-len args) 1) (fx+ d 1) s1)))
+                   (fmt-term-loop s2 sb1 (fx+ nodes 1) md mn)))))))))))
+
+  ;; Formats term tm under explicit UnifyLimits.
+  (def term-format-limits ((tm Term) (lim UnifyLimits)) -> (r/Result str str)
+    (match (validate-unify-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vlim)
+       (fmt-term-loop (list (FTerm tm 0)) (strbuf-new 64) 0
+         (lim-i64 (unifylimits-max-depth vlim))
+         (lim-i64 (unifylimits-max-term-nodes vlim))))))
+
+  ;; Formats term tm under default-unify-limits, returning "<error>" only if limits fail.
+  (def term-format ((tm Term)) -> str
+    (match (term-format-limits tm (default-unify-limits))
+      ((r/Ok s) s)
+      ((r/Err e) (cat "<" e ">"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Trailing Substitution operations (restores overwritten bindings on undo)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns an empty trailing substitution.
+  (def subst-empty () -> Subst (make-subst (map) nil 0))
+
+  ;; Captures the current trail length as an O(1) backtracking checkpoint mark.
+  (def subst-mark ((s Subst)) -> i64 (subst-trail-len s))
+
+  ;; Looks up direct binding of variable id in s.
+  (def subst-lookup ((s Subst) (id int)) -> (r/Option Term)
+    (let ((b (subst-bindings s)))
+      (if (has b id) (r/Some (get b id)) (r/None))))
+
+  ;; Extends s with binding id -> tm and records previous binding on the undo trail.
+  (def subst-bind ((s Subst) (id int) (tm Term)) -> Subst
+    (let* ((b (subst-bindings s))
+           (prev (if (has b id) (get b id) nil)))
+      (make-subst (put b id tm)
+                  (cons (cons id prev) (subst-trail s))
+                  (fx+ (subst-trail-len s) 1))))
+
+  ;; Unwinds trail bindings until trail-len equals mark, restoring any prior overwritten binding.
+  (def- undo-loop ((b (map int Term)) (tr (list (pair int (? Term)))) (tlen i64) (mark i64)) -> Subst
+    (if (or (fx<= tlen mark) (null tr))
+      (make-subst b tr tlen)
+      (let* ((ent (car tr))
+             (vid (car ent))
+             (prev (cdr ent))
+             (nb (if (null prev) (del b vid) (put b vid prev))))
+        (undo-loop nb (cdr tr) (fx- tlen 1) mark))))
+
+  ;; Reverts s to an earlier trail mark obtained from subst-mark (safe on wide/negative ints).
+  (def subst-undo ((s Subst) (mark int)) -> Subst
+    (let* ((tlen (subst-trail-len s))
+           (m
+             (cond
+               ((fixnump mark) (let ((nm (fx+ mark 0))) (if (fx< nm 0) 0 nm)))
+               ((< mark 0) 0)
+               (t tlen))))
+      (if (fx<= tlen m)
+        s
+        (undo-loop (subst-bindings s) (subst-trail s) tlen m))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Cycle-safe variable dereferencing (walk) and DAG-safe exact occurs check
+  ;; ---------------------------------------------------------------------------
+
+  ;; Outcome of walking a top-level TVar chain.
+  (data WalkRes
+    (WOk (term Term) (steps i64))
+    (WErr (msg str)))
+
+  ;; Follows TVar bindings iteratively while guarding against cyclic substitutions and step exhaustion.
+  (def- walk-term ((b (map int Term)) (tm Term) (seen (map int bool)) (steps i64)) -> WalkRes
+    (if (fx<= steps 0)
+      (WErr "unify: max-steps exceeded")
+      (match tm
+        ((TVar id)
+         (cond
+           ((has seen id) (WErr "unify: cyclic substitution detected"))
+           ((has b id) (walk-term b (get b id) (put seen id t) (fx- steps 1)))
+           (t (WOk tm (fx- steps 1)))))
+        (_ (WOk tm steps)))))
+
+  ;; Outcome of DAG-safe occurs check.
+  (data OccRes
+    (OccFound (steps i64))
+    (OccClear (steps i64))
+    (OccErr (msg str)))
+
+  ;; Pushes args[i..0] at depth d onto occurs-check worklist.
+  (def- push-occ-args ((args (vec Term)) (i i64) (d i64) (wl (list (pair Term i64))))
+    -> (list (pair Term i64))
+    (if (fx< i 0) wl (push-occ-args args (fx- i 1) d (cons (cons (vec-ref args i) d) wl))))
+
+  ;; Iterative DAG-safe occurs check: visited-vars memoizes shared variable nodes so DAGs stay O(V + E).
+  (def- occurs-loop ((target int) (b (map int Term)) (wl (list (pair Term i64)))
+                     (visited (map int bool)) (steps i64) (max-depth i64)) -> OccRes
+    (cond
+      ((null wl) (OccClear steps))
+      ((fx<= steps 0) (OccErr "unify: max-steps exceeded"))
+      (t
+       (let ((tm (car (car wl))) (d (cdr (car wl))) (rest (cdr wl)))
+         (if (fx> d max-depth)
+           (OccErr "unify: max-depth exceeded")
+           (match tm
+             ((TVar id)
+              (cond
+                ((= id target) (OccFound (fx- steps 1)))
+                ((has visited id) (occurs-loop target b rest visited (fx- steps 1) max-depth))
+                ((has b id)
+                 (occurs-loop target b (cons (cons (get b id) (fx+ d 1)) rest)
+                   (put visited id t) (fx- steps 1) max-depth))
+                (t (occurs-loop target b rest (put visited id t) (fx- steps 1) max-depth))))
+             ((TApp _ args)
+              (occurs-loop target b (push-occ-args args (fx- (vec-len args) 1) (fx+ d 1) rest)
+                visited (fx- steps 1) max-depth))
+             (_ (occurs-loop target b rest visited (fx- steps 1) max-depth))))))))
+
+  ;; Checks whether variable id occurs anywhere inside tm under substitution s (DAG-safe).
+  (def occurs-in-limits? ((id int) (tm Term) (s Subst) (lim UnifyLimits)) -> (r/Result bool str)
+    (match (validate-unify-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vlim)
+       (match (occurs-loop id (subst-bindings s) (list (cons tm 0)) (map)
+                (lim-i64 (unifylimits-max-steps vlim)) (lim-i64 (unifylimits-max-depth vlim)))
+         ((OccFound _) (r/Ok t))
+         ((OccClear _) (r/Ok nil))
+         ((OccErr e) (r/Err e))))))
+
+  ;; Checks occurs-in? under default-unify-limits.
+  (def occurs-in? ((id int) (tm Term) (s Subst)) -> (r/Result bool str)
+    (occurs-in-limits? id tm s (default-unify-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; First-Order Robinson / Martelli-Montanari Unification (explicit worklist)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Equation worklist entry carrying depth for strict nesting bounds.
+  (struct EqItem
+    (lhs Term)
+    (rhs Term)
+    (depth i64))
+
+  ;; Internal unification outcome distinguishing normal logical failure from hard limit exhaustion.
+  (data UnifyStepRes
+    (UOk (subst Subst) (steps i64))
+    (UFail (reason str) (steps i64))
+    (ULimit (reason str)))
+
+  ;; Pushes corresponding argument equations from i down to 0 at depth d.
+  (def- push-eq-items ((a (vec Term)) (b (vec Term)) (i i64) (d i64) (wl (list EqItem))) -> (list EqItem)
+    (if (fx< i 0)
+      wl
+      (push-eq-items a b (fx- i 1) d (cons (make-eqitem (vec-ref a i) (vec-ref b i) d) wl))))
+
+  ;; Binds variable vid to term tm after checking exact occurs-check and max-vars budget.
+  (def- unify-bind-var ((vid int) (tm Term) (s Subst) (rest (list EqItem))
+                        (steps i64) (md i64) (mv i64)) -> UnifyStepRes
+    (match (occurs-loop vid (subst-bindings s) (list (cons tm 0)) (map) steps md)
+      ((OccErr e) (ULimit e))
+      ((OccFound st2) (UFail "unify: occurs check failed" st2))
+      ((OccClear st2)
+       (if (fx>= (len (subst-bindings s)) mv)
+         (ULimit "unify: max-vars exceeded")
+         (unify-worklist rest (subst-bind s vid tm) st2 md mv)))))
+
+  ;; Core explicit-worklist Robinson unification engine with occurs check and step/depth budgets.
+  (def- unify-worklist ((wl (list EqItem)) (s Subst) (steps i64) (md i64) (mv i64)) -> UnifyStepRes
+    (cond
+      ((null wl) (UOk s steps))
+      ((fx<= steps 0) (ULimit "unify: max-steps exceeded"))
+      (t
+       (let* ((it (car wl))
+              (d (eqitem-depth it))
+              (rest (cdr wl)))
+         (if (fx> d md)
+           (ULimit "unify: max-depth exceeded")
+           (let ((b (subst-bindings s)))
+             (match (walk-term b (eqitem-lhs it) (map) (fx- steps 1))
+               ((WErr e) (ULimit e))
+               ((WOk l1 st1)
+                (match (walk-term b (eqitem-rhs it) (map) st1)
+                  ((WErr e) (ULimit e))
+                  ((WOk r1 st2)
+                   (match l1
+                     ((TVar vl)
+                      (match r1
+                        ((TVar vr)
+                         (if (= vl vr)
+                           (unify-worklist rest s st2 md mv)
+                           (unify-bind-var vl r1 s rest st2 md mv)))
+                        (_ (unify-bind-var vl r1 s rest st2 md mv))))
+                     (_
+                      (match r1
+                        ((TVar vr) (unify-bind-var vr l1 s rest st2 md mv))
+                        ((TAtom sr)
+                         (match l1
+                           ((TAtom sl)
+                            (if (equal sl sr)
+                              (unify-worklist rest s st2 md mv)
+                              (UFail "unify: atom mismatch" st2)))
+                           (_ (UFail "unify: term mismatch" st2))))
+                        ((TInt nr)
+                         (match l1
+                           ((TInt nl)
+                            (if (= nl nr)
+                              (unify-worklist rest s st2 md mv)
+                              (UFail "unify: integer mismatch" st2)))
+                           (_ (UFail "unify: term mismatch" st2))))
+                        ((TApp fr ar)
+                         (match l1
+                           ((TApp fl al)
+                            (cond
+                              ((not (equal fl fr)) (UFail "unify: functor mismatch" st2))
+                              ((not (fx= (vec-len al) (vec-len ar))) (UFail "unify: arity mismatch" st2))
+                              (t (unify-worklist
+                                   (push-eq-items al ar (fx- (vec-len al) 1) (fx+ d 1) rest)
+                                   s st2 md mv))))
+                           (_ (UFail "unify: term mismatch" st2)))))))))))))))))
+
+  ;; Unifies two terms under initial substitution s and explicit UnifyLimits.
+  (def unify-limits ((t1 Term) (t2 Term) (s Subst) (lim UnifyLimits)) -> (r/Result Subst str)
+    (match (validate-unify-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vlim)
+       (match (unify-worklist (list (make-eqitem t1 t2 0)) s
+                (lim-i64 (unifylimits-max-steps vlim))
+                (lim-i64 (unifylimits-max-depth vlim))
+                (lim-i64 (unifylimits-max-vars vlim)))
+         ((UOk sf _) (r/Ok sf))
+         ((UFail msg _) (r/Err msg))
+         ((ULimit msg) (r/Err msg))))))
+
+  ;; Unifies two terms under initial substitution s with default-unify-limits.
+  (def unify ((t1 Term) (t2 Term) (s Subst)) -> (r/Result Subst str)
+    (unify-limits t1 t2 s (default-unify-limits)))
+
+  ;; Converts a list of (Term . Term) equation pairs into EqItems.
+  (def- pairs-to-eqs ((eqs (list (pair Term Term))) (acc (list EqItem))) -> (list EqItem)
+    (if (null eqs)
+      (reverse acc)
+      (pairs-to-eqs (cdr eqs) (cons (make-eqitem (car (car eqs)) (cdr (car eqs)) 0) acc))))
+
+  ;; Simultaneously unifies a list of term equations under initial substitution s and UnifyLimits.
+  (def unify-all-limits ((eqs (list (pair Term Term))) (s Subst) (lim UnifyLimits)) -> (r/Result Subst str)
+    (match (validate-unify-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vlim)
+       (match (unify-worklist (pairs-to-eqs eqs nil) s
+                (lim-i64 (unifylimits-max-steps vlim))
+                (lim-i64 (unifylimits-max-depth vlim))
+                (lim-i64 (unifylimits-max-vars vlim)))
+         ((UOk sf _) (r/Ok sf))
+         ((UFail msg _) (r/Err msg))
+         ((ULimit msg) (r/Err msg))))))
+
+  ;; Simultaneously unifies a list of term equations under default-unify-limits.
+  (def unify-all ((eqs (list (pair Term Term))) (s Subst)) -> (r/Result Subst str)
+    (unify-all-limits eqs s (default-unify-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Iterative cycle-safe & node-budgeted apply-subst
+  ;; ---------------------------------------------------------------------------
+
+  ;; Explicit continuation frame for iterative apply-subst (never overflows call stack!).
+  (data ApplyFrame
+    (AFApp (functor str) (done (list Term)) (rem (vec Term)) (idx i64) (depth i64))
+    (AFPopVar (vid int)))
+
+  ;; Evaluates a term under substitution s iteratively, pushing frames instead of recursing.
+  (def- apply-enter ((tm Term) (d i64) (b (map int Term)) (active (map int bool))
+                     (stk (list ApplyFrame)) (nodes i64) (steps i64) (md i64) (mn i64))
+    -> (r/Result Term str)
+    (cond
+      ((fx> d md) (r/Err "unify: max-depth exceeded"))
+      ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
+      ((fx>= nodes mn) (r/Err "unify: max-term-nodes exceeded"))
+      (t
+       (match tm
+         ((TVar id)
+          (cond
+            ((has active id) (r/Err "unify: cyclic substitution detected"))
+            ((has b id)
+             (apply-enter (get b id) (fx+ d 1) b (put active id t) (cons (AFPopVar id) stk)
+               nodes (fx- steps 1) md mn))
+            (t (apply-return tm b active stk (fx+ nodes 1) (fx- steps 1) md mn))))
+         ((TAtom _) (apply-return tm b active stk (fx+ nodes 1) (fx- steps 1) md mn))
+         ((TInt _) (apply-return tm b active stk (fx+ nodes 1) (fx- steps 1) md mn))
+         ((TApp fn args)
+          (if (fx= (vec-len args) 0)
+            (apply-return tm b active stk (fx+ nodes 1) (fx- steps 1) md mn)
+            (apply-enter (vec-ref args 0) (fx+ d 1) b active
+              (cons (AFApp fn nil args 1 d) stk) (fx+ nodes 1) (fx- steps 1) md mn)))))))
+
+  ;; Delivers a resolved subterm to the top ApplyFrame continuation.
+  (def- apply-return ((val Term) (b (map int Term)) (active (map int bool))
+                      (stk (list ApplyFrame)) (nodes i64) (steps i64) (md i64) (mn i64))
+    -> (r/Result Term str)
+    (cond
+      ((null stk) (r/Ok val))
+      ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
+      (t
+       (match (car stk)
+         ((AFPopVar id)
+          (apply-return val b (del active id) (cdr stk) nodes (fx- steps 1) md mn))
+         ((AFApp fn done args idx d)
+          (let ((ndone (cons val done)))
+            (if (fx< idx (vec-len args))
+              (apply-enter (vec-ref args idx) (fx+ d 1) b active
+                (cons (AFApp fn ndone args (fx+ idx 1) d) (cdr stk))
+                nodes (fx- steps 1) md mn)
+              (apply-return (TApp fn (apply vec (reverse ndone))) b active (cdr stk)
+                nodes (fx- steps 1) md mn))))))))
+
+  ;; Fully applies substitution s to term tm under explicit UnifyLimits (cycle-safe, DAG-node-bounded).
+  (def apply-subst-limits ((s Subst) (tm Term) (lim UnifyLimits)) -> (r/Result Term str)
+    (match (validate-unify-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vlim)
+       (apply-enter tm 0 (subst-bindings s) (map) nil 0
+         (lim-i64 (unifylimits-max-steps vlim))
+         (lim-i64 (unifylimits-max-depth vlim))
+         (lim-i64 (unifylimits-max-term-nodes vlim))))))
+
+  ;; Fully applies substitution s to term tm under default-unify-limits.
+  (def apply-subst ((s Subst) (tm Term)) -> (r/Result Term str)
+    (apply-subst-limits s tm (default-unify-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Minimal recursive-descent Term parser (f(X0, a, 1, [1, 2 | X1]))
+  ;; ---------------------------------------------------------------------------
+
+  ;; Term parser state carrying source, offset, variable name->ID map, node count, and narrowed limits.
+  (struct TParseSt
+    (src str)
+    (len i64)
+    (pos i64)
+    (vmap (map str i64))
+    (next-var i64)
+    (nodes i64)
+    (max-depth i64)
+    (max-vars i64)
+    (max-nodes i64))
+
+  ;; Skips ASCII whitespace in TParseSt.
+  (def- tp-skip ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n)
+             (let ((c (byte src i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
+      (tp-skip src (fx+ i 1) n)
+      i))
+
+  ;; Scans identifier characters [A-Za-z0-9_].
+  (def- tp-scan-id ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n)
+             (let ((c (byte src i)))
+               (or (and (fx>= c 97) (fx<= c 122))
+                   (and (fx>= c 65) (fx<= c 90))
+                   (and (fx>= c 48) (fx<= c 57))
+                   (fx= c 95))))
+      (tp-scan-id src (fx+ i 1) n)
+      i))
+
+  ;; Parses signed 61-bit fixnum digits starting at j.
+  (def- tp-scan-int ((src str) (i i64) (n i64) (neg bool) (acc i64)) -> (r/Result (pair i64 i64) str)
+    (if (or (fx>= i n) (fx< (byte src i) 48) (fx> (byte src i) 57))
+      (r/Ok (cons (if neg (fx- 0 acc) acc) i))
+      (let ((d (fx- (byte src i) 48)))
+        (cond
+          ((or (fx> acc 115292150460684697)
+               (and (fx= acc 115292150460684697) (if neg (fx> d 6) (fx> d 5))))
+           (r/Err "unify: integer literal out of range"))
+          ((and neg (fx= acc 115292150460684697) (fx= d 6))
+           (if (and (fx< (fx+ i 1) n) (fx>= (byte src (fx+ i 1)) 48) (fx<= (byte src (fx+ i 1)) 57))
+             (r/Err "unify: integer literal out of range")
+             (r/Ok (cons -1152921504606846976 (fx+ i 1)))))
+          (t (tp-scan-int src (fx+ i 1) n neg (fx+ (fx* acc 10) d)))))))
+
+  ;; Parses comma-separated functor arguments after '(' up to ')'.
+  (def- tp-parse-args ((st TParseSt) (depth i64) (acc (list Term))) -> (r/Result (pair (vec Term) TParseSt) str)
+    (let* ((s (tparsest-src st)) (n (tparsest-len st))
+           (p (tp-skip s (tparsest-pos st) n)))
+      (if (and (null acc) (fx< p n) (fx= (byte s p) 41))
+        (r/Ok (cons (vec) (tparsest-with-pos st (fx+ p 1))))
+        (match (tp-parse-term (tparsest-with-pos st p) depth)
+          ((r/Err e) (r/Err e))
+          ((r/Ok pr)
+           (let* ((st1 (cdr pr))
+                  (p1 (tp-skip s (tparsest-pos st1) n))
+                  (nacc (cons (car pr) acc)))
+             (cond
+               ((and (fx< p1 n) (fx= (byte s p1) 44))
+                (tp-parse-args (tparsest-with-pos st1 (fx+ p1 1)) depth nacc))
+               ((and (fx< p1 n) (fx= (byte s p1) 41))
+                (r/Ok (cons (apply vec (reverse nacc)) (tparsest-with-pos st1 (fx+ p1 1)))))
+               (t (r/Err "unify: expected ',' or ')' in term")))))))))
+
+  ;; Parses Prolog list syntax [e1, e2 | Tail] after '['.
+  (def- tp-parse-list ((st TParseSt) (depth i64) (acc (list Term))) -> (r/Result (pair Term TParseSt) str)
+    (let* ((s (tparsest-src st)) (n (tparsest-len st))
+           (p (tp-skip s (tparsest-pos st) n)))
+      (if (and (null acc) (fx< p n) (fx= (byte s p) 93))
+        (r/Ok (cons (t-nil) (tparsest-with-pos st (fx+ p 1))))
+        (match (tp-parse-term (tparsest-with-pos st p) depth)
+          ((r/Err e) (r/Err e))
+          ((r/Ok pr)
+           (let* ((st1 (cdr pr))
+                  (p1 (tp-skip s (tparsest-pos st1) n))
+                  (nacc (cons (car pr) acc)))
+             (cond
+               ((and (fx< p1 n) (fx= (byte s p1) 44))
+                (tp-parse-list (tparsest-with-pos st1 (fx+ p1 1)) depth nacc))
+               ((and (fx< p1 n) (fx= (byte s p1) 93))
+                (r/Ok (cons (t-list-rev nacc (t-nil)) (tparsest-with-pos st1 (fx+ p1 1)))))
+               ((and (fx< p1 n) (fx= (byte s p1) 124))
+                (match (tp-parse-term (tparsest-with-pos st1 (fx+ p1 1)) depth)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok tpr)
+                   (let ((p2 (tp-skip s (tparsest-pos (cdr tpr)) n)))
+                     (if (and (fx< p2 n) (fx= (byte s p2) 93))
+                       (r/Ok (cons (t-list-rev nacc (car tpr)) (tparsest-with-pos (cdr tpr) (fx+ p2 1))))
+                       (r/Err "unify: expected ']' after list tail"))))))
+               (t (r/Err "unify: expected ',', '|', or ']' in list")))))))))
+
+  ;; Parses one Term at recursion depth <= max-depth under node budget.
+  (def- tp-parse-term ((st TParseSt) (depth i64)) -> (r/Result (pair Term TParseSt) str)
+    (let* ((s (tparsest-src st))
+           (n (tparsest-len st))
+           (p (tp-skip s (tparsest-pos st) n)))
+      (cond
+        ((fx> depth (tparsest-max-depth st)) (r/Err "unify: max-depth exceeded"))
+        ((fx>= (tparsest-nodes st) (tparsest-max-nodes st)) (r/Err "unify: max-term-nodes exceeded"))
+        ((fx>= p n) (r/Err "unify: unexpected end of input"))
+        (t
+         (let ((ch (byte s p))
+               (st0 (tparsest-with-nodes st (fx+ (tparsest-nodes st) 1))))
+           (cond
+             ((fx= ch 91)
+              (tp-parse-list (tparsest-with-pos st0 (fx+ p 1)) (fx+ depth 1) nil))
+             ((or (and (fx>= ch 65) (fx<= ch 90)) (fx= ch 95))
+              (let* ((e (tp-scan-id s (fx+ p 1) n))
+                     (nm (sub s p e))
+                     (vm (tparsest-vmap st0))
+                     (nv (tparsest-next-var st0)))
+                (cond
+                  ((equal nm "_")
+                   (if (fx>= nv (tparsest-max-vars st0))
+                     (r/Err "unify: max-vars exceeded")
+                     (r/Ok (cons (TVar nv) (tparsest-with-next-var (tparsest-with-pos st0 e) (fx+ nv 1))))))
+                  ((has vm nm)
+                   (r/Ok (cons (TVar (get vm nm)) (tparsest-with-pos st0 e))))
+                  ((fx>= nv (tparsest-max-vars st0))
+                   (r/Err "unify: max-vars exceeded"))
+                  (t
+                   (r/Ok (cons (TVar nv)
+                           (tparsest-with-next-var
+                             (tparsest-with-vmap (tparsest-with-pos st0 e) (put vm nm nv))
+                             (fx+ nv 1))))))))
+             ((and (fx>= ch 97) (fx<= ch 122))
+              (let* ((e (tp-scan-id s (fx+ p 1) n))
+                     (nm (sub s p e))
+                     (p1 (tp-skip s e n)))
+                (if (and (fx< p1 n) (fx= (byte s p1) 40))
+                  (match (tp-parse-args (tparsest-with-pos st0 (fx+ p1 1)) (fx+ depth 1) nil)
+                    ((r/Err err) (r/Err err))
+                    ((r/Ok apr) (r/Ok (cons (TApp nm (car apr)) (cdr apr)))))
+                  (r/Ok (cons (TAtom nm) (tparsest-with-pos st0 e))))))
+             ((or (and (fx>= ch 48) (fx<= ch 57)) (fx= ch 45))
+              (let* ((neg (fx= ch 45))
+                     (j (if neg (fx+ p 1) p)))
+                (if (or (fx>= j n) (fx< (byte s j) 48) (fx> (byte s j) 57))
+                  (r/Err "unify: expected integer digits")
+                  (match (tp-scan-int s j n neg 0)
+                    ((r/Err err) (r/Err err))
+                    ((r/Ok ipr) (r/Ok (cons (TInt (car ipr)) (tparsest-with-pos st0 (cdr ipr)))))))))
+             (t (r/Err "unify: unexpected character in term"))))))))
+
+  ;; Parses a single Term from text under explicit UnifyLimits.
+  (def term-parse-limits ((src str) (lim UnifyLimits)) -> (r/Result Term str)
+    (match (validate-unify-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vlim)
+       (if (fx> (len src) 1048576)
+         (r/Err "unify: input source exceeds 1 MiB")
+         (let ((st0 (make-tparsest src (len src) 0 (map) 0 0
+                      (lim-i64 (unifylimits-max-depth vlim))
+                      (lim-i64 (unifylimits-max-vars vlim))
+                      (lim-i64 (unifylimits-max-term-nodes vlim)))))
+           (match (tp-parse-term st0 0)
+             ((r/Err e) (r/Err e))
+             ((r/Ok pr)
+              (let ((p (tp-skip src (tparsest-pos (cdr pr)) (len src))))
+                (if (fx< p (len src))
+                  (r/Err "unify: trailing characters after term")
+                  (r/Ok (car pr)))))))))))
+
+  ;; Parses a single Term from text under default-unify-limits.
+  (def term-parse ((src str)) -> (r/Result Term str)
+    (term-parse-limits src (default-unify-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounded Backtracking SLD Resolution (explicit choice-point stack)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns canonical functor/arity dispatch key for a goal or clause head term.
+  (def- term-key ((tm Term)) -> str
+    (match tm
+      ((TApp fn args) (cat fn "/" (str (vec-len args))))
+      ((TAtom nm) (cat nm "/0"))
+      (_ "")))
+
+  ;; Returns an empty SLD logic program.
+  (def sld-program-empty () -> SldProgram (make-sldprogram nil (map)))
+
+  ;; Appends one clause to the end of its functor/arity bucket (rebuilt cleanly via sld-build-program).
+  (def- build-idx-loop ((rev-cs (list Clause)) (idx (map str (list Clause)))) -> (map str (list Clause))
+    (if (null rev-cs)
+      idx
+      (let* ((c (car rev-cs))
+             (k (term-key (clause-head c)))
+             (prev (get-or idx k nil)))
+        (build-idx-loop (cdr rev-cs) (put idx k (cons c prev))))))
+
+  ;; Builds an indexed SldProgram preserving exact clause order in cs.
+  (def sld-build-program ((cs (list Clause))) -> SldProgram
+    (make-sldprogram cs (build-idx-loop (reverse cs) (map))))
+
+  ;; Adds a Horn clause head :- body to prog (appended in declaration order).
+  (def sld-add-clause ((prog SldProgram) (head Term) (body (list Term))) -> SldProgram
+    (sld-build-program (append (sldprogram-clauses prog) (list (make-clause head body)))))
+
+  ;; Adds a unit fact clause head. to prog.
+  (def sld-add-fact ((prog SldProgram) (head Term)) -> SldProgram
+    (sld-add-clause prog head nil))
+
+  ;; Converts Term vector to list.
+  (def- let-args-list ((args (vec Term)) (i i64) (acc (list Term))) -> (list Term)
+    (if (fx< i 0) acc (let-args-list args (fx- i 1) (cons (vec-ref args i) acc))))
+
+  ;; Collects the set of distinct variable IDs appearing in query goals (enforcing node & max-vars budgets).
+  (def- collect-vars-work ((wl (list Term)) (seen (map int bool)) (rem-nodes i64) (max-vars i64)) -> (r/Result (map int bool) str)
+    (cond
+      ((null wl) (r/Ok seen))
+      ((fx<= rem-nodes 0) (r/Err "unify: max-term-nodes exceeded"))
+      (t
+       (let ((tm (car wl))
+             (rest (cdr wl)))
+         (match tm
+           ((TVar id)
+             (cond
+               ((has seen id)
+                (collect-vars-work rest seen (fx- rem-nodes 1) max-vars))
+               ((fx>= (len seen) max-vars) (r/Err "unify: max-vars exceeded"))
+               (t
+                (collect-vars-work rest (put seen id t) (fx- rem-nodes 1) max-vars))))
+           ((TApp _ args)
+            (collect-vars-work (append (let-args-list args (fx- (vec-len args) 1) nil) rest)
+              seen (fx- rem-nodes 1) max-vars))
+           (_ (collect-vars-work rest seen (fx- rem-nodes 1) max-vars)))))))
+
+  ;; Finds the smallest non-negative integer >= nv not present in query-vars (collision-free & overflow-free).
+  (def- alloc-fresh-id ((nv i64) (qvars (map int bool))) -> i64
+    (if (has qvars nv) (alloc-fresh-id (fx+ nv 1) qvars) nv))
+
+  ;; Iterative renaming frame for fresh clause standardization-apart.
+  (data RenFrame
+    (RFApp (functor str) (done (list Term)) (rem (vec Term)) (idx i64) (depth i64)))
+
+  ;; Renaming state threaded through clause standardization, charging every node to max-steps.
+  (struct RenState
+    (rmap (map int i64))
+    (next-var i64)
+    (var-count i64)
+    (nodes i64)
+    (steps i64))
+
+  ;; Enters a term during iterative renaming, allocating collision-free fresh IDs and charging max-steps.
+  (def- rename-enter ((tm Term) (d i64) (rs RenState) (stk (list RenFrame))
+                      (qvars (map int bool)) (md i64) (mv i64) (mn i64))
+    -> (r/Result (pair Term RenState) str)
+    (cond
+      ((fx> d md) (r/Err "unify: max-depth exceeded"))
+      ((fx<= (renstate-steps rs) 0) (r/Err "unify: max-steps exceeded"))
+      ((fx>= (renstate-nodes rs) mn) (r/Err "unify: max-term-nodes exceeded"))
+      (t
+       (let ((rs1 (make-renstate (renstate-rmap rs) (renstate-next-var rs) (renstate-var-count rs)
+                    (fx+ (renstate-nodes rs) 1) (fx- (renstate-steps rs) 1))))
+         (match tm
+           ((TVar id)
+            (let ((rm (renstate-rmap rs1)))
+              (if (has rm id)
+                (rename-return (TVar (get rm id)) rs1 stk qvars md mv mn)
+                (let ((vc (renstate-var-count rs1)))
+                  (if (fx>= vc mv)
+                    (r/Err "unify: max-vars exceeded")
+                    (let ((fid (alloc-fresh-id (renstate-next-var rs1) qvars)))
+                      (rename-return (TVar fid)
+                        (make-renstate (put rm id fid) (fx+ fid 1) (fx+ vc 1)
+                          (renstate-nodes rs1) (renstate-steps rs1))
+                        stk qvars md mv mn)))))))
+           ((TAtom _) (rename-return tm rs1 stk qvars md mv mn))
+           ((TInt _) (rename-return tm rs1 stk qvars md mv mn))
+           ((TApp fn args)
+            (if (fx= (vec-len args) 0)
+              (rename-return tm rs1 stk qvars md mv mn)
+              (rename-enter (vec-ref args 0) (fx+ d 1) rs1
+                (cons (RFApp fn nil args 1 d) stk) qvars md mv mn))))))))
+
+  ;; Delivers a renamed subterm to top RenFrame.
+  (def- rename-return ((val Term) (rs RenState) (stk (list RenFrame))
+                       (qvars (map int bool)) (md i64) (mv i64) (mn i64))
+    -> (r/Result (pair Term RenState) str)
+    (if (null stk)
+      (r/Ok (cons val rs))
+      (match (car stk)
+        ((RFApp fn done args idx d)
+         (let ((ndone (cons val done)))
+           (if (fx< idx (vec-len args))
+             (rename-enter (vec-ref args idx) (fx+ d 1) rs
+               (cons (RFApp fn ndone args (fx+ idx 1) d) (cdr stk)) qvars md mv mn)
+             (rename-return (TApp fn (apply vec (reverse ndone))) rs (cdr stk) qvars md mv mn)))))))
+
+  ;; Renames all terms in a clause body sharing one RenState.
+  (def- rename-list ((ts (list Term)) (rs RenState) (qvars (map int bool))
+                     (md i64) (mv i64) (mn i64) (acc (list Term)))
+    -> (r/Result (pair (list Term) RenState) str)
+    (if (null ts)
+      (r/Ok (cons (reverse acc) rs))
+      (match (rename-enter (car ts) 0 rs nil qvars md mv mn)
+        ((r/Err e) (r/Err e))
+        ((r/Ok pr) (rename-list (cdr ts) (cdr pr) qvars md mv mn (cons (car pr) acc))))))
+
+  ;; Standardizes clause c apart using collision-free fresh IDs, charging nodes to steps.
+  (def- rename-clause ((c Clause) (next-var i64) (var-count i64) (steps i64)
+                       (qvars (map int bool)) (md i64) (mv i64) (mn i64))
+    -> (r/Result (tuple Clause i64 i64 i64) str)
+    (match (rename-enter (clause-head c) 0 (make-renstate (map) next-var var-count 0 steps) nil qvars md mv mn)
+      ((r/Err e) (r/Err e))
+      ((r/Ok hpr)
+       (match (rename-list (clause-body c) (cdr hpr) qvars md mv mn nil)
+         ((r/Err e) (r/Err e))
+         ((r/Ok bpr)
+          (let ((rsf (cdr bpr)))
+            (r/Ok (vec (make-clause (car hpr) (car bpr))
+                       (renstate-next-var rsf) (renstate-var-count rsf) (renstate-steps rsf)))))))))
+
+  ;; Choice-point frame saved on the explicit backtracking stack.
+  (struct ChoicePoint
+    (goals (list Term))
+    (rem-clauses (list Clause))
+    (subst Subst)
+    (mark i64)
+    (next-var i64)
+    (var-count i64)
+    (depth i64))
+
+  ;; Narrowed SLD budget record passed through sld-loop without repeated fixnump checks.
+  (struct SldBudgets
+    (max-depth i64)
+    (max-solutions i64)
+    (max-vars i64)
+    (max-nodes i64))
+
+  ;; Looks up candidate clauses matching goal g after dereferencing top-level variables.
+  (def- clauses-for-goal ((prog SldProgram) (g Term) (s Subst) (steps i64)) -> (r/Result (pair (list Clause) i64) str)
+    (match (walk-term (subst-bindings s) g (map) steps)
+      ((WErr e) (r/Err e))
+      ((WOk g1 st1)
+       (let ((k (term-key g1)))
+         (if (equal k "")
+           (r/Ok (cons (sldprogram-clauses prog) st1))
+           (r/Ok (cons (get-or (sldprogram-index prog) k nil) st1)))))))
+
+  ;; Pops the next choice point from stack; returns Err "max-depth exceeded" if search ended after depth cutoff.
+  (def- sld-backtrack ((prog SldProgram) (stk (list ChoicePoint)) (sols (list Subst))
+                       (nsols i64) (steps i64) (depth-hit bool) (qvars (map int bool))
+                       (bud SldBudgets)) -> (r/Result (list Subst) str)
+    (if (null stk)
+      (if depth-hit
+        (r/Err "unify: max-depth exceeded")
+        (r/Ok (reverse sols)))
+      (let* ((cp (car stk))
+             (s-rewound (subst-undo (choicepoint-subst cp) (choicepoint-mark cp))))
+        (sld-loop prog (choicepoint-goals cp) (choicepoint-rem-clauses cp)
+          s-rewound (choicepoint-next-var cp) (choicepoint-var-count cp) (choicepoint-depth cp)
+          (cdr stk) sols nsols steps depth-hit qvars bud))))
+
+  ;; Iterative bounded SLD resolution loop with explicit choice points, trail unwinding, and honest depth-cutoff error.
+  (def- sld-loop ((prog SldProgram) (goals (list Term)) (clauses (list Clause))
+                  (s Subst) (next-var i64) (var-count i64) (depth i64) (stk (list ChoicePoint))
+                  (sols (list Subst)) (nsols i64) (steps i64) (depth-hit bool)
+                  (qvars (map int bool)) (bud SldBudgets))
+    -> (r/Result (list Subst) str)
+    (cond
+      ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
+      ((null goals)
+       (let ((nsols2 (fx+ nsols 1))
+             (sols2 (cons s sols)))
+         (if (fx>= nsols2 (sldbudgets-max-solutions bud))
+           (r/Ok (reverse sols2))
+           (sld-backtrack prog stk sols2 nsols2 (fx- steps 1) depth-hit qvars bud))))
+      ((fx> depth (sldbudgets-max-depth bud))
+       (sld-backtrack prog stk sols nsols (fx- steps 1) t qvars bud))
+      ((null clauses)
+       (sld-backtrack prog stk sols nsols (fx- steps 1) depth-hit qvars bud))
+      (t
+       (let* ((g (car goals))
+              (rest-g (cdr goals))
+              (c (car clauses))
+              (rest-c (cdr clauses))
+              (mark (subst-mark s))
+              (stk2 (if (pairp rest-c)
+                      (cons (make-choicepoint goals rest-c s mark next-var var-count depth) stk)
+                      stk))
+              (md (sldbudgets-max-depth bud))
+              (mv (sldbudgets-max-vars bud))
+              (mn (sldbudgets-max-nodes bud)))
+         (match (rename-clause c next-var var-count (fx- steps 1) qvars md mv mn)
+           ((r/Err e) (r/Err e))
+           ((r/Ok rtup)
+            (let ((rc (vec-ref rtup 0))
+                  (nv2 (vec-ref rtup 1))
+                  (vc2 (vec-ref rtup 2))
+                  (st1 (vec-ref rtup 3)))
+              (match (unify-worklist (list (make-eqitem g (clause-head rc) 0)) s st1 md mv)
+                ((ULimit msg) (r/Err msg))
+                ((UFail _ st2)
+                 (sld-backtrack prog stk2 sols nsols st2 depth-hit qvars bud))
+                ((UOk s2 st2)
+                 (let ((ngoals (append (clause-body rc) rest-g)))
+                   (if (null ngoals)
+                     (sld-loop prog nil nil s2 nv2 vc2 (fx+ depth 1) stk2 sols nsols st2 depth-hit qvars bud)
+                     (match (clauses-for-goal prog (car ngoals) s2 st2)
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok cpr)
+                        (sld-loop prog ngoals (car cpr) s2 nv2 vc2 (fx+ depth 1)
+                          stk2 sols nsols (cdr cpr) depth-hit qvars bud))))))))))))))
+
+  ;; Solves a conjunction of goal terms under prog and explicit UnifyLimits, returning up to max-solutions Substs.
+  (def sld-query-goals-limits ((prog SldProgram) (goals (list Term)) (lim UnifyLimits)) -> (r/Result (list Subst) str)
+    (match (validate-unify-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vlim)
+       (let ((md (lim-i64 (unifylimits-max-depth vlim)))
+             (ms (lim-i64 (unifylimits-max-steps vlim)))
+             (msol (lim-i64 (unifylimits-max-solutions vlim)))
+             (mv (lim-i64 (unifylimits-max-vars vlim)))
+             (mn (lim-i64 (unifylimits-max-term-nodes vlim))))
+         (cond
+           ((fx= msol 0) (r/Ok nil))
+           ((null goals) (r/Ok (list (subst-empty))))
+           (t
+            (match (collect-vars-work goals (map) mn mv)
+              ((r/Err e) (r/Err e))
+              ((r/Ok qvars)
+               (match (clauses-for-goal prog (car goals) (subst-empty) ms)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok cpr)
+                  (sld-loop prog goals (car cpr) (subst-empty) 0 (len qvars) 0 nil nil 0
+                    (cdr cpr) nil qvars (make-sldbudgets md msol mv mn))))))))))))
+
+  ;; Finds all solutions (up to max-solutions) for a single goal term under explicit UnifyLimits.
+  (def sld-query-all-limits ((prog SldProgram) (goal Term) (lim UnifyLimits)) -> (r/Result (list Subst) str)
+    (sld-query-goals-limits prog (list goal) lim))
+
+  ;; Finds all solutions (up to default max-solutions) for a single goal term.
+  (def sld-query-all ((prog SldProgram) (goal Term)) -> (r/Result (list Subst) str)
+    (sld-query-all-limits prog goal (default-unify-limits)))
+
+  ;; Finds the first solution (if any) for a single goal term under explicit UnifyLimits.
+  (def sld-query-limits ((prog SldProgram) (goal Term) (lim UnifyLimits)) -> (r/Result (r/Option Subst) str)
+    (match (validate-unify-limits lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok vlim)
+       (if (fx= (lim-i64 (unifylimits-max-solutions vlim)) 0)
+         (r/Ok (r/None))
+         (match (sld-query-goals-limits prog (list goal) (unifylimits-with-max-solutions vlim 1))
+           ((r/Err e) (r/Err e))
+           ((r/Ok sols) (r/Ok (if (null sols) (r/None) (r/Some (car sols))))))))))
+
+  ;; Finds the first solution (if any) for a single goal term under default-unify-limits.
+  (def sld-query ((prog SldProgram) (goal Term)) -> (r/Result (r/Option Subst) str)
+    (sld-query-limits prog goal (default-unify-limits))))

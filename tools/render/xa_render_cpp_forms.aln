@@ -1,0 +1,2330 @@
+;;; xa_render_cpp_forms.aln -- C++20 patterns, statements and declaration ordering
+
+;; Compile a `(vec ...)` match pattern into a C++20 `al_is_vec` + length check conjoined with element predicates.
+(def xar-cpp-pat-vec (pats idx n scrut env stbl acc)
+  (if (null pats)
+    (let ((hdr (cat "al_is_vec(" scrut ") && (al_len(" scrut ") == " (xar-cpp-int-lit n) ")")))
+      (cat "(" (string-join (cons hdr (reverse acc)) " && ") ")"))
+    (xar-cpp-pat-vec (cdr pats) (fx+ idx 1) n scrut env stbl
+      (cons (xar-cpp-pat-cond (car pats) (cat "al_at_c<" (str idx) ">(" scrut ")") env stbl) acc))))
+
+;; Check whether a C++20 scrutinee variable has a known static `std::variant` ADT type owning variant `hn`.
+(def xar-cpp-scrut-is-variant-p (scrut hn env stbl)
+  (if (null stbl)
+    nil
+    (bind (ak _bk _m _tm) (xar-resolve-adt-var hn env stbl)
+      (let* ((adt-tname (if (null ak) nil (get stbl (cat "__cpp_vowner_" ak))))
+             (lt (get stbl (cat "__cpp_ltype_" scrut))))
+        (and (stringp adt-tname) (stringp lt)
+             (not (has stbl (cat "__cpp_single_" ak)))
+             (xar-cpp-type-matches-p lt adt-tname))))))
+
+;; Format a C++20 field access over a pointer `v->field` or value `v.field`.
+(def xar-cpp-field-access (base is-ptr raw-field kw)
+  (cat base (if is-ptr "->" ".") (xar-cpp-sanitize-ident raw-field kw)))
+
+;; Test whether field `raw-field` on struct/variant `hn` was boxed in `AlBox<T>` during prescan.
+(def xar-cpp-pat-field-boxed-p (hn raw-field env stbl)
+  (if (or (null stbl) (null hn))
+    nil
+    (let ((bx (get stbl "__cpp_acc_boxed")))
+      (if (null bx)
+        nil
+        (let* ((flow (string-downcase raw-field))
+               (cm (xar-env-curmod env)))
+          (bind (tmod mem) (xar-resolve-mod-sym hn t env stbl)
+            (let* ((base (if (not (null tmod))
+                           (cat tmod "/" (string-downcase mem) "-" flow)
+                           (cat (string-downcase hn) "-" flow)))
+                   (cm-key (if (or (not (null tmod)) (null cm)) nil (cat cm "/" base))))
+              (or (has bx base) (and (not (null cm-key)) (has bx cm-key))))))))))
+
+;; Compile struct/ADT pattern sub-patterns into C++20 field predicates over a bound pointer or direct struct.
+(def xar-cpp-pat-struct-fields-direct (fields args base is-ptr env stbl acc)
+  (if (or (null fields) (null args))
+    (reverse acc)
+    (let* ((facc (xar-cpp-field-access base is-ptr (str (car fields)) (xar-cpp-stbl-kw stbl)))
+           (sub (xar-cpp-pat-cond (car args) facc env stbl)))
+      (xar-cpp-pat-struct-fields-direct (cdr fields) (cdr args) base is-ptr env stbl
+        (if (equal sub "true") acc (cons sub acc))))))
+
+;; Compile a nested struct/ADT variant pattern into a C++20 `al_get_if<T>` predicate conjoined with field predicates.
+(def xar-cpp-pat-struct (hn fields args scrut env stbl)
+  (let* ((kw (xar-cpp-stbl-kw stbl))
+         (sname (xar-cpp-pat-struct-name hn scrut env stbl kw))
+         (is-single (xar-cpp-single-adt-p hn env stbl))
+         (direct (and is-single (xar-cpp-scrut-is-struct-p scrut sname stbl)))
+         (use-std (xar-cpp-scrut-is-variant-p scrut hn env stbl))
+         (get-expr (if use-std
+                     (cat "std::get_if<" sname ">(&" scrut ")")
+                     (cat "al_get_if<" sname ">(" scrut ")")))
+         (hdr (if direct "true" (cat "(" get-expr " != nullptr)")))
+         (base (if direct scrut (cat "(*" get-expr ")")))
+         (subs (xar-cpp-pat-struct-fields-direct fields args base nil env stbl nil)))
+    (cond
+      ((null subs) hdr)
+      (direct (if (null (cdr subs)) (car subs) (cat "(" (string-join subs " && ") ")")))
+      (t (cat "(" (string-join (cons hdr subs) " && ") ")")))))
+
+;; Compile a quoted literal pattern into a C++20 equality test.
+(def xar-cpp-pat-quote-eq (q scrut)
+  (cond
+    ((null q) (cat "al_is_null(" scrut ")"))
+    ((eq q t) (cat "al_eq(" scrut ", true)"))
+    ((or (numberp q) (xar-finite-f64-p q) (stringp q) (symbolp q))
+     (cat "al_eq(" scrut ", " (xar-cpp-render-quote q) ")"))
+    (t (cat "al_equal(" scrut ", " (xar-cpp-render-quote q) ")"))))
+
+;; Compile a single Alien `match` pattern into a C++20 boolean predicate expression over `scrut`, using `al_eq` for literal arms.
+(def xar-cpp-pat-cond (pat scrut env stbl)
+  (let ((null-fn (if (and (not (null stbl)) (get stbl (cat "__cpp_is_list_" scrut))) "al_list_empty(" "al_is_null(")))
+    (cond
+      ((null pat) (cat null-fn scrut ")"))
+      ((eq pat t) (cat "al_eq(" scrut ", true)"))
+      ((numberp pat) (cat "al_eq(" scrut ", " (xar-cpp-int-lit pat) ")"))
+      ((f64p pat)
+       (if (xar-finite-f64-p pat)
+         (cat "al_eq(" scrut ", " (xar-cpp-f64-lit pat) ")")
+         (cat "al_equal(" scrut ", " (xar-cpp-f64-lit pat) ")")))
+      ((stringp pat) (cat "al_equal(" scrut ", " (xar-cpp-escape-str pat) ")"))
+      ((symbolp pat)
+       (let ((nm (str pat)))
+         (cond
+           ((equal nm "nil") (cat null-fn scrut ")"))
+           ((equal nm "t") (cat "al_eq(" scrut ", true)"))
+           ((xar-cpp-keyword-sym-p nm)
+            (cat "al_eq(" scrut ", al_sym(" (xar-cpp-escape-str nm) "))"))
+           ((xar-adt-zero-field-in-p pat env stbl)
+            (xar-cpp-pat-struct nm nil nil scrut env stbl))
+           (t "true"))))
+      ((not (pairp pat)) "true")
+      ((and (symbolp (car pat)) (eq (car pat) 'quote))
+       (if (null (cadr pat))
+         (cat null-fn scrut ")")
+         (xar-cpp-pat-quote-eq (cadr pat) scrut)))
+      ((and (symbolp (car pat)) (eq (car pat) '__xa_vec_lit))
+       (cat "al_equal(" scrut ", " (xar-cpp-render-quote pat) ")"))
+      ((symbolp (car pat))
+       (let ((hn (str (car pat)))
+             (args (cdr pat)))
+         (cond
+           ((equal hn "or") (xar-cpp-pat-or args scrut env stbl nil))
+           ((equal hn "cons")
+            (if (fx= (xar-proper-list-len args) 2)
+              (cat "(al_is_pair(" scrut ") && "
+                (xar-cpp-pat-cond (car args) (cat "al_head(" scrut ")") env stbl)
+                " && "
+                (xar-cpp-pat-cond (cadr args) (cat "al_tail(" scrut ")") env stbl)
+                ")")
+              "false"))
+           ((equal hn "list") (xar-cpp-pat-list args scrut env stbl))
+           ((equal hn "vec") (xar-cpp-pat-vec args 0 (xar-proper-list-len args) scrut env stbl nil))
+           ((xar-stbl-has-in-p hn env stbl)
+            (xar-cpp-pat-struct hn (xar-stbl-get-fields-in hn env stbl) args scrut env stbl))
+           (t "false"))))
+      (t "false"))))
+
+;; Collect pattern variable bindings from a `(vec ...)` pattern using indexed `al_at_c<idx>(scrut)` accessors.
+(def xar-cpp-pat-collect-vec-binds (pats idx access env stbl acc)
+  (if (null pats)
+    acc
+    (xar-cpp-pat-collect-vec-binds (cdr pats) (fx+ idx 1) access env stbl
+      (xar-cpp-pat-collect-binds (car pats) (cat "al_at_c<" (str idx) ">(" access ")") env stbl acc))))
+
+;; Collect pattern variable bindings from struct/ADT fields over a bound pointer (`v->f`) or value (`v.f`), marking boxed fields.
+(def xar-cpp-pat-collect-struct-binds-direct (hn fields args base is-ptr env stbl acc)
+  (if (or (null fields) (null args))
+    acc
+    (let* ((fraw (str (car fields)))
+           (facc (xar-cpp-field-access base is-ptr fraw (xar-cpp-stbl-kw stbl)))
+           (p (car args))
+           (acc2 (if (and (symbolp p)
+                          (not (equal (str p) "_")) (not (equal (str p) "nil")) (not (equal (str p) "t"))
+                          (not (xar-cpp-keyword-sym-p (str p)))
+                          (not (xar-adt-zero-field-in-p p env stbl)))
+                   (cons (vec p facc (xar-cpp-pat-field-boxed-p hn fraw env stbl)) acc)
+                   (xar-cpp-pat-collect-binds p facc env stbl acc))))
+      (xar-cpp-pat-collect-struct-binds-direct hn (cdr fields) (cdr args) base is-ptr env stbl acc2))))
+
+;; Walk a `match` pattern and accumulate `#(var access-expr is-boxed)` triples for every non-wildcard pattern variable.
+(def xar-cpp-pat-collect-binds (pat access env stbl acc)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (f64p pat) (stringp pat)) acc)
+    ((symbolp pat)
+     (let ((nm (str pat)))
+       (if (or (equal nm "_") (equal nm "nil") (equal nm "t")
+               (xar-cpp-keyword-sym-p nm)
+               (xar-adt-zero-field-in-p pat env stbl))
+         acc
+         (cons (vec pat access nil) acc))))
+    ((not (pairp pat)) acc)
+    ((and (symbolp (car pat)) (or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit) (eq (car pat) 'or)))
+     acc)
+    ((symbolp (car pat))
+     (let ((hn (str (car pat)))
+           (args (cdr pat)))
+       (cond
+         ((and (equal hn "cons") (fx= (xar-proper-list-len args) 2))
+          (xar-cpp-pat-collect-binds (cadr args) (cat "al_tail(" access ")") env stbl
+            (xar-cpp-pat-collect-binds (car args) (cat "al_head(" access ")") env stbl acc)))
+         ((equal hn "list")
+          (xar-cpp-pat-collect-list-binds args access env stbl acc))
+         ((equal hn "vec")
+          (xar-cpp-pat-collect-vec-binds args 0 access env stbl acc))
+         ((xar-stbl-has-in-p hn env stbl)
+          (let* ((sname (xar-cpp-pat-struct-name hn access env stbl (xar-cpp-stbl-kw stbl)))
+                 (is-single (xar-cpp-single-adt-p hn env stbl))
+                 (direct (and is-single (xar-cpp-scrut-is-struct-p access sname stbl)))
+                 (use-std (xar-cpp-scrut-is-variant-p access hn env stbl))
+                 (base (cond
+                         (direct access)
+                         (use-std (cat "(*std::get_if<" sname ">(&" access "))"))
+                         (t (cat "(*al_get_if<" sname ">(" access "))")))))
+            (xar-cpp-pat-collect-struct-binds-direct hn (xar-stbl-get-fields-in hn env stbl) args base nil env stbl acc)))
+         (t acc))))
+    (t acc)))
+
+;; Test whether raw symbol name starts with `_` (intentional unused binder convention) so C++20 emits `[[maybe_unused]]`.
+(def xar-cpp-under-prefixed-p (sym)
+  (and (symbolp sym)
+       (let ((s (str sym)))
+         (and (fx> (len s) 1) (fx= (at s 0) 95)))))
+
+;; Emit pattern variable bindings for a C++20 `match` arm, unwrapping `AlBox<std::variant<...>>` via `al_unbox` and respecting `setq` mutability and `[[maybe_unused]]`.
+(def xar-cpp-emit-pat-binds (bnds lvl env stbl body-refs acc)
+  (if (null bnds)
+    (values env stbl (bytes-concat (reverse acc)))
+    (let* ((b (car bnds))
+           (sym (at b 0))
+           (rhs0 (at b 1))
+           (is-box (at b 2))
+           (rhs (if is-box (cat "al_unbox(" rhs0 ")") rhs0))
+           (pad (xar-cpp-indent lvl))
+           (is-mut (xar-cpp-sym-mut-in-p sym stbl))
+           (is-unused (or (xar-cpp-under-prefixed-p sym)
+                          (and (not (null body-refs)) (symbolp sym) (not (has body-refs (str sym))))))
+           (mu-pfx (if is-unused "[[maybe_unused]] " ""))
+           (c-pfx (if is-mut "" "const ")))
+      (bind (nm env2) (xar-cpp-env-alloc sym env)
+        (let ((stbl2 (if (and is-box (not (null stbl)))
+                       (put stbl (cat "__cpp_ltype_" nm) "AlBox<>")
+                       stbl)))
+          (xar-cpp-emit-pat-binds (cdr bnds) lvl env2 stbl2 body-refs
+            (cons (cat pad mu-pfx c-pfx "auto " nm " = " rhs ";\n") acc)))))))
+
+;; Inspect whether a top-level `match` pattern is a direct struct or ADT variant pattern for `std::get_if`/`al_get_if`.
+(def xar-cpp-match-struct-pat-info (pat scrut env stbl)
+  (let ((kw (xar-cpp-stbl-kw stbl)))
+    (cond
+      ((and (symbolp pat) (xar-adt-zero-field-in-p pat env stbl))
+       (let* ((hn (str pat))
+              (sname (xar-cpp-pat-struct-name hn scrut env stbl kw))
+              (is-single (xar-cpp-single-adt-p hn env stbl))
+              (direct (and is-single (xar-cpp-scrut-is-struct-p scrut sname stbl)))
+              (use-std (xar-cpp-scrut-is-variant-p scrut hn env stbl)))
+         (values t hn sname nil nil direct use-std)))
+      ((and (pairp pat) (symbolp (car pat)) (xar-stbl-has-in-p (str (car pat)) env stbl))
+       (let* ((hn (str (car pat)))
+              (sname (xar-cpp-pat-struct-name hn scrut env stbl kw))
+              (fields (xar-stbl-get-fields-in hn env stbl))
+              (is-single (xar-cpp-single-adt-p hn env stbl))
+              (direct (and is-single (xar-cpp-scrut-is-struct-p scrut sname stbl)))
+              (use-std (xar-cpp-scrut-is-variant-p scrut hn env stbl)))
+         (values t hn sname fields (cdr pat) direct use-std)))
+      (t (values nil nil nil nil nil nil nil)))))
+
+;; Non-truncating whitespace flattener for inline C++20 guard lambdas that preserves spaces inside string literals.
+(def xar-cpp-flatten-ws-loop (s i n seg in-str esc in-ws acc)
+  (if (fx>= i n)
+    (let* ((acc2 (if (and (not in-ws) (fx> i seg)) (cons (sub s seg i) acc) acc))
+           (acc3 (if (and (pairp acc2) (equal (car acc2) " ")) (cdr acc2) acc2)))
+      (bytes-concat (reverse acc3)))
+    (let ((cc (at s i)))
+      (cond
+        (in-str
+         (cond
+           (esc (xar-cpp-flatten-ws-loop s (fx+ i 1) n seg t nil nil acc))
+           ((fx= cc 92) (xar-cpp-flatten-ws-loop s (fx+ i 1) n seg t t nil acc))
+           ((fx= cc 34) (xar-cpp-flatten-ws-loop s (fx+ i 1) n seg nil nil nil acc))
+           (t (xar-cpp-flatten-ws-loop s (fx+ i 1) n seg t nil nil acc))))
+        ((fx= cc 34)
+         (xar-cpp-flatten-ws-loop s (fx+ i 1) n seg t nil nil acc))
+        ((or (fx= cc 10) (fx= cc 13))
+         (let* ((acc2 (if (and (not in-ws) (fx> i seg)) (cons (sub s seg i) acc) acc))
+                (acc3 (if (or in-ws (null acc2)) acc2 (cons " " acc2))))
+           (xar-cpp-flatten-ws-loop s (fx+ i 1) n (fx+ i 1) nil nil t acc3)))
+        ((and in-ws (or (fx= cc 32) (fx= cc 9)))
+         (xar-cpp-flatten-ws-loop s (fx+ i 1) n (fx+ i 1) nil nil t acc))
+        (t
+         (xar-cpp-flatten-ws-loop s (fx+ i 1) n (if in-ws i seg) nil nil nil acc))))))
+
+;; Flatten multi-line C++20 statements onto a single line without any length truncation.
+(def xar-cpp-flatten-ws (s)
+  (xar-cpp-flatten-ws-loop s 0 (len s) 0 nil nil t nil))
+
+;; Render a `:when` guard expression with pattern bindings available inside a non-truncating C++20 IIFE predicate.
+(def xar-cpp-render-guard-with-binds (guard bnds env stbl)
+  (if (null bnds)
+    (xar-cpp-render-cond guard env stbl)
+    (let ((grefs (xar-cpp-collect-form-refs guard (map)))
+          (cap (xar-cpp-cap-ref stbl))
+          (stbl-in (xar-cpp-stbl-in-fn stbl)))
+      (bind (env2 stbl2 bnd-s) (xar-cpp-emit-pat-binds bnds 0 env stbl-in grefs nil)
+        (let ((gstr (xar-cpp-render-cond guard env2 stbl2)))
+          (cat cap "() -> bool { " (xar-cpp-flatten-ws bnd-s) " return " gstr "; }()"))))))
+
+;; Emit a C++20 fallback statement when a `match`, `cond`, or `if` block ends without matching in return mode.
+(def xar-cpp-emit-nil-fallback (mode lvl env stbl _multi-ret)
+  (let* ((pad (xar-cpp-indent lvl))
+         (rty0 (if (null stbl) nil (get stbl "__cpp_cur_ret_ty")))
+         (rty (xar-cpp-resolve-alias rty0 env stbl)))
+    (cond
+      ((equal mode "void") "")
+      ((and (stringp rty) (string-eq-at rty 0 "std::optional<"))
+       (cat pad "return std::nullopt;\n"))
+      ((and (stringp rty) (equal rty "bool"))
+       (cat pad "return false;\n"))
+      ((equal mode "ret-typed")
+       (cat pad "return {};\n"))
+      (t (cat pad "return nullptr;\n")))))
+
+;; Emit C++20 `if` arms for expanded alternatives of a guarded `(or ...)` pattern.
+(def xar-cpp-render-match-or-guarded (scrut alts guard body rem mode lvl env stbl first is-adt multi-ret done-var prev-conds acc)
+  (if (null alts)
+    (let ((acc2 (if first acc (cons (cat (xar-cpp-indent lvl) "}\n") acc))))
+      (xar-cpp-render-match-clauses-loop scrut rem mode lvl env stbl is-adt multi-ret done-var acc2))
+    (let* ((pat (car alts))
+           (is-wild (or (eq pat '_) (and is-adt (eq pat t))))
+           (cond-base (if is-wild "true" (xar-cpp-pat-cond pat scrut env stbl)))
+           (base-true (equal cond-base "true"))
+           (pad (xar-cpp-indent lvl))
+           (bnds (if is-wild nil (reverse (xar-cpp-pat-collect-binds pat scrut env stbl nil))))
+           (brefs (xar-cpp-collect-form-refs body (map))))
+      (bind (env2 stbl2 bnd-s) (xar-cpp-emit-pat-binds bnds (fx+ lvl 1) env stbl brefs nil)
+        (let* ((gstr (xar-cpp-render-guard-with-binds guard bnds env stbl))
+               (c1 (if base-true gstr (cat cond-base " && " gstr)))
+               (c2 (xar-prepend-prev-negs prev-conds c1 "go"))
+               (c3 (if (null done-var) c2 (cat "!" done-var " && (" c2 ")")))
+               (cond-s (xar-indent-cont c3 pad))
+               (mark (if (null done-var) "" (cat (xar-cpp-indent (fx+ lvl 1)) done-var " = true;\n")))
+               (bstr (xar-cpp-render-stmts body mode (fx+ lvl 1) env2 stbl2 multi-ret nil))
+               (hdr (cat pad (if first "if (" "} else if (") cond-s ") {\n")))
+          (xar-cpp-render-match-or-guarded scrut (cdr alts) guard body rem mode lvl env stbl nil is-adt multi-ret done-var
+            (cons cond-base prev-conds)
+            (cons bstr (cons mark (cons bnd-s (cons hdr acc))))))))))
+
+;; Check whether any clause in a `match` clause list carries a `:when` guard (used to add `done` flag in void mode).
+(def xar-cpp-match-has-guard-p (clauses)
+  (cond
+    ((null clauses) nil)
+    ((not (pairp (car clauses))) (xar-cpp-match-has-guard-p (cdr clauses)))
+    (t
+     (bind (_p has-g _g _b) (xar-split-match-clause (car clauses))
+       (if has-g t (xar-cpp-match-has-guard-p (cdr clauses)))))))
+
+;; Emit sequential C++20 `if` blocks for `match` clauses using `std::get_if<...>(&scrut)` / `al_get_if<...>(scrut)`.
+(def xar-cpp-render-match-clauses-loop (scrut clauses mode lvl env stbl is-adt multi-ret done-var acc)
+  (if (null clauses)
+    (bytes-concat (reverse (cons (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret) acc)))
+    (let ((cl (car clauses))
+          (rem (cdr clauses)))
+      (if (not (pairp cl))
+        (xar-cpp-render-match-clauses-loop scrut rem mode lvl env stbl is-adt multi-ret done-var acc)
+        (bind (pat has-g guard raw-body) (xar-split-match-clause cl)
+          (let ((body (if (null raw-body) (list nil) raw-body)))
+            (if (xar-pat-has-or-binds-in-p pat env stbl)
+              (let ((alts (xar-pat-expand-ors-in pat env stbl)))
+                (if has-g
+                  (xar-cpp-render-match-or-guarded scrut alts guard body rem mode lvl env stbl t is-adt multi-ret done-var nil acc)
+                  (xar-cpp-render-match-clauses-loop scrut (xar-or-plain-clauses alts body rem) mode lvl env stbl is-adt multi-ret done-var acc)))
+              (let* ((is-wild (or (eq pat '_) (and is-adt (eq pat t))))
+                     (pad (xar-cpp-indent lvl))
+                     (pad1 (xar-cpp-indent (fx+ lvl 1)))
+                     (pad2 (xar-cpp-indent (fx+ lvl 2)))
+                     (mark1 (if (null done-var) "" (cat pad1 done-var " = true;\n")))
+                     (mark2 (if (null done-var) "" (cat pad2 done-var " = true;\n")))
+                     (done-pfx (if (null done-var) "" (cat "!" done-var " && ")))
+                     (brefs (cond
+                              (is-wild (map))
+                              (has-g (xar-cpp-collect-form-refs guard (xar-cpp-collect-form-refs body (map))))
+                              (t (xar-cpp-collect-form-refs body (map))))))
+                (bind (is-sp sp-hn sname fields pargs direct use-std)
+                  (if is-wild (values nil nil nil nil nil nil nil) (xar-cpp-match-struct-pat-info pat scrut env stbl))
+                  (cond
+                    (is-sp
+                     (if direct
+                       (let* ((sub-conds (xar-cpp-pat-struct-fields-direct fields pargs scrut nil env stbl nil))
+                              (bnds (reverse (xar-cpp-pat-collect-struct-binds-direct sp-hn fields pargs scrut nil env stbl nil))))
+                         (cond
+                           ((and (null sub-conds) (not has-g) (null done-var))
+                            (bind (env2 stbl2 bs0) (xar-cpp-emit-pat-binds bnds lvl env stbl brefs nil)
+                              (let ((b0 (xar-cpp-render-stmts body mode lvl env2 stbl2 multi-ret nil)))
+                                (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
+                           (t
+                            (let* ((sub-c (if (null sub-conds) "true" (string-join sub-conds " && ")))
+                                   (full-c
+                                     (cond
+                                       ((null done-var) sub-c)
+                                       ((equal sub-c "true")
+                                        (cat "!" done-var))
+                                       (t
+                                        (cat "!" done-var " && (" sub-c ")")))))
+                              (bind (env2 stbl2 bnd-s) (xar-cpp-emit-pat-binds bnds (fx+ lvl 1) env stbl brefs nil)
+                                (let* ((inner
+                                         (if has-g
+                                           (let* ((gstr (xar-indent-cont (xar-cpp-strip-outer-parens (xar-cpp-render-cond guard env2 stbl2)) pad1))
+                                                  (bstr (xar-cpp-render-stmts body mode (fx+ lvl 2) env2 stbl2 multi-ret nil)))
+                                             (cat bnd-s pad1 "if (" gstr ") {\n" mark2 bstr pad1 "}\n"))
+                                           (cat bnd-s mark1 (xar-cpp-render-stmts body mode (fx+ lvl 1) env2 stbl2 multi-ret nil))))
+                                       (blk (cat pad "if (" (xar-indent-cont full-c pad) ") {\n" inner pad "}\n")))
+                                  (xar-cpp-render-match-clauses-loop scrut rem mode lvl env stbl is-adt multi-ret done-var (cons blk acc))))))))
+                       (bind (sv env-s) (xar-cpp-env-alloc 'xar_v env)
+                         (let* ((get-call (if use-std
+                                            (cat "std::get_if<" sname ">(&" scrut ")")
+                                            (cat "al_get_if<" sname ">(" scrut ")")))
+                                (sub-conds (xar-cpp-pat-struct-fields-direct fields pargs sv t env stbl nil))
+                                (bnds (reverse (xar-cpp-pat-collect-struct-binds-direct sp-hn fields pargs sv t env stbl nil)))
+                                (need-void (and (null sub-conds) (null bnds)))
+                                (cond-tail
+                                  (cond
+                                    ((and (null done-var) (null sub-conds)) "")
+                                    ((null sub-conds) (cat "; !" done-var " && " sv " != nullptr"))
+                                    (t (cat "; " done-pfx sv " != nullptr && "
+                                         (if (null (cdr sub-conds))
+                                           (car sub-conds)
+                                           (cat "(" (string-join sub-conds " && ") ")"))))))
+                                (hdr (cat pad "if (const auto* " sv " = " get-call cond-tail ") {\n")))
+                           (bind (env2 stbl2 bnd-s) (xar-cpp-emit-pat-binds bnds (fx+ lvl 1) env-s stbl brefs nil)
+                             (let* ((vvoid (if need-void (cat pad1 "(void)" sv ";\n") ""))
+                                    (inner
+                                      (if has-g
+                                        (let* ((gstr (xar-indent-cont (xar-cpp-strip-outer-parens (xar-cpp-render-cond guard env2 stbl2)) pad1))
+                                               (bstr (xar-cpp-render-stmts body mode (fx+ lvl 2) env2 stbl2 multi-ret nil)))
+                                          (cat vvoid bnd-s pad1 "if (" gstr ") {\n" mark2 bstr pad1 "}\n"))
+                                        (cat vvoid bnd-s mark1 (xar-cpp-render-stmts body mode (fx+ lvl 1) env2 stbl2 multi-ret nil))))
+                                    (blk (cat hdr inner pad "}\n")))
+                               (xar-cpp-render-match-clauses-loop scrut rem mode lvl env stbl is-adt multi-ret done-var (cons blk acc))))))))
+                    (t
+                     (let* ((cond-base (if is-wild "true" (xar-cpp-pat-cond pat scrut env stbl)))
+                            (base-true (equal cond-base "true"))
+                            (bnds (if is-wild nil (reverse (xar-cpp-pat-collect-binds pat scrut env stbl nil)))))
+                       (cond
+                         ((and base-true (not has-g) (null done-var))
+                          (bind (env2 stbl2 bs0) (xar-cpp-emit-pat-binds bnds lvl env stbl brefs nil)
+                            (let ((b0 (xar-cpp-render-stmts body mode lvl env2 stbl2 multi-ret nil)))
+                              (bytes-concat (reverse (cons b0 (cons bs0 acc)))))))
+                         ((and base-true (not has-g))
+                          (bind (env2 stbl2 bnd-s) (xar-cpp-emit-pat-binds bnds (fx+ lvl 1) env stbl brefs nil)
+                            (let* ((bstr (xar-cpp-render-stmts body mode (fx+ lvl 1) env2 stbl2 multi-ret nil))
+                                   (blk (cat pad "if (!" done-var ") {\n" bnd-s mark1 bstr pad "}\n")))
+                              (bytes-concat (reverse (cons blk acc))))))
+                         (base-true
+                          (bind (env2 stbl2 bnd-s) (xar-cpp-emit-pat-binds bnds (fx+ lvl 1) env stbl brefs nil)
+                            (let* ((gstr (xar-indent-cont (xar-cpp-strip-outer-parens (xar-cpp-render-cond guard env2 stbl2)) pad1))
+                                   (bstr (xar-cpp-render-stmts body mode (fx+ lvl 2) env2 stbl2 multi-ret nil))
+                                   (blk (if (null done-var)
+                                          (cat pad "{\n" bnd-s pad1 "if (" gstr ") {\n" bstr pad1 "}\n" pad "}\n")
+                                          (cat pad "if (!" done-var ") {\n" bnd-s pad1 "if (" gstr ") {\n" mark2 bstr pad1 "}\n" pad "}\n"))))
+                              (xar-cpp-render-match-clauses-loop scrut rem mode lvl env stbl is-adt multi-ret done-var (cons blk acc)))))
+                         (t
+                          (let ((full-c (if (null done-var) cond-base (cat "!" done-var " && (" cond-base ")"))))
+                            (bind (env2 stbl2 bnd-s) (xar-cpp-emit-pat-binds bnds (fx+ lvl 1) env stbl brefs nil)
+                              (let* ((inner
+                                       (if has-g
+                                         (let* ((gstr (xar-indent-cont (xar-cpp-strip-outer-parens (xar-cpp-render-cond guard env2 stbl2)) pad1))
+                                                (bstr (xar-cpp-render-stmts body mode (fx+ lvl 2) env2 stbl2 multi-ret nil)))
+                                           (cat bnd-s pad1 "if (" gstr ") {\n" mark2 bstr pad1 "}\n"))
+                                         (cat bnd-s mark1 (xar-cpp-render-stmts body mode (fx+ lvl 1) env2 stbl2 multi-ret nil))))
+                                     (blk (cat pad "if (" (xar-indent-cont (xar-cpp-strip-outer-parens full-c) pad) ") {\n" inner pad "}\n")))
+                                (xar-cpp-render-match-clauses-loop scrut rem mode lvl env stbl is-adt multi-ret done-var (cons blk acc)))))))))))))))))))
+
+;; Emit all clauses for a C++20 `match` statement, introducing a `done` flag when in void mode.
+(def xar-cpp-render-match-clauses (scrut clauses mode lvl env stbl is-adt multi-ret)
+  (if (and (equal mode "void") (or (pairp (cdr clauses)) (xar-cpp-match-has-guard-p clauses)))
+    (bind (dv env2) (xar-cpp-env-alloc 'xar_mdone env)
+      (cat (xar-cpp-indent lvl) "bool " dv " = false;\n"
+        (xar-cpp-render-match-clauses-loop scrut clauses mode lvl env2 stbl is-adt multi-ret dv nil)))
+    (xar-cpp-render-match-clauses-loop scrut clauses mode lvl env stbl is-adt multi-ret nil nil)))
+
+;; ---- C++20 Statements (let, let*, par-let, mv-let, if, cond, case, match, recv-match) ----
+
+;; Pre-scan an AST body once to collect every `(setq sym ...)` target symbol string into a HAMT map for O(1) mutability checks.
+(def xar-cpp-collect-muts (forms acc)
+  (if (not (pairp forms))
+    acc
+    (let ((a (car forms)))
+      (cond
+        ((symbolp a)
+         (cond
+           ((or (eq a 'quote) (eq a 'quasiquote)) acc)
+           ((and (eq a 'setq) (pairp (cdr forms)) (symbolp (cadr forms)))
+            (let* ((s (str (cadr forms)))
+                   (acc1 (if (has acc s) acc (put acc s t))))
+              (xar-cpp-collect-muts (cddr forms) acc1)))
+           (t (xar-cpp-collect-muts (cdr forms) acc))))
+        ((pairp a)
+         (xar-cpp-collect-muts (cdr forms) (xar-cpp-collect-muts a acc)))
+        (t (xar-cpp-collect-muts (cdr forms) acc))))))
+
+;; O(1) mutability lookup against the function body's pre-scanned `setq` target map stored in `stbl`.
+(def xar-cpp-sym-mut-in-p (sym stbl)
+  (and (symbolp sym) (not (null stbl))
+       (let ((m (get stbl "__cpp_muts")))
+         (and (not (null m)) (has m (str sym))))))
+
+;; Emit a rendered C++20 expression as a `return expr;` statement or a void statement.
+(def xar-cpp-emit-ret-str (s mode lvl _multi-ret)
+  (let* ((pad (xar-cpp-indent lvl))
+         (s2 (xar-indent-cont s pad)))
+    (if (equal mode "void")
+      (cat pad "(void)(" s2 ");\n")
+      (cat pad "return " s2 ";\n"))))
+
+;; Format a single C++20 local binding, widening mutable `nullptr` to `AlVal` and marking `_`-prefixed bindings `[[maybe_unused]]`.
+(def xar-cpp-emit-let-line (nm rstr ty-s is-mut is-u is-unused pad)
+  (let ((r2 (xar-indent-cont rstr pad))
+        (mu-pfx (if is-unused "[[maybe_unused]] " ""))
+        (c-pfx (if is-mut "" "const "))
+        (ucmt (if is-u " // !unique" "")))
+    (cond
+      ((equal nm "_") (cat pad "(void)(" r2 ");" ucmt "\n"))
+      ((not (null ty-s)) (cat pad mu-pfx c-pfx ty-s " " nm " = " r2 ";" ucmt "\n"))
+      ((and is-mut (equal rstr "nullptr"))
+       (cat pad mu-pfx "AlVal " nm " = nullptr;" ucmt "\n"))
+      (t (cat pad mu-pfx c-pfx "auto " nm " = " r2 ";" ucmt "\n")))))
+
+;; Check whether an expression is a call to a prescanned `-> (? T)` function or a `__xar_t15_call` returning `(? T)` so unannotated `let` bindings track `std::optional<>` for narrowing.
+(def xar-cpp-expr-is-opt-call-p (e env stbl)
+  (cond
+    ((or (null stbl) (not (and (pairp e) (symbolp (car e))))) nil)
+    ((and (equal (str (car e)) "__xar_t15_call") (pairp (cdr e)) (pairp (cadr e)))
+     (xar-ty-opt-p (nth 5 (cadr e))))
+    (t
+     (let ((ofns (get stbl "__cpp_fn_opt")))
+       (if (null ofns)
+         nil
+         (let* ((hn (str (car e)))
+                (cm (xar-env-curmod env))
+                (low (string-downcase hn)))
+           (or (and (not (null cm)) (has ofns (cat cm "/" low)))
+               (has ofns low))))))))
+
+;; Evaluate parallel `let`/`par-let` RHS expressions in the outer scope before allocating fresh C++20 names.
+(def xar-cpp-let-prep-loop (bnds _body outer-env env stbl acc)
+  (if (null bnds)
+    (values (reverse acc) env stbl)
+    (let* ((b (car bnds))
+           (lhs (if (pairp b) (car b) b))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil)))
+      (bind (sym has-ty ty) (xar-split-let-lhs lhs)
+        (let* ((ty-s (if has-ty (xar-cpp-render-type ty (xar-env-kw env) outer-env stbl) nil))
+               (rstr (if (not (null ty-s))
+                       (xar-cpp-render-typed-expr rhs ty-s outer-env stbl)
+                       (xar-cpp-render-expr rhs outer-env stbl)))
+               (is-mut (xar-cpp-sym-mut-in-p sym stbl))
+               (is-u (and has-ty (xar-ty-is-unique-p ty)))
+               (is-unused (xar-cpp-under-prefixed-p sym))
+               (is-bx (and (null ty-s) (xar-cpp-expr-is-boxed-p rhs outer-env stbl)))
+               (is-opt (and (null ty-s) (not is-bx) (xar-cpp-expr-is-opt-call-p rhs outer-env stbl)))
+               (is-lst (if has-ty
+                         (xar-cpp-alien-ty-is-list-p ty outer-env stbl)
+                         (xar-cpp-expr-is-list-p rhs outer-env stbl))))
+          (bind (nm env2) (xar-cpp-env-alloc-wild sym env)
+            (let* ((stbl1 (cond
+                            ((and (not (equal nm "_")) (stringp ty-s) (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) ty-s))
+                            ((and (not (equal nm "_")) is-bx (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) "AlBox<>"))
+                            ((and (not (equal nm "_")) is-opt (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) "std::optional<>"))
+                            (t stbl)))
+                   (stbl2 (if (and (not (equal nm "_")) is-lst (not (null stbl1)))
+                            (put stbl1 (cat "__cpp_is_list_" nm) t)
+                            stbl1)))
+              (xar-cpp-let-prep-loop (cdr bnds) _body outer-env env2 stbl2
+                (cons (vec nm rstr ty-s is-mut is-u is-unused) acc)))))))))
+
+;; Emit prepared `let`/`par-let` variable declarations at the requested C++20 indentation level.
+(def xar-cpp-emit-let-bnds (pbnds lvl acc)
+  (if (null pbnds)
+    (bytes-concat (reverse acc))
+    (let* ((b (car pbnds))
+           (line (xar-cpp-emit-let-line (at b 0) (at b 1) (at b 2) (at b 3) (at b 4) (at b 5) (xar-cpp-indent lvl))))
+      (xar-cpp-emit-let-bnds (cdr pbnds) lvl (cons line acc)))))
+
+;; Emit sequential `let*` bindings in C++20, extending the lexical scope and local type table after each binding.
+(def xar-cpp-letstar-emit-loop (bnds _body lvl env stbl acc)
+  (if (null bnds)
+    (values env stbl (bytes-concat (reverse acc)))
+    (let* ((b (car bnds))
+           (lhs (if (pairp b) (car b) b))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil)))
+      (bind (sym has-ty ty) (xar-split-let-lhs lhs)
+        (let* ((ty-s (if has-ty (xar-cpp-render-type ty (xar-env-kw env) env stbl) nil))
+               (rstr (if (not (null ty-s))
+                       (xar-cpp-render-typed-expr rhs ty-s env stbl)
+                       (xar-cpp-render-expr rhs env stbl)))
+               (is-mut (xar-cpp-sym-mut-in-p sym stbl))
+               (is-u (and has-ty (xar-ty-is-unique-p ty)))
+               (is-unused (xar-cpp-under-prefixed-p sym))
+               (is-bx (and (null ty-s) (xar-cpp-expr-is-boxed-p rhs env stbl)))
+               (is-opt (and (null ty-s) (not is-bx) (xar-cpp-expr-is-opt-call-p rhs env stbl)))
+               (is-lst (if has-ty
+                         (xar-cpp-alien-ty-is-list-p ty env stbl)
+                         (xar-cpp-expr-is-list-p rhs env stbl))))
+          (bind (nm env2) (xar-cpp-env-alloc-wild sym env)
+            (let* ((stbl1 (cond
+                            ((and (not (equal nm "_")) (stringp ty-s) (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) ty-s))
+                            ((and (not (equal nm "_")) is-bx (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) "AlBox<>"))
+                            ((and (not (equal nm "_")) is-opt (not (null stbl)))
+                             (put stbl (cat "__cpp_ltype_" nm) "std::optional<>"))
+                            (t stbl)))
+                   (stbl2 (if (and (not (equal nm "_")) is-lst (not (null stbl1)))
+                            (put stbl1 (cat "__cpp_is_list_" nm) t)
+                            stbl1))
+                   (line (xar-cpp-emit-let-line nm rstr ty-s is-mut is-u is-unused (xar-cpp-indent lvl))))
+              (xar-cpp-letstar-emit-loop (cdr bnds) _body lvl env2 stbl2 (cons line acc)))))))))
+
+;; Allocate unique C++20 target variable names for `mv-let`/`bind` structured bindings, tracking mutability and discarded `_` slots.
+(def xar-cpp-mvlet-bind-loop (vars env stbl acc-n acc-m acc-u acc-disc)
+  (if (null vars)
+    (values (reverse acc-n) (reverse acc-m) (reverse acc-u) (reverse acc-disc) env)
+    (bind (sym _ht _ty) (xar-split-let-lhs (car vars))
+      (let* ((is-wild (and (symbolp sym) (equal (str sym) "_")))
+             (alloc-sym (if is-wild 'xar_unused sym))
+             (is-mut (and (not is-wild) (xar-cpp-sym-mut-in-p sym stbl)))
+             (is-un (or is-wild (xar-cpp-under-prefixed-p sym))))
+        (bind (nm env2) (xar-cpp-env-alloc alloc-sym env)
+          (xar-cpp-mvlet-bind-loop (cdr vars) env2 stbl
+            (cons nm acc-n) (cons is-mut acc-m) (cons is-un acc-u)
+            (if is-wild (cons nm acc-disc) acc-disc)))))))
+
+;; Check whether any boolean in a list is truthy.
+(def xar-cpp-any-true-p (xs)
+  (cond
+    ((null xs) nil)
+    ((car xs) t)
+    (t (xar-cpp-any-true-p (cdr xs)))))
+
+;; Emit `(void)nm;` suppression lines for discarded `_` structured-binding slots so `-Werror=unused-variable` never triggers.
+(def xar-cpp-emit-void-lines (nms pad acc)
+  (if (null nms)
+    (bytes-concat (reverse acc))
+    (xar-cpp-emit-void-lines (cdr nms) pad (cons (cat pad "(void)" (car nms) ";\n") acc))))
+
+;; Emit individual `const auto v = e;` (or `auto v = e;`) bindings when `mv-let`/`bind` unpacks a direct `(values ...)` producer, evaluating any surplus values for side effects.
+(def xar-cpp-emit-mvlet-direct (nms muts unuses vars exprs pad acc)
+  (cond
+    ((null exprs) (bytes-concat (reverse acc)))
+    ((null nms)
+     (xar-cpp-emit-mvlet-direct nil nil nil nil (cdr exprs) pad
+       (cons (cat pad "(void)(" (xar-indent-cont (car exprs) pad) ");\n") acc)))
+    (t
+     (bind (sym _ht _ty) (xar-split-let-lhs (car vars))
+       (let* ((is-wild (and (symbolp sym) (equal (str sym) "_")))
+              (e2 (xar-indent-cont (car exprs) pad))
+              (line (if is-wild
+                      (cat pad "(void)(" e2 ");\n")
+                      (let ((mu (if (car unuses) "[[maybe_unused]] " ""))
+                            (cp (if (car muts) "" "const ")))
+                        (if (and (car muts) (equal (car exprs) "nullptr"))
+                          (cat pad mu "AlVal " (car nms) " = nullptr;\n")
+                          (cat pad mu cp "auto " (car nms) " = " e2 ";\n"))))))
+         (xar-cpp-emit-mvlet-direct (cdr nms) (cdr muts) (cdr unuses) (cdr vars) (cdr exprs) pad
+           (cons line acc)))))))
+
+;; Test whether `prod` is a scalar literal that can never evaluate to a multi-value `std::tuple`.
+(def xar-cpp-scalar-lit-p (prod)
+  (or (null prod) (eq prod t) (numberp prod) (f64p prod) (stringp prod)))
+
+;; Emit a C++20 `bind`/`mv-let` binding: 1-var `bind` unwraps `std::tuple` via `al_first_val` while passing scalars through, direct bindings for `(values ...)`, or structured binding with `setq` mutability.
+(def xar-cpp-emit-mvlet (vars prod lvl env stbl)
+  (let ((pad (xar-cpp-indent lvl)))
+    (cond
+      ((or (null vars) (not (xar-proper-list-p vars)))
+       (values env stbl (xar-cpp-emit-ret-str (xar-cpp-render-expr prod env stbl) "void" lvl nil)))
+      ((null (cdr vars))
+       (bind (sym has-ty ty) (xar-split-let-lhs (car vars))
+         (let* ((ty-s (if has-ty (xar-cpp-render-type ty (xar-env-kw env) env stbl) nil))
+                (is-mut (xar-cpp-sym-mut-in-p sym stbl))
+                (is-u (and has-ty (xar-ty-is-unique-p ty)))
+                (is-un (xar-cpp-under-prefixed-p sym)))
+           (bind (nm env2) (xar-cpp-env-alloc-wild sym env)
+             (let ((stbl2 (if (and (not (equal nm "_")) (stringp ty-s) (not (null stbl)))
+                            (put stbl (cat "__cpp_ltype_" nm) ty-s)
+                            stbl)))
+               (if (and (pairp prod) (symbolp (car prod)) (eq (car prod) 'values))
+                 (let* ((vargs (cdr prod))
+                        (e0
+                          (cond
+                            ((pairp vargs)
+                             (if (not (null ty-s))
+                               (xar-cpp-render-typed-expr (car vargs) ty-s env stbl)
+                               (xar-cpp-render-expr (car vargs) env stbl)))
+                            ((not (null ty-s))
+                             (xar-cpp-render-typed-expr nil ty-s env stbl))
+                            (t "nullptr")))
+                        (extras (if (and (pairp vargs) (pairp (cdr vargs)))
+                                  (xar-cpp-emit-mvlet-direct nil nil nil nil (xar-cpp-render-expr-list (cdr vargs) env stbl nil) pad nil)
+                                  "")))
+                   (values env2 stbl2 (cat (xar-cpp-emit-let-line nm e0 ty-s is-mut is-u is-un pad) extras)))
+                 (let* ((rstr0 (if (not (null ty-s))
+                                 (xar-cpp-render-typed-expr prod ty-s env stbl)
+                                 (xar-cpp-render-expr prod env stbl)))
+                        (no-wrap (or (xar-cpp-scalar-lit-p prod)
+                                     (equal rstr0 "{}") (equal rstr0 "std::nullopt")))
+                        (rstr (if no-wrap rstr0 (cat "al_first_val(" rstr0 ")"))))
+                   (values env2 stbl2 (xar-cpp-emit-let-line nm rstr ty-s is-mut is-u is-un pad)))))))))
+      (t
+       (bind (nms muts unuses discs env2) (xar-cpp-mvlet-bind-loop vars env stbl nil nil nil nil)
+         (if (and (pairp prod) (symbolp (car prod)) (eq (car prod) 'values)
+                  (fx>= (xar-proper-list-len (cdr prod)) (xar-proper-list-len nms)))
+           (values env2 stbl (xar-cpp-emit-mvlet-direct nms muts unuses vars (xar-cpp-render-expr-list (cdr prod) env stbl nil) pad nil))
+           (let* ((raw-rhs (if (xar-cpp-compound-form-p prod)
+                             (xar-cpp-render-iife-ret prod (xar-cpp-tuple-alval-loop (xar-proper-list-len nms) nil) t env stbl)
+                             (xar-cpp-render-expr prod env stbl)))
+                  (rhs (xar-indent-cont raw-rhs pad))
+                  (any-mut (xar-cpp-any-true-p muts))
+                  (c-pfx (if any-mut "" "const "))
+                  (voids (xar-cpp-emit-void-lines discs pad nil)))
+             (values env2 stbl (cat pad c-pfx "auto [" (string-join nms ", ") "] = " rhs ";\n" voids)))))))))
+
+;; Check whether an outer `(...)` pair spans the entire string `s` (matching depth stays > 0 until the final byte).
+(def xar-cpp-wrapped-parens-loop (s i last depth in-str esc)
+  (if (fx>= i last)
+    (fx= depth 1)
+    (let ((c (at s i)))
+      (cond
+        (in-str
+         (cond
+           (esc (xar-cpp-wrapped-parens-loop s (fx+ i 1) last depth t nil))
+           ((fx= c 92) (xar-cpp-wrapped-parens-loop s (fx+ i 1) last depth t t))
+           ((fx= c 34) (xar-cpp-wrapped-parens-loop s (fx+ i 1) last depth nil nil))
+           (t (xar-cpp-wrapped-parens-loop s (fx+ i 1) last depth t nil))))
+        ((fx= c 34) (xar-cpp-wrapped-parens-loop s (fx+ i 1) last depth t nil))
+        ((fx= c 40) (xar-cpp-wrapped-parens-loop s (fx+ i 1) last (fx+ depth 1) nil nil))
+        ((fx= c 41)
+         (let ((nd (fx- depth 1)))
+           (if (fx<= nd 0)
+             nil
+             (xar-cpp-wrapped-parens-loop s (fx+ i 1) last nd nil nil))))
+        (t (xar-cpp-wrapped-parens-loop s (fx+ i 1) last depth nil nil))))))
+
+;; Strip redundant outermost `(...)` around an `if`/`while` condition so Clang `-Werror=parentheses-equality` never triggers.
+(def xar-cpp-strip-outer-parens (s)
+  (let ((n (len s)))
+    (if (and (fx>= n 2) (fx= (at s 0) 40) (fx= (at s (fx- n 1)) 41)
+             (xar-cpp-wrapped-parens-loop s 1 (fx- n 1) 1 nil nil))
+      (xar-cpp-strip-outer-parens (sub s 1 (fx- n 1)))
+      s)))
+
+;; Render nested `(if ...)` trees as flat C++20 `if (...) { ... } else if (...) { ... } else { ... }` chains.
+(def xar-cpp-render-if-chain (tst thn els mode lvl env stbl is-first multi-ret acc)
+  (let* ((pad (xar-cpp-indent lvl))
+         (cstr (xar-indent-cont (xar-cpp-strip-outer-parens (xar-cpp-render-cond tst env stbl)) pad))
+         (hdr (cat pad (if is-first "if (" "} else if (") cstr ") {\n"))
+         (thn-s (xar-cpp-render-stmts (list thn) mode (fx+ lvl 1) env stbl multi-ret nil))
+         (acc1 (cons thn-s (cons hdr acc))))
+    (cond
+      ((and (pairp els) (symbolp (car els)) (eq (car els) 'if) (fx>= (xar-proper-list-len (cdr els)) 2))
+       (let* ((ea (cdr els))
+              (et (car ea))
+              (eth (cadr ea))
+              (eel (if (pairp (cddr ea)) (car (cddr ea)) nil)))
+         (xar-cpp-render-if-chain et eth eel mode lvl env stbl nil multi-ret acc1)))
+      ((and (null els) (equal mode "void"))
+       (bytes-concat (reverse (cons (cat pad "}\n") acc1))))
+      ((and (null els) (equal mode "ret-typed"))
+       (let ((ehdr (cat pad "} else {\n")))
+         (bytes-concat (reverse (cons (cat pad "}\n")
+                                  (cons (xar-cpp-emit-nil-fallback mode (fx+ lvl 1) env stbl multi-ret)
+                                    (cons ehdr acc1)))))))
+      (t
+       (let* ((ehdr (cat pad "} else {\n"))
+              (els-s (xar-cpp-render-stmts (list els) mode (fx+ lvl 1) env stbl multi-ret nil)))
+         (bytes-concat (reverse (cons (cat pad "}\n") (cons els-s (cons ehdr acc1))))))))))
+
+;; Render `(cond ...)` clauses as C++20 `if / else if / else` statements, preserving single-eval test-only clauses.
+(def xar-cpp-render-cond-chain (clauses mode lvl env stbl is-first multi-ret acc)
+  (if (null clauses)
+    (cond
+      ((not (equal mode "void"))
+       (let* ((pad (xar-cpp-indent lvl))
+              (tail (if is-first
+                      (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret)
+                      (cat pad "} else {\n" (xar-cpp-emit-nil-fallback mode (fx+ lvl 1) env stbl multi-ret) pad "}\n"))))
+         (bytes-concat (reverse (cons tail acc)))))
+      (is-first (bytes-concat (reverse acc)))
+      (t (bytes-concat (reverse (cons (cat (xar-cpp-indent lvl) "}\n") acc)))))
+    (let ((cl (car clauses))
+          (rem (cdr clauses)))
+      (if (not (pairp cl))
+        (xar-cpp-render-cond-chain rem mode lvl env stbl is-first multi-ret acc)
+        (let* ((tst (car cl))
+               (no-body (null (cdr cl)))
+               (body (if no-body (list tst) (cdr cl)))
+               (is-else (or (and (eq tst t) (null (get (xar-env-rmap env) "t")))
+                            (and (pairp tst) (eq (car tst) 'quote) (eq (cadr tst) t))))
+               (pad (xar-cpp-indent lvl)))
+          (cond
+            (is-else
+             (if is-first
+               (bytes-concat (reverse (cons (xar-cpp-render-stmts body mode lvl env stbl multi-ret nil) acc)))
+               (let* ((hdr (cat pad "} else {\n"))
+                      (bstr (xar-cpp-render-stmts body mode (fx+ lvl 1) env stbl multi-ret nil)))
+                 (bytes-concat (reverse (cons (cat pad "}\n") (cons bstr (cons hdr acc))))))))
+            (no-body
+             (bind (cv env2) (xar-cpp-env-alloc 'xar_cond env)
+               (let* ((tstr (xar-indent-cont (xar-cpp-render-expr tst env stbl) pad))
+                      (tchk (if (xar-cpp-expr-is-list-p tst env stbl)
+                              (cat "!al_list_empty(" cv ")")
+                              (cat "al_truthy(" cv ")")))
+                      (hdr (cat pad (if is-first "if (" "} else if (") "const auto " cv " = " tstr "; " tchk ") {\n"))
+                      (bstr (xar-cpp-emit-ret-str cv mode (fx+ lvl 1) multi-ret)))
+                 (xar-cpp-render-cond-chain rem mode lvl env2 stbl nil multi-ret (cons bstr (cons hdr acc))))))
+            (t
+             (let* ((cstr (xar-indent-cont (xar-cpp-strip-outer-parens (xar-cpp-render-cond tst env stbl)) pad))
+                    (hdr (cat pad (if is-first "if (" "} else if (") cstr ") {\n"))
+                    (bstr (xar-cpp-render-stmts body mode (fx+ lvl 1) env stbl multi-ret nil)))
+               (xar-cpp-render-cond-chain rem mode lvl env stbl nil multi-ret
+                 (cons bstr (cons hdr acc)))))))))))
+
+;; Check whether every non-default key in a `(case ...)` clause list is a unique 64-bit integer safe for C++ `switch`.
+(def xar-cpp-case-keys-int-p (ks seen)
+  (cond
+    ((null ks) (values t seen))
+    ((not (pairp ks)) (values nil seen))
+    ((and (numberp (car ks))
+          (<= (car ks) 9223372036854775807)
+          (>= (car ks) -9223372036854775808)
+          (not (has seen (str (car ks)))))
+     (xar-cpp-case-keys-int-p (cdr ks) (put seen (str (car ks)) t)))
+    (t (values nil seen))))
+
+;; Check whether all clauses in a `(case ...)` expression can be lowered to a native C++ `switch`.
+(def xar-cpp-case-all-int-p (clauses seen has-key)
+  (if (null clauses)
+    has-key
+    (let ((cl (car clauses)))
+      (if (not (pairp cl))
+        (xar-cpp-case-all-int-p (cdr clauses) seen has-key)
+        (let ((kpat (car cl)))
+          (if (xar-case-default-p kpat)
+            has-key
+            (let ((keys (xar-case-keys kpat)))
+              (bind (ok seen2) (xar-cpp-case-keys-int-p keys seen)
+                (if ok
+                  (xar-cpp-case-all-int-p (cdr clauses) seen2 (or has-key (not (null keys))))
+                  nil)))))))))
+
+;; Emit `case K:` labels for a list of integer keys inside a C++20 `switch` statement.
+(def xar-cpp-switch-case-labels (ks pad acc)
+  (if (not (pairp ks))
+    (bytes-concat (reverse acc))
+    (xar-cpp-switch-case-labels (cdr ks) pad
+      (cons (cat pad "case " (xar-cpp-int-lit (car ks)) ":\n") acc))))
+
+;; Split `(case ...)` clauses into non-default integer clauses and an optional default clause body.
+(def xar-cpp-split-case-default (clauses acc)
+  (if (null clauses)
+    (values (reverse acc) nil nil)
+    (let ((cl (car clauses)))
+      (cond
+        ((not (pairp cl)) (xar-cpp-split-case-default (cdr clauses) acc))
+        ((xar-case-default-p (car cl))
+         (values (reverse acc) t (if (null (cdr cl)) (list nil) (cdr cl))))
+        (t (xar-cpp-split-case-default (cdr clauses) (cons cl acc)))))))
+
+;; Emit C++20 `switch` `case`/`default` arms with `{ ... break; }` scoping and optional `hit-var` tracking.
+(def xar-cpp-render-switch-clauses-opt (clauses mode lvl env stbl has-def multi-ret hit-var emit-break-def acc)
+  (if (null clauses)
+    (let ((acc2 (cond
+                  (emit-break-def
+                   (cons (cat (xar-cpp-indent lvl) "default: break;\n") acc))
+                  ((and (not has-def) (not (equal mode "void")))
+                   (cons (cat (xar-cpp-indent lvl) "default: {\n"
+                           (xar-cpp-emit-nil-fallback mode (fx+ lvl 1) env stbl multi-ret)
+                           (xar-cpp-indent lvl) "}\n")
+                         acc))
+                  (t acc))))
+      (bytes-concat (reverse acc2)))
+    (let ((cl (car clauses))
+          (rem (cdr clauses)))
+      (if (not (pairp cl))
+        (xar-cpp-render-switch-clauses-opt rem mode lvl env stbl has-def multi-ret hit-var emit-break-def acc)
+        (let* ((kpat (car cl))
+               (body (if (null (cdr cl)) (list nil) (cdr cl)))
+               (is-else (xar-case-default-p kpat))
+               (pad (xar-cpp-indent lvl))
+               (pad1 (xar-cpp-indent (fx+ lvl 1)))
+               (keys (if is-else nil (xar-case-keys kpat))))
+          (cond
+            ((and (not is-else) (null keys))
+             (xar-cpp-render-switch-clauses-opt rem mode lvl env stbl has-def multi-ret hit-var emit-break-def acc))
+            ((and is-else has-def)
+             (xar-cpp-render-switch-clauses-opt nil mode lvl env stbl has-def multi-ret hit-var emit-break-def acc))
+            (t
+             (let* ((lbl (if is-else
+                           (cat pad "default: {\n")
+                           (cat (xar-cpp-switch-case-labels keys pad nil) pad "{\n")))
+                    (mark (if (null hit-var) "" (cat pad1 hit-var " = true;\n")))
+                    (bstr (xar-cpp-render-stmts body mode (fx+ lvl 1) env stbl multi-ret nil))
+                    (brk (if (equal mode "void") (cat pad1 "break;\n") ""))
+                    (arm (cat lbl mark bstr brk pad "}\n")))
+               (xar-cpp-render-switch-clauses-opt (if is-else nil rem) mode lvl env stbl (or has-def is-else) multi-ret hit-var emit-break-def
+                 (cons arm acc))))))))))
+
+;; Build an `||`-joined C++20 equality test comparing `kv` against each non-integer `case` key.
+(def xar-cpp-case-if-cond (kv keys acc)
+  (if (not (pairp keys))
+    (string-join (reverse acc) " || ")
+    (xar-cpp-case-if-cond kv (cdr keys)
+      (cons (cat "al_equal(" kv ", " (xar-cpp-render-quote (car keys)) ")") acc))))
+
+;; Emit C++20 `if / else if / else` arms for `(case ...)` forms with symbol, string, or mixed keys.
+(def xar-cpp-render-case-if-clauses (kv clauses mode lvl env stbl is-first multi-ret acc)
+  (if (null clauses)
+    (cond
+      ((not (equal mode "void"))
+       (let* ((pad (xar-cpp-indent lvl))
+              (tail (if is-first
+                      (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret)
+                      (cat pad "} else {\n" (xar-cpp-emit-nil-fallback mode (fx+ lvl 1) env stbl multi-ret) pad "}\n"))))
+         (bytes-concat (reverse (cons tail acc)))))
+      (is-first (bytes-concat (reverse acc)))
+      (t (bytes-concat (reverse (cons (cat (xar-cpp-indent lvl) "}\n") acc)))))
+    (let ((cl (car clauses))
+          (rem (cdr clauses)))
+      (if (not (pairp cl))
+        (xar-cpp-render-case-if-clauses kv rem mode lvl env stbl is-first multi-ret acc)
+        (let* ((kpat (car cl))
+               (body (if (null (cdr cl)) (list nil) (cdr cl)))
+               (is-else (xar-case-default-p kpat))
+               (pad (xar-cpp-indent lvl))
+               (keys (if is-else nil (xar-case-keys kpat))))
+          (cond
+            ((and (not is-else) (null keys))
+             (xar-cpp-render-case-if-clauses kv rem mode lvl env stbl is-first multi-ret acc))
+            (is-else
+             (if is-first
+               (bytes-concat (reverse (cons (xar-cpp-render-stmts body mode lvl env stbl multi-ret nil) acc)))
+               (let* ((hdr (cat pad "} else {\n"))
+                      (bstr (xar-cpp-render-stmts body mode (fx+ lvl 1) env stbl multi-ret nil)))
+                 (bytes-concat (reverse (cons (cat pad "}\n") (cons bstr (cons hdr acc))))))))
+            (t
+             (let* ((cstr (xar-cpp-case-if-cond kv keys nil))
+                    (hdr (cat pad (if is-first "if (" "} else if (") cstr ") {\n"))
+                    (bstr (xar-cpp-render-stmts body mode (fx+ lvl 1) env stbl multi-ret nil)))
+               (xar-cpp-render-case-if-clauses kv rem mode lvl env stbl nil multi-ret
+                 (cons bstr (cons hdr acc)))))))))))
+
+;; Check whether a `case` key expression is statically known to have a C++20 integral type (no `al_is_int` runtime guard needed).
+(def xar-cpp-static-int-key-p (key kstr env stbl)
+  (cond
+    ((numberp key) t)
+    ((and (symbolp key) (not (null stbl)))
+     (let ((lt (xar-cpp-resolve-alias (get stbl (cat "__cpp_ltype_" kstr)) env stbl)))
+       (or (equal lt "int64_t") (equal lt "int32_t") (equal lt "uint32_t")
+           (equal lt "uint64_t") (equal lt "uint8_t"))))
+    (t nil)))
+
+;; Render `(case ...)` as a native C++20 `switch` for integer keys (guarded by `al_is_int` on dynamic `AlVal` keys) or `if`/`else if`.
+(def xar-cpp-render-case-stmt (key clauses mode lvl env stbl multi-ret)
+  (let* ((pad (xar-cpp-indent lvl))
+         (pad1 (xar-cpp-indent (fx+ lvl 1)))
+         (kstr (xar-indent-cont (xar-cpp-render-expr key env stbl) pad)))
+    (bind (kv env2) (xar-cpp-env-alloc 'xar_case_k env)
+      (if (xar-cpp-case-all-int-p clauses (map) nil)
+        (if (xar-cpp-static-int-key-p key kstr env stbl)
+          (cat pad "const auto " kv " = " kstr ";\n"
+            pad "switch (al_int(" kv ")) {\n"
+            (xar-cpp-render-switch-clauses-opt clauses mode (fx+ lvl 1) env2 stbl nil multi-ret nil nil nil)
+            pad "}\n")
+          (bind (int-cls has-def def-body) (xar-cpp-split-case-default clauses nil)
+            (if (equal mode "void")
+              (if has-def
+                (bind (hv env3) (xar-cpp-env-alloc 'xar_case_hit env2)
+                  (cat pad "const auto " kv " = " kstr ";\n"
+                    pad "bool " hv " = false;\n"
+                    pad "if (al_is_int(" kv ")) {\n"
+                    pad1 "switch (al_int(" kv ")) {\n"
+                    (xar-cpp-render-switch-clauses-opt int-cls mode (fx+ lvl 2) env3 stbl t multi-ret hv t nil)
+                    pad1 "}\n"
+                    pad "}\n"
+                    pad "if (!" hv ") {\n"
+                    (xar-cpp-render-stmts def-body mode (fx+ lvl 1) env3 stbl multi-ret nil)
+                    pad "}\n"))
+                (cat pad "const auto " kv " = " kstr ";\n"
+                  pad "if (al_is_int(" kv ")) {\n"
+                  pad1 "switch (al_int(" kv ")) {\n"
+                  (xar-cpp-render-switch-clauses-opt int-cls mode (fx+ lvl 2) env2 stbl t multi-ret nil t nil)
+                  pad1 "}\n"
+                  pad "}\n"))
+              (cat pad "const auto " kv " = " kstr ";\n"
+                pad "if (al_is_int(" kv ")) {\n"
+                pad1 "switch (al_int(" kv ")) {\n"
+                (xar-cpp-render-switch-clauses-opt int-cls mode (fx+ lvl 2) env2 stbl t multi-ret nil t nil)
+                pad1 "}\n"
+                pad "}\n"
+                (if has-def
+                  (xar-cpp-render-stmts def-body mode lvl env2 stbl multi-ret nil)
+                  (xar-cpp-emit-nil-fallback mode lvl env2 stbl multi-ret))))))
+        (cat pad "const auto " kv " = " kstr ";\n"
+          (xar-cpp-render-case-if-clauses kv clauses mode lvl env2 stbl t multi-ret nil))))))
+
+;; Render `(match ...)` in C++20 by binding the scrutinee once by value (`const auto`) and emitting `std::get_if`/`al_get_if` chains.
+(def xar-cpp-render-match-stmt (scrut clauses mode lvl env stbl multi-ret)
+  (let* ((pad (xar-cpp-indent lvl))
+         (sstr (xar-indent-cont (xar-cpp-render-expr scrut env stbl) pad))
+         (is-adt (xar-match-adt-in-p clauses env stbl)))
+    (bind (mv env2) (xar-cpp-env-alloc 'xar_m env)
+      (let* ((slt (if (and (symbolp scrut) (not (null stbl)))
+                    (get stbl (cat "__cpp_ltype_" sstr))
+                    nil))
+             (stbl1 (if (stringp slt) (put stbl (cat "__cpp_ltype_" mv) slt) stbl))
+             (stbl2 (if (and (not (null stbl1)) (xar-cpp-expr-is-list-p scrut env stbl))
+                      (put stbl1 (cat "__cpp_is_list_" mv) t)
+                      stbl1))
+             (mstr (xar-cpp-render-match-clauses mv clauses mode lvl env2 stbl2 is-adt multi-ret))
+             (bind-s (if (not (xar-str-contains-p mstr mv))
+                       (cat pad "(void)(" sstr ");\n")
+                       (cat pad "const auto " mv " = " sstr ";\n"))))
+        (cat bind-s mstr)))))
+
+;; Render `(recv-match ...)` in C++20 using `al_recv()` or `al_recv_timeout(...)`.
+(def xar-cpp-render-recv-match-stmt (clauses mode lvl env stbl multi-ret)
+  (bind (pcls has-after to-e abody) (xar-split-recv-clauses clauses nil)
+    (let ((pad (xar-cpp-indent lvl))
+          (is-adt (xar-match-adt-in-p pcls env stbl)))
+      (if (not has-after)
+        (bind (mv env2) (xar-cpp-env-alloc 'xar_msg env)
+          (cat pad "const auto " mv " = al_recv(); // recv-match\n"
+            (if (null pcls)
+              (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret)
+              (xar-cpp-render-match-clauses mv pcls mode lvl env2 stbl is-adt multi-ret))))
+        (bind (msgv env1) (xar-cpp-env-alloc 'xar_msg env)
+          (bind (mv env2) (xar-cpp-env-alloc 'xar_m env1)
+            (let* ((tstr (xar-cpp-render-expr to-e env stbl))
+                   (pad1 (xar-cpp-indent (fx+ lvl 1)))
+                   (astr (xar-cpp-render-stmts abody mode (fx+ lvl 1) env1 stbl multi-ret nil))
+                   (mstr (if (null pcls)
+                           (xar-cpp-emit-nil-fallback mode (fx+ lvl 1) env stbl multi-ret)
+                           (xar-cpp-render-match-clauses mv pcls mode (fx+ lvl 1) env2 stbl is-adt multi-ret))))
+              (cat pad "const auto " msgv " = al_recv_timeout(" tstr "); // recv-match\n"
+                pad "if (al_is_null(" msgv ")) {\n"
+                astr
+                pad "} else {\n"
+                (if (null pcls) "" (cat pad1 "const auto " mv " = al_at_c<1>(" msgv ");\n"))
+                mstr
+                pad "}\n"))))))))
+
+;; Render a sequence of Alien body forms into C++20 statements in `ret`, `ret-typed`, or `void` mode.
+(def xar-cpp-render-stmts (stmts mode lvl env stbl multi-ret acc)
+  (if (null stmts)
+    (bytes-concat (reverse (cons (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret) acc)))
+    (let ((cur (car stmts))
+          (rem (cdr stmts)))
+      (cond
+        ((pairp rem)
+         (let ((s1 (if (xar-stmt-needs-block-p cur t)
+                     (let ((pad (xar-cpp-indent lvl)))
+                       (cat pad "{\n"
+                         (xar-cpp-render-stmts (list cur) "void" (fx+ lvl 1) env stbl nil nil)
+                         pad "}\n"))
+                     (xar-cpp-render-stmts (list cur) "void" lvl env stbl nil nil))))
+           (xar-cpp-render-stmts rem mode lvl env stbl multi-ret (cons s1 acc))))
+        ((and (pairp cur) (symbolp (car cur)))
+         (let ((hn (str (car cur)))
+               (args (cdr cur)))
+           (cond
+             ((equal hn "progn")
+              (if (null args)
+                (bytes-concat (reverse (cons (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret) acc)))
+                (xar-cpp-render-stmts args mode lvl env stbl multi-ret acc)))
+             ((equal hn "with-arena")
+              (let* ((pad (xar-cpp-indent lvl))
+                     (cbody (if (null args) (list nil) args)))
+                (bytes-concat (reverse (cons (cat pad "// with-arena\n"
+                                               (xar-cpp-render-stmts cbody mode lvl env stbl multi-ret nil))
+                                             acc)))))
+             ((and (xar-str-eq2 hn "let" "par-let") (pairp args))
+              (let ((bnds (car args))
+                    (body (if (null (cdr args)) (list nil) (cdr args)))
+                    (is-par (equal hn "par-let"))
+                    (pad (xar-cpp-indent lvl)))
+                (if (not (xar-proper-list-p bnds))
+                  (xar-cpp-render-stmts body mode lvl env stbl multi-ret acc)
+                  (bind (pbnds env2 stbl2) (xar-cpp-let-prep-loop bnds body env env stbl nil)
+                    (let* ((cmt (if is-par (cat pad "// par-let\n") ""))
+                           (bstr (cat cmt (xar-cpp-emit-let-bnds pbnds lvl nil))))
+                      (xar-cpp-render-stmts body mode lvl env2 stbl2 multi-ret (cons bstr acc)))))))
+             ((and (equal hn "let*") (pairp args))
+              (let ((bnds (car args))
+                    (body (if (null (cdr args)) (list nil) (cdr args))))
+                (if (not (xar-proper-list-p bnds))
+                  (xar-cpp-render-stmts body mode lvl env stbl multi-ret acc)
+                  (bind (env2 stbl2 bstr) (xar-cpp-letstar-emit-loop bnds body lvl env stbl nil)
+                    (xar-cpp-render-stmts body mode lvl env2 stbl2 multi-ret (cons bstr acc))))))
+             ((and (xar-str-eq2 hn "mv-let" "bind") (pairp args) (pairp (cdr args)))
+              (let ((vars (car args))
+                    (prod (cadr args))
+                    (body (if (null (cddr args)) (list nil) (cddr args))))
+                (bind (env2 stbl2 bstr) (xar-cpp-emit-mvlet vars prod lvl env stbl)
+                  (xar-cpp-render-stmts body mode lvl env2 stbl2 multi-ret (cons bstr acc)))))
+             ((equal hn "if")
+              (let ((n (xar-proper-list-len args)))
+                (if (fx< n 2)
+                  (bytes-concat (reverse (cons (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret) acc)))
+                  (let* ((tst (car args))
+                         (thn (cadr args))
+                         (els (if (fx>= n 3) (car (cddr args)) nil))
+                         (s (xar-cpp-render-if-chain tst thn els mode lvl env stbl t multi-ret nil)))
+                    (bytes-concat (reverse (cons s acc)))))))
+             ((equal hn "cond")
+              (bytes-concat (reverse (cons (xar-cpp-render-cond-chain args mode lvl env stbl t multi-ret nil) acc))))
+             ((equal hn "->>")
+              (xar-cpp-render-stmts (list (xar-desugar-thread args env)) mode lvl env stbl multi-ret acc))
+             ((and (equal hn "case") (pairp args))
+              (bytes-concat (reverse (cons (xar-cpp-render-case-stmt (car args) (cdr args) mode lvl env stbl multi-ret) acc))))
+             ((and (equal hn "match") (pairp args))
+              (bytes-concat (reverse (cons (xar-cpp-render-match-stmt (car args) (cdr args) mode lvl env stbl multi-ret) acc))))
+             ((and (equal hn "recv-match") (pairp args))
+              (bytes-concat (reverse (cons (xar-cpp-render-recv-match-stmt args mode lvl env stbl multi-ret) acc))))
+             ((equal hn "error")
+              (let* ((pad (xar-cpp-indent lvl))
+                     (vals (xar-cpp-render-expr-list args env stbl nil))
+                     (arg-s (list-head-or vals "\"error\"")))
+                (bytes-concat (reverse (cons (cat pad "throw std::runtime_error(al_str(" arg-s "));\n") acc)))))
+             ((and (equal hn "setq") (fx= (xar-proper-list-len args) 2) (symbolp (car args)))
+              (let* ((pad (xar-cpp-indent lvl))
+                     (vnm (xar-cpp-env-lookup (str (car args)) env stbl))
+                     (val (xar-indent-cont (xar-cpp-render-expr (cadr args) env stbl) pad))
+                     (asgn (cat pad vnm " = " val ";\n"))
+                     (tail (if (equal mode "void") "" (cat pad "return " vnm ";\n"))))
+                (bytes-concat (reverse (cons (cat asgn tail) acc)))))
+             ((and (equal hn "while") (pairp args))
+              (let* ((pad (xar-cpp-indent lvl))
+                     (cstr (xar-indent-cont (xar-cpp-strip-outer-parens (xar-cpp-render-cond (car args) env stbl)) pad))
+                     (bstr (xar-cpp-render-stmts (cdr args) "void" (fx+ lvl 1) env stbl nil nil))
+                     (loop-s (cat pad "while (" cstr ") {\n" bstr pad "}\n"))
+                     (tail (if (equal mode "void") "" (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret))))
+                (bytes-concat (reverse (cons (cat loop-s tail) acc)))))
+             ((equal hn "catch-return")
+              (let* ((pad (xar-cpp-indent lvl))
+                     (cap (xar-cpp-cap-ref stbl))
+                     (cbody (if (null args) (list nil) args))
+                     (stbl-any (put (xar-cpp-stbl-in-fn stbl) "__cpp_cur_ret_ty" nil))
+                     (bstr (xar-cpp-render-stmts cbody "ret" (fx+ lvl 1) env stbl-any nil nil))
+                     (call (cat "al_catch_return(" cap "() -> AlVal {\n" bstr pad "})")))
+                (bytes-concat (reverse (cons (xar-cpp-emit-ret-str call mode lvl multi-ret) acc)))))
+             ((equal hn "return-val")
+              (let* ((pad (xar-cpp-indent lvl))
+                     (vstr (if (null args) "nullptr" (xar-indent-cont (xar-cpp-render-expr (car args) env stbl) pad))))
+                (bytes-concat (reverse (cons (cat pad "al_return_val(" vstr ");\n") acc)))))
+             ((equal hn "values")
+              (let* ((rty-cur (if (or (not multi-ret) (null stbl)) nil (xar-cpp-resolve-alias (get stbl "__cpp_cur_ret_ty") env stbl)))
+                     (tup-ets (xar-cpp-tuple-elem-tys rty-cur))
+                     (vals (if (and multi-ret (not (null tup-ets)))
+                             (xar-cpp-render-tuple-args args tup-ets env stbl nil)
+                             (xar-cpp-render-expr-list args env stbl nil)))
+                     (n (xar-proper-list-len vals))
+                     (pad (xar-cpp-indent lvl)))
+                (cond
+                  ((equal mode "void")
+                   (bytes-concat (reverse (cons (cat pad "(void)al_values(" (xar-indent-cont (string-join vals ", ") pad) ");\n") acc))))
+                  ((fx= n 0)
+                   (bytes-concat (reverse (cons (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret) acc))))
+                  ((fx= n 1)
+                   (bytes-concat (reverse (cons (cat pad "return " (xar-indent-cont (car vals) pad) ";\n") acc))))
+                  (multi-ret
+                   (bytes-concat (reverse (cons (cat pad "return std::make_tuple(" (xar-indent-cont (string-join vals ", ") pad) ");\n") acc))))
+                  (t
+                   (bytes-concat (reverse (cons (cat pad "return al_values(" (xar-indent-cont (string-join vals ", ") pad) ");\n") acc)))))))
+             (t
+              (let ((estr (if (equal mode "void")
+                            (xar-cpp-render-expr cur env stbl)
+                            (xar-cpp-render-ret-expr cur env stbl))))
+                (bytes-concat (reverse (cons (xar-cpp-emit-ret-str estr mode lvl multi-ret) acc))))))))
+        (t
+         (let ((estr (if (equal mode "void")
+                       (xar-cpp-render-expr cur env stbl)
+                       (xar-cpp-render-ret-expr cur env stbl))))
+           (bytes-concat (reverse (cons (xar-cpp-emit-ret-str estr mode lvl multi-ret) acc)))))))))
+
+;; ---- C++20 Top-Level Forms (def/defun/defmacro, struct/defstruct, data/deftype, type, module, import) ----
+
+;; Extract raw parameter name strings matching `xar-cpp-bind-params-loop` order (its `&rest` tail binds one name, macro or not) for unused-parameter detection.
+(def xar-cpp-raw-param-names-loop (ps is-macro acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((and (pairp ps) (symbolp (car ps))
+          (equal (string-downcase (str (car ps))) "&rest"))
+     (if (pairp (cdr ps))
+       (bind (sym _ht _ty _hp _pr) (xar-split-typed-param (cadr ps))
+         (reverse (cons (if (symbolp sym) (str sym) "_") acc)))
+       (reverse acc)))
+    ((pairp ps)
+     (bind (sym _ht _ty _hp _pr) (xar-split-typed-param (car ps))
+       (xar-cpp-raw-param-names-loop (cdr ps) is-macro
+         (cons (if (symbolp sym) (str sym) "_") acc))))
+    ((symbolp ps) (reverse (cons (str ps) acc)))
+    (t (reverse acc))))
+
+;; Check whether any type expression in a list mentions a template parameter in `tpset`.
+(def xar-ty-list-mentions-tpset-p (xs tpset) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xar-ty-mentions-tpset-p (car xs) tpset) t)
+    (t (xar-ty-list-mentions-tpset-p (cdr xs) tpset))))
+
+;; Check whether a raw type expression mentions any template type parameter in `tpset`, used by
+;; C++20 to wrap generic `std::function<...>` parameters in `std::type_identity_t<...>` so lambdas
+;; do not block template argument deduction.
+(def xar-ty-mentions-tpset-p (ty tpset) -> bool
+  (cond
+    ((null tpset) nil)
+    ((symbolp ty)
+     (bind (_isb nm) (xar-strip-bang (string-downcase (str ty)))
+       (has tpset nm)))
+    ((and (pairp ty) (symbolp (car ty)))
+     (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+       (if (xar-str-eq2 hn "fn" "function")
+         (let ((args (cdr ty)))
+           (or (and (pairp args) (xar-ty-list-mentions-tpset-p (car args) tpset))
+               (and (pairp args) (pairp (cdr args))
+                    (xar-ty-mentions-tpset-p (cadr args) tpset))))
+         (xar-ty-list-mentions-tpset-p (cdr ty) tpset))))
+    ((pairp ty) (xar-ty-list-mentions-tpset-p ty tpset))
+    (t nil)))
+
+;; Render a C++20 parameter type, wrapping `std::function<...>` in `std::type_identity_t<...>` when
+;; it references an enclosing template parameter so callers can pass lambdas directly.
+(def xar-cpp-render-param-type (ty kw env stbl) -> str
+  (if (xar-t21-bor-type-p ty)
+    (xar-t21-bor-view-cpp ty kw env stbl)
+    (let* ((base (xar-cpp-render-type ty kw env stbl))
+           (tpset (xar-eff-tpset nil stbl)))
+      (if (and (xar-ty-is-fn-p ty) (not (null tpset)) (xar-ty-mentions-tpset-p ty tpset))
+        (cat "std::type_identity_t<" base ">")
+        base))))
+
+;; Record rendered C++20 parameter types in `stbl` so `match` knows static `std::variant` and struct scrutinees.
+(def xar-cpp-record-param-types (pnames ptypes stbl)
+  (if (or (null pnames) (null ptypes))
+    stbl
+    (let ((nm (car pnames))
+          (ty (car ptypes)))
+      (xar-cpp-record-param-types (cdr pnames) (cdr ptypes)
+        (if (and (stringp ty) (not (equal nm "_")))
+          (if (or (equal ty "AlVal") (equal ty "auto"))
+            (put stbl (cat "__cpp_vty_" nm) ty)
+            (put (put stbl (cat "__cpp_ltype_" nm) ty) (cat "__cpp_vty_" nm) ty))
+          stbl)))))
+
+;; Record which bound parameters have static Alien `list` types (including `&rest` tails) so `(null xs)` distinguishes empty lists from empty vectors.
+(def xar-cpp-record-param-lists (pnames raw-params is-macro env stbl)
+  (cond
+    ((or (null pnames) (null raw-params)) stbl)
+    ((and (pairp raw-params) (symbolp (car raw-params))
+          (equal (string-downcase (str (car raw-params))) "&rest"))
+     (let ((nm (car pnames)))
+       (if (equal nm "_") stbl (put stbl (cat "__cpp_is_list_" nm) t))))
+    ((pairp raw-params)
+     (bind (_sym has-ty ty _hp _pr) (xar-split-typed-param (car raw-params))
+       (let* ((nm (car pnames))
+              (st2 (if (and (not (equal nm "_")) has-ty (xar-cpp-alien-ty-is-list-p ty env stbl))
+                     (put stbl (cat "__cpp_is_list_" nm) t)
+                     stbl)))
+         (xar-cpp-record-param-lists (cdr pnames) (cdr raw-params) is-macro env st2))))
+    ((and (symbolp raw-params) is-macro)
+     (let ((nm (car pnames)))
+       (if (equal nm "_") stbl (put stbl (cat "__cpp_is_list_" nm) t))))
+    (t stbl)))
+
+;; Format bound parameter names and C++20 types for forward prototypes, collecting a variadic `&rest`
+;; tail into one `const std::vector<T>& nm` parameter (`T` is `AlVal` when the tail is untyped) and
+;; emitting unnamed types for `_`.
+(def xar-cpp-fmt-params (pnames ptypes has-rest acc)
+  (if (null pnames)
+    (string-join (reverse acc) ", ")
+    (let* ((nm (car pnames))
+           (ty (car ptypes))
+           (is-last (null (cdr pnames)))
+           (rest-ty (if (or (null ty) (equal ty "auto")) "AlVal" ty))
+           (entry
+             (cond
+               ((and has-rest is-last)
+                (cat "const std::vector<" rest-ty ">&" (if (equal nm "_") "" (cat " " nm))))
+               ((equal nm "_") ty)
+               (t (cat ty " " nm)))))
+      (xar-cpp-fmt-params (cdr pnames) (cdr ptypes) has-rest (cons entry acc)))))
+
+;; Format parameter declarations for function/lambda definitions, marking unused parameters `[[maybe_unused]]` for `-Werror=unused-parameter` and keeping the typed `&rest` element type the prototype declares.
+(def xar-cpp-fmt-params-def-loop (pnames ptypes raws has-rest used-syms acc)
+  (if (null pnames)
+    (string-join (reverse acc) ", ")
+    (let* ((nm (car pnames))
+           (ty (car ptypes))
+           (raw (if (pairp raws) (car raws) "_"))
+           (rem-r (if (pairp raws) (cdr raws) nil))
+           (is-last (null (cdr pnames)))
+           (rest-ty (if (or (null ty) (equal ty "auto")) "AlVal" ty))
+           (is-unused (and (not (equal nm "_"))
+                           (not (null used-syms))
+                           (not (has used-syms raw))))
+           (mu (if is-unused "[[maybe_unused]] " ""))
+           (entry
+             (cond
+               ((and has-rest is-last)
+                (cat (if (equal nm "_") "" mu) "const std::vector<" rest-ty ">&" (if (equal nm "_") "" (cat " " nm))))
+               ((equal nm "_") ty)
+               (t (cat mu ty " " nm)))))
+      (xar-cpp-fmt-params-def-loop (cdr pnames) (cdr ptypes) rem-r has-rest used-syms (cons entry acc)))))
+
+;; Format function or lambda definition parameters with `[[maybe_unused]]` on parameters absent from `used-syms`.
+(def xar-cpp-fmt-params-def (pnames ptypes raw-params has-rest used-syms is-macro)
+  (let ((raws (xar-cpp-raw-param-names-loop raw-params is-macro nil)))
+    (xar-cpp-fmt-params-def-loop pnames ptypes raws has-rest used-syms nil)))
+
+;; Inspect a list of `cond`/`case`/`match` clauses for a multi-value `(values ...)` tail arity >= 2.
+(def xar-cpp-clauses-values-arity (clauses is-match)
+  (if (not (pairp clauses))
+    0
+    (let* ((cl (car clauses))
+           (a (cond
+                ((not (pairp cl)) 0)
+                (is-match
+                 (bind (_p _hg _g b) (xar-split-match-clause cl)
+                   (xar-cpp-body-values-arity b)))
+                ((pairp (cdr cl)) (xar-cpp-body-values-arity (cdr cl)))
+                (t 0))))
+      (if (fx>= a 2) a (xar-cpp-clauses-values-arity (cdr clauses) is-match)))))
+
+;; Inspect a single expression in tail position to infer multi-return `(values ...)` arity (including `cond`/`case`/`match`).
+(def xar-cpp-expr-values-arity (e)
+  (if (not (and (pairp e) (symbolp (car e))))
+    0
+    (let ((hn (str (car e)))
+          (args (cdr e)))
+      (cond
+        ((equal hn "values") (xar-proper-list-len args))
+        ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+         (if (and (pairp args) (pairp (cdr args)))
+           (xar-cpp-body-values-arity (cdr args))
+           0))
+        ((or (equal hn "mv-let") (equal hn "bind"))
+         (if (and (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+           (xar-cpp-body-values-arity (cddr args))
+           0))
+        ((or (equal hn "progn") (equal hn "with-arena"))
+         (xar-cpp-body-values-arity args))
+        ((and (equal hn "if") (fx>= (xar-proper-list-len args) 2))
+         (let ((a1 (xar-cpp-expr-values-arity (cadr args))))
+           (cond
+             ((fx>= a1 2) a1)
+             ((pairp (cddr args)) (xar-cpp-expr-values-arity (car (cddr args))))
+             (t 0))))
+        ((equal hn "cond") (xar-cpp-clauses-values-arity args nil))
+        ((and (equal hn "case") (pairp args)) (xar-cpp-clauses-values-arity (cdr args) nil))
+        ((and (equal hn "match") (pairp args)) (xar-cpp-clauses-values-arity (cdr args) t))
+        (t 0)))))
+
+;; Render the prototype line for a C++20 function or macro, using concrete `std::tuple<AlVal, ...>` (never deduced `auto`) for inferred multi-return.
+(def xar-cpp-render-defun-proto (form kind-tag env0 stbl)
+  (bind (_fn-sym fn-raw tparams0) (xar-split-fn-hdr (cadr form))
+    (bind (tparams-all evars) (xar-partition-tparams tparams0)
+      (let* ((lenvs (xar-t12-len-tparams form tparams-all))
+             (tparams (xar-t12-strip-len-tps tparams-all lenvs nil))
+             (params (car (cddr form)))
+             (rest (cdr (cddr form)))
+             (kw (xar-env-kw env0))
+             (cm (xar-env-curmod env0))
+             (fn-name (xar-cpp-fn-name-for fn-raw cm kw))
+             (mod-ctx (xar-env-to-mod-ctx env0)))
+        (if (not (or (null params) (pairp params) (symbolp params)))
+          ""
+          (bind (tvars tpset0) (xar-cpp-disambig-tparams tparams kw env0 stbl nil)
+            (let* ((tpset (xar-t12-tpset-with-lens tpset0 lenvs))
+                   (bounds (xar-tparam-bounds tparams (xar-hdr-constraints (cadr form)) nil))
+                   (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
+                   (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
+                   (tdecl (cond
+                            ((not (null (xar-t15-where (cadr form))))
+                             (xar-t15-cpp-tparams-decl (cadr form) tvars bounds env0 stbl-tp kw tpset))
+                            ((xar-any-bounds-p bounds)
+                             (xar-cpp-tparams-decl-b tvars bounds env0 stbl kw nil nil))
+                            (t (xar-cpp-fmt-tparams-decl-opts tvars t nil)))))
+              (bind (has-ret raw-ret _hc _cs _rq _en _dc body)
+                (xar-split-defun-parts-ev rest evset)
+                (bind (ret-ty-expr _hrp _rpred)
+                  (if has-ret (xar-split-ret-refinement-tp raw-ret stbl-tp tpset mod-ctx) (values nil nil nil))
+                  (bind (pnames ptypes has-rest _pr _up env1)
+                    (xar-cpp-bind-params params (equal kind-tag "macro") env0 stbl-tp)
+                    (let* ((inferred-mv (if has-ret 0 (xar-cpp-body-values-arity body)))
+                           (ret-ann (cond
+                                      (has-ret (xar-cpp-render-ret-type-tp ret-ty-expr kw env1 stbl-tp tpset))
+                                      ((fx>= inferred-mv 2) (xar-cpp-tuple-alval-loop inferred-mv nil))
+                                      (t "AlVal")))
+                           (pstr (xar-cpp-fmt-params pnames ptypes has-rest nil)))
+                      (cat tdecl "[[nodiscard]] " ret-ann " " fn-name "(" pstr ");\n"))))))))))))
+
+;; Collect non-quoted symbols inside a quasiquote template matching `want` (or all when `want` is `nil`), skipping leaf atoms inline.
+(def xar-cpp-collect-qq-refs-in (expr depth want acc)
+  (if (not (pairp expr))
+    acc
+    (let ((a (car expr)))
+      (cond
+        ((and (symbolp a) (or (eq a 'unquote) (eq a 'unquote-splicing)) (pairp (cdr expr)))
+         (if (fx= depth 1)
+           (xar-cpp-collect-form-refs-in (cadr expr) want acc)
+           (xar-cpp-collect-qq-refs-in (cadr expr) (fx- depth 1) want acc)))
+        ((and (symbolp a) (eq a 'quasiquote) (pairp (cdr expr)))
+         (xar-cpp-collect-qq-refs-in (cadr expr) (fx+ depth 1) want acc))
+        ((pairp a)
+         (xar-cpp-collect-qq-refs-in (cdr expr) depth want (xar-cpp-collect-qq-refs-in a depth want acc)))
+        (t (xar-cpp-collect-qq-refs-in (cdr expr) depth want acc))))))
+
+;; Single-pass filtered symbol collector inserting referenced symbols matching `want` (or all when `nil`) into `acc`, handling leaf atoms inline.
+(def xar-cpp-collect-form-refs-in (expr want acc)
+  (cond
+    ((pairp expr)
+     (let ((a (car expr)))
+       (cond
+         ((symbolp a)
+          (cond
+            ((eq a 'quote) acc)
+            ((eq a 'quasiquote)
+             (if (pairp (cdr expr)) (xar-cpp-collect-qq-refs-in (cadr expr) 1 want acc) acc))
+            (t
+             (let* ((s (str a))
+                    (acc1 (if (and (or (null want) (has want s)) (not (has acc s)))
+                            (put acc s t)
+                            acc)))
+               (xar-cpp-collect-form-refs-in (cdr expr) want acc1)))))
+         ((pairp a)
+          (xar-cpp-collect-form-refs-in (cdr expr) want (xar-cpp-collect-form-refs-in a want acc)))
+         (t (xar-cpp-collect-form-refs-in (cdr expr) want acc)))))
+    ((symbolp expr)
+     (let ((s (str expr)))
+       (if (and (or (null want) (has want s)) (not (has acc s)))
+         (put acc s t)
+         acc)))
+    (t acc)))
+
+;; Single-pass symbol collector inserting every referenced symbol name in `expr` into HAMT set `acc` (O(|expr|)).
+(def xar-cpp-collect-form-refs (expr acc)
+  (xar-cpp-collect-form-refs-in expr nil acc))
+
+;; Fused single-pass AST walk collecting both `(setq sym ...)` targets and referenced symbols in `want` (when non-nil).
+(def xar-cpp-collect-muts-and-used (expr want muts used)
+  (cond
+    ((pairp expr)
+     (let ((a (car expr)))
+       (cond
+         ((symbolp a)
+          (cond
+            ((eq a 'quote) (values muts used))
+            ((eq a 'quasiquote)
+             (if (and (not (null want)) (pairp (cdr expr)))
+               (values muts (xar-cpp-collect-qq-refs-in (cadr expr) 1 want used))
+               (values muts used)))
+            ((and (eq a 'setq) (pairp (cdr expr)) (symbolp (cadr expr)))
+             (let* ((sv (str (cadr expr)))
+                    (m1 (if (has muts sv) muts (put muts sv t)))
+                    (u1 (if (and (not (null want)) (has want sv) (not (has used sv))) (put used sv t) used))
+                    (u2 (if (and (not (null want)) (has want "setq") (not (has u1 "setq"))) (put u1 "setq" t) u1)))
+               (xar-cpp-collect-muts-and-used (cddr expr) want m1 u2)))
+            (t
+             (let ((u1 (if (not (null want))
+                         (let ((s (str a)))
+                           (if (and (has want s) (not (has used s))) (put used s t) used))
+                         used)))
+               (xar-cpp-collect-muts-and-used (cdr expr) want muts u1)))))
+         ((pairp a)
+          (bind (m1 u1) (xar-cpp-collect-muts-and-used a want muts used)
+            (xar-cpp-collect-muts-and-used (cdr expr) want m1 u1)))
+         (t (xar-cpp-collect-muts-and-used (cdr expr) want muts used)))))
+    ((and (not (null want)) (symbolp expr))
+     (let ((s (str expr)))
+       (if (and (has want s) (not (has used s)))
+         (values muts (put used s t))
+         (values muts used))))
+    (t (values muts used))))
+
+;; Check whether a form is a `def`/`defun`/`def-`/`defun-local`/`defmacro` callable declaration.
+(def xar-cpp-is-fn-or-macro-p (f)
+  (and (pairp f) (symbolp (car f))
+       (fx>= (xar-proper-list-len f) 3)
+       (or (and (or (eq (car f) 'def) (eq (car f) 'defun) (eq (car f) 'def-) (eq (car f) 'defun-local))
+                (xar-fn-hdr-p (cadr f)))
+           (and (eq (car f) 'defmacro) (symbolp (cadr f))))))
+
+;; Extract the raw name and kind tag of a `def`/`defmacro` form, or `nil`.
+(def xar-cpp-fn-form-info (f)
+  (if (not (xar-cpp-is-fn-or-macro-p f))
+    (values nil nil)
+    (let ((hn (car f)))
+      (if (eq hn 'defmacro)
+        (values (str (cadr f)) "macro")
+        (bind (_fsym fraw _tps) (xar-split-fn-hdr (cadr f))
+          (values fraw (if (or (eq hn 'def-) (eq hn 'defun-local)) "local" "pub")))))))
+
+;; Emit `struct Name;` forward declarations for surviving structs in `forms` right before function prototypes.
+(def xar-cpp-collect-struct-fwds-loop (forms idx last-ty env stbl acc)
+  (if (null forms)
+    (bytes-concat (reverse acc))
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (if (and (pairp f) (symbolp (car f))
+               (or (eq (car f) 'struct) (eq (car f) 'defstruct))
+               (pairp (cdr f))
+               (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+        (bind (_ssym sname-raw tparams) (xar-split-type-hdr (cadr f))
+          (let* ((kw (xar-env-kw env))
+                 (cm (xar-env-curmod env))
+                 (cname (xar-cpp-decl-pascal sname-raw cm stbl kw)))
+            (if (not (equal (get last-ty cname) idx))
+              (xar-cpp-collect-struct-fwds-loop rem (fx+ idx 1) last-ty env stbl acc)
+              (bind (tvars _tpset) (xar-cpp-disambig-tparams tparams kw env stbl (list cname))
+                (let ((tdecl (xar-cpp-fmt-tparams-decl tvars nil)))
+                  (xar-cpp-collect-struct-fwds-loop rem (fx+ idx 1) last-ty env stbl
+                    (cons (cat tdecl "struct " cname ";\n") acc)))))))
+        (xar-cpp-collect-struct-fwds-loop rem (fx+ idx 1) last-ty env stbl acc)))))
+
+;; Collect forward declarations and the set of forward-declared C++ function names in O(N).
+(def xar-cpp-collect-fwd-decls-loop (forms idx last-val want-fns seen-refs env stbl acc fwd-set)
+  (if (null forms)
+    (values (if (null acc) "" (cat (bytes-concat (reverse acc)) "\n")) fwd-set)
+    (let* ((f (car forms))
+           (rem (cdr forms))
+           (skip-seen (and (pairp f) (symbolp (car f))
+                           (or (eq (car f) 'export) (eq (car f) 'import))))
+           (kw (xar-env-kw env))
+           (cm (xar-env-curmod env)))
+      (bind (fraw ktag) (xar-cpp-fn-form-info f)
+        (let* ((cn (if (null fraw) nil (xar-cpp-fn-name-for fraw cm kw)))
+               (is-surv (if (null fraw) t (equal (get last-val cn) idx)))
+               (needs-fwd (and (not (null fraw)) is-surv (has seen-refs fraw)))
+               (proto (if needs-fwd (xar-cpp-render-defun-proto f ktag env stbl) ""))
+               (has-p (fx> (len proto) 0))
+               (acc2 (if has-p (cons proto acc) acc))
+               (fwd2 (if has-p (put fwd-set cn t) fwd-set))
+               (seen2 (if (or skip-seen (not is-surv))
+                        seen-refs
+                        (xar-cpp-collect-form-refs-in f want-fns seen-refs))))
+          (xar-cpp-collect-fwd-decls-loop rem (fx+ idx 1) last-val want-fns seen2 env stbl acc2 fwd2))))))
+
+;; Render a top-level or namespace `def`/`defun`/`def-`/`defmacro` as a clean C++20 function or `inline const auto`.
+(def xar-cpp-render-defun-env (form kind-tag env0 stbl)
+  (bind (_fn-sym fn-raw tparams0) (xar-split-fn-hdr (cadr form))
+    (bind (tparams-all evars) (xar-partition-tparams tparams0)
+      (let* ((lenvs (xar-t12-len-tparams form tparams-all))
+             (tparams (xar-t12-strip-len-tps tparams-all lenvs nil))
+             (params (car (cddr form)))
+             (rest (cdr (cddr form)))
+             (kw (xar-env-kw env0))
+             (cm (xar-env-curmod env0))
+             (fn-name (xar-cpp-fn-name-for fn-raw cm kw))
+             (mod-ctx (xar-env-to-mod-ctx env0))
+             (fwd-fns (get stbl "__cpp_fwd_fns"))
+             (was-fwd (and (not (null fwd-fns)) (has fwd-fns fn-name))))
+        (bind (tvars tpset0) (xar-cpp-disambig-tparams tparams kw env0 stbl nil)
+          (let* ((tpset (xar-t12-tpset-with-lens tpset0 lenvs))
+                 (bounds (xar-tparam-bounds tparams (xar-hdr-constraints (cadr form)) nil))
+                 (evset (if (null evars) nil (xar-tparam-strs-to-set evars (map))))
+                 (stbl-tp (xar-stbl-with-evset (xar-stbl-with-tpset stbl tpset) evset))
+                 (tdecl (cond
+                          ((not (null (xar-t15-where (cadr form))))
+                           (xar-t15-cpp-tparams-decl (cadr form) tvars bounds env0 stbl-tp kw tpset))
+                          ((xar-any-bounds-p bounds)
+                           (xar-cpp-tparams-decl-b tvars bounds env0 stbl kw nil nil))
+                          (t (xar-cpp-fmt-tparams-decl-opts tvars (not was-fwd) nil)))))
+            (if (not (or (null params) (pairp params) (symbolp params)))
+              (cat "inline const auto " fn-name " = " (xar-cpp-render-expr params env0 stbl) ";\n\n")
+              (bind (has-ret raw-ret has-cap cap-spec reqs0 ens0 decs body)
+                (xar-split-defun-parts-ev rest evset)
+                (bind (ret-ty-expr has-rpred rpred)
+                  (if has-ret (xar-split-ret-refinement-tp raw-ret stbl-tp tpset mod-ctx) (values nil nil nil))
+                  (bind (pnames ptypes has-rest param-reqs uniq-ps env1)
+                    (xar-cpp-bind-params params (equal kind-tag "macro") env0 stbl-tp)
+                    (let* ((is-mac (equal kind-tag "macro"))
+                           (reqs (xar-append-fast param-reqs reqs0))
+                           (ens (if has-rpred (cons rpred ens0) ens0))
+                           (want-ps (if (null params) nil (xar-cpp-param-raw-set params is-mac (map)))))
+                      (bind (muts0 used0) (xar-cpp-collect-muts-and-used body want-ps (map) (map))
+                        (let* ((muts (if (fx= (len (map-keys muts0)) 0) nil muts0))
+                               (stbl-in (put (put (xar-cpp-stbl-in-fn stbl-tp) "__cpp_muts" muts) "__cpp_cur_ret_ty" nil))
+                               (stbl-fn0 (xar-cpp-record-param-types pnames ptypes stbl-in))
+                               (stbl-fn (xar-cpp-record-param-lists pnames params is-mac env1 stbl-fn0))
+                               (inferred-mv (if has-ret 0 (xar-cpp-body-values-arity body)))
+                               (multi-ret (or (and has-ret (xar-cpp-multi-ret-ty-p ret-ty-expr))
+                                              (fx>= inferred-mv 2)))
+                               (ret-ann (cond
+                                          (has-ret (xar-cpp-render-ret-type-tp ret-ty-expr kw env1 stbl-fn tpset))
+                                          ((fx>= inferred-mv 2) (xar-cpp-tuple-alval-loop inferred-mv nil))
+                                          (t "AlVal")))
+                               (ret-mode (if (or (equal ret-ann "AlVal") (fx= (len ret-ann) 0)) "ret" "ret-typed"))
+                               (stbl-body (if (equal ret-mode "ret-typed")
+                                            (put stbl-fn "__cpp_cur_ret_ty" ret-ann)
+                                            (put stbl-fn "__cpp_cur_ret_ty" nil)))
+                               (uniq-all (if (and has-ret (xar-ty-is-unique-p ret-ty-expr))
+                                           (xar-append-fast uniq-ps (list (cat "-> " (str ret-ty-expr))))
+                                           uniq-ps))
+                               (cap-s (cond
+                                        (has-cap (xar-fmt-cap-spec cap-spec))
+                                        ((not (null evars)) (string-join evars " "))
+                                        (t nil)))
+                               (kind-cmt (cond
+                                           ((equal kind-tag "local") "// local\n")
+                                           (is-mac "// macro\n")
+                                           (t "")))
+                               (cap-cmt (if (null cap-s) "" (cat "// effects: " (xar-cpp-sanitize-comment cap-s nil) "\n")))
+                               (uniq-cmt (if (null uniq-all) "" (cat "// !unique: " (xar-cpp-sanitize-comment (string-join uniq-all ", ") nil) "\n")))
+                               (used1 (if (or (null want-ps) (null reqs)) used0 (xar-cpp-collect-form-refs-in reqs want-ps used0)))
+                               (used2 (if (or (null want-ps) (null ens)) used1 (xar-cpp-collect-form-refs-in ens want-ps used1)))
+                               (used-syms (if (or (null want-ps) (null decs)) used2 (xar-cpp-collect-form-refs-in decs want-ps used2)))
+                               (dec-s (xar-cpp-render-contract-comments decs "decreases" env1 stbl-fn nil))
+                               (req-s (xar-cpp-render-contract-asserts reqs "requires" env1 stbl-fn nil))
+                               (pstr (xar-cpp-fmt-params-def pnames ptypes params has-rest used-syms is-mac))
+                               (bstr
+                                 (cond
+                                   ((null ens)
+                                    (xar-cpp-render-stmts body ret-mode 1 env1 stbl-body multi-ret nil))
+                                   (multi-ret
+                                    (cat (xar-cpp-render-contract-comments ens "ensures" env1 stbl-fn nil)
+                                         (xar-cpp-render-stmts body ret-mode 1 env1 stbl-body multi-ret nil)))
+                                   (t
+                                    (bind (res-nm env-ens) (xar-cpp-env-alloc 'result env1)
+                                      (let* ((stbl-ens (if (and (stringp ret-ann) (not (equal ret-ann "AlVal")))
+                                                         (put stbl-fn (cat "__cpp_ltype_" res-nm) ret-ann)
+                                                         stbl-fn))
+                                             (res-bind
+                                               (if (and (pairp body) (null (cdr body)) (not (xar-cpp-compound-form-p (car body))))
+                                                 (cat "  const " ret-ann " " res-nm " = " (xar-cpp-render-ret-expr (car body) env1 stbl-body) ";\n")
+                                                 (cat "  const " ret-ann " " res-nm " = [&]() -> " ret-ann " {\n"
+                                                   (xar-cpp-render-stmts body ret-mode 2 env1 stbl-body nil nil)
+                                                   "  }();\n"))))
+                                        (cat res-bind
+                                          (xar-cpp-render-contract-asserts ens "ensures" env-ens stbl-ens nil)
+                                          "  return " res-nm ";\n")))))))
+                          (cat kind-cmt cap-cmt uniq-cmt tdecl
+                            "[[nodiscard]] " ret-ann " " fn-name "(" pstr ") {\n"
+                            dec-s req-s bstr "}\n\n"))))))))))))))
+
+;; Prepare deduplicated C++20 struct field names, constructor param names, and field types (boxing recursive/incomplete types in `AlBox<T>`).
+(def xar-cpp-prep-struct-fields (fields env stbl kw tpset box-set acc-fn acc-pn acc-t seen-f)
+  (if (null fields)
+    (values (reverse acc-fn) (reverse acc-pn) (reverse acc-t))
+    (bind (fsym has-ty ty) (xar-split-typed-item (car fields))
+      (let* ((fbase (xar-cpp-sanitize-ident (str fsym) kw))
+             (fnm (if (has seen-f fbase) (xar-mangle-fresh fbase 2 seen-f seen-f) fbase))
+             (pnm fnm)
+             (stbl-b (if (or (null box-set) (null stbl)) stbl (put stbl "__cpp_box_types" box-set)))
+             (fty (if has-ty (xar-cpp-render-type-tp ty kw env stbl-b tpset) "AlVal")))
+        (xar-cpp-prep-struct-fields (cdr fields) env stbl kw tpset box-set
+          (cons fnm acc-fn) (cons pnm acc-pn) (cons fty acc-t) (put seen-f fnm t))))))
+
+;; Format C++20 struct member declarations as 2-space indented `Type field;` lines.
+(def xar-cpp-struct-field-lines (fnames ftypes acc)
+  (if (null fnames)
+    (bytes-concat (reverse acc))
+    (xar-cpp-struct-field-lines (cdr fnames) (cdr ftypes)
+      (cons (cat "  " (car ftypes) " " (car fnames) ";\n") acc))))
+
+;; Format brace-initializer arguments as comma-separated `std::move(param)` items for C++20 constructors.
+(def xar-cpp-ctor-inits (pnames acc)
+  (if (null pnames)
+    (string-join (reverse acc) ", ")
+    (xar-cpp-ctor-inits (cdr pnames) (cons (cat "std::move(" (car pnames) ")") acc))))
+
+;; Render `(struct ...)` / `(defstruct ...)` as a C++20 `struct Name { ... };` plus an inline `make_name` constructor unless user-defined.
+(def xar-cpp-render-defstruct-env (form env stbl fwd-types box-set)
+  (bind (_ssym sname-raw tparams) (xar-split-type-hdr (cadr form))
+    (let* ((kw (xar-env-kw env))
+           (cm (xar-env-curmod env))
+           (slow (string-downcase sname-raw))
+           (cname (xar-cpp-decl-pascal sname-raw cm stbl kw))
+           (was-fwd (and (not (null fwd-types)) (has fwd-types slow))))
+      (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env stbl (list cname))
+        (let* ((tdecl (xar-cpp-fmt-tparams-decl-opts tvars (not was-fwd) nil))
+               (tdecl-ctor (xar-cpp-fmt-tparams-decl tvars nil))
+               (tuse (xar-cpp-fmt-tparams-use tvars))
+               (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
+               (fields (xar-struct-fields-ctx form stbl-tp (if (null tpset) (map) tpset) (xar-env-to-mod-ctx env)))
+               (bset (put (if (null box-set) (map) box-set) slow t)))
+          (bind (fnames pnames ftypes)
+            (xar-cpp-prep-struct-fields fields env stbl-tp kw tpset bset nil nil nil (map))
+            (let* ((sdef (if (null fnames)
+                           (cat tdecl "struct " cname " {};\n\n")
+                           (cat tdecl "struct " cname " {\n"
+                             (xar-cpp-struct-field-lines fnames ftypes nil)
+                             "};\n\n")))
+                   (make-raw (cat "make-" sname-raw))
+                   (user-has-make (not (null (get (xar-env-rmap env) make-raw))))
+                   (make-fn (xar-cpp-sanitize-ident make-raw kw))
+                   (ctor (if user-has-make
+                           ""
+                           (cat tdecl-ctor "[[nodiscard]] inline " cname tuse " " make-fn "("
+                             (xar-cpp-ctor-params pnames ftypes nil) ") {\n"
+                             "  return " cname tuse "{" (xar-cpp-ctor-inits pnames nil) "};\n"
+                             "}\n\n"))))
+              (cat sdef ctor))))))))
+
+;; Collect PascalCase names of a `data`/`deftype` ADT and all its variants for seeding template-parameter disambiguation.
+(def xar-cpp-data-decl-names (variants tname cm stbl kw single-same acc)
+  (if (null variants)
+    (cons tname acc)
+    (let* ((v (car variants))
+           (vraw (if (pairp v) (str (car v)) (str v)))
+           (vname0 (xar-cpp-decl-pascal vraw cm stbl kw))
+           (vname (if (and (not single-same) (equal vname0 tname)) (cat vname0 "Variant") vname0)))
+      (xar-cpp-data-decl-names (cdr variants) tname cm stbl kw single-same (cons vname (cons vname0 acc))))))
+
+;; Check whether a type AST expression references any type name in `tset` (for recursive or forward-referenced types).
+(def xar-cpp-ty-refs-set-p (ty tset)
+  (cond
+    ((null tset) nil)
+    ((symbolp ty)
+     (bind (_isb nm) (xar-strip-bang (string-downcase (str ty)))
+       (has tset nm)))
+    ((and (pairp ty) (symbolp (car ty)))
+     (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+       (cond
+         ((has tset hn) t)
+         ((or (equal hn "?") (equal hn "tuple") (equal hn "pair") (equal hn "struct"))
+          (xar-cpp-ty-list-refs-set-p (cdr ty) tset))
+         (t nil))))
+    (t nil)))
+
+;; Check whether any type expression in a list references a type in `tset`.
+(def xar-cpp-ty-list-refs-set-p (tys tset)
+  (cond
+    ((not (pairp tys)) nil)
+    ((xar-cpp-ty-refs-set-p (car tys) tset) t)
+    (t (xar-cpp-ty-list-refs-set-p (cdr tys) tset))))
+
+;; Collect into `acc` every type name from `cand-set` referenced directly (or inside `?`/`pair`/`tuple`) by `ty`.
+(def xar-cpp-collect-ty-refs (ty cand-set acc)
+  (cond
+    ((null cand-set) acc)
+    ((symbolp ty)
+     (bind (_isb nm) (xar-strip-bang (string-downcase (str ty)))
+       (if (has cand-set nm) (put acc nm t) acc)))
+    ((and (pairp ty) (symbolp (car ty)))
+     (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+       (let ((a1 (if (has cand-set hn) (put acc hn t) acc)))
+         (xar-cpp-collect-ty-list-refs (cdr ty) cand-set a1))))
+    (t acc)))
+
+;; Collect type references across a list of type expressions.
+(def xar-cpp-collect-ty-list-refs (tys cand-set acc)
+  (if (not (pairp tys))
+    acc
+    (xar-cpp-collect-ty-list-refs (cdr tys) cand-set (xar-cpp-collect-ty-refs (car tys) cand-set acc))))
+
+;; Collect type references from a list of struct/variant field descriptors.
+(def xar-cpp-collect-fields-ty-refs (fields cand-set acc)
+  (if (not (pairp fields))
+    acc
+    (bind (_fs has-ty ty) (xar-split-typed-item (car fields))
+      (xar-cpp-collect-fields-ty-refs (cdr fields) cand-set
+        (if has-ty (xar-cpp-collect-ty-refs ty cand-set acc) acc)))))
+
+;; Collect type references across all variants of a `(data ...)` / `(deftype ...)` form.
+(def xar-cpp-collect-variants-ty-refs (vs cand-set acc)
+  (if (not (pairp vs))
+    acc
+    (let ((v (car vs)))
+      (xar-cpp-collect-variants-ty-refs (cdr vs) cand-set
+        (if (pairp v) (xar-cpp-collect-fields-ty-refs (cdr v) cand-set acc) acc)))))
+
+;; Test whether any variant field in a `(data ...)` / `(deftype ...)` form references `tlow` (self-recursive ADT).
+(def xar-cpp-fields-ref-self-p (fields tlow)
+  (if (not (pairp fields))
+    nil
+    (bind (_fs has-ty ty) (xar-split-typed-item (car fields))
+      (if (and has-ty (xar-cpp-ty-refs-set-p ty (put (map) tlow t)))
+        t
+        (xar-cpp-fields-ref-self-p (cdr fields) tlow)))))
+
+;; Test whether any variant of an ADT is self-recursive.
+(def xar-cpp-data-is-self-rec-p (variants tlow)
+  (if (not (pairp variants))
+    nil
+    (let ((v (car variants)))
+      (if (and (pairp v) (xar-cpp-fields-ref-self-p (cdr v) tlow))
+        t
+        (xar-cpp-data-is-self-rec-p (cdr variants) tlow)))))
+
+;; Collect variant type expressions (`Variant` or `Variant<A>`) for `using Name = std::variant<...>;`.
+(def xar-cpp-data-variant-types (variants tname tvars cm stbl kw single-same acc)
+  (if (null variants)
+    (reverse acc)
+    (let* ((v (car variants))
+           (vraw (if (pairp v) (str (car v)) (str v)))
+           (vname0 (xar-cpp-decl-pascal vraw cm stbl kw))
+           (vname (if (and (not single-same) (equal vname0 tname)) (cat vname0 "Variant") vname0))
+           (tuse (xar-cpp-fmt-tparams-use tvars)))
+      (xar-cpp-data-variant-types (cdr variants) tname tvars cm stbl kw single-same
+        (cons (cat vname tuse) acc)))))
+
+;; Emit forward `struct Variant;` declarations (with `= AlVal` defaults on first decl) for recursive or forward-referenced C++20 ADTs.
+(def xar-cpp-render-data-fwd-decls (variants tname tvars cm stbl kw single-same acc)
+  (if (null variants)
+    (bytes-concat (reverse acc))
+    (let* ((v (car variants))
+           (vraw (if (pairp v) (str (car v)) (str v)))
+           (vname0 (xar-cpp-decl-pascal vraw cm stbl kw))
+           (vname (if (and (not single-same) (equal vname0 tname)) (cat vname0 "Variant") vname0))
+           (tdecl (xar-cpp-fmt-tparams-decl-opts tvars t nil)))
+      (xar-cpp-render-data-fwd-decls (cdr variants) tname tvars cm stbl kw single-same
+        (cons (cat tdecl "struct " vname ";\n") acc)))))
+
+;; Render each `(data ...)` / `(deftype ...)` ADT variant as a C++20 `struct` definition.
+(def xar-cpp-render-data-variants (variants env tname tvars tpset stbl kw single-same with-defs box-set acc)
+  (if (null variants)
+    (bytes-concat (reverse acc))
+    (let* ((v (car variants))
+           (vraw (if (pairp v) (str (car v)) (str v)))
+           (vname0 (xar-cpp-decl-pascal vraw (xar-env-curmod env) stbl kw))
+           (vname (if (and (not single-same) (equal vname0 tname)) (cat vname0 "Variant") vname0))
+           (fields (if (pairp v) (cdr v) nil))
+           (tdecl (xar-cpp-fmt-tparams-decl-opts tvars with-defs nil)))
+      (bind (fnames _pnames ftypes)
+        (xar-cpp-prep-struct-fields fields env stbl kw tpset box-set nil nil nil (map))
+        (let ((vdef (if (null fnames)
+                      (cat tdecl "struct " vname " {};\n\n")
+                      (cat tdecl "struct " vname " {\n"
+                        (xar-cpp-struct-field-lines fnames ftypes nil)
+                        "};\n\n"))))
+          (xar-cpp-render-data-variants (cdr variants) env tname tvars tpset stbl kw single-same with-defs box-set (cons vdef acc)))))))
+
+;; Render an algebraic `(data ...)` / `(deftype ...)` type as variant structs + `using Name = std::variant<...>;` (or `std::monostate` when empty).
+(def xar-cpp-render-data-env (form env stbl fwd-types box-set)
+  (bind (_tsym tname-raw tparams) (xar-split-type-hdr (cadr form))
+    (let* ((kw (xar-env-kw env))
+           (cm (xar-env-curmod env))
+           (tlow (string-downcase tname-raw))
+           (tname (xar-cpp-decl-pascal tname-raw cm stbl kw))
+           (vs (cddr form))
+           (single-same (and (pairp vs) (null (cdr vs))
+                             (let* ((v0 (car vs))
+                                    (vraw (if (pairp v0) (str (car v0)) (str v0))))
+                               (equal (xar-cpp-decl-pascal vraw cm stbl kw) tname))))
+           (decl-names (xar-cpp-data-decl-names vs tname cm stbl kw single-same nil))
+           (was-fwd (and (not (null fwd-types)) (has fwd-types tlow))))
+      (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env stbl decl-names)
+        (let* ((stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
+               (tdecl-def (xar-cpp-fmt-tparams-decl-opts tvars t nil))
+               (is-rec (and (not single-same) (not (null vs)) (xar-cpp-data-is-self-rec-p vs tlow)))
+               (vtypes (xar-cpp-data-variant-types vs tname tvars cm stbl kw single-same nil))
+               (bset (put (if (null box-set) (map) box-set) tlow t))
+               (alias-def (cond
+                            (single-same "")
+                            ((null vtypes) (cat tdecl-def "using " tname " = std::monostate;\n\n"))
+                            (t (cat tdecl-def "using " tname " = std::variant<" (string-join vtypes ", ") ">;\n\n")))))
+          (cond
+            (was-fwd
+             (xar-cpp-render-data-variants vs env tname tvars tpset stbl-tp kw single-same nil bset nil))
+            (is-rec
+             (cat (xar-cpp-render-data-fwd-decls vs tname tvars cm stbl kw single-same nil)
+                  alias-def
+                  (xar-cpp-render-data-variants vs env tname tvars tpset stbl-tp kw single-same nil bset nil)))
+            (t
+             (cat (xar-cpp-render-data-variants vs env tname tvars tpset stbl-tp kw single-same t bset nil)
+                  alias-def))))))))
+
+;; Render a `(type Alias Target)` or generic `(type (Alias tp1 ...) Target)` declaration as a C++20 `using` alias.
+(def xar-cpp-render-type-alias-env (form env stbl)
+  (bind (_tsym tname-raw tparams) (xar-split-type-hdr (cadr form))
+    (let* ((kw (xar-env-kw env))
+           (cname (xar-cpp-decl-pascal tname-raw (xar-env-curmod env) stbl kw)))
+      (bind (tvars tpset) (xar-cpp-disambig-tparams tparams kw env stbl (list cname))
+        (let* ((tdecl (xar-cpp-fmt-tparams-decl-opts tvars t nil))
+               (stbl-tp (xar-stbl-with-hdr-params stbl tpset tparams))
+               (rhs (xar-cpp-render-type-tp (car (cddr form)) kw env stbl-tp tpset)))
+          (cat tdecl "using " cname " = " rhs ";\n\n"))))))
+
+;; Render `(import ...)` forms as clean C++20 `// using ...` / `// namespace ...` comments.
+(def xar-cpp-render-import (args kw)
+  (if (or (null args) (not (symbolp (car args))))
+    ""
+    (let* ((mraw (str (car args)))
+           (ns (xar-cpp-fmt-mod-path mraw kw)))
+      (bind (has-al alias has-on onlys)
+        (xar-parse-import-opts (cdr args) nil nil nil nil)
+        (cond
+          ((and has-on (xar-proper-list-p onlys))
+           (cat "// using " (xar-cpp-sanitize-comment (cat ns "::{" (string-join (xar-export-names onlys nil) ", ") "}") nil) "\n"))
+          (has-al
+           (cat "// namespace " (xar-cpp-sanitize-comment (cat (xar-cpp-sanitize-ident (str alias) kw) " = " ns) nil) "  (import " (xar-cpp-sanitize-comment mraw nil) ")\n"))
+          (t
+           (cat "// using namespace " (xar-cpp-sanitize-comment ns nil) "  (import " (xar-cpp-sanitize-comment mraw nil) ")\n")))))))
+
+;; Compute last-definition indices for value/type deduplication plus the set of raw value names defined in this scope.
+(def xar-cpp-scope-last-defs (forms idx env stbl last-val last-ty all-tys raw-vals)
+  (if (null forms)
+    (values last-val last-ty all-tys raw-vals)
+    (let ((f (car forms))
+          (rem (cdr forms))
+          (kw (xar-env-kw env))
+          (cm (xar-env-curmod env)))
+      (if (not (and (pairp f) (symbolp (car f))))
+        (xar-cpp-scope-last-defs rem (fx+ idx 1) env stbl last-val last-ty all-tys raw-vals)
+        (let ((hn (str (car f)))
+              (flen (xar-proper-list-len f)))
+          (cond
+            ((xar-cpp-is-fn-or-macro-p f)
+             (bind (fraw _kt) (xar-cpp-fn-form-info f)
+               (let ((cn (xar-cpp-fn-name-for fraw cm kw)))
+                 (xar-cpp-scope-last-defs rem (fx+ idx 1) env stbl (put last-val cn idx) last-ty all-tys (put raw-vals fraw t)))))
+            ((and (equal hn "defvar") (fx>= flen 2) (symbolp (cadr f)))
+             (let* ((raw (str (cadr f)))
+                    (vn (xar-cpp-sanitize-ident raw kw)))
+               (xar-cpp-scope-last-defs rem (fx+ idx 1) env stbl (put last-val vn idx) last-ty all-tys (put raw-vals raw t))))
+            ((and (or (xar-str-eq2 hn "struct" "defstruct") (xar-str-eq2 hn "data" "deftype") (equal hn "type") (equal hn "newtype"))
+                  (fx>= flen 2)
+                  (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+             (bind (_ts traw _tps) (xar-split-type-hdr (cadr f))
+               (let ((cn (xar-cpp-decl-pascal traw cm stbl kw))
+                     (tlow (string-downcase traw)))
+                 (xar-cpp-scope-last-defs rem (fx+ idx 1) env stbl last-val (put last-ty cn idx)
+                   (if (equal hn "type") all-tys (put all-tys tlow t)) raw-vals))))
+            (t (xar-cpp-scope-last-defs rem (fx+ idx 1) env stbl last-val last-ty all-tys raw-vals))))))))
+
+;; Collect raw names of functions, macros, and `defvar`s directly defined inside a module body.
+(def xar-cpp-mod-local-vals (forms acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (cond
+        ((xar-cpp-is-fn-or-macro-p f)
+         (bind (fraw _kt) (xar-cpp-fn-form-info f)
+           (xar-cpp-mod-local-vals rem (put acc fraw t))))
+        ((and (pairp f) (symbolp (car f)) (eq (car f) 'defvar) (pairp (cdr f)) (symbolp (cadr f)))
+         (xar-cpp-mod-local-vals rem (put acc (str (cadr f)) t)))
+        (t (xar-cpp-mod-local-vals rem acc))))))
+
+;; Check whether an expression references any symbol in `outer-vals` that is not shadowed by `local-vals`.
+(def xar-cpp-expr-refs-outer-p (expr outer-vals local-vals)
+  (cond
+    ((symbolp expr)
+     (let ((s (str expr)))
+       (and (has outer-vals s) (not (has local-vals s)))))
+    ((not (pairp expr)) nil)
+    ((and (symbolp (car expr)) (or (eq (car expr) 'quote) (eq (car expr) 'quasiquote))) nil)
+    (t (or (xar-cpp-expr-refs-outer-p (car expr) outer-vals local-vals)
+           (xar-cpp-expr-refs-outer-p (cdr expr) outer-vals local-vals)))))
+
+;; Check whether an inline `(module ...)` body references any enclosing-scope `def`/`defmacro`/`defvar`.
+(def xar-cpp-mod-refs-outer-p (mod-body raw-vals)
+  (if (fx= (len (map-keys raw-vals)) 0)
+    nil
+    (let ((lvals (xar-cpp-mod-local-vals mod-body (map))))
+      (xar-cpp-expr-refs-outer-p mod-body raw-vals lvals))))
+
+;; Test whether a top-level/module form is a type declaration (`struct`/`defstruct`/`data`/`deftype`/`type`).
+(def xar-cpp-type-decl-form-p (f)
+  (and (pairp f) (symbolp (car f))
+       (let ((hn (str (car f)))
+             (flen (xar-proper-list-len f)))
+         (or (and (or (xar-str-eq2 hn "struct" "defstruct") (xar-str-eq2 hn "data" "deftype"))
+                  (fx>= flen 2)
+                  (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
+             (and (or (equal hn "type") (equal hn "newtype")) (fx>= flen 3)
+                  (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))))))
+
+;; Collect type references from an impl's member parameter and return annotations for C++20 forward decls.
+(def xar-cpp-impl-ty-refs-loop (ds all-tys acc)
+  (if (null ds)
+    acc
+    (bind (params has-ret ret) (xar-def-sig-parts (car ds))
+      (let* ((a1 (xar-cpp-collect-fields-ty-refs params all-tys acc))
+             (a2 (if has-ret (xar-cpp-collect-ty-refs ret all-tys a1) a1)))
+        (xar-cpp-impl-ty-refs-loop (cdr ds) all-tys a2)))))
+
+;; Identify sibling `struct`/`data` types referenced before their definition (including top-level types
+;; used in caller-side impl prototypes hoisted into an earlier module namespace) so they get forward decls.
+(def xar-cpp-find-fwd-types (forms idx last-ty all-tys defined env stbl need-fwd)
+  (if (null forms)
+    need-fwd
+    (let ((f (car forms))
+          (rem (cdr forms))
+          (kw (xar-env-kw env))
+          (cm (xar-env-curmod env)))
+      (cond
+        ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "import"))
+         (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys defined (xar-cpp-env-apply-import env f stbl) stbl need-fwd))
+        ((and (null cm) (xar-impl-form-p f))
+         (bind (traw ty) (xar-impl-hdr f)
+           (let* ((tkey (xar-resolve-trait-key-env traw env stbl))
+                  (nf2 (if (not (null (xar-key-mod tkey)))
+                         (let ((refs (xar-cpp-impl-ty-refs-loop (xar-impl-members f) all-tys
+                                       (xar-cpp-collect-ty-refs ty all-tys (map)))))
+                           (xar-cpp-mark-undef-refs (map-keys refs) (map) "" need-fwd))
+                         need-fwd)))
+             (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys defined env stbl nf2))))
+        ((not (xar-cpp-type-decl-form-p f))
+         (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys defined env stbl need-fwd))
+        (t
+         (let ((hn (str (car f))))
+           (bind (_ts traw _tps) (xar-split-type-hdr (cadr f))
+             (let ((cn (xar-cpp-decl-pascal traw cm stbl kw))
+                   (tlow (string-downcase traw)))
+               (if (not (equal (get last-ty cn) idx))
+                 (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys defined env stbl need-fwd)
+                 (let* ((refs (cond
+                                ((xar-str-eq2 hn "struct" "defstruct")
+                                 (let ((fields (xar-struct-fields-ctx f stbl (map) (xar-env-to-mod-ctx env))))
+                                   (xar-cpp-collect-fields-ty-refs fields all-tys (map))))
+                                ((xar-str-eq2 hn "data" "deftype")
+                                 (xar-cpp-collect-variants-ty-refs (cddr f) all-tys (map)))
+                                ((or (equal hn "type") (equal hn "newtype"))
+                                 (xar-cpp-collect-ty-refs (car (cddr f)) all-tys (map)))
+                                (t (map))))
+                        (nf2 (xar-cpp-mark-undef-refs (map-keys refs) defined tlow need-fwd)))
+                   (xar-cpp-find-fwd-types rem (fx+ idx 1) last-ty all-tys (put defined tlow t) env stbl nf2)))))))))))
+
+;; Add any referenced type in `ks` that is neither already defined nor equal to `self-low` into `need-fwd`.
+(def xar-cpp-mark-undef-refs (ks defined self-low need-fwd)
+  (if (null ks)
+    need-fwd
+    (let ((k (car ks)))
+      (xar-cpp-mark-undef-refs (cdr ks) defined self-low
+        (if (or (equal k self-low) (has defined k)) need-fwd (put need-fwd k t))))))
+
+;; Emit forward declarations (`struct B;` or variant structs + `using B = std::variant<...>;`) for sibling types referenced before definition.
+(def xar-cpp-emit-fwd-types-loop (forms idx last-ty need-fwd env stbl acc)
+  (if (null forms)
+    (if (null acc) "" (cat (bytes-concat (reverse acc)) "\n"))
+    (let ((f (car forms))
+          (rem (cdr forms))
+          (kw (xar-env-kw env))
+          (cm (xar-env-curmod env)))
+      (if (not (xar-cpp-type-decl-form-p f))
+        (xar-cpp-emit-fwd-types-loop rem (fx+ idx 1) last-ty need-fwd env stbl acc)
+        (let ((hn (str (car f))))
+          (bind (_ts traw tparams) (xar-split-type-hdr (cadr f))
+            (let ((cn (xar-cpp-decl-pascal traw cm stbl kw))
+                  (tlow (string-downcase traw)))
+              (cond
+                ((or (not (equal (get last-ty cn) idx)) (not (has need-fwd tlow)))
+                 (xar-cpp-emit-fwd-types-loop rem (fx+ idx 1) last-ty need-fwd env stbl acc))
+                ((xar-str-eq2 hn "struct" "defstruct")
+                 (bind (tvars _tpset) (xar-cpp-disambig-tparams tparams kw env stbl (list cn))
+                   (let ((tdecl (xar-cpp-fmt-tparams-decl-opts tvars t nil)))
+                     (xar-cpp-emit-fwd-types-loop rem (fx+ idx 1) last-ty need-fwd env stbl
+                       (cons (cat tdecl "struct " cn ";\n") acc)))))
+                ((xar-str-eq2 hn "data" "deftype")
+                 (let* ((vs (cddr f))
+                        (single-same (and (pairp vs) (null (cdr vs))
+                                          (let* ((v0 (car vs))
+                                                 (vraw (if (pairp v0) (str (car v0)) (str v0))))
+                                            (equal (xar-cpp-decl-pascal vraw cm stbl kw) cn))))
+                        (decl-names (xar-cpp-data-decl-names vs cn cm stbl kw single-same nil)))
+                   (bind (tvars _tpset) (xar-cpp-disambig-tparams tparams kw env stbl decl-names)
+                     (let* ((tdecl (xar-cpp-fmt-tparams-decl-opts tvars t nil))
+                            (vtypes (xar-cpp-data-variant-types vs cn tvars cm stbl kw single-same nil))
+                            (vfwds (xar-cpp-render-data-fwd-decls vs cn tvars cm stbl kw single-same nil))
+                            (alias (cond
+                                     (single-same "")
+                                     ((null vtypes) (cat tdecl "using " cn " = std::monostate;\n"))
+                                     (t (cat tdecl "using " cn " = std::variant<" (string-join vtypes ", ") ">;\n")))))
+                       (xar-cpp-emit-fwd-types-loop rem (fx+ idx 1) last-ty need-fwd env stbl
+                         (cons (cat vfwds alias) acc))))))
+                (t (xar-cpp-emit-fwd-types-loop rem (fx+ idx 1) last-ty need-fwd env stbl acc))))))))))
+
+;; Partition `forms` into Pass 1 (exports, imports, types, and modules in source order) and Pass 2 (`def`/`defmacro`/`defvar`/split module values/exprs).
+(def xar-cpp-partition-scope (forms idx raw-vals p1 p2 split-mods)
+  (if (null forms)
+    (values (reverse p1) (reverse p2) split-mods)
+    (let* ((f (car forms))
+           (rem (cdr forms))
+           (is-pair (and (pairp f) (symbolp (car f))))
+           (hn (if is-pair (str (car f)) ""))
+           (flen (if is-pair (xar-proper-list-len f) 0))
+           (is-mod (and is-pair (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))))
+      (cond
+        (is-mod
+         (if (xar-cpp-mod-refs-outer-p (cddr f) raw-vals)
+           (xar-cpp-partition-scope rem (fx+ idx 1) raw-vals
+             (cons (cons idx f) p1) (cons (cons idx f) p2) (put split-mods idx t))
+           (xar-cpp-partition-scope rem (fx+ idx 1) raw-vals
+             (cons (cons idx f) p1) p2 split-mods)))
+        ((or (xar-cpp-type-decl-form-p f)
+             (xar-trait-form-p f)
+             (and is-pair (or (equal hn "import") (equal hn "export") (equal hn "extern-c") (equal hn "export-c"))))
+         (xar-cpp-partition-scope rem (fx+ idx 1) raw-vals (cons (cons idx f) p1) p2 split-mods))
+        (t
+         (xar-cpp-partition-scope rem (fx+ idx 1) raw-vals p1 (cons (cons idx f) p2) split-mods))))))
+
+;; Build the set of `all-tys` minus `defined` (i.e. types in this scope not yet defined at the current Pass-1 point).
+(def xar-cpp-diff-sets (ks defined acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (xar-cpp-diff-sets (cdr ks) defined (if (has defined k) acc (put acc k t))))))
+
+;; Render the Pass 1 (type/import/export) half of a split `(module ...)` and return saved state for its Pass 2 half.
+(def xar-cpp-render-module-p1 (form env stbl annotate docmap doc-pfx)
+  (let* ((mname (str (cadr form)))
+         (mlow (string-downcase mname))
+         (kw (xar-env-kw env))
+         (ns (xar-cpp-fmt-mod-path mname kw))
+         (body (cddr form))
+         (menv0 (xar-env-with-mod (xar-env-with-used (xar-cpp-env-empty stbl) (xar-env-used env)) mlow (map) (map)))
+         (menv (xar-cpp-env-seed-top-defs body menv0)))
+    (bind (last-val last-ty all-tys raw-vals) (xar-cpp-scope-last-defs body 0 menv stbl (map) (map) (map) (map))
+      (bind (mp1 mp2 msplit) (xar-cpp-partition-scope body 0 raw-vals nil nil (map))
+        (let* ((need-fwd (xar-cpp-find-fwd-types body 0 last-ty all-tys (map) menv stbl (map)))
+               (type-fwds (xar-cpp-emit-fwd-types-loop body 0 last-ty need-fwd menv stbl nil)))
+          (bind (menv1 mp1-str msplit-st) (xar-cpp-render-pass1 mp1 last-ty all-tys need-fwd (map) msplit (map) stbl annotate menv docmap doc-pfx nil)
+            (let* ((p1-inner (cat type-fwds mp1-str))
+                   (p1-code (if (fx= (len p1-inner) 0)
+                              ""
+                              (cat "namespace " ns " {\n\n" p1-inner "}  // namespace " ns "\n\n")))
+                   (state (vec ns body menv1 last-val mp2 msplit msplit-st doc-pfx (fx> (len p1-code) 0))))
+              (values p1-code state))))))))
+
+;; Render Pass 1 forms (exports, imports, types, and modules in source order) before function forward decls.
+(def xar-cpp-render-pass1 (items last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx acc)
+  (if (null items)
+    (values env (bytes-concat (reverse acc)) split-states)
+    (let* ((item (car items))
+           (idx (car item))
+           (f (cdr item))
+           (rem (cdr items))
+           (hn (if (and (pairp f) (symbolp (car f))) (str (car f)) ""))
+           (kw (xar-env-kw env))
+           (cm (xar-env-curmod env)))
+      (cond
+        ((equal hn "import")
+         (let* ((env2 (xar-cpp-env-apply-import env f stbl))
+                (code (xar-cpp-render-import (cdr f) kw))
+                (next-is-imp (and (pairp rem) (pairp (cdr (car rem))) (symbolp (car (cdr (car rem))))
+                                  (equal (str (car (cdr (car rem)))) "import")))
+                (code2 (if (and (not next-is-imp) (fx> (len code) 0)) (cat code "\n") code))
+                (ann (if annotate (xar-cpp-annotate-line f) "")))
+           (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env2 docmap doc-pfx
+             (cons code2 (cons ann acc)))))
+        ((equal hn "export")
+         (let ((code (cat "// export: " (xar-cpp-sanitize-comment (string-join (xar-export-names (cdr f) nil) ", ") nil) "\n\n"))
+               (ann (if annotate (xar-cpp-annotate-line f) "")))
+           (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx
+             (cons code (cons ann acc)))))
+        ((equal hn "extern-c")
+         (let ((code (xar-render-extern-c f env "cpp"))
+               (ann (if annotate (xar-cpp-annotate-line f) "")))
+           (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx
+             (cons code (cons ann acc)))))
+        ((equal hn "export-c")
+         (let ((code (xar-render-export-c f env "cpp"))
+               (ann (if annotate (xar-cpp-annotate-line f) "")))
+           (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx
+             (cons code (cons ann acc)))))
+        ((xar-trait-form-p f)
+         (let ((code (xar-cpp-render-trait-env f env stbl))
+               (ann (if annotate (xar-cpp-annotate-line f) ""))
+               (doc (xar-cpp-render-docblock-for f docmap doc-pfx idx)))
+           (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx
+             (cons code (cons doc (cons ann acc))))))
+        ((equal hn "module")
+         (let ((cpfx (if (equal doc-pfx "t:") (cat "m:" (str idx) ":") "")))
+           (if (has split-mods idx)
+             (bind (p1-code mstate) (xar-cpp-render-module-p1 f env stbl annotate docmap cpfx)
+               (let* ((ann (if (and annotate (fx> (len p1-code) 0)) (xar-cpp-annotate-line f) ""))
+                      (doc (if (fx> (len p1-code) 0) (xar-cpp-render-docblock-for f docmap doc-pfx idx) ""))
+                      (acc2 (if (fx> (len p1-code) 0) (cons p1-code (cons doc (cons ann acc))) acc)))
+                 (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods (put split-states idx mstate) stbl annotate env docmap doc-pfx acc2)))
+             (let* ((code (xar-cpp-render-module-env f env stbl annotate docmap cpfx))
+                    (ann (if annotate (xar-cpp-annotate-line f) ""))
+                    (doc (xar-cpp-render-docblock-for f docmap doc-pfx idx)))
+               (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx
+                 (cons code (cons doc (cons ann acc))))))))
+        (t
+         (bind (_ts traw _tps) (xar-split-type-hdr (cadr f))
+           (let ((cn (xar-cpp-decl-pascal traw cm stbl kw))
+                 (tlow (string-downcase traw)))
+             (if (not (equal (get last-ty cn) idx))
+               (xar-cpp-render-pass1 rem last-ty all-tys fwd-types defined split-mods split-states stbl annotate env docmap doc-pfx acc)
+               (let* ((undef-set (xar-cpp-diff-sets (map-keys all-tys) defined (map)))
+                      (code (cond
+                              ((xar-str-eq2 hn "struct" "defstruct")
+                               (xar-cpp-render-defstruct-env f env stbl fwd-types undef-set))
+                              ((xar-str-eq2 hn "data" "deftype")
+                               (xar-cpp-render-data-env f env stbl fwd-types undef-set))
+                              ((equal hn "newtype")
+                               (xar-t21a-render-cpp-decl f env stbl))
+                              (t (xar-cpp-render-type-alias-env f env stbl))))
+                      (ann (if annotate (xar-cpp-annotate-line f) ""))
+                      (doc (xar-cpp-render-docblock-for f docmap doc-pfx idx)))
+                 (xar-cpp-render-pass1 rem last-ty all-tys fwd-types (put defined tlow t) split-mods split-states stbl annotate env docmap doc-pfx
+                   (cons code (cons doc (cons ann acc)))))))))))))
+
+;; Add both bare symbol and trailing `/member` suffix into `acc` so cross-module references match split-module forward decls.
+(def xar-cpp-add-member-refs (ks acc)
+  (if (null ks)
+    acc
+    (let* ((s (car ks))
+           (sl (xar-last-slash-loop s 0 (len s) -1))
+           (a1 (put acc s t))
+           (a2 (if (and (fx> sl 0) (fx< (fx+ sl 1) (len s)))
+                 (put a1 (sub s (fx+ sl 1) (len s)) t)
+                 a1)))
+      (xar-cpp-add-member-refs (cdr ks) a2))))
+
+;; Collect prototypes for functions inside a split module referenced by any earlier form in the enclosing scope.
+(def xar-cpp-collect-mod-needed-protos (body idx last-val want-refs menv stbl acc)
+  (if (null body)
+    (bytes-concat (reverse acc))
+    (let ((f (car body))
+          (kw (xar-env-kw menv))
+          (cm (xar-env-curmod menv)))
+      (bind (fraw ktag) (xar-cpp-fn-form-info f)
+        (let* ((is-surv (and (not (null fraw)) (equal (get last-val (xar-cpp-fn-name-for fraw cm kw)) idx)))
+               (proto (if (and is-surv (has want-refs fraw))
+                        (xar-cpp-render-defun-proto f ktag menv stbl)
+                        ""))
+               (acc2 (if (fx> (len proto) 0) (cons proto acc) acc)))
+          (xar-cpp-collect-mod-needed-protos (cdr body) (fx+ idx 1) last-val want-refs menv stbl acc2))))))
+
+;; Emit `namespace M { protos... }` forward decls for split modules whose functions are referenced by earlier enclosing forms.
+(def xar-cpp-emit-split-mod-fwds (forms idx split-mods split-states seen-refs stbl acc)
+  (if (null forms)
+    (bytes-concat (reverse acc))
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (if (has split-mods idx)
+        (let* ((st (get split-states idx))
+               (ns (at st 0))
+               (body (at st 1))
+               (menv1 (at st 2))
+               (mlast-val (at st 3))
+               (want (xar-cpp-add-member-refs (map-keys seen-refs) (map)))
+               (protos (xar-cpp-collect-mod-needed-protos body 0 mlast-val want menv1 stbl nil))
+               (blk (if (fx= (len protos) 0)
+                      ""
+                      (cat "namespace " ns " {\n" protos "}  // namespace " ns "\n\n")))
+               (seen2 (xar-cpp-collect-form-refs f seen-refs)))
+          (xar-cpp-emit-split-mod-fwds rem (fx+ idx 1) split-mods split-states seen2 stbl
+            (if (fx> (len blk) 0) (cons blk acc) acc)))
+        (let* ((skip (and (pairp f) (symbolp (car f)) (or (eq (car f) 'export) (eq (car f) 'import))))
+               (seen2 (if skip seen-refs (xar-cpp-collect-form-refs f seen-refs))))
+          (xar-cpp-emit-split-mod-fwds rem (fx+ idx 1) split-mods split-states seen2 stbl acc))))))
+
+;; Render the Pass 2 (value definitions, internal forward decls, and init blocks) half of a split `(module ...)`.
+(def xar-cpp-render-module-p2 (mstate stbl annotate docmap)
+  (let* ((ns (at mstate 0))
+         (body (at mstate 1))
+         (menv1 (at mstate 2))
+         (mlast-val (at mstate 3))
+         (mp2 (at mstate 4))
+         (msplit (at mstate 5))
+         (msplit-st (at mstate 6))
+         (cpfx (at mstate 7)))
+    (bind (mfn-fwds mfwd-set) (xar-cpp-collect-fwd-decls-loop body 0 mlast-val nil (map) menv1 stbl nil (map))
+      (let* ((msplit-fwds (if (fx= (len (map-keys msplit)) 0)
+                            ""
+                            (xar-cpp-emit-split-mod-fwds body 0 msplit msplit-st (map) stbl nil)))
+             (mp2-str (xar-cpp-render-pass2 mp2 mlast-val msplit-st (put stbl "__cpp_fwd_fns" mfwd-set) annotate menv1 docmap cpfx nil))
+             (inner (cat mfn-fwds msplit-fwds mp2-str)))
+        (if (fx= (len inner) 0)
+          ""
+          (cat "namespace " ns " {\n\n" inner "}  // namespace " ns "\n\n"))))))
+
+;; Render Pass 2 forms (`def`/`defmacro`/`defvar`/split module values/top-level exprs) skipping shadowed redefinitions.
+(def xar-cpp-render-pass2 (items last-val split-states stbl annotate env docmap doc-pfx acc)
+  (if (null items)
+    (bytes-concat (reverse acc))
+    (let* ((item (car items))
+           (idx (car item))
+           (f (cdr item))
+           (rem (cdr items))
+           (kw (xar-env-kw env))
+           (cm (xar-env-curmod env)))
+      (cond
+        ((xar-impl-form-p f)
+         (let ((code (xar-cpp-render-impl-env f env stbl))
+               (ann (if annotate (xar-cpp-annotate-line f) ""))
+               (doc (xar-cpp-render-docblock-for f docmap doc-pfx idx)))
+           (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx
+             (cons code (cons doc (cons ann acc))))))
+        ((xar-cpp-is-fn-or-macro-p f)
+         (bind (fraw ktag) (xar-cpp-fn-form-info f)
+           (let ((cn (xar-cpp-fn-name-for fraw cm kw)))
+             (if (not (equal (get last-val cn) idx))
+               (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx acc)
+               (let ((code (xar-cpp-render-defun-env f ktag env stbl))
+                     (ann (if annotate (xar-cpp-annotate-line f) ""))
+                     (doc (xar-cpp-render-docblock-for f docmap doc-pfx idx)))
+                 (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx
+                   (cons code (cons doc (cons ann acc)))))))))
+        ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "defvar")
+              (fx>= (xar-proper-list-len f) 2) (symbolp (cadr f)))
+         (let ((vn (xar-cpp-sanitize-ident (str (cadr f)) kw)))
+           (if (not (equal (get last-val vn) idx))
+             (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx acc)
+             (let ((vval (if (fx>= (xar-proper-list-len f) 3) (xar-cpp-render-expr (car (cddr f)) env stbl) "nullptr"))
+                   (ann (if annotate (xar-cpp-annotate-line f) ""))
+                   (doc (xar-cpp-render-docblock-for f docmap doc-pfx idx)))
+               (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx
+                 (cons (cat "inline auto " vn " = " vval ";\n\n") (cons doc (cons ann acc))))))))
+        ((and (pairp f) (symbolp (car f)) (equal (str (car f)) "module")
+              (fx>= (xar-proper-list-len f) 2) (symbolp (cadr f)))
+         (let ((mstate (if (null split-states) nil (get split-states idx))))
+           (if (not (null mstate))
+             (let* ((code (xar-cpp-render-module-p2 mstate stbl annotate docmap))
+                    (had-p1 (at mstate 8))
+                    (ann (if (and annotate (not had-p1) (fx> (len code) 0)) (xar-cpp-annotate-line f) ""))
+                    (doc (if (and (not had-p1) (fx> (len code) 0)) (xar-cpp-render-docblock-for f docmap doc-pfx idx) ""))
+                    (acc2 (if (fx> (len code) 0) (cons code (cons doc (cons ann acc))) acc)))
+               (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx acc2))
+             (let* ((cpfx (if (equal doc-pfx "t:") (cat "m:" (str idx) ":") ""))
+                    (code (xar-cpp-render-module-env f env stbl annotate docmap cpfx))
+                    (ann (if annotate (xar-cpp-annotate-line f) ""))
+                    (doc (xar-cpp-render-docblock-for f docmap doc-pfx idx)))
+               (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx
+                 (cons code (cons doc (cons ann acc))))))))
+        (t
+         (let* ((muts0 (xar-cpp-collect-muts f (map)))
+                (muts (if (fx= (len (map-keys muts0)) 0) nil muts0))
+                (stbl-in (put (xar-cpp-stbl-in-fn stbl) "__cpp_muts" muts))
+                (code (cat "[[maybe_unused]] static const int xar_init_" (str idx) " = []() -> int {\n"
+                           (xar-cpp-render-stmts (list f) "void" 1 env stbl-in nil nil)
+                           "  return 0;\n}();\n\n"))
+                (ann (if annotate (xar-cpp-annotate-line f) "")))
+           (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx
+             (cons code (cons ann acc)))))))))
+
+;; Render a full C++20 scope (top-level or namespace): type forward decls -> Pass 1 types/imports/modules -> O(N) struct/fn/macro/split-mod forward decls -> Pass 2 defs/inits.
+(def xar-cpp-render-scope (forms env stbl annotate docmap doc-pfx)
+  (bind (last-val last-ty all-tys raw-vals) (xar-cpp-scope-last-defs forms 0 env stbl (map) (map) (map) (map))
+    (bind (p1 p2 split-mods) (xar-cpp-partition-scope forms 0 raw-vals nil nil (map))
+      (let* ((need-fwd (xar-cpp-find-fwd-types forms 0 last-ty all-tys (map) env stbl (map)))
+             (type-fwds (xar-cpp-emit-fwd-types-loop forms 0 last-ty need-fwd env stbl nil)))
+        (bind (env1 p1-str split-states) (xar-cpp-render-pass1 p1 last-ty all-tys need-fwd (map) split-mods (map) stbl annotate env docmap doc-pfx nil)
+          (let ((t15-specs (xar-t15-cpp-collect-impl-decls forms env1 stbl nil)))
+            (bind (fn-fwds0 fwd-set) (xar-cpp-collect-fwd-decls-loop forms 0 last-val raw-vals (map) env1 stbl nil (map))
+              (let* ((fn-fwds (if (fx= (len fn-fwds0) 0)
+                                ""
+                                (cat (xar-cpp-collect-struct-fwds-loop forms 0 last-ty env1 stbl nil) fn-fwds0)))
+                     (split-fwds (if (fx= (len (map-keys split-mods)) 0)
+                                   ""
+                                   (xar-cpp-emit-split-mod-fwds forms 0 split-mods split-states (map) stbl nil)))
+                     (p2-str (xar-cpp-render-pass2 p2 last-val split-states (put stbl "__cpp_fwd_fns" fwd-set) annotate env1 docmap doc-pfx nil)))
+                (cat type-fwds p1-str t15-specs fn-fwds split-fwds p2-str)))))))))
+
+;; Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.
+(def xar-cpp-render-module-env (form env stbl annotate docmap doc-pfx)
+  (let* ((mname (str (cadr form)))
+         (mlow (string-downcase mname))
+         (kw (xar-env-kw env))
+         (ns (xar-cpp-fmt-mod-path mname kw))
+         (body (cddr form))
+         (menv0 (xar-env-with-mod (xar-env-with-used (xar-cpp-env-empty stbl) (xar-env-used env)) mlow (map) (map)))
+         (menv (xar-cpp-env-seed-top-defs body menv0))
+         (bstr (xar-cpp-render-scope body menv stbl annotate docmap doc-pfx)))
+    (cat "namespace " ns " {\n\n" bstr "}  // namespace " ns "\n\n")))

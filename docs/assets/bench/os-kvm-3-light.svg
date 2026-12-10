@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 376" width="390" height="376" role="img" aria-label="KVM HW-MMU: Fault &amp; Respawn">
+  <title>KVM HW-MMU: Fault &amp; Respawn</title>
+  <desc>AlienOS Ring 0 fault recovery and domain respawn vs C -O3 and Linux.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="372.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">KVM HW-MMU: Fault &amp; Respawn</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Linear · Lower is better</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">2 rows as text (gap too large)</text>
+  <text x="16.0" y="89.0" font-size="14.5" font-weight="600" fill="#57606a">Bare-metal C -O3</text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">758.1 ns</text>
+  <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="96.0" width="11.8" height="11.0" rx="4" fill="#475569"/>
+  <text x="16.0" y="127.0" font-size="14.5" font-weight="700" fill="#1f2328">AlienOS (Ring 0)</text>
+  <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">763.8 ns</text>
+  <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="134.0" width="11.9" height="11.0" rx="4" fill="#0f766e"/>
+  <text x="16.0" y="165.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien ACR supervisor</text>
+  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">22.70 us</text>
+  <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#14b8a6"/>
+  <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#57606a">Linux fork + SEGV + wait</text>
+  <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">81.33 us</text>
+  <text x="16.0" y="221.0" font-size="13.0" font-style="italic" fill="#6e7781">3.58x slower than Alien ACR supervisor</text>
+  <text x="16.0" y="237.5" font-size="13.0" font-style="italic" fill="#6e7781">too large</text>
+  <text x="16.0" y="260.5" font-size="14.5" font-weight="600" fill="#57606a">Linux spawn + SEGV</text>
+  <text x="370.0" y="260.5" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">449.6 us</text>
+  <text x="16.0" y="278.5" font-size="13.0" font-style="italic" fill="#6e7781">20x slower than Alien ACR supervisor</text>
+  <text x="16.0" y="295.0" font-size="13.0" font-style="italic" fill="#6e7781">too large for this chart</text>
+  <rect x="16.0" y="312.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="331.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">99.3% of C -O3</text>
+  <text x="193.0" y="349.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">106.5x faster vs Linux fork</text>
+</svg>

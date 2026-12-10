@@ -1,0 +1,369 @@
+;;; tests/acr/t_r12_acr_perf_ws.aln -- R12 ACR WebSocket close codes, in-place frame codec and ChaCha20 stream checks
+;;; 1. RFC 6455 Section 7.4 with the IANA close-code registry (Autobahn cases 7.7.x / 7.9.x): a raw client sends
+;;;    masked Close frames; the assigned codes 1000-1003, 1007-1014 and 3000-4999 are echoed, every other code
+;;;    (0-999, 1004-1006, 1015, the unassigned 1016-2999, 5000+) is answered with 1002, and acr-ws-close refuses to
+;;;    send an unassigned or reserved code.
+;;; 2. Frame codec: masked client frames of every length class (0-70001 bytes, 7/16/64-bit lengths) echo byte-exact,
+;;;    two masked frames pipelined in one TCP write decode in order, and a frame dribbled across TCP writes decodes
+;;;    identically (the in-place and incremental frame readers).
+;;; 3. ChaCha20-Poly1305: the RFC 8439 Section 2.4.2 encryption vector, and multi-block streams of every block
+;;;    boundary class that match an XOR against the serialized block function byte for byte.
+;;; 4. X.509 regressions: wildcard/root-dot/IP-literal DNS identities and IPv4-mapped IPv6 identities through
+;;;    acr-tls-hostname-match, then live OpenSSL handshakes: an emailProtection-only root CA, a "*.com." SAN, a
+;;;    malformed critical BasicConstraints (30 02 ff ff) are rejected and an IPv4-mapped IPv6 SAN is accepted
+;;;    ([SKIP] without openssl/timeout/mktemp).
+;;; Build: build/alien --acr --strict-types -O2 --lib-dir lib --file tests/acr/t_r12_acr_perf_ws.aln --bin <bin>
+
+(import acr_net :as net)
+(import acr_ws :as ws)
+(import acr_tls :as tls)
+
+;; Abort with a diagnostic when cond-ok is false.
+(def- assert-ok ((label str) (cond-ok bool)) -> bool
+  (if cond-ok
+    t
+    (error (cat "t_r12 FAIL: " label))))
+
+;; Unwrap an optional value or abort with label.
+(def- (require-val v) ((label str) (val (? v))) -> v
+  (if (null val)
+    (error (cat "t_r12 FAIL: " label " returned nil"))
+    val))
+
+;; Encode an unsigned 16-bit value big-endian.
+(def- u16-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Convert one hexadecimal digit code to its value.
+(def- hex-digit ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    (t (fx- c 55))))
+
+;; Decode lowercase or uppercase hexadecimal text, building the byte list from the end.
+(def- hex-to-bytes-loop ((s str) (i i64) (acc (list str))) -> str
+  (if (fx< i 0)
+    (bytes-concat acc)
+    (hex-to-bytes-loop s (fx- i 2)
+      (cons (bytes-byte (fxor (fxshl (hex-digit (byte s i)) 4) (hex-digit (byte s (fx+ i 1))))) acc))))
+
+;; Decode an even-length hexadecimal fixture.
+(def- hex-to-bytes ((s str)) -> str
+  (hex-to-bytes-loop s (fx- (len s) 2) nil))
+
+;; Build a deterministic n-byte payload covering every byte value (i * 7 + 3 mod 256).
+(def- pattern-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (pattern-loop (fx+ i 1) n (cons (bytes-byte (fxand (fx+ (fx* i 7) 3) 255)) acc))))
+
+;; Return the deterministic n-byte payload.
+(def- pattern ((n i64)) -> str
+  (pattern-loop 0 n nil))
+
+;; XOR-mask payload with a 4-byte key byte by byte (an oracle independent of the library's word masking).
+(def- xor-mask-bytes ((data str) (mask str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (xor-mask-bytes data mask (fx+ i 1) n
+      (cons (bytes-byte (fxxor (byte data i) (byte mask (fxand i 3)))) acc))))
+
+;; Build a raw masked client frame (opcode b0, mask key "AB\x01\xfe") with the minimal length encoding.
+(def- raw-masked-frame ((b0 i64) (payload str)) -> str
+  (let* ((plen (len payload))
+         (mask (cat "AB" (bytes-byte 1) (bytes-byte 254)))
+         (len-hdr (cond
+                    ((fx<= plen 125) (bytes-byte (fxor 128 plen)))
+                    ((fx<= plen 65535) (cat (bytes-byte 254) (u16-be plen)))
+                    (t (cat (bytes-byte 255) (bytes-u32 0) (u16-be (fxshr plen 16)) (u16-be (fxand plen 65535)))))))
+    (cat (bytes-byte b0) len-hdr mask (xor-mask-bytes payload mask 0 plen nil))))
+
+;; Read from fd until buf holds at least n bytes (or the peer stops sending).
+(def- read-at-least ((fd i64) (buf str) (n i64)) -> str !io
+  (if (fx>= (len buf) n)
+    buf
+    (let ((chunk (net/acr-tcp-read-opt fd 65536 5000)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        buf
+        (read-at-least fd (cat buf chunk) n)))))
+
+;; Perform a raw HTTP WebSocket upgrade, returning (fd . bytes received after the response headers).
+(def- raw-ws-handshake ((port i64)) -> (pair i64 str) !io
+  (let* ((fd (require-val "connect" (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+         (req (cat "GET / HTTP/1.1\r\n"
+                   "Host: 127.0.0.1:" (str port) "\r\n"
+                   "Upgrade: websocket\r\n"
+                   "Connection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                   "Sec-WebSocket-Version: 13\r\n\r\n"))
+         (nw (net/acr-tcp-write-opt fd req 5000))
+         (_w (assert-ok "handshake-write" (and (not (null nw)) (fx= nw (len req)))))
+         (buf (read-at-least fd "" 50))
+         (sep (string-find buf "\r\n\r\n" 0))
+         (_s (assert-ok "handshake-response" (fx>= sep 0))))
+    (cons fd (sub buf (fx+ sep 4) (len buf)))))
+
+;; Decode one unmasked server frame at the start of buf: (opcode payload rest), or nil when incomplete.
+(def- parse-server-frame ((buf str)) -> (? (tuple i64 str str))
+  (if (fx< (len buf) 2)
+    nil
+    (let* ((op (fxand (byte buf 0) 15))
+           (len7 (fxand (byte buf 1) 127))
+           (hdr (cond ((fx<= len7 125) 2) ((fx= len7 126) 4) (t 10)))
+           (plen (cond
+                   ((fx<= len7 125) len7)
+                   ((fx= len7 126) (if (fx>= (len buf) 4) (fxor (fxshl (byte buf 2) 8) (byte buf 3)) 0))
+                   (t (if (fx>= (len buf) 10) (fxor (fxshl (byte buf 8) 8) (byte buf 9)) 0)))))
+      (if (fx< (len buf) (fx+ hdr plen))
+        nil
+        (vec op (sub buf hdr (fx+ hdr plen)) (sub buf (fx+ hdr plen) (len buf)))))))
+
+;; Read one complete unmasked server frame from fd/buf: (opcode payload rest).
+(def- read-server-frame ((fd i64) (buf str) (tries i64)) -> (tuple i64 str str) !io
+  (let ((fr (parse-server-frame buf)))
+    (cond
+      ((not (null fr)) fr)
+      ((fx<= tries 0) (error "t_r12 FAIL: server frame never completed"))
+      (t (read-server-frame fd (read-at-least fd buf (fx+ (len buf) 1)) (fx- tries 1))))))
+
+;; Send a raw masked Close frame with code and return the close code the server answers with, or -1.
+(def- close-reply-code ((port i64) (code i64)) -> i64 !io
+  (let* ((hs (raw-ws-handshake port))
+         (fd (car hs))
+         (frame (raw-masked-frame 136 (u16-be code)))
+         (nw (net/acr-tcp-write-opt fd frame 5000))
+         (_w (assert-ok "close-write" (and (not (null nw)) (fx= nw (len frame)))))
+         (fr (read-server-frame fd (cdr hs) 8)))
+    (net/acr-tcp-close fd)
+    (if (and (fx= (at fr 0) 8) (fx>= (len (at fr 1)) 2))
+      (fxor (fxshl (byte (at fr 1) 0) 8) (byte (at fr 1) 1))
+      -1)))
+
+;; Check each code in codes is answered with expected (or echoed when expected is 0).
+(def- check-close-codes ((port i64) (codes (list i64)) (expected i64)) -> i64 !io
+  (if (null codes)
+    0
+    (let* ((code (car codes))
+           (reply (close-reply-code port code))
+           (want (if (fx= expected 0) code expected)))
+      (assert-ok (cat "close-code-" (str code) "-reply-" (str reply) "-want-" (str want)) (fx= reply want))
+      (fx+ 1 (check-close-codes port (cdr codes) expected)))))
+
+;; Server handler that consumes one message (a Close frame is answered by the reader actor itself).
+(def- consume-one ((conn ws/WsConn)) -> bool !actors
+  (progn
+    (ws/acr-ws-recv conn)
+    t))
+
+;; Echo every binary or text message back as binary until the peer closes.
+(def- echo-websocket ((conn ws/WsConn)) -> bool !actors
+  (let ((m (ws/acr-ws-recv conn)))
+    (if (and (not (null m)) (or (eq (ws/wsmessage-kind m) 'binary) (eq (ws/wsmessage-kind m) 'text)))
+      (if (ws/acr-ws-send-binary conn (ws/wsmessage-data m)) (echo-websocket conn) nil)
+      t)))
+
+;; 1. Close codes: assigned codes are echoed, all others draw 1002, and the client API refuses bad codes.
+(def- test-close-codes ((opts ws/WsOpts)) -> i64 (!io !fs-ro !actors !dyn)
+  (let* ((srv (require-val "close-srv" (ws/acr-ws-serve-opts 0 consume-one opts)))
+         (port (ws/acr-ws-port srv))
+         (valid (list 1000 1001 1002 1003 1007 1008 1009 1010 1011 1012 1013 1014 3000 3999 4000 4999))
+         (invalid (list 0 999 1004 1005 1006 1015 1016 1100 2000 2999 5000 65535))
+         (nv (check-close-codes port valid 0))
+         (ni (check-close-codes port invalid 1002))
+         (esrv (require-val "echo-srv" (ws/acr-ws-serve-opts 0 echo-websocket opts)))
+         (c (require-val "api-connect" (ws/acr-ws-connect-opts "127.0.0.1" (ws/acr-ws-port esrv) "/api" opts))))
+    (assert-ok "api-rejects-unassigned-1016" (not (ws/acr-ws-close c 1016 "")))
+    (assert-ok "api-rejects-unassigned-2000" (not (ws/acr-ws-close c 2000 "")))
+    (assert-ok "api-rejects-unassigned-2999" (not (ws/acr-ws-close c 2999 "")))
+    (assert-ok "api-rejects-reserved-1015" (not (ws/acr-ws-close c 1015 "")))
+    (assert-ok "api-rejects-reserved-1005" (not (ws/acr-ws-close c 1005 "")))
+    (assert-ok "api-open-after-rejects" (ws/acr-ws-send-binary c "still-open"))
+    (let ((m (require-val "api-echo" (ws/acr-ws-recv c))))
+      (assert-ok "api-echo-data" (equal (ws/wsmessage-data m) "still-open")))
+    (assert-ok "api-accepts-1013" (ws/acr-ws-close c 1013 "try again later"))
+    (ws/acr-ws-stop esrv)
+    (ws/acr-ws-stop srv)
+    (print (cat "  close codes: echoed=" (str nv) " rejected=" (str ni) " api=ok"))
+    (fx+ nv ni)))
+
+;; Echo payloads of each size through a masked client connection and compare byte for byte.
+(def- echo-sizes ((c ws/WsConn) (sizes (list i64))) -> i64 !actors
+  (if (null sizes)
+    0
+    (let* ((data (pattern (car sizes)))
+           (_s (assert-ok (cat "echo-send-" (str (car sizes))) (ws/acr-ws-send-binary c data)))
+           (m (require-val (cat "echo-recv-" (str (car sizes))) (ws/acr-ws-recv c))))
+      (assert-ok (cat "echo-kind-" (str (car sizes))) (eq (ws/wsmessage-kind m) 'binary))
+      (assert-ok (cat "echo-bytes-" (str (car sizes))) (equal (ws/wsmessage-data m) data))
+      (fx+ 1 (echo-sizes c (cdr sizes))))))
+
+;; Write each one-byte slice of s separately with a short pause, forcing partial frames at the server.
+(def- dribble ((fd i64) (s str) (i i64)) -> bool (!io !actors)
+  (if (fx>= i (len s))
+    t
+    (progn
+      (net/acr-tcp-write-opt fd (sub s i (fx+ i 1)) 5000)
+      (recv-match ((:after 2) nil))
+      (dribble fd s (fx+ i 1)))))
+
+;; 2. Frame codec: every length class echoes exactly; pipelined and dribbled frames decode identically.
+(def- test-frame-codec ((opts ws/WsOpts)) -> i64 (!io !fs-ro !actors !dyn)
+  (let* ((srv (require-val "codec-srv" (ws/acr-ws-serve-opts 0 echo-websocket opts)))
+         (port (ws/acr-ws-port srv))
+         (c (require-val "codec-connect" (ws/acr-ws-connect-opts "127.0.0.1" port "/codec" opts)))
+         (sizes (list 0 1 3 7 8 9 15 16 17 125 126 127 128 4095 4096 4097 65535 65536 70001))
+         (n (echo-sizes c sizes))
+         (_c (ws/acr-ws-close c 1000 ""))
+         (hs (raw-ws-handshake port))
+         (fd (car hs))
+         (a (pattern 5))
+         (b (pattern 300))
+         (both (cat (raw-masked-frame 130 a) (raw-masked-frame 130 b)))
+         (nw (net/acr-tcp-write-opt fd both 5000))
+         (_w (assert-ok "pipelined-write" (and (not (null nw)) (fx= nw (len both)))))
+         (f1 (read-server-frame fd (cdr hs) 8))
+         (f2 (read-server-frame fd (at f1 2) 8))
+         (d (pattern 200))
+         (_d (dribble fd (raw-masked-frame 130 d) 0))
+         (f3 (read-server-frame fd (at f2 2) 64)))
+    (assert-ok "pipelined-first" (and (fx= (at f1 0) 2) (equal (at f1 1) a)))
+    (assert-ok "pipelined-second" (and (fx= (at f2 0) 2) (equal (at f2 1) b)))
+    (assert-ok "dribbled-frame" (and (fx= (at f3 0) 2) (equal (at f3 1) d)))
+    (net/acr-tcp-close fd)
+    (ws/acr-ws-stop srv)
+    (print (cat "  frame codec: sizes=" (str n) " pipelined=2 dribbled=1"))
+    (fx+ n 3)))
+
+;; XOR data with the concatenated blocks chacha20-block(key, ctr + i, nonce), one byte at a time; blk is the block
+;; covering off, refreshed at every 64-byte boundary.
+(def- stream-oracle ((key str) (ctr i64) (nonce str) (data str) (off i64) (blk str) (acc (list str))) -> str
+  (if (fx>= off (len data))
+    (bytes-concat (reverse acc))
+    (let ((b (if (fx= (fxand off 63) 0) (tls/chacha20-block key (fx+ ctr (fxshr off 6)) nonce) blk)))
+      (stream-oracle key ctr nonce data (fx+ off 1) b
+        (cons (bytes-byte (fxxor (byte data off) (byte b (fxand off 63)))) acc)))))
+
+;; Compare chacha20-encrypt against the block-function oracle for each length.
+(def- check-stream-lengths ((key str) (nonce str) (lens (list i64))) -> i64
+  (if (null lens)
+    0
+    (let* ((pt (pattern (car lens)))
+           (got (tls/chacha20-encrypt key 7 nonce pt))
+           (want (stream-oracle key 7 nonce pt 0 "" nil)))
+      (assert-ok (cat "chacha20-stream-len-" (str (car lens))) (equal got want))
+      (assert-ok (cat "chacha20-roundtrip-len-" (str (car lens))) (equal (tls/chacha20-encrypt key 7 nonce got) pt))
+      (fx+ 1 (check-stream-lengths key nonce (cdr lens))))))
+
+;; 3. ChaCha20: the RFC 8439 Section 2.4.2 vector plus every block-boundary class against the block oracle.
+(def- test-chacha20-stream () -> i64 !io
+  (let* ((key (hex-to-bytes "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+         (nonce (hex-to-bytes "000000000000004a00000000"))
+         (pt "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+         (want (hex-to-bytes (cat "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0b"
+                                  "f91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d8"
+                                  "07ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab7793736"
+                                  "5af90bbf74a35be6b40b8eedf2785e42874d")))
+         (_v (assert-ok "chacha20-rfc8439-2.4.2" (equal (tls/chacha20-encrypt key 1 nonce pt) want)))
+         (n (check-stream-lengths key nonce (list 0 1 3 4 5 63 64 65 127 128 129 200 1000 4103))))
+    (print (cat "  chacha20 stream: rfc8439=ok lengths=" (str n)))
+    (fx+ n 1)))
+
+;; Read OpenSSL's ephemeral listening port announcement from its stdout.
+(def- openssl-port ((proc i64) (remaining i64)) -> i64 !exec
+  (if (fx= remaining 0)
+    (error "t_r12 FAIL: OpenSSL readiness timeout")
+    (let ((line (proc-read-line proc))
+          (prefix "ACCEPT 127.0.0.1:"))
+      (cond
+        ((null line) (error "t_r12 FAIL: OpenSSL exited before binding"))
+        ((fx= (string-find line prefix 0) 0) (int (sub line (len prefix) (len line))))
+        (t (openssl-port proc (fx- remaining 1)))))))
+
+;; Serve dir/<leaf>.pem once with OpenSSL and report whether acr-tls-connect-ca accepts it for sni under the trust
+;; anchor dir/<root>.pem.
+(def- tls-accepts ((dir str) (leaf str) (root str) (sni str)) -> bool (!io !fs-ro !exec)
+  (let* ((srv (proc-spawn (list "/usr/bin/timeout" "20" "/usr/bin/openssl" "s_server" "-accept" "127.0.0.1:0"
+                            "-cert" (cat dir "/" leaf ".pem") "-key" (cat dir "/leaf.key")
+                            "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256" "-naccept" "1" "-www")))
+         (port (openssl-port srv 12))
+         (conn (tls/acr-tls-connect-ca "127.0.0.1" port sni (cat dir "/" root ".pem"))))
+    (if (not (null conn)) (tls/acr-tls-close conn) nil)
+    (proc-wait srv)
+    (not (null conn))))
+
+;; Shell script creating the X.509 fixtures in dir: a serverAuth-capable root and an emailProtection-only root, and
+;; leaves (one key, CN localhost) with a valid SAN (ok, and eleaf under the email root), a "*.com." SAN (wild), an
+;; IPv4-mapped IPv6 SAN (mapped) and a malformed critical BasicConstraints 30 02 ff ff (badbc).
+;; Backdates notBefore by 1h on OpenSSL 3.2+ (or waits 2s on older OpenSSL) so x509-now-seconds()
+;; (floor(btime) + floor(uptime), which can lag CLOCK_REALTIME by up to 1.99s without rtc0) never rejects fresh certs.
+(def- x509-fixture-script ((dir str)) -> str
+  (let ((ext "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"))
+    (cat "set -e; cd " dir "; exec >/dev/null 2>&1; "
+      "printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n' > root.ext; "
+      "printf 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nextendedKeyUsage=emailProtection\n' > eroot.ext; "
+      "printf 'subjectAltName=DNS:localhost\n" ext "' > ok.ext; "
+      "printf 'subjectAltName=DNS:*.com.\n" ext "' > wild.ext; "
+      "printf 'subjectAltName=IP:::ffff:127.0.0.1\n" ext "' > mapped.ext; "
+      "printf 'subjectAltName=DNS:localhost\nkeyUsage=critical,digitalSignature\n2.5.29.19=critical,DER:30:02:FF:FF\n'"
+      " > badbc.ext; "
+      "openssl ecparam -name prime256v1 -genkey -noout -out root.key; "
+      "openssl req -new -key root.key -out root.csr -subj /CN=R12-Root; "
+      "openssl ecparam -name prime256v1 -genkey -noout -out eroot.key; "
+      "openssl req -new -key eroot.key -out eroot.csr -subj /CN=R12-Email-Root; "
+      "openssl ecparam -name prime256v1 -genkey -noout -out leaf.key; "
+      "openssl req -new -key leaf.key -out leaf.csr -subj /CN=localhost; "
+      "NB=$(date -u -d '1 hour ago' +%Y%m%d%H%M%SZ 2>/dev/null || date -u -v-1H +%Y%m%d%H%M%SZ 2>/dev/null || true); "
+      "NA=$(date -u -d '+2 days' +%Y%m%d%H%M%SZ 2>/dev/null || date -u -v+2d +%Y%m%d%H%M%SZ 2>/dev/null || true); "
+      "if [ -n \"$NB\" ] && [ -n \"$NA\" ] && openssl x509 -help 2>&1 | grep -q -- -not_before; then "
+      "  WIN=\"-not_before $NB -not_after $NA\"; NEED_WAIT=0; "
+      "else WIN='-days 2'; NEED_WAIT=1; fi; "
+      "openssl x509 -req -in root.csr -signkey root.key -out root.pem $WIN -sha256 -extfile root.ext; "
+      "openssl x509 -req -in eroot.csr -signkey eroot.key -out eroot.pem $WIN -sha256 -extfile eroot.ext; "
+      "for n in ok wild mapped badbc; do openssl x509 -req -in leaf.csr -CA root.pem -CAkey root.key"
+      " -CAcreateserial -out $n.pem $WIN -sha256 -extfile $n.ext; done; "
+      "openssl x509 -req -in leaf.csr -CA eroot.pem -CAkey eroot.key -CAcreateserial -out eleaf.pem $WIN"
+      " -sha256 -extfile ok.ext; "
+      "if [ \"$NEED_WAIT\" = 1 ]; then sleep 2; fi")))
+
+;; 4. X.509 regressions: identity-matching unit checks, then live OpenSSL handshakes for each fixture.
+(def- test-x509-regressions () -> i64 (!io !fs-ro !exec)
+  (assert-ok "wildcard over a single-label suffix with root dot" (not (tls/acr-tls-hostname-match "bank.com." (list "*.com.") "" t)))
+  (assert-ok "wildcard with an empty label" (not (tls/acr-tls-hostname-match "a..com" (list "*..com") "" t)))
+  (assert-ok "two wildcards" (not (tls/acr-tls-hostname-match "a.b.com" (list "*.*.com") "" t)))
+  (assert-ok "IP literal in a DNS SAN" (not (tls/acr-tls-hostname-match "127.0.0.1." (list "127.0.0.1.") "" t)))
+  (assert-ok "root dot matches" (tls/acr-tls-hostname-match "www.example.com." (list "www.example.com") "" t))
+  (assert-ok "IPv4-mapped IPv6 identity"
+    (tls/acr-tls-hostname-match "::ffff:127.0.0.1" (list "0000:0000:0000:0000:0000:ffff:7f00:0001") "" t))
+  (assert-ok "IPv4-mapped IPv6 mismatch"
+    (not (tls/acr-tls-hostname-match "::ffff:127.0.0.2" (list "0000:0000:0000:0000:0000:ffff:7f00:0001") "" t)))
+  (let ((avail (sys-exec (list "/bin/sh" "-c" "test -x /usr/bin/openssl && test -x /usr/bin/timeout && test -x /usr/bin/mktemp")
+                 "")))
+    (if (not (fx= (car avail) 0))
+      (progn
+        (print "[SKIP] t_r12 live X.509 checks: openssl/timeout/mktemp not found")
+        7)
+      (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/acr-r12-x509.XXXXXXXX") ""))
+             (line (nth 1 mk))
+             (dir (sub line 0 (fx- (len line) 1)))
+             (_g (assert-ok "generate X.509 fixtures"
+                   (fx= (car (sys-exec (list "/bin/sh" "-c" (x509-fixture-script dir)) "")) 0))))
+        (assert-ok "control: valid leaf accepted" (tls-accepts dir "ok" "root" "localhost"))
+        (assert-ok "emailProtection-only root rejected" (not (tls-accepts dir "eleaf" "eroot" "localhost")))
+        (assert-ok "*.com. SAN rejected for bank.com." (not (tls-accepts dir "wild" "root" "bank.com.")))
+        (assert-ok "malformed critical BasicConstraints rejected" (not (tls-accepts dir "badbc" "root" "localhost")))
+        (assert-ok "IPv4-mapped IPv6 SAN accepted" (tls-accepts dir "mapped" "root" "::ffff:127.0.0.1"))
+        (sys-exec (list "/bin/rm" "-rf" dir) "")
+        (print "  x509 regressions: identities=7 live=5")
+        12))))
+
+;; Run every R12 check and print a single PASS line.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !exec)
+  (let* ((opts (ws/make-wsopts 1048576 5000 5000 100))
+         (n1 (test-close-codes opts))
+         (n2 (test-frame-codec opts))
+         (n3 (test-chacha20-stream))
+         (n4 (test-x509-regressions)))
+    (print (cat "PASS t_r12_acr_perf_ws: close_codes=" (str n1) " frames=" (str n2) " chacha20=" (str n3)
+             " x509=" (str n4)))
+    0))

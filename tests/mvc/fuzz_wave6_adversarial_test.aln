@@ -1,0 +1,996 @@
+;;; tests/mvc/fuzz_wave6_adversarial_test.aln -- Deterministic adversarial fuzz + chaos suite for AlienMVC Wave 6
+;;; Seeded (xorshift64) fuzzing and hostile probes across Batteries 1, 2, and 3:
+;;;   1. S3 SigV4 (storage_core): URI double-encoding, query sorting/duplicates, header canonicalization, dates, injection.
+;;;   2. Blob Storage & fs_safe (storage_core, storage, storage_active, fs_safe, service_net): polyglots, BOM/SVG/UTF-8,
+;;;      hostile filenames, namespace traversal, upload-vs-orphan-sweep, crashed uploader reservation leak, CA loading.
+;;;   3. Outbox Mailer (mail_core, mail): CRLF injection, RFC 2047 folding, 998B cap, Bcc zero-leak, TablePage rejection,
+;;;      SMTP dot-stuffing, STARTTLS fail-closed, response smuggling, 5xx DLQ vs 4xx retry bounds.
+;;;   4. Telemetry & /mvc/_dev (telemetry_core, telemetry): 50,000-event cardinality flood (<= 2,312 series), Prometheus
+;;;      label escaping, concurrent emit + scrape storms, /mvc/_dev 6-layer bypasses incl. hostile Host anti-rebinding.
+;;;   5. Unified Transport & Drain (transport_core, app_unified, unified, tls_split): hostile Origin/Host/Forwarded,
+;;;      ShutdownFlagFile symlink/0777/0775/traversal attacks, slowloris + stalled-handshake mid-drain bounded teardown.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/fuzz_wave6_adversarial_test.aln --run main
+;;; main prints "PASS fuzz_wave6_adversarial_test" with exact check count and returns 42.
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import cidr :as cidr)
+(import crypto :as crypto)
+(import fs_safe :as fss)
+(import json :as json)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.otel :as otel)
+(import web.proxy :as proxy)
+(import web.unified :as unified)
+(import mvc.core :as core)
+(import mvc.types :as mvc)
+(import mvc.controller :as ctrl)
+(import mvc.router :as router)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.job :as job)
+(import mvc.service_net :as snet)
+(import mvc.storage_core :as sc)
+(import mvc.storage_active :as sact)
+(import mvc.storage :as stor)
+(import mvc.mail_core :as mc)
+(import mvc.mail :as mail)
+(import mvc.telemetry_core :as tc)
+(import mvc.telemetry :as tel)
+(import mvc.transport_core :as trc)
+(import mvc.app :as app)
+(import mvc.app_unified :as appu)
+
+;; Abort immediately with probe label if invariant fails.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Unwrap a mandatory optional value or abort.
+(def- (need a) ((label str) (v (? a))) -> a
+  (if (null v) (error (cat "FAIL: " label)) v))
+
+;; Unwrap a mandatory Result or abort.
+(def- (must a b) ((label str) (r (res/Result a b))) -> a
+  (match r ((res/Ok v) v) ((res/Err _) (error (cat "FAIL: " label)))))
+
+;; True iff needle appears anywhere in hay.
+(def- has-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Repeat s n times into sb.
+(def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Repeat s n times.
+(def- rep ((s str) (n i64)) -> str
+  (rep-loop s n (strbuf-new (fx* (len s) (if (fx> n 0) n 0)))))
+
+;; One xorshift64 step kept inside positive 48-bit fixnum range.
+(def- rng-next ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 281474976710655))
+         (b (fxxor a (fxshr a 7)))
+         (c (fxand (fxxor b (fxshl b 17)) 281474976710655)))
+    (if (fx= c 0) 716253445566778 c)))
+
+;; Uniform index in 0..n-1 from PRNG state.
+(def- rng-pick ((x i64) (n i64)) -> i64
+  (fxmod (fxshr x 5) n))
+
+;; Build a random string of k tokens from tv, returning (string . next-state).
+(def- rand-str ((x i64) (k i64) (tv (vec str)) (sb !strbuf)) -> (pair str i64)
+  (if (fx<= k 0)
+    (cons (strbuf-to-str sb) x)
+    (let ((x1 (rng-next x)))
+      (rand-str x1 (fx- k 1) tv (strbuf-push-str! sb (at tv (rng-pick x1 (len tv))))))))
+
+;; Lookup a response header case-insensitively.
+(def- resp-hdr ((r wt/WebResp) (k str)) -> (? str)
+  (wt/req-header-get
+    (wt/make-webreq (wt/ProtoH1) "GET" "/" "" "" (wt/webresp-headers r) #() (wt/ReqEmpty) "" "" 0 "") k))
+
+;; Extract body bytes from WebResp.
+(def- resp-body ((r wt/WebResp)) -> str
+  (match (wt/webresp-body r)
+    ((wt/RespEmpty) "")
+    ((wt/RespBytes b) b)
+    ((wt/RespHtml d) (html/safehtml-bytes d))
+    ((wt/RespAssetId id) id)
+    ((wt/RespHeadLen _) "")))
+
+;; Run a filesystem cleanup helper ignoring errors.
+(def- safe-unlink ((p str)) -> bool (!fs !try)
+  (xa-try (lambda () (sys-unlink p)))
+  t)
+
+;; Execute argv via sys-exec and abort unless exit status is 0.
+(def- must-exec ((label str) (argv (list str))) -> bool !exec
+  (let ((rc (car (sys-exec argv ""))))
+    (if (fx= rc 0) t (error (cat "FAIL: " label " (exit=" (str rc) ")")))))
+
+;; ---------------------------------------------------------------------------
+;; 1. S3 SigV4 Fuzzing (storage_core.aln)
+;; ---------------------------------------------------------------------------
+
+;; Default valid path-style S3 signing configuration for probes.
+(def- s3-cfg ((path-style bool) (bucket str) (region str) (tok (? str))) -> sc/S3SigningCfg
+  (sc/make-s3signingcfg "https" "s3.example.com" 443 bucket path-style region "AKIAEXAMPLE123" "secret-key-example" tok))
+
+;; Verify every signed header contains zero CR/LF and starts with authorization.
+(def- s3-headers-clean-p ((hs (list (pair str str)))) -> bool
+  (if (null hs) t
+    (let ((k (car (car hs))) (v (cdr (car hs))))
+      (and (not (has-p k "\r")) (not (has-p k "\n"))
+           (not (has-p v "\r")) (not (has-p v "\n"))
+           (s3-headers-clean-p (cdr hs))))))
+
+;; Deterministic S3 SigV4 probes: double-encoding, query sort/dups, header fold, dates, bucket/region injection.
+(def- fuzz-s3-static () -> i64
+  (let* ((cfg (s3-cfg t "my-bucket" "us-east-1" nil))
+         (cfg-v (s3-cfg nil "my-bucket" "us-east-1" "sts-token-123"))
+         (r-enc (must "s3-enc" (sc/s3-sigv4-sign-request cfg "GET" "dir/%2F %20/~tilde/é/trail/"
+                                 (list (cons "b" "2") (cons "a" "2") (cons "a" "1") (cons "a" "1"))
+                                 (list (cons "X-Amz-Meta-Foo" "  one  \t  two  ")) "" "20240229T235959Z")))
+         (r-vh (must "s3-vh" (sc/s3-sigv4-sign-request cfg-v "PUT" "obj/a" nil nil "" "20240229T000000Z")))
+         (bad-dates (list "" "20230229T120000Z" "20241301T000000Z" "20240132T000000Z"
+                          "20240101T240000Z" "20240101T006000Z" "20240101t000000z" "20240101T000000Z1"))
+         (bad-buckets (list "" "ab" "127.0.0.1" "BadUpper" "-lead" "trail-" "a..b"
+                            "bkt/inj" "bkt\r\nX:1" (rep "a" 64)))
+         (bad-regions (list "" "us-east-1\r\n" "us/east" "us east" "us:east" (rep "a" 65)))
+         (owned-hdrs (list "Host" "Authorization" "X-Amz-Date" "X-Amz-Content-Sha256"
+                           "X-Amz-Security-Token" "Content-Length" "Transfer-Encoding" "Connection" "Expect")))
+    (chk "s3-uri-double-encode"
+      (equal (sc/signeds3request-canonical-uri r-enc)
+        "/my-bucket/dir/%252F%20%2520/~tilde/%C3%A9/trail/"))
+    (chk "s3-query-sorted-dups"
+      (equal (sc/signeds3request-canonical-query r-enc) "a=1&a=1&a=2&b=2"))
+    (chk "s3-empty-payload-sha256"
+      (equal (sc/signeds3request-payload-sha256 r-enc)
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+    (chk "s3-hdr-collapsed"
+      (has-p (cdr (car (sc/signeds3request-headers r-enc))) "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-meta-foo"))
+    (chk "s3-vh-host-and-sts"
+      (and (equal (sc/signeds3request-host r-vh) "my-bucket.s3.example.com")
+           (has-p (cdr (car (sc/signeds3request-headers r-vh))) "x-amz-security-token")))
+    (chk "s3-vh-rejects-dot-bucket"
+      (res/err-p (sc/s3-sigv4-sign-request (s3-cfg nil "my.bucket" "us-east-1" nil) "GET" "k" nil nil "" "20240229T000000Z")))
+    (chk "s3-dup-case-hdr-err"
+      (res/err-p (sc/s3-sigv4-sign-request cfg "GET" "k" nil
+                   (list (cons "X-Foo" "1") (cons "x-foo" "2")) "" "20240229T000000Z")))
+    (chk "s3-crlf-hdr-err"
+      (res/err-p (sc/s3-sigv4-sign-request cfg "GET" "k" nil
+                   (list (cons "X-Foo" "a\r\nEvil: 1")) "" "20240229T000000Z")))
+    (chk "s3-empty-key-err" (res/err-p (sc/s3-sigv4-sign-request cfg "GET" "" nil nil "" "20240229T000000Z")))
+    (chk "s3-long-key-err" (res/err-p (sc/s3-sigv4-sign-request cfg "GET" (rep "a" 1025) nil nil "" "20240229T000000Z")))
+    (fx+ 10 (fx+ (check-s3-dates cfg bad-dates 0)
+                 (fx+ (check-s3-buckets bad-buckets 0)
+                      (fx+ (check-s3-regions bad-regions 0)
+                           (check-s3-owned cfg owned-hdrs 0)))))))
+
+;; Verify each malformed x-amz-date string is rejected.
+(def- check-s3-dates ((cfg sc/S3SigningCfg) (xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "s3-bad-date:" (car xs)) (res/err-p (sc/s3-sigv4-sign-request cfg "GET" "k" nil nil "" (car xs))))
+      (check-s3-dates cfg (cdr xs) (fx+ n 1)))))
+
+;; Verify each malformed bucket name is rejected.
+(def- check-s3-buckets ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "s3-bad-bkt:" (car xs))
+        (res/err-p (sc/s3-sigv4-sign-request (s3-cfg t (car xs) "us-east-1" nil) "GET" "k" nil nil "" "20240229T000000Z")))
+      (check-s3-buckets (cdr xs) (fx+ n 1)))))
+
+;; Verify each malformed region string is rejected.
+(def- check-s3-regions ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "s3-bad-reg:" (car xs))
+        (res/err-p (sc/s3-sigv4-sign-request (s3-cfg t "my-bucket" (car xs) nil) "GET" "k" nil nil "" "20240229T000000Z")))
+      (check-s3-regions (cdr xs) (fx+ n 1)))))
+
+;; Verify each signer-owned header is rejected when supplied as an extra header.
+(def- check-s3-owned ((cfg sc/S3SigningCfg) (xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "s3-owned-hdr:" (car xs))
+        (res/err-p (sc/s3-sigv4-sign-request cfg "GET" "k" nil (list (cons (car xs) "val")) "" "20240229T000000Z")))
+      (check-s3-owned cfg (cdr xs) (fx+ n 1)))))
+
+;; Fuzz 1,000 seeded random S3 keys, query pairs, and extra headers, counting only actual chk calls.
+(def- fuzz-s3-random ((cfg sc/S3SigningCfg) (tv (vec str)) (x i64) (left i64) (cnt i64) (ok-cnt i64)) -> i64
+  (if (fx<= left 0)
+    (progn
+      (chk "s3-rand-ok-coverage" (fx>= ok-cnt 100))
+      (fx+ cnt 1))
+    (let* ((p1 (rand-str x (fx+ 1 (rng-pick x 8)) tv (strbuf-new 32)))
+           (p2 (rand-str (cdr p1) (fx+ 1 (rng-pick (cdr p1) 4)) tv (strbuf-new 16)))
+           (p3 (rand-str (cdr p2) (fx+ 1 (rng-pick (cdr p2) 4)) tv (strbuf-new 16)))
+           (r (sc/s3-sigv4-sign-request cfg "GET" (car p1)
+                (list (cons (car p2) (car p3)) (cons "z" "1"))
+                (list (cons "x-amz-meta-v" (car p3))) (car p2) "20240229T123456Z")))
+      (match r
+        ((res/Err _) (fuzz-s3-random cfg tv (rng-next (cdr p3)) (fx- left 1) cnt ok-cnt))
+        ((res/Ok signed)
+         (chk "s3-rand-clean-hdrs" (s3-headers-clean-p (sc/signeds3request-headers signed)))
+         (chk "s3-rand-target-clean"
+           (let ((tgt (sc/s3-request-target signed)))
+             (and (not (has-p tgt "\r")) (not (has-p tgt "\n")) (not (has-p tgt " ")))))
+         (fuzz-s3-random cfg tv (rng-next (cdr p3)) (fx- left 1) (fx+ cnt 2) (fx+ ok-cnt 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Blob Storage, Polyglots, UTF-8, Filenames, fs_safe & Live Active Sweep
+;; ---------------------------------------------------------------------------
+
+;; Verify storage-download-resp enforces attachment, nosniff, sandbox CSP, and no-store on any raw filename.
+(def- check-download-hardening ((mime str) (raw-name str) (bytes str)) -> bool
+  (let* ((resp (sc/storage-download-resp mime raw-name bytes))
+         (cd (or (resp-hdr resp "content-disposition") ""))
+         (xcto (or (resp-hdr resp "x-content-type-options") ""))
+         (csp (or (resp-hdr resp "content-security-policy") ""))
+         (cc (or (resp-hdr resp "cache-control") "")))
+    (and (string-eq-at cd 0 "attachment; filename=\"")
+         (not (has-p cd "\r")) (not (has-p cd "\n"))
+         (fx< (bytes-find-byte cd 0 0) 0)
+         (not (has-p cd "../"))
+         (equal xcto "nosniff")
+         (equal csp "default-src 'none'; sandbox")
+         (equal cc "private, no-store"))))
+
+;; Fuzz polyglot headers, SVG/HTML/BOM bypasses, invalid UTF-8, hostile filenames, namespaces, and MemStorePure.
+(def- fuzz-storage-static ((tv (vec str))) -> i64
+  (let* ((bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+         (png-poly (cat (bytes-byte 137) "PNG\r\n" (bytes-byte 26) "\n<script>alert(1)</script>"))
+         (jpg-poly (cat (bytes-byte 255) (bytes-byte 216) (bytes-byte 255) "<html><script>x</script></html>"))
+         (pdf-poly "%PDF-1.7\n<script>alert(1)</script>")
+         ;; Active HTML/SVG/BOM/overlong-UTF-8/surrogate/NUL payloads that must NEVER sniff as text/plain.
+         (bad-text (list
+                     "<svg onload=alert(1)>" "  <script>alert(1)</script>"
+                     (cat bom "<script>alert(1)</script>")
+                     ;; Regression for Bug 3: space before BOM and double BOM must NOT bypass active-prefix screening.
+                     (cat " " bom "<script>alert(1)</script>")
+                     (cat bom bom "<svg onload=alert(1)>")
+                     (cat "\t" bom " \n" bom "<!DOCTYPE html>")
+                     (cat "ok" (bytes-byte 0) "nul")
+                     (cat "ok" (bytes-byte 12) "ff")
+                     (cat "ok" (bytes-byte 127) "del")
+                     (cat (bytes-byte 192) (bytes-byte 175))
+                     (cat (bytes-byte 224) (bytes-byte 128) (bytes-byte 175))
+                     (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))
+                     (cat (bytes-byte 237) (bytes-byte 191) (bytes-byte 191))
+                     (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))
+                     (bytes-byte 255)))
+         (bad-ns (list "" "../t-1" "t-1/.." "T-1" "-t1" "_t1" "a.b" "a\\b"
+                       (cat "t" (bytes-byte 0)) (rep "a" 64)))
+         (bad-names (list "" "." ".." "..." "../etc/passwd" "..\\..\\win.ini" "a/b/../c.txt"
+                          (cat "evil" (bytes-byte 0) ".png") "a\"b;c\\d.txt"
+                          "evil\r\nSet-Cookie: a=1" (rep "x" 300)
+                          (cat (bytes-byte 192) (bytes-byte 175) "a.txt")
+                          (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "a.txt")))
+         ;; MemStorePure 0-byte, exact max-bytes, max-bytes+1, dup 409, delete reclaim.
+         (k1 (must "k1" (sc/storage-object-key "t-1" (rep "a" 64) (sc/storage-generation-id 1))))
+         (k2 (must "k2" (sc/storage-object-key "t-1" (rep "b" 64) (sc/storage-generation-id 2))))
+         (k3 (must "k3" (sc/storage-object-key "t-1" (rep "c" 64) (sc/storage-generation-id 3))))
+         (m0 (sc/mem-store-new 16))
+         (m1 (must "m-put-0" (sc/mem-store-put m0 k1 "")))
+         (m2 (must "m-put-exact" (sc/mem-store-put m1 k2 (rep "x" 16))))
+         (m3 (sc/mem-store-delete m2 k2)))
+    (chk "poly-png-dl" (and (equal (sc/storage-sniff-mime png-poly nil) "image/png")
+                            (check-download-hardening "image/png" "x.png" png-poly)))
+    (chk "poly-jpg-dl" (and (equal (sc/storage-sniff-mime jpg-poly nil) "image/jpeg")
+                            (check-download-hardening "image/jpeg" "x.jpg" jpg-poly)))
+    (chk "poly-pdf-dl" (and (equal (sc/storage-sniff-mime pdf-poly nil) "application/pdf")
+                            (check-download-hardening "application/pdf" "x.pdf" pdf-poly)))
+    (chk "plain-text-ok" (equal (sc/storage-sniff-mime "Hello, world!\n" t) "text/plain"))
+    (chk "plain-text-disallowed" (null (sc/storage-sniff-mime "Hello, world!\n" nil)))
+    (chk "mem-get-empty" (equal (sc/mem-store-get m1 k1) ""))
+    (chk "mem-dup-409" (match (sc/mem-store-put m1 k1 "") ((res/Err e) (fx= (sc/storageerr-status e) 409)) (_ nil)))
+    (chk "mem-over-413" (match (sc/mem-store-put m2 k3 "a") ((res/Err e) (fx= (sc/storageerr-status e) 413)) (_ nil)))
+    (chk "mem-reclaim-ok" (and (fx= (sc/memstorepure-total-bytes m3) 0)
+                               (res/ok-p (sc/mem-store-put m3 k3 (rep "y" 16)))))
+    (fx+ 9 (fx+ (check-bad-text bad-text 0)
+                (fx+ (check-bad-ns bad-ns 0)
+                     (fx+ (check-bad-names bad-names 0)
+                          (fuzz-random-filenames tv 44556677 1000 0)))))))
+
+;; Verify every hostile text payload returns nil from storage-sniff-mime even with allow-plain-text=t.
+(def- check-bad-text ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "bad-text-" (str n)) (null (sc/storage-sniff-mime (car xs) t)))
+      (check-bad-text (cdr xs) (fx+ n 1)))))
+
+;; Verify every hostile namespace string is rejected by storage-namespace-p.
+(def- check-bad-ns ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "bad-ns:" (car xs)) (not (sc/storage-namespace-p (car xs))))
+      (check-bad-ns (cdr xs) (fx+ n 1)))))
+
+;; Verify every hostile filename yields hardened Content-Disposition headers.
+(def- check-bad-names ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "bad-name-" (str n)) (check-download-hardening "image/png" (car xs) "x"))
+      (check-bad-names (cdr xs) (fx+ n 1)))))
+
+;; Fuzz 1,000 random hostile filenames through storage-download-resp.
+(def- fuzz-random-filenames ((tv (vec str)) (x i64) (left i64) (cnt i64)) -> i64
+  (if (fx<= left 0) cnt
+    (let ((p (rand-str x (fx+ 1 (rng-pick x 10)) tv (strbuf-new 64))))
+      (chk "rand-fn-hardened" (check-download-hardening "application/pdf" (car p) "x"))
+      (fuzz-random-filenames tv (rng-next (cdr p)) (fx- left 1) (fx+ cnt 1)))))
+
+;; Poll until active lease for key is reclaimed after uploader actor crash (bounded to 500 ms).
+(def- await-lease-reclaimed ((reg sact/ActiveUploads) (key sc/ObjectKey) (tries i64)) -> bool (!io !actors !try)
+  (cond
+    ((not (sact/busy! reg key)) t)
+    ((fx<= tries 0) nil)
+    (t (recv-match ((:after 10) nil)) (await-lease-reclaimed reg key (fx- tries 1)))))
+
+;; Exercise live fs_safe confinement, service_net CA loading (Bug 4), crashed uploader reservation reclamation,
+;; and concurrent upload-vs-orphan-sweep interleaving.
+(def- fuzz-storage-live ((root str)) -> i64 (!io !actors !fs !fs-ro !exec !try)
+  (let* ((safe-dir (cat root "/fs_safe"))
+         (outside (cat root "/outside.txt"))
+         (link-out (cat safe-dir "/escape"))
+         (ca-file (cat root "/test-ca.pem"))
+         (bad-ca (cat root "/bad-ca.txt"))
+         (pem-txt "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END CERTIFICATE-----\n")
+         (_mk1 (sys-mkdir safe-dir))
+         (fd1 (fd-open outside 77 384))
+         (_w1 (if (fx>= fd1 0) (progn (fd-pwrite fd1 "secret" 0) (fd-close fd1)) 0))
+         (fd2 (fd-open ca-file 77 384))
+         (_w2 (if (fx>= fd2 0) (progn (fd-pwrite fd2 pem-txt 0) (fd-close fd2)) 0))
+         (fd3 (fd-open bad-ca 77 384))
+         (_w3 (if (fx>= fd3 0) (progn (fd-pwrite fd3 "not a certificate" 0) (fd-close fd3)) 0))
+         (_sl (must-exec "ln-escape" (list "ln" "-s" "--" outside link-out)))
+         ;; fs_safe symlink escape, traversal, NUL, and trailing slash checks.
+         (r-esc (fss/resolve-canonical safe-dir "escape"))
+         (r-trav (fss/resolve-canonical safe-dir "../outside.txt"))
+         (r-nul (fss/resolve-canonical safe-dir (cat "a" (bytes-byte 0) "b")))
+         (r-ok (fss/resolve-canonical safe-dir "newfile.txt"))
+         ;; Regression for Bug 4: service_net/load-ca-or-system loads PEM from file path and fails closed on bad paths.
+         (ca-loaded (snet/load-ca-or-system ca-file))
+         (ca-bad (snet/load-ca-or-system bad-ca))
+         (ca-miss (snet/load-ca-or-system (cat root "/missing-ca.pem")))
+         (ca-inline (snet/load-ca-or-system pem-txt))
+         ;; Crashed uploader actor reservation & lease leak check.
+         (reg (sact/active-start))
+         (k-live (must "k-live" (sc/storage-object-key "t-1" (rep "1" 64) (sc/storage-generation-id 10))))
+         ((parent (pid bool)) (self))
+         (_crasher (spawn (lambda () -> bool
+                            (let ((r1 (sact/reserve! reg 200000000))
+                                  (r2 (sact/begin! reg k-live)))
+                              (send parent (and (not (null r1)) (not (null r2))))
+                              (error "simulated uploader crash")))
+                          nil))
+         (got-acq (recv-match (ok ok) ((:after 2000) nil)))
+         ;; Poll up to 500 ms for DOWN notification to reclaim the crashed actor's 200 MiB reservation and lease.
+         (not-busy (await-lease-reclaimed reg k-live 50))
+         (reclaimed (sact/reserve! reg 200000000)))
+    (if (not (null reclaimed)) (sact/end! reg reclaimed) nil)
+    ;; Concurrent upload-vs-orphan-sweep interleaving against LocalFsStore + Tier2 DB.
+    (let* ((blobs-dir (cat root "/blobs"))
+           (_mk2 (sys-mkdir blobs-dir))
+           (db (must "db-create" (mig/disk-db-create (cat root "/db") "1122334455667788" (mig/DurableTier2Sync) 0)))
+           (migrated (mig/migrate-up! db nil 1700000000))
+           (repo (must "repo-start" (mdl/mvc-repo-start-cfg (car migrated) nil (mdl/make-mvcrepocfg 1 nil nil 0 t 5000))))
+           (store (must "local-init" (stor/storage-local-init blobs-dir 1048576)))
+           ;; Plant an orphan blob at gen 1 directly on disk.
+           (k-orph (must "k-orph" (sc/storage-object-key "t-1" (rep "a" 64) (sc/storage-generation-id 1))))
+           (d1 (cat blobs-dir "/t-1")) (d2 (cat d1 "/aa")) (d3 (cat d2 "/aa"))
+           (_m1 (sys-mkdir d1)) (_m2 (sys-mkdir d2)) (_m3 (sys-mkdir d3))
+           (orph-p (cat d3 "/" (rep "a" 64) "-" (sc/storage-generation-id 1)))
+           (fdo (fd-open orph-p 77 384))
+           (_wo (if (fx>= fdo 0) (progn (fd-pwrite fdo "orphan" 0) (fd-close fdo)) 0))
+           ;; Hold an active lease on gen 2 in another actor while sweep runs: gen 1 is swept, gen 2 survives!
+           (k-act (must "k-act" (sc/storage-object-key "t-1" (rep "b" 64) (sc/storage-generation-id 2))))
+           (d2b (cat d1 "/bb")) (d3b (cat d2b "/bb"))
+           (_mb1 (sys-mkdir d2b)) (_mb2 (sys-mkdir d3b))
+           (act-p (cat d3b "/" (rep "b" 64) "-" (sc/storage-generation-id 2)))
+           (fda (fd-open act-p 77 384))
+           (_wa (if (fx>= fda 0) (progn (fd-pwrite fda "inflight" 0) (fd-close fda)) 0))
+           (swept (must "sweep-orphans" (stor/storage-local-sweep-orphans! repo store 1)))
+           (orph-gone (null (sys-lstat orph-p))))
+      (sact/active-stop reg)
+      (stor/storage-stop store)
+      (mdl/mvc-repo-stop repo)
+      (chk "fs-safe-reject-symlink-escape" (not (car r-esc)))
+      (chk "fs-safe-reject-traversal" (not (car r-trav)))
+      (chk "fs-safe-reject-nul" (not (car r-nul)))
+      (chk "fs-safe-allow-child" (car r-ok))
+      (chk "snet-ca-file-ok" (equal ca-loaded pem-txt))
+      (chk "snet-ca-bad-empty" (equal ca-bad ""))
+      (chk "snet-ca-miss-empty" (equal ca-miss ""))
+      (chk "snet-ca-inline-ok" (equal ca-inline pem-txt))
+      (chk "crash-acquired" got-acq)
+      (chk "crash-reservation-reclaimed" (not (null reclaimed)))
+      (chk "crash-lease-reclaimed" not-busy)
+      (chk "sweep-removed-orphans" (and (fx>= swept 1) orph-gone))
+      12)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Outbox Mailer Fuzzing (mail_core.aln, mail.aln)
+;; ---------------------------------------------------------------------------
+
+;; Build a baseline EmailDraft with custom subject and headers.
+(def- mk-draft ((from str) (to (list str)) (cc (list str)) (bcc (list str)) (subj str) (hdrs (list (pair str str)))) -> mc/EmailDraft
+  (mc/make-emaildraft from to cc bcc nil subj hdrs))
+
+;; Verify every CRLF-delimited line in wire is <= 998 bytes and no continuation line is whitespace-only.
+(def- check-rfc5322-lines ((wire str) (i i64) (in-headers bool)) -> bool
+  (if (fx>= i (len wire)) t
+    (let* ((eol (string-find wire "\r\n" i))
+           (end (if (fx< eol 0) (len wire) eol))
+           (line (sub wire i end))
+           (next (if (fx< eol 0) (len wire) (fx+ eol 2))))
+      (cond
+        ((fx> (len line) 998) nil)
+        ((and in-headers (fx= (len line) 0)) (check-rfc5322-lines wire next nil))
+        ((and in-headers (fx> (len line) 0) (fx= (byte line 0) 32) (equal (wt/trim-ows line) "")) nil)
+        (t (check-rfc5322-lines wire next in-headers))))))
+
+;; Verify dot-stuffed SMTP data never contains an unescaped "\r\n.\r\n" terminator and starts without bare ".".
+(def- dot-stuff-safe-p ((raw str)) -> bool
+  (let ((s (mc/mail-smtp-dot-stuff raw)))
+    (and (not (and (fx>= (len s) 1) (fx= (byte s 0) 46) (or (fx= (len s) 1) (not (fx= (byte s 1) 46)))))
+         (not (has-p s "\r\n.\r\n"))
+         (not (and (fx>= (len s) 3) (equal (sub s (fx- (len s) 3) (len s)) "\r\n."))))))
+
+;; Deterministic mailer probes: CRLF injection, RFC 2047 folding, 998B boundary, Bcc zero-leak, TablePage, dot-stuffing.
+(def- fuzz-mail-static ((tv (vec str))) -> i64
+  (let* ((date "Thu, 01 Jan 1970 00:00:00 +0000")
+         (mid "<abc@example.com>")
+         (d-ok (mk-draft "sender@example.com" (list "to@example.com") (list "cc@example.com")
+                 (list "secret-bcc@hidden.example") "Hello 世界 🎉 =?UTF-8?Q?inject?="
+                 (list (cons "X-Custom" (cat (rep "word " 200) "end")))))
+         (em-ok (must "mail-build-ok" (mc/mail-build d-ok "Body line\r\n.\r\nStill body\n.\nEnd" nil)))
+         (wire (must "mail-render-ok" (mc/mail-render-rfc5322 em-ok date mid)))
+         (pjson (must "mail-pjson-ok" (mc/mail-render-provider-json em-ok date mid)))
+         ;; Deferred TablePage must fail closed with MailErrHtmlNotMaterialized.
+         (tpage (html/html-render-table-page-safe "T" 0 1 (lambda ((i i64)) -> str (str i))
+                  (lambda ((i i64)) -> str "/u") "go"))
+         (bad-drafts
+           (list
+             (mk-draft "bad\r\n@example.com" (list "to@example.com") nil nil "s" nil)
+             (mk-draft "s@example.com" (list "to@example.com\r\nBcc: e@x.com") nil nil "s" nil)
+             (mk-draft "s@example.com" (list "to@example.com") (list "cc\n@example.com") nil "s" nil)
+             (mk-draft "s@example.com" (list "to@example.com") nil (list "bcc\r@example.com") "s" nil)
+             (mk-draft "s@example.com" (list "to@example.com") nil nil "bad\r\nBcc: e@x.com" nil)
+             (mk-draft "s@example.com" (list "to@example.com") nil nil "bad\nsubject" nil)
+             (mk-draft "s@example.com" (list "to@example.com") nil nil "bad\tsubject" nil)
+             (mk-draft "s@example.com" (list "to@example.com") nil nil (cat "bad" (bytes-byte 0)) nil)
+             (mk-draft "s@example.com" (list "to@example.com") nil nil "ok" (list (cons "Bcc" "e@x.com")))
+             (mk-draft "s@example.com" (list "to@example.com") nil nil "ok" (list (cons "BCC" "e@x.com")))
+             (mk-draft "s@example.com" (list "to@example.com") nil nil "ok" (list (cons "From" "e@x.com")))
+             (mk-draft "s@example.com" (list "to@example.com") nil nil "ok" (list (cons "Resent-Bcc" "e@x.com")))
+             (mk-draft "s@example.com" (list "to@example.com") nil nil "ok" (list (cons "X-A" "v\r\nX-B: 1")))
+             (mk-draft "s@example.com" (list "to@example.com") nil nil "ok" (list (cons "X-A" (rep "a" 999))))
+             (mk-draft "s@example.com" (list "to@example.com") nil nil "ok" (list (cons "X-A" (rep " " 1000))))
+             (mk-draft "s@example.com" (list "to@example.com") nil nil (rep "a" 999) nil)))
+         ;; Exact 998B line boundary with long foldable header and multibyte UTF-8 subject.
+         (d-998 (mk-draft "s@example.com" (list "to@example.com") nil nil (rep "🎉" 60)
+                  (list (cons "X-Fit" (cat (rep "a" 990) " b")))))
+         (em-998 (must "mail-998" (mc/mail-build d-998 "ok" nil)))
+         (wire-998 (must "wire-998" (mc/mail-render-rfc5322 em-998 date mid))))
+    (chk "mail-lines-valid" (check-rfc5322-lines wire 0 t))
+    (chk "mail-998-lines-valid" (check-rfc5322-lines wire-998 0 t))
+    (chk "mail-bcc-zero-leak-wire" (not (has-p wire "secret-bcc@hidden.example")))
+    (chk "mail-bcc-in-envelope-only"
+      (let* ((parsed (json/parse-unique pjson))
+             (m (cdr parsed)))
+        (and (car parsed) (mapp m)
+             (not (has-p (str (get m "message")) "secret-bcc@hidden.example"))
+             (has-p pjson "secret-bcc@hidden.example"))))
+    (chk "mail-tablepage-rejected"
+      (match (mc/mail-build (mk-draft "s@example.com" (list "t@example.com") nil nil "s" nil) "" tpage)
+        ((res/Err (mc/MailErrHtmlNotMaterialized)) t) (_ nil)))
+    (chk "mail-dot-stuff-0" (dot-stuff-safe-p "."))
+    (chk "mail-dot-stuff-crlf" (dot-stuff-safe-p "a\r\n.\r\nb\r\n.\r\n"))
+    (chk "mail-dot-stuff-lf" (dot-stuff-safe-p ".\n.\n.."))
+    (chk "mail-dot-stuff-cr" (dot-stuff-safe-p ".\r.\r"))
+    (chk "mail-dot-stuff-wire" (dot-stuff-safe-p wire))
+    (fx+ 10 (fx+ (check-bad-drafts bad-drafts 0)
+                 (fuzz-random-mail tv 77889911 1000 0 0)))))
+
+;; Verify every hostile EmailDraft in xs is rejected by mail-build.
+(def- check-bad-drafts ((xs (list mc/EmailDraft)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "bad-draft-" (str n)) (res/err-p (mc/mail-build (car xs) "ok" nil)))
+      (check-bad-drafts (cdr xs) (fx+ n 1)))))
+
+;; Fuzz 1,000 random email subjects, headers, and bodies, counting only actual chk calls.
+(def- fuzz-random-mail ((tv (vec str)) (x i64) (left i64) (cnt i64) (ok-cnt i64)) -> i64
+  (if (fx<= left 0)
+    (progn
+      (chk "mail-rand-ok-coverage" (fx>= ok-cnt 50))
+      (fx+ cnt 1))
+    (let* ((p1 (rand-str x (fx+ 1 (rng-pick x 10)) tv (strbuf-new 32)))
+           (p2 (rand-str (cdr p1) (fx+ 1 (rng-pick (cdr p1) 10)) tv (strbuf-new 32)))
+           (d (mk-draft "s@example.com" (list "t@example.com") nil (list "bcc-secret@hidden.test")
+                (car p1) (list (cons "X-Fuzz" (car p2))))))
+      (match (mc/mail-build d (car p2) nil)
+        ((res/Err _) (fuzz-random-mail tv (rng-next (cdr p2)) (fx- left 1) cnt ok-cnt))
+        ((res/Ok em)
+         (let ((w (must "rand-mail-render" (mc/mail-render-rfc5322 em "Thu, 01 Jan 1970 00:00:00 +0000" "<r@example.com>"))))
+           (chk "rand-mail-lines" (check-rfc5322-lines w 0 t))
+           (chk "rand-mail-no-bcc" (not (has-p w "bcc-secret@hidden.test")))
+           (chk "rand-mail-dot-stuff" (dot-stuff-safe-p w))
+           (fuzz-random-mail tv (rng-next (cdr p2)) (fx- left 1) (fx+ cnt 3) (fx+ ok-cnt 1))))))))
+
+;; Scripted SMTP server sending a list of replies per command on one socket.
+(def- smtp-chaos-conn ((fd i64) (replies (list str))) -> bool !io
+  (if (null replies) (progn (net/acr-tcp-close fd) t)
+    (progn
+      (net/acr-tcp-write-opt fd (car replies) 1000)
+      (if (null (cdr replies))
+        (progn (net/acr-tcp-close fd) t)
+        (let ((cmd (net/acr-tcp-read-opt fd 4096 1000)))
+          (if (or (null cmd) (equal cmd "")) (progn (net/acr-tcp-close fd) t)
+            (smtp-chaos-conn fd (cdr replies))))))))
+
+;; Serve one scripted SMTP session per scenario in scenarios.
+(def- smtp-chaos-server ((listener i64) (scenarios (list (list str)))) -> bool (!io !actors)
+  (if (null scenarios) t
+    (let ((fd (net/acr-tcp-accept-opt listener 4000)))
+      (if (null fd) nil
+        (progn
+          (smtp-chaos-conn fd (car scenarios))
+          (smtp-chaos-server listener (cdr scenarios)))))))
+
+;; Exercise live SMTP chaos: STARTTLS fail-closed, response smuggling, multiline code mismatch, 5xx DLQ vs 4xx retry.
+(def- fuzz-mail-smtp-chaos () -> i64 (!io !actors !fs-ro !try)
+  (let* ((sock (need "smtp-listen" (net/acr-tcp-listen-opt 0)))
+         (listener (car sock)) (port (cdr sock))
+         (em (must "smtp-em" (mc/mail-build
+               (mk-draft "s@example.com" (list "t@example.com") nil (list "bcc@hidden.test") "Hi" nil)
+               "Hello\r\n.\r\nWorld" nil)))
+         (jpay (must "smtp-jpay" (mc/mail-build-job-payload "mail" "send" em
+                 "Thu, 01 Jan 1970 00:00:00 +0000" "<m1@example.com>" "idem-build" 3 0)))
+         (deliv (must "smtp-deliv" (mc/mail-decode-job-payload (mc/mailjobpayload-payload-json jpay))))
+         (scenarios
+           (list
+             ;; 1. Response smuggling / pipelining extra line after 220 greeting.
+             (list "220 mail.local\r\n250 SMUGGLED\r\n")
+             ;; 2. Multiline reply code mismatch.
+             (list "220 mail.local\r\n" "250-mail.local\r\n251 MISMATCH\r\n")
+             ;; 3. Permanent 550 recipient rejection -> immediate DLQ.
+             (list "220 mail.local\r\n" "250 OK\r\n" "250 OK\r\n" "550 No such user\r\n")
+             ;; 4. Transient 451 -> JobExecRetryIn bounded <= 300000 ms.
+             (list "220 mail.local\r\n" "250 OK\r\n" "250 OK\r\n" "451 Try later\r\n")
+             ;; 5. Happy-path SMTP delivery (2 RCPTs: To + Bcc, DATA dot-stuffed).
+             (list "220 mail.local\r\n" "250 OK\r\n" "250 OK\r\n" "250 OK\r\n" "250 OK\r\n" "354 Go\r\n" "250 Queued\r\n")))
+         (_srv (spawn (lambda () -> bool (smtp-chaos-server listener scenarios)) nil))
+         (plain-tr (mail/SmtpTransport (mail/make-smtpcfg "127.0.0.1" port "client.local"
+                     (mail/SmtpTlsPlainLoopback nil) (mail/SmtpAuthNone) 1500)))
+         (starttls-tr (mail/SmtpTransport (mail/make-smtpcfg "127.0.0.1" port "client.local"
+                        (mail/SmtpTlsStartTls "") (mail/SmtpAuthNone) 1500)))
+         (r-stls (mail/mail-send! starttls-tr deliv "idem-0" 1 1700000000))
+         (r-smug (mail/mail-send! plain-tr deliv "idem-1" 1 1700000000))
+         (r-mism (mail/mail-send! plain-tr deliv "idem-2" 1 1700000000))
+         (r-550 (mail/mail-send! plain-tr deliv "idem-3" 1 1700000000))
+         (r-451 (mail/mail-send! plain-tr deliv "idem-4" 2 1700000000))
+         (r-ok (mail/mail-send! plain-tr deliv "idem-5" 1 1700000000)))
+    (net/acr-tcp-close listener)
+    (chk "smtp-starttls-dlq" (match r-stls ((job/JobExecDeadLetter why) (equal why "MailErrStartTlsUnavailable")) (_ nil)))
+    (chk "smtp-smuggle-retry" (match r-smug ((job/JobExecRetryIn ms _) (and (fx>= ms 0) (fx<= ms 300000))) (_ nil)))
+    (chk "smtp-multiline-mismatch" (match r-mism ((job/JobExecRetryIn ms _) (and (fx>= ms 0) (fx<= ms 300000))) (_ nil)))
+    (chk "smtp-550-dlq" (match r-550 ((job/JobExecDeadLetter _) t) (_ nil)))
+    (chk "smtp-451-retry-bounded" (match r-451 ((job/JobExecRetryIn ms _) (and (fx>= ms 0) (fx<= ms 300000))) (_ nil)))
+    (chk "smtp-happy-ok" (match r-ok ((job/JobExecOk) t) (_ nil)))
+    6))
+
+;; ---------------------------------------------------------------------------
+;; 4. Telemetry Cardinality Flood, Label Escaping & /mvc/_dev 6-Layer Fuzzing
+;; ---------------------------------------------------------------------------
+
+;; Hammer TelemetryState with 50,000 random paths/methods/statuses verifying hard <= 2,312 series cap.
+(def- flood-telemetry-loop ((st tc/TelemetryState) (i i64) (x i64)) -> tc/TelemetryState
+  (if (fx>= i 50000) st
+    (let* ((x1 (rng-next x))
+           (m (case (rng-pick x1 12)
+                (0 "GET") (1 "POST") (2 "PUT") (3 "DELETE") (4 "PATCH") (5 "HEAD")
+                (6 "OPTIONS") (7 "TRACE") (8 "CONNECT") (else (cat "CUSTOM_" (str (fxmod i 997))))))
+           (route (cat "/items/" (str i) "/sub/" (str (rng-pick x1 10000))))
+           (sc (fx+ 100 (fx* 100 (rng-pick (rng-next x1) 6))))
+           (st1 (tc/telemetry-record-http st m route sc (fxmod x1 5000000) "t" "s"))
+           (st2 (if (fx= (fxmod i 100) 0)
+                  (tc/telemetry-record-job-run
+                    (tc/telemetry-record-sec-reject st1 (cat "bad_" (str i)))
+                    (cat "q_" (str i)) "ok")
+                  st1)))
+      (flood-telemetry-loop st2 (fx+ i 1) x1))))
+
+;; Build a synthetic WebReq for /mvc/_dev and /metrics bypass tests.
+(def- mk-dev-req ((m str) (path str) (auth str) (hs (list (pair str str))) (peer str) (body wt/ReqBody)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) m path "" auth hs #() body peer "" 0 "dev-fuzz"))
+
+;; Spawn w concurrent worker actors emitting n events each into TelemetryHandle.
+(def- spawn-emitters ((h tel/TelemetryHandle) (w i64) (n i64) (parent (pid bool))) -> bool (!io !actors !try)
+  (if (fx<= w 0) t
+    (progn
+      (spawn (lambda () -> bool (emit-n-loop h w n parent)) nil)
+      (spawn-emitters h (fx- w 1) n parent))))
+
+;; Emit n HTTP events from worker wid and notify parent.
+(def- emit-n-loop ((h tel/TelemetryHandle) (wid i64) (left i64) (parent (pid bool))) -> bool (!io !actors !try)
+  (if (fx<= left 0) (progn (send parent t) t)
+    (progn
+      (tel/telemetry-emit-http! h "GET" (cat "/rand/" (str wid) "/" (str left)) 200 100 "tid" "sid")
+      (emit-n-loop h wid (fx- left 1) parent))))
+
+;; Wait for k boolean worker completion signals.
+(def- await-bools ((k i64)) -> bool !actors
+  (cond
+    ((fx<= k 0) t)
+    ((recv-match (ok ok) ((:after 5000) nil)) (await-bools (fx- k 1)))
+    (t nil)))
+
+;; Exercise 50,000-event cardinality flood, Prometheus escaping, concurrent emit/scrape storm, and /mvc/_dev 6-layer bypasses.
+(def- fuzz-telemetry-and-dev ((root str)) -> i64 (!io !actors !fs-ro !fs !try)
+  (let* ((routes (vec (core/make-routedoc "GET" "/items/:id" "Items.show" 'public 'html "items-show-path")))
+         (cfg0 (tc/telemetry-dev-cfg "fuzz-svc"))
+         (st0 (tc/telemetry-state-new cfg0 routes))
+         (st-flood (flood-telemetry-loop st0 0 11223344))
+         (series (tc/telemetry-series-count st-flood))
+         (prom (tc/telemetry-render-prometheus st-flood))
+         (esc (otel/otel-prom-escape-label (cat "a\"b\\c\nd\re" (bytes-byte 0) (bytes-byte 127))))
+         ;; Regression for Bug 2: telemetry_core mvc-strip-peer-port must reject bracketed IPv4.
+         (b-v4-1 (tc/mvc-strip-peer-port "[127.0.0.1]"))
+         (b-v4-2 (tc/mvc-strip-peer-port "[127.0.0.1]:8080"))
+         ;; Start live ACR dev TelemetryHandle for 6-layer + concurrent storm testing.
+         (tp (proxy/trusted-proxy-empty-cfg))
+         (tok-path (cat root "/dev.tok"))
+         ;; Regression for M3 & M2: dev-mode with empty/whitespace runtime-host or non-canonical origin must fail closed at boot.
+         (r-empty-rhost (tel/telemetry-start cfg0 routes nil nil "http://127.0.0.1:3000" "" (cat root "/dev-empty.tok") nil tp nil))
+         (r-ws-rhost (tel/telemetry-start cfg0 routes nil nil "http://127.0.0.1:3000" "   " (cat root "/dev-ws.tok") nil tp nil))
+         (r-noncanon-orig (tel/telemetry-start cfg0 routes nil nil "http://LOCALHOST:3000" "localhost:3000" (cat root "/dev-nc.tok") nil tp nil))
+         (hd (must "tel-dev-start"
+               (tel/telemetry-start cfg0 routes nil nil "http://127.0.0.1:3000" "127.0.0.1:3000" tok-path nil tp nil)))
+         (tok (tel/telemetryhandle-dev-token hd))
+         ((me (pid bool)) (self))
+         (_sp (spawn-emitters hd 8 150 me))
+         (emitters-ok (await-bools 8))
+         ;; Acquire 4 scrape slots, confirm 5th denied, release/cancel all, confirm slot 1 re-acquired.
+         (s1 (tel/telemetry-try-acquire-scrape-ref! hd))
+         (s2 (tel/telemetry-try-acquire-scrape-ref! hd))
+         (s3 (tel/telemetry-try-acquire-scrape-ref! hd))
+         (s4 (tel/telemetry-try-acquire-scrape-ref! hd))
+         (s5 (tel/telemetry-try-acquire-scrape-ref! hd))
+         (_r1 (tel/telemetry-release-scrape-ref! hd s1))
+         (_r2 (tel/telemetry-release-scrape-ref! hd s2))
+         (_c3 (tel/telemetry-cancel-scrape-ref! hd s3))
+         (_c4 (tel/telemetry-cancel-scrape-ref! hd s4))
+         (_cdup (tel/telemetry-cancel-scrape-ref! hd s4))
+         (s6 (tel/telemetry-try-acquire-scrape-ref! hd))
+         (_r6 (tel/telemetry-release-scrape-ref! hd s6))
+         ;; /mvc/_dev 6-layer bypass attempts (incl. Regression for Bug 1: hostile Host anti-rebinding).
+         (migs nil)
+         (r-host-evil (tel/telemetry-handle-dev hd routes migs nil
+                        (mk-dev-req "GET" "/mvc/_dev" "evil.rebind.example:3000"
+                          (list (cons "Host" "evil.rebind.example:3000") (cons "X-Mvc-Dev-Token" tok)) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-host-dup (tel/telemetry-handle-dev hd routes migs nil
+                       (mk-dev-req "GET" "/mvc/_dev" "127.0.0.1:3000"
+                         (list (cons "Host" "127.0.0.1:3000") (cons "Host" "evil.test") (cons "X-Mvc-Dev-Token" tok)) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-host-auth (tel/telemetry-handle-dev hd routes migs nil
+                        (mk-dev-req "POST" "/mvc/_dev/auth" "evil.rebind.example:3000"
+                          (list (cons "Host" "evil.rebind.example:3000") (cons "Origin" "http://127.0.0.1:3000") (cons "X-Mvc-Dev-Token" tok))
+                          "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-xff (tel/telemetry-handle-dev hd routes migs nil
+                  (mk-dev-req "GET" "/mvc/_dev" "127.0.0.1:3000"
+                    (list (cons "X-Forwarded-For" "127.0.0.1") (cons "X-Mvc-Dev-Token" tok)) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-fwd (tel/telemetry-handle-dev hd routes migs nil
+                  (mk-dev-req "GET" "/mvc/_dev" "127.0.0.1:3000"
+                    (list (cons "Forwarded" "for=127.0.0.1") (cons "X-Mvc-Dev-Token" tok)) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-trunc (tel/telemetry-handle-dev hd routes migs nil
+                    (mk-dev-req "GET" "/mvc/_dev" "127.0.0.1:3000"
+                      (list (cons "X-Mvc-Dev-Token" (sub tok 0 63))) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-wrong (tel/telemetry-handle-dev hd routes migs nil
+                    (mk-dev-req "GET" "/mvc/_dev" "127.0.0.1:3000"
+                      (list (cons "X-Mvc-Dev-Token" (rep "0" 64))) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-ck-dup (tel/telemetry-handle-dev hd routes migs nil
+                     (mk-dev-req "GET" "/mvc/_dev" "127.0.0.1:3000"
+                       (list (cons "Cookie" (cat "_mvc_dev_token=" tok "; _mvc_dev_token=bad"))) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-ck-bad (tel/telemetry-handle-dev hd routes migs nil
+                     (mk-dev-req "GET" "/mvc/_dev" "127.0.0.1:3000"
+                       (list (cons "Cookie" (cat "_mvc_dev_token=" (sub tok 0 32)))) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-csrf-null (tel/telemetry-handle-dev hd routes migs nil
+                        (mk-dev-req "POST" "/mvc/_dev/auth" "127.0.0.1:3000"
+                          (list (cons "Origin" "null") (cons "X-Mvc-Dev-Token" tok)) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-csrf-site (tel/telemetry-handle-dev hd routes migs nil
+                        (mk-dev-req "POST" "/mvc/_dev/auth" "127.0.0.1:3000"
+                          (list (cons "Sec-Fetch-Site" "cross-site") (cons "X-Mvc-Dev-Token" tok)) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-csrf-none (tel/telemetry-handle-dev hd routes migs nil
+                        (mk-dev-req "POST" "/mvc/_dev/auth" "127.0.0.1:3000"
+                          (list (cons "X-Mvc-Dev-Token" tok)) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (r-ok (tel/telemetry-handle-dev hd routes migs nil
+                 (mk-dev-req "GET" "/mvc/_dev" "127.0.0.1:3000"
+                   (list (cons "Host" "127.0.0.1:3000") (cons "X-Mvc-Dev-Token" tok)) "127.0.0.1:4444" (wt/ReqEmpty))))
+         (stopped (tel/telemetry-stop hd)))
+    (chk "tel-50k-series-cap" (and (fx> series 0) (fx<= series (tc/TEL-GLOBAL-MAX-SERIES))))
+    (chk "tel-50k-prom-nonempty" (has-p prom "mvc_telemetry_dropped_events_total"))
+    (chk "tel-prom-escape" (equal esc "a\\\"b\\\\c\\nde"))
+    (chk "tel-regress-bracketed-v4-1" (null b-v4-1))
+    (chk "tel-regress-bracketed-v4-2" (null b-v4-2))
+    (chk "tel-concurrent-emitters" emitters-ok)
+    (chk "tel-scrape-gate-4-max" (and (fx> s1 0) (fx> s2 0) (fx> s3 0) (fx> s4 0) (fx= s5 0) (fx> s6 0)))
+    (chk "dev-regress-host-evil-400" (fx= (wt/webresp-status r-host-evil) 400))
+    (chk "dev-regress-host-dup-400" (fx= (wt/webresp-status r-host-dup) 400))
+    (chk "dev-regress-host-auth-400" (fx= (wt/webresp-status r-host-auth) 400))
+    (chk "dev-xff-403" (fx= (wt/webresp-status r-xff) 403))
+    (chk "dev-fwd-403" (fx= (wt/webresp-status r-fwd) 403))
+    (chk "dev-trunc-tok-401" (fx= (wt/webresp-status r-trunc) 401))
+    (chk "dev-wrong-tok-401" (fx= (wt/webresp-status r-wrong) 401))
+    (chk "dev-dup-cookie-401" (fx= (wt/webresp-status r-ck-dup) 401))
+    (chk "dev-bad-cookie-401" (fx= (wt/webresp-status r-ck-bad) 401))
+    (chk "dev-csrf-null-403" (fx= (wt/webresp-status r-csrf-null) 403))
+    (chk "dev-csrf-cross-site-403" (fx= (wt/webresp-status r-csrf-site) 403))
+    (chk "dev-csrf-no-origin-403" (fx= (wt/webresp-status r-csrf-none) 403))
+    (chk "dev-regress-empty-rhost-err" (res/err-p r-empty-rhost))
+    (chk "dev-regress-ws-rhost-err" (res/err-p r-ws-rhost))
+    (chk "dev-regress-noncanon-orig-err" (res/err-p r-noncanon-orig))
+    (chk "dev-regress-empty-rhost-pred"
+      (not (tc/telemetry-dev-host-ok-p ""
+             (mk-dev-req "GET" "/mvc/_dev" "127.0.0.1:3000"
+               (list (cons "Host" "127.0.0.1:3000") (cons "X-Mvc-Dev-Token" tok)) "127.0.0.1:4444" (wt/ReqEmpty)))))
+    (chk "dev-valid-200" (fx= (wt/webresp-status r-ok) 200))
+    (chk "tel-stopped" stopped)
+    25))
+
+;; ---------------------------------------------------------------------------
+;; 5. Unified Transport, ShutdownFlagFile & Slowloris Mid-Drain Chaos
+;; ---------------------------------------------------------------------------
+
+;; Fast action for unified drain chaos tests.
+(def- act-ping ((_svc app/MvcServices) (_ctx mvc/MvcCtx)) -> mvc/MvcResp
+  (mvc/mvc-resp-of (wt/resp-text 200 "pong")))
+
+;; Controller wired into unified chaos routes.
+(ctrl/defcontroller FuzzCtrl ((svc app/MvcServices))
+  (:action ping ((ctx mvc/MvcCtx)) -> mvc/MvcResp (act-ping svc ctx)))
+
+;; Compiled MVC route table for Battery 1 live chaos tests.
+(router/defroutes fuzz-u-routes ((svc app/MvcServices))
+  (:effects !io !actors !try !fs-ro !fs)
+  (:get "/ping" (FuzzCtrl ping) :as ping))
+
+;; Build a volatile MvcAppCfg for unified transport tests.
+(def- mk-u-app-cfg ((port i64) (origin str)) -> app/MvcAppCfg
+  (app/make-mvcappcfg port origin "" (mig/DurableMemory)
+    "0123456789abcdef0123456789abcdef" nil "w6-fuzz" nil 1 1
+    nil nil nil nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil))
+
+;; Fuzz transport_core + telemetry_core origin/port/scheme/ShutdownFlagFile validation (incl. Bug 5 & M2).
+(def- fuzz-transport-static ((tv (vec str))) -> i64
+  (let ((good-loopback-origins
+          (list "http://127.0.0.1:8080" "http://127.0.0.1" "http://127.0.0.2:3000"
+                "http://localhost:3000" "http://localhost" "http://[::1]:8080"
+                "http://[::1]" "http://[::ffff:127.0.0.1]:3000" "http://[::ffff:127.0.0.1]"))
+        (bad-loopback-origins
+          (list "" "https://127.0.0.1:8080" "HTTP://127.0.0.1:8080" "HTTP://localhost:3000"
+                "http://LOCALHOST:3000" "http://LOCALHOST:8080" "http://127.0.0.1:0080"
+                "http://[::0001]:8080" "http://[::FFFF:127.0.0.1]:3000" "http://[::ffff:7f00:1]:3000"
+                "http://[127.0.0.1]:3000" "http://127.0.0.1:8080/path"
+                "http://user@127.0.0.1:8080" "http://example.com:8080" "http://127.0.0.1:0"
+                "http://127.0.0.1:65536" "http://127.0.0.1:8080?q=1" "http://127.0.0.1:8080#f"))
+        (bad-flags
+          (list "" "relative/flag" "/tmp/dir/" "/tmp/../etc/flag" "/tmp/./flag"
+                "/tmp//flag" (cat "/tmp/a" (bytes-byte 0) "b") "/tmp/a\nb")))
+    (chk "tr-port-mismatch" (res/err-p (trc/mvc-validate-unified-origin-port "https://127.0.0.1:8443" 9000 8443 "127.0.0.1" t nil nil nil)))
+    (chk "tr-origin-port-mismatch" (res/err-p (trc/mvc-validate-unified-origin-port "https://127.0.0.1:9443" 8443 8443 "127.0.0.1" t nil nil nil)))
+    (chk "tr-scheme-downgrade-tls" (res/err-p (trc/mvc-validate-unified-origin-port "http://127.0.0.1:8443" 8443 8443 "127.0.0.1" t nil nil nil)))
+    (chk "tr-scheme-downgrade-h3" (res/err-p (trc/mvc-validate-unified-origin-port "http://127.0.0.1:8443" 8443 8443 "127.0.0.1" nil t nil nil)))
+    (chk "tr-prod-port0-denied" (res/err-p (trc/mvc-validate-unified-origin-port "" 0 0 "127.0.0.1" t nil nil nil)))
+    (chk "tr-noncanon-v6-origin" (res/err-p (trc/mvc-validate-unified-origin-port "https://[::0001]:8443" 8443 8443 "127.0.0.1" t nil nil nil)))
+    (chk "tr-canon-v6-origin-ok" (res/ok-p (trc/mvc-validate-unified-origin-port "https://[::1]:8443" 8443 8443 "127.0.0.1" t nil nil nil)))
+    (chk "tr-grace-neg" (res/err-p (trc/mvc-validate-drain-grace -1)))
+    (chk "tr-grace-over" (res/err-p (trc/mvc-validate-drain-grace 300001)))
+    (chk "tr-flag-poll-low" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "/tmp/f" 9))))
+    (chk "tr-flag-poll-high" (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile "/tmp/f" 60001))))
+    (fx+ 11 (fx+ (check-good-loopback-origins good-loopback-origins 0)
+                 (fx+ (check-bad-loopback-origins bad-loopback-origins 0)
+                      (fx+ (check-bad-flag-paths bad-flags 0)
+                           (fuzz-random-origins tv 33445566 1000 0)))))))
+
+;; Verify every canonical loopback origin is accepted by BOTH trc and tc mvc-origin-is-loopback-http-p.
+(def- check-good-loopback-origins ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "good-lb-origin-trc:" (car xs)) (trc/mvc-origin-is-loopback-http-p (car xs)))
+      (chk (cat "good-lb-origin-tc:" (car xs)) (tc/mvc-origin-is-loopback-http-p (car xs)))
+      (check-good-loopback-origins (cdr xs) (fx+ n 2)))))
+
+;; Verify every non-canonical or non-loopback origin is rejected by BOTH trc and tc mvc-origin-is-loopback-http-p.
+(def- check-bad-loopback-origins ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "bad-lb-origin-trc:" (car xs)) (not (trc/mvc-origin-is-loopback-http-p (car xs))))
+      (chk (cat "bad-lb-origin-tc:" (car xs)) (not (tc/mvc-origin-is-loopback-http-p (car xs))))
+      (check-bad-loopback-origins (cdr xs) (fx+ n 2)))))
+
+;; Verify every hostile ShutdownFlagFile path is rejected by mvc-validate-shutdown-trigger.
+(def- check-bad-flag-paths ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n
+    (progn
+      (chk (cat "bad-flag:" (car xs)) (res/err-p (trc/mvc-validate-shutdown-trigger (trc/ShutdownFlagFile (car xs) 50))))
+      (check-bad-flag-paths (cdr xs) (fx+ n 1)))))
+
+;; Canonical valid loopback hosts for structured origin mutation fuzzing.
+(def- valid-lb-hosts () -> (vec str)
+  (vec "127.0.0.1" "127.0.0.2" "127.255.255.254" "localhost" "[::1]" "[::ffff:127.0.0.1]"))
+
+;; Valid optional port suffixes for structured origin mutation fuzzing.
+(def- valid-lb-ports () -> (vec str)
+  (vec "" ":80" ":3000" ":8080" ":65535"))
+
+;; Mutate a valid loopback base host with a guaranteed hostile origin mutation.
+(def- mutate-hostile-origin ((x i64) (host str) (port str)) -> str
+  (case (rng-pick x 14)
+    (0 (cat "HTTP://" host port))
+    (1 (cat "https://" host port))
+    (2 (cat "http://LOCALHOST" port))
+    (3 (cat "http://[::0001]" port))
+    (4 (cat "http://[::FFFF:127.0.0.1]" port))
+    (5 (cat "http://[::ffff:7f00:1]" port))
+    (6 (cat "http://[127.0.0.1]" port))
+    (7 (cat "http://example.com" port))
+    (8 (cat "http://10.0.0.1" port))
+    (9 (cat "http://" host ":0080"))
+    (10 (cat "http://" host ":0"))
+    (11 (cat "http://" host ":65536"))
+    (12 (cat "http://user@" host port))
+    (else (cat "http://" host port "/path"))))
+
+;; Fuzz 1,000 structured mutated valid + adversarial origins across BOTH tc and trc predicates.
+(def- fuzz-random-origins-loop ((tv (vec str)) (hosts (vec str)) (ports (vec str))
+                                (x i64) (left i64) (cnt i64) (acc-cnt i64) (rej-cnt i64)) -> i64
+  (if (fx<= left 0)
+    (progn
+      (chk "rand-origins-coverage" (and (fx>= acc-cnt 200) (fx>= rej-cnt 400)))
+      (fx+ cnt 1))
+    (let* ((x1 (rng-next x))
+           (x2 (rng-next x1))
+           (x3 (rng-next x2))
+           (mode (rng-pick x1 20))
+           (host (at hosts (rng-pick x2 (len hosts))))
+           (port (at ports (rng-pick x3 (len ports)))))
+      (cond
+        ;; Mode 0..5 (30%): valid canonical loopback origins -> both tc & trc must accept and satisfy canonical invariant.
+        ((fx< mode 6)
+         (let* ((o (cat "http://" host port))
+                (ok-trc (trc/mvc-origin-is-loopback-http-p o))
+                (ok-tc (tc/mvc-origin-is-loopback-http-p o)))
+           (chk "rand-origin-parity" (eq ok-trc ok-tc))
+           (chk (cat "rand-origin-valid-ok:" o) ok-tc)
+           (chk "rand-origin-canonical" (and (string-eq-at o 0 "http://") (equal o (wt/ascii-lower o))))
+           (fuzz-random-origins-loop tv hosts ports x3 (fx- left 1) (fx+ cnt 3) (fx+ acc-cnt 1) rej-cnt)))
+        ;; Mode 6..16 (55%): hostile mutated origins -> both tc & trc must agree and reject.
+        ((fx< mode 17)
+         (let* ((o (mutate-hostile-origin (rng-next x3) host port))
+                (ok-trc (trc/mvc-origin-is-loopback-http-p o))
+                (ok-tc (tc/mvc-origin-is-loopback-http-p o)))
+           (chk "rand-origin-parity" (eq ok-trc ok-tc))
+           (chk (cat "rand-origin-hostile-rej:" o) (not ok-tc))
+           (fuzz-random-origins-loop tv hosts ports (rng-next x3) (fx- left 1) (fx+ cnt 2) acc-cnt (fx+ rej-cnt 1))))
+        ;; Mode 17..19 (15%): pure random token soup -> assert tc == trc parity, plus canonical invariant if accepted.
+        (t
+         (let* ((p (rand-str x2 (fx+ 1 (rng-pick x2 8)) tv (strbuf-new 32)))
+                (o (car p))
+                (ok-trc (trc/mvc-origin-is-loopback-http-p o))
+                (ok-tc (tc/mvc-origin-is-loopback-http-p o)))
+           (chk "rand-origin-soup-parity" (eq ok-trc ok-tc))
+           (if ok-tc
+             (progn
+               (chk "rand-origin-soup-canon" (and (string-eq-at o 0 "http://") (equal o (wt/ascii-lower o))))
+               (fuzz-random-origins-loop tv hosts ports (rng-next (cdr p)) (fx- left 1) (fx+ cnt 2) (fx+ acc-cnt 1) rej-cnt))
+             (fuzz-random-origins-loop tv hosts ports (rng-next (cdr p)) (fx- left 1) (fx+ cnt 1) acc-cnt (fx+ rej-cnt 1)))))))))
+
+;; Entrypoint for 1,000 structured mutated origin fuzz cases across both tc and trc.
+(def- fuzz-random-origins ((tv (vec str)) (x i64) (left i64) (cnt i64)) -> i64
+  (fuzz-random-origins-loop tv (valid-lb-hosts) (valid-lb-ports) x left cnt 0 0))
+
+;; Live ShutdownFlagFile symlink/world-writable/group-writable rejections + slowloris/stalled-handshake mid-drain chaos.
+(def- fuzz-transport-live ((root str)) -> i64 (!io !actors !fs !fs-ro !exec !try)
+  (let* ((ck (tls/acr-tls-self-signed-cert))
+         (cert (car ck)) (pkey (cdr ck))
+         (rts (must "fuzz-u-routes" (fuzz-u-routes)))
+         (ucfg (unified/unified-mvc-tls-cfg "127.0.0.1" 0 cert pkey))
+         (mopts (unified/make-unifiedmvcopts nil t nil t))
+         ;; 1. Symlink parent dir, 0777 dir, 0775 dir, and pre-boot symlink flag must all be rejected.
+         (d-priv (cat root "/flag_priv"))
+         (d-link (cat root "/flag_link"))
+         (d-777 (cat root "/flag_777"))
+         (d-775 (cat root "/flag_775"))
+         (_m1 (sys-mkdir d-priv))
+         (_m2 (sys-mkdir d-777))
+         (_m3 (sys-mkdir d-775))
+         (_c1 (must-exec "chmod-0700" (list "chmod" "--" "0700" d-priv)))
+         (_c2 (must-exec "chmod-0777" (list "chmod" "--" "0777" d-777)))
+         (_c3 (must-exec "chmod-0775" (list "chmod" "--" "0775" d-775)))
+         (_sl1 (must-exec "ln-dir" (list "ln" "-s" "--" d-priv d-link)))
+         (pre-link (cat d-priv "/pre.flag"))
+         (_sl2 (must-exec "ln-pre" (list "ln" "-s" "--" "/etc/hosts" pre-link)))
+         (r-sym-dir (appu/mvc-serve-unified (mk-u-app-cfg 0 "")
+                      (appu/mvc-transport-unified ucfg mopts 200 (trc/ShutdownFlagFile (cat d-link "/stop") 50))
+                      rts fuzz-u-routes-dispatch app/mvc-no-jobs))
+         (r-777 (appu/mvc-serve-unified (mk-u-app-cfg 0 "")
+                  (appu/mvc-transport-unified ucfg mopts 200 (trc/ShutdownFlagFile (cat d-777 "/stop") 50))
+                  rts fuzz-u-routes-dispatch app/mvc-no-jobs))
+         (r-775 (appu/mvc-serve-unified (mk-u-app-cfg 0 "")
+                  (appu/mvc-transport-unified ucfg mopts 200 (trc/ShutdownFlagFile (cat d-775 "/stop") 50))
+                  rts fuzz-u-routes-dispatch app/mvc-no-jobs))
+         (r-pre-sym (appu/mvc-serve-unified (mk-u-app-cfg 0 "")
+                      (appu/mvc-transport-unified ucfg mopts 200 (trc/ShutdownFlagFile pre-link 50))
+                      rts fuzz-u-routes-dispatch app/mvc-no-jobs))
+         (_rmpre (safe-unlink pre-link))
+         ;; 2. Boot live unified TLS server with ShutdownFlagFile; open stalled-handshake + 1-byte slowloris sockets,
+         ;; verify post-boot symlink at flag path does NOT stop server, then trigger bounded drain!
+         (flag-p (cat d-priv "/stop.flag"))
+         (uh (must "live-u-boot"
+               (appu/mvc-serve-unified (mk-u-app-cfg 0 "")
+                 (appu/mvc-transport-unified ucfg mopts 400 (trc/ShutdownFlagFile flag-p 30))
+                 rts fuzz-u-routes-dispatch app/mvc-no-jobs)))
+         (port (appu/mvc-unified-port uh))
+         (fd-stall (net/acr-tcp-connect-opt "127.0.0.1" port 1000))
+         (fd-slow (net/acr-tcp-connect-opt "127.0.0.1" port 1000))
+         (_w-slow (if (not (null fd-slow)) (net/acr-tcp-write-opt fd-slow (bytes-byte 22) 500) nil))
+         ;; Symlink created at flag-p post-boot must NOT trigger shutdown.
+         (_sl3 (must-exec "ln-postboot" (list "ln" "-s" "--" "/etc/hosts" flag-p)))
+         (_w1 (recv-match ((:after 100) t)))
+         (still-alive (not (appu/mvc-unified-stopped-p uh)))
+         (_rmsl3 (safe-unlink flag-p))
+         ;; Trigger bounded drain (300 ms grace + TLS teardown ceiling) while stalled handshake sockets stay open.
+         (t0 (net/acr-monotonic-ns))
+         (outcome (appu/mvc-unified-drain-stop uh 300))
+         (elapsed-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+         (stopped (appu/mvc-unified-stopped-p uh)))
+    (if (not (null fd-stall)) (net/acr-tcp-close fd-stall) nil)
+    (if (not (null fd-slow)) (net/acr-tcp-close fd-slow) nil)
+    (chk "flag-symlink-parent-err" (res/err-p r-sym-dir))
+    (chk "flag-0777-parent-err" (res/err-p r-777))
+    (chk "flag-0775-parent-err" (res/err-p r-775))
+    (chk "flag-preboot-symlink-err" (res/err-p r-pre-sym))
+    (chk "flag-postboot-symlink-ignored" still-alive)
+    (chk "slowloris-drain-bounded" (and (fx< elapsed-ms 12000) stopped
+                                        (match outcome ((trc/ShutdownGraceful) t) ((trc/ShutdownDeadlineExpired) t))))
+    6))
+
+;; Hostile fuzz token alphabet shared by S3, filename, mail, and origin fuzzers.
+(def- hostile-tokens () -> (vec str)
+  (vec "a" "b" " " "\t" "\r" "\n" "\r\n" (bytes-byte 0) (bytes-byte 127) (bytes-byte 255)
+       "/" "//" "\\" ".." "../" "%2F" "%20" "~" "\"" "'" ";" ":" "@" "=" "?" "#" "."
+       "http://" "HTTP://" "https://" "127.0.0.1" "localhost" "[::1]" "0080" "é" "🎉"
+       "=?" "<script>" "Bcc: x@y.com"))
+
+;; Execute all Wave 6 MVC adversarial fuzz + chaos batteries under root and return exact chk count.
+(def- run-all-wave6-fuzz ((root str)) -> i64 (!io !actors !fs !fs-ro !exec !try)
+  (let* ((tv (hostile-tokens))
+         (c1 (fuzz-s3-static))
+         (c2 (fuzz-s3-random (s3-cfg t "my-bucket" "us-east-1" nil) tv 1010101 1000 0 0))
+         (c3 (fuzz-storage-static tv))
+         (c4 (fuzz-storage-live root))
+         (c5 (fuzz-mail-static tv))
+         (c6 (fuzz-mail-smtp-chaos))
+         (c7 (fuzz-telemetry-and-dev root))
+         (c8 (fuzz-transport-static tv))
+         (c9 (fuzz-transport-live root)))
+    (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 c9))))))))))
+
+;; Run the full Wave 6 MVC adversarial fuzz + chaos suite, respecting ALIEN_MVC_TEST_DIR and cleaning up on exit.
+(def main () -> i64 (!io !actors !fs !fs-ro !exec !try)
+  (let* ((env-root (app/mvc-app-secret-env "ALIEN_MVC_TEST_DIR"))
+         (base (if (equal env-root "") "/tmp" env-root))
+         (root (cat base "/alien_w6_fuzz_" (str (net/acr-monotonic-ns))))
+         (_mk (if (sys-mkdir root) t (error (cat "FAIL: mkdir " root))))
+         (res (xa-try (lambda () -> i64 (run-all-wave6-fuzz root))))
+         (_rm (sys-exec (list "rm" "-rf" "--" root) "")))
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (let (((total i64) (at res 1)))
+        (print (cat "PASS fuzz_wave6_adversarial_test (checks=" (str total) ")"))
+        42)
+      (error (str (at res 1))))))

@@ -1,0 +1,208 @@
+;;; tests/cbor_bomb_time.aln -- Times cbor against length, nesting, and item bombs, checks the real 64 MiB
+;;; boundaries, and guards linear-time decoding, encoding, and printing of a 100,000-entry map and of nested map keys
+;;;
+;;; Each bomb must be rejected in under 1 ms (best of 5 runs), the 64 MiB input and output caps must refuse one
+;;; byte over (before copying it) and accept an exact fit, an exactly 64 MiB indefinite-length array map key must
+;;; decode, the 100,000-entry map must decode, encode, and print in under 1 s each, and deeply nested map keys must
+;;; decode and encode in under 50 ms (best of 3). Run with `--strict-types --caps io`.
+
+(import cbor :as c)
+(import result :as res)
+
+;; Repeats s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Bytes of a hex literal ("" when malformed).
+(def- hx ((h str)) -> str
+  (match (c/cbor-unhex h)
+    ((res/Ok b) b)
+    ((res/Err _) "")))
+
+;; Fails the fixture immediately when a checked constructor rejects known-valid input.
+(def- val ((r (res/Result c/CborVal str))) -> c/CborVal
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; True when needle occurs in s.
+(def- contains? ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; True when decoding s fails with a message containing needle.
+(def- rejects? ((s str) (needle str)) -> bool
+  (match (c/cbor-decode s)
+    ((res/Ok _) nil)
+    ((res/Err e) (contains? e needle))))
+
+;; Microseconds elapsed since t0.
+(def- us-since ((t0 i64)) -> i64 !io
+  (fx/ (fx- (sys-time-ns) t0) 1000))
+
+;; Best wall time in microseconds over k rejections of s, or -1 when a run does not fail with needle.
+(def- best-reject-us ((s str) (needle str) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (ok (rejects? s needle))
+           (us (us-since t0)))
+      (if ok (best-reject-us s needle (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)) -1))))
+
+;; Adds a failure unless s is rejected with needle in under 1000 us.
+(def- bomb ((label str) (s str) (needle str) (fails (list str))) -> (list str) !io
+  (let ((us (best-reject-us s needle 5 -1)))
+    (cond
+      ((fx< us 0) (cons (cat label ": not rejected with " needle) fails))
+      ((fx>= us 1000) (cons (cat label ": took " (str us) " us (limit 1000)") fails))
+      (t fails))))
+
+;; Adds a failure labelled label unless ok holds.
+(def- check ((label str) (ok bool) (fails (list str))) -> (list str)
+  (if ok fails (cons label fails)))
+
+;; Map entries "k<i>" -> i for i from n-1 down to 0 (reverse of canonical order, so encoding must sort).
+(def- text-entries ((i i64) (n i64) (acc (list (pair c/CborVal c/CborVal)))) -> (list (pair c/CborVal c/CborVal))
+  (if (fx>= i n)
+    acc
+    (text-entries (fx+ i 1) n (cons (cons (val (c/cbor-text (cat "k" (str i)))) (val (c/cbor-int i))) acc))))
+
+;; Adds a failure unless the step took under 1 s.
+(def- timed ((label str) (us i64) (ok bool) (fails (list str))) -> (list str)
+  (cond
+    ((not ok) (cons (cat label ": wrong result") fails))
+    ((fx>= us 1000000) (cons (cat label ": took " (str us) " us (limit 1000000)") fails))
+    (t fails)))
+
+;; Encodes, decodes (with duplicate detection and deterministically), and prints a 100,000-entry map (200,001
+;; items, so the decoders get a 300,000-item budget) under 1 s per step.
+(def- linear-checks ((fails (list str))) -> (list str) !io
+  (let* ((m (val (c/cbor-map (text-entries 0 100000 nil))))
+         (opts (c/cboropts-with-max-items (c/cbor-default-opts) 300000))
+         (t0 (sys-time-ns))
+         (enc (c/cbor-encode m))
+         (u-enc (us-since t0))
+         (bytes (match enc ((res/Ok b) b) ((res/Err _) "")))
+         (t1 (sys-time-ns))
+         (dec (c/cbor-decode-opts bytes opts))
+         (u-dec (us-since t1))
+         (t2 (sys-time-ns))
+         (det (c/cbor-decode-deterministic-opts bytes opts))
+         (u-det (us-since t2))
+         (t3 (sys-time-ns))
+         (dg (c/cbor-to-diag m))
+         (u-dg (us-since t3)))
+    (->> fails
+      (timed "encode 100k-entry map" u-enc (fx> (len bytes) 1000000))
+      (timed "decode 100k-entry map" u-dec (match dec ((res/Ok v) (c/cbor-equal? v m)) ((res/Err _) nil)))
+      (timed "deterministic decode 100k-entry map" u-det (match det ((res/Ok _) t) ((res/Err _) nil)))
+      (timed "diagnose 100k-entry map" u-dg (match dg ((res/Ok s) (fx> (len s) 1000000)) ((res/Err _) nil))))))
+
+;; Real 64 MiB boundaries: one byte over is refused before copying, an exact fit is accepted.
+(def- cap-checks ((fails (list str))) -> (list str) !io
+  (let* ((big (rep "a" 67108860))
+         (fit (sub big 0 67108859))
+         (t0 (sys-time-ns))
+         (over (c/cbor-encode (val (c/cbor-bytes big))))
+         (u-over (us-since t0))
+         (exact (c/cbor-encode (val (c/cbor-bytes fit))))
+         (input (cat (hx "5a03fffffb") fit))
+         (huge (c/cboropts-with-max-bytes (c/cbor-default-opts) 1099511627776)))
+    (->> fails
+      (check "encoding one byte past 64 MiB is refused"
+             (match over ((res/Ok _) nil) ((res/Err e) (contains? e "max-bytes"))))
+      (check (cat "the 64 MiB output cap is checked before copying (" (str u-over) " us)") (fx< u-over 1000))
+      (check "an exactly 64 MiB encoding is accepted"
+             (match exact ((res/Ok b) (fx= (len b) 67108864)) ((res/Err _) nil)))
+      (check "diagnostics past 64 MiB are refused"
+             (match (c/cbor-to-diag (val (c/cbor-bytes big))) ((res/Ok _) nil) ((res/Err e) (contains? e "max-bytes"))))
+      (check "hex past 64 MiB is refused" (match (c/cbor-hex big) ((res/Ok _) nil) ((res/Err _) t)))
+      (check "a 64 MiB input passes the default 16 MiB limit only by error" (rejects? input "max-bytes"))
+      (check "a 64 MiB input decodes with max-bytes clamped to 64 MiB"
+             (match (c/cbor-decode-opts input huge)
+               ((res/Ok v) (match (c/cbor-body v) ((res/Some b) (fx= (len b) 67108859)) (_ nil)))
+               (_ nil))))))
+
+;; Big-endian 4-byte encoding of v.
+(def- be32 ((v i64)) -> str
+  (cat (bytes-byte (fxshr v 24)) (bytes-byte (fxshr v 16)) (bytes-byte (fxshr v 8)) (bytes-byte v)))
+
+;; An exactly 64 MiB map whose key is an indefinite-length array of 65,536 items; its canonical encoding is 3 bytes
+;; longer than its input, so it must decode without re-encoding the key.
+(def- big-key-check ((fails (list str))) -> (list str)
+  (let* ((fill (fx- 67108864 65544))
+         (doc (cat (hx "a19f") (rep (bytes-byte 0) 65535) (bytes-byte 90) (be32 fill) (rep "a" fill) (hx "ff00")))
+         (o (c/cboropts-with-max-bytes (c/cbor-default-opts) 67108864)))
+    (->> fails
+      (check "the 64 MiB indefinite-key document is exactly 64 MiB" (fx= (len doc) 67108864))
+      (check "an exactly 64 MiB indefinite-length array map key decodes"
+             (match (c/cbor-decode-opts doc o)
+               ((res/Ok m)
+                (match (c/cbor-entries m)
+                  ((res/Some es) (and (fx= (len es) 1)
+                                      (match (c/cbor-items (car (car es))) ((res/Some xs) (fx= (len xs) 65536)) (_ nil))))
+                  (_ nil)))
+               (_ nil))))))
+
+;; Wraps v as the only key of k nested maps.
+(def- wrap-keys ((k i64) (v c/CborVal)) -> c/CborVal
+  (if (fx<= k 0) v (wrap-keys (fx- k 1) (val (c/cbor-map (list (cons v (val (c/cbor-int 0)))))))))
+
+;; Best decode time in microseconds over k runs of s, or -1 when a run fails.
+(def- best-decode-us ((s str) (o c/CborOpts) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (ok (match (c/cbor-decode-opts s o) ((res/Ok _) t) ((res/Err _) nil)))
+           (us (us-since t0)))
+      (if ok (best-decode-us s o (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)) -1))))
+
+;; Best encode time in microseconds over k runs of v, or -1 when a run fails.
+(def- best-encode-us ((v c/CborVal) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (ok (match (c/cbor-encode v) ((res/Ok _) t) ((res/Err _) nil)))
+           (us (us-since t0)))
+      (if ok (best-encode-us v (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)) -1))))
+
+;; Adds a failure unless a best time is non-negative and under 50 ms.
+(def- fast ((label str) (us i64) (fails (list str))) -> (list str)
+  (cond
+    ((fx< us 0) (cons (cat label ": failed") fails))
+    ((fx>= us 50000) (cons (cat label ": took " (str us) " us (limit 50000)") fails))
+    (t fails)))
+
+;; Nested map keys are normalized once per key, so decoding and encoding stay linear in the input size.
+(def- nested-key-checks ((fails (list str))) -> (list str) !io
+  (let ((d (c/cbor-default-opts))
+        (r1 (cat (rep (hx "a1") 63) (hx "99c350") (rep (bytes-byte 0) 50000) (rep (bytes-byte 0) 63)))
+        (r2 (cat (rep (hx "a1") 63) (hx "7a00200000") (rep (hx "c3a9") 1048576) (rep (bytes-byte 0) 63)))
+        (v3 (wrap-keys 511 (val (c/cbor-text (rep (hx "c3a9") 524288))))))
+    (->> fails
+      (fast "decode 63 nested map keys around a 50,000-item array" (best-decode-us r1 d 3 -1))
+      (fast "decode 63 nested map keys around 2 MiB of UTF-8" (best-decode-us r2 d 3 -1))
+      (fast "encode 511 nested map keys around 1 MiB of UTF-8" (best-encode-us v3 3 -1)))))
+
+;; Runs every bomb, cap, and linear-time check and reports CBOR_BOMB_OK or the failures.
+(def main () -> str !io
+  (let* ((fails (->> nil
+                  (bomb "0x9b ffffffffffffffff array bomb" (hx "9bffffffffffffffff") "exceeds input")
+                  (bomb "0xbb ffffffffffffffff map bomb" (hx "bbffffffffffffffff") "exceeds input")
+                  (bomb "0x5b ffffffffffffffff byte string bomb" (hx "5bffffffffffffffff") "exceeds input")
+                  (bomb "0x7b ffffffffffffffff text bomb" (hx "7bffffffffffffffff") "exceeds input")
+                  (bomb "0x9a ffffffff array bomb" (hx "9affffffff") "exceeds input")
+                  (bomb "200,001-item array over the item budget"
+                        (cat (hx "9a00030d41") (rep (bytes-byte 0) 200001)) "max-items")
+                  (bomb "1,000,000 nested arrays" (rep (bytes-byte 129) 1000000) "max-depth")
+                  (bomb "1,000,000 nested indefinite arrays" (rep (bytes-byte 159) 1000000) "max-depth")
+                  (bomb "1,000,000 nested tags" (rep (bytes-byte 193) 1000000) "max-depth")
+                  (bomb "16 MiB + 1 input" (rep (bytes-byte 0) 16777217) "max-bytes")
+                  (linear-checks)
+                  (nested-key-checks)
+                  (big-key-check)
+                  (cap-checks))))
+    (if (null fails)
+      "CBOR_BOMB_OK (10 bombs < 1 ms, 64 MiB caps and key, linear 100k-entry map and nested keys < 50 ms)"
+      (cat "FAIL: " (str (len fails)) " checks failed: " (format-sexp (reverse fails))))))

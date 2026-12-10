@@ -1,0 +1,22 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A program whose top-level `len`, `stringp` and `sym` replace the builtins its macros call at expansion time still
+;; expands its macros, and a module macro's quoted-list output still resolves to the module's helper: the sandbox
+;; expansion-site resolver calls none of those builtins (the qualified symbols are built before the sandbox runs).
+
+(def len (x) 999)
+(def stringp (x) 999)
+(def sym (x) 999)
+
+;; Calls all three redefinitions at expansion time.
+(defmacro probe (x) (list 'quote (list (len x) (stringp x) (sym x))))
+
+(module r16sh
+  (export run)
+  (def- helper ((x i64)) -> i64 (+ x 1))
+  ;; Quoted-list output naming the module's helper.
+  (defmacro app () '(helper 1))
+  (def run () (list (app) (probe "k"))))
+
+(import r16sh)
+
+(def main () (run))

@@ -1,0 +1,117 @@
+;;; tests/acr/t01_basic_ping_pong.aln -- Basic ping-pong, nil message, payload types, and closure capture copying
+;;; Run: alien --file tests/acr/t01_basic_ping_pong.aln --bin /tmp/t01 && /tmp/t01
+
+;; Assert that ok is truthy, aborting with a descriptive message on failure.
+(def- assert-ok ((label str) ok)
+  (if ok
+    t
+    (error (cat "t01 FAIL: " label))))
+
+;; Echo n sequential messages verbatim back to parent, preserving nil and all value types.
+(def- echo-actor ((parent pid) (n i64)) !actors
+  (if (fx<= n 0)
+    nil
+    (let ((msg (recv)))
+      (send parent msg)
+      (echo-actor parent (fx- n 1)))))
+
+;; Receive a nil sentinel followed by 'after-nil, echoing nil first to prove nil is a real message.
+(def- nil-echo-actor ((parent pid)) !actors
+  (let* ((m1 (recv))
+         (m2 (recv)))
+    (if (and (null m1) (eq m2 'after-nil))
+      (progn
+        (send parent nil)
+        (send parent 'got-nil-and-after))
+      (send parent (list 'unexpected m1 m2)))))
+
+;; Run k sequential ping-pong rounds with peer, verifying each round-trip payload matches.
+(def- run-rounds ((peer pid) (i i64) (limit i64)) -> i64 !actors
+  (if (fx>= i limit)
+    i
+    (let* ((payload (list 'round i (fx* i i) (cat "r-" (str i))))
+           (_s (send peer payload))
+           (reply (recv)))
+      (assert-ok (cat "round-" (str i)) (equal reply payload))
+      (run-rounds peer (fx+ i 1) limit))))
+
+;; Allocate transient nursery garbage to trigger a minor GC inside the child actor.
+(def- churn-gc ((n i64) acc)
+  (if (fx<= n 0)
+    (length acc)
+    (churn-gc (fx- n 1) (cons (list n n n n) (if (fx= (fxand n 63) 0) nil acc)))))
+
+;; Verify closure capture copying: child triggers GC and reads/updates copies independently of parent heap.
+(def- test-capture-copy ((me pid)) -> bool !actors
+  (let* ((cap-num 777)
+         (cap-str "captured-text")
+         (cap-list '(10 20 30))
+         (cap-vec (vec 1 2 3))
+         (cap-map (put (make-map) "a" 1))
+         (child (spawn (lambda (parent)
+                         (let* ((_gc (churn-gc 4000 nil))
+                                (v2 (vec-set cap-vec 1 999))
+                                (m2 (put cap-map "b" 2))
+                                (s2 (cat cap-str "!"))
+                                (l2 (cons 0 cap-list)))
+                           (send parent (list cap-num s2 l2 v2 m2))))
+                       (list me)))
+         (reply (recv)))
+    (assert-ok "child-pid" (and (pidp child) (not (equal me child))))
+    (assert-ok "child-cap-num" (= (nth 0 reply) 777))
+    (assert-ok "child-cap-str" (equal (nth 1 reply) "captured-text!"))
+    (assert-ok "child-cap-list" (equal (nth 2 reply) '(0 10 20 30)))
+    (assert-ok "child-cap-vec" (equal (nth 3 reply) (vec 1 999 3)))
+    (assert-ok "child-cap-map" (and (= (get (nth 4 reply) "a") 1) (= (get (nth 4 reply) "b") 2)))
+    (assert-ok "parent-str-unchanged" (equal cap-str "captured-text"))
+    (assert-ok "parent-list-unchanged" (equal cap-list '(10 20 30)))
+    (assert-ok "parent-vec-unchanged" (equal cap-vec (vec 1 2 3)))
+    (assert-ok "parent-map-unchanged" (and (= (get cap-map "a") 1) (not (has cap-map "b"))))
+    t))
+
+;; Entry point verifying ping-pong messaging, nil messages, diverse payload types, and capture copying.
+(def xa-cli-main () (!io !actors)
+  (let* ((me (self))
+         (_chk-self (assert-ok "self-pid" (pidp me)))
+         ;; Phase 1: explicit nil message round-trip
+         (p-nil (spawn nil-echo-actor (list me)))
+         (_s1 (send p-nil nil))
+         (_s2 (send p-nil 'after-nil))
+         (r-nil1 (recv))
+         (r-nil2 (recv))
+         (_chk-n1 (assert-ok "nil-roundtrip-1" (null r-nil1)))
+         (_chk-n2 (assert-ok "nil-roundtrip-2" (eq r-nil2 'got-nil-and-after)))
+         ;; Phase 2: fixnum, string, list, vec, map, f64, and nil payloads + 20 sequential rounds
+         (echo (spawn echo-actor (list me 28)))
+         (v-nil nil)
+         (v-fx -987654321)
+         (v-str "hello-alien-acr")
+         (v-empty "")
+         (v-list '(1 (2 3) alpha "beta"))
+         (v-vec (vec 10 "v" '(a b) (vec 99)))
+         (v-map (put (put (put (make-map) "k1" 111) "k2" "val2") 'sym 333))
+         (v-f64 3.141592653589793))
+    (send echo v-nil)
+    (assert-ok "echo-nil" (null (recv)))
+    (send echo v-fx)
+    (assert-ok "echo-fx" (= (recv) v-fx))
+    (send echo v-str)
+    (assert-ok "echo-str" (equal (recv) v-str))
+    (send echo v-empty)
+    (assert-ok "echo-empty-str" (equal (recv) v-empty))
+    (send echo v-list)
+    (assert-ok "echo-list" (equal (recv) v-list))
+    (send echo v-vec)
+    (assert-ok "echo-vec" (equal (recv) v-vec))
+    (send echo v-map)
+    (let ((rm (recv)))
+      (assert-ok "echo-map" (and (mapp rm) (= (get rm "k1") 111) (equal (get rm "k2") "val2") (= (get rm 'sym) 333))))
+    (send echo v-f64)
+    (let ((rf (recv)))
+      (assert-ok "echo-f64" (and (f64p rf) (f64= rf v-f64))))
+    (let ((done-rounds (run-rounds echo 0 20)))
+      (assert-ok "rounds-count" (fx= done-rounds 20)))
+    ;; Phase 3: closure capture copy isolation
+    (assert-ok "capture-copy" (test-capture-copy me))
+    (print "PASS t01_basic_ping_pong: nil=ok payloads=8 rounds=20 capture=ok")
+    0))

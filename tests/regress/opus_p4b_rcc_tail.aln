@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Unboxed f64 calling convention keeps tail calls constant-space (1e6 deep): raw-return mutual recursion, a raw-return
+;; candidate tail-called by a boxed-return function, a closure tail call, and raw parameters on self tail calls.
+(def- ping ((n i64) (acc f64)) -> f64 (if (fx<= n 0) acc (pong (fx- n 1) (f64+ acc 0.5))))
+(def- pong ((n i64) (acc f64)) -> f64 (if (fx<= n 0) acc (ping (fx- n 1) (f64- acc 0.25))))
+(def- ra ((n i64) (x f64)) -> f64 (if (fx<= n 0) x (rb (fx- n 1) (f64+ x 1.0))))
+(def- rb ((n i64) (x f64)) (if (fx<= n 0) x (ra (fx- n 1) (f64* x 1.0))))
+(def- via ((n i64) (x f64)) -> f64
+  (if (fx<= n 0) x (let ((k (lambda (m y) (via m y)))) (k (fx- n 1) (f64+ x 2.0)))))
+(def- self ((n i64) (x f64) (y f64)) -> f64 (if (fx<= n 0) (f64- x y) (self (fx- n 1) y (f64+ x 1.0))))
+(def- top ((n i64) (x f64)) (ra n x))
+(def main ()
+  (list (ping 1000000 0.0) (ra 1000000 0.5) (rb 1000001 0.5) (via 1000000 1.0) (self 1000001 0.0 0.0)
+        (top 1000000 0.25)))

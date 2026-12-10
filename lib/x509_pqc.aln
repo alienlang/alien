@@ -1,0 +1,367 @@
+;;; lib/x509_pqc.aln -- Pure ML-DSA (FIPS 204) X.509 algorithm identifiers, SPKI and PKCS#8 codecs
+;;;
+;;; Compiles with `--caps none --strict-types` and zero external dependencies.
+;;; Implements the IETF LAMPS ML-DSA certificate profile (draft-ietf-lamps-dilithium-certificates):
+;;; id-ml-dsa-44/65/87 AlgorithmIdentifiers with ABSENT parameters, exact-length SubjectPublicKeyInfo,
+;;; and the three PKCS#8 private key CHOICE forms (seed [0], expandedKey, both) byte-compatible with
+;;; OpenSSL 3.5. Signing and verification use pure ML-DSA with an empty context string.
+
+(module x509_pqc
+  (import result :as r)
+  (import crypto :as crypto)
+  (import crypto_mldsa :as mldsa)
+  (import crypto_sha3 :as sha3)
+  (import pem :as pem)
+  (export mldsa-oid mldsa-oid->level mldsa-kind mldsa-kind->level
+          mldsa-pk-len mldsa-sk-len mldsa-sig-len
+          mldsa-alg-id-der mldsa-parse-alg-id
+          mldsa-spki-encode mldsa-spki-decode mldsa-spki-pem
+          MldsaPrivKey make-mldsaprivkey mldsaprivkey-level mldsaprivkey-seed mldsaprivkey-sk mldsaprivkey-pk
+          mldsa-key-from-seed mldsa-pkcs8-encode mldsa-pkcs8-pem mldsa-pkcs8-decode mldsa-pkcs8-decode-key
+          mldsa-sign-tbs mldsa-verify-tbs mldsa-ku-allowed?)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Parameter Sets, OIDs and Sizes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Dotted id-ml-dsa-* OID for level 44, 65 or 87 ("" for any other level).
+  (def mldsa-oid ((level i64)) -> str
+    (case level
+      ((44) "2.16.840.1.101.3.4.3.17")
+      ((65) "2.16.840.1.101.3.4.3.18")
+      ((87) "2.16.840.1.101.3.4.3.19")
+      (else "")))
+
+  ;; Map a dotted OID to its ML-DSA level, or 0 when the OID is not id-ml-dsa-*.
+  (def mldsa-oid->level ((oid str)) -> i64
+    (cond
+      ((equal oid "2.16.840.1.101.3.4.3.17") 44)
+      ((equal oid "2.16.840.1.101.3.4.3.18") 65)
+      ((equal oid "2.16.840.1.101.3.4.3.19") 87)
+      (t 0)))
+
+  ;; Signature algorithm kind symbol used by x509_ext SigAlg records.
+  (def mldsa-kind ((level i64)) -> sym
+    (case level
+      ((44) 'mldsa44)
+      ((65) 'mldsa65)
+      ((87) 'mldsa87)
+      (else 'unknown)))
+
+  ;; Inverse of mldsa-kind, or 0 for a non-ML-DSA kind.
+  (def mldsa-kind->level ((kind sym)) -> i64
+    (cond
+      ((eq kind 'mldsa44) 44)
+      ((eq kind 'mldsa65) 65)
+      ((eq kind 'mldsa87) 87)
+      (t 0)))
+
+  ;; FIPS 204 public key length in bytes (0 for an unknown level).
+  (def mldsa-pk-len ((level i64)) -> i64
+    (case level ((44) 1312) ((65) 1952) ((87) 2592) (else 0)))
+
+  ;; FIPS 204 expanded private key length in bytes (0 for an unknown level).
+  (def mldsa-sk-len ((level i64)) -> i64
+    (case level ((44) 2560) ((65) 4032) ((87) 4896) (else 0)))
+
+  ;; FIPS 204 signature length in bytes (0 for an unknown level).
+  (def mldsa-sig-len ((level i64)) -> i64
+    (case level ((44) 2420) ((65) 3309) ((87) 4627) (else 0)))
+
+  ;; Final OID content byte (0x11..0x13) for a valid level, 0 otherwise.
+  (def- oid-last-byte ((level i64)) -> i64
+    (case level ((44) 17) ((65) 18) ((87) 19) (else 0)))
+
+  ;; True for the three FIPS 204 parameter sets.
+  (def- valid-level? ((level i64)) -> bool
+    (or (fx= level 44) (fx= level 65) (fx= level 87)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Minimal Canonical DER Encoder and Strict Reader
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode a canonical DER definite length (payloads below 16 MiB).
+  (def- der-len ((n i64)) -> str
+    (cond
+      ((fx< n 128) (bytes-byte n))
+      ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
+      ((fx< n 65536) (cat (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255))))
+      (t (cat (bytes-byte 131) (bytes-byte (fxshr n 16)) (bytes-byte (fxand (fxshr n 8) 255))
+              (bytes-byte (fxand n 255))))))
+
+  ;; Wrap body in a TLV with a single identifier octet.
+  (def- der-wrap ((tag i64) (body str)) -> str
+    (cat (bytes-byte tag) (der-len (len body)) body))
+
+  ;; One strictly decoded TLV: identifier octet, value bounds and next offset.
+  (struct Tlv (ident i64) (vs i64) (ve i64))
+
+  ;; Read a canonical DER TLV (1..3 length octets) inside s[pos..end).
+  (def- read-tlv ((s str) (pos i64) (end i64)) -> (r/Result Tlv str)
+    (if (fx> (fx+ pos 2) end)
+      (r/Err "x509_pqc: truncated DER TLV")
+      (let ((id (byte s pos)) (lb (byte s (fx+ pos 1))))
+        (cond
+          ((fx= (fxand id 31) 31) (r/Err "x509_pqc: unsupported high-tag DER identifier"))
+          ((fx< lb 128)
+           (let ((ve (fx+ (fx+ pos 2) lb)))
+             (if (fx> ve end) (r/Err "x509_pqc: DER length exceeds bounds") (r/Ok (make-tlv id (fx+ pos 2) ve)))))
+          (t
+           (let* ((k (fxand lb 127)) (vs (fx+ (fx+ pos 2) k)))
+             (if (or (fx< k 1) (fx> k 3) (fx> vs end) (fx= (byte s (fx+ pos 2)) 0))
+               (r/Err "x509_pqc: indefinite or non-canonical DER length")
+               (let* ((n (case k
+                           ((1) (byte s (fx+ pos 2)))
+                           ((2) (bytes-u16be-at s (fx+ pos 2)))
+                           (else (fxor (fxshl (bytes-u16be-at s (fx+ pos 2)) 8) (byte s (fx+ pos 4))))))
+                      (ve (fx+ vs n)))
+                 (cond
+                   ((fx< n 128) (r/Err "x509_pqc: non-minimal DER length"))
+                   ((fx> ve end) (r/Err "x509_pqc: DER length exceeds bounds"))
+                   (t (r/Ok (make-tlv id vs ve))))))))))))
+
+  ;; Read a TLV with a required identifier octet.
+  (def- expect-tlv ((s str) (pos i64) (end i64) (ident i64) (what str)) -> (r/Result Tlv str)
+    (match (read-tlv s pos end)
+      ((r/Err e) (r/Err e))
+      ((r/Ok t0) (if (fx= (tlv-ident t0) ident) (r/Ok t0) (r/Err (cat "x509_pqc: expected " what))))))
+
+  ;; Read a TLV with a required identifier that must end exactly at end.
+  (def- expect-exact ((s str) (pos i64) (end i64) (ident i64) (what str)) -> (r/Result Tlv str)
+    (match (expect-tlv s pos end ident what)
+      ((r/Err e) (r/Err e))
+      ((r/Ok t0) (if (fx= (tlv-ve t0) end) (r/Ok t0) (r/Err (cat "x509_pqc: trailing bytes after " what))))))
+
+  ;; Slice the value bytes of a decoded TLV.
+  (def- tlv-bytes ((s str) (t0 Tlv)) -> str
+    (sub s (tlv-vs t0) (tlv-ve t0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. AlgorithmIdentifier and SubjectPublicKeyInfo
+  ;; ---------------------------------------------------------------------------
+
+  ;; DER AlgorithmIdentifier SEQUENCE { id-ml-dsa-* } with parameters ABSENT (13 bytes), "" for an invalid level.
+  (def mldsa-alg-id-der ((level i64)) -> str
+    (if (not (valid-level? level))
+      ""
+      (der-wrap 48 (der-wrap 6 (cat (bytes-byte 96) (bytes-byte 134) (bytes-byte 72) (bytes-byte 1) (bytes-byte 101)
+                                  (bytes-byte 3) (bytes-byte 4) (bytes-byte 3) (bytes-byte (oid-last-byte level)))))))
+
+  ;; Strictly parse an ML-DSA AlgorithmIdentifier occupying s[pos..end): exact OID bytes, parameters absent.
+  (def- parse-alg-id-at ((s str) (pos i64) (end i64)) -> (r/Result i64 str)
+    (if (and (fx= (fx- end pos) 13) (fx= (byte s pos) 48) (fx= (byte s (fx+ pos 1)) 11))
+      (let ((lvl (cond
+                   ((string-eq-at s pos (mldsa-alg-id-der 44)) 44)
+                   ((string-eq-at s pos (mldsa-alg-id-der 65)) 65)
+                   ((string-eq-at s pos (mldsa-alg-id-der 87)) 87)
+                   (t 0))))
+        (if (fx= lvl 0) (r/Err "x509_pqc: not an id-ml-dsa AlgorithmIdentifier") (r/Ok lvl)))
+      (r/Err "x509_pqc: ML-DSA AlgorithmIdentifier must be SEQUENCE { OID } with parameters absent")))
+
+  ;; Parse a standalone DER AlgorithmIdentifier, rejecting NULL or any other parameters and trailing bytes.
+  (def mldsa-parse-alg-id ((der str)) -> (r/Result i64 str)
+    (parse-alg-id-at der 0 (len der)))
+
+  ;; Encode a DER SubjectPublicKeyInfo for an exact-length ML-DSA public key.
+  (def mldsa-spki-encode ((level i64) (pk str)) -> (r/Result str str)
+    (cond
+      ((not (valid-level? level)) (r/Err "x509_pqc: invalid ML-DSA level"))
+      ((not (fx= (len pk) (mldsa-pk-len level))) (r/Err "x509_pqc: ML-DSA public key length mismatch"))
+      (t (r/Ok (der-wrap 48 (cat (mldsa-alg-id-der level) (der-wrap 3 (cat (bytes-byte 0) pk))))))))
+
+  ;; Decode a DER ML-DSA SubjectPublicKeyInfo into (level . public-key) with exact framing and key length.
+  (def mldsa-spki-decode ((der str)) -> (r/Result (pair i64 str) str)
+    (match (expect-exact der 0 (len der) 48 "SubjectPublicKeyInfo SEQUENCE")
+      ((r/Err e) (r/Err e))
+      ((r/Ok seq)
+       (match (expect-tlv der (tlv-vs seq) (tlv-ve seq) 48 "AlgorithmIdentifier SEQUENCE")
+         ((r/Err e) (r/Err e))
+         ((r/Ok alg)
+          (match (parse-alg-id-at der (tlv-vs seq) (tlv-ve alg))
+            ((r/Err e) (r/Err e))
+            ((r/Ok lvl)
+             (match (expect-exact der (tlv-ve alg) (tlv-ve seq) 3 "subjectPublicKey BIT STRING")
+               ((r/Err e) (r/Err e))
+               ((r/Ok bits)
+                (if (and (fx= (fx- (tlv-ve bits) (tlv-vs bits)) (fx+ 1 (mldsa-pk-len lvl)))
+                         (fx= (byte der (tlv-vs bits)) 0))
+                  (r/Ok (cons lvl (sub der (fx+ (tlv-vs bits) 1) (tlv-ve bits))))
+                  (r/Err "x509_pqc: ML-DSA public key length mismatch")))))))))))
+
+  ;; RFC 7468 PUBLIC KEY PEM for an ML-DSA SubjectPublicKeyInfo.
+  (def mldsa-spki-pem ((level i64) (pk str)) -> (r/Result str str)
+    (match (mldsa-spki-encode level pk)
+      ((r/Err e) (r/Err e))
+      ((r/Ok der) (pem/pem-encode "PUBLIC KEY" der))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. PKCS#8 PrivateKeyInfo (seed / expandedKey / both)
+  ;; ---------------------------------------------------------------------------
+
+  ;; ML-DSA private key: 32-byte seed xi ("" for expanded-only keys), expanded sk, and public key ("" if unknown).
+  (struct MldsaPrivKey (level i64) (seed str) (sk str) (pk str))
+
+  ;; Derive the full key (sk and pk) from a 32-byte FIPS 204 seed xi.
+  (def mldsa-key-from-seed ((level i64) (seed str)) -> (r/Result MldsaPrivKey str)
+    (if (not (valid-level? level))
+      (r/Err "x509_pqc: invalid ML-DSA level")
+      (match (mldsa/mldsa-keygen level seed)
+        ((r/Err e) (r/Err e))
+        ((r/Ok kp) (r/Ok (make-mldsaprivkey level seed (mldsa/keypair-sk kp) (mldsa/keypair-pk kp)))))))
+
+  ;; Encode the inner privateKey CHOICE: 'seed => [0] seed, 'expanded => OCTET STRING sk, 'both => SEQUENCE.
+  (def- encode-key-choice ((k MldsaPrivKey) (fmt sym)) -> (r/Result str str)
+    (let ((seed (mldsaprivkey-seed k)) (sk (mldsaprivkey-sk k)))
+      (cond
+        ((not (fx= (len sk) (mldsa-sk-len (mldsaprivkey-level k)))) (r/Err "x509_pqc: ML-DSA expanded key length mismatch"))
+        ((eq fmt 'expanded) (r/Ok (der-wrap 4 sk)))
+        ((not (fx= (len seed) 32)) (r/Err "x509_pqc: seed PKCS#8 format requires the 32-byte seed"))
+        ((eq fmt 'seed) (r/Ok (der-wrap 128 seed)))
+        ((eq fmt 'both) (r/Ok (der-wrap 48 (cat (der-wrap 4 seed) (der-wrap 4 sk)))))
+        (t (r/Err "x509_pqc: PKCS#8 format must be 'seed, 'expanded or 'both")))))
+
+  ;; Encode an RFC 5958 v1 (version 0) PrivateKeyInfo DER; OpenSSL 3.5 emits 'both by default.
+  (def mldsa-pkcs8-encode ((k MldsaPrivKey) (fmt sym)) -> (r/Result str str)
+    (if (not (valid-level? (mldsaprivkey-level k)))
+      (r/Err "x509_pqc: invalid ML-DSA level")
+      (match (encode-key-choice k fmt)
+        ((r/Err e) (r/Err e))
+        ((r/Ok inner)
+         (r/Ok (der-wrap 48 (cat (der-wrap 2 (bytes-byte 0)) (mldsa-alg-id-der (mldsaprivkey-level k))
+                                 (der-wrap 4 inner))))))))
+
+  ;; RFC 7468 PRIVATE KEY PEM of mldsa-pkcs8-encode.
+  (def mldsa-pkcs8-pem ((k MldsaPrivKey) (fmt sym)) -> (r/Result str str)
+    (match (mldsa-pkcs8-encode k fmt)
+      ((r/Err e) (r/Err e))
+      ((r/Ok der) (pem/pem-encode "PRIVATE KEY" der))))
+
+  ;; Check a 'both encoding: the expanded key must equal the one derived from the seed (constant time).
+  (def- check-both ((level i64) (seed str) (sk str)) -> (r/Result MldsaPrivKey str)
+    (match (mldsa-key-from-seed level seed)
+      ((r/Err e) (r/Err e))
+      ((r/Ok k) (if (crypto/ct-eq (mldsaprivkey-sk k) sk) (r/Ok k) (r/Err "x509_pqc: ML-DSA seed and expanded key mismatch")))))
+
+  ;; Decode the inner privateKey CHOICE bytes for a known level.
+  (def mldsa-pkcs8-decode-key ((level i64) (raw str)) -> (r/Result MldsaPrivKey str)
+    (let ((n (len raw)) (skl (mldsa-sk-len level)))
+      (cond
+        ((not (valid-level? level)) (r/Err "x509_pqc: invalid ML-DSA level"))
+        ((fx< n 2) (r/Err "x509_pqc: empty ML-DSA private key"))
+        ((fx= (byte raw 0) 128)
+         (match (expect-exact raw 0 n 128 "[0] seed")
+           ((r/Err e) (r/Err e))
+           ((r/Ok t0)
+            (if (fx= (fx- (tlv-ve t0) (tlv-vs t0)) 32)
+              (mldsa-key-from-seed level (tlv-bytes raw t0))
+              (r/Err "x509_pqc: ML-DSA seed must be 32 bytes")))))
+        ((fx= (byte raw 0) 4)
+         (match (expect-exact raw 0 n 4 "expandedKey OCTET STRING")
+           ((r/Err e) (r/Err e))
+           ((r/Ok t0)
+            (if (fx= (fx- (tlv-ve t0) (tlv-vs t0)) skl)
+              (r/Ok (make-mldsaprivkey level "" (tlv-bytes raw t0) ""))
+              (r/Err "x509_pqc: ML-DSA expanded key length mismatch")))))
+        ((fx= (byte raw 0) 48)
+         (match (expect-exact raw 0 n 48 "both SEQUENCE")
+           ((r/Err e) (r/Err e))
+           ((r/Ok sq)
+            (match (expect-tlv raw (tlv-vs sq) (tlv-ve sq) 4 "seed OCTET STRING")
+              ((r/Err e) (r/Err e))
+              ((r/Ok st)
+               (match (expect-exact raw (tlv-ve st) (tlv-ve sq) 4 "expandedKey OCTET STRING")
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok et)
+                  (if (and (fx= (fx- (tlv-ve st) (tlv-vs st)) 32) (fx= (fx- (tlv-ve et) (tlv-vs et)) skl))
+                    (check-both level (tlv-bytes raw st) (tlv-bytes raw et))
+                    (r/Err "x509_pqc: ML-DSA both-format key length mismatch")))))))))
+        (t (r/Err "x509_pqc: unknown ML-DSA private key CHOICE")))))
+
+  ;; Decode a standalone DER PrivateKeyInfo / OneAsymmetricKey for ML-DSA (version 0, or 1 with matching publicKey).
+  (def mldsa-pkcs8-decode ((der str)) -> (r/Result MldsaPrivKey str)
+    (match (expect-exact der 0 (len der) 48 "PrivateKeyInfo SEQUENCE")
+      ((r/Err e) (r/Err e))
+      ((r/Ok seq)
+       (match (expect-tlv der (tlv-vs seq) (tlv-ve seq) 2 "version INTEGER")
+         ((r/Err e) (r/Err e))
+         ((r/Ok vt)
+          (let ((ver (if (fx= (fx- (tlv-ve vt) (tlv-vs vt)) 1) (byte der (tlv-vs vt)) -1)))
+            (if (not (or (fx= ver 0) (fx= ver 1)))
+              (r/Err "x509_pqc: PKCS#8 version must be 0 or 1")
+              (match (expect-tlv der (tlv-ve vt) (tlv-ve seq) 48 "AlgorithmIdentifier SEQUENCE")
+                ((r/Err e) (r/Err e))
+                ((r/Ok at)
+                 (match (parse-alg-id-at der (tlv-ve vt) (tlv-ve at))
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok lvl)
+                    (match (expect-tlv der (tlv-ve at) (tlv-ve seq) 4 "privateKey OCTET STRING")
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok kt)
+                       (match (mldsa-pkcs8-decode-key lvl (tlv-bytes der kt))
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok k) (decode-pkcs8-tail der (tlv-ve kt) (tlv-ve seq) ver k))))))))))))))))
+
+  ;; Validate the RFC 5958 tail: at most one optional [0] attributes, then (version 1 only) an optional [1] publicKey.
+  (def- decode-pkcs8-tail ((der str) (pos i64) (end i64) (ver i64) (k MldsaPrivKey)) -> (r/Result MldsaPrivKey str)
+    (if (and (fx< pos end) (fx= (byte der pos) 160))
+      (match (read-tlv der pos end)
+        ((r/Err e) (r/Err e))
+        ((r/Ok at) (decode-pkcs8-pub der (tlv-ve at) end ver k)))
+      (decode-pkcs8-pub der pos end ver k)))
+
+  ;; True when pk is the FIPS 204 public key bound into sk (rho prefix and tr = SHAKE256(pk, 64)).
+  (def- pk-matches-sk? ((pk str) (sk str)) -> bool
+    (and (fx>= (len sk) 128) (fx>= (len pk) 32)
+         (crypto/ct-eq (sub sk 0 32) (sub pk 0 32))
+         (crypto/ct-eq (sub sk 64 128) (sha3/shake256 pk 64))))
+
+  ;; Validate an optional version-1 [1] publicKey ending the PrivateKeyInfo; it must match the private key.
+  (def- decode-pkcs8-pub ((der str) (pos i64) (end i64) (ver i64) (k MldsaPrivKey)) -> (r/Result MldsaPrivKey str)
+    (cond
+      ((fx= pos end) (r/Ok k))
+      ((and (fx= ver 1) (fx= (byte der pos) 129))
+       (match (expect-exact der pos end 129 "[1] publicKey")
+         ((r/Err e) (r/Err e))
+         ((r/Ok pt)
+          (cond
+            ((not (fx= (fx- (tlv-ve pt) (tlv-vs pt)) (fx+ 1 (mldsa-pk-len (mldsaprivkey-level k)))))
+             (r/Err "x509_pqc: PKCS#8 publicKey length mismatch"))
+            ((not (fx= (byte der (tlv-vs pt)) 0)) (r/Err "x509_pqc: PKCS#8 publicKey has unused bits"))
+            (t
+             (let ((pk (sub der (fx+ (tlv-vs pt) 1) (tlv-ve pt))))
+               (cond
+                 ((fx> (len (mldsaprivkey-pk k)) 0)
+                  (if (crypto/ct-eq pk (mldsaprivkey-pk k))
+                    (r/Ok k)
+                    (r/Err "x509_pqc: PKCS#8 publicKey does not match private key")))
+                 ((pk-matches-sk? pk (mldsaprivkey-sk k))
+                  (r/Ok (make-mldsaprivkey (mldsaprivkey-level k) (mldsaprivkey-seed k) (mldsaprivkey-sk k) pk)))
+                 (t (r/Err "x509_pqc: PKCS#8 publicKey does not match private key")))))))))
+      ((fx= (byte der pos) 160) (r/Err "x509_pqc: duplicate or misplaced PKCS#8 [0] attributes"))
+      (t (r/Err "x509_pqc: trailing bytes in PKCS#8 PrivateKeyInfo"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Certificate Signing and Verification (pure ML-DSA, empty context)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sign tbs with a seed-bearing key; rnd is a fresh 32-byte CSPRNG draw, or "" for deterministic signing.
+  (def mldsa-sign-tbs ((k MldsaPrivKey) (tbs str) (rnd str)) -> (r/Result str str)
+    (let ((lvl (mldsaprivkey-level k)) (seed (mldsaprivkey-seed k)))
+      (cond
+        ((not (valid-level? lvl)) (r/Err "x509_pqc: invalid ML-DSA level"))
+        ((not (fx= (len seed) 32)) (r/Err "x509_pqc: ML-DSA signing requires the 32-byte seed"))
+        ((fx= (len rnd) 0) (mldsa/mldsa-sign-deterministic lvl seed tbs ""))
+        (t (mldsa/mldsa-sign lvl seed tbs "" rnd)))))
+
+  ;; Verify an ML-DSA signature over tbs; Ok nil on cryptographic mismatch, Err on malformed sizes.
+  (def mldsa-verify-tbs ((level i64) (pk str) (tbs str) (sig str)) -> (r/Result bool str)
+    (cond
+      ((not (valid-level? level)) (r/Err "x509_pqc: invalid ML-DSA level"))
+      ((not (fx= (len pk) (mldsa-pk-len level))) (r/Err "x509_pqc: ML-DSA public key length mismatch"))
+      ((not (fx= (len sig) (mldsa-sig-len level))) (r/Err "x509_pqc: ML-DSA signature length mismatch"))
+      (t (r/Ok (mldsa/mldsa-verify level pk tbs "" sig)))))
+
+  ;; LAMPS profile: an ML-DSA KeyUsage must not assert keyEncipherment, dataEncipherment, keyAgreement,
+  ;; encipherOnly or decipherOnly (x509_ext bit masks 4, 8, 16, 128, 256).
+  (def mldsa-ku-allowed? ((ku-bits i64)) -> bool
+    (fx= (fxand ku-bits (fxor 4 (fxor 8 (fxor 16 (fxor 128 256))))) 0)))

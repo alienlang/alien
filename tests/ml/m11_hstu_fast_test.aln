@@ -1,0 +1,1061 @@
+;;; tests/ml/m11_hstu_fast_test.aln -- CPU HSTU fast path: dense additive bias in fused Flash-HSTU
+;;; and the jagged no-pad HSTU stack (generative-recommenders HSTU, xformers/SDPA float attn_bias).
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_hstu_fast_test.aln --run main
+;;; Optional env vars:
+;;;   ALIEN_M11_RT_BIN : override the alien-ml-rt daemon binary (e.g. an ASan+UBSan build)
+;;;   ALIEN_M11_BASE_RT_BIN : compare skewed backward against a before-build and report timing
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as optim)
+(import ml.recsys :as rec)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as ex)
+(import ml.fuse_rt :as frt)
+
+;; ---------------------------------------------------------------------------
+;; Assertions and deterministic data
+;; ---------------------------------------------------------------------------
+
+;; Raises a descriptive error unless cond-val is truthy.
+(def assert-true (name cond-val)
+  (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Returns the payload of an (ok . val) result or raises.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Raises unless res is an (err . msg) result.
+(def assert-err (name res)
+  (if (and (pairp res) (eq (car res) 'err))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
+
+;; Raises unless res is an (err . msg) result whose message contains code.
+(def assert-err-code (name res code)
+  (if (and (pairp res) (eq (car res) 'err) (strx/contains (format-sexp (cdr res)) code))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected err " code ", got " (format-sexp res)))))
+
+;; Raises unless thunk raises an error.
+(def assert-raises (name thunk) (!try)
+  (let ((r (xa-try thunk)))
+    (if (eq (at r 0) 'ok)
+      (error (cat "ASSERTION FAILED in " name ": expected an error"))
+      t)))
+
+;; Converts a number to f64.
+(def num-to-f64 (v)
+  (if (f64p v) v (f64 v)))
+
+;; Returns |x| for an f64.
+(def f64-abs (x)
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Folds (max |a-b|, max |b|) over two equal-length lists.
+(def diff-stats-loop (xs ys md mr)
+  (cond
+    ((and (null xs) (null ys)) (cons md mr))
+    ((or (null xs) (null ys)) (error "diff-stats: list length mismatch"))
+    (t
+     (let* ((a (num-to-f64 (car xs)))
+            (b (num-to-f64 (car ys)))
+            (d (f64-abs (f64- a b)))
+            (r (f64-abs b)))
+       (diff-stats-loop (cdr xs) (cdr ys) (if (f64> d md) d md) (if (f64> r mr) r mr))))))
+
+;; Asserts max|a-b| <= rel * max|b| (inf-norm relative error) and returns the relative error.
+(def assert-rel (name xs ys rel)
+  (let* ((st (diff-stats-loop xs ys 0.0 0.0))
+         (md (car st))
+         (mr (cdr st))
+         (re (if (f64> mr 0.0) (f64/ md mr) md)))
+    (if (or (num/f64-nan-p re) (f64> re rel))
+      (error (cat "ASSERTION FAILED in " name ": rel_err=" (str re) " (max_abs=" (str md)
+                  ", ref_inf=" (str mr) ") > " (str rel)))
+      re)))
+
+;; Asserts two host lists are bit-identical f32 values.
+(def assert-bits (name xs ys)
+  (if (equal xs ys) t (error (cat "ASSERTION FAILED in " name ": results are not bit-identical"))))
+
+;; Deterministic LCG stream of n f32 values in [-amp, amp].
+(def det-list-loop (i n seed amp acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647))
+           (u (f64- (f64* (f64/ (f64 (fxand (fxshr s1 8) 65535)) 32768.0) 1.0) 1.0)))
+      (det-list-loop (fx+ i 1) n s1 amp (cons (num/f32-round (f64* u amp)) acc)))))
+
+;; Product of an integer list.
+(def list-prod (xs acc)
+  (if (null xs) acc (list-prod (cdr xs) (fx* acc (car xs)))))
+
+;; Deterministic realized f32 tensor of shape sh.
+(def det-tensor (sh seed amp)
+  (ten/tensor-from-f32-list sh (det-list-loop 0 (list-prod sh 1) seed amp nil)))
+
+;; Shifts every value of xs by c.
+(def shift-list (xs c acc)
+  (if (null xs) (reverse acc) (shift-list (cdr xs) c (cons (f64+ (num-to-f64 (car xs)) c) acc))))
+
+;; Deterministic strictly positive loss weights in [0.2, 1.8] (avoids cancellation in the scalar loss).
+(def det-pos-tensor (sh seed)
+  (ten/tensor-from-f32-list sh (shift-list (det-list-loop 0 (list-prod sh 1) seed 0.8 nil) 1.0 nil)))
+
+;; Last element of a non-empty list.
+(def list-last (xs)
+  (if (null (cdr xs)) (car xs) (list-last (cdr xs))))
+
+;; Builds CSR offsets from a list of lengths.
+(def offsets-from-lens (lens acc cur)
+  (if (null lens)
+    (reverse (cons cur acc))
+    (offsets-from-lens (cdr lens) (cons cur acc) (fx+ cur (car lens)))))
+
+;; Downloads a daemon tensor (or evaluates a lazy one purely) into a host list.
+(def host-list! (sess x) (!io !fs-ro !net !try)
+  (if (ten/tensor-is-rt-p x)
+    (assert-ok "ml-to-host-list!" (ex/ml-to-host-list! sess x))
+    (ten/tensor-to-list (ten/ml-eval-pure x))))
+
+;; Frees a list of daemon tensors.
+(def free-all! (sess xs) (!io !net !try)
+  (if (null xs)
+    t
+    (progn
+      (if (ten/tensor-is-rt-p (car xs)) (rt/rt-free sess (ten/tensor-rt-handle (car xs))) nil)
+      (free-all! sess (cdr xs)))))
+
+;; Runs lazy tensors on the daemon and returns their host lists (freeing the results).
+(def run-lists! (sess ts) (!io !fs !fs-ro !net !try)
+  (let* ((outs (assert-ok "ml-run!" (ex/ml-run! sess ts nil)))
+         (ls (host-lists! sess outs nil))
+         (_f (free-all! sess outs)))
+    ls))
+
+;; Downloads each daemon tensor in xs into a host list, preserving order.
+(def host-lists! (sess xs acc) (!io !fs-ro !net !try)
+  (if (null xs)
+    (reverse acc)
+    (host-lists! sess (cdr xs) (cons (host-list! sess (car xs)) acc))))
+
+;; Uploads each host tensor in xs, preserving order.
+(def upload-all! (sess xs acc) (!io !fs !net !try)
+  (if (null xs)
+    (reverse acc)
+    (upload-all! sess (cdr xs) (cons (assert-ok "upload" (ex/ml-upload-tensor! sess (car xs))) acc))))
+
+;; Returns true when the lazy graph of x contains an op node named op-sym (memoized by tensor id).
+(def graph-has-op-loop (stack seen op-sym)
+  (if (null stack)
+    nil
+    (let* ((x (car stack))
+           (key (cat (str (ten/tensor-id-lo x)) ":" (str (ten/tensor-id-hi x))))
+           (nd (ten/tensor-node x)))
+      (cond
+        ((has seen key) (graph-has-op-loop (cdr stack) seen op-sym))
+        ((and (pairp nd) (eq (car nd) 'op))
+         (if (eq (car (cdr nd)) op-sym)
+           t
+           (graph-has-op-loop (append (car (cdr (cdr nd))) (cdr stack)) (put seen key t) op-sym)))
+        (t (graph-has-op-loop (cdr stack) (put seen key t) op-sym))))))
+
+;; Returns true when the lazy graph of x contains op-sym.
+(def graph-has-op (x op-sym)
+  (graph-has-op-loop (list x) (map) op-sym))
+
+;; ---------------------------------------------------------------------------
+;; Reference composed HSTU (verbatim copy of the padded composed path in recsys/hstu-layer-fwd)
+;; ---------------------------------------------------------------------------
+
+;; Composed padded HSTU block on x (B, S, D) with an optional dense additive bias and mask.
+(def composed-layer-fwd (cfg params prefix x bias mask)
+  (let* ((xsh (ten/tensor-shape x))
+         (dt (ten/tensor-dtype x))
+         (b (car xsh))
+         (s (car (cdr xsh)))
+         (h (rec/hstucfg-num-heads cfg))
+         (dq (rec/hstucfg-qk-dim cfg))
+         (dv (rec/hstucfg-v-dim cfg))
+         (hdv (fx* h dv))
+         (hdq (fx* h dq))
+         (eps (rec/hstucfg-eps cfg))
+         (xn (ops/t-layernorm x (get params (cat prefix ".norm1.w")) (get params (cat prefix ".norm1.b")) eps))
+         (uvqk (ops/t-silu (ops/t-linear xn (get params (cat prefix ".uvqk.w")) (get params (cat prefix ".uvqk.b")))))
+         (u (ten/t-slice uvqk -1 0 hdv))
+         (v-raw (ten/t-slice uvqk -1 hdv (fx* 2 hdv)))
+         (q-raw (ten/t-slice uvqk -1 (fx* 2 hdv) (fx+ (fx* 2 hdv) hdq)))
+         (k-raw (ten/t-slice uvqk -1 (fx+ (fx* 2 hdv) hdq) (fx+ (fx* 2 hdv) (fx* 2 hdq))))
+         (v (ten/t-transpose (ten/t-reshape (ten/t-contiguous v-raw) (list b s h dv)) 1 2))
+         (q (ten/t-transpose (ten/t-reshape (ten/t-contiguous q-raw) (list b s h dq)) 1 2))
+         (k (ten/t-transpose (ten/t-reshape (ten/t-contiguous k-raw) (list b s h dq)) 1 2))
+         (raw-scores (ops/t-matmul q (ten/t-transpose k -2 -1)))
+         (biased (if (null bias) raw-scores (ops/t-add raw-scores bias)))
+         (silu-attn (ops/t-div (ops/t-silu biased) (ten/tensor-full '() dt (f64 s))))
+         (masked0 (if (rec/hstucfg-causal-p cfg)
+                    (let* ((zero (ten/tensor-full '() dt 0.0))
+                           (cm (ops/t-cast (ops/t-ge (ops/t-tril-mask s dt) zero) dt)))
+                      (ops/t-mul silu-attn cm))
+                    silu-attn))
+         (attn (if (null mask) masked0 (ops/t-mul masked0 mask)))
+         (av-4d (ops/t-matmul attn v))
+         (av (ten/t-reshape (ten/t-contiguous (ten/t-transpose av-4d 1 2)) (list b s hdv)))
+         (av-norm (ops/t-layernorm av (get params (cat prefix ".norm2.w")) (get params (cat prefix ".norm2.b")) eps))
+         (proj (ops/t-linear (ops/t-mul av-norm u) (get params (cat prefix ".out.w")) (get params (cat prefix ".out.b")))))
+    (ops/t-add x proj)))
+
+;; Composed padded stack over layers idx..n-1.
+(def composed-stack-loop (cfg params prefix idx n x bias mask)
+  (if (fx>= idx n)
+    x
+    (composed-stack-loop cfg params prefix (fx+ idx 1) n
+                         (composed-layer-fwd cfg params (cat prefix "." (str idx)) x bias mask) bias mask)))
+
+;; Padded reference for hstu-jagged-forward: jagged_to_padded, composed stack, padded_to_jagged.
+(def padded-ref-forward (cfg params prefix jx offs bias mask)
+  (let* ((l (car (ten/tensor-shape jx)))
+         (ml (rec/hstucfg-max-seq-len cfg))
+         (padded (ops/t-jagged-to-padded jx offs ml 0.0))
+         (out (composed-stack-loop cfg params prefix 0 (rec/hstucfg-num-layers cfg) padded bias mask)))
+    (ops/t-padded-to-jagged out offs l)))
+
+;; Builds the (S, S) i64 index map i - j + S - 1 used to expand a Toeplitz bias.
+(def toeplitz-idx-loop (i j s acc)
+  (cond
+    ((fx>= i s) (reverse acc))
+    ((fx>= j s) (toeplitz-idx-loop (fx+ i 1) 0 s acc))
+    (t (toeplitz-idx-loop i (fx+ j 1) s (cons (fx+ (fx- i j) (fx- s 1)) acc)))))
+
+;; Differentiably expands a Toeplitz bias (Hb, 2*S-1) into a dense (1, Hb, S, S) bias via gather.
+(def toeplitz-to-dense (tb s)
+  (let* ((hb (car (ten/tensor-shape tb)))
+         (ids (ten/tensor-from-i64-list (list s s) (toeplitz-idx-loop 0 0 s nil)))
+         (g (ops/t-embedding (ten/t-contiguous (ten/t-transpose tb 0 1)) ids)))
+    (ten/t-reshape (ten/t-contiguous (ten/t-permute g '(2 0 1))) (list 1 hb s s))))
+
+;; ---------------------------------------------------------------------------
+;; T1: op-level dense-bias HSTU_ATTN_FWD/BWD vs pure f64 reference (ragged, every broadcast mode)
+;; ---------------------------------------------------------------------------
+
+;; Checks fused dense-bias forward + packed backward on the daemon against ml-eval-pure.
+(def check-op-case! (sess label lens h d max-s bshape scale norm-mode causal-p seed) (!io !fs !fs-ro !net !try)
+  (let* ((offl (offsets-from-lens lens nil 0))
+         (total-l (list-last offl))
+         (qsh (list total-l h d))
+         (q (det-tensor qsh (fx+ seed 1) 0.6))
+         (k (det-tensor qsh (fx+ seed 2) 0.6))
+         (v (det-tensor qsh (fx+ seed 3) 0.6))
+         (dout (det-tensor qsh (fx+ seed 4) 0.6))
+         (offs (ten/tensor-from-i64-list (list (len offl)) offl))
+         (bias (det-tensor bshape (fx+ seed 5) 0.8))
+         (o (ops/t-hstu-attn q k v offs bias scale norm-mode causal-p max-s))
+         (pk (ops/t-hstu-attn-bwd dout q k v offs bias scale norm-mode causal-p max-s))
+         (got (run-lists! sess (list o pk)))
+         (ref-o (ten/tensor-to-list (ten/ml-eval-pure o)))
+         (ref-p (ten/tensor-to-list (ten/ml-eval-pure pk)))
+         (e1 (assert-rel (cat label " fwd") (car got) ref-o 1.0e-5))
+         (e2 (assert-rel (cat label " bwd packed") (car (cdr got)) ref-p 1.0e-5))
+         (nq (fx* 3 (list-prod qsh 1)))
+         (db-got (list-tail (car (cdr got)) nq))
+         (db-ref (list-tail ref-p nq))
+         (e3 (assert-rel (cat label " d_bias") db-got db-ref 1.0e-5)))
+    (assert-true (cat label " packed size") (fx= (len (car (cdr got))) (fx+ nq (list-prod bshape 1))))
+    (print (cat "  [OK] " label ": fwd rel=" (str e1) " bwd rel=" (str e2) " d_bias rel=" (str e3)))
+    t))
+
+;; Returns the tail of xs after dropping n elements.
+(def list-tail (xs n)
+  (if (or (fx<= n 0) (null xs)) xs (list-tail (cdr xs) (fx- n 1))))
+
+;; Runs every op-level dense-bias case.
+(def test-op-parity! (sess) (!io !fs !fs-ro !net !try)
+  (print "M11-1: dense-bias HSTU_ATTN_FWD/BWD vs pure f64 reference")
+  (check-op-case! sess "ragged(0,1,6,13,12) bias(1,1,S,S) causal norm0" '(0 1 6 13 12) 2 19 16
+                  '(1 1 16 16) 0.3 0 t 100)
+  (check-op-case! sess "ragged(3,16,9) bias(B,H,S,S) noncausal norm1" '(3 16 9) 2 16 16
+                  '(3 2 16 16) 0.25 1 nil 200)
+  (check-op-case! sess "ragged(5,0,11) bias(1,H,S,S) causal norm2" '(5 0 11) 3 8 12
+                  '(1 3 12 12) 0.5 2 t 300)
+  (check-op-case! sess "ragged(40,7,33) bias(B,1,S,S) causal norm0 D=64 multi-tile" '(40 7 33) 2 64 48
+                  '(3 1 48 48) 0.125 0 t 400)
+  (check-op-case! sess "ragged(40,33) bias(1,1,S,S) noncausal norm0 multi-tile" '(40 33) 1 17 40
+                  '(1 1 40 40) 0.2 0 nil 450)
+  (check-op-case! sess "B=1 S=1 bias(1,1,1,1) causal" '(1) 1 4 1 '(1 1 1 1) 1.0 0 t 500)
+  (check-op-case! sess "B=1 full-length bias(1,H,S,S) causal" '(20) 4 16 20 '(1 4 20 20) 1.0 0 t 600)
+  ;; Many empty sequences between live ones exercise the live-pair (b, h) indexing of the backward.
+  (check-op-case! sess "sparse(0,0,3,0,0,0,7,0,5,0) bias(1,H,S,S) causal" '(0 0 3 0 0 0 7 0 5 0) 3 8 8
+                  '(1 3 8 8) 0.4 0 t 700)
+  (check-op-case! sess "sparse(0,0,3,0,0,0,7,0,5,0) bias(B,1,S,S) noncausal" '(0 0 3 0 0 0 7 0 5 0) 3 8 8
+                  '(10 1 8 8) 0.4 1 nil 710)
+  (check-op-case! sess "sparse(0,0,3,0,0,0,7,0,5,0) bias(B,H,S,S) causal" '(0 0 3 0 0 0 7 0 5 0) 3 8 8
+                  '(10 3 8 8) 0.4 0 t 720)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; T2: fail-closed shape / dtype / wire checks
+;; ---------------------------------------------------------------------------
+
+;; Checks that malformed dense biases are rejected by the op builders and the daemon wire.
+(def test-fail-closed! (sess) (!io !fs !fs-ro !net !try)
+  (print "M11-2: fail-closed dense bias validation")
+  (let* ((q (det-tensor '(6 2 4) 11 0.5))
+         (offs (ten/tensor-from-i64-list '(3) '(0 2 6))))
+    (assert-raises "Bb not in {1,B}" (lambda () (ops/t-hstu-attn q q q offs (det-tensor '(3 1 4 4) 1 0.1) 1.0 0 t 4)))
+    (assert-raises "Hb not in {1,H}" (lambda () (ops/t-hstu-attn q q q offs (det-tensor '(1 3 4 4) 1 0.1) 1.0 0 t 4)))
+    (assert-raises "S != max_S" (lambda () (ops/t-hstu-attn q q q offs (det-tensor '(1 1 4 5) 1 0.1) 1.0 0 t 4)))
+    (assert-raises "rank 3 at op level" (lambda () (ops/t-hstu-attn q q q offs (det-tensor '(1 4 4) 1 0.1) 1.0 0 t 4)))
+    (assert-raises "f64 bias" (lambda () (ops/t-hstu-attn q q q offs (ten/tensor-zeros '(1 1 4 4) 'f64) 1.0 0 t 4)))
+    (assert-raises "bwd Bb not in {1,B}"
+                   (lambda () (ops/t-hstu-attn-bwd q q q q offs (det-tensor '(3 1 4 4) 1 0.1) 1.0 0 t 4)))
+    (let* ((qr (assert-ok "up q" (ex/ml-upload-tensor! sess q)))
+           (or1 (assert-ok "up offs" (ex/ml-upload-tensor! sess offs)))
+           (b11 (assert-ok "up b11" (ex/ml-upload-tensor! sess (det-tensor '(1 1 4 4) 3 0.1))))
+           (b-short (assert-ok "up bshort" (ex/ml-upload-tensor! sess (det-tensor '(15) 3 0.1))))
+           (qh (ten/tensor-rt-handle qr))
+           (oh (ten/tensor-rt-handle or1))
+           (bh (ten/tensor-rt-handle b11))
+           (bsh (ten/tensor-rt-handle b-short)))
+      (assert-err "wire code -5" (rt/rt-hstu-attn-fwd sess qh qh qh oh bh 2 6 2 4 4 -5 1.0 0 t))
+      (assert-err "wire dense no bias" (rt/rt-hstu-attn-fwd sess qh qh qh oh nil 2 6 2 4 4 -1 1.0 0 t))
+      (assert-err "wire dense numel" (rt/rt-hstu-attn-fwd sess qh qh qh oh bsh 2 6 2 4 4 -1 1.0 0 t))
+      (assert-err "wire dense code B" (rt/rt-hstu-attn-fwd sess qh qh qh oh bh 2 6 2 4 4 -3 1.0 0 t))
+      (assert-err "wire L_b > max_S" (rt/rt-hstu-attn-fwd sess qh qh qh oh (ten/tensor-rt-handle b11) 2 6 2 4 3 -1 1.0 0 t))
+      (assert-err "wire bwd dense numel" (rt/rt-hstu-attn-bwd sess qh qh qh qh oh bsh 2 6 2 4 4 -2 1.0 0 t))
+      (assert-err "wire bwd code -7" (rt/rt-hstu-attn-bwd sess qh qh qh qh oh bh 2 6 2 4 4 -7 1.0 0 t))
+      (let* ((z (assert-ok "up zero-offs" (ex/ml-upload-tensor! sess (ten/tensor-from-i64-list '(1) '(0)))))
+             (zq (assert-ok "up empty q" (ex/ml-upload-tensor! sess (ten/tensor-zeros '(0 2 4) 'f32))))
+             (zh (ten/tensor-rt-handle z))
+             (zqh (ten/tensor-rt-handle zq)))
+        (assert-err "wire dense B=0 fwd" (rt/rt-hstu-attn-fwd sess zqh zqh zqh zh bh 0 0 2 4 4 -1 1.0 0 t))
+        (assert-err "wire dense B=0 bwd" (rt/rt-hstu-attn-bwd sess zqh zqh zqh zqh zh bh 0 0 2 4 4 -1 1.0 0 t))
+        (free-all! sess (list z zq)))
+      (assert-raises "op dense B=0"
+                     (lambda () (ops/t-hstu-attn (ten/tensor-zeros '(0 2 4) 'f32) (ten/tensor-zeros '(0 2 4) 'f32)
+                                                 (ten/tensor-zeros '(0 2 4) 'f32) (ten/tensor-from-i64-list '(1) '(0))
+                                                 (det-tensor '(1 1 4 4) 1 0.1) 1.0 0 t 4)))
+      ;; bf16 Q/K/V (native BF16 Flash-HSTU) with a dense bias stays unsupported and must fail closed.
+      (let* ((qb (assert-ok "up bf16 q" (rt/rt-upload-bf16 sess (det-list-loop 0 48 13 0.5 nil))))
+             (rf (rt/rt-hstu-attn-fwd sess qb qb qb oh bh 2 6 2 4 4 -1 1.0 0 t))
+             (rb (rt/rt-hstu-attn-bwd sess qb qb qb qb oh bh 2 6 2 4 4 -1 1.0 0 t)))
+        (assert-err-code "wire bf16 dense fwd" rf "BAD_DTYPE")
+        (assert-err-code "wire bf16 dense bwd" rb "BAD_DTYPE")
+        (rt/rt-free sess qb))
+      (let ((ok-h (assert-ok "wire dense ok" (rt/rt-hstu-attn-fwd sess qh qh qh oh bh 2 6 2 4 4 -1 1.0 0 t))))
+        (rt/rt-free sess ok-h))
+      (free-all! sess (list qr or1 b11 b-short))
+      (print "  [OK] op-level and wire-level dense bias shape/dtype/code/length violations fail closed")
+      t)))
+
+;; Returns xs with element idx replaced by val.
+(def list-set-at (xs idx val)
+  (list-set-loop xs idx val 0 nil))
+
+;; Tail-recursive worker for list-set-at.
+(def list-set-loop (xs idx val i acc)
+  (if (null xs)
+    (reverse acc)
+    (list-set-loop (cdr xs) idx val (fx+ i 1) (cons (if (fx= i idx) val (car xs)) acc))))
+
+;; Counts the non-finite entries of a host list.
+(def count-nonfinite (xs acc)
+  (if (null xs)
+    acc
+    (count-nonfinite (cdr xs) (if (num/f64-finite-p (num-to-f64 (car xs))) acc (fx+ acc 1)))))
+
+;; |x - y| where matching non-finite pairs (both NaN, or equal Inf) count as 0 and any other
+;; finite/non-finite mismatch counts as +Inf.
+(def nf-abs-diff (x y)
+  (let ((a (num-to-f64 x)) (b (num-to-f64 y)))
+    (cond
+      ((and (num/f64-finite-p a) (num/f64-finite-p b)) (f64-abs (f64- a b)))
+      ((and (num/f64-nan-p a) (num/f64-nan-p b)) 0.0)
+      ((and (num/f64-inf-p a) (num/f64-inf-p b) (f64= a b)) 0.0)
+      (t (num/f64-inf)))))
+
+;; Max nf-abs-diff over two equal-length lists.
+(def max-nf-diff (xs ys acc)
+  (if (null xs)
+    acc
+    (let ((d (nf-abs-diff (car xs) (car ys))))
+      (max-nf-diff (cdr xs) (cdr ys) (if (f64> d acc) d acc)))))
+
+;; Poisons token tok of one of Q/K/V/dO with +Inf on a causal dense-bias (1, 1, 40, 40) op whose
+;; diagonal tile spans 32 tokens, and checks the daemon leaves exactly the rows that can see the
+;; poison non-finite (same pattern and values as ml-eval-pure; want-o / want-g < 0 skip the exact count).
+(def check-causal-nonfinite! (sess which tok want-o want-g) (!io !fs !fs-ro !net !try)
+  (let* ((l 40) (h 1) (d 8) (max-s 40) (scale 0.3)
+         (qsh (list l h d))
+         (n (fx* (fx* l h) d))
+         (poison (lambda (xs tag) (if (equal which tag) (list-set-at xs (fx* tok d) (num/f64-inf)) xs)))
+         (q (ten/tensor-from-f32-list qsh (poison (det-list-loop 0 n 611 0.5 nil) "Q")))
+         (k (ten/tensor-from-f32-list qsh (poison (det-list-loop 0 n 613 0.5 nil) "K")))
+         (v (ten/tensor-from-f32-list qsh (poison (det-list-loop 0 n 617 0.5 nil) "V")))
+         (dout (ten/tensor-from-f32-list qsh (poison (det-list-loop 0 n 619 0.5 nil) "dO")))
+         (offs (ten/tensor-from-i64-list '(2) (list 0 l)))
+         (bias (ten/tensor-zeros (list 1 1 max-s max-s) 'f32))
+         (y (ops/t-hstu-attn q k v offs bias scale 0 t max-s))
+         (pk (ops/t-hstu-attn-bwd dout q k v offs bias scale 0 t max-s))
+         (got (run-lists! sess (list y pk)))
+         (po (ten/tensor-to-list (ten/ml-eval-pure y)))
+         (pg (ten/tensor-to-list (ten/ml-eval-pure pk)))
+         (nf-o (count-nonfinite (car got) 0))
+         (nf-g (count-nonfinite (car (cdr got)) 0))
+         (d-o (max-nf-diff (car got) po 0.0))
+         (d-g (max-nf-diff (car (cdr got)) pg 0.0)))
+    (assert-true (cat "causal +Inf " which " fwd non-finite count " (str nf-o) " == pure")
+                 (and (fx= nf-o (count-nonfinite po 0)) (or (fx< want-o 0) (fx= nf-o want-o))))
+    (assert-true (cat "causal +Inf " which " bwd non-finite count " (str nf-g) " == pure")
+                 (and (fx= nf-g (count-nonfinite pg 0)) (or (fx< want-g 0) (fx= nf-g want-g))))
+    (assert-true (cat "causal +Inf " which " finite entries match pure (fwd " (str d-o) ", bwd " (str d-g) ")")
+                 (not (or (f64> d-o 1.0e-5) (f64> d-g 1.0e-5))))
+    (print (cat "  [OK] dense causal +Inf in " which "[" (str tok) "]: O non-finite=" (str nf-o)
+                " bwd non-finite=" (str nf-g) " max |diff| fwd=" (str d-o) " bwd=" (str d-g)))
+    t))
+
+;; Regression for causal hermeticity of the dense-bias kernels (masked 0 * Inf must never form).
+(def test-causal-nonfinite! (sess) (!io !fs !fs-ro !net !try)
+  (print "M11-2c: dense-bias causal masking keeps unreachable non-finite tokens out")
+  (check-causal-nonfinite! sess "V" 39 1 17)
+  (check-causal-nonfinite! sess "K" 39 8 9)
+  (check-causal-nonfinite! sess "Q" 0 0 1)
+  (check-causal-nonfinite! sess "dO" 0 0 18)
+  t)
+
+;; Sends one raw protocol line and returns the reply payload string (raises on transport errors).
+(def raw-line! (sess line) (!net !try)
+  (assert-ok (cat "raw rpc " line) (rt/rt-raw-rpc sess line)))
+
+;; Returns the handle field (as a string) of an "OK <id> <handle>" reply or raises.
+(def raw-handle (name reply)
+  (let ((ws (strx/split-ws reply)))
+    (if (and (fx= (len ws) 3) (equal (car ws) "OK"))
+      (at ws 2)
+      (error (cat "ASSERTION FAILED in " name ": expected OK <id> <handle>, got " reply)))))
+
+;; Review W7-1 repro: B = 2^28, H = 2^33 (B * H = 2^61, so (B * H + 1) * 8 wrapped size_t to 8 bytes and the
+;; d_bias bookkeeping overflowed an 8-byte heap block). Must return a typed ERR and keep the daemon alive.
+(def test-bwd-size-overflow! (sess) (!io !fs !fs-ro !net !try)
+  (print "M11-2b: raw-RPC HSTU_ATTN_BWD dense B*H size-overflow repro (B=2^28, H=2^33)")
+  (let* ((b 268435456)
+         (h 8589934592)
+         (hq (raw-handle "ALLOC q" (raw-line! sess (cat "V1 9101 ALLOC f32 " (str h)))))
+         (hone (raw-handle "FILL one" (raw-line! sess "V1 9102 FILL i32 1 1")))
+         (ho (raw-handle "COPY_STRIDED offs"
+                         (raw-line! sess (cat "V1 9103 COPY_STRIDED " hone " 1 0 1 1 " (str (fx+ b 1)) " "
+                                              (str b) " 1"))))
+         (hb (raw-handle "FILL bias" (raw-line! sess "V1 9104 FILL f32 1 0.0")))
+         (q hq)
+         (reply (raw-line! sess (cat "V1 9105 HSTU_ATTN_BWD " q " " q " " q " " q " " ho " " hb " "
+                                     (str b) " 1 " (str h) " 1 1 -1 1.0 0 1")))
+         (ok-err (assert-true (cat "overflow repro replies with a typed ERR (got " reply ")")
+                              (strx/starts-with reply "ERR 9105 ")))
+         (_f (map-vals-free! sess (list hq hone ho hb)))
+         (alive (assert-ok "daemon alive after overflow repro" (rt/rt-ping sess))))
+    (print (cat "  [OK] typed reply: " reply "; daemon alive (" alive ")"))
+    t))
+
+;; Frees a list of raw daemon handle strings with FREE lines, asserting each reply is OK.
+(def map-vals-free! (sess hs) (!io !net !try)
+  (if (null hs)
+    t
+    (progn
+      (assert-true (cat "FREE " (car hs)) (strx/starts-with (raw-line! sess (cat "V1 9106 FREE " (car hs))) "OK"))
+      (map-vals-free! sess (cdr hs)))))
+
+;; ---------------------------------------------------------------------------
+;; T3: bit-identical results across ALIEN_ML_THREADS and deterministic mode
+;; ---------------------------------------------------------------------------
+
+;; Writes an executable wrapper launching the daemon with a fixed ALIEN_ML_THREADS.
+;; Optional extra env assignment (e.g. a tiny d_bias scratch budget) goes in front of the exec.
+(def write-thread-wrapper! (dir rt-bin nt extra-env) (!fs !exec)
+  (let ((p (sh/path-join dir (cat "rt_threads_" (str nt) (if (equal extra-env "") "" "_x") ".sh"))))
+    (write-file p (cat "#!/bin/sh\nALIEN_ML_THREADS=" (str nt) " " extra-env " exec " rt-bin " \"$@\"\n"))
+    (sh/exec-cmd (list "/bin/chmod" "+x" p) "")
+    p))
+
+;; Runs the determinism workload on sess and returns the host lists of (fwd, bwd) for each bias mode.
+(def determinism-workload! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((lens '(300 0 512 97))
+         (offl (offsets-from-lens lens nil 0))
+         (total-l (list-last offl))
+         (h 4) (d 32) (s 512)
+         (qsh (list total-l h d))
+         (q (det-tensor qsh 71 0.5))
+         (k (det-tensor qsh 72 0.5))
+         (v (det-tensor qsh 73 0.5))
+         (dout (det-tensor qsh 74 0.5))
+         (offs (ten/tensor-from-i64-list (list (len offl)) offl))
+         (b11 (det-tensor (list 1 1 s s) 75 0.5))
+         (bbh (det-tensor (list 4 h 64 64) 76 0.5))
+         (toep (det-tensor (list h (fx- (fx* 2 s) 1)) 79 0.5))
+         (lens2 '(64 17 0 64))
+         (offl2 (offsets-from-lens lens2 nil 0))
+         (tl2 (list-last offl2))
+         (q2 (det-tensor (list tl2 h d) 77 0.5))
+         (offs2 (ten/tensor-from-i64-list (list (len offl2)) offl2))
+         (ups (upload-all! sess (list q k v dout offs b11 bbh q2 offs2 toep) nil))
+         (qr (at ups 0)) (kr (at ups 1)) (vr (at ups 2)) (dr (at ups 3)) (orr (at ups 4))
+         (b11r (at ups 5)) (bbhr (at ups 6)) (q2r (at ups 7)) (o2r (at ups 8)) (toepr (at ups 9))
+         (res (run-lists! sess (list (ops/t-hstu-attn qr kr vr orr b11r 0.17 0 t s)
+                                     (ops/t-hstu-attn-bwd dr qr kr vr orr b11r 0.17 0 t s)
+                                     (ops/t-hstu-attn q2r q2r q2r o2r bbhr 0.3 1 nil 64)
+                                     (ops/t-hstu-attn-bwd q2r q2r q2r q2r o2r bbhr 0.3 1 nil 64)
+                                     (ops/t-hstu-attn qr kr vr orr nil 0.17 0 t s)
+                                     (ops/t-hstu-attn-bwd dr qr kr vr orr nil 0.17 0 t s)
+                                     (ops/t-hstu-attn qr kr vr orr toepr 0.17 0 t s)
+                                     (ops/t-hstu-attn-bwd dr qr kr vr orr toepr 0.17 0 t s))))
+         (_f (free-all! sess ups)))
+    res))
+
+;; Starts a daemon with nt threads, runs the workload (plus deterministic mode at nt=8), and compares to ref.
+(def thread-det-loop! (rt-bin tmpdir nts ref) (!io !fs !fs-ro !net !exec !try)
+  (if (null nts)
+    ref
+    (let* ((nt (car nts))
+           (wr (write-thread-wrapper! tmpdir rt-bin nt ""))
+           (sess (assert-ok "rt-start threads" (rt/rt-start wr "cpu")))
+           (tr (xa-try (lambda () (determinism-workload! sess))))
+           (tr2 (if (fx= nt 8)
+                  (xa-try (lambda ()
+                            (assert-ok "set-det" (rt/rt-set-deterministic sess t))
+                            (determinism-workload! sess)))
+                  tr))
+           (_s (rt/rt-stop sess))
+           (got (if (eq (at tr 0) 'ok) (at tr 1) (error (cat "workload failed: " (format-sexp (at tr 1))))))
+           (got2 (if (eq (at tr2 0) 'ok) (at tr2 1) (error (cat "det workload failed: " (format-sexp (at tr2 1)))))))
+      (if (null ref)
+        (progn
+          (print (cat "  [OK] threads=" (str nt) " reference captured (" (str (len (at got 1)))
+                      " packed bwd floats)"))
+          (thread-det-loop! rt-bin tmpdir (cdr nts) got))
+        (progn
+          (assert-bits (cat "threads=" (str nt) " fwd(1,1)") (at got 0) (at ref 0))
+          (assert-bits (cat "threads=" (str nt) " bwd(1,1)") (at got 1) (at ref 1))
+          (assert-bits (cat "threads=" (str nt) " fwd(B,H)") (at got 2) (at ref 2))
+          (assert-bits (cat "threads=" (str nt) " bwd(B,H)") (at got 3) (at ref 3))
+          (assert-bits (cat "threads=" (str nt) " fwd no-bias") (at got 4) (at ref 4))
+          (assert-bits (cat "threads=" (str nt) " bwd no-bias") (at got 5) (at ref 5))
+          (assert-bits (cat "threads=" (str nt) " fwd Toeplitz") (at got 6) (at ref 6))
+          (assert-bits (cat "threads=" (str nt) " bwd Toeplitz") (at got 7) (at ref 7))
+          (assert-bits (cat "threads=" (str nt) " deterministic") got2 ref)
+          (print (cat "  [OK] threads=" (str nt) " bit-identical to threads=1"))
+          (thread-det-loop! rt-bin tmpdir (cdr nts) ref))))))
+
+;; Verifies dense, no-bias and Toeplitz fwd/bwd are bit-identical for ALIEN_ML_THREADS in {1, 3, 8, 32} and
+;; deterministic mode.
+(def test-thread-determinism! (rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
+  (print "M11-3: bit-identical dense / no-bias / Toeplitz fwd+bwd across ALIEN_ML_THREADS=1,3,8,32 + SET_DETERMINISTIC 1")
+  (let* ((ref (thread-det-loop! rt-bin tmpdir '(1 3 8 32) nil))
+         (wr (write-thread-wrapper! tmpdir rt-bin 8 "ALIEN_ML_HSTU_SCRATCH_FLOATS=5000"))
+         (sess (assert-ok "rt-start small-scratch" (rt/rt-start wr "cpu")))
+         (tr (xa-try (lambda () (determinism-workload! sess))))
+         (_s (rt/rt-stop sess))
+         (got (if (eq (at tr 0) 'ok) (at tr 1) (error (cat "small-scratch workload failed: " (format-sexp (at tr 1)))))))
+    (assert-bits "multi-wave d_bias scratch (budget 5000 floats) vs default" got ref)
+    (print "  [OK] threads=8 with ALIEN_ML_HSTU_SCRATCH_FLOATS=5000 (many reduction waves) bit-identical")
+    t))
+
+;; Builds offsets for 63 eight-token sequences and one 193-token sequence in the middle.
+(def- skew-offsets ((b i64) (v !i64-vec)) -> !i64-vec
+  (if (fx< b 0)
+    v
+    (skew-offsets (fx- b 1) (put v b (fx+ (fx* 8 b) (if (fx> b 31) 185 0))))))
+
+;; Runs one fused backward against a batch- and head-broadcast dense bias.
+(def- skew-bwd! ((sess rt/RtSession) (hs (list i64)) (causal bool)) -> i64 (!io !net !try)
+  (assert-ok "skewed dense bwd"
+             (rt/rt-hstu-attn-bwd sess (at hs 0) (at hs 1) (at hs 2) (at hs 3) (at hs 4) (at hs 5)
+                                  64 697 4 64 256 -1 0.125 0 causal)))
+
+;; Identifies IEEE positive zero in a little-endian f32 buffer.
+(def- skew-zero? ((raw str) (k i64)) -> bool
+  (and (fx= (byte raw k) 0) (fx= (byte raw (fx+ k 1)) 0)
+       (fx= (byte raw (fx+ k 2)) 0) (fx= (byte raw (fx+ k 3)) 0)))
+
+;; Checks the packed gradient's padding and causal mask as raw +0.0f bytes.
+(def- check-skew-mask ((raw str) (causal bool) (p i64)) -> bool
+  (if (fx= p 65536)
+    t
+    (let* ((i (fx/ p 256)) (j (fxmod p 256)) (k (fx* 4 (fx+ (fx* 3 (fx* 697 256)) p))))
+      (if (and (or (fx>= i 193) (fx>= j 193) (and causal (fx> j i)))
+               (not (skew-zero? raw k)))
+        (error (cat "skewed d_bias mask not +0.0 at " (str i) "," (str j)))
+        (check-skew-mask raw causal (fx+ p 1))))))
+
+;; Warms or times repeated backward RPCs with resident inputs and no gradient download.
+(def- skew-bwd-iters! ((sess rt/RtSession) (hs (list i64)) (n i64)) -> bool (!io !net !try)
+  (if (fx= n 0)
+    t
+    (progn
+      (assert-ok "free skewed grad" (rt/rt-free sess (skew-bwd! sess hs t)))
+      (skew-bwd-iters! sess hs (fx- n 1)))))
+
+;; Runs the skewed workload on a fresh daemon; optionally times a warmed causal backward.
+(def- skew-trial! ((dir str) (bin str) (nt i64) (env str) (timed bool)) -> (list any) (!io !fs !fs-ro !net !exec !try)
+  (let* ((wr (write-thread-wrapper! dir bin nt env))
+         (sess (assert-ok "start skewed daemon" (rt/rt-start wr "cpu")))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((n (fx* 697 256))
+                        (dr (assert-ok "skewed dO" (rt/rt-fill sess 'f32 n 0.25)))
+                        (qr (assert-ok "skewed Q" (rt/rt-fill sess 'f32 n 0.125)))
+                        (kr (assert-ok "skewed K" (rt/rt-fill sess 'f32 n -0.125)))
+                        (vr (assert-ok "skewed V" (rt/rt-fill sess 'f32 n -0.25)))
+                        ((offvec !i64-vec) (i64-vec-make 65 0))
+                        (offs (assert-ok "skewed offsets" (rt/rt-upload-i64 sess (skew-offsets 64 offvec))))
+                        (bias (assert-ok "skewed bias" (rt/rt-fill sess 'f32 65536 0.125)))
+                        (hs (list dr qr kr vr offs bias))
+                        (gc (skew-bwd! sess hs t))
+                        (gn (skew-bwd! sess hs nil))
+                        (bc (assert-ok "download causal grad bytes" (rt/rt-download-bytes sess gc)))
+                        (bn (assert-ok "download noncausal grad bytes" (rt/rt-download-bytes sess gn))))
+                   (assert-ok "free causal grad" (rt/rt-free sess gc))
+                   (assert-ok "free noncausal grad" (rt/rt-free sess gn))
+                   (let ((ms (if timed
+                               (progn
+                                 (skew-bwd-iters! sess hs 5)
+                                 (let ((start (sys-time-ns)))
+                                   (skew-bwd-iters! sess hs 30)
+                                   (f64/ (f64 (fx- (sys-time-ns) start)) 30000000.0)))
+                               0.0)))
+                     (list bc bn ms)))))))
+    (rt/rt-stop sess)
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (cat "skewed backward failed: " (format-sexp (at tr 1)))))))
+
+;; Compares the raw packed output rather than decoded floats (which can hide signed-zero changes).
+(def- assert-skew-parity! ((ref (list any)) (got (list any))) -> bool
+  (assert-bits "skewed causal packed gradient bytes" (at got 0) (at ref 0))
+  (assert-bits "skewed noncausal packed gradient bytes" (at got 1) (at ref 1)))
+
+;; Covers row ownership over thread counts and waves; timing is diagnostic, not a wall-clock gate.
+(def- test-skewed-bwd! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((base (sh/getenv-or "ALIEN_M11_BASE_RT_BIN" ""))
+         (timed (fx> (len base) 0))
+         (ref (skew-trial! dir bin 1 "" nil))
+         (got8 (skew-trial! dir bin 8 "" timed))
+         (causal (at ref 0))
+         (noncausal (at ref 1))
+         (off (fx* 4 (fx* 3 (fx* 697 256)))))
+    (assert-true "skewed packed size" (and (fx= (len causal) (fx+ off 262144))
+                                          (fx= (len noncausal) (len causal))))
+    (assert-true "skewed active d_bias is nonzero" (not (skew-zero? causal off)))
+    (check-skew-mask causal t 0)
+    (check-skew-mask noncausal nil 0)
+    (assert-skew-parity! ref (skew-trial! dir bin 2 "" nil))
+    (assert-skew-parity! ref (skew-trial! dir bin 4 "" nil))
+    (assert-skew-parity! ref got8)
+    (assert-skew-parity! ref (skew-trial! dir bin 8 "ALIEN_ML_HSTU_SCRATCH_FLOATS=20000" nil))
+    (if timed
+      (let ((old (skew-trial! dir base 8 "" t)))
+        (assert-skew-parity! ref old)
+        (print (cat "  skewed causal bwd (ms/RPC): before=" (str (at old 2)) " after=" (str (at got8 2))
+                    " speedup=" (str (f64/ (at old 2) (at got8 2))))))
+      nil)
+    (print "  [OK] skewed dense bwd: exact packed bytes at 1/2/4/8 threads, multi-wave, +0.0 masks")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; T4: hstu-layer-fwd fused fast path vs composed path (outputs + every grad incl. d_bias)
+;; ---------------------------------------------------------------------------
+
+;; Builds a fresh 1-layer param map plus "bias" entry.
+(def layer-params ((cfg rec/HstuCfg) (key (pair i64 i64)) (bias (? ten/Tensor))) -> (map str ten/Tensor)
+  (let ((p (rec/init-hstu-layer cfg key "h0" (map))))
+    (if (null bias) p (put p "bias" bias))))
+
+;; Collects grads for keys ks from a grad map in order.
+(def grad-list (gm ks acc)
+  (if (null ks) (reverse acc) (grad-list gm (cdr ks) (cons (get gm (car ks)) acc))))
+
+;; Compares the value and all grads of a loss on the fused vs composed HSTU layer.
+(def check-layer-case! (sess label cfg b bias ref-bias-fn mask expect-fast) (!io !fs !fs-ro !net !try)
+  (let* ((s (rec/hstucfg-max-seq-len cfg))
+         (d (rec/hstucfg-d-model cfg))
+         (x (det-tensor (list b s d) 901 0.8))
+         (w (det-pos-tensor (list b s d) 902))
+         (p0 (put (layer-params cfg (ph/rng-key 7 1) bias) "x" x))
+         (ks (map-keys p0))
+         (fast-fn (lambda (p)
+                    (let ((y (rec/hstu-layer-fwd cfg p "h0" (get p "x") (if (has p "bias") (get p "bias") nil) mask)))
+                      (ops/t-mean (ops/t-mul (ops/t-mul y y) w) nil nil))))
+         (ref-fn (lambda (p)
+                   (let* ((rb (if (null bias) nil (ref-bias ref-bias-fn (get p "bias") s)))
+                          (y (composed-layer-fwd cfg p "h0" (get p "x") rb mask)))
+                     (ops/t-mean (ops/t-mul (ops/t-mul y y) w) nil nil))))
+         (y-fast (rec/hstu-layer-fwd cfg p0 "h0" x bias mask))
+         (_g (assert-true (cat label " fused path selection")
+                          (eq (not (null (graph-has-op y-fast 'hstu-attn-fwd))) expect-fast)))
+         (vg-f (ag/value-and-grad fast-fn p0))
+         (vg-r (ag/value-and-grad ref-fn p0))
+         (got (run-lists! sess (cons y-fast (cons (car vg-f) (grad-list (cdr vg-f) ks nil)))))
+         (want (run-lists! sess (cons (composed-layer-fwd cfg p0 "h0" x (if (null bias) nil (ref-bias ref-bias-fn bias s)) mask)
+                                     (cons (car vg-r) (grad-list (cdr vg-r) ks nil)))))
+         (e-out (assert-rel (cat label " out") (car got) (car want) 1.0e-5))
+         (e-loss (assert-rel (cat label " loss") (car (cdr got)) (car (cdr want)) 1.0e-5)))
+    (print (cat "  [OK] " label ": out rel=" (str e-out) " loss rel=" (str e-loss)
+                " max grad rel=" (str (check-grads-loop label ks (cdr (cdr got)) (cdr (cdr want)) 0.0))
+                " over " (str (len ks)) " grads"))
+    t))
+
+;; Asserts every gradient pair is within 1e-5 relative error and returns the max relative error.
+(def check-grads-loop (label ks gs rs mx)
+  (if (null ks)
+    mx
+    (let ((e (assert-rel (cat label " grad " (car ks)) (car gs) (car rs) 1.0e-5)))
+      (check-grads-loop label (cdr ks) (cdr gs) (cdr rs) (if (f64> e mx) e mx)))))
+
+;; Maps a bias to its composed-path equivalent: 'toeplitz expands (Hb, 2S-1) diagonals, else identity.
+(def ref-bias (mode bb s)
+  (if (eq mode 'toeplitz) (toeplitz-to-dense bb s) bb))
+
+;; Runs the hstu-layer-fwd fast-path parity matrix.
+(def test-layer-parity! (sess) (!io !fs !fs-ro !net !try)
+  (print "M11-4: rec/hstu-layer-fwd fused dense-bias fast path vs composed path (out + grads)")
+  (let* ((cfg (rec/make-hstucfg 32 4 8 8 1 12 t 1.0e-5))
+         (cfg-nc (rec/make-hstucfg 32 4 8 8 1 12 nil 1.0e-5))
+         (cfg-dv (rec/make-hstucfg 32 4 8 6 1 12 t 1.0e-5))
+         (s 12) (b 3)
+         (b11 (det-tensor (list 1 1 s s) 31 0.7))
+         (bbh (det-tensor (list b 4 s s) 32 0.7))
+         (b1h (det-tensor (list 1 4 s s) 33 0.7))
+         (bb1 (det-tensor (list b 1 s s) 34 0.7))
+         (b2d (det-tensor (list s s) 35 0.7))
+         (b3d (det-tensor (list 4 s s) 36 0.7))
+         (toep-l (det-list-loop 0 (fx* 4 (fx- (fx* 2 s) 1)) 37 0.7 nil))
+         (toep (ten/tensor-from-f32-list (list 4 (fx- (fx* 2 s) 1)) toep-l))
+         (mask (det-tensor (list b 1 s s) 38 1.0)))
+    (check-layer-case! sess "layer no-bias" cfg b nil 'id nil t)
+    (check-layer-case! sess "layer bias(1,1,S,S)" cfg b b11 'id nil t)
+    (check-layer-case! sess "layer bias(B,H,S,S)" cfg b bbh 'id nil t)
+    (check-layer-case! sess "layer bias(1,H,S,S)" cfg b b1h 'id nil t)
+    (check-layer-case! sess "layer bias(B,1,S,S) non-causal" cfg-nc b bb1 'id nil t)
+    (check-layer-case! sess "layer bias(S,S) rank-2" cfg b b2d 'id nil t)
+    (check-layer-case! sess "layer bias(H,S,S) rank-3" cfg b b3d 'id nil t)
+    (check-layer-case! sess "layer Toeplitz(H,2S-1) vs expanded dense" cfg b toep
+                       'toeplitz nil t)
+    (check-layer-case! sess "layer bias + attn-mask (composed fallback)" cfg b b11 'id mask nil)
+    (check-layer-case! sess "layer dq != dv (composed fallback)" cfg-dv b b11 'id nil nil)
+    (check-layer-case! sess "layer Toeplitz + attn-mask (composed fallback)" cfg b toep 'toeplitz mask nil)
+    (check-layer-case! sess "layer Toeplitz dq != dv (composed fallback)" cfg-dv b toep 'toeplitz nil nil)
+    (let* ((cfg-s1 (rec/make-hstucfg 16 2 4 4 1 1 t 1.0e-5))
+           (tb (det-tensor '(2 1) 541 0.5))
+           (mask1 (det-tensor '(2 1 1 1) 542 1.0)))
+      (check-layer-case! sess "layer S=1 H=2 Toeplitz(2,1) fused" cfg-s1 2 tb 'toeplitz nil t)
+      (check-layer-case! sess "layer S=1 H=2 Toeplitz(2,1) + mask (composed fallback)" cfg-s1 2 tb 'toeplitz mask1 nil))
+    (let* ((cfg8 (rec/make-hstucfg 16 2 4 4 1 8 t 1.0e-5))
+           (p8 (rec/init-hstu-layer cfg8 (ph/rng-key 3 7) "h0" (map)))
+           (y0 (rec/hstu-layer-fwd cfg8 p8 "h0" (ten/tensor-zeros '(0 8 16) 'f32) (det-tensor '(1 1 8 8) 511 0.6) nil))
+           (_c (assert-true "B=0 layer takes the composed path" (null (graph-has-op y0 'hstu-attn-fwd))))
+           (got (run-lists! sess (list y0))))
+      (assert-true "B=0 layer with (1,1,S,S) bias returns an empty (0, S, D) tensor"
+                   (and (null (car got)) (equal (ten/tensor-shape y0) '(0 8 16))))
+      (print "  [OK] layer B=0 with dense bias falls back to the composed path and returns (0, 8, 16)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; T5: jagged no-pad HSTU stack vs padded composed reference (outputs + every grad)
+;; ---------------------------------------------------------------------------
+
+;; Builds stack params (prefix "hstu") plus "x" and an optional "bias" entry.
+(def stack-params ((cfg rec/HstuCfg) (x ten/Tensor) (bias (? ten/Tensor))) -> (map str ten/Tensor)
+  (let ((p (put (rec/init-hstu-stack cfg (ph/rng-key 11 3) "hstu" (map)) "x" x)))
+    (if (null bias) p (put p "bias" bias))))
+
+;; Compares hstu-jagged-forward against the padded composed reference for one ragged batch.
+;; With dev-offs the offsets live on the daemon (not host-visible), as inside an ml-compile-fast PLAN.
+(def check-jagged-case! (sess label cfg lens bias mode mask expect-fast dev-offs) (!io !fs !fs-ro !net !try)
+  (let* ((ml (rec/hstucfg-max-seq-len cfg))
+         (d (rec/hstucfg-d-model cfg))
+         (offl (offsets-from-lens lens nil 0))
+         (l (list-last offl))
+         (offs-h (ten/tensor-from-i64-list (list (len offl)) offl))
+         (offs (if dev-offs (assert-ok "up offs" (ex/ml-upload-tensor! sess offs-h)) offs-h))
+         (x (det-tensor (list l d) 1201 0.9))
+         (w (det-pos-tensor (list l d) 1202))
+         (p0 (stack-params cfg x bias))
+         (ks (map-keys p0))
+         (fast-fn (lambda (p)
+                    (let ((y (rec/hstu-jagged-forward cfg p "hstu" (get p "x") offs
+                                                      (if (has p "bias") (get p "bias") nil) mask)))
+                      (ops/t-mean (ops/t-mul (ops/t-mul y y) w) nil nil))))
+         (ref-fn (lambda (p)
+                   (let* ((rb (if (null bias) nil (ref-bias mode (get p "bias") ml)))
+                          (y (padded-ref-forward cfg p "hstu" (get p "x") offs rb mask)))
+                     (ops/t-mean (ops/t-mul (ops/t-mul y y) w) nil nil))))
+         (y-fast (rec/hstu-jagged-forward cfg p0 "hstu" x offs bias mask))
+         (_g1 (assert-true (cat label " no-pad path selection")
+                           (or dev-offs (eq (null (graph-has-op y-fast 'jagged-to-padded)) expect-fast))))
+         (_g2 (assert-true (cat label " fused attention present")
+                           (or (not expect-fast) (graph-has-op y-fast 'hstu-attn-fwd))))
+         (vg-f (ag/value-and-grad fast-fn p0))
+         (vg-r (ag/value-and-grad ref-fn p0))
+         (got (run-lists! sess (cons y-fast (cons (car vg-f) (grad-list (cdr vg-f) ks nil)))))
+         (want (run-lists! sess (cons (padded-ref-forward cfg p0 "hstu" x offs
+                                                          (if (null bias) nil (ref-bias mode bias ml)) mask)
+                                      (cons (car vg-r) (grad-list (cdr vg-r) ks nil)))))
+         (e-out (assert-rel (cat label " out") (car got) (car want) 1.0e-5))
+         (e-loss (assert-rel (cat label " loss") (car (cdr got)) (car (cdr want)) 1.0e-5))
+         (_fo (if dev-offs (free-all! sess (list offs)) t)))
+    (print (cat "  [OK] " label ": out rel=" (str e-out) " loss rel=" (str e-loss)
+                " max grad rel=" (str (check-grads-loop label ks (cdr (cdr got)) (cdr (cdr want)) 0.0))
+                " over " (str (len ks)) " grads"))
+    t))
+
+;; Runs the jagged no-pad parity matrix (ragged with empty and full-length rows, B=1, S=1, all bias modes).
+(def test-jagged-parity! (sess) (!io !fs !fs-ro !net !try)
+  (print "M11-5: rec/hstu-jagged-forward no-pad path vs jagged_to_padded composed reference")
+  (let* ((ml 16)
+         (cfg (rec/make-hstucfg 32 2 8 8 2 ml t 1.0e-5))
+         (cfg-nc (rec/make-hstucfg 32 2 8 8 2 ml nil 1.0e-5))
+         (cfg1 (rec/make-hstucfg 16 2 4 4 2 1 t 1.0e-5))
+         (lens '(0 5 16 1 9))
+         (nb 5)
+         (b11 (det-tensor (list 1 1 ml ml) 41 0.7))
+         (bbh (det-tensor (list nb 2 ml ml) 42 0.7))
+         (b1h (det-tensor (list 1 2 ml ml) 43 0.7))
+         (toep (det-tensor (list 2 (fx- (fx* 2 ml) 1)) 44 0.7))
+         (mask (det-tensor (list nb 1 ml ml) 45 1.0)))
+    (check-jagged-case! sess "jagged(0,5,16,1,9) no-bias" cfg lens nil 'id nil t nil)
+    (check-jagged-case! sess "jagged(0,5,16,1,9) bias(1,1,S,S)" cfg lens b11 'id nil t nil)
+    (check-jagged-case! sess "jagged(0,5,16,1,9) bias(B,H,S,S)" cfg lens bbh 'id nil t nil)
+    (check-jagged-case! sess "jagged(0,5,16,1,9) Toeplitz(H,2S-1)" cfg lens toep 'toeplitz nil t nil)
+    (check-jagged-case! sess "jagged B=1 full-length bias(1,H,S,S)" cfg '(16) b1h 'id nil t nil)
+    (check-jagged-case! sess "jagged S=1 (1,0,1) bias(1,1,1,1)" cfg1 '(1 0 1) (det-tensor '(1 1 1 1) 46 0.5) 'id nil t nil)
+    (check-jagged-case! sess "jagged attn-mask (padded fallback)" cfg lens b11 'id mask nil nil)
+    (check-jagged-case! sess "jagged non-causal (padded fallback)" cfg-nc lens b11 'id nil nil nil)
+    (check-jagged-case! sess "jagged Toeplitz + attn-mask (padded fallback)" cfg lens toep 'toeplitz mask nil nil)
+    (check-jagged-case! sess "jagged(0,5,16,1,9) no-bias daemon offsets" cfg lens nil 'id nil t t)
+    (check-jagged-case! sess "jagged(0,5,16,1,9) bias(1,1,S,S) daemon offsets" cfg lens b11 'id nil t t)
+    ;; Segments longer than max_seq_len (truncated by the padded path): host offsets take the padded path;
+    ;; daemon offsets without a bias use the fused path with truncated rows zeroed by selection.
+    (let* ((cfg8 (rec/make-hstucfg 32 2 8 8 2 8 t 1.0e-5))
+           (long-lens '(10 0 3 8 12))
+           (b8 (det-tensor '(1 1 8 8) 47 0.7)))
+      (check-jagged-case! sess "jagged L_b>max_S (10,0,3,8,12) no-bias host offsets (padded)" cfg8 long-lens nil
+                          'id nil nil nil)
+      (check-jagged-case! sess "jagged L_b>max_S bias(1,1,S,S) host offsets (padded)" cfg8 long-lens b8 'id nil nil nil)
+      (check-jagged-case! sess "jagged L_b>max_S no-bias daemon offsets (fused + row select)" cfg8 long-lens nil
+                          'id nil t t)
+      (test-jagged-contract-edges! sess cfg8 b8)
+      (test-jagged-trunc-nonfinite! sess))
+    t))
+
+;; Regression: a +Inf in a row the padded path truncates (position >= max_seq_len) must not reach the
+;; output, loss or parameter gradients on the daemon-offset no-bias fused path.
+(def test-jagged-trunc-nonfinite! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((cfg (rec/make-hstucfg 16 2 4 4 2 8 t 1.0e-5))
+         (p0 (rec/init-hstu-stack cfg (ph/rng-key 3 7) "hstu" (map)))
+         (offs-h (ten/tensor-from-i64-list '(3) '(0 10 12)))
+         (offs-d (assert-ok "up trunc offs" (ex/ml-upload-tensor! sess offs-h)))
+         (jx (ten/tensor-from-f32-list '(12 16)
+                                       (list-set-at (det-list-loop 0 (fx* 12 16) 777 0.5 nil) (fx* 8 16) (num/f64-inf))))
+         (p (put p0 "x" jx))
+         (loss-fn (lambda (offs)
+                    (lambda (pm)
+                      (let ((y (rec/hstu-jagged-forward cfg pm "hstu" (get pm "x") offs nil nil)))
+                        (ops/t-mean (ops/t-mul y y) nil nil)))))
+         (vg-pad (ag/value-and-grad (loss-fn offs-h) p))
+         (vg-dev (ag/value-and-grad (loss-fn offs-d) p))
+         (pick (lambda (vg y)
+                 (list y (car vg) (get (cdr vg) "hstu.0.uvqk.w") (get (cdr vg) "hstu.0.norm1.w")
+                       (get (cdr vg) "hstu.1.out.w") (get (cdr vg) "x"))))
+         (r-pad (run-lists! sess (pick vg-pad (rec/hstu-jagged-forward cfg p "hstu" jx offs-h nil nil))))
+         (r-dev (run-lists! sess (pick vg-dev (rec/hstu-jagged-forward cfg p "hstu" jx offs-d nil nil))))
+         (_f (free-all! sess (list offs-d)))
+         (names '("out" "loss" "duvqk.w" "dnorm1.w" "dout.w" "dx")))
+    (trunc-check-loop names r-pad r-dev)
+    (print "  [OK] jagged daemon offsets: +Inf in truncated row 8 leaves out, loss and all grads finite (== padded)")
+    t))
+
+;; Asserts each pair of lists is all finite and within 1e-5 relative of the padded reference.
+(def trunc-check-loop (names ws gs)
+  (if (null names)
+    t
+    (let ((label (cat "trunc +Inf " (car names))))
+      (assert-true (cat label " finite") (and (fx= (count-nonfinite (car gs) 0) 0) (fx= (count-nonfinite (car ws) 0) 0)))
+      (assert-rel label (car gs) (car ws) 1.0e-5)
+      (trunc-check-loop (cdr names) (cdr ws) (cdr gs)))))
+
+;; Checks the remaining jagged edge contracts: B = 0, offsets[B] != L on the host (padded path), and a
+;; dense bias with daemon offsets longer than max_seq_len (typed daemon error, session stays usable).
+(def test-jagged-contract-edges! (sess cfg8 b8) (!io !fs !fs-ro !net !try)
+  (let* ((p (rec/init-hstu-stack cfg8 (ph/rng-key 3 7) "hstu" (map)))
+         ;; B = 0 skips the no-pad path and fails closed in t-jagged-to-padded exactly as the base padded path.
+         (_a0 (assert-raises "B=0 jagged fails closed like the padded path"
+                             (lambda () (rec/hstu-jagged-forward cfg8 p "hstu" (ten/tensor-zeros '(0 32) 'f32)
+                                                                 (ten/tensor-from-i64-list '(1) '(0)) b8 nil))))
+         (jx (det-tensor '(10 32) 531 0.7))
+         (offs-sub (ten/tensor-from-i64-list '(3) '(0 3 7)))
+         (y-sub (rec/hstu-jagged-forward cfg8 p "hstu" jx offs-sub b8 nil))
+         (_a1 (assert-true "offsets[B] != L takes the padded path" (graph-has-op y-sub 'jagged-to-padded)))
+         (r-sub (run-lists! sess (list y-sub (padded-ref-forward cfg8 p "hstu" jx offs-sub b8 nil))))
+         (e-sub (assert-rel "offsets[B] != L vs padded reference" (car r-sub) (car (cdr r-sub)) 1.0e-5))
+         (jl (det-tensor '(12 32) 532 0.7))
+         (offs-l (assert-ok "up long offs" (ex/ml-upload-tensor! sess (ten/tensor-from-i64-list '(3) '(0 10 12)))))
+         (r-l (xa-try (lambda () (run-lists! sess (list (rec/hstu-jagged-forward cfg8 p "hstu" jl offs-l b8 nil))))))
+         (_a2 (assert-true "dense bias with daemon offsets L_b > max_S fails closed" (not (eq (at r-l 0) 'ok))))
+         (_a3 (assert-true "daemon error is the typed L_b > max_S rejection"
+                           (strx/contains (format-sexp (at r-l 1)) "exceeds max_S")))
+         (_fl (free-all! sess (list offs-l)))
+         (_pg (assert-ok "session alive after fail-closed" (rt/rt-ping sess))))
+    (print (cat "  [OK] jagged B=0 fails closed (padded-path error); offsets[B] != L padded rel=" (str e-sub)
+                "; dense bias + daemon L_b > max_S fails closed with a typed error"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; T6: ml-compile-fast PLAN_RUN inference + value-and-grad + AdamW step on the jagged fast path
+;; ---------------------------------------------------------------------------
+
+;; Zips keys with tensors into a map.
+(def zip-map (ks vs acc)
+  (if (null ks) acc (zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Collects map values for keys ks in order.
+(def map-vals (m ks acc)
+  (if (null ks) (reverse acc) (map-vals m (cdr ks) (cons (get m (car ks)) acc))))
+
+;; Builds uniquely named (pfx<key> dtype shape) specs for each key of m (names must be unique per graph).
+(def param-specs (m ks pfx acc)
+  (if (null ks)
+    (reverse acc)
+    (let ((v (get m (car ks))))
+      (param-specs m (cdr ks) pfx (cons (list (cat pfx (car ks)) (ten/tensor-dtype v) (ten/tensor-shape v)) acc)))))
+
+;; One HSTU training step on inputs (x offs bias w . params ++ m ++ v): returns loss, y, params', m', v'.
+(def train-step (cfg ks ins)
+  (let* ((n (len ks))
+         (x (at ins 0)) (offs (at ins 1)) (bias (at ins 2)) (w (at ins 3))
+         (rest (cdr (cdr (cdr (cdr ins)))))
+         (pm (zip-map ks rest (map)))
+         (mm (zip-map ks (list-tail rest n) (map)))
+         (vm (zip-map ks (list-tail rest (fx* 2 n)) (map)))
+         (vg (ag/value-and-grad
+               (lambda (p)
+                 (let ((y (rec/hstu-jagged-forward cfg p "hstu" x offs bias nil))) (ops/t-mean (ops/t-mul (ops/t-mul y y) w) nil nil)))
+               pm))
+         (y (rec/hstu-jagged-forward cfg pm "hstu" x offs bias nil))
+         (upd (optim/adamw-step pm (cdr vg) (optim/make-adamstate 0 mm vm) 0.01 0.9 0.999 1e-8 0.01))
+         (no (cdr upd)))
+    (cons (car vg) (cons y (append (map-vals (car upd) ks nil)
+                                   (append (map-vals (optim/adamstate-m no) ks nil)
+                                           (map-vals (optim/adamstate-v no) ks nil)))))))
+
+;; Asserts each pair of host lists is within 1e-5 relative error.
+(def check-lists-loop (label i gs ws mx)
+  (if (null gs)
+    mx
+    (let ((e (assert-rel (cat label " #" (str i)) (car gs) (car ws) 1.0e-5)))
+      (check-lists-loop label (fx+ i 1) (cdr gs) (cdr ws) (if (f64> e mx) e mx)))))
+
+;; Compiles inference and a full training step with ml-compile-fast and checks PLAN_RUN parity vs eager.
+(def test-plan-run! (sess) (!io !fs !fs-ro !net !try)
+  (print "M11-6: ml-compile-fast PLAN_RUN inference + value-and-grad + AdamW step (jagged fast path)")
+  (let* ((ml 16)
+         (cfg (rec/make-hstucfg 32 2 8 8 2 ml t 1.0e-5))
+         (lens '(7 0 16 3))
+         (offl (offsets-from-lens lens nil 0))
+         (l (list-last offl))
+         (params (rec/init-hstu-stack cfg (ph/rng-key 5 9) "hstu" (map)))
+         (ks (map-keys params))
+         (ost (optim/adamw-init params))
+         (host-ins (append (list (det-tensor (list l 32) 61 0.9)
+                                 (ten/tensor-from-i64-list (list (len offl)) offl)
+                                 (det-tensor (list 1 1 ml ml) 62 0.7)
+                                 (det-pos-tensor (list l 32) 63))
+                           (append (map-vals params ks nil)
+                                   (append (map-vals (optim/adamstate-m ost) ks nil)
+                                           (map-vals (optim/adamstate-v ost) ks nil)))))
+         (ins (upload-all! sess host-ins nil))
+
+         (specs (append (list (list "x" 'f32 (list l 32)) (list "offs" 'i64 (list (len offl)))
+                              (list "bias" 'f32 (list 1 1 ml ml)) (list "w" 'f32 (list l 32)))
+                        (append (param-specs params ks "p." nil)
+                                (append (param-specs params ks "m." nil) (param-specs params ks "v." nil)))))
+         (inf-fn (lambda (xs)
+                   (list (rec/hstu-jagged-forward cfg (zip-map ks (list-tail xs 4) (map)) "hstu"
+                                                  (at xs 0) (at xs 1) (at xs 2) nil))))
+         ;; No-bias inference with daemon offsets lowers the truncation row mask into the PLAN as well.
+         (inf-nb-fn (lambda (xs)
+                      (list (rec/hstu-jagged-forward cfg (zip-map ks (list-tail xs 4) (map)) "hstu"
+                                                     (at xs 0) (at xs 1) nil nil))))
+         (cg-i (assert-ok "compile inf" (frt/ml-compile-fast sess "m11_hstu_inf" 1 inf-fn specs nil)))
+         (cg-n (assert-ok "compile inf no-bias" (frt/ml-compile-fast sess "m11_hstu_inf_nb" 1 inf-nb-fn specs nil)))
+         (cg-t (assert-ok "compile train" (frt/ml-compile-fast sess "m11_hstu_train" 1
+                                                               (lambda (xs) (train-step cfg ks xs)) specs nil)))
+         (info-i (assert-ok "plan-info inf" (frt/ml-plan-info sess cg-i)))
+         (info-t (assert-ok "plan-info train" (frt/ml-plan-info sess cg-t)))
+         (_p1 (assert-true "inference compiled to a daemon PLAN" (strx/contains info-i "ops=")))
+         (_p2 (assert-true "train step compiled to a daemon PLAN" (strx/contains info-t "ops=")))
+         (pi-out (assert-ok "plan inf" (frt/ml-exec-compiled! sess cg-i ins nil)))
+         (pt-out (assert-ok "plan train" (frt/ml-exec-compiled! sess cg-t ins nil)))
+         (_p3 (assert-true "no-bias inference compiled to a daemon PLAN"
+                           (strx/contains (assert-ok "plan-info inf no-bias" (frt/ml-plan-info sess cg-n)) "ops=")))
+         (pn-out (assert-ok "plan inf no-bias" (frt/ml-exec-compiled! sess cg-n ins nil)))
+         (gn (host-lists! sess pn-out nil))
+         (en (run-lists! sess (funcall inf-nb-fn ins)))
+         (_fn (free-all! sess pn-out))
+         (_fcn (assert-ok "free inf no-bias" (frt/ml-free-compiled! sess cg-n)))
+         (rn (check-lists-loop "plan inf no-bias vs eager" 0 gn en 0.0))
+         (gi (host-lists! sess pi-out nil))
+         (gt (host-lists! sess pt-out nil))
+         (_f1 (free-all! sess (append pi-out pt-out)))
+         (ei (run-lists! sess (funcall inf-fn ins)))
+         (et (run-lists! sess (train-step cfg ks ins)))
+         (_f2 (free-all! sess ins))
+         (_fc1 (assert-ok "free inf" (frt/ml-free-compiled! sess cg-i)))
+         (_fc2 (assert-ok "free train" (frt/ml-free-compiled! sess cg-t)))
+         (r1 (check-lists-loop "plan inf vs eager" 0 gi ei 0.0))
+         (r2 (check-lists-loop "plan train vs eager" 0 gt et 0.0)))
+    (assert-true "train outputs" (fx= (len gt) (fx+ 2 (fx* 3 (len ks)))))
+    (print (cat "  [OK] PLAN_RUN (" info-i " | " info-t ") inference rel=" (str r1) " no-bias rel=" (str rn)
+                " train-step rel=" (str r2)
+                " over " (str (len gt)) " outputs"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Main
+;; ---------------------------------------------------------------------------
+
+;; Resolves the daemon from ALIEN_M11_RT_BIN or builds ext/ml/build/alien-ml-rt.
+(def resolve-rt-bin! () (!io !fs !fs-ro !exec)
+  (let ((env-b (sh/getenv "ALIEN_M11_RT_BIN")))
+    (if (and (stringp env-b) (fx> (len env-b) 0))
+      env-b
+      (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+
+;; Runs every M11 HSTU fast-path gate.
+(def main () (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (resolve-rt-bin!))
+         (tmpdir (sh/mktemp-dir "m11-hstu-fast"))
+         (_h (print (cat "=== M11 CPU HSTU fast path suite (daemon=" rt-bin ") ===")))
+         (res (xa-try
+                (lambda ()
+                  (let* ((sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu")))
+                         (inner (xa-try (lambda ()
+                                          (test-op-parity! sess)
+                                          (test-fail-closed! sess)
+                                          (test-causal-nonfinite! sess)
+                                          (test-bwd-size-overflow! sess)
+                                          (test-layer-parity! sess)
+                                          (test-jagged-parity! sess)
+                                          (test-plan-run! sess)
+                                          t)))
+                         (_s (rt/rt-stop sess)))
+                    (if (eq (at inner 0) 'ok) t (error (format-sexp (at inner 1)))))
+                  (test-thread-determinism! rt-bin tmpdir)
+                  (test-skewed-bwd! rt-bin tmpdir)
+                  t))))
+    (sh/rm-rf tmpdir)
+    (if (eq (at res 0) 'ok)
+      (progn (print "M11_HSTU_FAST_ALL_PASSED") 0)
+      (error (cat "M11 HSTU FAST SUITE FAILED: " (format-sexp (at res 1)))))))

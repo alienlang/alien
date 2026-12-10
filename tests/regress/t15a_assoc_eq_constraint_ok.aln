@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15: an equality constraint (= (Elem c) i64) fixes the projection inside the template and holds at each call.
+(trait (Seq c)
+  (:type Elem)
+  (seq-head ((xs c)) -> (? Elem))
+  (seq-len ((xs c)) -> i64))
+(impl (a) (Seq (list a))
+  (:type Elem a)
+  (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs)))
+  (def seq-len ((xs (list a))) -> i64 (len xs)))
+(impl (Seq str)
+  (:type Elem i64)
+  (def seq-head ((xs str)) -> (? i64) (if (fx= (len xs) 0) nil (byte xs 0)))
+  (def seq-len ((xs str)) -> i64 (len xs)))
+(def (sum-head c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64
+  (let ((h (seq-head xs))) (if (null h) 0 (+ h (seq-len xs)))))
+(def main () -> list (list (sum-head (list 10 20)) (sum-head "AB") (sum-head "")))

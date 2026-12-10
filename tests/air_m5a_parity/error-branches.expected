@@ -1,0 +1,8 @@
+("div" 3 2) ("div" -4 3)
+20 30
+("live" 0 10) ("live" 7 17)
+#(err "div-by-zero 9")
+#(err "oob 5")
+#(err "not-vec not-a-vec")
+#(err "neg -3")
+#(ok ("live" 5 15))

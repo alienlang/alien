@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; The verifier must recognize funcall's conditional MV lanes before they become GC roots.
+
+;; Consume a dynamic closure result with its secondary lanes live across allocating str.
+(def render-values (x)
+  (let ((p (lambda (n)
+             (if (= n 0)
+               (values 36893488147419103235 'zero)
+               (values (+ n 36893488147419103235) 'nonzero)))))
+    (mv-let (a b c) (funcall p x) (list (str a) b c))))
+
+;; Exercise both value-producing branches; the absent third result must be nil.
+(def main ()
+  (list (render-values 0) (render-values 1)))

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Closed-world def- guard elision: a lambda capture named like a user function is a variable, not a function value.
+(def- hide (x) (car (list x)))
+(def- foo () 1)
+(def- callf ((g fn)) (funcall g))
+(def main ()
+  (let ((foo (hide 5)))
+    ((lambda () (callf foo)))))

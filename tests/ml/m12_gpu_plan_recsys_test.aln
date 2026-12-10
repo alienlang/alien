@@ -1,0 +1,1307 @@
+#!/usr/bin/env alien-run
+;;; M12 unified GPU PLAN_RUN for the RecSys ops (RT_CUDA_PLAN_RECSYS_PTX) with CUDA Graph auto-capture.
+;;;
+;;; Gates (each against the CPU daemon as the reference):
+;;;   (1) ptxas 0-spill certification of every RT_CUDA_PLAN_RECSYS_PTX kernel on sm_80, sm_86 and sm_90
+;;;       ([SKIP] without ptxas; sm_100 when the toolkit supports it).
+;;;   (2) Mock CUDA (mock_libcuda.so + mock_libcublas.so): direct-verb parity for TBE_FWD (f32 / bf16 /
+;;;       f16, sum / mean, per-sample weights), in-place TBE_BWD_ADAGRAD (f32 / bf16, wd), TBE_QUANT_PACK
+;;;       + TBE_QUANT_FWD (INT8 / INT4), INTERACT_DOT_FWD / BWD, GEMM_EPI (every activation, bias,
+;;;       residual, K = 1), HSTU_ATTN_FWD / BWD (no bias, rel bias, dense bias; f32 and bf16) and
+;;;       PADDED_TO_JAGGED; then full DLRM forward + train and jagged HSTU forward + train PLAN_RUNs
+;;;       with ALIEN_ML_PLAN_CGRAPH=1: outputs track the CPU plan step for step, every plan captures
+;;;       (captures >= 1) and replays (replays >= 10), and no handle leaks after PLAN_FREE.
+;;;   (3) The same parity and CUDA Graph checks on a physical GPU when one is available ([SKIP] otherwise).
+;;;   (4) PyTorch CUDA parity through bench/ml/bench_gpu_recsys_plan.aln --parity-only when a GPU and a
+;;;       PyTorch interpreter (ALIEN_ML_TORCH_PY or ALIEN_BENCH_PY) are available ([SKIP] otherwise).
+;;;   (5) Optional: --asan builds an ASan + UBSan daemon with the compiler san_probe finds (ALIEN_ML_SAN_CC,
+;;;       ALIEN_ML_SANITIZER_CC, clang, gcc, cc; [SKIP] when none links the sanitizers) and reruns gate (2) on mock CUDA.
+;;;   Gates (2), (3) and (5) also run the fix-round regressions first: TBE_BWD_ADAGRAD with bags that overlap
+;;;   across tables over recycled scratch (direct and plan; active rows clamped to rows_cap), PLAN_RUN inside a
+;;;   caller's CGRAPH_BEGIN capture replayed after PLAN_FREE, PLAN_FREE refused mid-capture, and a
+;;;   KERNEL_LAUNCH on a plan input that auto-captures once and replays.
+;;;   R16 (gates 2, 3, 5): an in-place TBE_BWD_ADAGRAD plan over index counts 40-1-40-7-40-1-7-40-40 equals the
+;;;   CPU bitwise with and without CUDA Graphs; a full slot table refuses a replay before launch (tables
+;;;   untouched, graph kept); a p:1 input aliasing the in-place h:W runs eagerly (== CPU); DIST_DESTROY is
+;;;   refused mid-capture; the tests/ml/fixtures/m12_planrun_r16_unit.c fault unit (live plan graphs keep
+;;;   cuBLASLt buffers, failed graph launches / post-launch copies poison with no eager rerun); and a PTX
+;;;   audit of the 64-bit HSTU dense-bias index.
+(import ml.runtime :as rt)
+(import ml.bin_codec :as bc)
+(import sh :as sh)
+(import san_probe :as sp)
+(import str :as s)
+(import ml.cuda_ops :as cops)
+(import ml.gpu_ir :as ir)
+
+;; Raises a tagged error when ok is false.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "M12: " label))))
+
+;; Unwraps (ok . v) or raises with the error.
+(def- expect-ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "M12 " label ": " (format-sexp r)))))
+
+;; Value after flag in argv, or "".
+(def- arg-after ((argv (list str)) (flag str)) -> str
+  (cond
+    ((or (null argv) (null (cdr argv))) "")
+    ((equal (car argv) flag) (car (cdr argv)))
+    (t (arg-after (cdr argv) flag))))
+
+;; True when flag appears in argv.
+(def- has-flag ((argv (list str)) (flag str)) -> bool
+  (cond ((null argv) nil) ((equal (car argv) flag) t) (t (has-flag (cdr argv) flag))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: ptxas certification
+;; ---------------------------------------------------------------------------
+
+;; Resolves ptxas from ALIEN_ML_PTXAS, PTXAS_BIN, PATH or the default toolkit path (nil when absent).
+(def- ptxas-path () -> (? str) (!exec !fs-ro)
+  (let ((e1 (sh/getenv "ALIEN_ML_PTXAS"))
+        (e2 (sh/getenv "PTXAS_BIN")))
+    (cond
+      ((and (stringp e1) (sh/exec-p e1)) e1)
+      ((and (stringp e2) (sh/exec-p e2)) e2)
+      ((sh/which "ptxas"))
+      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      (t nil))))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Extracts RT_CUDA_PLAN_RECSYS_PTX with a libc-only C program (RT_CUDA_PLAN_OPS_PTX_ONLY).
+(def- extract-ptx! ((cc str) (dir str) (out str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "ptx_extract.c"))
+         (bin (sh/path-join dir "ptx_extract"))
+         (_w (sh/write-atomic src (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n#include \"rt_common.h\"\n"
+                                       "#include <stdio.h>\n#include \"rt_cuda_plan_ops.h\"\n"
+                                       "int main(void) { fputs(RT_CUDA_PLAN_RECSYS_PTX, stdout); return 0; }\n")
+                              384))
+         (b (sh/exec-cmd (list cc "-O0" "-Wno-unused-function" "-Iext/ml" src "-o" bin) ""))
+         (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
+         (r (sh/exec-cmd (list bin) ""))
+         (_r (check "run PTX extractor" (fx= 0 (at r 0))))
+         (_o (sh/write-atomic out (at r 1) 384)))
+    (at r 1)))
+
+;; Runs ptxas -v for one target and checks every kernel reports 0 spill bytes. An optional target [SKIP]s only when this
+;; ptxas does not know it ("is not defined for option 'gpu-name'"); any other ptxas failure fails the gate.
+(def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (n-entries i64) (optional bool)) -> bool
+  (!io !exec)
+  (let ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) "")))
+    (cond
+      ((and optional (not (fx= 0 (at r 0)))
+            (s/contains (cat (at r 1) (at r 2)) "is not defined for option 'gpu-name'"))
+       (let ((_m (print (cat "[SKIP] ptxas " arch ": not supported by this ptxas")))) t))
+      (t
+       (let* ((_ok (check (cat "ptxas " arch ": " (at r 2)) (fx= 0 (at r 0))))
+              (txt (cat (at r 1) (at r 2)))
+              (zeros (count-sub txt "0 bytes spill stores, 0 bytes spill loads" 0 0)))
+         (check (cat arch ": expected " (str n-entries) " zero-spill kernels, got " (str zeros)) (fx= zeros n-entries))
+         (print (cat "[M12] ptxas " arch ": " (str n-entries) " kernels, 0 bytes spill stores / loads PASS"))
+         t)))))
+
+;; Gate 1 driver.
+(def- ptxas-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ptxas (ptxas-path))
+        (cc (sh/which "cc")))
+    (if (or (null ptxas) (null cc))
+      (let ((_m (print "[SKIP] ptxas 0-spill cert: ptxas or cc not found (set ALIEN_ML_PTXAS)"))) t)
+      (let* ((ptx-path (sh/path-join dir "plan_recsys.ptx"))
+             (txt (extract-ptx! cc dir ptx-path))
+             (n (count-sub txt ".visible .entry" 0 0)))
+        (check "PTX has >= 13 entries" (fx>= n 13))
+        (ptxas-arch! ptxas ptx-path dir "sm_80" n nil)
+        (ptxas-arch! ptxas ptx-path dir "sm_86" n nil)
+        (ptxas-arch! ptxas ptx-path dir "sm_90" n nil)
+        (ptxas-arch! ptxas ptx-path dir "sm_100" n t)))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic data and two-session op parity
+;; ---------------------------------------------------------------------------
+
+;; LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n uniform f32 values in (-scale, scale).
+(def- rnd-f32 ((seed i64) (n i64) (scale f64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0)))
+    (rnd-fill! v 0 n (lcg (fx+ seed 7)) scale)))
+
+;; Tail loop of rnd-f32.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
+      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+;; n non-negative f32 values in [0, scale).
+(def- rnd-pos ((seed i64) (n i64) (scale f64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0)))
+    (pos-fill! v 0 n (lcg (fx+ seed 11)) scale)))
+
+;; Tail loop of rnd-pos.
+(def- pos-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64/ (f64 x) 2147483647.0)))))
+      (pos-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+;; n integers in [0, m).
+(def- rnd-idx ((seed i64) (n i64) (m i64)) -> (list i64)
+  (rnd-idx-at (lcg (fx+ seed 3)) n m nil))
+
+;; Tail loop of rnd-idx.
+(def- rnd-idx-at ((x i64) (n i64) (m i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) (reverse acc) (rnd-idx-at (lcg x) (fx- n 1) m (cons (fxmod (fx/ x 7) m) acc))))
+
+;; Prefix offsets [0, l0, l0 + l1, ...] of n bags with lengths in [lo, hi].
+(def- bag-offs ((seed i64) (n i64) (lo i64) (hi i64)) -> (list i64)
+  (bag-offs-at (lcg (fx+ seed 5)) n lo hi 0 (list 0)))
+
+;; Tail loop of bag-offs.
+(def- bag-offs-at ((x i64) (n i64) (lo i64) (hi i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((ns (fx+ s (fx+ lo (fxmod (fx/ x 13) (fx+ 1 (fx- hi lo)))))))
+      (bag-offs-at (lcg x) (fx- n 1) lo hi ns (cons ns acc)))))
+
+;; i64-vec from a list.
+(def- iv ((xs (list i64))) -> i64-vec
+  (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
+    (iv-fill! v 0 xs)))
+
+;; Tail loop of iv.
+(def- iv-fill! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
+  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (iv-fill! v1 (fx+ i 1) (cdr xs)))))
+
+;; i32-vec from a list.
+(def- iv32 ((xs (list i64))) -> i32-vec
+  (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
+    (iv32-fill! v 0 xs)))
+
+;; Tail loop of iv32.
+(def- iv32-fill! ((v !i32-vec) (i i64) (xs (list i64))) -> !i32-vec
+  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (iv32-fill! v1 (fx+ i 1) (cdr xs)))))
+
+;; One op input: dtype tag ('f32 'bf16 'f16 'i64 'i32) and payload vector.
+(struct Buf (dt sym) (v any))
+
+;; Uploads one Buf.
+(def- buf-up ((sess rt/RtSession) (b Buf)) -> i64 (!io !fs !net !try)
+  (let ((dt (buf-dt b)) (v (buf-v b)))
+    (expect-ok "upload"
+               (cond
+                 ((eq dt 'f32) (rt/rt-upload-f32 sess v))
+                 ((eq dt 'bf16) (rt/rt-upload-bf16 sess v))
+                 ((eq dt 'f16) (rt/rt-upload-f16 sess v))
+                 ((eq dt 'i32) (rt/rt-upload-i32 sess v))
+                 (t (rt/rt-upload-i64 sess v))))))
+
+;; Uploads every Buf in order.
+(def- bufs-up ((sess rt/RtSession) (bs (list Buf))) -> (list i64) (!io !fs !net !try)
+  (if (null bs) nil (cons (buf-up sess (car bs)) (bufs-up sess (cdr bs)))))
+
+;; Downloads a handle as f32 values (bf16 / f16 widened exactly).
+(def- down ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs-ro !net !try)
+  (expect-ok "download"
+             (cond
+               ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
+               ((eq dt 'f16) (rt/rt-download-f16 sess h))
+               (t (rt/rt-download-f32 sess h)))))
+
+;; Frees handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Substitutes $0..$n with handles.
+(def- fill ((tmpl str) (hs (list i64)) (i i64)) -> str
+  (if (null hs) tmpl (fill (s/replace-all tmpl (cat "$" (str i)) (str (car hs))) (cdr hs) (fx+ i 1))))
+
+;; Absolute value.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; max_i |a - b| / (1 + |b|) (1e30 on a length mismatch).
+(def- max-rel ((a f32-vec) (b f32-vec)) -> f64
+  (if (not (fx= (f32-vec-len a) (f32-vec-len b))) 1.0e30 (max-rel-at a b 0 (f32-vec-len a) 0.0)))
+
+;; Tail loop of max-rel (NaN differences count as failures).
+(def- max-rel-at ((a f32-vec) (b f32-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n)
+    best
+    (let* ((x (f64 (f32-vec-ref a i)))
+           (y (f64 (f32-vec-ref b i)))
+           (d (f64/ (fabs (f64- x y)) (f64+ 1.0 (fabs y))))
+           (d2 (if (f64= d d) d 1.0e30)))
+      (max-rel-at a b (fx+ i 1) n (if (f64> d2 best) d2 best)))))
+
+;; Runs an op template on both sessions with the same inputs; returns (ref-out . dev-out) as f32-vecs.
+(def- op-both ((cpu rt/RtSession) (dev rt/RtSession) (tmpl str) (bufs (list Buf)) (out-dt sym))
+  -> (pair f32-vec f32-vec) (!io !fs !fs-ro !net !try)
+  (cons (op-one cpu tmpl bufs out-dt) (op-one dev tmpl bufs out-dt)))
+
+;; Runs tmpl on one session and downloads its single output.
+(def- op-one ((sess rt/RtSession) (tmpl str) (bufs (list Buf)) (out-dt sym)) -> f32-vec (!io !fs !fs-ro !net !try)
+  (let* ((hs (bufs-up sess bufs))
+         (r (expect-ok tmpl (rt/rt-raw-rpc sess (cat "V1 91 " (fill tmpl hs 0)))))
+         (parts (s/split-ws (s/trim r)))
+         (_ok (check (cat tmpl " -> " r) (equal (car parts) "OK")))
+         (oh (s/parse-int-strict (nth 2 parts)))
+         (out (down sess oh out-dt))
+         (_f (free-all! sess (cons oh hs))))
+    out))
+
+;; Asserts an op matches the CPU daemon within tol and prints it.
+(def- par! ((label str) (cpu rt/RtSession) (dev rt/RtSession) (tmpl str) (bufs (list Buf)) (out-dt sym) (tol f64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((r (op-both cpu dev tmpl bufs out-dt))
+         (e (max-rel (car r) (cdr r))))
+    (check (cat label ": max rel err " (str e) " >= " (str tol)) (f64< e tol))
+    t))
+
+;; In-place TBE_BWD_ADAGRAD on both sessions; compares the updated weights and accumulators.
+(def- tbe-bwd-par! ((label str) (cpu rt/RtSession) (dev rt/RtSession) (bufs (list Buf)) (tail str) (wdt sym) (tol f64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hc (bufs-up cpu bufs))
+         (hd (bufs-up dev bufs))
+         (tm "TBE_BWD_ADAGRAD $0 $1 $2 $3 $4 $5 none ")
+         (_rc (expect-ok "cpu tbe bwd" (rt/rt-raw-rpc cpu (cat "V1 92 " (fill tm hc 0) tail))))
+         (_rd (expect-ok "dev tbe bwd" (rt/rt-raw-rpc dev (cat "V1 92 " (fill tm hd 0) tail))))
+         (ew (max-rel (down cpu (car hc) wdt) (down dev (car hd) wdt)))
+         (ea (max-rel (down cpu (nth 1 hc) 'f32) (down dev (nth 1 hd) 'f32)))
+         (_f1 (free-all! cpu hc))
+         (_f2 (free-all! dev hd)))
+    (check (cat label ": weights err " (str ew) ", acc err " (str ea)) (and (f64< ew tol) (f64< ea 1.0e-4)))
+    t))
+
+;; Quant pack + fwd on both sessions (codes compared exactly, outputs within tol).
+(def- quant-par! ((label str) (cpu rt/RtSession) (dev rt/RtSession) (w Buf) (rows i64) (d i64) (bits i64)
+                  (csr (list Buf)) (tail str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((qc (quant-run cpu w rows d bits csr tail))
+         (qd (quant-run dev w rows d bits csr tail)))
+    (check (cat label ": packed codes differ") (equal (car qc) (car qd)))
+    (check (cat label ": dequant fwd err " (str (max-rel (cdr qc) (cdr qd)))) (f64< (max-rel (cdr qc) (cdr qd)) 1.0e-2))
+    t))
+
+;; Packs w and runs TBE_QUANT_FWD; returns (code-bytes . output).
+(def- quant-run ((sess rt/RtSession) (w Buf) (rows i64) (d i64) (bits i64) (csr (list Buf)) (tail str))
+  -> (pair str f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((hw (buf-up sess w))
+         (r (s/split-ws (s/trim (expect-ok "pack" (rt/rt-raw-rpc sess (cat "V1 93 TBE_QUANT_PACK " (str hw) " " (str rows)
+                                                                         " " (str d) " " (str bits)))))))
+         (hq (s/parse-int-strict (nth 2 r)))
+         (hp (s/parse-int-strict (nth 3 r)))
+         (codes (expect-ok "dl codes" (rt/rt-download-bytes sess hq)))
+         (hs (bufs-up sess csr))
+         (o (s/split-ws (s/trim (expect-ok "qfwd" (rt/rt-raw-rpc sess (cat "V1 94 TBE_QUANT_FWD " (str hq) " " (str hp) " "
+                                                                         (fill "$0 $1 $2 none " hs 0) tail))))))
+         (oh (s/parse-int-strict (nth 2 o)))
+         (out (down sess oh 'f32))
+         (_f (free-all! sess (append (list hw hq hp oh) hs))))
+    (cons codes out)))
+
+;; HSTU inputs (Q, K, V, offsets[, bias]) for B sequences with lengths in [1, S].
+(def- hstu-bufs ((seed i64) (b i64) (s i64) (h i64) (d i64) (dt sym) (bias-n i64)) -> (pair i64 (list Buf))
+  (let* ((offs (bag-offs seed b 1 s))
+         (l (nth b offs))
+         (n (fx* l (fx* h d)))
+         (qkv (list (make-buf dt (rnd-f32 (fx+ seed 1) n 0.6)) (make-buf dt (rnd-f32 (fx+ seed 2) n 0.6))
+                    (make-buf dt (rnd-f32 (fx+ seed 3) n 1.0))))
+         (base (append qkv (list (make-buf 'i64 (iv offs))))))
+    (cons l (if (fx> bias-n 0) (append base (list (make-buf 'f32 (rnd-f32 (fx+ seed 4) bias-n 0.3)))) base))))
+
+;; HSTU forward + backward parity case.
+(def- hstu-par! ((label str) (cpu rt/RtSession) (dev rt/RtSession) (seed i64) (b i64) (s i64) (h i64) (d i64)
+                 (dt sym) (bias-h i64) (bias-n i64) (norm i64) (causal i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((lb (hstu-bufs seed b s h d dt bias-n))
+         (l (car lb))
+         (bufs (cdr lb))
+         (n (fx* l (fx* h d)))
+         (tol (if (eq dt 'bf16) 1.0e-2 1.0e-4))
+         (bias-ref (if (fx> bias-n 0) "$4" "none"))
+         (dims (cat (str b) " " (str l) " " (str h) " " (str d) " " (str s) " " (str bias-h) " 0.25 " (str norm) " " (str causal)))
+         (_f (par! (cat label " fwd") cpu dev (cat "HSTU_ATTN_FWD $0 $1 $2 $3 " bias-ref " " dims) bufs dt tol))
+         (do (make-buf dt (rnd-f32 (fx+ seed 9) n 1.0)))
+         (bb (cons do bufs))
+         (bias-ref2 (if (fx> bias-n 0) "$5" "none"))
+         (_b (par! (cat label " bwd") cpu dev (cat "HSTU_ATTN_BWD $0 $1 $2 $3 $4 " bias-ref2 " " dims) bb 'f32 (f64* tol 10.0))))
+    t))
+
+;; Gate 2 / 3 direct-verb parity suite on dev (mock or physical CUDA).
+(def- op-suite! ((tag str) (cpu rt/RtSession) (dev rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((nt 3) (b 5) (d 32) (rows 11)
+         (offs (bag-offs 21 (fx* nt b) 0 4))
+         (l (nth (fx* nt b) offs))
+         (idx (rnd-idx 22 l rows))
+         (ro (list 0 rows (fx* 2 rows) (fx* 3 rows)))
+         (w (rnd-f32 23 (fx* (fx* nt rows) d) 1.0))
+         (psw (make-buf 'f32 (rnd-pos 24 l 2.0)))
+         (csr (list (make-buf 'i64 (iv ro)) (make-buf 'i64 (iv idx)) (make-buf 'i64 (iv offs))))
+         (csr32 (list (make-buf 'i32 (iv32 ro)) (make-buf 'i32 (iv32 idx)) (make-buf 'i32 (iv32 offs))))
+         (dims (cat (str b) " " (str nt) " " (str d)))
+         (_t1 (par! "TBE_FWD f32 sum" cpu dev (cat "TBE_FWD $0 $1 $2 $3 none " dims " 0") (cons (make-buf 'f32 w) csr) 'f32 1.0e-5))
+         (_t2 (par! "TBE_FWD f32 mean i32" cpu dev (cat "TBE_FWD $0 $1 $2 $3 none " dims " 1") (cons (make-buf 'f32 w) csr32) 'f32 1.0e-5))
+         (_t3 (par! "TBE_FWD f32 psw" cpu dev (cat "TBE_FWD $0 $1 $2 $3 $4 " dims " 0")
+                    (append (cons (make-buf 'f32 w) csr) (list psw)) 'f32 1.0e-5))
+         (_t4 (par! "TBE_FWD bf16" cpu dev (cat "TBE_FWD $0 $1 $2 $3 none " dims " 0") (cons (make-buf 'bf16 w) csr) 'f32 1.0e-5))
+         (_t5 (par! "TBE_FWD f16 mean" cpu dev (cat "TBE_FWD $0 $1 $2 $3 none " dims " 1") (cons (make-buf 'f16 w) csr) 'f32 1.0e-5))
+         (acc (make-buf 'f32 (rnd-pos 25 (fx* nt rows) 1.0)))
+         (dout (make-buf 'f32 (rnd-f32 26 (fx* (fx* b nt) d) 1.0)))
+         (bw (lambda (wb) (append (list wb acc dout) csr)))
+         (_b1 (tbe-bwd-par! "TBE_BWD_ADAGRAD f32 sum" cpu dev (bw (make-buf 'f32 w)) (cat dims " 0.05 1e-8 0 0 1") 'f32 1.0e-4))
+         (_b2 (tbe-bwd-par! "TBE_BWD_ADAGRAD f32 mean wd" cpu dev (bw (make-buf 'f32 w)) (cat dims " 0.05 1e-8 0.01 1 1") 'f32 1.0e-4))
+         (_b3 (tbe-bwd-par! "TBE_BWD_ADAGRAD bf16" cpu dev (bw (make-buf 'bf16 w)) (cat dims " 0.05 1e-8 0 0 1") 'bf16 1.0e-2))
+         (_q1 (quant-par! "TBE_QUANT int8" cpu dev (make-buf 'f32 w) (fx* nt rows) d 8 csr (cat dims " 8 0")))
+         (_q2 (quant-par! "TBE_QUANT int4 mean" cpu dev (make-buf 'f32 w) (fx* nt rows) d 4 csr (cat dims " 4 1")))
+         (ti 6) (bi 4) (di 16) (p (fx/ (fx* ti (fx+ ti 1)) 2))
+         (dense (make-buf 'f32 (rnd-f32 31 (fx* bi di) 1.0)))
+         (sparse (make-buf 'f32 (rnd-f32 32 (fx* (fx* bi ti) di) 1.0)))
+         (gout (make-buf 'f32 (rnd-f32 33 (fx* bi (fx+ di p)) 1.0)))
+         (idims (cat (str bi) " " (str ti) " " (str di)))
+         (_i1 (par! "INTERACT_DOT_FWD" cpu dev (cat "INTERACT_DOT_FWD $0 $1 " idims) (list dense sparse) 'f32 1.0e-6))
+         (_i2 (par! "INTERACT_DOT_BWD" cpu dev (cat "INTERACT_DOT_BWD $0 $1 $2 " idims) (list gout dense sparse) 'f32 1.0e-6))
+         (ga (make-buf 'f32 (rnd-f32 41 (fx* 9 13) 1.0)))
+         (gb (make-buf 'f32 (rnd-f32 42 (fx* 13 7) 1.0)))
+         (gbias (make-buf 'f32 (rnd-f32 43 7 1.0)))
+         (gres (make-buf 'f32 (rnd-f32 44 (fx* 9 7) 1.0)))
+         (_g1 (gemm-acts! cpu dev (list "none" "relu" "silu" "gelu" "gelu_tanh" "sigmoid") ga gb gbias gres))
+         (_g2 (par! "GEMM_EPI relu_bwd" cpu dev "GEMM_EPI relu_bwd $0 $1 none $2 9 7 13 0 0" (list ga gb gres) 'f32 1.0e-4))
+         (_g3 (par! "GEMM_EPI K=1 residual" cpu dev "GEMM_EPI none $0 $1 none $2 9 7 1 0 0"
+                    (list (make-buf 'f32 (rnd-f32 45 9 1.0)) (make-buf 'f32 (rnd-f32 46 7 1.0)) gres) 'f32 1.0e-6))
+         (_g4 (par! "GEMM_EPI ta tb" cpu dev "GEMM_EPI relu $0 $1 $2 none 9 7 13 1 1" (list ga gb gbias) 'f32 1.0e-4))
+         (_h1 (hstu-par! "HSTU none causal f32" cpu dev 51 3 12 2 32 'f32 0 0 0 1))
+         (_h2 (hstu-par! "HSTU rel-bias f32" cpu dev 52 3 12 2 32 'f32 2 (fx* 2 23) 1 1))
+         (_h3 (hstu-par! "HSTU dense-bias f32" cpu dev 53 3 12 2 32 'f32 -4 (fx* (fx* 3 2) 144) 1 1))
+         (_h4 (hstu-par! "HSTU non-causal D=48 f32" cpu dev 54 2 10 3 48 'f32 0 0 2 0))
+         (_h5 (hstu-par! "HSTU rel-bias bf16" cpu dev 55 3 12 2 64 'bf16 1 23 1 1))
+         (_h6 (hstu-par! "HSTU none bf16" cpu dev 56 2 9 1 16 'bf16 0 0 0 1))
+         (pad (make-buf 'f32 (rnd-f32 61 (fx* (fx* 4 6) 5) 1.0)))
+         (_p1 (par! "PADDED_TO_JAGGED" cpu dev "PADDED_TO_JAGGED $0 $1 4 6 5 13" (list pad (make-buf 'i64 (iv (list 0 3 3 9 11))))
+                    'f32 1.0e-7)))
+    (print (cat "[M12] " tag ": direct-verb parity vs CPU PASS (TBE f32/bf16/f16, TBE_BWD_ADAGRAD, INT8/INT4, "
+                "INTERACT, GEMM_EPI, HSTU none/rel/dense f32+bf16, PADDED_TO_JAGGED)"))
+    t))
+
+;; GEMM_EPI activation cases with bias and residual.
+(def- gemm-acts! ((cpu rt/RtSession) (dev rt/RtSession) (acts (list str)) (ga Buf) (gb Buf) (gbias Buf) (gres Buf))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (null acts)
+    t
+    (let* ((_a (par! (cat "GEMM_EPI " (car acts) " bias") cpu dev (cat "GEMM_EPI " (car acts) " $0 $1 $2 none 9 7 13 0 0")
+                     (list ga gb gbias) 'f32 1.0e-4))
+           (_b (par! (cat "GEMM_EPI " (car acts) " bias+res") cpu dev (cat "GEMM_EPI " (car acts) " $0 $1 $2 $3 9 7 13 0 0")
+                     (list ga gb gbias gres) 'f32 1.0e-4)))
+      (gemm-acts! cpu dev (cdr acts) ga gb gbias gres))))
+
+;; ---------------------------------------------------------------------------
+;; Plans (compact DLRM and HSTU; same op structure as bench/ml/bench_gpu_recsys_plan.aln)
+;; ---------------------------------------------------------------------------
+
+;; Appends one op line; returns (ops . "r:<reg>").
+(def- emit ((ops (list str)) (line str)) -> (pair (list str) str)
+  (let ((o2 (append ops (list line))))
+    (cons o2 (cat "r:" (str (fx- (length o2) 1))))))
+
+;; Register index of a "r:N" ref.
+(def- reg-of ((r str)) -> i64
+  (let ((v (s/parse-int-strict (sub r 2 (len r))))) (if (null v) (error (cat "bad reg " r)) v)))
+
+;; DLRM plan state: tables W / acc and row offsets as handles, MLP (2 bottom + 2 top layers) as p:4..p:11.
+;; Returns (fwd-ops prob-reg . (train-ops . train-outs)) for batch b, nt tables, dim d, dense width 8.
+(def- dlrm-plans ((b i64) (nt i64) (d i64) (hw i64) (hacc i64) (hro i64) (hid i64) (hinv i64) (hone i64) (hneg i64))
+  -> (list any)
+  (let* ((inter (fx+ d (fx/ (fx* nt (fx+ nt 1)) 2)))
+         (dims (list (cons 8 16) (cons 16 d) (cons inter 16) (cons 16 1)))
+         (w (lambda (i) (cat "p:" (str (fx+ 4 (fx* 2 i))))))
+         (bi (lambda (i) (cat "p:" (str (fx+ 5 (fx* 2 i))))))
+         (gl (lambda (i x act) (let ((ab (nth i dims)))
+                                 (cat "GEMM_EPI " act " " x " " (w i) " " (bi i) " none " (str b) " " (str (cdr ab)) " "
+                                      (str (car ab)) " 0 0"))))
+         (o0 (list (cat "TBE_FWD h:" (str hw) " h:" (str hro) " p:1 p:2 none " (str b) " " (str nt) " " (str d) " 0")))
+         (a0 (emit o0 (gl 0 "p:0" "relu")))
+         (a1 (emit (car a0) (gl 1 (cdr a0) "relu")))
+         (it (emit (car a1) (cat "INTERACT_DOT_FWD " (cdr a1) " r:0 " (str b) " " (str nt) " " (str d))))
+         (a2 (emit (car it) (gl 2 (cdr it) "relu")))
+         (pr (emit (car a2) (gl 3 (cdr a2) "sigmoid")))
+         (fwd (car pr))
+         ;; backward
+         (g (emit fwd (cat "GEMM_EPI none " (cdr pr) " h:" (str hinv) " none p:3 " (str b) " 1 1 0 0")))
+         (dw3 (emit (car g) (cat "GEMM_EPI none " (cdr a2) " " (cdr g) " none none 16 1 " (str b) " 1 0")))
+         (db3 (emit (car dw3) (cat "GEMM_EPI none h:" (str hone) " " (cdr g) " none none 1 1 " (str b) " 0 0")))
+         (g2 (emit (car db3) (cat "GEMM_EPI relu_bwd " (cdr g) " " (w 3) " none " (cdr a2) " " (str b) " 16 1 0 1")))
+         (dw2 (emit (car g2) (cat "GEMM_EPI none " (cdr it) " " (cdr g2) " none none " (str inter) " 16 " (str b) " 1 0")))
+         (db2 (emit (car dw2) (cat "GEMM_EPI none h:" (str hone) " " (cdr g2) " none none 1 16 " (str b) " 0 0")))
+         (gi (emit (car db2) (cat "GEMM_EPI none " (cdr g2) " " (w 2) " none none " (str b) " " (str inter) " 16 0 1")))
+         (pk (emit (car gi) (cat "INTERACT_DOT_BWD " (cdr gi) " " (cdr a1) " r:0 " (str b) " " (str nt) " " (str d))))
+         (nsp (fx* (fx* b nt) d))
+         (dsp (emit (car pk) (cat "COPY_STRIDED " (cdr pk) " 1 " (str (fx* b d)) " " (str nsp) " 1 " (str nsp) " 0 1")))
+         (up (emit (car dsp) (cat "TBE_BWD_ADAGRAD h:" (str hw) " h:" (str hacc) " " (cdr dsp) " h:" (str hro) " p:1 p:2 none "
+                                  (str b) " " (str nt) " " (str d) " 0.05 1e-8 0 0 1")))
+         (g1 (emit (car up) (cat "GEMM_EPI relu_bwd " (cdr pk) " h:" (str hid) " none " (cdr a1) " " (str b) " " (str d) " "
+                                 (str d) " 0 0")))
+         (dw1 (emit (car g1) (cat "GEMM_EPI none " (cdr a0) " " (cdr g1) " none none 16 " (str d) " " (str b) " 1 0")))
+         (db1 (emit (car dw1) (cat "GEMM_EPI none h:" (str hone) " " (cdr g1) " none none 1 " (str d) " " (str b) " 0 0")))
+         (g0 (emit (car db1) (cat "GEMM_EPI relu_bwd " (cdr g1) " " (w 1) " none " (cdr a0) " " (str b) " 16 " (str d) " 0 1")))
+         (dw0 (emit (car g0) (cat "GEMM_EPI none p:0 " (cdr g0) " none none 8 16 " (str b) " 1 0")))
+         (db0 (emit (car dw0) (cat "GEMM_EPI none h:" (str hone) " " (cdr g0) " none none 1 16 " (str b) " 0 0")))
+         (grads (list (cons dw0 db0) (cons dw1 db1) (cons dw2 db2) (cons dw3 db3)))
+         (sgd (dlrm-sgd (car db0) dims grads w bi hneg 0 nil)))
+    (list fwd (reg-of (cdr pr)) (car sgd) (cons (reg-of (cdr pr)) (reverse (cdr sgd))))))
+
+;; SGD updates W + dW @ [-lr] for the 4 layers; returns (ops . regs reversed).
+(def- dlrm-sgd ((ops (list str)) (dims (list (pair i64 i64))) (grads (list any)) (w any) (bi any) (hneg i64) (i i64)
+                (acc (list i64))) -> (pair (list str) (list i64))
+  (if (fx>= i 4)
+    (cons ops acc)
+    (let* ((ab (nth i dims))
+           (gr (nth i grads))
+           (nw (emit ops (cat "GEMM_EPI none " (cdr (car gr)) " h:" (str hneg) " none " (w i) " " (str (fx* (car ab) (cdr ab)))
+                              " 1 1 0 0")))
+           (nb (emit (car nw) (cat "GEMM_EPI none " (cdr (cdr gr)) " h:" (str hneg) " none " (bi i) " " (str (cdr ab))
+                                   " 1 1 0 0"))))
+      (dlrm-sgd (car nb) dims grads w bi hneg (fx+ i 1) (cons (reg-of (cdr nb)) (cons (reg-of (cdr nw)) acc))))))
+
+;; HSTU (1 layer, Dm 32, H 2, D 16) plans: fwd (weights as handles) and train (weights p:3..p:9).
+(def- hstu-plans ((b i64) (s i64) (l i64) (hw (list i64)) (hinv i64) (hone i64) (hneg i64)) -> (list any)
+  (let* ((dm 32) (h 2) (d 16) (hd 32) (n (fx* l hd))
+         (body (lambda (wr)
+                 (let* ((o0 (list (cat "PADDED_TO_JAGGED p:0 p:1 " (str b) " " (str s) " " (str dm) " " (str l))))
+                        (pr (lambda (i) (cat "GEMM_EPI none r:0 " (nth i wr) " none none " (str l) " " (str hd) " " (str dm) " 0 0")))
+                        (q (emit o0 (pr 0)))
+                        (k (emit (car q) (pr 1)))
+                        (v (emit (car k) (pr 2)))
+                        (u (emit (car v) (pr 3)))
+                        (a (emit (car u) (cat "HSTU_ATTN_FWD " (cdr q) " " (cdr k) " " (cdr v) " p:1 none " (str b) " " (str l)
+                                              " 2 16 " (str s) " 0 0.25 0 1")))
+                        (g (emit (car a) (cat "EW_BINARY mul " (cdr a) " " (cdr u))))
+                        (y (emit (car g) (cat "GEMM_EPI none " (cdr g) " " (nth 4 wr) " none r:0 " (str l) " " (str dm) " " (str hd) " 0 0")))
+                        (p (emit (car y) (cat "GEMM_EPI sigmoid " (cdr y) " " (nth 5 wr) " " (nth 6 wr) " none " (str l) " 1 " (str dm) " 0 0"))))
+                   (list (car p) (cdr p) (cdr q) (cdr k) (cdr v) (cdr u) (cdr a) (cdr g) (cdr y)))))
+         (fwd (body (href-list hw)))
+         (wr (list "p:3" "p:4" "p:5" "p:6" "p:7" "p:8" "p:9"))
+         (tb (body wr))
+         (q (nth 2 tb)) (k (nth 3 tb)) (v (nth 4 tb)) (u (nth 5 tb)) (a (nth 6 tb)) (g (nth 7 tb)) (y (nth 8 tb))
+         (dz (emit (nth 0 tb) (cat "GEMM_EPI none " (nth 1 tb) " h:" (str hinv) " none p:2 " (str l) " 1 1 0 0")))
+         (gwout (emit (car dz) (cat "GEMM_EPI none " y " " (cdr dz) " none none " (str dm) " 1 " (str l) " 1 0")))
+         (gbout (emit (car gwout) (cat "GEMM_EPI none h:" (str hone) " " (cdr dz) " none none 1 1 " (str l) " 0 0")))
+         (dx (emit (car gbout) (cat "GEMM_EPI none " (cdr dz) " p:8 none none " (str l) " " (str dm) " 1 0 1")))
+         (gwo (emit (car dx) (cat "GEMM_EPI none " g " " (cdr dx) " none none " (str hd) " " (str dm) " " (str l) " 1 0")))
+         (dg (emit (car gwo) (cat "GEMM_EPI none " (cdr dx) " p:7 none none " (str l) " " (str hd) " " (str dm) " 0 1")))
+         (da (emit (car dg) (cat "EW_BINARY mul " (cdr dg) " " u)))
+         (du (emit (car da) (cat "EW_BINARY mul " (cdr dg) " " a)))
+         (pk (emit (car du) (cat "HSTU_ATTN_BWD " (cdr da) " " q " " k " " v " p:1 none " (str b) " " (str l) " 2 16 " (str s)
+                                 " 0 0.25 0 1")))
+         (dq (emit (car pk) (cat "COPY_STRIDED " (cdr pk) " 1 0 " (str n) " 1 " (str n) " 0 1")))
+         (dk (emit (car dq) (cat "COPY_STRIDED " (cdr pk) " 1 " (str n) " " (str n) " 1 " (str n) " 0 1")))
+         (dv (emit (car dk) (cat "COPY_STRIDED " (cdr pk) " 1 " (str (fx* 2 n)) " " (str n) " 1 " (str n) " 0 1")))
+         (wg (lambda (ops dd) (emit ops (cat "GEMM_EPI none r:0 " dd " none none " (str dm) " " (str hd) " " (str l) " 1 0"))))
+         (gq (wg (car dv) (cdr dq)))
+         (gk (wg (car gq) (cdr dk)))
+         (gv (wg (car gk) (cdr dv)))
+         (gu (wg (car gv) (cdr du)))
+         (grads (list (cdr gq) (cdr gk) (cdr gv) (cdr gu) (cdr gwo) (cdr gwout) (cdr gbout)))
+         (sizes (list (fx* dm hd) (fx* dm hd) (fx* dm hd) (fx* dm hd) (fx* hd dm) dm 1))
+         (sgd (hstu-sgd (car gu) grads wr sizes hneg 0 nil)))
+    (list (nth 0 fwd) (reg-of (nth 1 fwd)) (car sgd) (cons (reg-of (nth 1 tb)) (reverse (cdr sgd))))))
+
+;; SGD updates for the 7 HSTU weights.
+(def- hstu-sgd ((ops (list str)) (grads (list str)) (wr (list str)) (sizes (list i64)) (hneg i64) (i i64) (acc (list i64)))
+  -> (pair (list str) (list i64))
+  (if (fx>= i 7)
+    (cons ops acc)
+    (let ((r (emit ops (cat "GEMM_EPI none " (nth i grads) " h:" (str hneg) " none " (nth i wr) " " (str (nth i sizes)) " 1 1 0 0"))))
+      (hstu-sgd (car r) grads wr sizes hneg (fx+ i 1) (cons (reg-of (cdr r)) acc)))))
+
+;; "h:<handle>" refs.
+(def- href-list ((hs (list i64))) -> (list str)
+  (if (null hs) nil (cons (cat "h:" (str (car hs))) (href-list (cdr hs)))))
+
+;; Integer field KEY=N of a payload (-1 when absent).
+(def- field ((payload str) (key str)) -> i64
+  (let* ((kw (cat key "="))
+         (i (string-find payload kw 0)))
+    (if (fx< i 0)
+      -1
+      (let* ((st (fx+ i (len kw)))
+             (j (string-find payload " " st))
+             (v (s/parse-int-strict (sub payload st (if (fx< j 0) (len payload) j)))))
+        (if (null v) -1 v)))))
+
+;; Live handle count of a session (raw INFO payload, so every key stays a string).
+(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (field (expect-ok "INFO" (rt/rt-raw-rpc sess "V1 95 INFO")) "active_handles"))
+
+;; Runs plan pid n times feeding carry outputs back (n-carry trailing outputs) and donating the previous
+;; outputs; returns the final outputs.
+(def- run-n ((sess rt/RtSession) (pid i64) (base (list i64)) (carry (list i64)) (n-carry i64) (prev (list i64)) (n i64))
+  -> (list i64) (!io !net !try)
+  (if (fx<= n 0)
+    prev
+    (let* ((o (expect-ok "PLAN_RUN" (rt/rt-plan-run sess pid (append base carry) prev)))
+           (c2 (if (fx= n-carry 0) nil (cdr o))))
+      (run-n sess pid base c2 n-carry o (fx- n 1)))))
+
+;; One session's view of a plan suite: (fwd-prob after 1 run, train prob after 3 steps, table W after 3 steps,
+;; fwd info, train info) with every handle released at the end.
+(def- dlrm-session ((sess rt/RtSession) (tag str)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((nt 4) (b 6) (d 8) (rows 9)
+         (live0 (live-handles sess))
+         (offs (bag-offs 71 (fx* nt b) 1 3))
+         (l (nth (fx* nt b) offs))
+         (hw (buf-up sess (make-buf 'f32 (rnd-f32 72 (fx* (fx* nt rows) d) 0.5))))
+         (hacc (buf-up sess (make-buf 'f32 (rnd-pos 73 (fx* nt rows) 0.1))))
+         (hro (buf-up sess (make-buf 'i64 (iv (list 0 rows (fx* 2 rows) (fx* 3 rows) (fx* 4 rows))))))
+         (hid (buf-up sess (make-buf 'f32 (eye d))))
+         (hinv (buf-up sess (make-buf 'f32 (const-f32 1 (f64/ 1.0 (f64 b))))))
+         (hone (buf-up sess (make-buf 'f32 (const-f32 b 1.0))))
+         (hneg (buf-up sess (make-buf 'f32 (const-f32 1 -0.05))))
+         (ins (bufs-up sess (list (make-buf 'f32 (rnd-f32 74 (fx* b 8) 1.0)) (make-buf 'i64 (iv (rnd-idx 75 l rows)))
+                                  (make-buf 'i64 (iv offs)) (make-buf 'f32 (rnd-f32 76 b (f64/ 0.5 (f64 b)))))))
+         (inter (fx+ d (fx/ (fx* nt (fx+ nt 1)) 2)))
+         (mlp (bufs-up sess (list (make-buf 'f32 (rnd-f32 77 (fx* 8 16) 0.4)) (make-buf 'f32 (rnd-f32 78 16 0.1))
+                                  (make-buf 'f32 (rnd-f32 79 (fx* 16 d) 0.4)) (make-buf 'f32 (rnd-f32 80 d 0.1))
+                                  (make-buf 'f32 (rnd-f32 81 (fx* inter 16) 0.3)) (make-buf 'f32 (rnd-f32 82 16 0.1))
+                                  (make-buf 'f32 (rnd-f32 83 16 0.4)) (make-buf 'f32 (rnd-f32 84 1 0.1)))))
+         (pl (dlrm-plans b nt d hw hacc hro hid hinv hone hneg))
+         (pf (expect-ok "plan fwd" (rt/rt-plan-create sess 12 (list (nth 1 pl)) (nth 0 pl))))
+         (ptr (expect-ok "plan train" (rt/rt-plan-create sess 12 (nth 3 pl) (nth 2 pl))))
+         (of (run-n sess pf (append ins mlp) nil 0 nil 1))
+         (fwd-out (down sess (car of) 'f32))
+         (of12 (run-n sess pf (append ins mlp) nil 0 of 11))
+         (ot (run-n sess ptr ins mlp 8 nil 3))
+         (tr-out (down sess (car ot) 'f32))
+         (w-out (down sess hw 'f32))
+         (ot12 (run-n sess ptr ins (cdr ot) 8 ot 9))
+         (fi (expect-ok "info fwd" (rt/rt-plan-info sess pf)))
+         (ti (expect-ok "info train" (rt/rt-plan-info sess ptr)))
+         (_f1 (free-all! sess (append of12 ot12)))
+         (_p1 (expect-ok "free fwd" (rt/rt-plan-free sess pf)))
+         (_p2 (expect-ok "free train" (rt/rt-plan-free sess ptr)))
+         (_f2 (free-all! sess (append (list hw hacc hro hid hinv hone hneg) (append ins mlp))))
+         (live1 (live-handles sess)))
+    (check (cat tag " DLRM handle leak: " (str live0) " -> " (str live1)) (fx= live0 live1))
+    (list fwd-out tr-out w-out fi ti)))
+
+;; HSTU session view: (fwd prob, train prob after 3 steps, fwd info, train info).
+(def- hstu-session ((sess rt/RtSession) (tag str)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((b 3) (s 10) (dm 32)
+         (live0 (live-handles sess))
+         (offs (bag-offs 91 b 2 s))
+         (l (nth b offs))
+         (hx (buf-up sess (make-buf 'f32 (rnd-f32 92 (fx* (fx* b s) dm) 0.7))))
+         (ho (buf-up sess (make-buf 'i64 (iv offs))))
+         (hy (buf-up sess (make-buf 'f32 (rnd-f32 93 l (f64/ 0.5 (f64 l))))))
+         (ws (bufs-up sess (list (make-buf 'f32 (rnd-f32 94 1024 0.3)) (make-buf 'f32 (rnd-f32 95 1024 0.3))
+                                 (make-buf 'f32 (rnd-f32 96 1024 0.3)) (make-buf 'f32 (rnd-f32 97 1024 0.3))
+                                 (make-buf 'f32 (rnd-f32 98 1024 0.3)) (make-buf 'f32 (rnd-f32 99 32 0.3))
+                                 (make-buf 'f32 (rnd-f32 100 1 0.1)))))
+         (hinv (buf-up sess (make-buf 'f32 (const-f32 1 (f64/ 1.0 (f64 l))))))
+         (hone (buf-up sess (make-buf 'f32 (const-f32 l 1.0))))
+         (hneg (buf-up sess (make-buf 'f32 (const-f32 1 -0.05))))
+         (pl (hstu-plans b s l ws hinv hone hneg))
+         (pf (expect-ok "hstu plan fwd" (rt/rt-plan-create sess 2 (list (nth 1 pl)) (nth 0 pl))))
+         (ptr (expect-ok "hstu plan train" (rt/rt-plan-create sess 10 (nth 3 pl) (nth 2 pl))))
+         (of (run-n sess pf (list hx ho) nil 0 nil 1))
+         (fwd-out (down sess (car of) 'f32))
+         (of12 (run-n sess pf (list hx ho) nil 0 of 11))
+         (ot (run-n sess ptr (list hx ho hy) ws 7 nil 3))
+         (tr-out (down sess (car ot) 'f32))
+         (ot12 (run-n sess ptr (list hx ho hy) (cdr ot) 7 ot 9))
+         (fi (expect-ok "info fwd" (rt/rt-plan-info sess pf)))
+         (ti (expect-ok "info train" (rt/rt-plan-info sess ptr)))
+         (_f1 (free-all! sess (append of12 ot12)))
+         (_p1 (expect-ok "free fwd" (rt/rt-plan-free sess pf)))
+         (_p2 (expect-ok "free train" (rt/rt-plan-free sess ptr)))
+         (_f2 (free-all! sess (append (list hx ho hy hinv hone hneg) ws)))
+         (live1 (live-handles sess)))
+    (check (cat tag " HSTU handle leak: " (str live0) " -> " (str live1)) (fx= live0 live1))
+    (list fwd-out tr-out fi ti)))
+
+;; Checks CUDA Graph capture / replay counters of a PLAN_INFO payload.
+(def- cg-ok! ((label str) (info str)) -> bool !io
+  (check (cat label " must auto-capture (cgraph=1 captures>=1 replays>=10): " info)
+         (and (fx= (field info "cgraph") 1) (fx>= (field info "captures") 1) (fx>= (field info "replays") 10))))
+
+;; Gate 2 / 3 plan suite: device plans track the CPU plans and capture + replay as CUDA Graphs.
+(def- plan-suite! ((tag str) (cpu rt/RtSession) (dev rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((dc (dlrm-session cpu (cat tag " cpu")))
+         (dd (dlrm-session dev tag))
+         (_d1 (check (cat tag " DLRM fwd err " (str (max-rel (nth 0 dc) (nth 0 dd)))) (f64< (max-rel (nth 0 dc) (nth 0 dd)) 1.0e-4)))
+         (_d2 (check (cat tag " DLRM train step-3 prob err " (str (max-rel (nth 1 dc) (nth 1 dd))))
+                     (f64< (max-rel (nth 1 dc) (nth 1 dd)) 1.0e-4)))
+         (_d3 (check (cat tag " DLRM tables after 3 Adagrad steps err " (str (max-rel (nth 2 dc) (nth 2 dd))))
+                     (f64< (max-rel (nth 2 dc) (nth 2 dd)) 1.0e-4)))
+         (_c1 (cg-ok! (cat tag " DLRM fwd") (nth 3 dd)))
+         (_c2 (cg-ok! (cat tag " DLRM train") (nth 4 dd)))
+         (hc (hstu-session cpu (cat tag " cpu")))
+         (hh (hstu-session dev tag))
+         (_h1 (check (cat tag " HSTU fwd err " (str (max-rel (nth 0 hc) (nth 0 hh)))) (f64< (max-rel (nth 0 hc) (nth 0 hh)) 1.0e-4)))
+         (_h2 (check (cat tag " HSTU train step-3 prob err " (str (max-rel (nth 1 hc) (nth 1 hh))))
+                     (f64< (max-rel (nth 1 hc) (nth 1 hh)) 1.0e-4)))
+         (_c3 (cg-ok! (cat tag " HSTU fwd") (nth 2 hh)))
+         (_c4 (cg-ok! (cat tag " HSTU train") (nth 3 hh))))
+    (print (cat "[M12] " tag ": DLRM fwd+train and jagged HSTU fwd+train PLAN_RUN track CPU; CUDA Graph "
+                (nth 4 dd) " | " (nth 3 hh) "; zero handle leaks PASS"))
+    t))
+
+;; Constant f32-vec.
+(def- const-f32 ((n i64) (x f64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0)))
+    (const-fill! v 0 n x)))
+
+;; Tail loop of const-f32.
+(def- const-fill! ((v !f32-vec) (i i64) (n i64) (x f64)) -> !f32-vec
+  (if (fx>= i n) v (let (((v1 !f32-vec) (put v i x))) (const-fill! v1 (fx+ i 1) n x))))
+
+;; Row-major identity.
+(def- eye ((d i64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make (fx* d d) 0.0)))
+    (eye-fill! v 0 d)))
+
+;; Tail loop of eye.
+(def- eye-fill! ((v !f32-vec) (i i64) (d i64)) -> !f32-vec
+  (if (fx>= i d) v (let (((v1 !f32-vec) (put v (fx+ (fx* i d) i) 1.0))) (eye-fill! v1 (fx+ i 1) d))))
+
+;; ---------------------------------------------------------------------------
+;; Fix-round regressions: bounded TBE scratch, plan scratch vs caller capture, KERNEL_LAUNCH capture
+;; ---------------------------------------------------------------------------
+
+;; Sends one raw verb and returns the trimmed reply line ("OK ..." or "ERR ...").
+(def- raw! ((sess rt/RtSession) (line str)) -> str (!io !net !try)
+  (s/trim (expect-ok line (rt/rt-raw-rpc sess (cat "V1 96 " line)))))
+
+;; Raises unless a raw reply is OK; returns its first payload token as an integer (-1 when absent).
+(def- ok-i! ((label str) (r str)) -> i64 !io
+  (let* ((_c (check (cat label ": " r) (s/starts-with r "OK")))
+         (parts (s/split-ws r))
+         (v (if (fx>= (len parts) 3) (s/parse-int-strict (nth 2 parts)) nil)))
+    (if (null v) -1 v)))
+
+;; True when every value is finite.
+(def- all-finite ((v f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((let ((x (f32-vec-ref v i))) (and (f64= x x) (f64< (fabs x) 1.0e30))) (all-finite v (fx+ i 1) n))
+    (t nil)))
+
+;; True when lanes [i, e) of a and b are bitwise-equal values.
+(def- same-span ((a f32-vec) (b f32-vec) (i i64) (e i64)) -> bool
+  (cond
+    ((fx>= i e) t)
+    ((f64= (f32-vec-ref a i) (f32-vec-ref b i)) (same-span a b (fx+ i 1) e))
+    (t nil)))
+
+;; True when row r lies in one of the half-open ranges.
+(def- in-ranges ((r i64) (rs (list (pair i64 i64)))) -> bool
+  (cond
+    ((null rs) nil)
+    ((and (fx>= r (car (car rs))) (fx< r (cdr (car rs)))) t)
+    (t (in-ranges r (cdr rs)))))
+
+;; Compares two [n, d] tables row by row: (rows changed . rows changed outside the allowed ranges).
+(def- row-diff ((a f32-vec) (b f32-vec) (d i64) (allowed (list (pair i64 i64))) (r i64) (n i64) (chg i64) (bad i64))
+  -> (pair i64 i64)
+  (if (fx>= r n)
+    (cons chg bad)
+    (let ((c (not (same-span a b (fx* r d) (fx* (fx+ r 1) d)))))
+      (row-diff a b d allowed (fx+ r 1) n (if c (fx+ chg 1) chg) (if (and c (not (in-ranges r allowed))) (fx+ bad 1) bad)))))
+
+;; C-1 inputs: T=2, B=2, D=8, R=100, ro=[0,50,100], indices 0..4 and bag offsets [0,5,0,5,0]. Bags (t=0,b=0)
+;; and (t=1,b=0) both cover [0,5), so 10 distinct rows compete for rows_cap = min(L, R) = 5 scratch rows.
+(def- c1-bufs () -> (list Buf)
+  (list (make-buf 'f32 (rnd-f32 201 800 0.5)) (make-buf 'f32 (rnd-pos 202 100 0.1)) (make-buf 'f32 (rnd-f32 203 32 1.0))
+        (make-buf 'i64 (iv (list 0 50 100))) (make-buf 'i64 (iv (list 0 1 2 3 4))) (make-buf 'i64 (iv (list 0 5 0 5 0)))))
+
+;; Frees a 1280-byte tensor of 0x77777777777 words so the next pooled TBE scratch of that size starts as garbage.
+(def- dirty-pool! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let ((h (buf-up sess (make-buf 'i64 (i64-vec-make 160 8209686820727)))))
+    (rt/rt-free sess h)
+    t))
+
+;; C-1 invariants after n-rows-max scratch rows were updated: only rows 0..4 / 50..54 move, every value stays
+;; finite and the session still serves requests (a device OOB write poisons a real CUDA session).
+(def- c1-check! ((label str) (sess rt/RtSession) (hw i64) (ha i64) (w0 f32-vec) (a0 f32-vec) (lo i64) (hi i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((w1 (down sess hw 'f32))
+         (a1 (down sess ha 'f32))
+         (allowed (list (cons 0 5) (cons 50 55)))
+         (dw (row-diff w0 w1 8 allowed 0 100 0 0))
+         (da (row-diff a0 a1 1 allowed 0 100 0 0)))
+    (check (cat label ": table rows updated " (str (car dw)) " (want " (str lo) ".." (str hi) "), outside bags " (str (cdr dw)))
+           (and (fx>= (car dw) lo) (fx<= (car dw) hi) (fx= (cdr dw) 0)))
+    (check (cat label ": accumulator rows updated " (str (car da)) ", outside bags " (str (cdr da)))
+           (and (fx<= (car da) hi) (fx= (cdr da) 0)))
+    (check (cat label ": non-finite table / accumulator") (and (all-finite w1 0 800) (all-finite a1 0 100)))
+    (check (cat label ": session healthy after update") (fx> (ok-i! (cat label " FILL") (raw! sess "FILL f32 4 1.0")) 0))
+    t))
+
+;; C-1 direct verb: overlapping bags across tables with recycled non-zero scratch must update at most rows_cap rows.
+(def- c1-direct! ((tag str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bufs (c1-bufs))
+         (hs (bufs-up sess bufs))
+         (w0 (buf-v (nth 0 bufs)))
+         (a0 (buf-v (nth 1 bufs)))
+         (_d (dirty-pool! sess))
+         (r (raw! sess (cat (fill "TBE_BWD_ADAGRAD $0 $1 $2 $3 $4 $5 none " hs 0) "2 2 8 0.1 1e-5 0.0 0 1")))
+         (_o (check (cat tag " C-1 direct TBE_BWD_ADAGRAD: " r) (s/starts-with r "OK")))
+         (_c (c1-check! (cat tag " C-1 direct") sess (nth 0 hs) (nth 1 hs) w0 a0 5 5)))
+    (free-all! sess hs)))
+
+;; C-1 plan mode: the active-row output is clamped to rows_cap = 5 on the captured run and on the replay.
+(def- c1-plan! ((tag str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bufs (c1-bufs))
+         (hs (bufs-up sess bufs))
+         (w0 (buf-v (nth 0 bufs)))
+         (a0 (buf-v (nth 1 bufs)))
+         (op (cat "TBE_BWD_ADAGRAD h:" (str (nth 0 hs)) " h:" (str (nth 1 hs)) " p:0 h:" (str (nth 3 hs)) " h:" (str (nth 4 hs))
+                  " h:" (str (nth 5 hs)) " none 2 2 8 0.1 1e-5 0.0 0 1"))
+         (_d (dirty-pool! sess))
+         (pid (expect-ok "C-1 plan" (rt/rt-plan-create sess 1 (list 0) (list op))))
+         (o1 (expect-ok "C-1 PLAN_RUN 1" (rt/rt-plan-run sess pid (list (nth 2 hs)) nil)))
+         (c1 (expect-ok "C-1 cnt 1" (rt/rt-download-i64 sess (car o1))))
+         (_k1 (check (cat tag " C-1 plan active rows " (str (i64-vec-ref c1 0)) " != rows_cap 5") (fx= (i64-vec-ref c1 0) 5)))
+         (_c1 (c1-check! (cat tag " C-1 plan run 1") sess (nth 0 hs) (nth 1 hs) w0 a0 5 5))
+         (o2 (expect-ok "C-1 PLAN_RUN 2" (rt/rt-plan-run sess pid (list (nth 2 hs)) o1)))
+         (c2 (expect-ok "C-1 cnt 2" (rt/rt-download-i64 sess (car o2))))
+         (_k2 (check (cat tag " C-1 plan run 2 active rows " (str (i64-vec-ref c2 0))) (fx= (i64-vec-ref c2 0) 5)))
+         (_c2 (c1-check! (cat tag " C-1 plan run 2") sess (nth 0 hs) (nth 1 hs) w0 a0 5 10))
+         (_f (free-all! sess o2))
+         (_p (expect-ok "C-1 PLAN_FREE" (rt/rt-plan-free sess pid))))
+    (free-all! sess hs)))
+
+;; H-2 then H-1: an eagerly run TBE_BWD_ADAGRAD plan (weights are plan input p:0, so it never auto-captures)
+;; owns persistent device scratch. PLAN_FREE inside a caller's capture must be refused like every other
+;; capture refusal (ERR_CAPTURE, capture aborted cleanly) instead of cuMemFree'ing mid-capture (error 901
+;; at CGRAPH_END and a leaked buffer), and a caller graph recorded from PLAN_RUN must not embed that
+;; scratch, so it replays safely after PLAN_FREE.
+(def- plan-scratch-capture! ((tag str) (sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((live0 (live-handles sess))
+         (hs (bufs-up sess (list (make-buf 'f32 (rnd-f32 211 800 0.5)) (make-buf 'f32 (rnd-pos 212 100 0.1))
+                                 (make-buf 'f32 (rnd-f32 213 32 1.0)) (make-buf 'i64 (iv (list 0 50 100)))
+                                 (make-buf 'i64 (iv (list 0 1 2 3 4))) (make-buf 'i64 (iv (list 0 2 3 4 5))))))
+         (hw (nth 0 hs))
+         (op (cat "TBE_BWD_ADAGRAD p:0 h:" (str (nth 1 hs)) " p:1 h:" (str (nth 3 hs)) " h:" (str (nth 4 hs))
+                  " h:" (str (nth 5 hs)) " none 2 2 8 0.1 1e-5 0.0 0 1"))
+         (pid (expect-ok "H plan" (rt/rt-plan-create sess 2 (list 0) (list op))))
+         (o1 (expect-ok "H eager PLAN_RUN" (rt/rt-plan-run sess pid (list hw (nth 2 hs)) nil)))
+         (_f1 (free-all! sess o1))
+         (_b1 (ok-i! "H-2 CGRAPH_BEGIN" (raw! sess "CGRAPH_BEGIN")))
+         (hf (ok-i! "H-2 FILL in capture" (raw! sess "FILL f32 4 1.0")))
+         (r2 (raw! sess (cat "PLAN_FREE " (str pid))))
+         (_c2 (check (cat tag " H-2 PLAN_FREE mid-capture must be refused (ERR_CAPTURE, capture aborted cleanly): " r2)
+                     (and (s/contains r2 "ERR_CAPTURE") (s/contains r2 "CUDA Graph capture aborted"))))
+         (e2 (raw! sess "CGRAPH_END"))
+         (_e2 (check (cat tag " H-2 CGRAPH_END after the refusal must find the cleanly aborted capture, not error 901: " e2)
+                     (s/contains e2 "no active CUDA Graph capture")))
+         (_i2 (expect-ok "H-2 plan still alive after the refusal" (rt/rt-plan-info sess pid)))
+         (_b2 (ok-i! "H-2 CGRAPH_BEGIN again" (raw! sess "CGRAPH_BEGIN")))
+         (hf2 (ok-i! "H-2 FILL in the new capture" (raw! sess "FILL f32 4 2.0")))
+         (g2 (ok-i! (cat tag " H-2 CGRAPH_END of the next capture") (raw! sess "CGRAPH_END")))
+         (_r2 (ok-i! (cat tag " H-2 CGRAPH_RUN of the next capture") (raw! sess (cat "CGRAPH_RUN " (str g2) " 1 1"))))
+         (_g2 (ok-i! "H-2 CGRAPH_FREE" (raw! sess (cat "CGRAPH_FREE " (str g2)))))
+         (_f2 (free-all! sess (list hf hf2)))
+         (_b3 (ok-i! "H-1 CGRAPH_BEGIN" (raw! sess "CGRAPH_BEGIN")))
+         (o3 (expect-ok "H-1 PLAN_RUN in caller capture" (rt/rt-plan-run sess pid (list hw (nth 2 hs)) nil)))
+         (g3 (ok-i! (cat tag " H-1 CGRAPH_END") (raw! sess "CGRAPH_END")))
+         (_p (expect-ok "H-1 PLAN_FREE after capture" (rt/rt-plan-free sess pid)))
+         (w0 (down sess hw 'f32))
+         (_r (ok-i! (cat tag " H-1 CGRAPH_RUN after PLAN_FREE") (raw! sess (cat "CGRAPH_RUN " (str g3) " 1 1"))))
+         (w1 (down sess hw 'f32))
+         (_u (check (cat tag " H-1 replay must apply the update") (f64> (max-rel w0 w1) 0.0)))
+         (_n (check (cat tag " H-1 replay non-finite table") (all-finite w1 0 800)))
+         (_g3 (ok-i! "H-1 CGRAPH_FREE" (raw! sess (cat "CGRAPH_FREE " (str g3)))))
+         (_f3 (free-all! sess (append o3 hs)))
+         (live1 (live-handles sess)))
+    (check (cat tag " H-1/H-2 handle leak: " (str live0) " -> " (str live1)) (fx= live0 live1))))
+
+;; H-3: a KERNEL_LAUNCH reading plan input p:0 resolves to a synthetic capture slot during auto-capture;
+;; the plan must still capture once and replay. On a physical GPU the output must equal relu(x).
+(def- klaunch-capture! ((tag str) (sess rt/RtSession) (real bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 64)
+         (k (ir/gir-with-checked (cops/cuda-op-unary-kernel 'relu 'f32) nil))
+         (kid (expect-ok "H-3 load relu" (rt/rt-kernel-load sess k)))
+         (bx (ir/girkernel-bx k))
+         (gx (fx/ (fx+ n (fx- bx 1)) bx))
+         (xv (rnd-f32 221 n 1.0))
+         (hx (buf-up sess (make-buf 'f32 xv)))
+         (ops (list (cat "FILL f32 " (str n) " 0.0")
+                    (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " 1 1 " (str bx) " 1 1 0 3 r:f32:p:0 w:f32:r:0 s:i64:" (str n))))
+         (pid (expect-ok "H-3 plan" (rt/rt-plan-create sess 1 (list 0) ops)))
+         (o1 (expect-ok "H-3 PLAN_RUN 1" (rt/rt-plan-run sess pid (list hx) nil)))
+         (o2 (expect-ok "H-3 PLAN_RUN 2" (rt/rt-plan-run sess pid (list hx) o1)))
+         (info (expect-ok "H-3 PLAN_INFO" (rt/rt-plan-info sess pid)))
+         (_c (check (cat tag " H-3 KERNEL_LAUNCH on p:0 must capture once and replay: " info)
+                    (and (fx= (field info "cgraph") 1) (fx= (field info "captures") 1) (fx= (field info "replays") 1))))
+         (_v (if real
+               (let* ((y (down sess (car o2) 'f32))
+                      ((want !f32-vec) (f32-vec-make n 0.0))
+                      (want2 (relu-fill! want xv 0 n)))
+                 (check (cat tag " H-3 replay output != relu(x)") (f64< (max-rel y want2) 1.0e-7)))
+               t))
+         (_f (free-all! sess (cons hx o2))))
+    (expect-ok "H-3 PLAN_FREE" (rt/rt-plan-free sess pid))))
+
+;; Fills v with max(x, 0).
+(def- relu-fill! ((v !f32-vec) (x f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((a (f32-vec-ref x i))
+           ((v1 !f32-vec) (put v i (if (f64> a 0.0) a 0.0))))
+      (relu-fill! v1 x (fx+ i 1) n))))
+
+;; ---------------------------------------------------------------------------
+;; R16 regressions: TBE gradient window across index counts, slot-table OOM before a graph launch, a plan
+;; input aliasing the in-place table, 64-bit HSTU dense-bias index, DIST_DESTROY during capture, and the
+;; graph-failure / cuBLASLt-liveness unit fixture
+;; ---------------------------------------------------------------------------
+
+;; Rows (start + 5 i) mod 64 for i in [0, i]: 5 is coprime to 64, so a batch never repeats a row.
+(def- r16-rows ((i i64) (start i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (r16-rows (fx- i 1) start (cons (fxmod (fx+ start (fx* 5 i)) 64) acc))))
+
+;; Offsets [min(b, n) for b in 0..nb]: the first n of nb bags hold one index each, the rest are empty.
+(def- r16-offs ((b i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx< b 0) acc (r16-offs (fx- b 1) n (cons (if (fx< b n) b n) acc))))
+
+;; (lanes where a and b differ, NaN never matching . non-finite lanes of b).
+(def- r16-diffs ((a f32-vec) (b f32-vec) (i i64) (n i64) (d i64) (bad i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons d bad)
+    (let* ((x (f32-vec-ref a i))
+           (y (f32-vec-ref b i))
+           (nf (not (and (f64= y y) (f64< (fabs y) 1.0e30)))))
+      (r16-diffs a b (fx+ i 1) n (if (f64= x y) d (fx+ d 1)) (if nf (fx+ bad 1) bad)))))
+
+;; Asserts the device table and accumulators (first two handles) equal the CPU's bitwise and stay finite.
+(def- r16-same! ((label str) (cpu rt/RtSession) (dev rt/RtSession) (hc (list i64)) (hd (list i64))) -> bool
+  (!io !fs-ro !net !try)
+  (let* ((wc (down cpu (nth 0 hc) 'f32))
+         (wd (down dev (nth 0 hd) 'f32))
+         (ac (down cpu (nth 1 hc) 'f32))
+         (ad (down dev (nth 1 hd) 'f32))
+         (dw (r16-diffs wc wd 0 (f32-vec-len wc) 0 0))
+         (da (r16-diffs ac ad 0 (f32-vec-len ac) 0 0)))
+    (check (cat label ": weights differ from the CPU in " (str (car dw)) " lanes (" (str (cdr dw)) " non-finite), "
+                "accumulators in " (str (car da)) " (" (str (cdr da)) " non-finite), weight max rel err "
+                (str (max-rel wd wc)))
+           (and (fx= (f32-vec-len wc) (f32-vec-len wd)) (fx= (f32-vec-len ac) (f32-vec-len ad))
+                (fx= (car dw) 0) (fx= (car da) 0) (fx= (cdr dw) 0) (fx= (cdr da) 0)))))
+
+;; In-place TBE_BWD_ADAGRAD plan line on resident h:W h:acc h:ro, dout p:0, b one-table bags of D = 4.
+(def- r16-tbe-line ((hs (list i64)) (idx str) (offs str) (b i64)) -> str
+  (cat "TBE_BWD_ADAGRAD h:" (str (nth 0 hs)) " h:" (str (nth 1 hs)) " p:0 h:" (str (nth 2 hs)) " " idx " " offs
+       " none " (str b) " 1 4 0.1 1e-5 0.0 0 1"))
+
+;; One R16-1 step on both sessions with n indices (40 bags, dout / idx / offsets as p:0..p:2).
+(def- r16-vary-step! ((label str) (cpu rt/RtSession) (dev rt/RtSession) (pc i64) (pd i64) (hc (list i64))
+                      (hd (list i64)) (n i64) (s i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ins (list (make-buf 'f32 (rnd-f32 (fx+ 400 s) 160 1.0)) (make-buf 'i64 (iv (r16-rows (fx- n 1) (fx* 3 s) nil)))
+                    (make-buf 'i64 (iv (r16-offs 40 n nil)))))
+         (ic (bufs-up cpu ins))
+         (id (bufs-up dev ins))
+         (oc (expect-ok (cat label " cpu PLAN_RUN") (rt/rt-plan-run cpu pc ic nil)))
+         (od (expect-ok (cat label " dev PLAN_RUN") (rt/rt-plan-run dev pd id nil)))
+         (cnt (expect-ok (cat label " active rows") (rt/rt-download-i64 dev (car od))))
+         (_k (check (cat label ": active rows " (str (i64-vec-ref cnt 0)) " != " (str n)) (fx= (i64-vec-ref cnt 0) n)))
+         (_s (r16-same! label cpu dev hc hd))
+         (_f (free-all! cpu (append oc ic))))
+    (free-all! dev (append od id))))
+
+;; Runs the R16-1 index-count sequence ns from step s.
+(def- r16-vary-loop! ((tag str) (cpu rt/RtSession) (dev rt/RtSession) (pc i64) (pd i64) (hc (list i64))
+                      (hd (list i64)) (ns (list i64)) (s i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ns)
+    t
+    (let ((_r (r16-vary-step! (cat tag " R16-1 step " (str s) " (" (str (car ns)) " indices)") cpu dev pc pd hc hd
+                              (car ns) s)))
+      (r16-vary-loop! tag cpu dev pc pd hc hd (cdr ns) (fx+ s 1)))))
+
+;; CRITICAL-1: an in-place TBE_BWD_ADAGRAD plan over index counts 40-1-40-7-40-1-7-40-40 must track the CPU
+;; bitwise: a shorter index list moves the gradient window onto bytes the -1 hash keys used (NaN rows).
+(def- r16-vary! ((tag str) (cpu rt/RtSession) (dev rt/RtSession) (graphs bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((state (list (make-buf 'f32 (rnd-f32 301 256 0.5)) (make-buf 'f32 (rnd-pos 302 64 0.1))
+                      (make-buf 'i64 (iv (list 0 64)))))
+         (hc (bufs-up cpu state))
+         (hd (bufs-up dev state))
+         (pc (expect-ok "R16-1 cpu plan" (rt/rt-plan-create cpu 3 (list 0) (list (r16-tbe-line hc "p:1" "p:2" 40)))))
+         (pd (expect-ok "R16-1 dev plan" (rt/rt-plan-create dev 3 (list 0) (list (r16-tbe-line hd "p:1" "p:2" 40)))))
+         (_l (r16-vary-loop! tag cpu dev pc pd hc hd (list 40 1 40 7 40 1 7 40 40) 0))
+         (info (expect-ok "R16-1 PLAN_INFO" (rt/rt-plan-info dev pd)))
+         (_g (check (cat tag " R16-1 " (if graphs "every index count recaptures, the repeat replays: " "no capture: ") info)
+                    (if graphs
+                      (and (fx= (field info "captures") 8) (fx= (field info "replays") 1))
+                      (fx= (field info "captures") 0))))
+         (_p1 (expect-ok "R16-1 cpu PLAN_FREE" (rt/rt-plan-free cpu pc)))
+         (_p2 (expect-ok "R16-1 dev PLAN_FREE" (rt/rt-plan-free dev pd)))
+         (_f1 (free-all! cpu hc))
+         (_f2 (free-all! dev hd)))
+    (print (cat "[M12] " tag ": R16-1 TBE_BWD_ADAGRAD plan over index counts 40-1-40-7-40-1-7-40-40 == CPU bitwise, "
+                "all finite (" (if graphs "CUDA Graphs: 8 captures + 1 replay" "eager, no CUDA Graphs") ") PASS"))
+    t))
+
+;; R16-3 / R16-4 state: 16 x 4 table, accumulators, ro [0, 16], six distinct rows in six one-row bags, dout.
+(def- r16-state-bufs ((seed i64)) -> (list Buf)
+  (list (make-buf 'f32 (rnd-f32 seed 64 0.5)) (make-buf 'f32 (rnd-pos (fx+ seed 1) 16 0.1))
+        (make-buf 'i64 (iv (list 0 16))) (make-buf 'i64 (iv (list 3 7 11 2 9 14)))
+        (make-buf 'i64 (iv (list 0 1 2 3 4 5 6))) (make-buf 'f32 (rnd-f32 (fx+ seed 2) 24 1.0))))
+
+;; Decimal strings of xs (reversed).
+(def- r16-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) acc (r16-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; "0" .. "i" in order.
+(def- r16-ints ((i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (r16-ints (fx- i 1) (cons (str i) acc))))
+
+;; n copies of s.
+(def- r16-reps ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (r16-reps s (fx- n 1) (cons s acc))))
+
+;; Parses handle tokens onto acc.
+(def- r16-handles ((toks (list str)) (acc (list i64))) -> (list i64)
+  (if (null toks) acc (r16-handles (cdr toks) (cons (s/parse-int-strict (car toks)) acc))))
+
+;; (first n of xs, reversed . the rest).
+(def- r16-take ((xs (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
+  (if (or (fx<= n 0) (null xs)) (cons acc xs) (r16-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Fills the slot table with 1-element tensors (BATCH_INLINE ALLOC batches of 4096 down to 1) and returns them.
+(def- r16-fill-slots! ((sess rt/RtSession) (sizes (list i64)) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (null sizes)
+    acc
+    (let* ((n (car sizes))
+           (r (raw! sess (cat "BATCH_INLINE DONATE 0;OUTPUTS " (str n) " " (string-join (r16-ints (fx- n 1) nil) " ")
+                              ";NOPS " (str n) ";" (string-join (r16-reps "ALLOC f32 1" n nil) ";")))))
+      (if (s/starts-with r "OK")
+        (r16-fill-slots! sess sizes (r16-handles (cdr (cdr (s/split-ws r))) acc))
+        (let ((_c (check (cat "R16-3 slot fill: " r) (s/contains r "slot table full"))))
+          (r16-fill-slots! sess (cdr sizes) acc))))))
+
+;; Frees handles through BATCH_INLINE donations of up to 4096.
+(def- r16-free-many! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (let* ((sp (r16-take hs 4096 nil))
+           (r (raw! sess (cat "BATCH_INLINE DONATE " (str (len (car sp))) " " (string-join (r16-strs (car sp) nil) " ")
+                              ";OUTPUTS 0;NOPS 0")))
+           (_c (check (cat "R16-3 free fillers: " r) (s/starts-with r "OK"))))
+      (r16-free-many! sess (cdr sp)))))
+
+;; R16-3 plan: a FILL and the in-place TBE backward, both outputs returned (dout is p:0).
+(def- r16-oom-plan ((sess rt/RtSession) (hs (list i64))) -> i64 (!io !fs !net !try)
+  (expect-ok "R16-3 plan"
+             (rt/rt-plan-create sess 1 (list 0 1)
+                                (list "FILL f32 1 0.0"
+                                      (r16-tbe-line hs (cat "h:" (str (nth 3 hs))) (cat "h:" (str (nth 4 hs))) 6)))))
+
+;; One successful R16-3 run; frees its outputs.
+(def- r16-oom-step! ((sess rt/RtSession) (pid i64) (hs (list i64))) -> bool (!io !net !try)
+  (free-all! sess (expect-ok "R16-3 PLAN_RUN" (rt/rt-plan-run sess pid (list (nth 5 hs)) nil))))
+
+;; MEDIUM-3: with the slot table full, a replay of an in-place TBE plan fails with a clean ERR_OOM before the
+;; graph launches (tables untouched, graph kept); the next run replays and applies the update exactly once.
+(def- r16-slot-oom! ((tag str) (cpu rt/RtSession) (dev rt/RtSession) (graphs bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bufs (r16-state-bufs 311))
+         (hc (bufs-up cpu bufs))
+         (hd (bufs-up dev bufs))
+         (pc (r16-oom-plan cpu hc))
+         (pd (r16-oom-plan dev hd))
+         (_r1 (and (r16-oom-step! cpu pc hc) (r16-oom-step! cpu pc hc)))
+         (_r2 (and (r16-oom-step! dev pd hd) (r16-oom-step! dev pd hd)))
+         (fill (r16-fill-slots! dev (list 4096 512 64 8 1) nil))
+         (r (rt/rt-plan-run dev pd (list (nth 5 hd)) nil))
+         (msg (if (eq (car r) 'err) (cdr r) "OK"))
+         (_o (if (eq (car r) 'ok) (free-all! dev (cdr r)) t))
+         (_u (r16-free-many! dev fill))
+         (_e (check (cat tag " R16-3 PLAN_RUN with " (str (len fill)) " fillers must fail with a clean ERR_OOM, got: " msg)
+                    (and (s/contains msg "ERR_OOM") (not (s/contains msg "POISONED")))))
+         (_s1 (r16-same! (cat tag " R16-3 tables after the refused run (CPU: 2 steps)") cpu dev hc hd))
+         (_r3 (and (r16-oom-step! cpu pc hc) (r16-oom-step! dev pd hd)))
+         (_s2 (r16-same! (cat tag " R16-3 tables after step 3") cpu dev hc hd))
+         (info (expect-ok "R16-3 PLAN_INFO" (rt/rt-plan-info dev pd)))
+         (_g (check (cat tag " R16-3 the graph must survive the refusal and replay: " info)
+                    (or (not graphs) (and (fx= (field info "captures") 1) (fx= (field info "replays") 2)))))
+         (_p1 (expect-ok "R16-3 cpu PLAN_FREE" (rt/rt-plan-free cpu pc)))
+         (_p2 (expect-ok "R16-3 dev PLAN_FREE" (rt/rt-plan-free dev pd)))
+         (_f1 (free-all! cpu hc))
+         (_f2 (free-all! dev hd)))
+    (print (cat "[M12] " tag ": R16-3 full slot table (" (str (len fill)) " fillers) refuses the run cleanly before any "
+                "launch, tables untouched, the next run applies the update once (== CPU bitwise) PASS"))
+    t))
+
+;; R16-4 plan: the in-place TBE backward on h:W, then TBE_FWD pooling table input p:1 (output r:1).
+(def- r16-alias-plan ((sess rt/RtSession) (hs (list i64))) -> i64 (!io !fs !net !try)
+  (let ((idx (cat "h:" (str (nth 3 hs))))
+        (offs (cat "h:" (str (nth 4 hs)))))
+    (expect-ok "R16-4 plan"
+               (rt/rt-plan-create sess 2 (list 1)
+                                  (list (r16-tbe-line hs idx offs 6)
+                                        (cat "TBE_FWD p:1 h:" (str (nth 2 hs)) " " idx " " offs " none 6 1 4 0"))))))
+
+;; Runs the R16-4 plan on both sessions with p:1 = xc / xd; asserts bitwise parity and returns the max rel error.
+(def- r16-alias-run! ((label str) (cpu rt/RtSession) (dev rt/RtSession) (pc i64) (pd i64) (hc (list i64))
+                      (hd (list i64)) (xc i64) (xd i64)) -> f64 (!io !fs-ro !net !try)
+  (let* ((oc (expect-ok (cat label " cpu PLAN_RUN") (rt/rt-plan-run cpu pc (list (nth 5 hc) xc) nil)))
+         (od (expect-ok (cat label " dev PLAN_RUN") (rt/rt-plan-run dev pd (list (nth 5 hd) xd) nil)))
+         (yc (down cpu (car oc) 'f32))
+         (yd (down dev (car od) 'f32))
+         (e (max-rel yd yc))
+         (d (r16-diffs yc yd 0 (f32-vec-len yc) 0 0))
+         (_c (check (cat label ": TBE_FWD output differs from the CPU in " (str (car d)) " lanes, max rel err " (str e))
+                    (and (fx= (f32-vec-len yc) (f32-vec-len yd)) (fx= (car d) 0) (fx= (cdr d) 0))))
+         (_s (r16-same! (cat label " tables") cpu dev hc hd))
+         (_f (free-all! cpu oc))
+         (_g (free-all! dev od)))
+    e))
+
+;; Runs the aliased R16-4 plan for runs i..n (p:1 = the updated table itself); returns the worst max rel error.
+(def- r16-alias-loop! ((tag str) (cpu rt/RtSession) (dev rt/RtSession) (pc i64) (pd i64) (hc (list i64))
+                       (hd (list i64)) (i i64) (n i64) (worst f64)) -> f64 (!io !fs-ro !net !try)
+  (if (fx> i n)
+    worst
+    (let ((e (r16-alias-run! (cat tag " R16-4 aliased run " (str i)) cpu dev pc pd hc hd (nth 0 hc) (nth 0 hd))))
+      (r16-alias-loop! tag cpu dev pc pd hc hd (fx+ i 1) n (if (f64> e worst) e worst)))))
+
+;; MEDIUM-4: plan input p:1 is the resident table h:W the plan's TBE backward updates in place, so the TBE_FWD
+;; after it must pool the updated rows as on the CPU (a graph replay reads p:1's pre-update snapshot). A run
+;; with a distinct p:1 still captures.
+(def- r16-alias! ((tag str) (cpu rt/RtSession) (dev rt/RtSession) (graphs bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bufs (r16-state-bufs 321))
+         (hc (bufs-up cpu bufs))
+         (hd (bufs-up dev bufs))
+         (pc (r16-alias-plan cpu hc))
+         (pd (r16-alias-plan dev hd))
+         (e (r16-alias-loop! tag cpu dev pc pd hc hd 1 3 0.0))
+         (i1 (expect-ok "R16-4 PLAN_INFO" (rt/rt-plan-info dev pd)))
+         (_g1 (check (cat tag " R16-4 aliased runs must stay eager: " i1) (fx= (field i1 "captures") 0)))
+         (x (make-buf 'f32 (rnd-f32 325 64 0.5)))
+         (xc (buf-up cpu x))
+         (xd (buf-up dev x))
+         (e2 (r16-alias-run! (cat tag " R16-4 distinct p:1") cpu dev pc pd hc hd xc xd))
+         (i2 (expect-ok "R16-4 PLAN_INFO 2" (rt/rt-plan-info dev pd)))
+         (_g2 (check (cat tag " R16-4 a run with a distinct p:1 must capture: " i2)
+                     (or (not graphs) (fx= (field i2 "captures") 1))))
+         (_p1 (expect-ok "R16-4 cpu PLAN_FREE" (rt/rt-plan-free cpu pc)))
+         (_p2 (expect-ok "R16-4 dev PLAN_FREE" (rt/rt-plan-free dev pd)))
+         (_f1 (free-all! cpu (cons xc hc)))
+         (_f2 (free-all! dev (cons xd hd))))
+    (print (cat "[M12] " tag ": R16-4 p:1 aliasing the in-place h:W pools the updated table (max rel err " (str e)
+                " over 3 eager runs, " (str e2) " on a captured distinct-input run) PASS"))
+    t))
+
+;; MEDIUM-6: DIST_DESTROY inside a caller's CUDA Graph capture is refused like every dist op (the capture is
+;; aborted cleanly) and the process group survives until a DIST_DESTROY outside the capture.
+(def- r16-dist-capture! ((tag str) (dev rt/RtSession)) -> bool (!io !net !try)
+  (let* ((_i (ok-i! "R16-6 DIST_INIT" (raw! dev "DIST_INIT 9 0 1 tcp 127.0.0.1 0 r16tok 5000")))
+         (_b (ok-i! "R16-6 CGRAPH_BEGIN" (raw! dev "CGRAPH_BEGIN")))
+         (hf (ok-i! "R16-6 FILL in capture" (raw! dev "FILL f32 4 1.0")))
+         (r (raw! dev "DIST_DESTROY 9"))
+         (_c (check (cat tag " R16-6 DIST_DESTROY mid-capture must be refused with the capture aborted: " r)
+                    (and (s/starts-with r "ERR") (s/contains r "cannot run during CUDA Graph capture")
+                         (s/contains r "CUDA Graph capture aborted"))))
+         (e (raw! dev "CGRAPH_END"))
+         (_e (check (cat tag " R16-6 CGRAPH_END after the refusal: " e) (s/contains e "no active CUDA Graph capture")))
+         (d (raw! dev "DIST_DESTROY 9"))
+         (_d (check (cat tag " R16-6 the group must survive the refused destroy: " d) (s/starts-with d "OK")))
+         (_f (free-all! dev (list hf))))
+    (print (cat "[M12] " tag ": R16-6 DIST_DESTROY refused during CUDA Graph capture, group intact until destroyed PASS"))
+    t))
+
+;; The PTX of each named entry, from its name to the next .visible .entry ("" when absent).
+(def- r16-entry-segs ((txt str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    acc
+    (let* ((i (string-find txt (car names) 0))
+           (j (if (fx< i 0) -1 (string-find txt ".visible .entry" i)))
+           (seg (cond ((fx< i 0) "") ((fx< j 0) (sub txt i (len txt))) (t (sub txt i j)))))
+      (r16-entry-segs txt (cdr names) (cons seg acc)))))
+
+;; True when every segment contains needle.
+(def- r16-all-have ((segs (list str)) (needle str)) -> bool
+  (cond ((null segs) t) ((fx< (string-find (car segs) needle 0) 0) nil) (t (r16-all-have (cdr segs) needle))))
+
+;; MEDIUM-5: the HSTU forward, dQ and dK / dV kernels index the dense bias block b * H + h in 64 bits.
+(def- r16-ptx-audit! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (let ((_m (print "[SKIP] R16-5 HSTU dense-bias PTX audit: cc not found"))) t)
+      (let* ((txt (extract-ptx! cc dir (sh/path-join dir "r16_recsys.ptx")))
+             (narrow (count-sub txt "mad.lo.s32 %r24, %r24, %r21, %r23" 0 0))
+             (wide "mul.wide.u32 %rd15, %r24, %r21; cvt.u64.u32 %rd16, %r23; add.u64 %rd15, %rd15, %rd16;")
+             (segs (r16-entry-segs txt (list "alien_pr_hstu_fwd(" "alien_pr_hstu_dq(" "alien_pr_hstu_dkv(") nil)))
+        (check (cat "R16-5: " (str narrow) " HSTU kernels still compute b * H + h with 32-bit mad.lo.s32") (fx= narrow 0))
+        (check "R16-5: every HSTU kernel computes b * H + h with mul.wide.u32 + add.u64" (r16-all-have segs wide))
+        (print "[M12] R16-5 HSTU fwd / dQ / dK-dV dense-bias index b * H + h is 64-bit (mul.wide.u32 + add.u64) PASS")
+        t))))
+
+;; Runs each R16 unit scenario and requires its pass marker.
+(def- r16-unit-run! ((bin str) (mc str) (mb str) (names (list str))) -> bool (!io !exec)
+  (if (null names)
+    t
+    (let* ((r (sh/exec-cmd (list bin (car names) mc mb) ""))
+           (_c (check (cat "R16 unit " (car names) ": " (at r 1) (at r 2))
+                      (and (fx= 0 (at r 0)) (s/contains (at r 1) (cat "R16_UNIT_PASSED " (car names)))))))
+      (r16-unit-run! bin mc mb (cdr names)))))
+
+;; R16-2 / R16-3: builds tests/ml/fixtures/m12_planrun_r16_unit.c with cc-argv and runs every scenario on mock CUDA.
+(def- r16-unit! ((dir str) (cc-argv (list str)) (mc str) (mb str) (tag str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bin (sh/path-join dir (cat "m12_planrun_r16_unit_" tag)))
+         (b (sh/exec-cmd (append cc-argv (list "-Wall" "-Wextra" "-Werror" "-Iext/ml" "tests/ml/fixtures/m12_planrun_r16_unit.c"
+                                               "-o" bin "-pthread" "-ldl" "-lm"))
+                         ""))
+         (_b (check (cat "build R16 unit (" tag "): " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0))))
+         (_r (r16-unit-run! bin mc mb (list "lt" "replay" "first" "copy" "slots" "pure"))))
+    (print (cat "[M12] R16 PLAN_RUN graph unit (" tag "): live plan graphs keep cuBLASLt buffers; failed replay / first "
+                "launch / post-launch copy poison with 0 eager reruns; full slot table refused before launch PASS"))
+    t))
+
+;; Every R16 session regression: dev auto-captures plans (ALIEN_ML_PLAN_CGRAPH=1), dev0 runs them eagerly.
+(def- r16-suite! ((tag str) (cpu rt/RtSession) (dev rt/RtSession) (dev0 rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (r16-vary! tag cpu dev t)
+  (r16-vary! (cat tag " (eager)") cpu dev0 nil)
+  (r16-slot-oom! tag cpu dev t)
+  (r16-alias! tag cpu dev t)
+  (r16-dist-capture! tag dev)
+  t)
+
+;; Runs every fix-round regression on one CUDA session (mock or physical).
+(def- regress-suite! ((tag str) (dev rt/RtSession) (real bool)) -> bool (!io !fs !fs-ro !net !try)
+  (c1-direct! tag dev)
+  (c1-plan! tag dev)
+  (plan-scratch-capture! tag dev)
+  (klaunch-capture! tag dev real)
+  (print (cat "[M12] " tag ": C-1 bounded TBE scratch (direct + plan), H-1 caller-capture scratch, "
+              "H-2 PLAN_FREE mid-capture, H-3 KERNEL_LAUNCH p:0 capture PASS"))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Sessions
+;; ---------------------------------------------------------------------------
+
+;; Builds a mock shared object from ext/ml.
+(def- build-mock! ((dir str) (src str) (name str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((cc (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
+         (so (sh/path-join dir name))
+         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml" "-o" so src "-lm") "")))
+    (check (cat "build " name ": " (at r 2)) (fx= 0 (at r 0)))
+    so))
+
+;; Writes a launcher script that exports env-prefix before exec'ing rt-bin.
+(def- launcher! ((dir str) (name str) (rt-bin str) (env-prefix str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((p (sh/path-join dir name))
+         (_w (write-file p (cat "#!/bin/sh\n" env-prefix " exec " rt-bin " \"$@\"\n")))
+         (_c (sh/exec-cmd (list "chmod" "+x" p) "")))
+    p))
+
+;; Gate 2 on mock CUDA (and gate 5 when asan-bin is given); unit-cc is the R16 unit fixture's compiler argv.
+(def- mock-gate! ((rt-bin str) (dir str) (tag str) (unit-cc (list str))) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((mc (build-mock! dir "ext/ml/mock_libcuda.c" "mock_libcuda.so"))
+         (mb (build-mock! dir "ext/ml/mock_libcublas.c" "mock_libcublas.so"))
+         (env (cat "ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" mc " ALIEN_ML_CUBLAS_LIB=" mb))
+         (ln (launcher! dir (cat "mock_" tag ".sh") rt-bin (cat env " ALIEN_ML_PLAN_CGRAPH=1")))
+         (ln0 (launcher! dir (cat "mock0_" tag ".sh") rt-bin (cat env " ALIEN_ML_PLAN_CGRAPH=0")))
+         (cpu (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu")))
+         (dev (expect-ok "mock cuda daemon" (rt/rt-start ln "cuda")))
+         (dev0 (expect-ok "eager mock cuda daemon" (rt/rt-start ln0 "cuda")))
+         (_b (check (cat "mock daemon backend: " (rt/rtsession-backend dev)) (equal (rt/rtsession-backend dev) "cuda")))
+         (_r (regress-suite! tag dev nil))
+         (_r16 (r16-suite! tag cpu dev dev0))
+         (_u (r16-unit! dir unit-cc mc mb (if (equal tag "asan") "asan" "cc")))
+         (_o (op-suite! tag cpu dev))
+         (_p (plan-suite! tag cpu dev))
+         (_s1 (expect-ok "stop cpu" (rt/rt-stop cpu)))
+         (_s2 (expect-ok "stop mock" (rt/rt-stop dev)))
+         (_s3 (expect-ok "stop eager mock" (rt/rt-stop dev0))))
+    t))
+
+;; Gate 3 on a physical GPU (CUDA_VISIBLE_DEVICES picks the device).
+(def- gpu-gate! ((rt-bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((ln (launcher! dir "gpu.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=1"))
+         (ln0 (launcher! dir "gpu0.sh" rt-bin "ALIEN_ML_PLAN_CGRAPH=0"))
+         (r (xa-try (lambda () (rt/rt-start ln "cuda")))))
+    (if (or (not (eq (at r 0) 'ok)) (not (eq (car (at r 1)) 'ok)) (not (equal (rt/rtsession-backend (cdr (at r 1))) "cuda")))
+      (let* ((_x (if (and (eq (at r 0) 'ok) (eq (car (at r 1)) 'ok)) (rt/rt-stop (cdr (at r 1))) nil))
+             (_m (print "[SKIP] physical GPU gate: no CUDA device / driver"))) nil)
+      (let* ((dev (cdr (at r 1)))
+             (dev0 (expect-ok "eager gpu daemon" (rt/rt-start ln0 "cuda")))
+             (cpu (expect-ok "cpu daemon" (rt/rt-start rt-bin "cpu")))
+             (_r (regress-suite! "physical GPU" dev t))
+             (_r16 (r16-suite! "physical GPU" cpu dev dev0))
+             (_o (op-suite! "physical GPU" cpu dev))
+             (_p (plan-suite! "physical GPU" cpu dev))
+             (_s1 (expect-ok "stop cpu" (rt/rt-stop cpu)))
+             (_s2 (expect-ok "stop gpu" (rt/rt-stop dev)))
+             (_s3 (expect-ok "stop eager gpu" (rt/rt-stop dev0))))
+        t))))
+
+;; Gate 4: PyTorch CUDA parity via the bench driver.
+(def- torch-gate! ((have-gpu bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((e1 (sh/getenv "ALIEN_ML_TORCH_PY"))
+         (e2 (sh/getenv "ALIEN_BENCH_PY"))
+         (py
+           (cond
+             ((stringp e1) e1)
+             ((stringp e2) e2)
+             (t ""))))
+    (cond
+      ((not have-gpu) (let ((_m (print "[SKIP] PyTorch parity: no physical GPU"))) t))
+      ((fx= (len py) 0) (let ((_m (print "[SKIP] PyTorch parity: set ALIEN_ML_TORCH_PY to a python with torch+CUDA"))) t))
+      (t
+       (let* ((runner
+                (let ((r (sh/which "alien-run")))
+                  (cond
+                    ((sh/exec-p "build/alien-run") "build/alien-run")
+                    ((stringp r) r)
+                    (t "alien-run"))))
+              (r (sh/exec-cmd (list runner "bench/ml/bench_gpu_recsys_plan.aln" "--py" py "--parity-only" "1" "--rows" "1000") ""))
+              (out (cat (at r 1) (at r 2))))
+         (check (cat "PyTorch parity run failed: " (s/trunc out 4000 "...")) (s/contains out "BENCH_GPU_RECSYS_PLAN_PARITY_PASSED"))
+         (print "[M12] PyTorch CUDA parity PASS (DLRM f32 / INT8 fwd + train step, HSTU fwd + train step at bench shapes)")
+         t)))))
+
+;; Gate 5: ASan + UBSan daemon on mock CUDA (direct verbs, plans, PLAN_FREE, handle release), built with the compiler
+;; san_probe proves can build and run sanitized programs ([SKIP] when none can); a build error fails.
+(def- asan-gate! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((clang (sp/san-cc-or-skip! 'asan-ubsan nil "ASan gate")))
+    (if (null clang)
+      t
+      (let* ((bin (sh/path-join dir "alien_ml_rt_asan"))
+             (b (sh/exec-cmd (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                   "-fno-omit-frame-pointer" "-ffp-contract=off" "ext/ml/alien_ml_rt.c" "-o" bin
+                                   "-pthread" "-ldl" "-lm") "")))
+        (check (cat "ASan build: " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0)))
+        (mock-gate! bin dir "asan" (list clang "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
+                                         "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+        (print (cat "[M12] ASan + UBSan (" clang ") mock-CUDA plans + PLAN_FREE PASS"))
+        t))))
+
+;; Drives the gates.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (dir (sh/mktemp-dir "m12-gpu-plan-recsys"))
+         (r (xa-try
+              (lambda ()
+                (ptxas-gate! dir)
+                (r16-ptx-audit! dir)
+                (let* ((ov (arg-after argv "--rt"))
+                       (rt-bin (if (fx> (len ov) 0) ov (expect-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))
+                       (cc (let ((c (sh/which "cc"))) (if (stringp c) c "cc"))))
+                  (mock-gate! rt-bin dir "mock CUDA" (list cc "-std=c11" "-O1"))
+                  (let ((g (gpu-gate! rt-bin dir)))
+                    (torch-gate! g))
+                  (if (has-flag argv "--asan") (asan-gate! dir) (print "[SKIP] ASan gate: pass --asan"))
+                  t)))))
+    (sh/rm-rf dir)
+    (check (cat "all gates: " (format-sexp r)) (eq 'ok (at r 0))))
+  (print "M12_GPU_PLAN_RECSYS_PASSED")
+  0)
+
+;; Standalone runner entry.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

@@ -1,0 +1,318 @@
+;;; tests/jpeg_test.aln -- Strict pure (--caps none --strict-types) conformance suite for jpeg
+;;; Covers baseline and progressive DCT decoding, 4:2:0/4:2:2/4:4:4 subsampling, grayscale with restart
+;;; markers, progressive with restart markers, CMYK and Adobe YCCK, EXIF orientation (LE and BE, reported
+;;; vs applied), odd dimensions (1x1 and 3x19), and security rejections (arithmetic, lossless, hierarchical,
+;;; giant dimensions, bad DHT/DQT, invalid sampling factors, >10 blocks/MCU, truncation).
+
+(import result :as res)
+(import png_zlib :as pz)
+(import image :as img)
+(import jpeg :as jpeg)
+
+;; Value of one lowercase hex digit.
+(def- hex-val ((b i64)) -> i64
+  (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Decodes a lowercase hex string into raw bytes via affine strbuf.
+(def- unhex-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= (fx+ i 1) n)
+    (strbuf-to-str sb)
+    (let ((b (fx+ (fx* 16 (hex-val (byte h i))) (hex-val (byte h (fx+ i 1))))))
+      (unhex-loop h (fx+ i 2) n (strbuf-push-byte! sb b)))))
+
+;; Converts a lowercase hex string into a binary str.
+(def- unhex ((h str)) -> str
+  (unhex-loop h 0 (len h) (strbuf-new (fxshr (len h) 1))))
+
+;; Computes Adler-32 of an Image's contiguous pixel bytes.
+(def- img-adler ((im img/Image)) -> i64
+  (let ((bv (img/image-bytes im)))
+    (pz/adler32-update-u8 1 bv (u8-vec-len bv))))
+
+;; Unwraps Ok JpegDecoded or raises.
+(def- ok-jdec ((r (res/Result jpeg/JpegDecoded str)) (tag str)) -> jpeg/JpegDecoded
+  (match r ((res/Ok d) d) ((res/Err e) (error (cat tag ": " e)))))
+
+;; True iff JPEG decode returns Err.
+(def- jerr? ((r (res/Result jpeg/JpegDecoded str))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Verifies one JPEG bitstream matches expected (w, h, ch, adler, ori, prog, sub).
+(def- check-jpeg ((raw str) (w i64) (h i64) (ch i64) (adler i64) (ori i64) (prog bool) (sub sym)) -> bool
+  (match (jpeg/jpeg-decode raw)
+    ((res/Err _) nil)
+    ((res/Ok d)
+     (let ((im (jpeg/jpegdecoded-image d)))
+       (and (fx= (img/image-width im) w)
+            (fx= (img/image-height im) h)
+            (fx= (img/image-channels im) ch)
+            (fx= (img/image-depth im) 8)
+            (fx= (img-adler im) adler)
+            (fx= (jpeg/jpegdecoded-orientation d) ori)
+            (eq (jpeg/jpegdecoded-progressive d) prog)
+            (eq (jpeg/jpegdecoded-subsampling d) sub))))))
+
+;; Embedded 1x1 baseline 4:2:0 JPEG fixture (Pillow-verified Adler-32 = 41943424).
+(def- fx-odd-1x1 () -> str
+  (unhex
+    (cat "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514"
+         "ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+         "ffc00011080001000103012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0b"
+         "ffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+         "ffc4001f0100030101010101010101010000000000000102030405060708090a0b"
+         "ffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+         "ffda000c03010002110311003f00f60a28a2be28ff0031cfffd9")))
+
+;; Embedded 3x19 progressive 4:2:0 JPEG fixture (tests cw<=2 box fallback; Pillow-verified Adler-32 = 2913888529).
+(def- fx-odd-3x19 () -> str
+  (unhex
+    (cat "ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1e"
+         "ffdb0043010505050706070e08080e1e1411141e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e"
+         "ffc20011080013000303012200021101031101ffc4001500010100000000000000000000000000000005ffc4001501010100000000000000000000000000000405ffda000c03010002100310000001b0a49c8a812a"
+         "ffc400191001000203000000000000000000000000020103001221ffda0008010100010502b04ecabec839ffc4001c11000104030100000000000000000000000100030471021433b1ffda0008010301013f0184d0d76e878a270c282f"
+         "ffc4001b11000104030000000000000000000000000100020311324191ffda0008010201013f0113bab7d09b0455885fffc40018100100030100000000000000000000000000314181a2ffda0008010100063f02b472c7"
+         "ffc4001a100002030101000000000000000000000000011121314151ffda0008010100013f21972b738621429e3afc3fffda000c030100020003000000103bef"
+         "ffc4001a1101000105000000000000000000000000010011316181f0ffda0008010301013f1011535611bdd627ffc40018110002030000000000000000000000000000011121b1ffda0008010201013f1088b134b823"
+         "ffc4001b10010001050100000000000000000000000100112141619151ffda0008010100013f104385f4f0c1b99024e4d4456a2f19b9ffd9")))
+
+;; Embedded 17x19 CMYK Adobe transform=0 JPEG fixture (Pillow-verified Adler-32 = 4146498909).
+(def- fx-cmyk () -> str
+  (unhex
+    (cat "ffd8ffee000e41646f626500640000000000ffdb0043000403030303020403030304040405060a06060505060c0809070a0e0c0f0e0e0c0d0d0f1116130f1015110d0d131a131517181919190f121b1d1b181d16181918"
+         "ffc000140800130011044322004d11005911004b1100ffc4001f0000010501010101010100000000000000000102030405060708090a0b"
+         "ffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+         "ffda000e0443004d0059004b00003f00fa57c75e23e64fde7ebfe7fce3db1f32f8e7c45feb3127d307e98e9ff01e9fece31f2edeff00c75e22ff005bf3faff009ff3ff00d63f3378efc45feb7e7f5ff3dfd4faf53d72449f2b7c27d70dbea70445c8c48a3f26847f4a41d576e72065768db81fec83f757d5cf26be9ff13eaff7fe7a4ff8482d7d6d7f283ff8dd15e57ff0934bff003f127fdfc7ff00e48a2bdb3fe122ff00a69fad56f2b4cff9e1a17fe086e7fc6b88fed66fefd7d53e389e62ce0c8dd71fa8ff00135f3378da7999c8691be62a0fe263cffe86dfa7a0c1457cd5e0124788a1c123e75ffd191d5ad3bf7d268025fde0b8b699e6ddcf9ac3a16f523b135a1e26272fc9af29fb54dea9ff007c2ff8514515eb7b9bfbc7f3af9eff00e137f1a7fd0ddaf7fe0c25ff00e2ab88dcdfde3f9d7fffd9")))
+
+;; Embedded 33x29 grayscale JPEG with DRI=3 restart markers (Pillow-verified Adler-32 = 4179483322).
+(def- fx-gray-dri () -> str
+  (unhex
+    (cat "ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1e"
+         "ffc0000b08001d002101011100ffc4001f0000010501010101010100000000000000000102030405060708090a0b"
+         "ffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+         "ffdd00040003ffda0008010100003f00f98b46b0e30e060202e25ce36f18f33fe99fa639aef345d3baf98bfc23ccf3bfbbdbcdc7f07f771cfad77ba2e9ff007bcc5ec3ccf3fd3b79b8fe1feee3f1afffd0d9d174efbde62f61e6f9fe9dbcec76feee3f1ae9ff00b3aeff00bbacfe6b5f27e83a76dd9b576ed3b9767cfb49ea57fbec7ba76affd1e3341d3b6ecdabb769caec1bf693d4affcf463dd7f86bbed034edbe5ed5dbb0e5767cfb09ea53fe7a13dc1fbb5dee81a76df2f6aedd9f7767cfb33d767fcf427b83f76bfffd2f68fec98bfe7d6cbff00038d7cada069d9d9b5776e3b5767c9b88ea13fb8feafdebbdd034edde5ed5ddb8e1767c9b88ea13fb8c3bb1fbd5fffd3ee740d3b7797b5776e384f2fe4dc47509ff3cc8ee4fdeaef740d3b7797b1776ffb9e5fc9bf1d767fcf323b93f7aba0fb1c3ff3dac3ff00004d7fffd4c8d2ad634171b8799e55ba48dbbfe5aa9e88dfec8ed8e6bbdd2ed638c5cee1e6f950c6efbffe5a83d11bd876c62bbdd32d638c5d6ffdef931c6cfbff00e5b06e8adecbdb18afffd5fa834eb58e3fb506fdef94b1972fff002db7740dfeef6c62ba3fb33ffcfe5c7e6bfe15ffd9")))
+
+;; Embedded 23x17 JPEG with little-endian EXIF orientation=6 (report-only Adler-32 = 2954348454, applied = 1216858022).
+(def- fx-exif6-le () -> str
+  (unhex
+    (cat "ffd8ffe000104a46494600010100000100010000ffe1002245786966000049492a0008000000010012010300010000000600000000000000"
+         "ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514"
+         "ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+         "ffc00011080011001703012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0b"
+         "ffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+         "ffc4001f0100030101010101010101010000000000000102030405060708090a0b"
+         "ffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+         "ffda000c03010002110311003f00f725d0bcf0a4aeecb2fa1cfce79f43d719fba3a73f76b16efc3dfb9cedfe00d9cffb118ce4fe5b8fd00fe1af54d3f4cf302f19c90d9e0e707afa1f4c9f947419fbb515cf87f30676e309bb39ff0062319c9fcb71e7b01fc35f994331709eaffadeff00afab8a3f9a783b2b70a914d1e3573e1ed9700e366d7ce73b76fcd30ce4fddf4c9e4f4f947cb457a85cf87fcab8048d9b5fae766df9a6ee7eeffe847fd91f2d15e87f6c7b3d3db38792575dbf0dbe57ea7f6165f975f0f1d0ed6d7efdc7fd758fff00450abafd7fedecff00e884a28af919ff00bd3ff17fee5aa7f3970b7c71f55f9232d3fe3f6c7febbbff0029a8a28afb9e18ff007497ac3ff4d533fab30bfc18fcff00367fffd9")))
+
+;; Embedded 17x19 progressive YCCK Adobe transform=2 JPEG fixture (Pillow-verified Adler-32 = 2275457605).
+(def- fx-ycck-prog () -> str
+  (unhex
+    (cat "ffd8ffee000e41646f626500640000000002ffdb0043000403030303020403030304040405060a06060505060c0809070a0e0c0f0e0e0c0d0d0f1116130f1015110d0d131a131517181919190f121b1d1b181d16181918"
+         "ffc200140800130011044322004d11005911004b1100ffc4001a000003000301000000000000000000000000060701030504ffda000e0443004d0059004b00000001a54c982652ac53c15476d7c4aa4cc26bb7d0a8036cf787"
+         "ffc400191000030101010000000000000000000000000104140212ffda0008014300010502ba82ea0d1c97505d41a597365ad9e99fffc4001a100002020300000000000000000000000000030405121434ffda0008014d00010502a97e2cd820741f"
+         "ffc4001a100002020300000000000000000000000000030104111421ffda000801590001050230b17d9ddba7ffc4001810000203000000000000000000000000000004031013ffda0008014b000105026653519a"
+         "ffc400201000010302070000000000000000000000000121f0103132428191a1d1e2ffda0008014300063f025715ccbc7428b24d712efe8b978d4fffc4001b1000020105000000000000000000000000000110314161d1f0ffda0008014d00063f024b3a2a2eba8f"
+         "ffc4001e10000104010500000000000000000000000001020311931221313461ffda0008015900063f02388303882f7d4d5bf4edcf914fffc40014100100000000000000000000000000000020ffda0008014b00063f021f"
+         "ffc4001e100002000603000000000000000000000000011121516191f071a1f1ffda0008014300013f2133536dd5a03ab8ae1ec045b987dcda70d659c7847fffc4001c100002000700000000000000000000000000011011214151a1b1ffda0008014d00013f21a8d6761b7d04de4f"
+         "ffc4001f100000040701000000000000000000000000115161011021418191c1f0ffda0008015900013f2142c1534907934ea13dce3d6747ffc4001a100002020300000000000000000000000000110151213141ffda0008014b00013f21df91ecec7367"
+         "ffda000e0443004d0059004b00000010de12005fffc4002510000102040407000000000000000000000111f000315161214171a1108191b1c1d1e1ffda0008014300013f10c5f236964ca6843a24bb3424173a22dcdbf877b79d4d6666a470222826626e3d982918801e654ea5025c7ad1"
+         "ffc4001a10010003000300000000000000000000000100119161c1f0ffda0008014d00013f1045d94181d4f171250a48e46cffc4001f100001040007000000000000000000000001001121311041516181c1f0ffda0008015900013f10172380ec406c3c87257bded44c56a3547511913842"
+         "ffc4001a100002020300000000000000000000000000011011216191ffda0008014b00013f108f2cef366c74ffd9")))
+
+;; Embedded 33x29 progressive 4:2:0 JPEG with DRI=2 restart markers (Pillow-verified Adler-32 = 3780693740).
+(def- fx-prog-dri () -> str
+  (unhex
+    (cat "ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1effdb004301050505070607"
+         "0e08080e1e1411141e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1effc2001108001d002103012200021101031101ffc4001900000301010100000000000000000000000003"
+         "05040206ffc4001801000301010000000000000000000000000305060402ffdd00040002ffda000c03010002100310000001bcbdfcab8198aa69359fffd0a26c32eda9db58a61bffd1f609a6843d6328866fffc4001a1000030101010100000000000000"
+         "00000000010212211142ffda000801010001050268a93fffd0a92a4fffd1cd1e1fffd272549fffd37260ffd494787fffd5a91c9fffd6ca12efffd7f9a9efffd0a5cc33ffc4001b11000202030100000000000000000000000004033102111221ffda0008"
+         "010301013f014a3a108e8fffd0e0562f4fffd1430347ffc400231100010303020700000000000000000000f000025101031311d11221415261a1a2ffda0008010201013f01c804f46aa5c0275af25fffd0c973cfda73b8483695ffd1a5cd08369581fd9e"
+         "9abfffc4002110000103030403000000000000000000000001218131c1f0113261910241a1ffda0008010100063f02b9483fffd05fab25227d9fffd1a98c7fffd2c7319cffd3c773678f67ffd4b173ffd5a449793fffd6a29a70e7ffd7d454ef973fffd0"
+         "d72a6f53ffc400231000010305000007000000000000000000010011213141516171108191a1b1c1f1ffda0008010100013f2184cd8be0ab8da5dbafffd0a87cb8967d447fffd1446a1c08164fffd2889962f379294c070fcfb17fffd3eedee87abfffd4"
+         "8406ad324624be5fcd40bfffd5b3b364958bf7e00bffd6fcc535f91674bfffd7203994a042be87247fffd013b7603c03ffda000c03010002000300000010decfffd0fb2fffd1783fffc40021110002000601050000000000000000000001f00011215161"
+         "d1314171b1e1f1ffda0008010301013f109652e4842e2a47ffd095f90200df4f07ffd10d3bef47df596fe771ffc40020110002020202020300000000000000000001112131005181f041e161a1d1ffda0008010201013f100867e7ddfdb72a470dfdddbf"
+         "36dcaa03ffd0ecf4c291709f1075a6046d24e7ffd125e13e200d2a6042b481e7bbf5cfffc4002210010002020202020301000000000000000111210051316171c141b110a1f0f1ffda0008010100013f109dd124d7024af187728667235bebacffd0bdad"
+         "407042bc6b2d56c9fb1e99ffd1fe218ac00210be1bedeb3fffd23f9c2ab48f1bf188101280b185f6ebe33fffd3086a55b2d34d9f5f8a7fffd416453854bdbaf393c42c00a0a785ef3fffd516891615345baf793a12b4023d1f79ffd6ff007b82292c19c9"
+         "fa19ffd70242084e2d39de116b06ce6429d19fffd0038149028efbcfee33ffd9")))
+
+;; Tests real baseline, progressive, restart-marker, grayscale, CMYK, YCCK, odd-size, and EXIF orientation fixtures.
+(def- test-valid-jpegs () -> bool
+  (let* ((e6 (fx-exif6-le))
+         (d6-rot (ok-jdec (jpeg/jpeg-decode-opts e6 (jpeg/jpeg-opts (img/image-default-limits) t)) "e6-rot"))
+         (im6-rot (jpeg/jpegdecoded-image d6-rot))
+         (cmyk-d (ok-jdec (jpeg/jpeg-decode (fx-cmyk)) "cmyk"))
+         (ycck-d (ok-jdec (jpeg/jpeg-decode (fx-ycck-prog)) "ycck")))
+    (and (check-jpeg (fx-odd-1x1) 1 1 3 41943424 0 nil 's420)
+         (check-jpeg (fx-odd-3x19) 3 19 3 2913888529 0 t 's420)
+         (check-jpeg (fx-cmyk) 17 19 4 4146498909 0 nil 's420)
+         (fx= (jpeg/jpegdecoded-adobe-transform cmyk-d) 0)
+         (eq (img/image-colorspace (jpeg/jpegdecoded-image cmyk-d)) 'cmyk)
+         (check-jpeg (fx-ycck-prog) 17 19 4 2275457605 0 t 's420)
+         (fx= (jpeg/jpegdecoded-adobe-transform ycck-d) 2)
+         (check-jpeg (fx-gray-dri) 33 29 1 4179483322 0 nil 'gray)
+         (check-jpeg (fx-prog-dri) 33 29 3 3780693740 0 t 's420)
+         (check-jpeg e6 23 17 3 2954348454 6 nil 's420)
+         (fx= (img/image-width im6-rot) 17)
+         (fx= (img/image-height im6-rot) 23)
+         (fx= (img-adler im6-rot) 1216858022))))
+
+;; Tests security rejections: arithmetic/lossless/hierarchical markers, oversized SOF, zero DQT, oversubscribed DHT,
+;; invalid sampling factors, >10 blocks/MCU, truncated stream, and limit caps.
+(def- test-security-rejections () -> bool
+  (let* ((arith-sof9 (unhex "ffd8ffc9000b080008000801011100ffd9"))
+         (arith-dac (unhex "ffd8ffcc00040000ffd9"))
+         (lossless (unhex "ffd8ffc3000b080008000801011100ffd9"))
+         (hier (unhex "ffd8ffde000b080008000801011100ffd9"))
+         (giant (unhex "ffd8ffc0001108ffffffff03011100021100031100ffd9"))
+         (bad-samp (unhex "ffd8ffc0000b080008000801010000ffd9"))
+         (oversub-dht (unhex "ffd8ffc400160003000000000000000000000000000000000102ffd9"))
+         (trunc (sub (fx-odd-1x1) 0 (fx- (len (fx-odd-1x1)) 10)))
+         (cap-err (jerr? (jpeg/jpeg-decode-opts (fx-prog-dri) (jpeg/jpeg-opts (img/image-limits 16 16 256 1024) nil)))))
+    (and (jerr? (jpeg/jpeg-decode ""))
+         (jerr? (jpeg/jpeg-decode "not a jpeg"))
+         (jerr? (jpeg/jpeg-decode arith-sof9))
+         (jerr? (jpeg/jpeg-decode arith-dac))
+         (jerr? (jpeg/jpeg-decode lossless))
+         (jerr? (jpeg/jpeg-decode hier))
+         (jerr? (jpeg/jpeg-decode giant))
+         (jerr? (jpeg/jpeg-decode bad-samp))
+         (jerr? (jpeg/jpeg-decode oversub-dht))
+         (jerr? (jpeg/jpeg-decode trunc))
+         cap-err)))
+
+;; Repeats string s exactly k times via doubling.
+(def- rep-s ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= (fxand k 1) 1) (cat s (rep-s s (fx- k 1))))
+    (t (let ((h (rep-s s (fxshr k 1)))) (cat h h)))))
+
+;; Builds a minimal 1-byte-per-entry DQT + trivial DC(0)/AC(EOB) DHT prefix for synthetic JPEG regressions.
+(def- min-jpg-hdr ((qval i64)) -> str
+  (let* ((dqt (cat (unhex "ffdb004300") (rep-s (bytes-byte qval) 64)))
+         (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+         (dht-ac (unhex "ffc40014100100000000000000000000000000000000")))
+    (cat (unhex "ffd8") dqt dht-dc dht-ac)))
+
+;; Builds nb restart-separated zero-block bands (nbytes zero bytes per band, optionally injecting 0x55 junk in band 0).
+(def- build-rst-bands ((i i64) (nb i64) (nbytes i64) (junk0 bool) (sb !strbuf)) -> str
+  (if (fx>= i nb)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (strbuf-push-str! sb (rep-s (bytes-byte 0) nbytes)))
+           ((s2 !strbuf) (if (and junk0 (fx= i 0)) (strbuf-push-byte! s1 85) s1))
+           ((s3 !strbuf) (if (fx< (fx+ i 1) nb)
+                           (strbuf-push-byte! (strbuf-push-byte! s2 255) (fx+ 208 (fxand i 7)))
+                           s2)))
+      (build-rst-bands (fx+ i 1) nb nbytes junk0 s3))))
+
+;; Builds a 4-component 8x8 JPEG with Adobe APP14 transform tr and distinct DC values to distinguish CMYK vs YCCK.
+(def- mk-adobe4-jpg ((tr i64)) -> str
+  (let* ((dqt (cat (unhex "ffdb004300") (rep-s (bytes-byte 1) 64)))
+         (dht-dc (unhex "ffc4001500010100000000000000000000000000000005"))
+         (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+         (app14 (cat (unhex "ffee000e41646f6265006400000000") (bytes-byte tr)))
+         (sof (unhex "ffc00014080008000804011100021100031100041100"))
+         (sos (unhex "ffda000e040100020003000400003f00"))
+         ;; 4 blocks with DC cat=5 values (20, 25, 10, 18) + EOB(0): 32 bits = 0xa8 b2 94 a4
+         (ent (unhex "a8b294a4")))
+    (cat (unhex "ffd8") app14 dqt dht-dc dht-ac sof sos ent (unhex "ffd9"))))
+
+;; Tests all review regressions: H1 (1-comp non-1x1 DRI), M2 (parallel/sequential junk byte before RST0),
+;; M3 (4:4:0 vertical smoothing at height 3), M5 (lazy alloc + real byte cap), M7 (duplicate prog refine),
+;; L1 (4-comp Adobe transform 1 = YCCK, JFIF min len 14), L2 (latched prog DQT), L6 (no doubled prefix).
+(def- test-review-regressions () -> bool
+  (let* (;; H1: 256x128 1-comp grayscale with 2x2 sampling and DRI=32 (512 blocks >= 128, parallel 1-comp DRI)
+         (h1-jpg (cat (min-jpg-hdr 1) (unhex "ffc0000b080080010001012200ffdd00040020ffda0008010100003f00")
+                      (build-rst-bands 0 16 8 nil (strbuf-new 200)) (unhex "ffd9")))
+         (h1-im (jpeg/jpegdecoded-image (ok-jdec (jpeg/jpeg-decode h1-jpg) "h1")))
+         ;; M2: 256x128 (parallel DRI) & 256x112 (sequential DRI) both with 1 junk byte 0x55 before RST0
+         (m2-par (cat (min-jpg-hdr 1) (unhex "ffc00011080080010003012200021100031100ffdd00040010ffda000c03010002000300003f00")
+                      (build-rst-bands 0 8 24 t (strbuf-new 256)) (unhex "ffd9")))
+         (m2-seq (cat (min-jpg-hdr 1) (unhex "ffc00011080070010003012200021100031100ffdd00040010ffda000c03010002000300003f00")
+                      (build-rst-bands 0 7 24 t (strbuf-new 256)) (unhex "ffd9")))
+         (m2-ok (and (fx= (img/image-height (jpeg/jpegdecoded-image (ok-jdec (jpeg/jpeg-decode m2-par) "m2p"))) 128)
+                     (fx= (img/image-height (jpeg/jpegdecoded-image (ok-jdec (jpeg/jpeg-decode m2-seq) "m2s"))) 112)))
+         ;; M3: 4:4:0 8x3 (ch=2) with q=8 and AC10 vertical gradient in Cb -> Pillow exact (128,98,255)/(128,99,255)/(128,102,255)
+         (m3-dqt (cat (unhex "ffdb004300") (rep-s (bytes-byte 8) 64)))
+         (m3-dc (unhex "ffc40014000100000000000000000000000000000000"))
+         ;; AC table: 1-bit code 0 -> 0x00 (EOB), 2-bit code 10 -> 0x16 (run=1, sz=6 -> k=2!)
+         (m3-ac (unhex "ffc4001510010100000000000000000000000000000016"))
+         (m3-jpg (cat (unhex "ffd8") m3-dqt m3-dc m3-ac
+                      (unhex "ffc00011080003000803011200021100031100ffda000c03010002000300003f0005f8ffd9")))
+         (m3-im (jpeg/jpegdecoded-image (ok-jdec (jpeg/jpeg-decode m3-jpg) "m3")))
+         (m3-ok (and (fx= (img/image-sample-at m3-im 0 0 1) 98)
+                     (fx= (img/image-sample-at m3-im 0 1 1) 99)
+                     (fx= (img/image-sample-at m3-im 0 2 1) 102)))
+         ;; M5: 95-byte 11576x11576x4 progressive header + EOI fails real working memory check cleanly
+         (m5-hdr (unhex "ffd8ffc20014082d382d3804011100021100031100041100ffd9"))
+         (m5-lazy (unhex "ffd8ffc20011081000100003011100021100031100ffd9"))
+         ;; M7: duplicate progressive DC refinement scan (ah=1, al=0 twice) rejected immediately
+         (m7-jpg (cat (min-jpg-hdr 1) (unhex "ffc2000b080010001001011100")
+                      (unhex "ffda000801010000000100") (unhex "ffda000801010000001000")
+                      (unhex "ffda000801010000001000ffd9")))
+         ;; L1a: 4-comp Adobe transform 1 matches transform 2 (YCCK) and differs from transform 0 (CMYK)
+         (l1-im0 (jpeg/jpegdecoded-image (ok-jdec (jpeg/jpeg-decode (mk-adobe4-jpg 0)) "l1-0")))
+         (l1-im1 (jpeg/jpegdecoded-image (ok-jdec (jpeg/jpeg-decode (mk-adobe4-jpg 1)) "l1-1")))
+         (l1-im2 (jpeg/jpegdecoded-image (ok-jdec (jpeg/jpeg-decode (mk-adobe4-jpg 2)) "l1-2")))
+         (l1-adobe-ok (and (img/image-equal? l1-im1 l1-im2) (not (img/image-equal? l1-im0 l1-im1))))
+         ;; L1b: short 7-byte JFIF APP0 (< 14 payload bytes) does NOT force RGB-IDs ('R','G','B') into YCbCr
+         (l1-rgb-short (cat (unhex "ffd8ffe000094a464946000101")
+                            (cat (unhex "ffdb004300") (rep-s (bytes-byte 1) 64))
+                            (unhex "ffc4001500010100000000000000000000000000000005")
+                            (unhex "ffc40014100100000000000000000000000000000000")
+                            ;; 3 comps IDs 82('R'), 71('G'), 66('B'): DC=(0, 31, 0) -> raw RGB=(128, 132, 128) not YCbCr
+                            (unhex "ffc00011080008000803521100471100421100ffda000c03520047004200003f002f8fffd9")))
+         (l1-rgb-im (jpeg/jpegdecoded-image (ok-jdec (jpeg/jpeg-decode l1-rgb-short) "l1-jfif")))
+         ;; If treated as RGB: R=128, G=132, B=128 (R==B==128); if misread as YCbCr, B would shift to 135!
+         (l1-jfif-ok (and (fx= (img/image-sample-at l1-rgb-im 0 0 0) 128)
+                          (fx= (img/image-sample-at l1-rgb-im 0 0 1) 132)
+                          (fx= (img/image-sample-at l1-rgb-im 0 0 2) 128)))
+         ;; L2: progressive DQT redefined between DC scan (q=10) and AC scan (q=50) uses latched q=10 -> pixel 137!
+         (l2-jpg (cat (unhex "ffd8") (cat (unhex "ffdb004300") (rep-s (bytes-byte 10) 64))
+                      (unhex "ffc4001500010100000000000000000000000000000003")
+                      (unhex "ffc40014100100000000000000000000000000000000")
+                      (unhex "ffc2000b080008000801011100ffda0008010100000000bf")
+                      (cat (unhex "ffdb004300") (rep-s (bytes-byte 50) 64))
+                      (unhex "ffda0008010100013f007fffd9")))
+         (l2-im (jpeg/jpegdecoded-image (ok-jdec (jpeg/jpeg-decode l2-jpg) "l2")))
+         ;; L6: no doubled "jpeg: jpeg: " prefix
+         (no-dbl (match (jpeg/jpeg-decode m5-hdr)
+                   ((res/Ok _) nil)
+                   ((res/Err e) (and (not (and (fx>= (len e) 12) (string-eq-at e 0 "jpeg: jpeg: ")))
+                                     (fx>= (len e) 6) (string-eq-at e 0 "jpeg: ")))))
+         ;; Post-scan APP14 ignored + missing baseline component defaults to neutral 128 (matches libjpeg)
+         (post-app14 (cat (min-jpg-hdr 1) (unhex "ffc00011080008000803011100021100031100")
+                          ;; Only scan comp 1 (comps 2 & 3 unvisited -> neutral 128 Cb/Cr -> RGB=(128,128,128)!)
+                          (unhex "ffda0008010100003f0000")
+                          ;; APP14 transform=0 after scan must be ignored
+                          (unhex "ffee000e41646f626500640000000000ffd9")))
+         (post-d (ok-jdec (jpeg/jpeg-decode post-app14) "post-app14"))
+         (post-im (jpeg/jpegdecoded-image post-d))
+         ;; EXIF orientation 6 (90 deg rotation) re-checks transposed (h, w) against asymmetric ImageLimits
+         (exif6-jpg (cat (min-jpg-hdr 1)
+                         (unhex "ffe1002245786966000049492a0008000000010012010300010000000600000000000000")
+                         (unhex "ffc0000b080008001001011100ffda0008010100003f0000ffd9")))
+         (exif6-asym-lim (img/image-limits 16 8 128 65536))
+         (exif6-ok (and (not (jerr? (jpeg/jpeg-decode-opts exif6-jpg (jpeg/jpeg-opts exif6-asym-lim nil))))
+                        (jerr? (jpeg/jpeg-decode-opts exif6-jpg (jpeg/jpeg-opts exif6-asym-lim t)))))
+         (post-ok (and (fx= (jpeg/jpegdecoded-adobe-transform post-d) -1)
+                       (fx= (img/image-sample-at post-im 0 0 0) 128)
+                       (fx= (img/image-sample-at post-im 0 0 1) 128)
+                       (fx= (img/image-sample-at post-im 0 0 2) 128)
+                       exif6-ok)))
+    (and (fx= (img/image-width h1-im) 256) (fx= (img/image-height h1-im) 128)
+         (fx= (img/image-sample-at h1-im 255 127 0) 128)
+         m2-ok m3-ok
+         (jerr? (jpeg/jpeg-decode m5-hdr))
+         (jerr? (jpeg/jpeg-decode m5-lazy))
+         (jerr? (jpeg/jpeg-decode m7-jpg))
+         l1-adobe-ok l1-jfif-ok
+         (fx= (img/image-sample-at l2-im 0 0 0) 137)
+         no-dbl post-ok)))
+
+;; Runs all jpeg pure tests.
+(def main () -> str
+  (cond
+    ((not (test-valid-jpegs)) "FAIL: test-valid-jpegs")
+    ((not (test-security-rejections)) "FAIL: test-security-rejections")
+    ((not (test-review-regressions)) "FAIL: test-review-regressions")
+    (t "ALL_TESTS_PASSED")))

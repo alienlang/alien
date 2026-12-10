@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A duplicate variant arm is rejected statically, even though the first arm would always win at run time.
+(data A (A1 (x i64)) (A2))
+(data B (B1 (y i64)) (B2))
+(def f (v) (match v ((A1 x) x) ((A1 y) y) (A2 0)))
+(def main () (f (A1 5)))

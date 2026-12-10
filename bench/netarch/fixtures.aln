@@ -1,0 +1,31 @@
+#!/usr/bin/env alien-run
+;;; Generate deterministic input files from the checked-in synthetic certificates and wire fixtures.
+(import corpus :as c)
+
+;; Write one length-prefixed corpus without materializing a list of frames.
+(def- batch ((f (fn (i64) str)) (i i64) (count i64) (sb !strbuf)) -> str
+  (if (fx= i count) (strbuf-to-str sb)
+    (let ((raw (funcall f i)))
+      (batch f (fx+ i 1) count (strbuf-push-str! (strbuf-push-u32! sb (len raw)) raw)))))
+
+;; Generate either the compressed reader input or the explicitly uncompressed expected DNS output.
+(def- dns-batch ((compressed bool)) -> str
+  (batch (lambda ((i i64)) (c/dns-fixture i compressed)) 0 20000 (strbuf-new 10485760)))
+
+;; Generate alternating keep-alive requests and chunked responses.
+(def- http-batch ((split bool)) -> str
+  (batch (lambda ((i i64)) (if (fx= (fxand i 1) 0) (c/http-request i) (c/http-response i split)))
+         0 20000 (strbuf-new 6291456)))
+
+;; Accept an explicit chain path so the fixture generator needs no process execution.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io)
+  (let* ((args (cdr (sys-argv))) (dir (car args))
+         (chain (read-file (list-head-or (cdr args) "bench/netarch/chain.pem")))
+         (asn (c/repeat-bytes (c/frame chain) 6000)) (arc (c/archive-fixture)))
+    (write-file (cat dir "/dns.bin") (dns-batch t))
+    (write-file (cat dir "/dns.expected") (dns-batch nil))
+    (write-file (cat dir "/http1.bin") (http-batch t))
+    (write-file (cat dir "/http1.expected") (http-batch nil))
+    (write-file (cat dir "/asn1.bin") asn)
+    (write-file (cat dir "/archive.bin") arc)
+    0))

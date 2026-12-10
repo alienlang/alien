@@ -1,0 +1,765 @@
+;;; lib/fft_core.aln -- Core FFT engines: Radix-4/2 Cooley-Tukey, AVX2 Four-Step Stockham, and Bluestein
+;;;
+;;; Pure (`--caps none --strict-types`). Implements:
+;;;   1. In-place affine `!f64-vec` Radix-4 / Radix-2 iterative Cooley-Tukey with fused bit-reversal + stage 1.
+;;;   2. Cache-tiled AVX2-vectorized Four-Step Radix-4 Stockham FFT for large power-of-two transforms (N >= 4096).
+;;;   3. Exact O(N log N) Bluestein chirp-z FFT for arbitrary non-power-of-two lengths (primes and composites).
+;;;   4. Exact plan construction (`fft-plan-create`) and inverse via conjugation (`conj(FFT(conj(x))) / N`).
+
+(module fft_core
+  (export fft-plan-create fft-plan-create-for fft-exec-fwd fft-exec-inv fft-exec-real-pairs
+          stockham-rows-fwd stockham-rows-fwd-worker split-rows-slice join-rows-into)
+
+  (import result :as res)
+  (import fft_plan :as fp)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared list/row packing and AVX2 complex-vector helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Prepends reverse(xs) onto acc in O(|xs|) time.
+  (def- rev-onto ((xs (list f64-vec)) (acc (list f64-vec))) -> (list f64-vec)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Copies count lanes from src[src-off..] into a fresh f64-vec cloned from zero-tmpl.
+  (def- copy-row-tmpl ((src f64-vec) (src-off i64) (z f64-vec) (count i64)) -> f64-vec
+    (fp/copy-f64-into src src-off (f64-vec-scale z 0.0) 0 0 count))
+
+  ;; Splits nr rows of width w starting at column c0 (row stride nc) from flat src into a (vec f64-vec).
+  (def- split-rows-loop ((src f64-vec) (z f64-vec) (r i64) (nr i64) (nc i64) (c0 i64) (w i64)
+                         (acc (list f64-vec))) -> (vec f64-vec)
+    (if (fx>= r nr)
+      (apply vec (reverse acc))
+      (split-rows-loop src z (fx+ r 1) nr nc c0 w
+        (cons (copy-row-tmpl src (fx+ (fx* r nc) c0) z w) acc))))
+
+  ;; Extracts nr row slices src[r*nc + c0 .. r*nc + c0 + w) as a vector of nr f64-vecs of length w.
+  (def split-rows-slice ((src f64-vec) (z f64-vec) (nr i64) (nc i64) (c0 i64) (w i64)) -> (vec f64-vec)
+    (split-rows-loop src z 0 nr nc c0 w nil))
+
+  ;; Copies row vectors rows[r][0..w) into flat dst[r*stride + c0 .. r*stride + c0 + w) in place.
+  (def join-rows-into ((rows (vec f64-vec)) (dst !f64-vec) (r i64) (nr i64) (stride i64) (c0 i64) (w i64))
+    -> !f64-vec
+    (if (fx>= r nr)
+      dst
+      (join-rows-into rows
+        (fp/copy-f64-into (vec-ref rows r) 0 dst (fx+ (fx* r stride) c0) 0 w)
+        (fx+ r 1) nr stride c0 w)))
+
+  ;; Computes elementwise complex product (ar + i*ai) * (br + i*bi) using 4-wide AVX2 f64-vec ops.
+  (def- cvec-mul ((ar f64-vec) (ai f64-vec) (br f64-vec) (bi f64-vec)) -> (pair f64-vec f64-vec)
+    (let ((re (f64-vec-axpy -1.0 (f64-vec-mul ai bi) (f64-vec-mul ar br)))
+          (im (f64-vec-add (f64-vec-mul ar bi) (f64-vec-mul ai br))))
+      (cons re im)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine 1: In-place Radix-4 / Radix-2 Iterative Cooley-Tukey (affine !f64-vec)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fused bit-reversal load (strided for packed real inputs) plus twiddle-free Radix-4 stage 1 (q = 1) for even log2(n).
+  (def- bitrev-r4-stage1 ((in-re f64-vec) (in-im f64-vec) (br i64-vec)
+                          (re !f64-vec) (im !f64-vec) (i i64) (n i64)
+                          (wre f64-vec) (wim f64-vec) (shift i64)) -> fp/ComplexVec
+    (if (fx>= i n)
+      (r4-stages-loop re im wre wim n 4 (fxshr n 4) 0 0)
+      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
+             (b0 (i64-vec-ref br i)) (b1 (i64-vec-ref br i2))
+             (b2 (i64-vec-ref br i1)) (b3 (i64-vec-ref br i3))
+             (r0 (f64-vec-ref in-re (fxshl b0 shift))) (x0 (f64-vec-ref in-im (fx+ (fxshl b0 shift) shift)))
+             (r1 (f64-vec-ref in-re (fxshl b1 shift))) (x1 (f64-vec-ref in-im (fx+ (fxshl b1 shift) shift)))
+             (r2 (f64-vec-ref in-re (fxshl b2 shift))) (x2 (f64-vec-ref in-im (fx+ (fxshl b2 shift) shift)))
+             (r3 (f64-vec-ref in-re (fxshl b3 shift))) (x3 (f64-vec-ref in-im (fx+ (fxshl b3 shift) shift)))
+             (t0r (f64+ r0 r2)) (t0i (f64+ x0 x2))
+             (t1r (f64- r0 r2)) (t1i (f64- x0 x2))
+             (t2r (f64+ r1 r3)) (t2i (f64+ x1 x3))
+             (t3r (f64- r1 r3)) (t3i (f64- x1 x3)))
+        (bitrev-r4-stage1 in-re in-im br
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set re
+            i  (f64+ t0r t2r))
+            i1 (f64+ t1r t3i))
+            i2 (f64- t0r t2r))
+            i3 (f64- t1r t3i))
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set im
+            i  (f64+ t0i t2i))
+            i1 (f64- t1i t3r))
+            i2 (f64- t0i t2i))
+            i3 (f64+ t1i t3r))
+          (fx+ i 4) n wre wim shift))))
+
+  ;; Fused bit-reversal load (strided for packed real inputs) plus twiddle-free Radix-2 stage 1 (half = 1) for odd log2(n), then Radix-4 stages.
+  (def- bitrev-r2-stage1 ((in-re f64-vec) (in-im f64-vec) (br i64-vec)
+                          (re !f64-vec) (im !f64-vec) (i i64) (n i64)
+                          (wre f64-vec) (wim f64-vec) (shift i64)) -> fp/ComplexVec
+    (if (fx>= i n)
+      (if (fx> n 2)
+        (r4-stages-loop re im wre wim n 2 (fxshr n 3) 0 0)
+        (fp/make-complexvec re im))
+      (let* ((i1 (fx+ i 1))
+             (b0 (i64-vec-ref br i)) (b1 (i64-vec-ref br i1))
+             (r0 (f64-vec-ref in-re (fxshl b0 shift))) (x0 (f64-vec-ref in-im (fx+ (fxshl b0 shift) shift)))
+             (r1 (f64-vec-ref in-re (fxshl b1 shift))) (x1 (f64-vec-ref in-im (fx+ (fxshl b1 shift) shift))))
+        (bitrev-r2-stage1 in-re in-im br
+          (f64-vec-set (f64-vec-set re i (f64+ r0 r1)) i1 (f64- r0 r1))
+          (f64-vec-set (f64-vec-set im i (f64+ x0 x1)) i1 (f64- x0 x1))
+          (fx+ i 2) n wre wim shift))))
+
+  ;; Twiddle-free j = 0 butterfly step for one Radix-4 group starting at base, then enters the canonical j loop.
+  (def- r4-group-j0 ((re !f64-vec) (im !f64-vec) (wre f64-vec) (wim f64-vec)
+                     (n i64) (q i64) (step i64) (base i64)) -> fp/ComplexVec
+    (let* ((i1 (fx+ base q))
+           (i2 (fx+ i1 q))
+           (i3 (fx+ i2 q))
+           (a0r (f64-vec-ref re base)) (a0i (f64-vec-ref im base))
+           (a1r (f64-vec-ref re i2)) (a1i (f64-vec-ref im i2))
+           (a2r (f64-vec-ref re i1)) (a2i (f64-vec-ref im i1))
+           (a3r (f64-vec-ref re i3)) (a3i (f64-vec-ref im i3))
+           (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i))
+           (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
+           (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i))
+           (t3r (f64- a1r a3r)) (t3i (f64- a1i a3i)))
+      (r4-j-loop
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set re
+          base (f64+ t0r t2r))
+          i1   (f64+ t1r t3i))
+          i2   (f64- t0r t2r))
+          i3   (f64- t1r t3i))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set im
+          base (f64+ t0i t2i))
+          i1   (f64- t1i t3r))
+          i2   (f64- t0i t2i))
+          i3   (f64+ t1i t3r))
+        wre wim n q step base 1)))
+
+  ;; Canonical single-latch inner j loop (1..q-1) for Radix-4 DIT butterflies so -O2 multi-affine BCE elides all checks.
+  (def- r4-j-loop ((re !f64-vec) (im !f64-vec) (wre f64-vec) (wim f64-vec)
+                   (n i64) (q i64) (step i64) (base i64) (j i64)) -> fp/ComplexVec
+    (if (fx>= j q)
+      (let ((nb (fx+ base (fxshl q 2))))
+        (if (fx< nb n)
+          (r4-group-j0 re im wre wim n q step nb)
+          (let ((nq (fxshl q 2)))
+            (if (fx>= nq n)
+              (fp/make-complexvec re im)
+              (r4-group-j0 re im wre wim n nq (fxshr step 2) 0)))))
+      (let* ((i0 (fx+ base j))
+             (i1 (fx+ i0 q))
+             (i2 (fx+ i1 q))
+             (i3 (fx+ i2 q))
+             (k1 (fx* j step))
+             (k2 (fxshl k1 1))
+             (k3 (fx+ k2 k1))
+             (w1r (f64-vec-ref wre k1)) (w1i (f64-vec-ref wim k1))
+             (w2r (f64-vec-ref wre k2)) (w2i (f64-vec-ref wim k2))
+             (w3r (f64-vec-ref wre k3)) (w3i (f64-vec-ref wim k3))
+             (a0r (f64-vec-ref re i0)) (a0i (f64-vec-ref im i0))
+             (b1r (f64-vec-ref re i2)) (b1i (f64-vec-ref im i2))
+             (b2r (f64-vec-ref re i1)) (b2i (f64-vec-ref im i1))
+             (b3r (f64-vec-ref re i3)) (b3i (f64-vec-ref im i3))
+             (a1r (f64- (f64* b1r w1r) (f64* b1i w1i)))
+             (a1i (f64+ (f64* b1r w1i) (f64* b1i w1r)))
+             (a2r (f64- (f64* b2r w2r) (f64* b2i w2i)))
+             (a2i (f64+ (f64* b2r w2i) (f64* b2i w2r)))
+             (a3r (f64- (f64* b3r w3r) (f64* b3i w3i)))
+             (a3i (f64+ (f64* b3r w3i) (f64* b3i w3r)))
+             (t0r (f64+ a0r a2r)) (t0i (f64+ a0i a2i))
+             (t1r (f64- a0r a2r)) (t1i (f64- a0i a2i))
+             (t2r (f64+ a1r a3r)) (t2i (f64+ a1i a3i))
+             (t3r (f64- a1r a3r)) (t3i (f64- a1i a3i)))
+        (r4-j-loop
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set re
+            i0 (f64+ t0r t2r))
+            i1 (f64+ t1r t3i))
+            i2 (f64- t0r t2r))
+            i3 (f64- t1r t3i))
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set im
+            i0 (f64+ t0i t2i))
+            i1 (f64- t1i t3r))
+            i2 (f64- t0i t2i))
+            i3 (f64+ t1i t3r))
+          wre wim n q step base (fx+ j 1)))))
+
+  ;; Dispatches iterative Radix-4 DIT butterfly stages over affine !f64-vec re/im with zero inner allocation.
+  (def- r4-stages-loop ((re !f64-vec) (im !f64-vec) (wre f64-vec) (wim f64-vec)
+                        (n i64) (q i64) (step i64) (base i64) (_j i64)) -> fp/ComplexVec
+    (if (fx>= q n)
+      (fp/make-complexvec re im)
+      (r4-group-j0 re im wre wim n q step base)))
+
+  ;; Executes forward power-of-two FFT using in-place scalar Radix-4/2 Cooley-Tukey.
+  (def- fft-pow2-scalar-fwd ((in-re f64-vec) (in-im f64-vec) (n i64)
+                              (wre f64-vec) (wim f64-vec) (br i64-vec) (shift i64)) -> fp/ComplexVec
+    (cond
+      ((fx= n 1) (fp/make-complexvec (f64-vec-scale in-re 1.0) (f64-vec-scale in-im 1.0)))
+      ((fx= (fxand (fp/log2-exact n) 1) 0)
+       (bitrev-r4-stage1 in-re in-im br (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n wre wim shift))
+      (t
+       (bitrev-r2-stage1 in-re in-im br (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n wre wim shift))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine 2: AVX2-Vectorized Radix-4/2 Stockham Row-FFT & Tiled Four-Step FFT
+  ;; ---------------------------------------------------------------------------
+
+  ;; Twiddle-free Radix-2 Stockham stage 1 (s = 1, q = nr -> q' = nr/2) across nr row vectors via AVX2.
+  (def- stockham-r2-s1-loop ((re (vec f64-vec)) (im (vec f64-vec)) (k i64) (q2 i64)
+                             (r0 (list f64-vec)) (r1 (list f64-vec))
+                             (i0 (list f64-vec)) (i1 (list f64-vec))) -> (pair (vec f64-vec) (vec f64-vec))
+    (if (fx>= k q2)
+      (cons (apply vec (rev-onto r0 (reverse r1)))
+            (apply vec (rev-onto i0 (reverse i1))))
+      (let* ((k1 (fx+ k q2))
+             (ur (vec-ref re k)) (ui (vec-ref im k))
+             (vr (vec-ref re k1)) (vi (vec-ref im k1)))
+        (stockham-r2-s1-loop re im (fx+ k 1) q2
+          (cons (f64-vec-add ur vr) r0)
+          (cons (f64-vec-axpy -1.0 vr ur) r1)
+          (cons (f64-vec-add ui vi) i0)
+          (cons (f64-vec-axpy -1.0 vi ui) i1)))))
+
+  ;; Twiddle-free Radix-4 Stockham stage 1 (s = 1, q = nr -> q' = nr/4) across nr row vectors via AVX2.
+  (def- stockham-r4-s1-loop ((re (vec f64-vec)) (im (vec f64-vec)) (k i64) (q4 i64)
+                             (o0r (list f64-vec)) (o1r (list f64-vec)) (o2r (list f64-vec)) (o3r (list f64-vec))
+                             (o0i (list f64-vec)) (o1i (list f64-vec)) (o2i (list f64-vec)) (o3i (list f64-vec)))
+    -> (pair (vec f64-vec) (vec f64-vec))
+    (if (fx>= k q4)
+      (let* ((all-r (rev-onto o0r (rev-onto o1r (rev-onto o2r (reverse o3r)))))
+             (all-i (rev-onto o0i (rev-onto o1i (rev-onto o2i (reverse o3i))))))
+        (cons (apply vec all-r) (apply vec all-i)))
+      (let* ((k1 (fx+ k q4)) (k2 (fx+ k1 q4)) (k3 (fx+ k2 q4))
+             (a0r (vec-ref re k))  (a0i (vec-ref im k))
+             (a1r (vec-ref re k1)) (a1i (vec-ref im k1))
+             (a2r (vec-ref re k2)) (a2i (vec-ref im k2))
+             (a3r (vec-ref re k3)) (a3i (vec-ref im k3))
+             ((t0r !f64-vec) (f64-vec-add a0r a2r))
+             ((t0i !f64-vec) (f64-vec-add a0i a2i))
+             ((t1r !f64-vec) (f64-vec-axpy -1.0 a2r a0r))
+             ((t1i !f64-vec) (f64-vec-axpy -1.0 a2i a0i))
+             (t2r (f64-vec-add a1r a3r))
+             (t2i (f64-vec-add a1i a3i))
+             (t3r (f64-vec-axpy -1.0 a3r a1r))
+             (t3i (f64-vec-axpy -1.0 a3i a1i))
+             (y0r (f64-vec-add t0r t2r))
+             (y2r (f64-vec-axpy -1.0 t2r t0r))
+             (y1r (f64-vec-add t1r t3i))
+             (y3r (f64-vec-axpy -1.0 t3i t1r))
+             (y0i (f64-vec-add t0i t2i))
+             (y2i (f64-vec-axpy -1.0 t2i t0i))
+             (y3i (f64-vec-add t1i t3r))
+             (y1i (f64-vec-axpy -1.0 t3r t1i)))
+        (stockham-r4-s1-loop re im (fx+ k 1) q4
+          (cons y0r o0r) (cons y1r o1r) (cons y2r o2r) (cons y3r o3r)
+          (cons y0i o0i) (cons y1i o1i) (cons y2i o2i) (cons y3i o3i)))))
+
+  ;; Twiddle-free j = 0 Radix-4 Stockham butterfly over k = 0..q4-1 using AVX2 and FBIP buffer reuse.
+  (def- stockham-r4-k-j0 ((re (vec f64-vec)) (im (vec f64-vec)) (base i64) (q4 i64) (k i64)
+                          (o0r (list f64-vec)) (o1r (list f64-vec)) (o2r (list f64-vec)) (o3r (list f64-vec))
+                          (o0i (list f64-vec)) (o1i (list f64-vec)) (o2i (list f64-vec)) (o3i (list f64-vec)))
+    -> (tuple (list f64-vec) (list f64-vec) (list f64-vec) (list f64-vec)
+              (list f64-vec) (list f64-vec) (list f64-vec) (list f64-vec))
+    (if (fx>= k q4)
+      (vec o0r o1r o2r o3r o0i o1i o2i o3i)
+      (let* ((i0 (fx+ base k)) (i1 (fx+ i0 q4)) (i2 (fx+ i1 q4)) (i3 (fx+ i2 q4))
+             (a0r (vec-ref re i0)) (a0i (vec-ref im i0))
+             (b1r (vec-ref re i1)) (b1i (vec-ref im i1))
+             (b2r (vec-ref re i2)) (b2i (vec-ref im i2))
+             (b3r (vec-ref re i3)) (b3i (vec-ref im i3))
+             ((t0r !f64-vec) (f64-vec-add a0r b2r))
+             ((t0i !f64-vec) (f64-vec-add a0i b2i))
+             ((t1r !f64-vec) (f64-vec-axpy -1.0 b2r a0r))
+             ((t1i !f64-vec) (f64-vec-axpy -1.0 b2i a0i))
+             (t2r (f64-vec-add b1r b3r)) (t2i (f64-vec-add b1i b3i))
+             (t3r (f64-vec-axpy -1.0 b3r b1r)) (t3i (f64-vec-axpy -1.0 b3i b1i))
+             (y0r (f64-vec-add t0r t2r)) (y2r (f64-vec-axpy -1.0 t2r t0r))
+             (y1r (f64-vec-add t1r t3i)) (y3r (f64-vec-axpy -1.0 t3i t1r))
+             (y0i (f64-vec-add t0i t2i)) (y2i (f64-vec-axpy -1.0 t2i t0i))
+             (y3i (f64-vec-add t1i t3r)) (y1i (f64-vec-axpy -1.0 t3r t1i)))
+        (stockham-r4-k-j0 re im base q4 (fx+ k 1)
+          (cons y0r o0r) (cons y1r o1r) (cons y2r o2r) (cons y3r o3r)
+          (cons y0i o0i) (cons y1i o1i) (cons y2i o2i) (cons y3i o3i)))))
+
+  ;; Exact W1=-i, W2=-1, W3=+i Radix-4 Stockham butterfly at j = s/2 (eliminates all 6 scale + 6 axpy twiddle ops).
+  (def- stockham-r4-k-jhalf ((re (vec f64-vec)) (im (vec f64-vec)) (base i64) (q4 i64) (k i64)
+                             (o0r (list f64-vec)) (o1r (list f64-vec)) (o2r (list f64-vec)) (o3r (list f64-vec))
+                             (o0i (list f64-vec)) (o1i (list f64-vec)) (o2i (list f64-vec)) (o3i (list f64-vec)))
+    -> (tuple (list f64-vec) (list f64-vec) (list f64-vec) (list f64-vec)
+              (list f64-vec) (list f64-vec) (list f64-vec) (list f64-vec))
+    (if (fx>= k q4)
+      (vec o0r o1r o2r o3r o0i o1i o2i o3i)
+      (let* ((i0 (fx+ base k)) (i1 (fx+ i0 q4)) (i2 (fx+ i1 q4)) (i3 (fx+ i2 q4))
+             (a0r (vec-ref re i0)) (a0i (vec-ref im i0))
+             (c1r (vec-ref re i1)) (c1i (vec-ref im i1))
+             (c2r (vec-ref re i2)) (c2i (vec-ref im i2))
+             (c3r (vec-ref re i3)) (c3i (vec-ref im i3))
+             ((t0r !f64-vec) (f64-vec-axpy -1.0 c2r a0r))
+             ((t0i !f64-vec) (f64-vec-axpy -1.0 c2i a0i))
+             ((t1r !f64-vec) (f64-vec-add a0r c2r))
+             ((t1i !f64-vec) (f64-vec-add a0i c2i))
+             (t2r (f64-vec-axpy -1.0 c3i c1i))
+             (t2i (f64-vec-axpy -1.0 c1r c3r))
+             (t3r (f64-vec-add c1i c3i))
+             (neg-t3i (f64-vec-add c1r c3r))
+             (y0r (f64-vec-add t0r t2r)) (y2r (f64-vec-axpy -1.0 t2r t0r))
+             (y3r (f64-vec-add t1r neg-t3i)) (y1r (f64-vec-axpy -1.0 neg-t3i t1r))
+             (y0i (f64-vec-add t0i t2i)) (y2i (f64-vec-axpy -1.0 t2i t0i))
+             (y3i (f64-vec-add t1i t3r)) (y1i (f64-vec-axpy -1.0 t3r t1i)))
+        (stockham-r4-k-jhalf re im base q4 (fx+ k 1)
+          (cons y0r o0r) (cons y1r o1r) (cons y2r o2r) (cons y3r o3r)
+          (cons y0i o0i) (cons y1i o1i) (cons y2i o2i) (cons y3i o3i)))))
+
+  ;; Twiddled Radix-4 Stockham butterfly for j > 0 with !f64-vec FBIP reuse on b1r, b1i, t0r, t0i, t1r, t1i.
+  (def- stockham-r4-k-tw ((re (vec f64-vec)) (im (vec f64-vec))
+                          (base i64) (q4 i64) (k i64)
+                          (w1r f64) (w1i f64) (w2r f64) (w2i f64) (w3r f64) (w3i f64)
+                          (o0r (list f64-vec)) (o1r (list f64-vec)) (o2r (list f64-vec)) (o3r (list f64-vec))
+                          (o0i (list f64-vec)) (o1i (list f64-vec)) (o2i (list f64-vec)) (o3i (list f64-vec)))
+    -> (tuple (list f64-vec) (list f64-vec) (list f64-vec) (list f64-vec)
+              (list f64-vec) (list f64-vec) (list f64-vec) (list f64-vec))
+    (if (fx>= k q4)
+      (vec o0r o1r o2r o3r o0i o1i o2i o3i)
+      (let* ((i0 (fx+ base k)) (i1 (fx+ i0 q4)) (i2 (fx+ i1 q4)) (i3 (fx+ i2 q4))
+             (a0r (vec-ref re i0)) (a0i (vec-ref im i0))
+             (c1r (vec-ref re i1)) (c1i (vec-ref im i1))
+             (c2r (vec-ref re i2)) (c2i (vec-ref im i2))
+             (c3r (vec-ref re i3)) (c3i (vec-ref im i3))
+             ((b1r !f64-vec) (f64-vec-axpy (f64- 0.0 w1i) c1i (f64-vec-scale c1r w1r)))
+             ((b1i !f64-vec) (f64-vec-axpy w1r c1i (f64-vec-scale c1r w1i)))
+             (b2r (f64-vec-axpy (f64- 0.0 w2i) c2i (f64-vec-scale c2r w2r)))
+             (b2i (f64-vec-axpy w2r c2i (f64-vec-scale c2r w2i)))
+             (b3r (f64-vec-axpy (f64- 0.0 w3i) c3i (f64-vec-scale c3r w3r)))
+             (b3i (f64-vec-axpy w3r c3i (f64-vec-scale c3r w3i)))
+             ((t0r !f64-vec) (f64-vec-add a0r b2r))
+             ((t0i !f64-vec) (f64-vec-add a0i b2i))
+             ((t1r !f64-vec) (f64-vec-axpy -1.0 b2r a0r))
+             ((t1i !f64-vec) (f64-vec-axpy -1.0 b2i a0i))
+             (t2r (f64-vec-add b1r b3r)) (t2i (f64-vec-add b1i b3i))
+             (t3r (f64-vec-axpy -1.0 b3r b1r)) (t3i (f64-vec-axpy -1.0 b3i b1i))
+             (y0r (f64-vec-add t0r t2r)) (y2r (f64-vec-axpy -1.0 t2r t0r))
+             (y1r (f64-vec-add t1r t3i)) (y3r (f64-vec-axpy -1.0 t3i t1r))
+             (y0i (f64-vec-add t0i t2i)) (y2i (f64-vec-axpy -1.0 t2i t0i))
+             (y3i (f64-vec-add t1i t3r)) (y1i (f64-vec-axpy -1.0 t3r t1i)))
+        (stockham-r4-k-tw re im base q4 (fx+ k 1) w1r w1i w2r w2i w3r w3i
+          (cons y0r o0r) (cons y1r o1r) (cons y2r o2r) (cons y3r o3r)
+          (cons y0i o0i) (cons y1i o1i) (cons y2i o2i) (cons y3i o3i)))))
+
+  ;; Iterates j = 0..s-1 for one Radix-4 Stockham stage (s -> 4*s, q -> q/4) using twiddle stride tw-stride.
+  (def- stockham-r4-j-loop ((re (vec f64-vec)) (im (vec f64-vec)) (wre f64-vec) (wim f64-vec)
+                            (j i64) (s i64) (q i64) (q4 i64) (tw-step i64)
+                            (o0r (list f64-vec)) (o1r (list f64-vec)) (o2r (list f64-vec)) (o3r (list f64-vec))
+                            (o0i (list f64-vec)) (o1i (list f64-vec)) (o2i (list f64-vec)) (o3i (list f64-vec)))
+    -> (pair (vec f64-vec) (vec f64-vec))
+    (if (fx>= j s)
+      (let* ((all-r (rev-onto o0r (rev-onto o1r (rev-onto o2r (reverse o3r)))))
+             (all-i (rev-onto o0i (rev-onto o1i (rev-onto o2i (reverse o3i))))))
+        (cons (apply vec all-r) (apply vec all-i)))
+      (let* ((base (fx* j q))
+             (res (if (fx= j 0)
+                    (stockham-r4-k-j0 re im base q4 0 o0r o1r o2r o3r o0i o1i o2i o3i)
+                    (let* ((k1 (fx* j tw-step)) (k2 (fxshl k1 1)) (k3 (fx+ k2 k1))
+                           (w1r (f64-vec-ref wre k1)) (w1i (f64-vec-ref wim k1))
+                           (w2r (f64-vec-ref wre k2)) (w2i (f64-vec-ref wim k2))
+                           (w3r (f64-vec-ref wre k3)) (w3i (f64-vec-ref wim k3)))
+                      (if (and (f64= w1r 0.0) (f64= w1i -1.0) (f64= w2r -1.0)
+                               (f64= w2i 0.0) (f64= w3r 0.0) (f64= w3i 1.0))
+                        (stockham-r4-k-jhalf re im base q4 0 o0r o1r o2r o3r o0i o1i o2i o3i)
+                        (stockham-r4-k-tw re im base q4 0 w1r w1i w2r w2i w3r w3i
+                          o0r o1r o2r o3r o0i o1i o2i o3i))))))
+        (stockham-r4-j-loop re im wre wim (fx+ j 1) s q q4 tw-step
+          (at res 0) (at res 1) (at res 2) (at res 3)
+          (at res 4) (at res 5) (at res 6) (at res 7)))))
+
+  ;; Runs remaining Radix-4 Stockham stages until s == nr.
+  (def- stockham-r4-stages ((re (vec f64-vec)) (im (vec f64-vec)) (wre f64-vec) (wim f64-vec)
+                            (nr i64) (s i64) (q i64) (tw-stride i64)) -> (pair (vec f64-vec) (vec f64-vec))
+    (if (fx>= s nr)
+      (cons re im)
+      (let* ((q4 (fxshr q 2))
+             (nxt (stockham-r4-j-loop re im wre wim 0 s q q4 (fx* q4 tw-stride)
+                    nil nil nil nil nil nil nil nil)))
+        (stockham-r4-stages (car nxt) (cdr nxt) wre wim nr (fxshl s 2) q4 tw-stride))))
+
+  ;; Runs the batched FFT in a short-lived arena so only the final Stockham stage survives each tile.
+  (def stockham-rows-fwd ((re (vec f64-vec)) (im (vec f64-vec)) (wre f64-vec) (wim f64-vec)
+                          (nr i64) (tw-stride i64)) -> (pair (vec f64-vec) (vec f64-vec))
+    (with-arena (stockham-rows-fwd-worker re im wre wim nr tw-stride)))
+
+  ;; The worker heap is already scoped to the fork; do not evacuate its FFT result twice.
+  (def stockham-rows-fwd-worker ((re (vec f64-vec)) (im (vec f64-vec)) (wre f64-vec) (wim f64-vec)
+                             (nr i64) (tw-stride i64)) -> (pair (vec f64-vec) (vec f64-vec))
+    (cond
+      ((fx<= nr 1) (cons re im))
+      ((fx= (fxand (fp/log2-exact nr) 1) 1)
+       (let ((p1 (stockham-r2-s1-loop re im 0 (fxshr nr 1) nil nil nil nil)))
+         (stockham-r4-stages (car p1) (cdr p1) wre wim nr 2 (fxshr nr 1) tw-stride)))
+      (t
+       (let ((p1 (stockham-r4-s1-loop re im 0 (fxshr nr 2) nil nil nil nil nil nil nil nil)))
+         (stockham-r4-stages (car p1) (cdr p1) wre wim nr 4 (fxshr nr 2) tw-stride)))))
+
+  ;; Copies column u of nr rows without twiddle multiplication (used for c = 0 where W_N^0 = 1).
+  (def- fourstep-copy-col ((bre (vec f64-vec)) (bim (vec f64-vec)) (u i64)
+                           (dre !f64-vec) (dim !f64-vec) (k1 i64) (nr i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= k1 nr)
+      (cons dre dim)
+      (fourstep-copy-col bre bim u
+        (f64-vec-set dre k1 (f64-vec-ref (vec-ref bre k1) u))
+        (f64-vec-set dim k1 (f64-vec-ref (vec-ref bim k1) u))
+        (fx+ k1 1) nr)))
+
+  ;; Multiplies and transposes 1 column u using packed (step=1) or strided (step=c) exact twiddles (zero flat copy).
+  (def- fourstep-tw-col-lut ((bre (vec f64-vec)) (bim (vec f64-vec)) (wre f64-vec) (wim f64-vec)
+                             (u i64) (step i64) (ti i64) (dre !f64-vec) (dim !f64-vec) (k1 i64) (nr i64))
+    -> (pair f64-vec f64-vec)
+    (if (fx>= k1 nr)
+      (cons dre dim)
+      (let* ((xr (f64-vec-ref (vec-ref bre k1) u)) (xi (f64-vec-ref (vec-ref bim k1) u))
+             (wr (f64-vec-ref wre ti)) (wi (f64-vec-ref wim ti)))
+        (fourstep-tw-col-lut bre bim wre wim u step (fx+ ti step)
+          (f64-vec-set dre k1 (f64- (f64* xr wr) (f64* xi wi)))
+          (f64-vec-set dim k1 (f64+ (f64* xr wi) (f64* xi wr)))
+          (fx+ k1 1) nr))))
+
+  ;; Multiplies and transposes 4 contiguous columns [u..u+3] per single (vec-ref bre/bim k1) with zero intermediate copy.
+  (def- fourstep-tw-4cols-packed ((bre (vec f64-vec)) (bim (vec f64-vec)) (wre f64-vec) (wim f64-vec)
+                                  (u i64) (tb0 i64) (tb1 i64) (tb2 i64) (tb3 i64)
+                                  (r0 !f64-vec) (i0 !f64-vec) (r1 !f64-vec) (i1 !f64-vec)
+                                  (r2 !f64-vec) (i2 !f64-vec) (r3 !f64-vec) (i3 !f64-vec)
+                                  (k1 i64) (nr i64))
+    -> (tuple f64-vec f64-vec f64-vec f64-vec f64-vec f64-vec f64-vec f64-vec)
+    (if (fx>= k1 nr)
+      (vec r0 i0 r1 i1 r2 i2 r3 i3)
+      (let* ((br (vec-ref bre k1)) (bi (vec-ref bim k1))
+             (x0r (f64-vec-ref br u)) (x0i (f64-vec-ref bi u))
+             (w0r (f64-vec-ref wre (fx+ tb0 k1))) (w0i (f64-vec-ref wim (fx+ tb0 k1)))
+             (x1r (f64-vec-ref br (fx+ u 1))) (x1i (f64-vec-ref bi (fx+ u 1)))
+             (w1r (f64-vec-ref wre (fx+ tb1 k1))) (w1i (f64-vec-ref wim (fx+ tb1 k1)))
+             (x2r (f64-vec-ref br (fx+ u 2))) (x2i (f64-vec-ref bi (fx+ u 2)))
+             (w2r (f64-vec-ref wre (fx+ tb2 k1))) (w2i (f64-vec-ref wim (fx+ tb2 k1)))
+             (x3r (f64-vec-ref br (fx+ u 3))) (x3i (f64-vec-ref bi (fx+ u 3)))
+             (w3r (f64-vec-ref wre (fx+ tb3 k1))) (w3i (f64-vec-ref wim (fx+ tb3 k1))))
+        (fourstep-tw-4cols-packed bre bim wre wim u tb0 tb1 tb2 tb3
+          (f64-vec-set r0 k1 (f64- (f64* x0r w0r) (f64* x0i w0i)))
+          (f64-vec-set i0 k1 (f64+ (f64* x0r w0i) (f64* x0i w0r)))
+          (f64-vec-set r1 k1 (f64- (f64* x1r w1r) (f64* x1i w1i)))
+          (f64-vec-set i1 k1 (f64+ (f64* x1r w1i) (f64* x1i w1r)))
+          (f64-vec-set r2 k1 (f64- (f64* x2r w2r) (f64* x2i w2i)))
+          (f64-vec-set i2 k1 (f64+ (f64* x2r w2i) (f64* x2i w2r)))
+          (f64-vec-set r3 k1 (f64- (f64* x3r w3r) (f64* x3i w3i)))
+          (f64-vec-set i3 k1 (f64+ (f64* x3r w3i) (f64* x3i w3r)))
+          (fx+ k1 1) nr))))
+
+  ;; Transposes and twiddle-multiplies all w columns of col-fft in 4-column hoisted batches (zero copy, GC64K-safe in arena).
+  (def- fourstep-tw-tile ((bre (vec f64-vec)) (bim (vec f64-vec)) (wre f64-vec) (wim f64-vec)
+                          (c0 i64) (u i64) (w i64) (nr i64) (packed-p bool)
+                          (acc-r (list f64-vec)) (acc-i (list f64-vec)))
+    -> (pair (list f64-vec) (list f64-vec))
+    (cond
+      ((fx>= u w) (cons acc-r acc-i))
+      ((and packed-p (fx> (fx+ c0 u) 0) (fx<= (fx+ u 4) w))
+       (let* ((c (fx+ c0 u)) (tb0 (fx* c nr)) (tb1 (fx+ tb0 nr)) (tb2 (fx+ tb1 nr)) (tb3 (fx+ tb2 nr))
+              (b0r (vec-ref bre 0)) (b0i (vec-ref bim 0))
+              (q (fourstep-tw-4cols-packed bre bim wre wim u tb0 tb1 tb2 tb3
+                   (f64-vec-set (f64-vec-make nr 0.0) 0 (f64-vec-ref b0r u))
+                   (f64-vec-set (f64-vec-make nr 0.0) 0 (f64-vec-ref b0i u))
+                   (f64-vec-set (f64-vec-make nr 0.0) 0 (f64-vec-ref b0r (fx+ u 1)))
+                   (f64-vec-set (f64-vec-make nr 0.0) 0 (f64-vec-ref b0i (fx+ u 1)))
+                   (f64-vec-set (f64-vec-make nr 0.0) 0 (f64-vec-ref b0r (fx+ u 2)))
+                   (f64-vec-set (f64-vec-make nr 0.0) 0 (f64-vec-ref b0i (fx+ u 2)))
+                   (f64-vec-set (f64-vec-make nr 0.0) 0 (f64-vec-ref b0r (fx+ u 3)))
+                   (f64-vec-set (f64-vec-make nr 0.0) 0 (f64-vec-ref b0i (fx+ u 3)))
+                   1 nr)))
+         (fourstep-tw-tile bre bim wre wim c0 (fx+ u 4) w nr packed-p
+           (cons (at q 6) (cons (at q 4) (cons (at q 2) (cons (at q 0) acc-r))))
+           (cons (at q 7) (cons (at q 5) (cons (at q 3) (cons (at q 1) acc-i)))))))
+      (t
+       (let* ((c (fx+ c0 u))
+              ((dre0 !f64-vec) (f64-vec-make nr 0.0))
+              ((dim0 !f64-vec) (f64-vec-make nr 0.0))
+              (col (if (fx= c 0)
+                     (fourstep-copy-col bre bim u dre0 dim0 0 nr)
+                     (fourstep-tw-col-lut bre bim wre wim u (if packed-p 1 c)
+                       (if packed-p (fx+ (fx* c nr) 1) c)
+                       (f64-vec-set dre0 0 (f64-vec-ref (vec-ref bre 0) u))
+                       (f64-vec-set dim0 0 (f64-vec-ref (vec-ref bim 0) u))
+                       1 nr))))
+         (fourstep-tw-tile bre bim wre wim c0 (fx+ u 1) w nr packed-p
+           (cons (car col) acc-r) (cons (cdr col) acc-i))))))
+
+  ;; Runs split + column Stockham FFT + 4-col hoisted twiddle-transpose for one tile inside ONE scoped arena (GC64K-safe).
+  (def- fourstep-one-tile ((in-re f64-vec) (in-im f64-vec) (wre f64-vec) (wim f64-vec)
+                           (pre f64-vec) (pim f64-vec) (nr i64) (nc i64) (c0 i64) (w i64)
+                           (packed-p bool) (real-p bool)) -> (pair (list f64-vec) (list f64-vec))
+    (with-arena
+      (let* ((rows (if real-p (split-real-rows in-re nr nc c0 w 0 nil nil)
+                     (let ((zw (f64-vec-make w 0.0)))
+                       (cons (split-rows-slice in-re zw nr nc c0 w) (split-rows-slice in-im zw nr nc c0 w)))))
+             (col-fft (stockham-rows-fwd-worker (car rows) (cdr rows) wre wim nr nc)))
+        (fourstep-tw-tile (car col-fft) (cdr col-fft) pre pim c0 0 w nr packed-p nil nil))))
+
+  ;; Prepends tile columns (already reversed) onto the accumulated reversed list in O(w) time.
+  (def- prepend-rev-list ((xs (list f64-vec)) (acc (list f64-vec))) -> (list f64-vec)
+    (rev-onto (reverse xs) acc))
+
+  ;; Deinterleaves just one working row of a real FFT into the batch, with no whole-input copies.
+  (def- pack-real-row ((x f64-vec) (re !f64-vec) (im !f64-vec) (src i64) (j i64) (w i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= j w)
+      (cons re im)
+      (pack-real-row x (put re j (at x src)) (put im j (at x (fx+ src 1))) (fx+ src 2) (fx+ j 1) w)))
+
+  ;; Packs a tile of adjacent pairs x[2*k], x[2*k+1] for the first complex Stockham pass.
+  (def- split-real-rows ((x f64-vec) (nr i64) (nc i64) (c0 i64) (w i64) (r i64)
+                          (ar (list f64-vec)) (ai (list f64-vec))) -> (pair (vec f64-vec) (vec f64-vec))
+    (if (fx>= r nr)
+      (cons (apply vec (reverse ar)) (apply vec (reverse ai)))
+      (let ((row (pack-real-row x (f64-vec-make w 0.0) (f64-vec-make w 0.0) (fxshl (fx+ (fx* r nc) c0) 1) 0 w)))
+        (split-real-rows x nr nc c0 w (fx+ r 1) (cons (car row) ar) (cons (cdr row) ai)))))
+
+  ;; Processes column tiles [c0, c0 + tile) of Step 1 (column FFTs) + fused Step 2/3 (twiddle + transpose).
+  (def- fourstep-pass1-tiles ((in-re f64-vec) (in-im f64-vec) (wre f64-vec) (wim f64-vec)
+                              (nr i64) (nc i64) (c0 i64) (tile i64)
+                              (pre f64-vec) (pim f64-vec) (packed-p bool) (real-p bool) (acc-r (list f64-vec)) (acc-i (list f64-vec)))
+    -> (pair (vec f64-vec) (vec f64-vec))
+    (if (fx>= c0 nc)
+      (cons (apply vec (reverse acc-r)) (apply vec (reverse acc-i)))
+      (let* ((w (if (fx< (fx- nc c0) tile) (fx- nc c0) tile))
+             (tw (fourstep-one-tile in-re in-im wre wim pre pim nr nc c0 w packed-p real-p)))
+        (fourstep-pass1-tiles in-re in-im wre wim nr nc (fx+ c0 w) tile pre pim packed-p real-p
+          (prepend-rev-list (car tw) acc-r) (prepend-rev-list (cdr tw) acc-i)))))
+
+  ;; Slices columns [r0, r0 + w) from each of nc row vectors into a tile for Step 4.
+  (def- slice-vec-rows ((rows (vec f64-vec)) (z f64-vec) (c i64) (nc i64) (r0 i64) (w i64)
+                        (acc (list f64-vec))) -> (vec f64-vec)
+    (if (fx>= c nc)
+      (apply vec (reverse acc))
+      (slice-vec-rows rows z (fx+ c 1) nc r0 w
+        (cons (copy-row-tmpl (vec-ref rows c) r0 z w) acc))))
+
+  ;; Runs Step 4 (C-point FFTs) across row tiles [r0, r0 + tile), returning tile outputs before allocating flat output.
+  (def- fourstep-pass2-collect ((tre (vec f64-vec)) (tim (vec f64-vec)) (wre f64-vec) (wim f64-vec)
+                                (zt f64-vec) (nr i64) (nc i64) (r0 i64) (tile i64)
+                                (acc (list (tuple i64 i64 (vec f64-vec) (vec f64-vec)))))
+    -> (list (tuple i64 i64 (vec f64-vec) (vec f64-vec)))
+    (if (fx>= r0 nr)
+      (reverse acc)
+      (let* ((w (if (fx< (fx- nr r0) tile) (fx- nr r0) tile))
+             (full-p (and (fx= r0 0) (fx= w nr)))
+             (zw (if (fx= w tile) zt (fp/alloc-zeros-f64 w)))
+             (sub-re (if full-p tre (slice-vec-rows tre zw 0 nc r0 w nil)))
+             (sub-im (if full-p tim (slice-vec-rows tim zw 0 nc r0 w nil)))
+             (y (stockham-rows-fwd sub-re sub-im wre wim nc nr)))
+        (fourstep-pass2-collect tre tim wre wim zt nr nc (fx+ r0 w) tile
+          (cons (vec r0 w (car y) (cdr y)) acc)))))
+
+  ;; Joins collected Step 4 tiles into one fresh nursery-resident !f64-vec (is-im selects imaginary rows).
+  (def- fourstep-join-tiles ((tiles (list (tuple i64 i64 (vec f64-vec) (vec f64-vec))))
+                             (dst !f64-vec) (nr i64) (nc i64) (is-im bool)) -> f64-vec
+    (if (null tiles)
+      dst
+      (let* ((t0 (car tiles))
+             (r0 (at t0 0))
+             (w (at t0 1))
+             (rows (if is-im (at t0 3) (at t0 2))))
+        (fourstep-join-tiles (cdr tiles) (join-rows-into rows dst 0 nc nr r0 w) nr nc is-im))))
+
+  ;; Keeps the packed-plan first dimension within one tile, so the second pass can use it as-is.
+  (def- fourstep-log-rows ((n i64)) -> i64
+    (let ((p (fxshr (fp/log2-exact n) 1))) (if (or (fx< p 8) (fx> n 1048576)) p 8)))
+
+  ;; Executes cache-tiled AVX2 Four-Step Radix-4 Stockham FFT for power-of-two n >= 4096.
+  ;; Allocates out-re and out-im one at a time AFTER all Stockham passes finish so both stay nursery-resident.
+  (def- fft-pow2-avx-fwd ((in-re f64-vec) (in-im f64-vec) (n i64)
+                           (wre f64-vec) (wim f64-vec) (pre f64-vec) (pim f64-vec) (real-p bool)) -> fp/ComplexVec
+    (let* ((pr (fourstep-log-rows n))
+           (nr (fxshl 1 pr))
+           (nc (fxshr n pr))
+           (tile (if (fx> nc 256) 256 nc))
+           (tile2 (if (fx> nr 256) 256 nr))
+           (zt2 (fp/alloc-zeros-f64 tile2))
+           (packed-p (and (fx= (f64-vec-len pre) n) (fx= (f64-vec-len pim) n)))
+           (p1 (fourstep-pass1-tiles in-re in-im wre wim nr nc 0 tile
+                 (if packed-p pre wre) (if packed-p pim wim) packed-p real-p nil nil))
+           (tiles (fourstep-pass2-collect (car p1) (cdr p1) wre wim zt2 nr nc 0 tile2 nil))
+           (out-re (fourstep-join-tiles tiles (f64-vec-make n 0.0) nr nc nil))
+           (out-im (fourstep-join-tiles tiles (f64-vec-make n 0.0) nr nc t)))
+      (fp/make-complexvec out-re out-im)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine 3: Bluestein's Chirp-Z Algorithm for Arbitrary Lengths N
+  ;; ---------------------------------------------------------------------------
+
+  ;; Writes padded Bluestein chirp filter b[0..m-1] with b[0]=1 and b[k]=b[m-k]=conj(chirp[k]).
+  (def- bluestein-fill-b ((cre f64-vec) (cim f64-vec) (bre !f64-vec) (bim !f64-vec)
+                          (k i64) (n i64) (m i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= k n)
+      (cons bre bim)
+      (let ((cr (f64-vec-ref cre k))
+            (ci (f64- 0.0 (f64-vec-ref cim k)))
+            (mk (fx- m k)))
+        (bluestein-fill-b cre cim
+          (f64-vec-set (f64-vec-set bre k cr) mk cr)
+          (f64-vec-set (f64-vec-set bim k ci) mk ci)
+          (fx+ k 1) n m))))
+
+  ;; Packs x[k] * chirp[k] for k in [0, n) into length-m zero-padded buffers (are, aim).
+  (def- bluestein-pack-a ((re f64-vec) (im f64-vec) (cre f64-vec) (cim f64-vec)
+                          (are !f64-vec) (aim !f64-vec) (k i64) (n i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= k n)
+      (cons are aim)
+      (let* ((xr (f64-vec-ref re k)) (xi (f64-vec-ref im k))
+             (cr (f64-vec-ref cre k)) (ci (f64-vec-ref cim k)))
+        (bluestein-pack-a re im cre cim
+          (f64-vec-set are k (f64- (f64* xr cr) (f64* xi ci)))
+          (f64-vec-set aim k (f64+ (f64* xr ci) (f64* xi cr)))
+          (fx+ k 1) n))))
+
+  ;; Unpacks first n elements of Bluestein convolution c[0..n-1] multiplied by chirp[k] (1/m already folded into bfft).
+  (def- bluestein-unpack ((cre-in f64-vec) (cim-in f64-vec) (chre f64-vec) (chim f64-vec)
+                          (ore !f64-vec) (oim !f64-vec) (k i64) (n i64)) -> fp/ComplexVec
+    (if (fx>= k n)
+      (fp/make-complexvec ore oim)
+      (let* ((cr (f64-vec-ref cre-in k))
+             (ci (f64-vec-ref cim-in k))
+             (wr (f64-vec-ref chre k))
+             (wi (f64-vec-ref chim k)))
+        (bluestein-unpack cre-in cim-in chre chim
+          (f64-vec-set ore k (f64- (f64* cr wr) (f64* ci wi)))
+          (f64-vec-set oim k (f64+ (f64* cr wi) (f64* ci wr)))
+          (fx+ k 1) n))))
+
+  ;; Dispatches a power-of-two forward FFT to AVX2 Four-Step Stockham (n >= 4096) or scalar Radix-4/2.
+  (def- fft-pow2-dispatch ((re f64-vec) (im f64-vec) (n i64)
+                            (wre f64-vec) (wim f64-vec) (br i64-vec)) -> fp/ComplexVec
+    (if (fx>= n 4096)
+      (fft-pow2-avx-fwd re im n wre wim wre (f64-vec-make 0 0.0) nil)
+      (fft-pow2-scalar-fwd re im n wre wim br 0)))
+
+  ;; Returns max(|re[i]|, |im[i]|) across 0..n-1 for overflow-safe Bluestein prescaling.
+  (def- cvec-max-abs ((re f64-vec) (im f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n)
+      best
+      (let* ((ar (let ((v (f64-vec-ref re i))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+             (ai (let ((v (f64-vec-ref im i))) (if (f64< v 0.0) (f64- 0.0 v) v)))
+             (m0 (if (f64> ar ai) ar ai)))
+        (cvec-max-abs re im (fx+ i 1) n (if (f64> m0 best) m0 best)))))
+
+  ;; Executes Bluestein core with 1/m folded into plan.bfft (zero intermediate overflow on normal scales).
+  (def- fft-bluestein-core ((re f64-vec) (im f64-vec) (plan fp/FftPlan)) -> fp/ComplexVec
+    (let* ((n (fp/fftplan-n plan))
+           (m (fp/fftplan-aux-len plan))
+           (chre (fp/fftplan-chirp-re plan))
+           (chim (fp/fftplan-chirp-im plan))
+           (twre (fp/fftplan-tw-re plan))
+           (twim (fp/fftplan-tw-im plan))
+           (br (fp/fftplan-bitrev plan))
+           ((az !f64-vec) (f64-vec-make m 0.0))
+           ((az2 !f64-vec) (f64-vec-make m 0.0))
+           (a (bluestein-pack-a re im chre chim az az2 0 n))
+           (af (fft-pow2-dispatch (car a) (cdr a) m twre twim br))
+           (prod (cvec-mul (fp/complexvec-re af) (fp/complexvec-im af)
+                           (fp/fftplan-bfft-re plan) (fp/fftplan-bfft-im plan)))
+           (conv-c (fft-pow2-dispatch (car prod) (f64-vec-scale (cdr prod) -1.0) m twre twim br)))
+      (bluestein-unpack (fp/complexvec-re conv-c) (f64-vec-scale (fp/complexvec-im conv-c) -1.0)
+        chre chim (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n)))
+
+  ;; Executes Bluestein forward FFT, applying exact power-of-two prescaling when max|x| > 1e150 to avoid intermediate overflow.
+  (def- fft-bluestein-fwd ((re f64-vec) (im f64-vec) (plan fp/FftPlan)) -> fp/ComplexVec
+    (let* ((n (fp/fftplan-n plan))
+           (amax (cvec-max-abs re im 0 n 0.0)))
+      (if (f64> amax 1.0e150)
+        (let* ((s-dn 1.3407807929942597e-154)
+               (s-up 7.458340731200207e+153)
+               (res (fft-bluestein-core (f64-vec-scale re s-dn) (f64-vec-scale im s-dn) plan)))
+          (fp/make-complexvec
+            (f64-vec-scale (fp/complexvec-re res) s-up)
+            (f64-vec-scale (fp/complexvec-im res) s-up)))
+        (fft-bluestein-core re im plan))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plan Creation & Public Forward / Inverse Execution Entrypoints
+  ;; ---------------------------------------------------------------------------
+
+  ;; Stores exact W_n^(c*k) in column traversal order so execution needs no strided twiddle reads.
+  (def- pack-fourstep-loop ((wre f64-vec) (wim f64-vec) (re !f64-vec) (im !f64-vec)
+                             (nr i64) (n i64) (dst i64) (k i64) (c i64) (phase i64)) -> (pair f64-vec f64-vec)
+    (cond
+      ((fx>= dst n) (cons re im))
+      ((fx>= k nr) (pack-fourstep-loop wre wim re im nr n dst 0 (fx+ c 1) 0))
+      (t (pack-fourstep-loop wre wim
+           (f64-vec-set re dst (f64-vec-ref wre phase))
+           (f64-vec-set im dst (f64-vec-ref wim phase))
+           nr n (fx+ dst 1) (fx+ k 1) c (fx+ phase c)))))
+
+  ;; Caps the additional plan storage at 16 MiB; larger FFTs use the same strided LUT as Bluestein.
+  (def- pack-fourstep ((tw (pair f64-vec f64-vec)) (n i64) (empty f64-vec)) -> (pair f64-vec f64-vec)
+    (if (and (fx>= n 4096) (fx<= n 1048576))
+      (pack-fourstep-loop (car tw) (cdr tw) (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+        (fxshl 1 (fourstep-log-rows n)) n 0 0 0 0)
+      (cons empty empty)))
+
+  ;; Builds the requested real tables only for lengths that can be used in a half-length transform.
+  (def fft-plan-create-for ((n i64) (mode sym)) -> (res/Result fp/FftPlan str)
+    (cond
+      ((fx<= n 0) (res/Err "fft: plan length must be positive"))
+      ((fx> n (fp/fft-max-len)) (res/Err "fft: plan length exceeds maximum limit"))
+      ((fp/is-pow2-p n)
+       (let* ((tw (fp/build-twiddles n))
+              (br (if (fx>= n 4096) (i64-vec-make 0 0) (fp/make-bitrev-table n)))
+              (emp (f64-vec-make 0 0.0))
+              (empty (cons emp emp))
+              (real-p (and (not (eq mode 'complex)) (fx>= n 2) (fx<= n (fxshr (fp/fft-max-len) 1))))
+              ;; Preserve the octant-symmetric table used by the vectorized forward unpack.
+              (avx-p (and real-p (not (eq mode 'inverse)) (fx<= n 524288)))
+              (rtw (if avx-p (fp/build-twiddles (fxshl n 1)) empty))
+              (rw-re (if avx-p (fp/copy-f64-range (car rtw) 0 n) emp))
+              (rw-im (if avx-p (fp/copy-f64-range (cdr rtw) 0 n) emp))
+              (rt (if (and real-p (or (not avx-p) (not (eq mode 'forward)))) (fp/build-real-twiddles n) empty))
+              (packed (pack-fourstep tw n emp)))
+         (res/Ok (fp/make-fftplan n 'pow2 (car tw) (cdr tw) br 0 rw-re rw-im
+                   (car packed) (cdr packed) (car rt) (cdr rt)))))
+      ((fx> n (fp/fft-max-bluestein-len))
+       (res/Err "fft: non-power-of-two plan length exceeds maximum Bluestein limit"))
+      (t
+       (let* ((m (fp/next-pow2 (fx- (fxshl n 1) 1)))
+              (tw (fp/build-twiddles m))
+              (br (if (fx>= m 4096) (i64-vec-make 0 0) (fp/make-bitrev-table m)))
+              (ch (fp/build-chirp n))
+              ((bz !f64-vec) (f64-vec-make m 0.0))
+              ((bz2 !f64-vec) (f64-vec-make m 0.0))
+              (b (bluestein-fill-b (car ch) (cdr ch) (f64-vec-set bz 0 1.0) bz2 1 n m))
+              (bf (fft-pow2-dispatch (car b) (cdr b) m (car tw) (cdr tw) br))
+              ;; Fold 1/m scale into bfft at plan time (pocketfft style) so Bluestein avoids intermediate overflow.
+              (inv-m (f64/ 1.0 (f64 m)))
+              (emp (f64-vec-make 0 0.0))
+              (rt (if (eq mode 'complex) (cons emp emp) (fp/build-real-twiddles n))))
+         (res/Ok (fp/make-fftplan n 'bluestein (car tw) (cdr tw) br m
+                   (car ch) (cdr ch)
+                   (f64-vec-scale (fp/complexvec-re bf) inv-m)
+                   (f64-vec-scale (fp/complexvec-im bf) inv-m) (car rt) (cdr rt)))))))
+
+  ;; Builds a reusable plan for either complex or real transforms of the corresponding length.
+  (def fft-plan-create ((n i64)) -> (res/Result fp/FftPlan str)
+    (fft-plan-create-for n 'both))
+
+  ;; Runs forward DFT on already-validated (re, im) of length plan.n.
+  (def fft-exec-fwd ((re f64-vec) (im f64-vec) (plan fp/FftPlan)) -> fp/ComplexVec
+    (let ((n (fp/fftplan-n plan)))
+      (cond
+        ((not (eq (fp/fftplan-kind plan) 'pow2)) (fft-bluestein-fwd re im plan))
+        ((fx>= n 4096)
+         (fft-pow2-avx-fwd re im n (fp/fftplan-tw-re plan) (fp/fftplan-tw-im plan)
+           (fp/fftplan-bfft-re plan) (fp/fftplan-bfft-im plan) nil))
+        (t (fft-pow2-scalar-fwd re im n
+             (fp/fftplan-tw-re plan) (fp/fftplan-tw-im plan) (fp/fftplan-bitrev plan) 0)))))
+
+  ;; Transforms adjacent real lanes by loading pairs directly into scalar butterflies or four-step tiles.
+  (def fft-exec-real-pairs ((x f64-vec) (plan fp/FftPlan)) -> fp/ComplexVec
+    (let ((n (fp/fftplan-n plan)) (wr (fp/fftplan-tw-re plan)) (wi (fp/fftplan-tw-im plan)))
+      (if (fx>= n 4096)
+        (fft-pow2-avx-fwd x x n wr wi (fp/fftplan-bfft-re plan) (fp/fftplan-bfft-im plan) t)
+        (fft-pow2-scalar-fwd x x n wr wi (fp/fftplan-bitrev plan) 1))))
+
+  ;; Runs inverse DFT via conj(FFT(conj(x))) / N on already-validated (re, im) of length plan.n.
+  (def fft-exec-inv ((re f64-vec) (im f64-vec) (plan fp/FftPlan)) -> fp/ComplexVec
+    (let* ((n (fp/fftplan-n plan))
+           (fwd (fft-exec-fwd re (f64-vec-scale im -1.0) plan))
+           (inv-n (f64/ 1.0 (f64 n))))
+      (fp/make-complexvec
+        (f64-vec-scale (fp/complexvec-re fwd) inv-n)
+        (f64-vec-scale (fp/complexvec-im fwd) (f64- 0.0 inv-n))))))

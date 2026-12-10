@@ -1,0 +1,295 @@
+;;; tests/browser/test_browser_r106.aln -- Regression guards for the AlienBrowser V5 accessibility tree, Find-in-Page
+;;; highlights and thick-stroke compositing. Group 1: A11yTree rects follow the LayoutBox tree structurally (layout
+;;; numbers neither the subtree of a media-hidden node nor the presentational children of leaf kinds, which used to
+;;; shift every later rect onto another node), and a hidden or zero-area control is never focusable, so the trusted
+;;; focus ring and Enter always land on the same visible control. Group 2: Find-in-Page highlight rects cover the
+;;; glyph rows the compositor paints (line baseline by + fs + i * (fs + fs / 3)). Group 3: DStrokeRect bands stay
+;;; inside the rect, so a dirty-tile repaint matches a full repaint and no pixel is blended twice. Group 4: js_vm runs
+;;; the `for` loops the JBC fast path compiles (a BAIL used to turn them into a SyntaxError), and an untaken block
+;;; holding a "{" or "}" string literal is skipped exactly (it used to swallow the rest of the script or run its tail).
+;;; Group 5 (R108): js_vm matches tokens by kind, so a "{" string statement in a taken block no longer opens a block
+;;; (which ran the untaken else), and string punctuation in a for header or body is a SyntaxError, as in V8.
+;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin /tmp/tr106 && /tmp/tr106 --call main
+
+(import result :as res)
+(import browser.limits :as lim)
+(import browser.aml_parse :as ap)
+(import browser.aml_ast :as ast)
+(import browser.layout :as lay)
+(import browser.paint :as pt)
+(import browser.a11y :as a11y)
+(import browser.reader :as rdr)
+(import browser.js_vm :as js)
+(import browser.js_compile :as jc)
+
+;; Counts a passing check, or prints the case name and poisons the count.
+(def check ((ok bool) (name str) (passed i64)) -> i64 !io
+  (if ok
+    (+ passed 1)
+    (progn
+      (print (cat "[FAIL] " name "\n"))
+      -1000000)))
+
+;; Parse src and lay it out in a w-px x 600 viewport (a parse failure fails the suite).
+(def laid-out ((src str) (w-px i64)) -> (pair ast/AmlDoc lay/LayoutBox)
+  (match (ap/aml-parse-opts src (lim/browser-default-limits))
+    ((res/Err e) (error (cat "FAIL: test_browser_r106 fixture does not parse: " e)))
+    ((res/Ok doc) (cons doc (lay/layout-aml-doc doc (lay/default-layout-env w-px 600))))))
+
+;; Rect of the first LayoutBox whose text is txt (a zero rect when absent).
+(def box-rect ((lb lay/LayoutBox) (txt str)) -> lay/RectQ4
+  (if (equal (lay/layoutbox-text lb) txt)
+    (lay/layoutbox-rect lb)
+    (box-rect-kids (lay/layoutbox-children lb) txt)))
+
+;; box-rect over a list of sibling boxes.
+(def box-rect-kids ((cs (list lay/LayoutBox)) (txt str)) -> lay/RectQ4
+  (if (null cs)
+    (lay/make-rectq4 0 0 0 0)
+    (let ((r (box-rect (car cs) txt)))
+      (if (> (lay/rectq4-w r) 0) r (box-rect-kids (cdr cs) txt)))))
+
+;; Structural equality of two Q4 rects.
+(def same-rect? ((a lay/RectQ4) (b lay/RectQ4)) -> bool
+  (and (= (lay/rectq4-x a) (lay/rectq4-x b)) (= (lay/rectq4-y a) (lay/rectq4-y b))
+       (= (lay/rectq4-w a) (lay/rectq4-w b)) (= (lay/rectq4-h a) (lay/rectq4-h b))))
+
+;; A11y node with accessible name nm (nil when absent).
+(def node-named ((tree a11y/A11yTree) (nm str) (i i64)) -> (? a11y/A11yNode)
+  (cond
+    ((>= i (a11y/a11ytree-node-count tree)) nil)
+    ((and (has (a11y/a11ytree-by-id tree) i) (equal (a11y/a11ynode-name (get (a11y/a11ytree-by-id tree) i)) nm))
+     (get (a11y/a11ytree-by-id tree) i))
+    (t (node-named tree nm (+ i 1)))))
+
+;; True when the a11y node named nm exists and carries the rect of the LayoutBox showing text txt.
+(def rect-follows? ((tree a11y/A11yTree) (lb lay/LayoutBox) (nm str) (txt str)) -> bool
+  (let ((nd (node-named tree nm 0)))
+    (and (not (null nd)) (> (lay/rectq4-w (box-rect lb txt)) 0)
+         (same-rect? (a11y/a11ynode-rect nd) (box-rect lb txt)))))
+
+;; Two-action page whose first control sits in a box hidden by `:media-max-w 100px` (display: none at 640 px).
+(def media-doc () -> str
+  (cat "(aml 1 (head (title \"T\") (caps none)) (state (n i64 0)) (update (on (Pay) (set n 1)) (on (Keep) (set n 2))) "
+       "(view (page (box :media-max-w 100px (btn :on-tap (Pay) \"Hidden pay\")) (btn :on-tap (Keep) \"Cancel\") "
+       "(p \"tail one\") (p \"tail two\"))))"))
+
+;; Group 1: accessibility tree rect binding and focusability.
+(def test-a11y ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (m640 (laid-out (media-doc) 640))
+         (t640 (a11y/a11y-build-tree (car m640) (cdr m640) lims))
+         (p (check (and (= (len (a11y/a11ytree-focus-order t640)) 1) (null (node-named t640 "Hidden pay" 0)))
+                   "r106-a11y-media-hidden-control-not-in-tree-or-focus-order" p0))
+         (s1 (match (a11y/a11y-focus-step t640 (a11y/a11y-focus-init t640) "Tab")
+               ((a11y/FocusMoved s) s)
+               (_ (a11y/a11y-focus-init t640))))
+         (aid1 (a11y/focusstate-active-id s1))
+         (foc (if (has (a11y/a11ytree-by-id t640) aid1) (get (a11y/a11ytree-by-id t640) aid1) (a11y/a11ytree-root t640)))
+         (p (check (and (equal (a11y/a11ynode-name foc) "Cancel")
+                        (same-rect? (a11y/a11ynode-rect foc) (box-rect (cdr m640) "Cancel"))
+                        (match (a11y/a11y-focus-step t640 s1 "Enter") ((a11y/FocusActivated _ aid _) (= aid 1)) (_ nil)))
+                   "r106-a11y-focus-ring-and-enter-hit-the-same-visible-control" p))
+         (p (check (rect-follows? t640 (cdr m640) "Cancel" "Cancel")
+                   "r106-a11y-rect-after-media-hidden-subtree-follows-layout" p))
+         (m80 (laid-out (media-doc) 80))
+         (t80 (a11y/a11y-build-tree (car m80) (cdr m80) lims))
+         (p (check (and (= (len (a11y/a11ytree-focus-order t80)) 2)
+                        (rect-follows? t80 (cdr m80) "Hidden pay" "Hidden pay")
+                        (rect-follows? t80 (cdr m80) "Cancel" "Cancel"))
+                   "r106-a11y-media-match-keeps-subtree-with-layout-rects" p))
+         (leaf (laid-out (cat "(aml 1 (head (title \"T\") (caps none)) (state (n i64 0)) (update (on (Pay) (set n 1)) "
+                              "(on (Keep) (set n 2))) (view (page (btn :on-tap (Pay) (span \"Pay\") (span \"now\")) "
+                              "(btn :on-tap (Keep) \"Cancel\") (p \"tail one\") (p \"tail two\"))))") 640))
+         (tl (a11y/a11y-build-tree (car leaf) (cdr leaf) lims)))
+    (check (and (= (len (a11y/a11ytree-focus-order tl)) 2) (rect-follows? tl (cdr leaf) "Cancel" "Cancel"))
+           "r106-a11y-rect-after-leaf-kind-children-follows-layout" p)))
+
+;; Baselines (Q4 y) of DisplayList text lines that hold "needle" at byte offset off.
+(def needle-baselines ((cs (list pt/DisplayCmd)) (off i64) (acc (list i64))) -> (list i64)
+  (if (null cs)
+    acc
+    (needle-baselines (cdr cs) off
+      (match (car cs)
+        ((pt/DDrawText _ y _ _ s)
+         (if (and (<= (+ off 6) (len s)) (equal (sub s off (+ off 6)) "needle")) (cons y acc) acc))
+        (_ acc)))))
+
+;; True when match m's highlight rect spans the 3x5 glyph rows [baseline - 5 * sc, baseline) of its painted line.
+(def covers-line? ((m rdr/FindMatch) (cmds (list pt/DisplayCmd)) (sc i64)) -> bool
+  (let* ((rc (rdr/findmatch-rect m))
+         (bls (needle-baselines cmds (rdr/findmatch-byte-off m) nil)))
+    (covers-any? rc bls sc)))
+
+;; covers-line? over candidate baselines.
+(def covers-any? ((rc lay/RectQ4) (bls (list i64)) (sc i64)) -> bool
+  (cond
+    ((null bls) nil)
+    ((and (<= (lay/rectq4-y rc) (- (car bls) (* sc 80))) (>= (+ (lay/rectq4-y rc) (lay/rectq4-h rc)) (car bls))) t)
+    (t (covers-any? rc (cdr bls) sc))))
+
+;; Every match in ms[i..] covers its painted line.
+(def all-cover? ((ms (vec rdr/FindMatch)) (i i64) (cmds (list pt/DisplayCmd)) (sc i64)) -> bool
+  (cond
+    ((>= i (len ms)) t)
+    ((covers-line? (at ms i) cmds sc) (all-cover? ms (+ i 1) cmds sc))
+    (t nil)))
+
+;; Group 2: Find-in-Page highlights sit on the matched glyphs on every wrapped line.
+(def test-find ((p0 i64)) -> i64 !io
+  (let* ((para (cat "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma "
+                    "tau upsilon phi chi psi omega needle alpha beta gamma delta epsilon zeta eta theta iota kappa "
+                    "lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega needle alpha beta gamma delta "
+                    "epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi "
+                    "omega needle"))
+         (doc (laid-out (cat "(aml 1 (head (title \"F\") (caps none)) (view (page (p \"" para "\"))))") 320))
+         (ms (rdr/findresult-matches (rdr/find-in-page (cdr doc) "needle" nil nil 16)))
+         (cmds (pt/build-display-list (cdr doc))))
+    (check (and (= (len ms) 3) (all-cover? ms 0 cmds 2))
+           "r106-find-highlights-cover-painted-glyph-rows-on-every-line" p0)))
+
+;; Opaque dark page background used by the paint checks.
+(def bgc () -> i64 270544127)
+
+;; RGBA byte k (0..3) of pixel (x, y) in a w-wide buffer.
+(def pxb ((b u8-vec) (w i64) (x i64) (y i64) (k i64)) -> i64
+  (u8-vec-ref b (+ (* (+ (* y w) x) 4) k)))
+
+;; Byte-for-byte buffer equality over n bytes.
+(def same-bytes? ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((>= i n) t)
+    ((not (= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (same-bytes? a b (+ i 1) n))))
+
+;; Frame of cmds behind a full-viewport opaque background in a w x h viewport.
+(def frame ((cmds (list pt/DisplayCmd)) (w i64) (h i64)) -> pt/ValidatedFrame
+  (pt/make-validatedframe "tab-0" 1 1 (lay/make-rectq4 0 0 (* w 16) (* h 16))
+    (cons (pt/DFillRect (lay/make-rectq4 0 0 (* w 16) (* h 16)) (bgc)) cmds) nil))
+
+;; Full repaint of f into a fresh unique w x h buffer (the backbuffer a dirty-tile repaint starts from).
+(def full! ((f pt/ValidatedFrame) (w i64) (h i64)) -> !u8-vec
+  (pt/compositor-paint-into-buf! (u8-vec-make (* w h 4) 7) f w h (bgc) nil (map) (lim/browser-default-limits)))
+
+;; Full repaint of f into a fresh w x h buffer.
+(def full ((f pt/ValidatedFrame) (w i64) (h i64)) -> u8-vec
+  (full! f w h))
+
+;; Group 3: thick DStrokeRect bands stay inside the rect.
+(def test-paint ((p0 i64)) -> i64 !io
+  (let* ((w 300) (h 40) (n (* w h 4))
+         (lims (lim/browser-default-limits))
+         ;; 1 px wide rect at x = 256 (tile 1) stroked 2 px wide: its right band used to start at x = 255 (tile 0).
+         (thick (pt/DStrokeRect (lay/make-rectq4 4096 64 16 320) 32 255))
+         (fa (frame nil w h))
+         (fb (frame (list thick) w h))
+         (bb (full fb w h))
+         (p (check (and (= (pxb bb w 255 10 0) 16) (= (pxb bb w 255 10 1) 32) (= (pxb bb w 256 10 0) 0)
+                        (= (pxb bb w 256 10 3) 255))
+                   "r106-paint-thick-stroke-paints-only-inside-its-rect" p0))
+         (dirty (pt/compositor-paint-dirty-tiles-indexed! (full! fa w h) fb (pt/compositor-build-tile-grid fb w h)
+                  (pt/compositor-tile-hashes fa w h) (pt/compositor-tile-hashes fb w h) w h (bgc) nil (map) lims))
+         (dirty0 (pt/compositor-paint-dirty-tiles! (full! fa w h) fb
+                   (pt/compositor-tile-hashes fa w h) (pt/compositor-tile-hashes fb w h) w h (bgc) nil (map) lims))
+         (p (check (and (same-bytes? dirty bb 0 n) (same-bytes? dirty0 bb 0 n))
+                   "r106-paint-dirty-tiles-match-full-repaint-for-thick-stroke" p))
+         ;; 12 x 4 px rect stroked 3 px wide in translucent red: top and bottom bands used to overlap on rows 11-12.
+         (fc (frame (list (pt/DStrokeRect (lay/make-rectq4 320 160 192 64) 48 4278190208)) w h))
+         (bc (full fc w h)))
+    (check (and (= (pxb bc w 25 12 0) 135) (= (pxb bc w 25 11 0) 135) (= (pxb bc w 25 10 0) 135)
+                (= (pxb bc w 25 13 0) 135) (= (pxb bc w 25 14 0) 16))
+           "r106-paint-translucent-thick-stroke-blends-each-pixel-once" p)))
+
+;; Value of variable nm after running src on js_vm (`fast?` selects the JBC fast path), or "ERR <msg>".
+(def js-var ((src str) (nm str) (fast? bool) (lims lim/BrowserLimits)) -> str
+  (let ((r0 (js/js-realm-new (map))))
+    (match (if fast? (jc/js-exec-fast src r0 lims) (js/js-exec-source src r0 lims))
+      ((res/Err e) (cat "ERR " e))
+      ((res/Ok p) (if (has (js/jsrealm-vars (cdr p)) nm) (js/js-val-to-str (get (js/jsrealm-vars (cdr p)) nm)) "undefined")))))
+
+;; True when s starts with prefix.
+(def starts? ((s str) (prefix str)) -> bool
+  (and (>= (len s) (len prefix)) (equal (sub s 0 (len prefix)) prefix)))
+
+;; Group 4: for-loops on js_vm (the JBC BAIL target) and string-literal braces in untaken blocks.
+(def test-js ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (sum "var s = 0; for (var i = 0; i < 5; i = i + 1) { s = s + i; }")
+         (p (check (and (equal (js-var sum "s" nil lims) "10") (equal (js-var sum "i" nil lims) "5")
+                        (equal (js-var sum "s" t lims) "10"))
+                   "r106-jsvm-runs-for-loops-like-the-jbc-fast-path" p0))
+         ;; 2^52 - 1 + 2 leaves the JBC safe-int range, so the fast path BAILs to js_vm mid-loop.
+         (big "var s = 4503599627370495; for (var i = 2; i < 3; i = i + 3) { s = s + i; }")
+         (p (check (and (equal (js-var big "s" t lims) "4503599627370497") (equal (js-var big "i" t lims) "5"))
+                   "r106-jbc-bail-inside-for-loop-falls-back-to-the-same-result" p))
+         (nest (cat "var s = 0; var t = \"x\"; for (var i = 0; i < 3; i = i + 1) { for (var j = 0; j < 2; j = j + 1) "
+                    "{ s = s + i * j; } } for (i = 9; i < 3; i = i + 1) { s = 100; }"))
+         (p (check (and (equal (js-var nest "s" nil lims) "3") (equal (js-var nest "j" nil lims) "2")
+                        (equal (js-var nest "i" nil lims) "9"))
+                   "r106-jsvm-nested-and-untaken-for-loops" p))
+         (tiny (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
+                 1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8
+                 2000 4000 1000 512 65536 500 8 32 4000 4 4 262144)))
+    (->> p
+      (check
+        (and (starts? (js-var "for (;;) { }" "s" nil tiny) "ERR ERR_VM_FUEL")
+             (starts? (js-var "var s = 0; for (s = 0; s < 3; s++) { }" "s" nil lims) "ERR SyntaxError")
+             (starts? (js-var "let i = 100; for (let i = 0; i < 3; i = i + 1) { }" "i" t lims) "ERR SyntaxError"))
+        "r106-jsvm-for-empty-header-exhausts-fuel-bad-step-and-let-head-fail-closed")
+      (check
+        (equal (js-var "var x = 0; if (2 < 1) { var s = \"{\"; } x = 1;" "x" nil lims) "1")
+        "r106-jsvm-untaken-block-with-open-brace-string-keeps-the-rest")
+      (check
+        (equal (js-var "var x = 0; if (2 < 1) { var s = \"}\"; x = 9; var u = \"{\"; } x = x + 1;" "x" nil lims) "1")
+        "r106-jsvm-untaken-block-with-close-brace-string-never-runs")
+      (check
+        (equal (js-var "var x = 0; if (1 < 2) { \"}\"; x = 1; } x = x + 1;" "x" nil lims) "2")
+        "r106-jsvm-close-brace-string-statement-does-not-end-a-taken-block"))))
+
+;; Value of nm after src on both the js_vm AST path and the JBC fast path when they agree, else "MISMATCH".
+(def js-both ((src str) (nm str) (lims lim/BrowserLimits)) -> str
+  (let ((a (js-var src nm nil lims)) (f (js-var src nm t lims)))
+    (if (equal a f) a (cat "MISMATCH ast=" a " jbc=" f))))
+
+;; Group 5: only the lexer's token kind says what a token is, so a string literal spelling punctuation or a keyword
+;; ("{", ";", "=", "else", "catch", ...) stays a plain value and never opens, ends or shapes a statement (R107).
+(def test-js-kinds ((p0 i64)) -> i64 !io
+  (let ((lims (lim/browser-default-limits)))
+    (->> p0
+      (check
+        (equal (js-both (cat "var x = 0; for (var i = 0; i < 1; i = i + 1) {\n"
+                             "  if (1 < 2) { \"{\"; x = 1; } else { x = 99; }\n}") "x" lims) "1")
+        "r108-jsvm-open-brace-string-statement-never-runs-the-untaken-else")
+      (check
+        (equal (js-both "var x = 0; if (1 < 2) { \"{\"; x = 1; } x = x + 1;" "x" lims) "2")
+        "r108-jsvm-open-brace-string-statement-does-not-open-a-block")
+      (check
+        (starts? (js-both "var x = 0; for (var i = 0; i < 1; i = i + 1) \"{\" x = 1; }" "x" lims) "ERR SyntaxError")
+        "r108-jsvm-for-body-string-brace-is-a-syntax-error")
+      (check
+        (starts? (js-both "var x = 0; for (var i = 0; i < 1; i \"=\" 1) { x = 1; }" "x" lims) "ERR SyntaxError")
+        "r108-jsvm-for-step-string-equals-is-a-syntax-error")
+      (check
+        (starts? (js-both "var x = 0; for (var i = 0; i < 1; i = i + 1 \";\") { x = 1; }" "x" lims) "ERR SyntaxError")
+        "r108-jsvm-for-step-string-semicolon-is-a-syntax-error")
+      (check
+        (and (equal (js-both "var x = 0; if (1 < 2) { x = 1; } \"else\"; { x = x + 1; }" "x" lims) "2")
+             (equal (js-both "var x = 0; x \"=\" 5;" "x" lims) "0")
+             (equal (js-both "var o = {\"}\": 1, \"{\": 2}; var x = o[\"}\"] + o[\"{\"];" "x" lims) "3")
+             (starts? (js-both "var x = 0; var \"x\" = 5;" "x" lims) "ERR SyntaxError")
+             (starts? (js-both "var x = (1 \")\";" "x" lims) "ERR SyntaxError")
+             (starts? (js-both "var x = [1 \",\" 2];" "x" lims) "ERR SyntaxError")
+             (starts? (js-both "var x = 0; if (1 < 0) { x = 1; } else \"{\" x = 2; }" "x" lims) "ERR SyntaxError")
+             (starts? (js-both "var x = 0; try { throw 1; } catch \"(\" e \")\" \"{\" x = 1; }" "x" lims) "ERR SyntaxError")
+             (starts? (js-both "var x = 0; try { x = 1; } \"catch\" (e) { x = 2; }" "x" lims) "ERR SyntaxError"))
+        "r108-jsvm-string-literals-never-act-as-keywords-or-punctuation"))))
+
+;; main.
+(def main () -> i64 !io
+  (let* ((p1 (test-a11y 0))
+         (p2 (test-find p1))
+         (p3 (test-paint p2))
+         (p4 (test-js-kinds (test-js p3))))
+    (if (< p4 0)
+      (error "FAIL: test_browser_r106 failed")
+      (progn (print (cat "[PASS] test_browser_r106: " (str p4) "/" (str p4) " regression checks PASSED\nALL_TESTS_PASSED\n")) 0))))

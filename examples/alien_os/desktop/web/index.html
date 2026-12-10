@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob:; style-src 'self'; connect-src 'self'; worker-src 'self' blob:; img-src 'self' blob: data:; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>AlienOS Shell (Zero-Server T3-Wasm)</title>
+  <link rel="stylesheet" href="./desktop.css" />
+</head>
+<body>
+  <main id="shell-root" class="shell-root">
+    <header id="shell-bar" class="shell-bar" role="toolbar" aria-label="AlienOS Shell Controls">
+      <div id="lock-controls" class="control-group">
+        <input id="unlock-passphrase" class="pass-input" type="password" autocomplete="off" placeholder="Passphrase" aria-label="Unlock passphrase" />
+        <button id="btn-unlock" class="ctrl-btn" type="button">Unlock</button>
+      </div>
+      <div id="app-controls" class="control-group">
+        <button id="btn-launcher" class="ctrl-btn ctrl-btn-accent" type="button">Launcher</button>
+        <button id="btn-launch-files" class="ctrl-btn" type="button">AlienFiles</button>
+        <button id="btn-launch-pic" class="ctrl-btn" type="button">AlienPic</button>
+        <button id="btn-launch-inspector" class="ctrl-btn" type="button">Inspector</button>
+        <button id="btn-launch-browser" class="ctrl-btn" type="button">AlienBrowser</button>
+        <button id="btn-photo-picker" class="ctrl-btn" type="button">Photo Picker</button>
+        <button id="btn-camera" class="ctrl-btn" type="button">Camera</button>
+        <button id="btn-audio-chime" class="ctrl-btn" type="button">Chime</button>
+        <button id="btn-stats-hud" class="ctrl-btn" type="button" aria-pressed="false">Stats</button>
+        <button id="btn-sys-menu" class="ctrl-btn" type="button">SAK Menu</button>
+        <button id="btn-lock-sak" class="ctrl-btn ctrl-btn-warn" type="button">Lock / SAK</button>
+      </div>
+      <span id="shell-status" class="shell-status" aria-live="polite">Locked</span>
+      <span id="telemetry-hud" class="telemetry-hud" hidden aria-live="off"></span>
+    </header>
+    <div id="canvas-stage" class="canvas-stage">
+      <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="AlienOS Shell Display"></canvas>
+    </div>
+    <input id="ime-proxy" class="ime-proxy" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true" tabindex="-1" />
+  </main>
+  <script type="module" src="./desktop_host.mjs"></script>
+</body>
+</html>

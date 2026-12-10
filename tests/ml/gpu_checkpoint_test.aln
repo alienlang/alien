@@ -1,0 +1,507 @@
+;;; Run from the repository root with the CUDA runtime built.
+;;;   build/alien --file tests/ml/gpu_checkpoint_test.aln --lib-dir lib --bin /tmp/out_bin_s20 -O2
+;;;   /tmp/out_bin_s20 --call main
+;;;   /tmp/out_bin_s20 --call main -- parity [dump]
+;;;   /tmp/out_bin_s20 --call main -- bench L D B S eager|checkpoint [iters] [f32|bf16]
+;;; Set CUDA_VISIBLE_DEVICES=1 and take /tmp/alien-swarm/gpu1.lock on the benchmark GPU host.
+;;; Large eager DAGs can exceed the runtime's batch op limit.
+
+(import bench :as bench)
+(import sjson :as j)
+(import str :as s)
+(import ml.autograd :as ag)
+(import ml.cuda_checkpoint :as ck)
+(import ml.cuda_graph :as cg)
+(import ml.exec_rt :as xrt)
+(import ml.nn :as nn)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.shape :as sh)
+(import ml.tensor :as ten)
+
+;; Raises a named failure at the point a CUDA or numerical invariant is violated.
+(def- require ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "checkpoint test failed for " label))))
+
+;; Unwraps an RPC result, retaining the operation and daemon message on failure.
+(def- checked ((label str) (result (pair sym any))) -> any
+  (if (eq (car result) 'ok)
+    (cdr result)
+    (error (cat label " failed. " (str (cdr result))))))
+
+;; Extracts an integer metric from daemon INFO and fails on a missing field.
+(def- info-int! ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let ((value (s/parse-int-strict (get-or (checked "INFO" (rt/rt-info sess)) key ""))))
+    (if (null value) (error (cat "INFO missing " key)) value)))
+
+;; Releases every owned Tensor in a PyTree.
+(def- free-tree! ((sess rt/RtSession) (tree any)) -> bool (!io !net !try)
+  (let ((_freed (ag/tree-map
+                  (lambda ((tn ten/Tensor)) -> any
+                    (checked "FREE" (rt/rt-free sess (ten/tensor-rt-handle tn))))
+                  tree)))
+    t))
+
+;; Checks both runtime handle and blob tables after cleaning up a test.
+(def- require-empty! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (and (require "active_handles == 0" (fx= 0 (info-int! sess "active_handles")))
+       (require "active_blobs == 0" (fx= 0 (info-int! sess "active_blobs")))))
+
+;; Uses ordered names so an external reference can recreate the same parameters.
+(def- block-keys () -> (list str)
+  '("norm1.w" "attn.wq" "attn.wk" "attn.wv" "attn.wo" "norm2.w"
+    "mlp.w_gate" "mlp.w_up" "mlp.w_down"))
+
+;; Provides the stock MiniGPT block's weight shapes in canonical key order.
+(def- block-shapes ((d i64)) -> (list (list i64))
+  (let ((model (list d d))
+        (up (list (fx* 4 d) d))
+        (down (list d (fx* 4 d))))
+    (list (list d) model model model model (list d) up up down)))
+
+;; Generates a small reproducible nonconstant fixture for an independent reference.
+(def- modular-values ((i i64) (stop i64) (stride i64) (offset i64)
+                      (modulus i64) (shift i64) (denom f64)
+                      (acc (list f64))) -> (list f64)
+  (if (fx= i stop)
+    (reverse acc)
+    (let* ((term (fxmod (fx+ (fx* stride i) offset) modulus))
+           (value (f64/ (f64 (fx- term shift)) denom)))
+      (modular-values (fx+ i 1) stop stride offset modulus shift denom (cons value acc)))))
+
+;; Initializes one dense parameter on device for benchmarks, or from exact small fixtures for parity.
+(def- make-weight! ((sess rt/RtSession) (shape (list i64)) (salt i64) (dt sym)
+                    (bench-mode bool)) -> ten/Tensor (!io !fs !net !try)
+  (if (null (cdr shape))
+    (let ((h (checked "gain fill" (rt/rt-fill sess dt (car shape) 1.0))))
+      (ten/tensor-from-rt-handle h dt shape))
+    (let* ((count (sh/shape-numel shape))
+           (root (f64sqrt (f64 (car (cdr shape)))))
+           (tn (if bench-mode
+                 (let* ((idx (ten/tensor-arange count 'f32))
+                        (phase (ops/t-add (ops/t-mul idx (ten/tensor-full nil 'f32 1.7))
+                                         (ten/tensor-full nil 'f32 (f64 salt))))
+                        (pseudo (ops/t-sin (ops/t-mul (ops/t-sin phase)
+                                           (ten/tensor-full nil 'f32 43758.5453))))
+                        (weight (ops/t-mul pseudo (ten/tensor-full nil 'f32 (f64/ 1.4142135623730951 root)))))
+                   (ten/t-reshape weight shape))
+                 (ten/tensor-from-f32-list shape
+                   (modular-values 0 count 17 (fx* salt 7) 31 15 (f64* 32.0 root) nil)))))
+      (car (checked "realize weight" (xrt/ml-run! sess (list (ops/t-cast tn dt)) nil))))))
+
+;; Initializes one block with separate handles for every parameter.
+(def- make-weights! ((sess rt/RtSession) (dt sym) (bench-mode bool) (keys (list str))
+                     (shapes (list (list i64))) (salt i64) (acc (map str ten/Tensor)))
+  -> (map str ten/Tensor) (!io !fs !net !try)
+  (if (null keys)
+    acc
+    (let ((weight (make-weight! sess (car shapes) salt dt bench-mode)))
+      (make-weights! sess dt bench-mode (cdr keys) (cdr shapes) (fx+ salt 1)
+                     (put acc (car keys) weight)))))
+
+;; Builds a distinct parameter map for each Transformer layer.
+(def- make-stack! ((sess rt/RtSession) (dt sym) (bench-mode bool) (d i64) (i i64)
+                   (depth i64) (acc (list (map str ten/Tensor))))
+  -> (list (map str ten/Tensor)) (!io !fs !net !try)
+  (if (fx= i depth)
+    (reverse acc)
+    (let ((weights (make-weights! sess dt bench-mode (block-keys) (block-shapes d)
+                                 (fx+ 1 (fx* 9 i)) (map))))
+      (make-stack! sess dt bench-mode d (fx+ i 1) depth (cons weights acc)))))
+
+;; Realizes one streamable input slice, using an offset so distinct microbatches agree with the full batch.
+(def- make-input! ((sess rt/RtSession) (dt sym) (batch i64) (seq i64) (d i64)
+                   (offset i64) (bench-mode bool)) -> ten/Tensor (!io !fs !net !try)
+  (let* ((shape (list batch seq d))
+         (count (sh/shape-numel shape))
+         (first (fx* offset (fx* seq d)))
+         (tn (if bench-mode
+               (ten/t-reshape
+                 (ops/t-sin (ops/t-mul (ten/tensor-arange count 'f32)
+                                      (ten/tensor-full nil 'f32 0.618034)))
+                 shape)
+               (ten/tensor-from-f32-list shape
+                 (modular-values first (fx+ first count) 7 0 23 11 32.0 nil)))))
+    (car (checked "realize input" (xrt/ml-run! sess (list (ops/t-cast tn dt)) nil)))))
+
+;; Converts local fixture names to flat keys used by the stock block.
+(def- nn-weights ((keys (list str)) (weights (map str ten/Tensor))
+                   (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null keys)
+    acc
+    (nn-weights (cdr keys) weights (put acc (cat "." (car keys)) (get weights (car keys))))))
+
+;; Applies a single pure Transformer block, accepting the checkpoint parameter PyTree.
+(def- block-fn ((heads i64)) -> (fn (any ten/Tensor) ten/Tensor !pure)
+  (lambda ((weights any) (x ten/Tensor)) -> ten/Tensor
+    (nn/transformer-block-fwd (nn-weights (block-keys) weights (map)) "" heads 10000.0 1.0e-5 x)))
+
+;; Builds the layer descriptors in forward order, borrowing the initialized parameters.
+(def- layer-stack ((weights (list (map str ten/Tensor))) (heads i64)
+                   (acc (list ck/CheckpointLayer))) -> (list ck/CheckpointLayer)
+  (if (null weights)
+    (reverse acc)
+    (layer-stack (cdr weights) heads (cons (ck/checkpoint-layer (block-fn heads) (car weights)) acc))))
+
+;; Builds an ordinary full-length forward DAG for the uncheckpointed reference.
+(def- stack-forward ((weights (list (map str ten/Tensor))) (heads i64)
+                     (x ten/Tensor)) -> ten/Tensor
+  (if (null weights)
+    x
+    (stack-forward (cdr weights) heads ((block-fn heads) (car weights) x))))
+
+;; Leaves the loss in f32 for BF16 inputs so autograd has a floating-point scalar seed.
+(def- squared-mean ((y ten/Tensor)) -> ten/Tensor
+  (let ((widened (ops/t-cast y 'f32)))
+    (ops/t-mean (ops/t-mul widened widened) nil nil)))
+
+;; Reconstructs the original gradient tree from its ordered materialized leaves.
+(def- zip-weights ((keys (list str)) (leaves (list ten/Tensor)) (acc (map str ten/Tensor)))
+  -> (pair (map str ten/Tensor) (list ten/Tensor))
+  (if (null keys)
+    (cons acc leaves)
+    (zip-weights (cdr keys) (cdr leaves) (put acc (car keys) (car leaves)))))
+
+;; Extracts a flat list of per-layer gradient PyTrees, preserving all canonical parameter keys.
+(def- zip-stack ((template (list (map str ten/Tensor))) (leaves (list ten/Tensor))
+                  (acc (list (map str ten/Tensor)))) -> (list (map str ten/Tensor))
+  (if (null template)
+    (let ((_left (require "all eager gradient leaves assigned" (null leaves)))) (reverse acc))
+    (let ((p (zip-weights (s/sort-strings (map-keys (car template))) leaves (map))))
+      (zip-stack (cdr template) (cdr p) (cons (car p) acc)))))
+
+;; Returns realized loss, input cotangent, and parameter gradients from one full forward/backward DAG.
+(def- eager-step! ((sess rt/RtSession) (weights (list (map str ten/Tensor)))
+                    (heads i64) (x ten/Tensor)) -> (list any) (!io !fs !net !try)
+  (let* ((vg (ag/value-and-grad
+               (lambda ((inputs any)) -> ten/Tensor
+                 (squared-mean (stack-forward (at inputs 1) heads (at inputs 0))))
+               (vec x weights)))
+         (leaves (ag/tree-leaves (cdr vg)))
+         (gpu (checked "eager full graph" (xrt/ml-run! sess (cons (car vg) leaves) nil))))
+    (list (car gpu) (car (cdr gpu)) (zip-stack weights (cdr (cdr gpu)) nil))))
+
+;; Downloads one tensor for elementwise parity checks on the tiny tests.
+(def- download! ((sess rt/RtSession) (tn ten/Tensor)) -> (list f64) (!io !fs !net !try)
+  (checked "download" (xrt/ml-to-host-list! sess tn)))
+
+;; Measures the largest elementwise difference and rejects non-finite differences.
+(def- max-difference ((a (list f64)) (b (list f64)) (maximum f64)) -> f64
+  (if (null a)
+    maximum
+    (let* ((delta (num/f64-abs (f64- (car a) (car b))))
+           (_finite (require "finite tensor difference" (num/f64-finite-p delta))))
+      (max-difference (cdr a) (cdr b) (if (f64> delta maximum) delta maximum)))))
+
+;; Compares every host tensor leaf and checks that both gradient trees have the same lengths.
+(def- max-tree-difference ((a (list (list f64))) (b (list (list f64)))) -> f64
+  (if (null a)
+    (let ((_same (require "gradient tree size" (null b)))) 0.0)
+    (let* ((_size (require "gradient tensor size" (and (pairp b) (fx= (len (car a)) (len (car b))))))
+           (diff (max-difference (car a) (car b) 0.0))
+           (rest (max-tree-difference (cdr a) (cdr b))))
+      (if (f64> diff rest) diff rest))))
+
+;; Downloads a flat tensor list in canonical order.
+(def- host-tensors! ((sess rt/RtSession) (tensors (list ten/Tensor))
+                     (acc (list (list f64)))) -> (list (list f64)) (!io !fs !net !try)
+  (if (null tensors)
+    (reverse acc)
+    (host-tensors! sess (cdr tensors) (cons (download! sess (car tensors)) acc))))
+
+;; Downloads all leaves in autograd's canonical traversal order.
+(def- host-tree! ((sess rt/RtSession) (tree any)) -> (list (list f64)) (!io !fs !net !try)
+  (host-tensors! sess (ag/tree-leaves tree) nil))
+
+;; Reports one maximum and checks a strict absolute tolerance.
+(def- check-diff ((name str) (diff f64) (tol f64)) -> bool !io
+  (progn
+    (print (cat name " max_abs_diff=" (str diff)))
+    (require name (f64< diff tol))))
+
+;; Converts parameter gradients to arrays in the external reference format.
+(def- dump-gradients! ((sess rt/RtSession) (dp (list (map str ten/Tensor)))
+                       (acc (list any))) -> vec (!io !fs !net !try)
+  (if (null dp)
+    (apply vec (reverse acc))
+    (let ((layer (ag/tree-map
+                   (lambda ((tn ten/Tensor)) -> vec (apply vec (download! sess tn)))
+                   (car dp))))
+      (dump-gradients! sess (cdr dp) (cons layer acc)))))
+
+;; Emits loss, dX and every parameter gradient for elementwise comparison with PyTorch.
+(def- dump-parity! ((sess rt/RtSession) (dt sym) (step (list any))) -> bool (!io !fs !net !try)
+  (let* ((payload (put (map) "dtype" (str dt)))
+         (payload (put payload "loss" (car (download! sess (at step 0)))))
+         (payload (put payload "dx" (apply vec (download! sess (at step 1)))))
+         (payload (put payload "dp" (dump-gradients! sess (at step 2) nil))))
+    (print (cat "S20_PARITY " (j/encode payload)))
+    t))
+
+;; Compares the checkpointed loss, dX, and all 36 parameter gradients bit for bit when possible.
+(def- parity! ((sess rt/RtSession) (dt sym) (dump bool)) -> bool (!io !fs !net !try)
+  (let* ((weights (make-stack! sess dt nil 16 0 4 nil))
+         (x (make-input! sess dt 2 5 16 0 nil))
+         (layers (layer-stack weights 2 nil))
+         (eager (eager-step! sess weights 2 x))
+         (actual (checked "checkpointed full stack" (ck/checkpoint-sequential sess layers x squared-mean)))
+         (tol (if (eq dt 'bf16) 0.001 0.00001))
+         (_loss (check-diff (cat (str dt) " loss")
+                  (max-tree-difference (host-tree! sess (at eager 0)) (host-tree! sess (at actual 0))) tol))
+         (_dx (check-diff (cat (str dt) " input gradient")
+                (max-tree-difference (host-tree! sess (at eager 1)) (host-tree! sess (at actual 1))) tol))
+         (_dp (check-diff (cat (str dt) " all parameter gradients")
+                (max-tree-difference (host-tree! sess (at eager 2)) (host-tree! sess (at actual 2))) tol))
+         (_dump (if dump (dump-parity! sess dt actual) t))
+         (_free (free-tree! sess (list weights x eager actual))))
+    (require-empty! sess)))
+
+;; Warms then captures each local forward and backward, replays twice, and compares every output.
+(def- graph-stack! ((sess rt/RtSession) (layers (list ck/CheckpointLayer)) (x ten/Tensor)
+                     (dy ten/Tensor) (index i64)) -> bool (!io !fs !net !try)
+  (if (null layers)
+    (free-tree! sess (list x dy))
+    (let* ((layer (car layers))
+           (expected-y (checked "warm graph forward" (ck/checkpoint-forward! sess layer x)))
+           (expected-bwd (checked "warm graph backward" (ck/checkpoint-backward! sess layer x dy)))
+           (_start-fwd (checked "begin forward capture" (cg/cg-begin! sess)))
+           (y (checked "capture forward" (ck/checkpoint-forward! sess layer x)))
+           (forward-graph (checked "end forward capture" (cg/cg-end! sess)))
+           (_run-fwd (checked "replay forward" (cg/cg-run! sess forward-graph t 2)))
+           (_end-fwd (checked "free forward graph" (cg/cg-free! sess forward-graph)))
+           (_start-bwd (checked "begin backward capture" (cg/cg-begin! sess)))
+           (bwd (checked "capture backward" (ck/checkpoint-backward! sess layer x dy)))
+           (backward-graph (checked "end backward capture" (cg/cg-end! sess)))
+           (_run-bwd (checked "replay backward" (cg/cg-run! sess backward-graph t 2)))
+           (_end-bwd (checked "free backward graph" (cg/cg-free! sess backward-graph)))
+           (_check (check-diff (cat "CUDA Graph layer " (str index) " forward and backward")
+                     (max-tree-difference (host-tree! sess (list expected-y expected-bwd))
+                                          (host-tree! sess (list y bwd))) 0.00001))
+           (_free (free-tree! sess (list x expected-y expected-bwd bwd))))
+      (graph-stack! sess (cdr layers) y dy (fx+ index 1)))))
+
+;; Exercises real CUDA Graph capture through each checkpoint phase.
+(def- graph-test! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((weights (make-stack! sess 'f32 nil 16 0 4 nil))
+         (x (make-input! sess 'f32 2 5 16 0 nil))
+         (dy (make-input! sess 'f32 2 5 16 2 nil))
+         (_run (graph-stack! sess (layer-stack weights 2 nil) x dy 0))
+         (_free (free-tree! sess weights)))
+    (require-empty! sess)))
+
+;; Supplies only the current microbatch and transfers its loss and gradient tree to the accumulator.
+(def- microbatch-step! ((sess rt/RtSession) (layers (list ck/CheckpointLayer)) (i i64))
+  -> (pair sym any) (!io !fs !net !try)
+  (let* ((odd (fxmod i 2))
+         (samples (fx+ 1 odd))
+         (offset (fx+ (fx* 3 (fx/ i 2)) odd))
+         (x (make-input! sess 'f32 samples 5 16 offset nil))
+         (step (ck/checkpoint-sequential sess layers x squared-mean))
+         (_free-x (free-tree! sess x)))
+    (if (eq (car step) 'err)
+      step
+      (let* ((parts (cdr step))
+             (_free-dx (free-tree! sess (at parts 1))))
+        (cons 'ok (list (at parts 0) (at parts 2) samples))))))
+
+;; Compares weighted accumulation of uneven microbatches to the equivalent full batch.
+(def- microbatch-count! ((sess rt/RtSession) (weights (list (map str ten/Tensor)))
+                          (layers (list ck/CheckpointLayer)) (n i64))
+  -> i64 (!io !fs !net !try)
+  (let* ((batch (fx* 3 (fx/ n 2)))
+         (x (make-input! sess 'f32 batch 5 16 0 nil))
+         (ref (eager-step! sess weights 2 x))
+         (ref-host (host-tree! sess (list (at ref 0) (at ref 2))))
+         (_free-ref (free-tree! sess (list ref x)))
+         (_reset (checked "reset microbatch peak" (rt/rt-reset-peak sess)))
+         (actual (checked "microbatch accumulation"
+                   (ck/accum-microbatches! sess n
+                     (lambda ((i i64)) -> (pair sym any)
+                       (microbatch-step! sess layers i)))))
+         (peak (info-int! sess "peak_bytes"))
+         (diff (max-tree-difference ref-host (host-tree! sess actual)))
+         (_ok (check-diff (cat (str n) " uneven microbatches") diff 0.00001))
+         (_report (print (cat "microbatches=" (str n) " peak_bytes=" (str peak))))
+         (_free (free-tree! sess actual)))
+    peak))
+
+;; Verifies flat logical peak memory as the number of streamed microbatches quadruples.
+(def- microbatch-test! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((weights (make-stack! sess 'f32 nil 16 0 2 nil))
+         (layers (layer-stack weights 2 nil))
+         (peak4 (microbatch-count! sess weights layers 4))
+         (peak8 (microbatch-count! sess weights layers 8))
+         (peak16 (microbatch-count! sess weights layers 16))
+         (_flat (require "flat microbatch peak bytes" (and (fx= peak4 peak8) (fx= peak4 peak16))))
+         (handles (info-int! sess "active_handles"))
+         (depth (info-int! sess "epoch_depth"))
+         (failure (ck/accum-microbatches! sess 2
+                    (lambda ((i i64)) -> (pair sym any)
+                      (let ((step (microbatch-step! sess layers i)))
+                        (if (and (eq (car step) 'ok) (fx= i 1))
+                          (cons 'err "requested second microbatch failure")
+                          step)))))
+         (_failure (require "second microbatch error is returned"
+                     (and (eq (car failure) 'err)
+                          (equal (cdr failure) "requested second microbatch failure"))))
+         (_rollback (require "failed accumulation restored runtime handles and epoch"
+                      (and (fx= handles (info-int! sess "active_handles"))
+                           (fx= depth (info-int! sess "epoch_depth")))))
+         (_free (free-tree! sess weights)))
+    (print "second microbatch failure rolled back")
+    (require-empty! sess)))
+
+;; Allocates distinct device scalars for a layer with more than 240 VJP outputs.
+(def- scalar-params! ((sess rt/RtSession) (n i64) (acc (list ten/Tensor)))
+  -> (list ten/Tensor) (!io !net !try)
+  (if (fx= n 0)
+    acc
+    (let ((h (checked "scalar fill" (rt/rt-fill sess 'f32 1 1.0))))
+      (scalar-params! sess (fx- n 1) (cons (ten/tensor-from-rt-handle h 'f32 nil) acc)))))
+
+;; Uses every parameter in one scalar output so each requested gradient is live.
+(def- add-params ((params (list ten/Tensor)) (x ten/Tensor)) -> ten/Tensor
+  (if (null params)
+    x
+    (add-params (cdr params) (ops/t-add x (car params)))))
+
+;; Confirms epoch export supports the full batch output range used by large PyTrees.
+(def- wide-epoch-test! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((params (scalar-params! sess 240 nil))
+         (input-and-cotangent (scalar-params! sess 2 nil))
+         (layer (ck/checkpoint-layer (lambda ((p any) (x ten/Tensor)) -> ten/Tensor
+                                       (add-params p x))
+                                     params))
+         (bwd (checked "241 backward outputs"
+                (ck/checkpoint-backward! sess layer (car input-and-cotangent)
+                                         (cadr input-and-cotangent))))
+         (dp (ag/tree-leaves (cadr bwd)))
+         (_outputs (require "240 returned parameter gradients" (fx= 240 (len dp))))
+         (_cotangent (require "wide VJP cotangent" (equal (download! sess (car bwd)) '(1.0))))
+         (_free (free-tree! sess (list params input-and-cotangent bwd))))
+    (print "241 backward outputs exported")
+    (require-empty! sess)))
+
+;; Runs an end-to-end correctness check across dtypes, CUDA Graph replay, and uneven microbatches.
+(def- run-parity! ((sess rt/RtSession) (dump bool)) -> i64 (!io !fs !net !try)
+  (progn
+    (parity! sess 'f32 dump)
+    (parity! sess 'bf16 dump)
+    (graph-test! sess)
+    (microbatch-test! sess)
+    (wide-epoch-test! sess)
+    (memory-test! sess)
+    (print "S20_CHECKPOINT_OK")
+    0))
+
+;; Measures a complete training step, including host graph construction, lowering, and device completion.
+(def- benchmark-step! ((sess rt/RtSession) (weights (list (map str ten/Tensor)))
+                        (layers (list ck/CheckpointLayer)) (heads i64) (x ten/Tensor)
+                        (mode str)) -> f64 (!io !fs !net !try)
+  (let* ((start (sys-time-ns))
+         (result (if (equal mode "checkpoint")
+                   (checked "checkpointed benchmark" (ck/checkpoint-sequential sess layers x squared-mean))
+                   (eager-step! sess weights heads x)))
+         (_sync (checked "benchmark synchronize" (rt/rt-sync sess)))
+         (ms (f64/ (f64 (fx- (sys-time-ns) start)) 1000000.0))
+         (_free (free-tree! sess result)))
+    ms))
+
+;; Reads the logical peak of one step after resetting the runtime counter.
+(def- measured-peak! ((sess rt/RtSession) (weights (list (map str ten/Tensor)))
+                       (layers (list ck/CheckpointLayer)) (x ten/Tensor) (mode str))
+  -> i64 (!io !fs !net !try)
+  (let* ((_reset (checked "reset step peak" (rt/rt-reset-peak sess)))
+         (_time (benchmark-step! sess weights layers 1 x mode)))
+    (info-int! sess "peak_bytes")))
+
+;; Checks that identical training workloads retain fewer live bytes when checkpointed.
+(def- memory-test! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((weights (make-stack! sess 'f32 t 64 0 4 nil))
+         (layers (layer-stack weights 1 nil))
+         (x (make-input! sess 'f32 2 64 64 0 t))
+         (eager (measured-peak! sess weights layers x "eager"))
+         (checkpoint (measured-peak! sess weights layers x "checkpoint"))
+         (_report (print (cat "checkpoint memory peak_bytes eager=" (str eager)
+                             " checkpoint=" (str checkpoint))))
+         (_less (require "checkpoint peak below eager peak" (fx< checkpoint eager)))
+         (_free (free-tree! sess (list weights x))))
+    (require-empty! sess)))
+
+;; Collects independent wall clock measurements without holding prior gradients.
+(def- collect-ms! ((sess rt/RtSession) (weights (list (map str ten/Tensor)))
+                    (layers (list ck/CheckpointLayer)) (heads i64) (x ten/Tensor)
+                    (mode str) (n i64) (acc (list f64))) -> (list f64) (!io !fs !net !try)
+  (if (fx= n 0)
+    acc
+    (let ((ms (benchmark-step! sess weights layers heads x mode)))
+      (collect-ms! sess weights layers heads x mode (fx- n 1) (cons ms acc)))))
+
+;; Parses a positive numeric CLI argument with an explicit field name.
+(def- positive ((name str) (raw str)) -> i64
+  (let ((value (s/parse-int-strict raw)))
+    (if (and (not (null value)) (fx> value 0))
+      value
+      (error (cat name " must be a positive integer")))))
+
+;; Builds an isolated benchmark case and emits one machine-readable record.
+(def- run-benchmark! ((sess rt/RtSession) (args (list str))) -> i64 (!io !fs !net !try)
+  (let* ((argc (len args))
+         (_argc (require "bench L D B S eager|checkpoint [iters] [f32|bf16]"
+                         (and (fx>= argc 5) (fx<= argc 7))))
+         (depth (positive "layers" (nth 0 args)))
+         (d (positive "model width" (nth 1 args)))
+         (batch (positive "batch size" (nth 2 args)))
+         (seq (positive "sequence length" (nth 3 args)))
+         (mode (nth 4 args))
+         (_mode (require "eager or checkpoint mode" (or (equal mode "eager") (equal mode "checkpoint"))))
+         (iters (if (fx>= argc 6) (positive "iterations" (nth 5 args)) 3))
+         (dt (if (fx= argc 7) (sym (nth 6 args)) 'f32))
+         (_dtype (require "f32 or bf16 dtype" (or (eq dt 'f32) (eq dt 'bf16))))
+         (_head (require "D divisible by head width 64" (fx= 0 (fxmod d 64))))
+         (heads (fx/ d 64))
+         (weights (make-stack! sess dt t d 0 depth nil))
+         (layers (layer-stack weights heads nil))
+         (x (make-input! sess dt batch seq d 0 t))
+         (persistent (info-int! sess "active_bytes"))
+         (_warmup (benchmark-step! sess weights layers heads x mode))
+         (_reset (checked "reset benchmark peak" (rt/rt-reset-peak sess)))
+         (samples (collect-ms! sess weights layers heads x mode iters nil))
+         (ms (bench/median-f64 samples))
+         (peak (info-int! sess "peak_bytes"))
+         (_free (free-tree! sess (list weights x)))
+         (_clean (require-empty! sess)))
+    (print (cat "S20_BENCH " (j/encode
+      (map "layers" depth "d" d "batch" batch "seq" seq "heads" heads "dtype" (str dt)
+           "mode" mode "iters" iters "params" (ag/tree-count-params weights)
+           "resident_input_bytes" persistent "peak_bytes" peak
+           "median_ms" ms "tokens_per_second" (f64/ (f64 (fx* 1000 (fx* batch seq))) ms)
+           "active_handles" 0))))
+    0))
+
+;; Finds program arguments after the native runner's optional separator.
+(def- after-separator ((args (list str)) (original (list str))) -> (list str)
+  (cond
+    ((null args)
+     (if (and (pairp original) (equal (car original) "--call") (pairp (cdr original)))
+       (cddr original)
+       original))
+    ((equal (car args) "--") (cdr args))
+    (t (after-separator (cdr args) original))))
+
+;; Runs the requested check against the real CUDA daemon, stopping it on either outcome.
+(def main () -> i64 (!io !fs !net !exec !try)
+  (let* ((raw (cdr (sys-argv)))
+         (args (after-separator raw raw))
+         (sess (checked "start CUDA daemon" (rt/rt-start "build/alien-ml-rt" "cuda")))
+         (result (xa-try (lambda ()
+                   (cond
+                     ((or (null args) (equal (car args) "parity"))
+                      (run-parity! sess (and (fx= 2 (len args)) (equal (nth 1 args) "dump"))))
+                     ((equal (car args) "bench") (run-benchmark! sess (cdr args)))
+                     (t (error "expected parity [dump] or bench L D B S eager|checkpoint [iters] [dtype]"))))))
+         (_stop (rt/rt-stop sess)))
+    (if (eq (at result 0) 'ok)
+      (at result 1)
+      (error (str (at result 1))))))

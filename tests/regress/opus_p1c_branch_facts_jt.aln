@@ -1,0 +1,85 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Branch facts, jump threading and load reuse in the AIR optimizer (opus p1c). Non-nil h.car/h.cdr results prove pair
+;; sources, `eq` true edges share type facts, joins whose branch is decided on an incoming edge are bypassed (with the
+;; joined value still used later), and FBIP in-place vec-set must not let a reused load cross the store.
+(def p1c-second-or-nil (x)
+  (let ((r (cdr x)))
+    (if (null r) 'none (car x))))
+
+(def p1c-chain (x)
+  (let ((t2 (cdr (cdr x))))
+    (cond
+      ((null t2) (if (null (cdr x)) 'one 'two))
+      ((pairp (car t2)) (car (car t2)))
+      (t (car t2)))))
+
+(def p1c-join-use (x)
+  (let ((v (if (pairp x) (car x) nil)))
+    (cond
+      ((null v) 'empty)
+      ((numberp v) (+ v 100))
+      ((symbolp v) (list 'sym v))
+      (t v))))
+
+(def p1c-and-or (a b)
+  (cond
+    ((and (pairp a) (or (null b) (eq (car a) b)))
+     (if (null b) (list 'nb (car a)) (list 'eqb (cdr a))))
+    ((or (null a) (symbolp a)) 'atom-or-nil)
+    (t 'other)))
+
+(def p1c-eq-facts (x y)
+  (if (eq x y)
+    (if (pairp y) (car x) (list 'same x))
+    'diff))
+
+(def p1c-eval (e env)
+  (cond
+    ((numberp e) e)
+    ((symbolp e) (let ((b (p1c-lookup e env))) (if (null b) (list 'unbound e) (cdr b))))
+    ((pairp e)
+     (let ((op (car e)) (args (cdr e)))
+       (cond
+         ((eq op 'quote) (car args))
+         ((eq op 'if) (if (null (p1c-eval (car args) env)) (p1c-eval (car (cdr (cdr args))) env)
+                          (p1c-eval (car (cdr args)) env)))
+         ((eq op 'add) (+ (p1c-eval (car args) env) (p1c-eval (car (cdr args)) env)))
+         (t (list 'bad op)))))
+    (t e)))
+
+(def p1c-lookup (s env)
+  (cond
+    ((null env) nil)
+    ((eq (car (car env)) s) (car env))
+    (t (p1c-lookup s (cdr env)))))
+
+(def p1c-vec-reuse (n)
+  (let* ((v (vec n (+ n 1) (+ n 2)))
+         (a (vec-ref v 0))
+         (w (vec-set v 0 (* n 10)))
+         (b (vec-ref w 0))
+         (c (vec-ref w 1)))
+    (list a b c (vec-len w))))
+
+(def p1c-loop-sum (xs acc)
+  (if (null xs)
+    acc
+    (let ((h (car xs)))
+      (p1c-loop-sum (cdr xs)
+        (cond
+          ((pairp h) (+ acc (car h)))
+          ((null h) acc)
+          (t (+ acc h)))))))
+
+(def main ()
+  (list
+    (p1c-second-or-nil '(1)) (p1c-second-or-nil '(1 2)) (p1c-second-or-nil '(a . b))
+    (p1c-chain '(1)) (p1c-chain '(1 2)) (p1c-chain '(1 2 3)) (p1c-chain '(1 2 (4 5))) (p1c-chain '(1 2 3 4))
+    (p1c-join-use 5) (p1c-join-use '(7)) (p1c-join-use '(k)) (p1c-join-use '("s")) (p1c-join-use '(nil 1))
+    (p1c-and-or '(1 . 2) nil) (p1c-and-or '(q . 3) 'q) (p1c-and-or '(q . 3) 'r) (p1c-and-or nil 1) (p1c-and-or 'z 1)
+    (p1c-and-or 9 nil)
+    (let ((p '(8 9))) (p1c-eq-facts p p)) (p1c-eq-facts 'a 'a) (p1c-eq-facts 1 2) (p1c-eq-facts nil nil)
+    (p1c-eval '(if x (add x 2) (quote no)) '((x . 40))) (p1c-eval '(if y 1 (add 2 3)) '((y))) (p1c-eval 'zz nil)
+    (p1c-eval '(mul 1 2) nil)
+    (p1c-vec-reuse 3)
+    (p1c-loop-sum '(1 (2) nil 3 (4 . x)) 0)))

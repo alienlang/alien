@@ -1,0 +1,450 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm32_simd_2x128_test.aln -- Wasm32 2x128-bit SIMD128 auto-vectorization, offset=16 fusion,
+;;; native 2-block loop lowering, raw-bits sNaN/IEEE-754 parity, and Node/Bun differential & speedup gate.
+;;; Usage: [ALIEN=...] [COMPILER=...] [ALIEN_WASM_BASELINE=...] ./tests/multi_target/wasm32_simd_2x128_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Return non-empty environment variable value or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Discover an executable on PATH or $HOME/bin without hardcoded user paths.
+(def- find-bin ((name str)) -> str (!exec !fs-ro)
+  (let* ((w (sh/which name)))
+    (if (and (stringp w) (fx> (len w) 0))
+      w
+      (let ((h (sh/exec-cmd (list "/bin/sh" "-c" (cat "[ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\" || true")) "")))
+        (s/trim (vec-ref h 1))))))
+
+;; Join directory and file name.
+(def- jpath ((dir str) (name str)) -> str (cat dir "/" name))
+
+;; Print one PASS/FAIL line and return its failure count (0 or 1).
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
+  (if ok 0 1))
+
+;; Corpus part 1: floating-point (f64 & f32) maps, div/sqrt, FMA, fills, copies, in-place, multi-store SLP, stencil, RAW.
+(def- corpus-fp () -> str
+  (cat
+    "(def f64-add ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) d (f64-add (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def f64-fill ((d !f64-vec) (v f64) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) d (f64-fill (f64-vec-set d i v) v (fx+ i 1) n)))\n"
+    "(def f64-copy ((d !f64-vec) (a f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) d (f64-copy (f64-vec-set d i (f64-vec-ref a i)) a (fx+ i 1) n)))\n"
+    "(def f64-divsqrt ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) d (f64-divsqrt (f64-vec-set d i (f64/ (f64sqrt (f64-vec-ref a i)) (f64-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def f64-fma-k ((d !f64-vec) (a f64-vec) (b f64-vec) (c f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) d (f64-fma-k (f64-vec-set d i (f64-fma (f64-vec-ref a i) (f64-vec-ref b i) (f64-vec-ref c i))) a b c (fx+ i 1) n)))\n"
+    "(def f64-fdtd ((p !f64-vec) (q !f64-vec) (a f64-vec) (b f64-vec) (c f64) (i i64) (n i64)) -> list\n"
+    "  (if (fx>= i n) (list p q)\n"
+    "    (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)) (y1 (f64-vec-ref b (fx+ i 1))))\n"
+    "      (f64-fdtd (f64-vec-set p i (f64+ x (f64* c (f64- y1 y)))) (f64-vec-set q i (f64- x (f64* c y))) a b c (fx+ i 1) n))))\n"
+    "(def f64-inpl ((v !f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v (f64-inpl (f64-vec-set v i (f64+ (f64-vec-ref v i) (f64-vec-ref b i))) b (fx+ i 1) n)))\n"
+    "(def f32-map ((d !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) d (f32-map (f32-vec-set d i (f64+ (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def f32-mul ((d !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) d (f32-mul (f32-vec-set d i (f64* (f32-vec-ref a i) (f32-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def f32-fill ((d !f32-vec) (v f64) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) d (f32-fill (f32-vec-set d i v) v (fx+ i 1) n)))\n"
+    "(def f32-copy ((d !f32-vec) (a f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) d (f32-copy (f32-vec-set d i (f32-vec-ref a i)) a (fx+ i 1) n)))\n"
+    "(def f32-fma-k ((d !f32-vec) (a f32-vec) (b f32-vec) (c f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) d (f32-fma-k (f32-vec-set d i (f32-fma (f32-vec-ref a i) (f32-vec-ref b i) (f32-vec-ref c i))) a b c (fx+ i 1) n)))\n"
+    "(def f32-slp2 ((p !f32-vec) (q !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> list\n"
+    "  (if (fx>= i n) (list p q)\n"
+    "    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))\n"
+    "      (f32-slp2 (f32-vec-set p i (f64+ x y)) (f32-vec-set q i (f64- x y)) a b (fx+ i 1) n))))\n"
+    "(def f32-slp-mm ((p !f32-vec) (q !f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> list\n"
+    "  (if (fx>= i n) (list p q)\n"
+    "    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))\n"
+    "      (f32-slp-mm (f32-vec-set p i (if (f64< x y) x y)) (f32-vec-set q i (if (f64> x y) x y)) a b (fx+ i 1) n))))\n"
+    "(def f32-inpl ((v !f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) v (f32-inpl (f32-vec-set v i (f64+ (f32-vec-ref v i) (f32-vec-ref b i))) b (fx+ i 1) n)))\n"
+    "(def f32-raw ((v !f32-vec) (b f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) v (f32-raw (f32-vec-set v i (f64+ (f32-vec-ref v (fx- i 1)) (f32-vec-ref b i))) b (fx+ i 1) n)))\n"))
+
+;; Corpus part 2: integer (i64, i32, u8) fills, copies, maps, multi-store SLP, bitwise ops, and wrapping add.
+(def- corpus-int () -> str
+  (cat
+    "(def i64-fill ((d !i64-vec) (k i64) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) d (i64-fill (i64-vec-set d i k) k (fx+ i 1) n)))\n"
+    "(def i64-copy ((d !i64-vec) (a i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) d (i64-copy (i64-vec-set d i (i64-vec-ref a i)) a (fx+ i 1) n)))\n"
+    "(def i64-xor ((d !i64-vec) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) d (i64-xor (i64-vec-set d i (fxxor (i64-vec-ref a i) (i64-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def i32-fill ((d !i32-vec) (k i64) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) d (i32-fill (i32-vec-set d i k) k (fx+ i 1) n)))\n"
+    "(def i32-copy ((d !i32-vec) (a i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) d (i32-copy (i32-vec-set d i (i32-vec-ref a i)) a (fx+ i 1) n)))\n"
+    "(def i32-add ((d !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) d (i32-add (i32-vec-set d i (fx+ (i32-vec-ref a i) (i32-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def i32-slp2 ((p !i32-vec) (q !i32-vec) (a i32-vec) (b i32-vec) (i i64) (n i64)) -> list\n"
+    "  (if (fx>= i n) (list p q)\n"
+    "    (let ((x (i32-vec-ref a i)) (y (i32-vec-ref b i)))\n"
+    "      (i32-slp2 (i32-vec-set p i (fxxor x y)) (i32-vec-set q i (fxor x y)) a b (fx+ i 1) n))))\n"
+    "(def u8-fill ((d !u8-vec) (k i64) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) d (u8-fill (u8-vec-set d i k) k (fx+ i 1) n)))\n"
+    "(def u8-copy ((d !u8-vec) (a u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) d (u8-copy (u8-vec-set d i (u8-vec-ref a i)) a (fx+ i 1) n)))\n"
+    "(def u8-slp2 ((p !u8-vec) (q !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> list\n"
+    "  (if (fx>= i n) (list p q)\n"
+    "    (let ((x (u8-vec-ref a i)) (y (u8-vec-ref b i)))\n"
+    "      (u8-slp2 (u8-vec-set p i (fxxor x y)) (u8-vec-set q i (fxor x y)) a b (fx+ i 1) n))))\n"
+    "(def u8-xor ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) d (u8-xor (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))\n"
+    "(def u8-addwrap ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) d (u8-addwrap (u8-vec-set d i (fxand (fx+ (u8-vec-ref a i) (u8-vec-ref b i)) 255)) a b (fx+ i 1) n)))\n"))
+
+;; Corpus part 3: IEEE-754 seeders, bit-exact hashers, non-zero starts (0/1/3/5), tails 0..130, aliasing & sNaN checks.
+(def- corpus-driver () -> str
+  (cat
+    "(def f64-seed-go ((v !f64-vec) (i i64) (n i64) (k i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((c (fxmod (fx+ i k) 9)))\n"
+    "      (f64-seed-go (f64-vec-set v i\n"
+    "            (cond ((fx= c 0) 0.0) ((fx= c 1) (bits->f64 9223372036854775808)) ((fx= c 2) 1.5)\n"
+    "                  ((fx= c 3) -2.25) ((fx= c 4) 1e-308) ((fx= c 5) 4.0) ((fx= c 6) (bits->f64 9218868437227405312))\n"
+    "                  ((fx= c 7) (bits->f64 9221120237041090561)) (t 3.25))) (fx+ i 1) n k))))\n"
+    "(def f32-seed-go ((v !f32-vec) (i i64) (n i64) (k i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((c (fxmod (fx+ i k) 9)))\n"
+    "      (f32-seed-go (f32-vec-set v i\n"
+    "            (cond ((fx= c 0) 0.0) ((fx= c 1) (bits->f64 9223372036854775808)) ((fx= c 2) 1.5)\n"
+    "                  ((fx= c 3) -2.25) ((fx= c 4) (bits->f64 3936146074321813504)) ((fx= c 5) 4.0)\n"
+    "                  ((fx= c 6) (bits->f64 9218868437227405312)) ((fx= c 7) (bits->f64 9221120237041090561)) (t 3.5)))\n"
+    "          (fx+ i 1) n k))))\n"
+    "(def i64-seed-go ((v !i64-vec) (i i64) (n i64) (k i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v (i64-seed-go (i64-vec-set v i (fx- (fx* (fxmod (fx+ i k) 251) 997) 50000)) (fx+ i 1) n k)))\n"
+    "(def i32-seed-go ((v !i32-vec) (i i64) (n i64) (k i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) v (i32-seed-go (i32-vec-set v i (fx- (fx* (fxmod (fx+ i k) 251) 17) 2000)) (fx+ i 1) n k)))\n"
+    "(def u8-seed-go ((v !u8-vec) (i i64) (n i64) (k i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (u8-seed-go (u8-vec-set v i (fxand (fx+ (fx* i 37) (fx* k 13)) 255)) (fx+ i 1) n k)))\n"
+    "(def hf64 ((v f64-vec) (i i64) (n i64) (a int)) -> int\n"
+    "  (if (fx>= i n) a\n"
+    "    (let ((x (f64-vec-ref v i)))\n"
+    "      (hf64 v (fx+ i 1) n (mod (+ (* a 1000003) (if (f64= x x) (f64->bits x) 1)) 2305843009213693951)))))\n"
+    "(def hf32 ((v f32-vec) (i i64) (n i64) (a int)) -> int\n"
+    "  (if (fx>= i n) a\n"
+    "    (let ((x (f32-vec-ref v i)))\n"
+    "      (hf32 v (fx+ i 1) n (mod (+ (* a 1000003) (if (f64= x x) (f64->bits x) 1)) 2305843009213693951)))))\n"
+    "(def hi64 ((v i64-vec) (i i64) (n i64) (a int)) -> int\n"
+    "  (if (fx>= i n) a (hi64 v (fx+ i 1) n (mod (+ (* a 1000003) (i64-vec-ref v i) 1000000) 2305843009213693951))))\n"
+    "(def hi32 ((v i32-vec) (i i64) (n i64) (a int)) -> int\n"
+    "  (if (fx>= i n) a (hi32 v (fx+ i 1) n (mod (+ (* a 1000003) (i32-vec-ref v i) 4294967296) 2305843009213693951))))\n"
+    "(def hu8 ((v u8-vec) (i i64) (n i64) (a int)) -> int\n"
+    "  (if (fx>= i n) a (hu8 v (fx+ i 1) n (mod (+ (* a 1000003) (u8-vec-ref v i) 1) 2305843009213693951))))\n"))
+
+;; Corpus part 4: tail sweep 0..130, non-zero starts (0/1/3/5), aliasing checks, and raw-bits f32 sNaN checks.
+(def- corpus-main () -> str
+  (cat
+    "(def one-case ((i0 i64) (n i64)) -> int\n"
+    "  (let* ((m (fx+ n 2))\n"
+    "         (a64 (f64-seed-go (f64-vec-make m 0.0) 0 m 0)) (b64 (f64-seed-go (f64-vec-make m 0.0) 0 m 3))\n"
+    "         (c64 (f64-seed-go (f64-vec-make m 0.0) 0 m 5))\n"
+    "         (f64a (f64-add (f64-vec-make m 9.0) a64 b64 i0 n))\n"
+    "         (f64fl (f64-fill (f64-vec-make m 9.0) -3.5 i0 n))\n"
+    "         (f64cp (f64-copy (f64-vec-make m 9.0) a64 i0 n))\n"
+    "         (f64ds (f64-divsqrt (f64-vec-make m 9.0) (f64-vec-make m 9.0) (f64-vec-make m 2.0) i0 n))\n"
+    "         (f64fm (f64-fma-k (f64-vec-make m 9.0) a64 b64 c64 i0 n))\n"
+    "         (fd (f64-fdtd (f64-vec-make m 1.0) (f64-vec-make m 2.0) a64 b64 0.5 i0 n))\n"
+    "         (f64i (f64-inpl (f64-seed-go (f64-vec-make m 0.0) 0 m 1) b64 i0 n))\n"
+    "         (a32 (f32-seed-go (f32-vec-make m 0.0) 0 m 0)) (b32 (f32-seed-go (f32-vec-make m 0.0) 0 m 3))\n"
+    "         (c32 (f32-seed-go (f32-vec-make m 0.0) 0 m 5))\n"
+    "         (f32m (f32-map (f32-vec-make m 9.0) a32 b32 i0 n))\n"
+    "         (f32fl (f32-fill (f32-vec-make m 9.0) (bits->f64 9223372036854775808) i0 n))\n"
+    "         (f32cp (f32-copy (f32-vec-make m 9.0) a32 i0 n))\n"
+    "         (f32fm (f32-fma-k (f32-vec-make m 9.0) a32 b32 c32 i0 n))\n"
+    "         (f32s (f32-slp2 (f32-vec-make m 1.0) (f32-vec-make m 2.0) a32 b32 i0 n))\n"
+    "         (f32i (f32-inpl (f32-seed-go (f32-vec-make m 0.0) 0 m 2) b32 i0 n))\n"
+    "         (f32rw (if (and (fx> n 1) (fx= i0 0)) (f32-raw (f32-seed-go (f32-vec-make m 0.0) 0 m 0) b32 1 n) (f32-vec-make m 0.0)))\n"
+    "         (ai64 (i64-seed-go (i64-vec-make m 0) 0 m 0)) (bi64 (i64-seed-go (i64-vec-make m 0) 0 m 3))\n"
+    "         (i64fl (i64-fill (i64-vec-make m 9) -77 i0 n))\n"
+    "         (i64cp (i64-copy (i64-vec-make m 9) ai64 i0 n))\n"
+    "         (i64x (i64-xor (i64-vec-make m 9) ai64 bi64 i0 n))\n"
+    "         (ai32 (i32-seed-go (i32-vec-make m 0) 0 m 0)) (bi32 (i32-seed-go (i32-vec-make m 0) 0 m 3))\n"
+    "         (i32fl (i32-fill (i32-vec-make m 9) -123456 i0 n))\n"
+    "         (i32cp (i32-copy (i32-vec-make m 9) ai32 i0 n))\n"
+    "         (i32ad (i32-add (i32-vec-make m 9) ai32 bi32 i0 n))\n"
+    "         (i32s (i32-slp2 (i32-vec-make m 1) (i32-vec-make m 2) ai32 bi32 i0 n))\n"
+    "         (au8 (u8-seed-go (u8-vec-make m 0) 0 m 0)) (bu8 (u8-seed-go (u8-vec-make m 0) 0 m 3))\n"
+    "         (u8fl (u8-fill (u8-vec-make m 9) 173 i0 n))\n"
+    "         (u8cp (u8-copy (u8-vec-make m 9) au8 i0 n))\n"
+    "         (u8s (u8-slp2 (u8-vec-make m 1) (u8-vec-make m 2) au8 bu8 i0 n))\n"
+    "         (u8x (u8-xor (u8-vec-make m 9) au8 bu8 i0 n))\n"
+    "         (u8w (u8-addwrap (u8-vec-make m 9) au8 bu8 i0 n)))\n"
+    "    (mod (+ (hf64 f64a 0 m 0) (hf64 f64fl 0 m 0) (hf64 f64cp 0 m 0) (hf64 f64ds 0 m 0) (hf64 f64fm 0 m 0)\n"
+    "            (hf64 (car fd) 0 m 0) (hf64 (cadr fd) 0 m 0) (hf64 f64i 0 m 0)\n"
+    "            (hf32 f32m 0 m 0) (hf32 f32fl 0 m 0) (hf32 f32cp 0 m 0) (hf32 f32fm 0 m 0)\n"
+    "            (hf32 (car f32s) 0 m 0) (hf32 (cadr f32s) 0 m 0) (hf32 f32i 0 m 0) (hf32 f32rw 0 m 0)\n"
+    "            (hi64 i64fl 0 m 0) (hi64 i64cp 0 m 0) (hi64 i64x 0 m 0)\n"
+    "            (hi32 i32fl 0 m 0) (hi32 i32cp 0 m 0) (hi32 i32ad 0 m 0) (hi32 (car i32s) 0 m 0) (hi32 (cadr i32s) 0 m 0)\n"
+    "            (hu8 u8fl 0 m 0) (hu8 u8cp 0 m 0) (hu8 (car u8s) 0 m 0) (hu8 (cadr u8s) 0 m 0) (hu8 u8x 0 m 0) (hu8 u8w 0 m 0))\n"
+    "         2305843009213693951)))\n"
+    "(def sweep-0-130 ((n i64) (acc int)) -> int\n"
+    "  (if (fx> n 130) acc (sweep-0-130 (fx+ n 1) (mod (+ (* acc 1000003) (one-case 0 n)) 2305843009213693951))))\n"
+    "(def sweep-starts ((ks (list i64)) (acc int)) -> int\n"
+    "  (if (null ks) acc\n"
+    "    (let ((n (car ks)))\n"
+    "      (sweep-starts (cdr ks)\n"
+    "        (mod (+ (* acc 1000003) (one-case 1 n) (one-case 3 n) (one-case 5 n)) 2305843009213693951)))))\n"
+    "(def f32-slp2-al ((p f32-vec) (q f32-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> list\n"
+    "  (if (fx>= i n) (list p q)\n"
+    "    (let ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)))\n"
+    "      (f32-slp2-al (f32-vec-set p i (f64+ x y)) (f32-vec-set q i (f64- x y)) a b (fx+ i 1) n))))\n"
+    "(def f64-stnc-al ((d f64-vec) (a f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx>= i n) d (f64-stnc-al (f64-vec-set d i (f64- (f64-vec-ref a (fx+ i 1)) (f64-vec-ref a i))) a (fx+ i 1) n)))\n"
+    "(def alias-chk () -> int\n"
+    "  (let* ((a (f32-seed-go (f32-vec-make 72 0.0) 0 72 1)) (b (f32-seed-go (f32-vec-make 72 0.0) 0 72 4))\n"
+    "         (s1 (f32-slp2-al a a a b 0 68))\n"
+    "         (f (f64-seed-go (f64-vec-make 72 0.0) 0 72 2))\n"
+    "         (s2 (f64-stnc-al f f 0 68))\n"
+    "         (u (u8-seed-go (u8-vec-make 72 0) 0 72 2))\n"
+    "         (u1 (u8-xor (u8-copy (u8-vec-make 72 0) u 0 72) u u 0 72)))\n"
+    "    (mod (+ (hf32 (car s1) 0 68 0) (hf32 (cadr s1) 0 68 0) (hf64 s2 0 68 0) (hu8 u1 0 72 0)) 2305843009213693951)))\n"
+    "(def all-eq-u32 ((v f32-vec) (want i64) (i i64) (n i64)) -> i64\n"
+    "  (if (fx>= i n) want\n"
+    "    (let ((w (bytes-u32-at (bytes-from-tvec v i 1) 0)))\n"
+    "      (if (fx= w want) (all-eq-u32 v want (fx+ i 1) n) w))))\n"
+    "(def snan-chk-strict () -> list\n"
+    "  (let* ((n 67)\n"
+    "         (sn (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make n 2139095041) 0 n) 0 n))\n"
+    "         (qn (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make n 2143289346) 0 n) 0 n))\n"
+    "         (one (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make n 1065353216) 0 n) 0 n))\n"
+    "         (cp (f32-copy (f32-vec-make n 0.0) sn 0 n))\n"
+    "         (slp (f32-slp2 (f32-vec-make n 0.0) (f32-vec-make n 0.0) qn sn 0 n))\n"
+    "         (mm1 (f32-slp-mm (f32-vec-make n 0.0) (f32-vec-make n 0.0) one sn 0 n))\n"
+    "         (mm2 (f32-slp-mm (f32-vec-make n 0.0) (f32-vec-make n 0.0) qn sn 0 n)))\n"
+    "    (list (all-eq-u32 sn 2139095041 0 n) (all-eq-u32 cp 2143289345 0 n)\n"
+    "          (all-eq-u32 (cadr slp) 2143289346 0 n)\n"
+    "          (all-eq-u32 (car mm1) 2143289345 0 n) (all-eq-u32 (cadr mm1) 2143289345 0 n)\n"
+    "          (all-eq-u32 (car mm2) 2143289345 0 n) (all-eq-u32 (cadr mm2) 2143289345 0 n))))\n"
+    "(def snan-chk-comm () -> list\n"
+    "  (let* ((n 67)\n"
+    "         (sn (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make n 2139095041) 0 n) 0 n))\n"
+    "         (qn (bytes-to-f32-vec (bytes-from-tvec (i32-vec-make n 2143289346) 0 n) 0 n))\n"
+    "         (ad (f32-map (f32-vec-make n 0.0) qn sn 0 n))\n"
+    "         (ml (f32-mul (f32-vec-make n 0.0) qn sn 0 n))\n"
+    "         (slp (f32-slp2 (f32-vec-make n 0.0) (f32-vec-make n 0.0) qn sn 0 n)))\n"
+    "    (list (all-eq-u32 ad 2143289346 0 n) (all-eq-u32 ml 2143289346 0 n) (all-eq-u32 (car slp) 2143289346 0 n))))\n"
+    "(def run-all () !io\n"
+    "  (print (list (sweep-0-130 0 0) (sweep-starts (list 5 6 7 8 9 15 16 17 31 32 33 63 64 65 97 130) 0) (alias-chk)))\n"
+    "  (print (snan-chk-strict))\n"
+    "  (print (snan-chk-comm)))\n"
+    "(run-all)\n"))
+
+;; Full hostile parity corpus combining all five packed types.
+(def- full-corpus () -> str (cat (corpus-fp) (corpus-int) (corpus-driver) (corpus-main)))
+
+;; Out-of-range u8 fill trap source for wasm32 -O1 == -O2 trap parity.
+(def- trap-src () -> str
+  (cat "(def u8-fill ((d !u8-vec) (k i64) (i i64) (n i64)) -> !u8-vec\n"
+       "  (if (fx>= i n) d (u8-fill (u8-vec-set d i k) k (fx+ i 1) n)))\n"
+       "(print (u8-vec-ref (u8-fill (u8-vec-make 130 0) 300 0 130) 0))\n"))
+
+;; JS runner supporting `wasi`, `web`, `inspect`, and `inspect-nosimd` modes on both Node and Bun.
+(def- js-runner () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const [mode, path] = process.argv.slice(2);\n"
+    "const bytes = fs.readFileSync(path);\n"
+    "if (!WebAssembly.validate(bytes)) { console.error('WebAssembly.validate failed:', path); process.exit(2); }\n"
+    "const mod = new WebAssembly.Module(bytes);\n"
+    "function runWasi() {\n"
+    "  let out = '', err = '', code = 0;\n"
+    "  const ex = new Error('exit');\n"
+    "  let mem;\n"
+    "  const dec = new TextDecoder();\n"
+    "  const host = {\n"
+    "    fd_write(fd, iovs, len, nwr) {\n"
+    "      const dv = new DataView(mem.buffer), u8 = new Uint8Array(mem.buffer);\n"
+    "      let tot = 0;\n"
+    "      for (let i = 0; i < len; i++) {\n"
+    "        const p = dv.getUint32(iovs + i * 8, true), l = dv.getUint32(iovs + i * 8 + 4, true);\n"
+    "        const s = dec.decode(u8.subarray(p, p + l));\n"
+    "        if (fd === 1) out += s; else if (fd === 2) err += s;\n"
+    "        tot += l;\n"
+    "      }\n"
+    "      dv.setUint32(nwr, tot, true); return 0;\n"
+    "    },\n"
+    "    fd_read: () => 0,\n"
+    "    clock_time_get: (_id, _p, outp) => { new DataView(mem.buffer).setBigUint64(outp, BigInt(Math.round(performance.now() * 1e6)), true); return 0; },\n"
+    "    proc_exit(c) { code = c; throw ex; },\n"
+    "  };\n"
+    "  const inst = new WebAssembly.Instance(mod, { wasi_snapshot_preview1: host });\n"
+    "  mem = inst.exports.memory;\n"
+    "  try { inst.exports._start(); } catch (e) { if (e !== ex) throw e; }\n"
+    "  if (err) process.stderr.write(err);\n"
+    "  process.stdout.write(out);\n"
+    "  process.exit(code);\n"
+    "}\n"
+    "function runWeb() {\n"
+    "  const e = new WebAssembly.Instance(mod).exports;\n"
+    "  const rc = Number(e.main());\n"
+    "  const m = new Uint8Array(e.memory.buffer);\n"
+    "  const out = new TextDecoder().decode(m.subarray(e.alien_out_ptr(), e.alien_out_ptr() + e.alien_out_len()));\n"
+    "  process.stdout.write(out);\n"
+    "  process.exit(rc);\n"
+    "}\n"
+    "function inspect(noSimd) {\n"
+    "  let p = 8, ld16 = 0, st16 = 0, simdOps = 0, v128Types = 0, nloops = 0;\n"
+    "  const u = () => { let r = 0, s = 0, x; do { x = bytes[p++]; r += (x & 127) * (2 ** s); s += 7; } while (x & 128); return r; };\n"
+    "  while (p < bytes.length) {\n"
+    "    const id = bytes[p++], sz = u(), end = p + sz;\n"
+    "    if (id === 1) {\n"
+    "      for (let n = u(); n > 0; n--) {\n"
+    "        p++;\n"
+    "        for (let k = u(); k > 0; k--) if (bytes[p++] === 123) v128Types++;\n"
+    "        for (let k = u(); k > 0; k--) if (bytes[p++] === 123) v128Types++;\n"
+    "      }\n"
+    "    } else if (id === 10) {\n"
+    "      for (let n = u(); n > 0; n--) {\n"
+    "        const bsz = u(), bend = p + bsz;\n"
+    "        for (let lc = u(); lc > 0; lc--) { const c = u(); if (bytes[p++] === 123) v128Types += c; }\n"
+    "        while (p < bend) {\n"
+    "          const op = bytes[p++];\n"
+    "          if (op === 12) { const d = u(); if (d === 0 && p < bend && bytes[p] === 11) nloops++; }\n"
+    "          else if ((op >= 2 && op <= 4) || op === 6 || (op >= 7 && op <= 9) || op === 13 || op === 16 || op === 18) u();\n"
+    "          else if (op === 14) { const m = u(); for (let i = 0; i <= m; i++) u(); }\n"
+    "          else if (op === 17 || op === 19 || (op >= 40 && op <= 62)) { u(); u(); }\n"
+    "          else if (op === 28) { p += u(); }\n"
+    "          else if ((op >= 32 && op <= 38) || op === 65 || op === 66 || op === 210) u();\n"
+    "          else if (op === 39 || op === 63 || op === 64) p++;\n"
+    "          else if (op === 67) p += 4;\n"
+    "          else if (op === 68) p += 8;\n"
+    "          else if (op === 252) { const s = u(); if (s === 8 || s === 10) { u(); p++; } else if (s === 9 || s === 11) p++; }\n"
+    "          else if (op === 253) {\n"
+    "            const s = u(); simdOps++;\n"
+    "            if (s <= 11) { const al = u(), off = u(); if (s === 0 && off === 16) ld16++; if (s === 11 && off === 16) st16++; }\n"
+    "            else if (s === 12 || s === 13) p += 16;\n"
+    "            else if (s >= 21 && s <= 34) p++;\n"
+    "            else if (s >= 84 && s <= 91) { u(); u(); p++; }\n"
+    "            else if (s === 92 || s === 93) { u(); u(); }\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
+    "    p = end;\n"
+    "  }\n"
+    "  console.log(`ld16=${ld16} st16=${st16} nloops=${nloops} simdOps=${simdOps} v128Types=${v128Types}`);\n"
+    "  if (noSimd) { if (simdOps !== 0 || v128Types !== 0) process.exit(3); }\n"
+    "  else { if (ld16 < 4 || st16 < 4 || nloops < 4) process.exit(4); }\n"
+    "}\n"
+    "if (mode === 'wasi') runWasi();\n"
+    "else if (mode === 'web') runWeb();\n"
+    "else if (mode === 'inspect') inspect(false);\n"
+    "else if (mode === 'inspect-nosimd') inspect(true);\n"
+    "else process.exit(9);\n"))
+
+;; Compile and run one target configuration, returning `(ok-p . stdout-or-err)`.
+(def- build-run ((alien str) (src str) (out str) (flags (list str)) (pfx (list str))) -> (pair bool str) (!exec !fs)
+  (let ((c (sh/exec-cmd (append (list alien "--file" src) (append flags (list out))) "")))
+    (if (not (fx= (vec-ref c 0) 0))
+      (cons nil (cat "compile failed: " (vec-ref c 2)))
+      (let ((r (sh/exec-cmd (append pfx (list out)) "")))
+        (if (fx= (vec-ref r 0) 0)
+          (cons t (s/trim (vec-ref r 1)))
+          (cons nil (cat "run failed rc=" (str (vec-ref r 0)) ": " (vec-ref r 2))))))))
+
+;; Compare stdout against x86-64 -O1 baseline (exact on Node; on Bun, lines 0..1 exact vs x86-64 and line 2 exact vs Bun scalar).
+(def- engine-out-ok-p ((name str) (got str) (base str) (ns-out str)) -> bool
+  (if (equal name "node")
+    (equal got base)
+    (let ((gl (s/split-lines got)) (bl (s/split-lines base)))
+      (and (fx= (len gl) 3) (fx= (len bl) 3)
+           (equal (nth 0 gl) (nth 0 bl))
+           (equal (nth 1 gl) (nth 1 bl))
+           (equal got ns-out)))))
+
+;; Run all four wasm32 variants (wasi -O2, web -O2, --wasm-no-simd, --gc-size 65536) on one JS engine.
+(def- check-engine ((name str) (eng str) (js str) (w-wasi str) (w-web str) (w-ns str) (w-gc str) (base str)) -> i64 (!io !exec)
+  (if (fx= (len eng) 0)
+    (progn (print (cat "[SKIP] wasm32 2x128 parity: " name " not found")) 0)
+    (let* ((r1 (sh/exec-cmd (list eng js "wasi" w-wasi) ""))
+           (r2 (sh/exec-cmd (list eng js "web" w-web) ""))
+           (r3 (sh/exec-cmd (list eng js "wasi" w-ns) ""))
+           (r4 (sh/exec-cmd (list eng js "web" w-gc) ""))
+           (s1 (s/trim (vec-ref r1 1)))
+           (s2 (s/trim (vec-ref r2 1)))
+           (s3 (s/trim (vec-ref r3 1)))
+           (s4 (s/trim (vec-ref r4 1))))
+      (fx+ (ck (and (fx= (vec-ref r1 0) 0) (engine-out-ok-p name s1 base s3)) (cat name " wasm32-wasi -O2 == x86-64 -O1") (cat s1 (vec-ref r1 2)))
+        (fx+ (ck (and (fx= (vec-ref r2 0) 0) (engine-out-ok-p name s2 base s3)) (cat name " wasm32-web -O2 == x86-64 -O1") (cat s2 (vec-ref r2 2)))
+          (fx+ (ck (and (fx= (vec-ref r3 0) 0) (engine-out-ok-p name s3 base s3)) (cat name " wasm32 --wasm-no-simd == x86-64 -O1") (cat s3 (vec-ref r3 2)))
+               (ck (and (fx= (vec-ref r4 0) 0) (engine-out-ok-p name s4 base s3)) (cat name " wasm32 --gc-size 65536 == x86-64 -O1") (cat s4 (vec-ref r4 2)))))))))
+
+;; Verify wasm32 -O1 == -O2 trap parity for out-of-range u8 fill on one JS engine.
+(def- check-trap-eng ((name str) (eng str) (js str) (w1 str) (w2 str)) -> i64 (!io !exec)
+  (if (fx= (len eng) 0)
+    (progn (print (cat "[SKIP] wasm32 trap parity: " name " not found")) 0)
+    (let* ((r1 (sh/exec-cmd (list eng js "wasi" w1) ""))
+           (r2 (sh/exec-cmd (list eng js "wasi" w2) ""))
+           (ok (and (not (fx= (vec-ref r1 0) 0)) (fx= (vec-ref r1 0) (vec-ref r2 0)) (equal (vec-ref r1 2) (vec-ref r2 2)))))
+      (ck ok (cat name " wasm32 out-of-range u8 fill trap parity -O1 == -O2")
+          (cat "rc1=" (str (vec-ref r1 0)) " rc2=" (str (vec-ref r2 0)))))))
+
+;; Run the full Wasm32 2x128 SIMD128 parity, bytecode-proof, and trap suite in directory `work`.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((_mk (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (node (find-bin "node"))
+         (bun (find-bin "bun"))
+         (src (jpath work "corpus_2x128.aln"))
+         (js (jpath work "runner.mjs"))
+         (tsrc (jpath work "trap_u8.aln"))
+         (_w1 (write-file src (full-corpus)))
+         (_w2 (write-file js (js-runner)))
+         (_w3 (write-file tsrc (trap-src)))
+         (st (sh/exec-cmd (list comp "--call" "xa-be-wasm-w256-selftest-cli") ""))
+         (f0 (ck (and (fx= (vec-ref st 0) 0) (fx>= (string-find (vec-ref st 1) "[PASS]" 0) 0))
+               "compiler unit self-test (xa-be-wasm-w256-selftest-cli)" (cat (vec-ref st 1) (vec-ref st 2))))
+         (rx1 (build-run alien src (jpath work "x64_o1") (list "-O1" "--out-elf") nil))
+         (base (cdr rx1))
+         (f1 (ck (and (car rx1) (fx> (len base) 0)) "x86-64 -O1 baseline" base))
+         (rx2 (build-run alien src (jpath work "x64_o2") (list "-O2" "--out-elf") nil))
+         (f2 (ck (and (car rx2) (equal (cdr rx2) base)) "x86-64 -O2 == x86-64 -O1" (cdr rx2)))
+         (w-wasi (jpath work "wasi_o2.wasm"))
+         (w-web (jpath work "web_o2.wasm"))
+         (w-ns (jpath work "wasi_nosimd.wasm"))
+         (w-gc (jpath work "web_gc64k.wasm"))
+         (c1 (sh/exec-cmd (list alien "--file" src "--target" "wasm32-wasi" "-O2" "--out-obj" w-wasi) ""))
+         (c2 (sh/exec-cmd (list alien "--file" src "--target" "wasm32-unknown-unknown" "-O2" "--out-obj" w-web) ""))
+         (c3 (sh/exec-cmd (list alien "--file" src "--target" "wasm32-wasi" "-O2" "--wasm-no-simd" "--out-obj" w-ns) ""))
+         (c4 (sh/exec-cmd (list alien "--file" src "--target" "wasm32-unknown-unknown" "-O2" "--gc-size" "65536" "--out-obj" w-gc) ""))
+         (f3 (ck (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (fx= (vec-ref c3 0) 0) (fx= (vec-ref c4 0) 0))
+               "compile all 4 wasm32 variants (wasi/web/no-simd/gc64k)"
+               (cat (vec-ref c1 2) (vec-ref c2 2) (vec-ref c3 2) (vec-ref c4 2))))
+         (f4 (check-engine "node" node js w-wasi w-web w-ns w-gc base))
+         (f5 (check-engine "bun" bun js w-wasi w-web w-ns w-gc base))
+         (f6 (if (fx= (len node) 0)
+               (progn (print "[SKIP] wasm32 bytecode proof: node not found") 0)
+               (let ((i1 (sh/exec-cmd (list node js "inspect" w-wasi) ""))
+                     (i2 (sh/exec-cmd (list node js "inspect-nosimd" w-ns) "")))
+                 (print (cat "  wasm32 -O2 bytecode proof: " (s/trim (vec-ref i1 1))))
+                 (print (cat "  wasm32 --wasm-no-simd proof: " (s/trim (vec-ref i2 1))))
+                 (fx+ (ck (fx= (vec-ref i1 0) 0) "bytecode proof: v128.load/v128.store offset=16 & native loops emitted" (cat (vec-ref i1 1) (vec-ref i1 2)))
+                      (ck (fx= (vec-ref i2 0) 0) "bytecode proof: --wasm-no-simd emits 0 SIMD ops & 0 v128 types" (cat (vec-ref i2 1) (vec-ref i2 2)))))))
+         (tw1 (jpath work "trap_o1.wasm"))
+         (tw2 (jpath work "trap_o2.wasm"))
+         (tc1 (sh/exec-cmd (list alien "--file" tsrc "--target" "wasm32-wasi" "-O1" "--out-obj" tw1) ""))
+         (tc2 (sh/exec-cmd (list alien "--file" tsrc "--target" "wasm32-wasi" "-O2" "--out-obj" tw2) ""))
+         (f7 (if (and (fx= (vec-ref tc1 0) 0) (fx= (vec-ref tc2 0) 0))
+               (fx+ (check-trap-eng "node" node js tw1 tw2) (check-trap-eng "bun" bun js tw1 tw2))
+               (ck nil "compile wasm32 trap fixtures" (cat (vec-ref tc1 2) (vec-ref tc2 2)))))
+         (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (fx+ f6 f7)))))
+    (print (if (fx= tot 0) "wasm32_simd_2x128_test: PASS" (cat "wasm32_simd_2x128_test: FAIL (" (str tot) " check(s))")))
+    (if (fx= tot 0) 0 1)))
+
+;; Entry point: run suite in a user-provided or temporary scratch directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (pairp args)
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "wasm32-simd-2x128" (lambda ((wd str)) (run-suite wd))))))

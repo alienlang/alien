@@ -1,0 +1,77 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Zero-allocation cross-module f64 calls through dual-entry raw workers: the binary re-runs itself under --gc-stats
+;; (through qemu-aarch64 when it is an AArch64 binary on another host) and checks that `probe` allocates the same
+;; number of bytes for 100,000 and 200,000 iterations of three exported f64 calls (no argument or result box per call),
+;; that --call reaches an exported f64 function through its boxed wrapper, and that a wrong-typed --call argument
+;; fails with the boxed convention's error. `probe-val` calls an exported function that is also used as a value: its
+;; worker still takes the argument raw on every target and level, so only the boxed result is allocated per call.
+(module r16ca
+  (export sq add3 poly sqv)
+  ;; Squares x.
+  (def sq ((x f64)) -> f64 (f64* x x))
+  ;; Sums three values.
+  (def add3 ((x f64) (y f64) (z f64)) -> f64 (f64+ (f64+ x y) z))
+  ;; Evaluates 1 + 2x + 3x^2.
+  (def poly ((x f64)) -> f64 (f64+ 1.0 (f64* x (f64+ 2.0 (f64* x 3.0)))))
+  ;; Squares x (also used as a value).
+  (def sqv ((x f64)) -> f64 (f64* x x)))
+
+(import r16ca :as m)
+
+;; Accumulates three exported f64 calls per iteration for n iterations.
+(def- run ((i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (run (fx+ i 1) n (m/add3 acc (m/poly (f64* (f64 i) 1.0e-6)) (m/sq 0.5)))))
+
+;; Entry of the re-run binary: runs n iterations and returns whether the sum is positive (printed identically for
+;; every n, and both counts have six digits, so the totals differ only by what the loop allocates).
+(def probe ((n i64)) -> bool
+  (f64> (run 0 n 0.0) 0.0))
+
+;; Identity, to use a function as a value.
+(def- id (x) x)
+
+;; Accumulates one call of the exported, also first-class, `sqv` per iteration for n iterations.
+(def- run-val ((i i64) (acc f64)) -> f64
+  (if (fx<= i 0) acc (run-val (fx- i 1) (f64+ acc (m/sqv (f64 i))))))
+
+;; Entry of the re-run binary for `sqv`: n iterations, after one first-class call.
+(def probe-val ((n i64)) -> bool
+  (and (f64= (funcall (id m/sqv) 2.0) 4.0) (f64> (run-val n 0.0) 0.0)))
+
+;; Decimal number starting at index i of s, accumulated onto acc.
+(def- r16ca-num ((s str) (i i64) (acc i64)) -> i64
+  (let ((c (if (fx< i (len s)) (byte s i) 0)))
+    (if (and (fx>= c 48) (fx<= c 57)) (r16ca-num s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) acc)))
+
+;; The ALLOC_BYTES total of --gc-stats output s, or -1 when absent.
+(def- r16ca-alloc ((s str)) -> i64
+  (let ((i (string-find s "ALLOC_BYTES=" 0)))
+    (if (fx< i 0) -1 (r16ca-num s (fx+ i 12) 0))))
+
+;; Runs this binary with args (through qemu-aarch64 for an AArch64 binary on another host), returning (rc out err).
+(def- r16ca-self ((args (list str))) -> (list any) (!exec !io)
+  (let ((cmd (cat "bin=\"$1\"; shift; if [ \"$(uname -m)\" != aarch64 ] && "
+                  "[ \"$(od -An -tx1 -j18 -N2 \"$bin\" | tr -d ' \\n')\" = b700 ]; then "
+                  "q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); "
+                  "[ -n \"$q\" ] && exec \"$q\" \"$bin\" \"$@\"; fi; exec \"$bin\" \"$@\"")))
+    (sys-exec (append (list "/bin/sh" "-c" cmd "sh" (car (sys-argv))) args) "")))
+
+;; Each check of the zero-allocation probe, of the one-box-per-call `probe-val` (at most 16 bytes per iteration) and
+;; of the --call entries, in order.
+(def main () (!exec !io)
+  (let* ((r1 (r16ca-self (list "--gc-stats" "--call" "probe" "--args" "(100000)")))
+         (r2 (r16ca-self (list "--gc-stats" "--call" "probe" "--args" "(200000)")))
+         (a1 (r16ca-alloc (nth 2 r1)))
+         (a2 (r16ca-alloc (nth 2 r2)))
+         (v1 (r16ca-self (list "--gc-stats" "--call" "probe-val" "--args" "(100000)")))
+         (v2 (r16ca-self (list "--gc-stats" "--call" "probe-val" "--args" "(200000)")))
+         (b1 (r16ca-alloc (nth 2 v1)))
+         (b2 (r16ca-alloc (nth 2 v2)))
+         (ok (r16ca-self (list "--call" "r16ca/add3" "--args" "(1.0 2.0 3.5)")))
+         (bad (r16ca-self (list "--call" "r16ca/sq" "--args" "(2)"))))
+    (list (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0))
+          (fx> a1 0)
+          (fx= a1 a2)
+          (and (fx= (nth 0 v1) 0) (fx= (nth 0 v2) 0) (fx> b1 0) (fx<= (fx- b2 b1) 1600000))
+          (and (fx= (nth 0 ok) 0) (fx>= (string-find (nth 1 ok) "6.5" 0) 0))
+          (and (fx= (nth 0 bad) 1) (fx>= (string-find (nth 2 bad) "LispError: Runtime type error" 0) 0)))))

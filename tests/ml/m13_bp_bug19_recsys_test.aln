@@ -1,0 +1,196 @@
+;;; tests/ml/m13_bp_bug19_recsys_test.aln -- BP-Bug19 ML/RecSys regressions (each gate fails on the pre-fix tree):
+;;;   1. bench/ml/bench_qwen3_tts.aln, bench_qwen3_omni_voice.aln, bench_llama3_rl.aln and bench_llama3_70b_rl.aln
+;;;      returned or divided the (? f64) of s/median-f64 as an f64 and failed to compile; six m11 GPU tests
+;;;      (sparse24, alien_quant, dcn_prod: !fs-ro missing on rt-bin-path; 8gpu_4d_parallel, 8gpu_scale_cert,
+;;;      llm_pretrain_4gpu: sh used without its import) failed to compile too. All must now build.
+;;;   2. The GPU ANN dispatcher answered every unknown ANN_* verb with "unknown ANN verb", so on a CPU session an
+;;;      unknown ANN verb with fewer than 3 tokens no longer reported the daemon's generic ERR_PARSE "unknown
+;;;      verb" (m11_ann_test Gate 7). It now declines non-GPU verbs; CPU ANN indexes keep working.
+;;;   3. TBE_BWD_ADAGRAD updates a row whose nonzero gradients square to zero in f32 (g = 1e-30): w -= g * lr / eps.
+;;;      The tests/ml/m10_tbe_parallel_audit_test.aln reference skipped those rows and now models this update.
+;;;   4. tests/ml/m13_cr5_tbe_fast_cache_test.aln called rt_tbe_fast_select with the pre-CR8-W3 6-argument
+;;;      signature and failed to compile its harness; the call must match the header prototype.
+;;; ALIEN_M12_RT_BIN overrides the alien-ml-rt daemon (e.g. a sanitizer build).
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m13_bp_bug19_recsys_test.aln --run main
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.num :as num)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
+
+;; Reports the failing invariant and aborts the run.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m13_bp_bug19_recsys_test: " label))))
+
+;; Unwraps an (ok . v) result, aborting with label on anything else.
+(def- expect-ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_bp_bug19_recsys_test: " label ": " (format-sexp r)))))
+
+;; Sources that failed to compile before BP-Bug19 and must now build.
+(def- compile-targets () -> (list str)
+  (list "bench/ml/bench_qwen3_tts.aln" "bench/ml/bench_qwen3_omni_voice.aln" "bench/ml/bench_llama3_rl.aln"
+        "bench/ml/bench_llama3_70b_rl.aln" "tests/ml/m11_sparse24_test.aln" "tests/ml/m11_alien_quant_test.aln"
+        "tests/ml/m11_dcn_prod_test.aln" "tests/ml/m11_8gpu_4d_parallel_test.aln"
+        "tests/ml/m11_8gpu_scale_cert_test.aln" "tests/ml/m11_llm_pretrain_4gpu_test.aln"))
+
+;; Builds one compile job #(id argv env cwd timeout-secs) writing its binary under tmp.
+(def- compile-job ((alien str) (tmp str) (src str) (i i64)) -> any
+  (vec src (list alien "--lib-dir" "lib" "--file" src "--bin" (sh/path-join tmp (cat "bin" (str i)))) nil nil 900))
+
+;; Lists the compile jobs of srcs starting at index i.
+(def- compile-jobs ((alien str) (tmp str) (srcs (list str)) (i i64) (acc (list any))) -> (list any)
+  (if (null srcs)
+    (reverse acc)
+    (compile-jobs alien tmp (cdr srcs) (fx+ i 1) (cons (compile-job alien tmp (car srcs) i) acc))))
+
+;; First compiler diagnostic line (containing "Error") of a failed build, or "".
+(def- first-error-line ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((s/contains (car lines) "Error") (car lines))
+    (t (first-error-line (cdr lines)))))
+
+;; Prints one line per job result and returns the number of failed builds.
+(def- count-bad-builds ((rs (list any)) (bad i64)) -> i64 !io
+  (if (null rs)
+    bad
+    (let* ((r (car rs))
+           (good (fx= (at r 1) 0)))
+      (print (cat (if good "  [PASS] builds " "  [FAIL] builds ") (at r 0)))
+      (if good nil (print (cat "    " (first-error-line (s/split-lines (cat (at r 2) (at r 3)))))))
+      (count-bad-builds (cdr rs) (if good bad (fx+ bad 1))))))
+
+;; Gate 1: every previously broken bench and m11 test compiles.
+(def- gate-compile! ((tmp str)) -> bool (!io !fs-ro !exec !actors !try)
+  (let* ((jobs (compile-jobs "build/alien" tmp (compile-targets) 0 nil))
+         (bad (count-bad-builds (sh/run-parallel 4 jobs) 0)))
+    (check (cat (str bad) " bench/test source(s) failed to compile") (fx= bad 0))
+    (print "[PASS] Gate 1: (? f64) median benches and six m11 GPU tests compile")
+    t))
+
+;; Asserts that cmd fails with ERR_PARSE "unknown verb" and not the GPU dispatcher's "unknown ANN verb".
+(def- expect-unknown-verb! ((sess rt/RtSession) (cmd str)) -> bool (!io !net !try)
+  (let* ((r (art/ann-rt-raw sess cmd))
+         (msg (if (stringp (cdr r)) (cdr r) (format-sexp (cdr r)))))
+    (check (cat cmd ": expected ERR_PARSE unknown verb, got " (format-sexp r))
+           (and (eq (car r) 'err) (s/contains msg "ERR_PARSE") (s/contains msg "unknown verb")
+                (not (s/contains msg "unknown ANN verb"))))))
+
+;; Reads active_handles from INFO.
+(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((m (expect-ok "INFO" (rt/rt-info sess))))
+    (s/parse-int-strict (map-get-or m "active_handles" "-1"))))
+
+;; Gate 2: unknown ANN verbs on a CPU session report the generic error; a CPU flat index still works.
+(def- gate-ann-verb! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let* ((n0 (live sess))
+         (idx (expect-ok "create flat" (art/ann-rt-create sess (ann/ann-flat-spec 'l2 4))))
+         (_a (expect-unknown-verb! sess "ANN_BOGUS"))
+         (_b (expect-unknown-verb! sess (cat "ANN_BOGUS " (str idx))))
+         (_c (expect-unknown-verb! sess "ANN_BOGUS 12345678901"))
+         (_d (expect-unknown-verb! sess "ANN_NOT_A_VERB"))
+         (_i (expect-ok "info of the live flat index" (art/ann-rt-info sess idx)))
+         (_f (expect-ok "free flat" (art/ann-rt-free sess idx))))
+    (check "unknown ANN verbs leak no handles" (fx= n0 (live sess)))
+    (print "[PASS] Gate 2: unknown ANN_* verbs on a CPU session fail with ERR_PARSE unknown verb")
+    t))
+
+;; Uploads an f32 list and returns its handle.
+(def- up-f32 ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (expect-ok "upload f32" (rt/rt-upload-f32 sess (f32-vec-from-list xs))))
+
+;; Uploads an i64 list and returns its handle.
+(def- up-i64 ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+  (expect-ok "upload i64" (rt/rt-upload-i64 sess (i64-vec-from-list xs))))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Gate 3: a tiny-gradient row (squares underflow to 0) still updates by w -= g * (lr / eps) in f32.
+(def- gate-tiny-grad! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n0 (live sess))
+         (hw (up-f32 sess (list 0.0 0.0 0.0 0.0)))
+         (ha (up-f32 sess (list 0.0)))
+         (hd (up-f32 sess (list 1.0e-30 -1.0e-30 1.0e-30 0.0)))
+         (hr (up-i64 sess (list 0 1)))
+         (hi (up-i64 sess (list 0)))
+         (hb (up-i64 sess (list 0 1)))
+         (_u (expect-ok "TBE_BWD_ADAGRAD" (rt/rt-tbe-bwd-adagrad sess hw ha hd hr hi hb nil 1 1 4 0.05 1.0e-8 0.0 0 t)))
+         (w (expect-ok "download w" (rt/rt-download-f32 sess hw)))
+         (acc (expect-ok "download acc" (rt/rt-download-f32 sess ha)))
+         (_f (free-all! sess (list hw ha hd hr hi hb)))
+         (g (num/f32-round 1.0e-30))
+         (step (num/f32-round (f64/ (num/f32-round 0.05) (num/f32-round 1.0e-8))))
+         (want (num/f32-round (f64- 0.0 (num/f32-round (f64* g step))))))
+    (check (cat "row_acc stays 0 when the squares underflow, got " (format-sexp acc)) (f64= (at acc 0) 0.0))
+    (check (cat "tiny-gradient weights must update to " (str want) ", got " (format-sexp w))
+           (and (f64= (at w 0) want) (f64= (at w 1) (f64- 0.0 want)) (f64= (at w 2) want) (f64= (at w 3) 0.0)))
+    (check "TBE_BWD_ADAGRAD gate leaks no handles" (fx= n0 (live sess)))
+    (print "[PASS] Gate 3: TBE_BWD_ADAGRAD updates rows whose gradient squares underflow (audit reference model)")
+    t))
+
+;; Counts the top-level commas of the argument list that starts after open-paren index i in text.
+(def- count-args ((text str) (i i64) (depth i64) (commas i64)) -> i64
+  (if (fx>= i (len text))
+    -1
+    (let ((c (sub text i (fx+ i 1))))
+      (cond
+        ((equal c "(") (count-args text (fx+ i 1) (fx+ depth 1) commas))
+        ((and (equal c ")") (fx= depth 0)) (fx+ commas 1))
+        ((equal c ")") (count-args text (fx+ i 1) (fx- depth 1) commas))
+        ((and (equal c ",") (fx= depth 0)) (count-args text (fx+ i 1) depth (fx+ commas 1)))
+        (t (count-args text (fx+ i 1) depth commas))))))
+
+;; Argument count of the first call or prototype `name(` in text after marker (-1 when absent).
+(def- arity-after ((text str) (marker str) (name str)) -> i64
+  (let* ((m (s/index-of text marker))
+         (rest (if (fx< m 0) "" (sub text m (len text))))
+         (p (s/index-of rest (cat name "("))))
+    (if (fx< p 0) -1 (count-args rest (fx+ p (fx+ (len name) 1)) 0 0))))
+
+;; Gate 4: the CR5 TBE fast-cache harness calls rt_tbe_fast_select with the header's arity.
+(def- gate-fast-select-arity! () -> bool (!io !fs-ro !try)
+  (let* ((hdr (sh/read-file-or "ext/ml/rt_cuda_tbe_fast.h" ""))
+         (tst (sh/read-file-or "tests/ml/m13_cr5_tbe_fast_cache_test.aln" ""))
+         (want (arity-after hdr "static int rt_tbe_fast_select" "rt_tbe_fast_select"))
+         (got (arity-after tst "static int select_fast" "rt_tbe_fast_select")))
+    (check (cat "rt_tbe_fast_select prototype arity " (str want) " vs harness call " (str got))
+           (and (fx> want 0) (fx= want got)))
+    (print (cat "[PASS] Gate 4: m13_cr5_tbe_fast_cache harness calls rt_tbe_fast_select with " (str got) " args"))
+    t))
+
+;; Daemon under test: ALIEN_M12_RT_BIN or a build of this tree.
+(def- rt-bin () -> str (!fs !fs-ro !exec)
+  (let ((e (sh/getenv "ALIEN_M12_RT_BIN")))
+    (if (and (stringp e) (fx> (len e) 0)) e (expect-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+
+;; Prints a gate failure from an xa-try result and returns 1 for a failure, 0 for a pass.
+(def- gate-bad ((label str) (r any)) -> i64 !io
+  (if (eq (at r 0) 'ok) 0 (progn (print (cat "[FAIL] " label ": " (format-sexp (at r 1)))) 1)))
+
+;; Runs both daemon gates on one CPU session (each independently), stopping it afterwards; returns failures.
+(def- daemon-gates! () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (expect-ok "cpu daemon" (rt/rt-start (rt-bin) "cpu")))
+         (b2 (gate-bad "Gate 2" (xa-try (lambda () (gate-ann-verb! sess)))))
+         (b3 (gate-bad "Gate 3" (xa-try (lambda () (gate-tiny-grad! sess))))))
+    (rt/rt-stop sess)
+    (fx+ b2 b3)))
+
+;; Runs every gate (a failing gate does not hide later ones) and prints the pass marker.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((_root (check "run from the repo root" (sh/file-p "ext/ml/rt_cuda_ann.h")))
+         (tmp (sh/mktemp-dir "alien-m13-bp19"))
+         (b4 (gate-bad "Gate 4" (xa-try (lambda () (gate-fast-select-arity!)))))
+         (b1 (gate-bad "Gate 1" (xa-try (lambda () (gate-compile! tmp)))))
+         (rd (xa-try (lambda () (daemon-gates!))))
+         (bd (if (eq (at rd 0) 'ok) (at rd 1) (gate-bad "daemon gates" rd)))
+         (bad (fx+ (fx+ b1 b4) bd)))
+    (sh/rm-rf tmp)
+    (check (cat (str bad) " gate(s) failed") (fx= bad 0))
+    (print "M13_BP_BUG19_RECSYS_ALL_PASSED")
+    0))

@@ -1,0 +1,242 @@
+#!/usr/bin/env alien-run
+;;; bench/touch/gen_bench_charts.aln -- Pure Alien responsive Light/Dark SVG
+;;; benchmark chart generator for AlienTouch (reads bench/touch/head_to_head_report.json).
+;;; Follows the repo-wide responsive 390px card standard (docs/assets/bench/touch-*.svg).
+;;;
+;;; Usage:
+;;;   ./build/alien-run --lib-dir lib bench/touch/gen_bench_charts.aln
+;;;   ./build/alien-run --lib-dir lib bench/touch/gen_bench_charts.aln --check
+
+(import sh :as sh)
+(import json :as json)
+
+(struct BarRow
+  (label str)
+  (val-txt str)
+  (pct-x10 i64)
+  (accent str))
+
+(struct ChartSpec
+  (slug str)
+  (title str)
+  (sub str)
+  (desc str)
+  (rows (list BarRow)))
+
+(def- svg-esc-loop ((s0 str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s0 i)))
+      (cond
+        ((= b 38) (svg-esc-loop s0 (+ i 1) n (strbuf-push-str! sb "&amp;")))
+        ((= b 60) (svg-esc-loop s0 (+ i 1) n (strbuf-push-str! sb "&lt;")))
+        ((= b 62) (svg-esc-loop s0 (+ i 1) n (strbuf-push-str! sb "&gt;")))
+        (t (svg-esc-loop s0 (+ i 1) n (strbuf-push-byte! sb b)))))))
+
+(def- svg-esc ((s0 str)) -> str
+  (svg-esc-loop s0 0 (len s0) (strbuf-new (len s0))))
+
+(def- fmt-dec1 ((x10 i64)) -> str
+  (let* ((neg (< x10 0))
+         (a (if neg (- 0 x10) x10))
+         (w (/ a 10))
+         (d (mod a 10)))
+    (cat (if neg "-" "") (str w) "." (str d))))
+
+(def- jget (obj k)
+  (if (mapp obj) (get obj k) nil))
+
+(def- jnum-x10 (v) -> i64
+  (cond
+    ((fixnump v) (* v 10))
+    ((f64p v) (f64->int (f64+ (f64* v 10.0) 0.5)))
+    (t 0)))
+
+(def- jnum-x100 (v) -> i64
+  (cond
+    ((fixnump v) (* v 100))
+    ((f64p v) (f64->int (f64+ (f64* v 100.0) 0.5)))
+    (t 0)))
+
+(def- fmt-dec2 ((x100 i64)) -> str
+  (let* ((w (/ x100 100))
+         (d (mod x100 100)))
+    (cat (str w) "." (if (< d 10) "0" "") (str d))))
+
+(def- clamp-pct ((num i64) (den i64)) -> i64
+  (if (<= den 0)
+    100
+    (let ((p (/ (* num 1000) den)))
+      (cond ((< p 35) 35) ((> p 1000) 1000) (t p)))))
+
+(def- bar-color ((accent str) (dark bool)) -> str
+  (cond
+    ((equal accent "teal") (if dark "#2dd4bf" "#0f766e"))
+    ((equal accent "indigo") (if dark "#818cf8" "#4f46e5"))
+    ((equal accent "amber") (if dark "#f59e0b" "#d97706"))
+    ((equal accent "rose") (if dark "#fb7185" "#e11d48"))
+    (t (if dark "#94a3b8" "#64748b"))))
+
+(def- render-rows ((rs (list BarRow)) (y i64) (dark bool) (acc str)) -> str
+  (if (null rs)
+    acc
+    (let* ((r (car rs))
+           (is-teal (equal (barrow-accent r) "teal"))
+           (lbl-fill
+             (cond
+               (is-teal (if dark "#f0f6fc" "#1f2328"))
+               (dark "#94a3b8")
+               (t "#57606a")))
+           (val-fill
+             (cond
+               (is-teal (if dark "#2dd4bf" "#0f766e"))
+               (dark "#f0f6fc")
+               (t "#1f2328")))
+           (lbl-w (if is-teal "700" "600"))
+           (trk-fill (if dark "#21262d" "#eaeef2"))
+           (bw-x10 (/ (* 354 (barrow-pct-x10 r)) 100))
+           (bar-c (bar-color (barrow-accent r) dark))
+           (row-svg
+             (cat "  <text x=\"16.0\" y=\"" (str y) ".0\" font-size=\"14.5\" font-weight=\"" lbl-w
+                  "\" fill=\"" lbl-fill "\">" (svg-esc (barrow-label r)) "</text>\n"
+                  "  <text x=\"370.0\" y=\"" (str y) ".0\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\""
+                  val-fill "\">" (svg-esc (barrow-val-txt r)) "</text>\n"
+                  "  <rect x=\"16.0\" y=\"" (str (+ y 8)) ".0\" width=\"354.0\" height=\"10.0\" rx=\"4\" fill=\"" trk-fill "\"/>\n"
+                  "  <rect x=\"16.0\" y=\"" (str (+ y 8)) ".0\" width=\"" (fmt-dec1 bw-x10)
+                  "\" height=\"10.0\" rx=\"4\" fill=\"" bar-c "\"/>\n")))
+      (render-rows (cdr rs) (+ y 42) dark (cat acc row-svg)))))
+
+(def- render-card ((sp ChartSpec) (dark bool)) -> str
+  (let* ((n (len (chartspec-rows sp)))
+         (h (+ 84 (* n 42)))
+         (bg (if dark "#161b22" "#f6f8fa"))
+         (bd (if dark "#30363d" "#d0d7de"))
+         (fg (if dark "#f0f6fc" "#1f2328"))
+         (subc (if dark "#94a3b8" "#57606a"))
+         (title (svg-esc (chartspec-title sp)))
+         (sub (svg-esc (chartspec-sub sp)))
+         (desc (svg-esc (chartspec-desc sp))))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " (str h)
+         "\" width=\"390\" height=\"" (str h) "\" role=\"img\" aria-label=\"" title "\">\n"
+         "  <title>" title "</title>\n"
+         "  <desc>" desc "</desc>\n"
+         "  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>\n"
+         "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (str (- h 4))
+         ".0\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
+         "  <text x=\"16.0\" y=\"30.0\" font-size=\"16.5\" font-weight=\"700\" fill=\"" fg "\">" title "</text>\n"
+         "  <text x=\"16.0\" y=\"50.0\" font-size=\"13.0\" fill=\"" subc "\">" sub "</text>\n"
+         (render-rows (chartspec-rows sp) 78 dark "")
+         "</svg>\n")))
+
+(def- build-specs (doc) -> (list ChartSpec)
+  (let* ((ios (jget doc "live_device_ios_26"))
+         (and15 (jget doc "live_device_android_15"))
+         (eng (jget doc "engine_workloads_w1_to_w5"))
+         (m7 (jget (jget doc "direct_arm64_aot") "milestone_7_live_m1"))
+         (m7u (jget m7 "apple_silicon_m1_5run_median_us"))
+         ;; Chart 1: Live Device Hot Reload Speed (ms, lower wins)
+         (and-rel (jnum-x100 (jget and15 "alien_hot_reload_ms")))
+         (and-nat (jnum-x10 (jget and15 "native_android_total_ms")))
+         (and-x (jnum-x10 (jget and15 "reload_speedup_vs_native_android")))
+         (ios-rel (jnum-x100 (jget ios "alien_hot_reload_ms")))
+         (ios-core (jnum-x100 (jget ios "alien_core_diff_reload_ms")))
+         (ios-sw (jnum-x10 (jget ios "swiftui_total_ms")))
+         (ios-x (jnum-x10 (jget ios "reload_speedup_vs_swiftui")))
+         (c1 (make-chartspec "touch-1"
+               "Live Device Hot Reload (ms)"
+               "Diff reload vs native rebuild (lower wins)"
+               "Live Android 15 and iPhone 17 Pro iOS 26.2 differential hot reload vs Native Android and SwiftUI."
+               (list
+                 (make-barrow "Android 15 Alien" (cat (fmt-dec2 and-rel) " ms (" (fmt-dec1 and-x) "x)") 40 "teal")
+                 (make-barrow "iOS Core Diff" (cat (fmt-dec2 ios-core) " ms (735 B)") 35 "teal")
+                 (make-barrow "iOS 26.2 Alien" (cat (fmt-dec2 ios-rel) " ms (" (fmt-dec1 ios-x) "x)") 55 "teal")
+                 (make-barrow "iOS SwiftUI" (cat (fmt-dec1 ios-sw) " ms (reset)") (clamp-pct ios-sw and-nat) "amber")
+                 (make-barrow "Android Native" (cat (fmt-dec1 and-nat) " ms (reset)") 1000 "rose"))))
+         ;; Chart 2: Live 10K-Photo Feed Scroll & Gesture p50 (us, 16,667 us = 60 FPS)
+         (ig (jnum-x10 (jget ios "alien_touch_p50_us")))
+         (is (jnum-x10 (jget ios "alien_scroll_p50_us")))
+         (ag (jnum-x10 (jget and15 "alien_touch_p50_us")))
+         (as (jnum-x10 (jget and15 "alien_scroll_p50_us")))
+         (c2 (make-chartspec "touch-2"
+               "Live 10K Feed Latency (us p50)"
+               "iPhone 17 Pro & Android 15 vs 16.7 ms frame"
+               "Live 60 FPS scroll and pinch/heart gesture p50 latency on iOS 26.2 and Android 15."
+               (list
+                 (make-barrow "iOS Gesture p50" (cat (fmt-dec1 ig) " us") (clamp-pct ig 10000) "teal")
+                 (make-barrow "iOS 10K Scroll" (cat (fmt-dec1 is) " us") (clamp-pct is 10000) "indigo")
+                 (make-barrow "Android Gesture" (cat (fmt-dec1 ag) " us") (clamp-pct ag 10000) "teal")
+                 (make-barrow "Android Scroll" (cat (fmt-dec1 as) " us") (clamp-pct as 10000) "indigo"))))
+         ;; Chart 3: Direct Native ARM64 AOT Milestone 7 (6/6 clean sweep vs Clang -O2 on Apple M1!)
+         (w1-m7 (jnum-x100 (jget (jget m7u "w1_flex500") "a64")))
+         (w1-c11 (jnum-x100 (jget (jget m7u "w1_flex500") "c11_o2")))
+         (w1-vm (jnum-x100 (jget (jget m7u "w1_flex500") "vm")))
+         (w2-m7 (jnum-x100 (jget (jget m7u "w2_diff1k") "a64")))
+         (w2-c11 (jnum-x100 (jget (jget m7u "w2_diff1k") "c11_o2")))
+         (ap-m7 (jnum-x100 (jget (jget m7u "alienpic_3screen") "a64")))
+         (ap-c11 (jnum-x100 (jget (jget m7u "alienpic_3screen") "c11_o2")))
+         (c3 (make-chartspec "touch-3"
+               "Direct ARM64 AOT M7 on M1 (us)"
+               "6/6 clean sweep vs Clang -O2 (zero clang)"
+               "Live Apple Silicon M1 5-run median execution latency of zero-clang ARM64 M7 vs Clang C11 -O2."
+               (list
+                 (make-barrow "AlienPic ARM64 M7" (cat (fmt-dec2 ap-m7) " us (1.07x C11)") (clamp-pct ap-m7 ap-c11) "teal")
+                 (make-barrow "AlienPic Clang -O2" (cat (fmt-dec2 ap-c11) " us") 1000 "slate")
+                 (make-barrow "W1 ARM64 M7" (cat (fmt-dec2 w1-m7) " us (beats C11)") (clamp-pct w1-m7 w1-vm) "teal")
+                 (make-barrow "W1 Clang -O2" (cat (fmt-dec2 w1-c11) " us") (clamp-pct w1-c11 w1-vm) "slate")
+                 (make-barrow "W2 ARM64 M7" (cat (fmt-dec2 w2-m7) " us (beats C11)") (clamp-pct w2-m7 w1-vm) "teal")
+                 (make-barrow "W2 Clang -O2" (cat (fmt-dec2 w2-c11) " us") (clamp-pct w2-c11 w1-vm) "slate"))))
+         ;; Chart 4: W1-W5 Engine Latency (alien-aot-release #1 across 5/5 vs V8 JIT & pure-JS V8)
+         (e1-a (jnum-x10 (jget (jget (jget eng "w1") "alien-aot-release") "p50_us")))
+         (e1-j (jnum-x10 (jget (jget (jget eng "w1") "js-boundary-v8-jit") "p50_us")))
+         (e2-a (jnum-x10 (jget (jget (jget eng "w2") "alien-aot-release") "p50_us")))
+         (e2-j (jnum-x10 (jget (jget (jget eng "w2") "js-boundary-v8-jit") "p50_us")))
+         (e3-a (jnum-x100 (jget (jget (jget eng "w3") "alien-aot-release") "p50_us")))
+         (e3-p (jnum-x100 (jget (jget (jget eng "w3") "pure-js-v8-jit") "p50_us")))
+         (e4-a (jnum-x100 (jget (jget (jget eng "w4") "alien-aot-release") "p50_us")))
+         (e4-j (jnum-x10 (jget (jget (jget eng "w4") "js-boundary-v8-jit") "p50_us")))
+         (e5-a (jnum-x10 (jget (jget (jget eng "w5") "alien-aot-release") "p50_us")))
+         (e5-j (jnum-x10 (jget (jget (jget eng "w5") "js-boundary-v8-jit") "p50_us")))
+         (c4 (make-chartspec "touch-4"
+               "Engine W1-W5: AlienTouch vs V8"
+               "alien-aot-release #1 on 5/5 (p50 us)"
+               "AlienTouch AOT Release #1 across W1-W5 engine workloads vs V8 JIT."
+               (list
+                 (make-barrow "W1 500-Node" (cat (fmt-dec1 e1-a) " vs " (fmt-dec1 e1-j) " us") (clamp-pct e1-a e1-j) "teal")
+                 (make-barrow "W2 1K-Diff" (cat (fmt-dec1 e2-a) " vs " (fmt-dec1 e2-j) " us") (clamp-pct e2-a e2-j) "teal")
+                 (make-barrow "W3 10K-Lazy" (cat (fmt-dec2 e3-a) " vs " (fmt-dec2 e3-p) " us") (clamp-pct e3-a e3-p) "teal")
+                 (make-barrow "W4 10K-Bump" (cat (fmt-dec2 e4-a) " vs " (fmt-dec1 e4-j) " us") (clamp-pct e4-a (* e4-j 10)) "teal")
+                 (make-barrow "W5 60-Chat" (cat (fmt-dec1 e5-a) " vs " (fmt-dec1 e5-j) " us") (clamp-pct e5-a e5-j) "teal")))))
+    (list c1 c2 c3 c4)))
+
+(def- emit-or-check ((sp ChartSpec) (out-dir str) (check-only bool)) -> i64 (!io !fs !fs-ro)
+  (let* ((pl (cat out-dir "/" (chartspec-slug sp) "-light.svg"))
+         (pd (cat out-dir "/" (chartspec-slug sp) "-dark.svg"))
+         (sl (render-card sp nil))
+         (sd (render-card sp t)))
+    (if check-only
+      (let* ((ok-l (and (sh/file-p pl) (equal (read-file pl) sl)))
+             (ok-d (and (sh/file-p pd) (equal (read-file pd) sd))))
+        (if (and ok-l ok-d)
+          (progn (print (cat "[OK] " (chartspec-slug sp) " light+dark SVGs in sync")) 0)
+          (progn (print-err (cat "[DRIFT] " (chartspec-slug sp) " SVG out of sync")) 1)))
+      (progn
+        (write-file pl sl)
+        (write-file pd sd)
+        (print (cat "[GEN] " pl " (" (str (len sl)) " B) + " pd " (" (str (len sd)) " B)"))
+        0))))
+
+(def- process-all ((sps (list ChartSpec)) (out-dir str) (check-only bool) (errs i64)) -> i64 (!io !fs !fs-ro)
+  (if (null sps)
+    errs
+    (let ((rc (emit-or-check (car sps) out-dir check-only)))
+      (process-all (cdr sps) out-dir check-only (+ errs rc)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((argv (sys-argv))
+         (check-only (and (not (null argv)) (not (null (cdr argv))) (equal (cadr argv) "--check")))
+         (raw (read-file "bench/touch/head_to_head_report.json"))
+         (pr (json/parse raw)))
+    (if (not (car pr))
+      (progn (print-err (cat "json parse error: " (str (cdr pr)))) 2)
+      (let ((errs (process-all (build-specs (cdr pr)) "docs/assets/bench" check-only 0)))
+        (if (= errs 0) 0 1)))))

@@ -1,0 +1,448 @@
+;;; tests/db/fuzz_wave5_test.aln -- Wave 5 Chaos Fuzzer covering multi-actor persistent io_uring under GC64K
+;;; and dw_bridge HTAP differential parity.
+;;; Run with: build/alien --acr -O2 --lib-dir lib --file tests/db/fuzz_wave5_test.aln --run main
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import db.dw_bridge :as br)
+
+;; Write one line to stdout.
+(def- say ((s str)) -> bool !io
+  (let ((_ (write-stdout (cat s "\n")))) t))
+
+;; Print PASS or FAIL line and return ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok
+    (let ((_ (say (cat "  [PASS] " name)))) t)
+    (let ((_ (say (cat "  [FAIL] " name)))) nil)))
+
+;; Advance a 31-bit deterministic LCG PRNG state.
+(def- lcg-next ((seed i64)) -> i64
+  (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483647))
+
+;; Pick a non-negative integer in [0, bound) from PRNG state.
+(def- lcg-pick ((seed i64) (bound i64)) -> i64
+  (fxmod (if (fx< seed 0) (fx- 0 seed) seed) bound))
+
+;; Create a unique mktemp -d scratch directory for one disk fuzz suite, or "" on failure.
+(def- storage-scratch-dir ((label str)) -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d" (cat "/tmp/aliendb_w5_" label ".XXXXXXXX")) ""))
+         (raw (nth 1 mk))
+         (n (len raw))
+         (trimmed (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+    (if (and (fx= (nth 0 mk) 0) (fx> (len trimmed) 0)) trimmed "")))
+
+;; Execute body inside a fresh scratch directory that is always removed via rm -rf inside xa-try.
+(def- (in-storage-scratch !e) ((label str) (body (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
+  (let ((work (storage-scratch-dir label)))
+    (if (fx= (len work) 0)
+      (chk (cat label "-mktemp") nil)
+      (let* ((tr (xa-try (lambda () (funcall body work))))
+             (_rm (sys-exec (list "rm" "-rf" "--" work) ""))
+             (gone (null (sys-lstat work))))
+        (cond
+          ((not (eq (at tr 0) 'ok)) (chk (cat label "-raised: " (str (at tr 1))) nil))
+          ((not gone) (chk (cat label "-cleanup-leaked: " work) nil))
+          (t (at tr 1)))))))
+
+;; ===========================================================================
+;; Fuzz 2: Multi-Actor Concurrent Persistent io_uring Stress under GC64K
+;; ===========================================================================
+
+;; Open n persistent io_uring handles, collecting them into acc.
+(def- open-n-rings ((i i64) (n i64) (acc (list i64))) -> (list i64) !fs-ro
+  (if (fx>= i n)
+    acc
+    (open-n-rings (fx+ i 1) n (cons (uring-open 8) acc))))
+
+;; Check that all handles in hs are positive (> 0).
+(def- all-pos-p ((hs (list i64))) -> bool
+  (cond ((null hs) t) ((fx<= (car hs) 0) nil) (t (all-pos-p (cdr hs)))))
+
+;; Close every handle in hs, returning true iff all returned 0.
+(def- close-all-rings ((hs (list i64)) (ok bool)) -> bool !fs-ro
+  (if (null hs)
+    ok
+    (close-all-rings (cdr hs) (and ok (fx= (uring-close (car hs)) 0)))))
+
+;; Verify 64-slot rt_uring_tab saturation, 65th rejection, clean close, and ABA stale-handle -22.
+(def- test-uring-slots-and-aba ((work str)) -> bool (!io !fs !fs-ro)
+  (let* ((hs (open-n-rings 0 64 nil))
+         (all-64 (all-pos-p hs))
+         (h65 (uring-open 8))
+         (sat-rej (fx< h65 0))
+         (closed-ok (close-all-rings hs t))
+         (h1 (uring-open 8))
+         (c1 (uring-close h1))
+         (h2 (uring-open 8))
+         (p (cat work "/aba.bin"))
+         (fd (fd-open p 22 420))
+         (stale-w (uring-ring-pwrite-sync h1 fd (vec "AB") (vec 0) 0))
+         (stale-c (uring-close h1))
+         (live-w (uring-ring-pwrite-sync h2 fd (vec "OKAY") (vec 0) 1))
+         (live-r (uring-ring-pread-u8 h2 fd (vec 4) (vec 0)))
+         (c2 (uring-close h2))
+         (_cf (fd-close fd))
+         (aba-ok (and (fx> h1 0) (fx= c1 0) (fx> h2 0) (fx= stale-w -22) (fx< stale-c 0)
+                      (fx= live-w 4) (fx= (vec-len live-r) 1)
+                      (fx= (u8-vec-ref (vec-ref live-r 0) 0) 79) (fx= c2 0))))
+    (and (chk "fuzz2-64-slot-saturation" (and all-64 sat-rej closed-ok))
+         (chk "fuzz2-aba-stale-handle-22" aba-ok))))
+
+;; Build k deterministic 4-byte buffers for >sq_entries chunked uring-ring-pwrite-sync.
+(def- make-chunk-bufs ((aid i64) (rnd i64) (i i64) (k i64) (acc (list str))) -> (list str)
+  (if (fx>= i k)
+    (reverse acc)
+    (let ((b0 (fx+ 65 (fxmod (fx+ aid (fx+ rnd i)) 26)))
+          (b1 (fx+ 97 (fxmod (fx+ (fx* aid 3) i) 26))))
+      (make-chunk-bufs aid rnd (fx+ i 1) k
+                       (cons (bytes-concat (list (bytes-byte b0) (bytes-byte b1) "W5")) acc)))))
+
+;; Build k byte offsets (0, 4, 8, ...) for chunked uring writes/reads.
+(def- make-chunk-offs ((i i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i k) (reverse acc) (make-chunk-offs (fx+ i 1) k (cons (fx* i 4) acc))))
+
+;; Build k lengths (all 4) for chunked uring reads.
+(def- make-chunk-lens ((i i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i k) (reverse acc) (make-chunk-lens (fx+ i 1) k (cons 4 acc))))
+
+;; Verify all k read-back u8-vecs match expected chunk byte patterns bit-for-bit.
+(def- verify-chunk-reads ((aid i64) (rnd i64) (rbufs (vec u8-vec)) (i i64) (k i64)) -> bool
+  (if (fx>= i k)
+    t
+    (let* ((u (vec-ref rbufs i))
+           (b0 (fx+ 65 (fxmod (fx+ aid (fx+ rnd i)) 26)))
+           (b1 (fx+ 97 (fxmod (fx+ (fx* aid 3) i) 26))))
+      (if (and (fx= (u8-vec-len u) 4)
+               (fx= (u8-vec-ref u 0) b0)
+               (fx= (u8-vec-ref u 1) b1)
+               (fx= (u8-vec-ref u 2) 87)
+               (fx= (u8-vec-ref u 3) 53))
+        (verify-chunk-reads aid rnd rbufs (fx+ i 1) k)
+        nil))))
+
+;; Run n rounds of open -> >sq_entries chunked pwrite/pread -> close -> stale check inside one actor.
+(def- uring-actor-rounds ((aid i64) (fd i64) (r i64) (n i64) (ok bool)) -> bool (!fs !fs-ro)
+  (if (or (fx>= r n) (not ok))
+    ok
+    (let* ((rh (uring-open 8))
+           (k 20)
+           (bufs (apply vec (make-chunk-bufs aid r 0 k nil)))
+           (offs (apply vec (make-chunk-offs 0 k nil)))
+           (lens (apply vec (make-chunk-lens 0 k nil)))
+           (wrc (if (fx> rh 0) (uring-ring-pwrite-sync rh fd bufs offs 1) -1))
+           (rbufs (if (fx= wrc (fx* k 4)) (uring-ring-pread-u8 rh fd lens offs) (vec)))
+           (rok (and (fx= (vec-len rbufs) k) (verify-chunk-reads aid r rbufs 0 k)))
+           (crc (if (fx> rh 0) (uring-close rh) -1))
+           (stale (if (fx> rh 0) (uring-ring-pwrite-sync rh fd (vec "Z") (vec 0) 0) -1)))
+      (uring-actor-rounds aid fd (fx+ r 1) n
+                          (and (fx> rh 0) (fx= wrc (fx* k 4)) rok (fx= crc 0) (fx= stale -22))))))
+
+;; ACR worker actor: exercises persistent io_uring lifecycle over 15 rounds and reports to parent.
+(def- uring-worker ((aid i64) (work str) (rounds i64) (parent (pid bool))) -> bool (!fs !fs-ro !actors)
+  (let* ((p (cat work "/actor_" (str aid) ".bin"))
+         (fd (fd-open p 22 420))
+         (ok (if (fx>= fd 0) (uring-actor-rounds aid fd 0 rounds t) nil))
+         (_cf (if (fx>= fd 0) (fd-close fd) 0))
+         (_s (send parent ok)))
+    ok))
+
+;; Spawn n concurrent uring worker actors.
+(def- spawn-uring-workers ((i i64) (n i64) (work str) (rounds i64) (parent (pid bool)))
+    -> bool (!fs !fs-ro !actors)
+  (if (fx>= i n)
+    t
+    (let ((_p (spawn uring-worker (list i work rounds parent))))
+      (spawn-uring-workers (fx+ i 1) n work rounds parent))))
+
+;; Collect n boolean completion results from spawned actors (recv-timeout wraps as (ok . val)).
+(def- collect-bools ((rem i64) (ok bool)) -> bool !actors
+  (if (fx<= rem 0)
+    ok
+    (let ((msg (recv-timeout 30000)))
+      (collect-bools (fx- rem 1) (and ok (pairp msg) (eq (car msg) 'ok) (eq (cdr msg) t))))))
+
+;; Contend on one shared ring handle: every pwrite must return exact byte count or -16 (-EBUSY).
+(def- shared-ring-hammer ((rh i64) (fd i64) (i i64) (n i64) (ok bool)) -> bool !fs
+  (if (or (fx>= i n) (not ok))
+    ok
+    (let ((rc (uring-ring-pwrite-sync rh fd (vec "BUSY" "TEST") (vec 0 4) 0)))
+      (shared-ring-hammer rh fd (fx+ i 1) n (or (fx= rc 8) (fx= rc -16))))))
+
+;; ACR worker actor contending on a shared persistent io_uring handle.
+(def- shared-hammer-actor ((rh i64) (fd i64) (n i64) (parent (pid bool))) -> bool (!fs !actors)
+  (let* ((ok (shared-ring-hammer rh fd 0 n t))
+         (_s (send parent ok)))
+    ok))
+
+;; Spawn 4 actors contending on one shared ring handle to exercise -EBUSY lock discipline.
+(def- test-shared-ring-ebusy ((work str)) -> bool (!io !fs !fs-ro !actors)
+  (let* ((rh (uring-open 8))
+         (fd (fd-open (cat work "/shared.bin") 22 420))
+         (me (self)))
+    (if (or (fx<= rh 0) (fx< fd 0))
+      (chk "fuzz2-shared-ring-setup" nil)
+      (let* ((_a0 (spawn shared-hammer-actor (list rh fd 25 me)))
+             (_a1 (spawn shared-hammer-actor (list rh fd 25 me)))
+             (_a2 (spawn shared-hammer-actor (list rh fd 25 me)))
+             (_a3 (spawn shared-hammer-actor (list rh fd 25 me)))
+             (all-ok (collect-bools 4 t))
+             (crc (uring-close rh))
+             (_cf (fd-close fd)))
+        (chk "fuzz2-shared-handle-ebusy-safe" (and all-ok (fx= crc 0)))))))
+
+;; Execute Fuzz 2 (64-slot saturation + ABA + 8-actor x 15-round concurrent uring + shared -EBUSY).
+(def- run-fuzz-uring ((work str)) -> bool (!io !fs !fs-ro !actors)
+  (let* ((ok1 (test-uring-slots-and-aba work))
+         (me (self))
+         (_sp (spawn-uring-workers 0 8 work 15 me))
+         (ok2 (chk "fuzz2-8-actors-120-rounds-chunked-uring" (collect-bools 8 t)))
+         (ok3 (test-shared-ring-ebusy work)))
+    (and ok1 ok2 ok3)))
+
+;; ===========================================================================
+;; Fuzz 3: dw_bridge Differential Parity Fuzzer (100 seeds)
+;; ===========================================================================
+
+;; Build the 5-column mixed-type schema for dw_bridge differential parity fuzzing.
+(def- dw-fuzz-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "events" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "grp" 'i64 nil "")
+          (dbt/make-coldef "score" 'f64 nil "")
+          (dbt/make-coldef "tag" 'str nil "")
+          (dbt/make-coldef "amt" 'i64 t ""))
+    nil 'local))
+
+;; Generate one randomized DbRow for pk using seed.
+(def- make-dw-row ((pk i64) (seed i64)) -> dbt/DbRow
+  (let* ((s1 (lcg-next seed))
+         (s2 (lcg-next s1))
+         (s3 (lcg-next s2))
+         (grp (lcg-pick seed 6))
+         (score (f64+ (f64* (f64 (fx- (lcg-pick s1 200) 100)) 0.25) 0.125))
+         (tag (cat "t" (str (lcg-pick s2 10))))
+         (amt (if (fx= (lcg-pick s3 5) 0)
+                (dbt/DbNull)
+                (dbt/DbInt (fx- (lcg-pick s3 400) 200)))))
+    (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt grp) (dbt/DbReal score) (dbt/DbText tag) amt))))
+
+;; Seed initial rows [pk..end) into snap for one dw_bridge fuzz seed.
+(def- seed-dw-snap ((snap st/DbSnap) (pk i64) (end i64) (seed i64)) -> st/DbSnap
+  (if (fx>= pk end)
+    snap
+    (let* ((row (make-dw-row pk seed))
+           (s2 (res/result-unwrap-or (st/db-snap-put snap 1 row) snap)))
+      (seed-dw-snap s2 (fx+ pk 1) end (lcg-next seed)))))
+
+;; Extract one row r across columns [c..nc) from DwColChunk pvec.
+(def- dw-row-at ((sc dws/DwSchema) (cols (pvec dwc/DwColChunk)) (r i64) (c i64) (nc i64)
+                 (acc (pvec dws/DwVal))) -> (pvec dws/DwVal)
+  (if (fx>= c nc)
+    acc
+    (let ((ty (dws/dwcoldef-type (pvec-ref (dws/dwschema-cols sc) c))))
+      (dw-row-at sc cols r (fx+ c 1) nc (pvec-push acc (dwc/dw-col-val-at ty (pvec-ref cols c) r))))))
+
+;; Extract all rows from one DwChunk into acc.
+(def- dw-chunk-rows ((sc dws/DwSchema) (ch dwc/DwChunk) (r i64) (n i64) (acc (list (pvec dws/DwVal))))
+    -> (list (pvec dws/DwVal))
+  (if (fx>= r n)
+    acc
+    (dw-chunk-rows sc ch (fx+ r 1) n
+                   (cons (dw-row-at sc (dwc/dwchunk-cols ch) r 0 (dws/dw-schema-col-count sc) (pvec-empty)) acc))))
+
+;; Extract all rows from chunks [ci..nc).
+(def- dw-chunks-rows ((sc dws/DwSchema) (chs (pvec dwc/DwChunk)) (ci i64) (nc i64)
+                      (acc (list (pvec dws/DwVal)))) -> (list (pvec dws/DwVal))
+  (if (fx>= ci nc)
+    acc
+    (let ((ch (pvec-ref chs ci)))
+      (dw-chunks-rows sc chs (fx+ ci 1) nc (dw-chunk-rows sc ch 0 (dwc/dwchunk-rows ch) acc)))))
+
+;; Extract all rows from stripes [si..ns) of a DwTable.
+(def- dw-stripes-rows ((sc dws/DwSchema) (ss (pvec dwc/DwStripe)) (si i64) (ns i64)
+                       (acc (list (pvec dws/DwVal)))) -> (list (pvec dws/DwVal))
+  (if (fx>= si ns)
+    acc
+    (let ((chs (dwc/dwstripe-chunks (pvec-ref ss si))))
+      (dw-stripes-rows sc ss (fx+ si 1) ns (dw-chunks-rows sc chs 0 (pvec-len chs) acc)))))
+
+;; Index DwTable rows by integer PK (column 0).
+(def- dw-rows->map ((rows (list (pvec dws/DwVal))) (m (map i64 (pvec dws/DwVal))))
+    -> (map i64 (pvec dws/DwVal))
+  (if (null rows)
+    m
+    (let* ((r (car rows))
+           (pk (match (pvec-ref r 0) ((dws/DwValI64 x) x) (_ -1))))
+      (dw-rows->map (cdr rows) (put m pk r)))))
+
+;; Compare one DbRow vector against a DwVal pvec cell-by-cell.
+(def- dbrow-eq-dw-p ((vs (vec dbt/DbVal)) (dw (pvec dws/DwVal)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((ok (match (at vs i)
+                (dbt/DbNull (dws/dw-val-null-p (pvec-ref dw i)))
+                ((dbt/DbInt x) (match (pvec-ref dw i) ((dws/DwValI64 y) (fx= x y)) (_ nil)))
+                ((dbt/DbReal x) (match (pvec-ref dw i) ((dws/DwValF64 y) (f64= x y)) (_ nil)))
+                ((dbt/DbText x) (match (pvec-ref dw i) ((dws/DwValStr y) (equal x y)) (_ nil)))
+                (_ nil))))
+      (if ok (dbrow-eq-dw-p vs dw (fx+ i 1) n) nil))))
+
+;; Verify every DbRow appears identically in dw-map.
+(def- dbrows-in-dwmap-p ((rows (list dbt/DbRow)) (m (map i64 (pvec dws/DwVal)))) -> bool
+  (if (null rows)
+    t
+    (let* ((r (car rows))
+           (dw (get m (dbt/dbrow-pk r))))
+      (if (and (not (null dw))
+               (fx= (len (dbt/dbrow-vals r)) (pvec-len dw))
+               (dbrow-eq-dw-p (dbt/dbrow-vals r) dw 0 (len (dbt/dbrow-vals r))))
+        (dbrows-in-dwmap-p (cdr rows) m)
+        nil))))
+
+;; Verify DwTable matches DbSnap table 1 row-for-row bit-for-bit.
+(def- dw-eq-snap-p ((tbl dwc/DwTable) (snap st/DbSnap)) -> bool
+  (let* ((db-rows (st/db-snap-all-rows snap 1))
+         (sc (dwc/dwtable-schema tbl))
+         (ss (dwc/dwtable-stripes tbl))
+         (dw-rows (dw-stripes-rows sc ss 0 (pvec-len ss) nil))
+         (m (dw-rows->map dw-rows (map))))
+    (and (fx= (dwc/dwtable-total-rows tbl) (len db-rows))
+         (fx= (len dw-rows) (len db-rows))
+         (fx= (len m) (len db-rows))
+         (dbrows-in-dwmap-p db-rows m))))
+
+;; Compute reference GROUP BY grp SUM(amt) over DbSnap rows (nil for all-NULL groups).
+(def- ref-grp-sums ((rows (list dbt/DbRow)) (m (map i64 (? i64)))) -> (map i64 (? i64))
+  (if (null rows)
+    m
+    (let* ((vs (dbt/dbrow-vals (car rows)))
+           (g (match (at vs 1) ((dbt/DbInt x) x) (_ -1)))
+           (cur (if (has m g) (get m g) nil))
+           (next (match (at vs 4)
+                   ((dbt/DbInt x) (if (null cur) x (fx+ cur x)))
+                   (_ cur))))
+      (ref-grp-sums (cdr rows) (put m g next)))))
+
+;; Verify htap-query-sum-by-group pairs match reference map exactly (including all-NULL groups).
+(def- grp-pairs-eq-p ((ps (list (pair dws/DwVal dws/DwVal))) (ref (map i64 (? i64)))) -> bool
+  (if (null ps)
+    t
+    (let* ((pr (car ps))
+           (g (match (car pr) ((dws/DwValI64 x) x) (_ -999)))
+           (exp (if (has ref g) (get ref g) -999999))
+           (ok (and (has ref g)
+                    (match (cdr pr)
+                      (dws/DwValNull (null exp))
+                      ((dws/DwValI64 s) (and (not (null exp)) (fx= exp s)))
+                      (_ nil)))))
+      (if ok (grp-pairs-eq-p (cdr ps) ref) nil))))
+
+;; Compute reference COUNT(*) WHERE grp BETWEEN lo AND hi over DbSnap rows.
+(def- ref-count-between ((rows (list dbt/DbRow)) (lo i64) (hi i64) (acc i64)) -> i64
+  (if (null rows)
+    acc
+    (let ((g (match (at (dbt/dbrow-vals (car rows)) 1) ((dbt/DbInt x) x) (_ -1))))
+      (ref-count-between (cdr rows) lo hi (if (and (fx>= g lo) (fx<= g hi)) (fx+ acc 1) acc)))))
+
+;; Generate and apply one randomized CDC batch (inserts, updates, deletes) to snap and collect TxnOps.
+(def- gen-cdc-ops ((snap st/DbSnap) (next-pk i64) (i i64) (n i64) (seed i64) (ops (list st/TxnOp)))
+    -> (pair st/DbSnap (pair i64 (list st/TxnOp)))
+  (if (fx>= i n)
+    (cons snap (cons next-pk (reverse ops)))
+    (let* ((s1 (lcg-next seed))
+           (s2 (lcg-next s1))
+           (act (lcg-pick seed 3)))
+      (cond
+        ((fx= act 0)
+         (let* ((row (make-dw-row next-pk s1))
+                (s2-snap (res/result-unwrap-or (st/db-snap-put snap 1 row) snap)))
+           (gen-cdc-ops s2-snap (fx+ next-pk 1) (fx+ i 1) n s2 (cons (st/TxnPut 1 next-pk row) ops))))
+        ((fx= act 1)
+         (let* ((pk (fx+ 1 (lcg-pick s1 (if (fx> next-pk 1) (fx- next-pk 1) 1))))
+                (row (make-dw-row pk s2))
+                (s2-snap (res/result-unwrap-or (st/db-snap-put snap 1 row) snap)))
+           (gen-cdc-ops s2-snap next-pk (fx+ i 1) n s2 (cons (st/TxnPut 1 pk row) ops))))
+        (t
+         (let* ((pk (fx+ 1 (lcg-pick s1 (if (fx> next-pk 1) (fx- next-pk 1) 1))))
+                (ex (st/db-snap-get snap 1 pk)))
+           (if (null ex)
+             (gen-cdc-ops snap next-pk (fx+ i 1) n s2 ops)
+             (let ((s2-snap (res/result-unwrap-or (st/db-snap-del snap 1 pk) snap)))
+               (gen-cdc-ops s2-snap next-pk (fx+ i 1) n s2 (cons (st/TxnDel 1 pk) ops))))))))))
+
+;; Apply b randomized CDC batches to both snap and HtapView, compacting on even batches.
+(def- run-cdc-batches ((snap st/DbSnap) (view br/HtapView) (next-pk i64) (tx i64) (rem i64) (seed i64))
+    -> (res/Result (pair st/DbSnap br/HtapView) dws/DwErr)
+  (if (fx<= rem 0)
+    (res/Ok (cons snap view))
+    (let* ((gen (gen-cdc-ops snap next-pk 0 6 seed nil))
+           (snap2 (car gen))
+           (npk2 (car (cdr gen)))
+           (ops (cdr (cdr gen)))
+           (cdc-tx (br/db-cdc-events->dw-tx-for-table tx (fx+ tx 1) 1 ops)))
+      (match (br/htap-apply-cdc-tx view cdc-tx)
+        ((res/Err e) (res/Err e))
+        ((res/Ok v2)
+         (let ((v3-res (if (fx= (fxmod rem 2) 0) (br/htap-compact v2) (res/Ok v2))))
+           (match v3-res
+             ((res/Err e) (res/Err e))
+             ((res/Ok v3) (run-cdc-batches snap2 v3 npk2 (fx+ tx 1) (fx- rem 1) (lcg-next seed))))))))))
+
+;; Run one dw_bridge differential parity seed: fast handoff + live HtapView + aggregates.
+(def- run-one-dw-seed ((idx i64)) -> bool
+  (let* ((seed (fx+ (fx* idx 65537) 42))
+         (nrows (fx+ 12 (lcg-pick seed 18)))
+         (s0 (st/make-dbsnap "dw-fuzz-uuid-001" 1 1 (map) (map)))
+         (s1 (res/result-unwrap-or (st/db-create-table s0 (dw-fuzz-schema)) s0))
+         (snap0 (seed-dw-snap s1 1 (fx+ nrows 1) (lcg-next seed)))
+         (fast-ok (match (br/db-snap->dw-table-fast snap0 1)
+                    ((res/Ok tbl) (dw-eq-snap-p tbl snap0))
+                    ((res/Err _) nil))))
+    (if (not fast-ok)
+      nil
+      (match (br/htap-open snap0 1)
+        ((res/Err _) nil)
+        ((res/Ok v0)
+         (match (run-cdc-batches snap0 v0 (fx+ nrows 1) 1 4 (lcg-next (lcg-next seed)))
+           ((res/Err _) nil)
+           ((res/Ok pr)
+            (let* ((snap-f (car pr))
+                   (v-f (cdr pr))
+                   (mat-ok (match (br/htap-materialize-dw v-f)
+                             ((res/Ok tbl) (dw-eq-snap-p tbl snap-f))
+                             ((res/Err _) nil)))
+                   (ref-sums (ref-grp-sums (st/db-snap-all-rows snap-f 1) (map)))
+                   (agg-ok (match (br/htap-query-sum-by-group v-f 1 4)
+                             ((res/Ok ps) (and (fx= (len ps) (len ref-sums)) (grp-pairs-eq-p ps ref-sums)))
+                             ((res/Err _) nil)))
+                   (ref-cnt (ref-count-between (st/db-snap-all-rows snap-f 1) 1 4 0))
+                   (cnt-ok (match (br/htap-query-count-where v-f 1 1 4)
+                             ((res/Ok c) (fx= c ref-cnt))
+                             ((res/Err _) nil))))
+              (and mat-ok agg-ok cnt-ok)))))))))
+
+;; Run 100 seeds of dw_bridge differential parity fuzzing.
+(def- run-fuzz-dw ((i i64) (n i64) (ok bool)) -> bool !io
+  (if (or (fx>= i n) (not ok))
+    (chk "fuzz3-dw-bridge-100-seeds-parity" ok)
+    (let ((step (run-one-dw-seed i)))
+      (if (not step)
+        (progn (say (cat "  [FAIL] fuzz3 seed #" (str i) " diverged")) nil)
+        (run-fuzz-dw (fx+ i 1) n t)))))
+
+;; ===========================================================================
+;; Main Entrypoint
+;; ===========================================================================
+
+;; Run the Wave 5 io_uring and dw_bridge chaos fuzzers and return FUZZ_WAVE5_OK on full pass.
+(def main () -> str (!io !fs !fs-ro !exec !try !actors)
+  (say "=== Wave 5 Continuous Differential Fuzz & Audit Swarm ===")
+  (let* ((ok2 (in-storage-scratch "fuzz_uring" (lambda ((w str)) (run-fuzz-uring w))))
+         (ok3 (run-fuzz-dw 0 100 t)))
+    (if (and ok2 ok3)
+      (progn (say "[PASS] ALL WAVE 5 CHAOS FUZZERS PASSED!") "FUZZ_WAVE5_OK")
+      (error "Wave 5 chaos fuzzer failed"))))

@@ -1,0 +1,727 @@
+;;; AlienDB ALNR v1: persistent loopback TCP sessions and a single DiskDb owner.
+;;; Header: "ALDB", u32 body length, u8 opcode, u32 request id (all LE).
+;;; Replies echo opcode/id and start their body with a status byte:
+;;; 0 OK, 1 not found, 2 invalid request, 3 rejected, 4 unavailable/uncertain, 5 response too large.
+;;; Table ids and column/limit/count fields are u32; keys, deltas, sums and counts
+;;; from aggregates are canonical signed i61 in eight bytes. PUT is u32 table +
+;;; canonical DbRow (including its key). RANGE returns u32 count then u32-sized
+;;; DbRows. BATCH is u32 count then (u8 PUT/DEL, u32 size, body) entries.
+;;; TRANSFER takes five i61s: account, branch, teller, delta, unique history key.
+;;; PIPELINE (12) carries u32 count then (u8 opcode, u32 size, body) entries for ops 1..8.
+;;; Its reply repeats that layout with status-prefixed sub-bodies in request order.
+;;; Entries are independent transactions; reads observe earlier successful writes.
+;;; Invalid envelopes execute nothing. An oversized sub-reply becomes status 5.
+;;; Tables 1..3 have (id, balance), table 4 has (history key, aid, bid, tid, delta).
+;;; STATS returns five u64s: commits, batches, active TCP clients, mode, max batch.
+;;; Average batch size is commits / batches. Request ids are correlation only,
+;;; not deduplication keys. Never blindly retry an uncertain non-idempotent write.
+(module db.acr_alnr_srv
+  (export AlnrServer alnrserver-port alnr-srv-start alnr-srv-stop alnr-srv-dispatch
+    alnr-frame alnr-i61 alnr-put-body alnr-del-body alnr-transfer-body
+    alnr-client-call alnr-read-frame alnr-frame-limit)
+
+  (import acr_net :as net)
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.storage :as disk)
+  (import db.wal :as wal)
+  (import db.aql :as aq)
+
+  ;; Enforce a cap before accumulating an inbound body or encoding a reply.
+  (def alnr-frame-limit () -> i64 1048576)
+
+  ;; Encode a canonical signed database integer for a client payload.
+  (def alnr-i61 ((x i64)) -> str
+    (match (dbt/enc-i61 x) ((res/Ok b) b) ((res/Err _) (error "ALNR i61 out of range"))))
+
+  ;; Encode one envelope; empty output signals an unrepresentable frame.
+  (def alnr-frame ((op i64) (id i64) (body str)) -> str
+    (if (or (fx> (len body) (alnr-frame-limit)) (fx< op 0) (fx> op 255) (fx< id 0) (fx> id 4294967295))
+      ""
+      (cat "ALDB" (bytes-u32 (len body)) (bytes-byte op) (bytes-u32 id) body)))
+
+  ;; Encode a PUT body using the database's canonical row codec.
+  (def alnr-put-body ((tid i64) (version i64) (row dbt/DbRow)) -> (res/Result str dbt/DbErr)
+    (match (dbt/enc-dbrow version row)
+      ((res/Ok b) (res/Ok (cat (bytes-u32 tid) b)))
+      ((res/Err e) (res/Err e))))
+
+  ;; Encode a key-only body shared by GET and DEL.
+  (def alnr-del-body ((tid i64) (pk i64)) -> str (cat (bytes-u32 tid) (alnr-i61 pk)))
+
+  ;; Keep transfer encoding identical across drivers and tests.
+  (def alnr-transfer-body ((aid i64) (bid i64) (tid i64) (delta i64) (ts i64)) -> str
+    (cat (alnr-i61 aid) (alnr-i61 bid) (alnr-i61 tid) (alnr-i61 delta) (alnr-i61 ts)))
+
+  ;; Return an invalid-body error without echoing untrusted input.
+  (def- invalid () -> dbt/DbErr (dbt/DbErrRange "invalid ALNR body"))
+
+  ;; Wrap a typed DB result in a stable binary status, not a text diagnostic.
+  (def- err-status ((e dbt/DbErr)) -> i64
+    (match e ((dbt/DbErrNotFound _) 1) ((dbt/DbErrIo _) 4) ((dbt/DbErrUncertainWrite _) 4) (_ 3)))
+
+  ;; Cap replies including status so both transports enforce the same limit.
+  (def- response ((op i64) (id i64) (status i64) (body str)) -> str
+    (if (fx>= (len body) (alnr-frame-limit)) (alnr-frame op id (bytes-byte 5))
+      (alnr-frame op id (cat (bytes-byte status) body))))
+
+  ;; Bound each read by the shared frame deadline and the remaining payload size.
+  (def- chunk ((fd i64) (left i64) (end i64)) -> (? str) !io
+    (let ((ns (fx- end (net/acr-monotonic-ns))))
+      (if (fx<= ns 0) nil
+        (net/acr-tcp-read-opt fd (if (fx> left 65536) 65536 left) (fx+ 1 (fx/ ns 1000000))))))
+
+  ;; Accumulate fragments without retaining a heap object per short TCP read.
+  (def- read-rest ((fd i64) (left i64) (end i64) (buf !strbuf)) -> (? str) !io
+    (if (fx= left 0) (strbuf-to-str buf)
+      (let ((b (chunk fd left end)))
+        (if (or (null b) (fx= (len b) 0)) nil
+          (read-rest fd (fx- left (len b)) end (strbuf-push-str! buf b))))))
+
+  ;; Avoid a builder for the common case of a complete small read.
+  (def- read-exact ((fd i64) (n i64) (end i64)) -> (? str) !io
+    (if (fx= n 0) ""
+      (let ((b (chunk fd n end)))
+        (cond ((or (null b) (fx= (len b) 0)) nil)
+          ((fx= (len b) n) b)
+          (t (read-rest fd (fx- n (len b)) end (strbuf-push-str! (strbuf-new (len b)) b)))))))
+
+  ;; Read a complete frame; invalid magic, oversized frames, timeout and EOF close the session.
+  (def alnr-read-frame ((fd i64) (ms i64)) -> (? str) !io
+    (if (or (fx<= ms 0) (fx> ms 60000)) nil
+      (let* ((end (fx+ (net/acr-monotonic-ns) (fx* ms 1000000)))
+             (h (read-exact fd 13 end)))
+        (if (or (null h) (not (string-eq-at h 0 "ALDB"))) nil
+          (let ((n (bytes-u32-at h 4)))
+            (if (fx> n (alnr-frame-limit)) nil
+              (let ((b (read-exact fd n end))) (if (null b) nil (cat h b)))))))))
+
+  ;; Send exactly one frame and verify the matching reply on a caller-owned TCP session.
+  (def alnr-client-call ((fd i64) (op i64) (id i64) (body str)) -> (? str) !io
+    (let* ((frame (alnr-frame op id body))
+           (sent (if (fx= (len frame) 0) nil (net/acr-tcp-write-opt fd frame 5000))))
+      (if (or (null sent) (not (fx= sent (len frame)))) nil
+        (let ((r (read-reply-frame fd)))
+          (if (or (null r) (fx< (len r) 14) (not (fx= (byte r 8) op)) (not (fx= (bytes-u32-at r 9) id)))
+            nil (sub r 13 (len r)))))))
+
+  ;; One schema-checked write or delete within a transaction.
+  (data Mutation (Upsert (tid i64) (version i64) (row dbt/DbRow)) (Delete (tid i64) (pk i64)))
+
+  ;; Transfer is evaluated against the immediately preceding staged snapshot, not at ingress.
+  (data Write (Mutate (ops (list Mutation))) (Transfer (aid i64) (bid i64) (tid i64) (delta i64) (ts i64)))
+
+  ;; A single mutation shares its wire format with a nested batch entry.
+  (def- decode-mutation ((op i64) (b str)) -> (? Mutation)
+    (cond
+      ((and (fx= op 3) (fx>= (len b) 4))
+       (match (dbt/dec-dbrow (sub b 4 (len b)))
+         ((res/Ok p) (Upsert (bytes-u32-at b 0) (car p) (cdr p)))
+         ((res/Err _) nil)))
+      ((and (fx= op 4) (fx= (len b) 12))
+       (match (dbt/dec-i61 b 4) ((res/Ok k) (Delete (bytes-u32-at b 0) k)) ((res/Err _) nil)))
+      (t nil)))
+
+  ;; Reject trailing bytes and unknown nested opcodes before anything reaches storage.
+  (def- decode-batch ((b str) (i i64) (left i64) (acc (list Mutation))) -> (? Write)
+    (cond
+      ((fx= left 0) (if (fx= i (len b)) (Mutate (reverse acc)) nil))
+      ((fx< (fx- (len b) i) 5) nil)
+      (t (let* ((start (fx+ i 5)) (end (fx+ start (bytes-u32-at b (fx+ i 1)))))
+           (if (fx> end (len b)) nil
+             (let ((m (decode-mutation (byte b i) (sub b start end))))
+               (if (null m) nil (decode-batch b end (fx- left 1) (cons m acc)))))))))
+
+  ;; Decode a known in-bounds i61 without allocating a Result on the hot path.
+  (def- transfer-int ((b str) (off i64)) -> (? i64)
+    (let* ((hi (bytes-u32-at b (fx+ off 4))) (top (fxshr hi 28)))
+      (if (or (fx= top 0) (fx= top 15))
+        (fx+ (if (fx= top 0) 0 -1152921504606846976)
+          (fxor (bytes-u32-at b off) (fxshl (fxand hi 268435455) 32))) nil)))
+
+  ;; Decode the fixed-width transfer directly from a complete frame or sub-body.
+  (def- decode-transfer ((b str) (off i64)) -> (? Write)
+    (if (not (fx= (fx- (len b) off) 40)) nil
+      (let ((a (transfer-int b off)) (br (transfer-int b (fx+ off 8)))
+            (t1 (transfer-int b (fx+ off 16))) (d (transfer-int b (fx+ off 24)))
+            (h (transfer-int b (fx+ off 32))))
+        (if (or (null a) (null br) (null t1) (null d) (null h)) nil (Transfer a br t1 d h)))))
+
+  ;; Limit batch count independently of byte length to bound validation work.
+  (def- decode-write ((op i64) (b str)) -> (? Write)
+    (cond
+      ((fx= op 7) (decode-transfer b 0))
+      ((fx= op 8)
+       (if (fx< (len b) 4) nil
+         (let ((n (bytes-u32-at b 0))) (if (or (fx= n 0) (fx> n 1024)) nil (decode-batch b 4 n nil)))))
+      (t (let ((m (decode-mutation op b))) (if (null m) nil (Mutate (list m)))))))
+
+  ;; Stage mutations in request order, aborting the whole transaction on the first error.
+  (def- apply-mutations ((tx st/DbTxn) (ops (list Mutation))) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (if (null ops) (res/Ok (cons tx t))
+      (match (apply-mutation tx (car ops))
+        ((res/Err e) (res/Err e))
+        ((res/Ok next) (apply-mutations next (cdr ops))))))
+
+  ;; Compare schema version as well as checking column constraints during db-txn-put.
+  (def- apply-mutation ((tx st/DbTxn) (op Mutation)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match op
+      ((Delete tid pk) (st/db-txn-del tx tid pk))
+      ((Upsert tid version row)
+       (match (st/db-table-by-id (st/dbtxn-staging-snap tx) tid)
+         ((res/Err e) (res/Err e))
+         ((res/Ok table)
+          (if (fx= version (dbt/tableschema-version (st/tabledata-schema table))) (st/db-txn-put tx tid row)
+            (res/Err (dbt/DbErrConflict "row schema version mismatch"))))))))
+
+  ;; Apply a checked delta, preserving the transaction's all-or-nothing boundary.
+  (def- add-balance ((tx st/DbTxn) (tid i64) (pk i64) (delta i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match (st/db-snap-get (st/dbtxn-staging-snap tx) tid pk)
+      ((res/Err e) (res/Err e))
+      ((res/Ok row)
+       (let ((v (dbt/dbrow-vals row)))
+         (match (vec-get-or v 1 (dbt/DbNull))
+           ((dbt/DbInt old)
+            (match (dbt/db-i64-add old delta)
+              ((res/Err e) (res/Err e))
+              ((res/Ok n) (st/db-txn-put tx tid (dbt/make-dbrow pk (vec (at v 0) (dbt/DbInt n)))))))
+           (_ (res/Err (dbt/DbErrConstraint "invalid transfer balance column"))))))))
+
+  ;; Insert history exactly once: a duplicate history key rolls back the three updates.
+  (def- insert-history ((tx st/DbTxn) (a i64) (b i64) (c i64) (d i64) (h i64))
+      -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (match (st/db-snap-get (st/dbtxn-staging-snap tx) 4 h)
+      ((res/Ok _) (res/Err (dbt/DbErrConflict "duplicate history key")))
+      ((res/Err (dbt/DbErrNotFound _))
+       (match (st/db-txn-put tx 4 (dbt/make-dbrow h (vec (dbt/DbInt h) (dbt/DbInt a) (dbt/DbInt b) (dbt/DbInt c) (dbt/DbInt d))))
+         ((res/Err e) (res/Err e)) ((res/Ok out) (res/Ok (cons out t)))))
+      ((res/Err e) (res/Err e))))
+
+  ;; Stage the four TPC-B-like operations in the same transaction/WAL record.
+  (def- apply-write ((tx st/DbTxn) (w Write)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (match w
+      ((Mutate ops) (apply-mutations tx ops))
+      ((Transfer a b c d h)
+       (match (add-balance tx 1 a d)
+         ((res/Err e) (res/Err e))
+         ((res/Ok x)
+          (match (add-balance x 2 b d)
+            ((res/Err e) (res/Err e))
+            ((res/Ok y)
+             (match (add-balance y 3 c d)
+               ((res/Err e) (res/Err e))
+               ((res/Ok z) (insert-history z a b c d h))))))))))
+
+  ;; Materialize range output only while it fits the wire cap.
+  (def- encode-range ((rows (list dbt/DbRow)) (ver i64) (bytes i64) (n i64) (acc (list str))) -> (pair i64 str)
+    (if (null rows) (cons 0 (cat (bytes-u32 n) (bytes-concat (reverse acc))))
+      (match (dbt/enc-dbrow ver (car rows))
+        ((res/Err e) (cons (err-status e) ""))
+        ((res/Ok s)
+         (let ((next (fx+ bytes (fx+ 4 (len s)))))
+           (if (fx>= next (alnr-frame-limit)) (cons 5 "")
+             (encode-range (cdr rows) ver next (fx+ n 1) (cons s (cons (bytes-u32 (len s)) acc)))))))))
+
+  ;; Resolve the schema only once per point/range response.
+  (def- read-rows ((snap st/DbSnap) (op i64) (tid i64) (lo i64) (hi i64) (limit i64)) -> (pair i64 str)
+    (match (st/db-table-by-id snap tid)
+      ((res/Err e) (cons (err-status e) ""))
+      ((res/Ok table)
+       (let ((v (dbt/tableschema-version (st/tabledata-schema table))))
+         (if (fx= op 5) (encode-range (st/db-pk-range snap tid lo hi limit) v 4 0 nil)
+           (match (st/db-snap-get snap tid lo)
+             ((res/Err e) (cons (err-status e) ""))
+             ((res/Ok r)
+              (match (dbt/enc-dbrow v r) ((res/Err e) (cons (err-status e) "")) ((res/Ok b) (cons 0 b))))))))))
+
+  ;; Execute typed AQL reads against one immutable committed snapshot.
+  (def- run-query ((snap st/DbSnap) (op i64) (b str)) -> (pair i64 str)
+    (cond
+      ((and (fx= op 2) (fx= (len b) 12))
+       (match (dbt/dec-i61 b 4) ((res/Ok pk) (read-rows snap op (bytes-u32-at b 0) pk pk 1)) (_ (cons 2 ""))))
+      ((and (fx= op 5) (fx= (len b) 24))
+       (let ((n (bytes-u32-at b 20)))
+         (match (cons (dbt/dec-i61 b 4) (dbt/dec-i61 b 12))
+           ((cons (res/Ok lo) (res/Ok hi))
+            (if (or (fx> lo hi) (fx= n 0) (fx> n 4096)) (cons 2 "") (read-rows snap op (bytes-u32-at b 0) lo hi n)))
+           (_ (cons 2 "")))))
+      ((and (fx= op 6) (fx= (len b) 16))
+       (match (dbt/dec-i61 b 8)
+         ((res/Ok threshold)
+          (match (aq/aql-sum-ge snap (bytes-u32-at b 0) (bytes-u32-at b 4) threshold)
+            ((res/Err e) (cons (err-status e) ""))
+            ((res/Ok p) (cons 0 (cat (alnr-i61 (car p)) (alnr-i61 (cdr p)))))))
+         (_ (cons 2 ""))))
+      (t (cons 2 ""))))
+
+  ;; Decode and validate the entire envelope before submitting any sub-request.
+  (data Entry (PipeWrite (op i64) (write Write)) (PipeRead (op i64) (body str)) (PipeInvalid (op i64)))
+
+  ;; Reject nested pipelines and control operations, which are not application requests.
+  (def- parse-entries ((b str) (i i64) (n i64) (acc (list Entry))) -> (? (list Entry))
+    (cond
+      ((fx= n 0) (if (fx= i (len b)) (reverse acc) nil))
+      ((fx< (fx- (len b) i) 5) nil)
+      (t (let* ((op (byte b i)) (start (fx+ i 5)) (end (fx+ start (bytes-u32-at b (fx+ i 1)))))
+           (if (or (fx< op 1) (fx> op 8) (fx> end (len b))) nil
+             (let* ((body (sub b start end))
+                    (w (if (write-op-p op) (decode-write op body) nil))
+                    (entry (cond ((not (null w)) (PipeWrite op w))
+                             ((write-op-p op) (PipeInvalid op)) (t (PipeRead op body)))))
+               (parse-entries b end (fx- n 1) (cons entry acc))))))))
+
+  ;; Actor messages retain wire ids independently of local selective receive tags.
+  (data Cmd
+    (Job (who (pid Cmd)) (tag i64) (write Write) (size i64))
+    (Query (who (pid Cmd)) (tag i64) (op i64) (id i64) (body str))
+    (Pipeline (who (pid Cmd)) (tag i64) (id i64) (entries (list Entry)))
+    (Clients (change i64))
+    (Stop (who (pid Cmd)) (tag i64))
+    (Answer (tag i64) (frame str))
+    (WriteAnswer (tag i64) (status i64))
+    (Lifecycle (tag i64) (ok bool))
+    (Halt)
+    (Done (id i64)))
+
+  ;; Only the coordinator holds this state and owns the persistent WAL descriptor.
+  (struct CommitState (db disk/DiskDb) (mode i64) (txns i64) (batches i64) (clients i64) (peak i64) (sync-at i64))
+
+  ;; Allow buffering on the same locked fd, always restoring strict mode for checkpoints.
+  (def- db-mode ((d disk/DiskDb) (mode disk/DurabilityMode)) -> disk/DiskDb
+    (disk/make-diskdb (disk/diskdb-dir d) mode (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d)
+      (disk/diskdb-ckpt-thresh d) (disk/diskdb-engine d) (disk/diskdb-crc-tbl d) (disk/diskdb-wal-fd d)
+      (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d) (disk/diskdb-last-ckpt-err d)))
+
+  ;; Keep runtime durability policy separate from storage's handle mode.
+  (def- with-db ((s CommitState) (db disk/DiskDb) (mode i64) (at-ns i64)) -> CommitState
+    (make-commitstate db mode (commitstate-txns s) (commitstate-batches s) (commitstate-clients s) (commitstate-peak s) at-ns))
+
+  ;; Refuse new writes after a background sync error until explicit reopen.
+  (def- fence ((d disk/DiskDb)) -> disk/DiskDb
+    (let* ((e (disk/diskdb-engine d))
+           (bad (st/make-dbengine (st/dbengine-snap e) (st/dbengine-history e) (st/dbengine-min-retained-tx e)
+                  (st/dbengine-leases e) (st/dbengine-next-lease-id e) t (st/dbengine-max-mem-rows e))))
+      (disk/make-diskdb (disk/diskdb-dir d) (disk/diskdb-mode d) (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d)
+        (disk/diskdb-ckpt-thresh d) bad (disk/diskdb-crc-tbl d) (disk/diskdb-wal-fd d)
+        (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d) (disk/diskdb-last-ckpt-err d))))
+
+  ;; Flush acknowledged buffered work before switching tier, checkpointing or stopping.
+  (def- flush ((s CommitState)) -> CommitState !fs
+    (let ((db (commitstate-db s)))
+      (if (or (disk/diskdb-fenced-p db) (fx= (commitstate-sync-at s) 0)) s
+        (with-db s (if (fx< (fd-fdatasync (disk/diskdb-wal-fd db)) 0) (fence db) db) (commitstate-mode s) 0))))
+
+  ;; A due flush runs even with a continuously nonempty ingress queue.
+  (def- flush-due ((s CommitState)) -> CommitState (!fs !io)
+    (if (and (fx= (commitstate-mode s) 2) (fx> (commitstate-sync-at s) 0)
+             (fx>= (net/acr-monotonic-ns) (commitstate-sync-at s))) (flush s) s))
+
+  ;; Build transaction callbacks in the coordinator, not on the ingress actor heap.
+  (def- write-body ((w Write)) -> (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))
+    (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr) (apply-write tx w)))
+
+  ;; Drains already collect jobs in reverse order; emit their callbacks in chronological order.
+  (def- bodies ((jobs (list Cmd)) (acc (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))))
+      -> (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))
+    (if (null jobs) acc
+      (match (car jobs)
+        ((Job _ _ w _) (bodies (cdr jobs) (cons (write-body w) acc)))
+        (_ (error "expected ALNR commit job")))))
+
+  ;; Send a result for each request only after its group has completed.
+  (def- reply-jobs ((jobs (list Cmd)) (status i64)) -> bool !actors
+    (if (null jobs) t
+      (match (car jobs)
+        ((Job who tag _ _)
+         (let ((_ (send who (WriteAnswer tag status)))) (reply-jobs (cdr jobs) status)))
+        (_ nil))))
+
+  ;; Count successful WAL groups only; remember the oldest dirty time across appends.
+  (def- on-commit ((s CommitState) (db disk/DiskDb) (n i64)) -> CommitState !io
+    (let* ((mode (commitstate-mode s)) (old (commitstate-sync-at s)) (peak (commitstate-peak s))
+           (due (cond ((fx= mode 0) 0) ((fx> old 0) old) (t (fx+ (net/acr-monotonic-ns) 200000000)))))
+      (make-commitstate db mode (fx+ (commitstate-txns s) n) (fx+ (commitstate-batches s) 1)
+        (commitstate-clients s) (if (fx> n peak) n peak) due)))
+
+  ;; Keep the base schema for each transaction until its ops have been encoded.
+  (struct WalRecord (base st/DbSnap) (lsn i64) (txid i64) (ops (list st/TxnOp)))
+
+  ;; Stage transactions in FIFO order without publishing any snapshot to readers.
+  (def- stage-group ((eng st/DbEngine) (bs (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
+                     (recs (list WalRecord))) -> (res/Result (pair st/DbEngine (list WalRecord)) dbt/DbErr)
+    (if (null bs) (res/Ok (cons eng recs))
+      (let ((snap (st/dbengine-snap eng)))
+        (match (st/db-exec-txn eng (car bs))
+          ((res/Err e) (res/Err e))
+          ((res/Ok tup)
+           (stage-group (at tup 0) (cdr bs) (cons (make-walrecord snap (fx+ (st/dbsnap-lsn snap) 1)
+                                                (fx+ (st/dbsnap-tx-id snap) 1) (at tup 2)) recs)))))))
+
+  ;; ADBF v1 uses CRC32C(header || LE32(header CRC)) = 0x48674bc7 for the payload seed.
+  (def- small-wal-frame ((op i64) (lsn i64) (txid i64) (body str)) -> str
+    (let* ((n (len body)) (h (cat "ADBF" (bytes-u32 op) (bytes-u64 lsn) (bytes-u64 txid) (bytes-u32 n))))
+      (cat h (bytes-u32 (crc32c-str 0 h 0 28)) body (bytes-u32 (crc32c-str 1214729159 body 0 n)))))
+
+  ;; Encode signed two's complement directly into the builder; callers validate the i61 domain.
+  (def- push-int ((buf !strbuf) (n i64)) -> !strbuf
+    (strbuf-push-u56! (strbuf-push-u16! buf (fx+ 2 (fxshl (fxand n 255) 8))) (fxshr n 8)))
+
+  ;; Use the compact integer row path only for small, canonical values; otherwise fall back to the WAL codec.
+  (def- push-ints ((buf !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> (? str)
+    (if (fx= i n) (strbuf-to-str buf)
+      (match (at vs i)
+        ((dbt/DbInt x) (if (dbt/db-i61-valid-p x) (push-ints (push-int buf x) vs (fx+ i 1) n) nil))
+        (_ nil))))
+
+  ;; Encode the non-singleton WAL PUT payload, including both copies of the primary key.
+  (def- small-put ((snap st/DbSnap) (tid i64) (pk i64) (row dbt/DbRow)) -> (? str)
+    (let* ((vs (dbt/dbrow-vals row)) (n (len vs)))
+      (if (or (fx> n 5) (fx< tid 0) (fx> tid 4294967295) (not (dbt/db-i61-valid-p pk)) (not (fx= pk (dbt/dbrow-pk row)))) nil
+        (let ((table (get (st/dbsnap-tables snap) tid)))
+          (if (null table) nil
+            (let ((v (dbt/tableschema-version (st/tabledata-schema table))))
+              (if (or (fx< v 0) (fx> v 4294967295)) nil
+                (push-ints (strbuf-push-u16!
+                             (strbuf-push-u64! (strbuf-push-u32!
+                               (strbuf-push-u32! (strbuf-push-u64!
+                                 (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 96) tid) 8) pk)
+                                 (fx+ 14 (fx* 9 n))) v) pk) n) vs 0 n))))))))
+
+  ;; Thread frames directly into the group, avoiding a separate joined string per four-PUT transaction.
+  (def- small-txn ((r WalRecord) (ops (list st/TxnOp)) (lsn i64) (parts (list str)) (n i64)) -> (? (pair (list str) i64))
+    (let ((txid (walrecord-txid r)) (first (walrecord-lsn r)))
+      (if (null ops)
+        (let ((begin (small-wal-frame (wal/WAL-OP-BEGIN) first txid "")))
+          (cons (cons begin parts) (fx+ n (len begin))))
+        (match (car ops)
+          ((st/TxnPut tid pk row)
+           (let ((b (small-put (walrecord-base r) tid pk row)))
+             (if (null b) nil
+               (let ((f (small-wal-frame (wal/WAL-OP-PUT) lsn txid b)))
+                 (small-txn r (cdr ops) (fx- lsn 1) (cons f parts) (fx+ n (len f)))))))
+          (_ nil)))))
+
+  ;; Start from COMMIT, prepend the PUTs from last to first, then prepend BEGIN.
+  (def- small-record ((r WalRecord) (ops (list st/TxnOp)) (frames (list str)) (n i64)) -> (? (pair (list str) i64))
+    (let* ((first (walrecord-lsn r)) (txid (walrecord-txid r))
+           (commit (small-wal-frame (wal/WAL-OP-COMMIT) (fx+ first 5) txid (cat (bytes-u64 first) (bytes-u32 4)))))
+      (small-txn r (reverse ops) (fx+ first 4) (cons commit frames) (fx+ n (len commit)))))
+
+  ;; Join an ALNR group in one bounded buffer. A failed encode writes nothing.
+  (def- encode-group ((db disk/DiskDb) (recs (list WalRecord)) (frames (list str)) (n i64)) -> (? str)
+    (cond
+      ((fx> (fx+ (disk/diskdb-wal-bytes db) n) 67108864) nil)
+      ((null recs) (bytes-concat frames))
+      (t (let* ((r (car recs)) (ops (walrecord-ops r))
+                (fast (if (fx= (len ops) 4) (small-record r ops frames n) nil)))
+           (if (null fast)
+             (match (wal/wal-encode-txn-with-table (disk/diskdb-crc-tbl db) (walrecord-base r)
+                      (walrecord-lsn r) (walrecord-txid r) ops)
+               ((res/Err _) nil)
+               ((res/Ok b) (encode-group db (cdr recs) (cons b frames) (fx+ n (len b)))))
+             (encode-group db (cdr recs) (car fast) (cdr fast)))))))
+
+  ;; One positional write and, in strict mode, one fdatasync; any short write fences the owner.
+  (def- write-group ((db disk/DiskDb) (recs (list WalRecord)) (sync-p bool)) -> i64 !fs
+    (let ((b (encode-group db recs nil 0)))
+      (if (null b) -1
+        (let* ((fd (disk/diskdb-wal-fd db)) (n (len b)) (rc (fd-pwrite fd b (disk/diskdb-wal-bytes db))))
+          (if (or (not (fx= rc n)) (and sync-p (fx< (fd-fdatasync fd) 0))) -2 n)))))
+
+  ;; Adopt the staged engine only after the complete WAL write and any required sync.
+  (def- publish-group ((d disk/DiskDb) (eng st/DbEngine) (bytes i64)) -> disk/DiskDb
+    (disk/make-diskdb (disk/diskdb-dir d) (disk/diskdb-mode d) (disk/diskdb-epoch d)
+      (fx+ (disk/diskdb-wal-bytes d) bytes) (disk/diskdb-ckpt-thresh d) eng (disk/diskdb-crc-tbl d)
+      (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) (disk/diskdb-wal-alloc-end d)
+      (disk/diskdb-last-ckpt-err d)))
+
+  ;; Roll over below storage's 64 MiB replay limit; a failed checkpoint backpressures writes.
+  (def- commit-bodies ((s CommitState) (bs (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
+                      (n i64)) -> (pair CommitState i64) (!fs !try !io)
+    (let* ((x (if (fx>= (disk/diskdb-wal-bytes (commitstate-db s)) 16777216) (car (checkpoint s)) s))
+           (db (commitstate-db x)) (mode (commitstate-mode x)))
+      (if (or (disk/diskdb-fenced-p db) (fx>= (disk/diskdb-wal-bytes db) 16777216)) (cons x 4)
+        (match (stage-group (disk/diskdb-engine db) bs nil)
+          ((res/Err e) (cons x (err-status e)))
+          ((res/Ok staged)
+           (let ((rc (with-arena (write-group db (cdr staged) (fx= mode 0)))))
+             (cond ((fx= rc -1) (cons x 3))
+               ((fx< rc 0) (cons (with-db x (fence db) mode (commitstate-sync-at x)) 4))
+               (t (cons (on-commit x (publish-group db (car staged) rc) n) 0)))))))))
+
+  ;; A validation abort writes nothing; retry its peers independently in FIFO order, never after uncertain I/O.
+  (def- commit-group ((s CommitState) (jobs (list Cmd)) (n i64)) -> CommitState (!fs !try !actors !io)
+    (let* ((r (commit-bodies s (bodies jobs nil) n)) (next (car r)) (status (cdr r))
+           (ordered (if (fx= n 1) jobs (reverse jobs))))
+      (if (or (fx= status 0) (fx= status 4) (fx= n 1))
+        (let ((_ (reply-jobs ordered status))) next)
+        (commit-singles next ordered))))
+
+  ;; Isolate application errors without losing otherwise valid requests in the drained group.
+  (def- commit-singles ((s CommitState) (jobs (list Cmd))) -> CommitState (!fs !try !actors !io)
+    (if (null jobs) s (commit-singles (commit-group s (list (car jobs)) 1) (cdr jobs))))
+
+  ;; Return stable counters for one coordinator's lifetime.
+  (def- stats ((s CommitState)) -> str
+    (cat (bytes-u64 (commitstate-txns s)) (bytes-u64 (commitstate-batches s)) (bytes-u64 (commitstate-clients s))
+      (bytes-u64 (commitstate-mode s)) (bytes-u64 (commitstate-peak s))))
+
+  ;; Checkpoint with strict filesystem ordering regardless of the selected acknowledgement tier.
+  (def- checkpoint ((s CommitState)) -> (pair CommitState i64) (!fs !try)
+    (let* ((x (flush s)) (d (commitstate-db x)) (mode (commitstate-mode x)))
+      (match (disk/disk-db-checkpoint (db-mode d (disk/DurableTier2Sync)))
+        ((res/Err e) (cons x (err-status e)))
+        ((res/Ok next)
+         (cons (with-db x (if (fx= mode 0) next (db-mode next (disk/DurableWalBuffered))) mode 0)
+           (if (disk/diskdb-fenced-p next) 4 0))))))
+
+  ;; Tier 0 syncs before reply; tier 1 writes before reply; tier 2 writes before reply and periodically syncs.
+  (def- set-sync ((s CommitState) (mode i64)) -> (pair CommitState i64) !fs
+    (if (fx> mode 2) (cons s 2)
+      (let* ((x (flush s)) (d (commitstate-db x)))
+        (if (disk/diskdb-fenced-p d) (cons x 4)
+          (cons (with-db x (db-mode d (if (fx= mode 0) (disk/DurableTier2Sync) (disk/DurableWalBuffered))) mode 0) 0)))))
+
+  ;; Serialize durability barriers and read snapshot acquisition with commits.
+  (def- control ((s CommitState) (who (pid Cmd)) (tag i64) (op i64) (id i64) (b str)) -> CommitState (!fs !try !actors)
+    (let ((manage (cond ((and (fx= op 9) (fx= (len b) 0)) (checkpoint s))
+                    ((and (fx= op 10) (fx= (len b) 1)) (set-sync s (byte b 0)))
+                    (t nil))))
+      (if (null manage)
+        (let* ((r (if (and (fx= op 11) (fx= (len b) 0)) (cons 0 (stats s))
+                    (run-query (disk/diskdb-snap (commitstate-db s)) op b)))
+               (_ (send who (Answer tag (response op id (car r) (cdr r)))))) s)
+        (let ((_ (send who (Answer tag (response op id (cdr manage) ""))))) (car manage)))))
+
+  ;; Preserve FIFO and stop at reads/barriers. A small strict-mode window lets peer workers reach the mailbox.
+  (def- drain ((s CommitState) (jobs (list Cmd)) (n i64) (total i64) (until i64)) -> i64 (!fs !try !actors !io)
+    (if (fx= n 64) (coordinator (commit-group s jobs n) nil)
+      (let* ((m (recv-timeout 0)) (next (if (null m) nil (cdr m))))
+        (match next
+          ((Job _ _ _ size)
+           (if (fx> (fx+ total size) 4194304) (coordinator (commit-group s jobs n) next)
+             (drain s (cons next jobs) (fx+ n 1) (fx+ total size) until)))
+          (_ (if (and (null next) (fx> until 0) (fx< n (commitstate-clients s))
+                     (fx< (net/acr-monotonic-ns) until))
+               (drain s jobs n total until)
+               (coordinator (commit-group s jobs n) next)))))))
+
+  ;; Accumulate response parts without repeatedly copying earlier read payloads.
+  (struct PipeReply (parts (list str)) (size i64))
+
+  ;; Emit an entry while reserving six bytes for every remaining status-only entry.
+  (def- pipe-reply ((out PipeReply) (op i64) (status i64) (body str) (left i64)) -> PipeReply
+    (let* ((size (pipereply-size out))
+           (fits (fx<= (fx+ size (fx+ 7 (fx+ (len body) (fx* left 6)))) (alnr-frame-limit)))
+           (b (if fits body "")) (prefix (cat (bytes-byte op) (bytes-u32 (fx+ 1 (len b))) (bytes-byte (if fits status 5)))))
+      (make-pipereply (cons b (cons prefix (pipereply-parts out))) (fx+ size (fx+ 6 (len b))))))
+
+  ;; Collect consecutive writes so one PIPELINE exchange can also share one WAL flush.
+  (def- pipe-group ((entries (list Entry)) (ops (list i64))
+                    (bs (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))))
+      -> (tuple (list Entry) (list i64) (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
+    (match (car entries)
+      ((PipeWrite op w) (pipe-group (cdr entries) (cons op ops) (cons (write-body w) bs)))
+      (_ (vec entries (reverse ops) (reverse bs)))))
+
+  ;; If an application error aborted the group, retry the independent entries in order.
+  (def- pipe-statuses ((s CommitState) (ops (list i64))
+                       (bs (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))))
+                       (status i64) (left i64) (out PipeReply)) -> (pair CommitState PipeReply) (!fs !try !io)
+    (if (null ops) (cons s out)
+      (let* ((r (if (null bs) (cons s status) (commit-bodies s (list (car bs)) 1)))
+             (next (pipe-reply out (car ops) (cdr r) "" (fx- left 1))))
+        (pipe-statuses (car r) (cdr ops) (if (null bs) nil (cdr bs)) status (fx- left 1) next))))
+
+  ;; Reads and malformed sub-bodies are ordering barriers, not pipeline-wide rollbacks.
+  (def- run-pipe ((s CommitState) (entries (list Entry)) (left i64) (out PipeReply)) -> (pair CommitState str) (!fs !try !io)
+    (if (null entries) (cons s (bytes-concat (reverse (pipereply-parts out))))
+      (match (car entries)
+        ((PipeRead op b)
+         (let* ((r (if (fx= op 1) (cons (if (fx= (len b) 0) 0 2) "")
+                     (run-query (disk/diskdb-snap (commitstate-db s)) op b)))
+                (next (pipe-reply out op (car r) (cdr r) (fx- left 1))))
+           (run-pipe s (cdr entries) (fx- left 1) next)))
+        ((PipeInvalid op)
+         (run-pipe s (cdr entries) (fx- left 1) (pipe-reply out op 2 "" (fx- left 1))))
+        ((PipeWrite _ _)
+         (let* ((group (pipe-group entries nil nil)) (ops (at group 1)) (bs (at group 2)) (n (len ops))
+                (r (commit-bodies s bs n)) (status (cdr r))
+                (outcome (pipe-statuses (car r) ops (if (and (fx> n 1) (not (fx= status 0)) (not (fx= status 4))) bs nil)
+                           status left out)))
+           (run-pipe (car outcome) (at group 0) (fx- left n) (cdr outcome)))))))
+
+  ;; Process requests strictly in mailbox order. Timeout wakes the periodic async flush on idle.
+  (def- coordinator ((s CommitState) (pending (? Cmd))) -> i64 (!fs !try !actors !io)
+    (let* ((x (flush-due s)) (m (if (null pending) (recv-timeout 200) nil))
+           (cmd (if (null pending) (if (null m) nil (cdr m)) pending)))
+      (match cmd
+        ((Job _ _ _ size)
+         (drain x (list cmd) 1 size (if (and (fx= (commitstate-mode x) 0) (fx> (commitstate-clients x) 1))
+                                     (fx+ (net/acr-monotonic-ns) 75000) 0)))
+        ((Pipeline who tag id entries)
+         (let* ((n (len entries)) (r (run-pipe x entries n (make-pipereply (list (bytes-u32 n)) 4)))
+                (_ (send who (Answer tag (response 12 id 0 (cdr r))))))
+           (coordinator (car r) nil)))
+        ((Query who tag op id b) (coordinator (control x who tag op id b) nil))
+        ((Clients change)
+         (coordinator (make-commitstate (commitstate-db x) (commitstate-mode x) (commitstate-txns x)
+                        (commitstate-batches x) (fx+ (commitstate-clients x) change) (commitstate-peak x) (commitstate-sync-at x)) nil))
+        ((Stop who tag)
+         (let* ((d (commitstate-db (flush x))) (_ (disk/disk-db-close d))
+                (_ack (send who (Lifecycle tag (not (disk/diskdb-fenced-p d)))))) 0))
+        (_ (coordinator x nil)))))
+
+  ;; Recover/create only inside the final owner so a large DbSnap is never sent through a mailbox.
+  (def- boot ((dir str) (uuid (? str)) (max-rows i64) (who (pid Cmd)) (tag i64)) -> i64 (!fs !fs-ro !try !actors !io)
+    (let ((r (if (null uuid) (disk/disk-db-open-mode dir max-rows 0 (disk/DurableTier2Sync))
+               (disk/disk-db-create dir uuid (disk/DurableTier2Sync) max-rows 0))))
+      (match r
+        ((res/Err e) (let ((_ (send who (Answer tag (dbt/db-err-msg e))))) 1))
+        ((res/Ok db)
+         (let ((_ (send who (Answer tag "")))) (coordinator (make-commitstate db 0 0 0 0 0 0) nil))))))
+
+  ;; Handle for local control and optional authenticated transport adapters.
+  (struct AlnrServer (owner (pid Cmd)) (listener (pid Cmd)) (port i64))
+
+  ;; PING bypasses the writer. Malformed requests never enter the coordinator queue.
+  (def- dispatch ((owner (pid Cmd)) (op i64) (id i64) (body str)) -> str (!actors !io)
+    (if (fx= op 1) (response op id (if (fx= (len body) 0) 0 2) "")
+      (let* ((tag (net/acr-monotonic-ns)) (w (if (write-op-p op) (decode-write op body) nil)))
+        (if (and (write-op-p op) (null w)) (response op id 2 "")
+          (ask owner tag op id (if (null w) (Query (self) tag op id body) (Job (self) tag w (len body))))))))
+
+  ;; Identify transaction operations consistently for normal and nested dispatch.
+  (def- write-op-p ((op i64)) -> bool
+    (or (fx= op 3) (fx= op 4) (fx= op 7) (fx= op 8)))
+
+  ;; Keep the reply deadline and local correlation independent of the wire id.
+  (def- ask ((owner (pid Cmd)) (tag i64) (op i64) (id i64) (cmd Cmd)) -> str !actors
+    (let ((_ (send owner cmd)))
+      (recv-match ((WriteAnswer ref status) :when (fx= ref tag) (response op id status ""))
+        ((Answer ref frame) :when (fx= ref tag) frame)
+        ((:after 30000) (response op id 4 "")))))
+
+  ;; Avoid slicing a transfer body just to decode its five fixed-width integers.
+  (def- dispatch-frame ((owner (pid Cmd)) (f str)) -> str (!actors !io)
+    (let ((op (byte f 8))
+          (id (bytes-u32-at f 9)))
+      (cond
+        ((fx= op 7)
+         (let ((w (decode-transfer f 13)) (tag (net/acr-monotonic-ns)))
+           (if (null w) (response op id 2 "") (ask owner tag op id (Job (self) tag w 40)))))
+        ((fx= op 12) (dispatch-pipe owner id f))
+        (t (dispatch owner op id (sub f 13 (len f)))))))
+
+  ;; Limit both input bytes and sub-request count before any write can reach the owner.
+  (def- dispatch-pipe ((owner (pid Cmd)) (id i64) (f str)) -> str (!actors !io)
+    (let* ((n (if (fx< (len f) 17) 0 (bytes-u32-at f 13)))
+           (entries (if (and (fx> n 0) (fx<= n 64)) (parse-entries f 17 n nil) nil)))
+      (if (null entries) (response 12 id 2 "")
+        (let ((tag (net/acr-monotonic-ns))) (ask owner tag 12 id (Pipeline (self) tag id entries))))))
+
+  ;; Adapt a complete authenticated payload to acr_mtls/mtls-serve-once's handler.
+  ;; E.g. pass (lambda ((peer str) (payload str)) -> str
+  ;;             (alnr-srv-dispatch server payload)) on a separate TLS listener.
+  ;; The caller is responsible for authenticating and authorizing all operations.
+  (def alnr-srv-dispatch ((srv AlnrServer) (frame str)) -> str (!actors !io)
+    (if (or (fx< (len frame) 13) (fx> (len frame) (fx+ 13 (alnr-frame-limit)))
+            (not (string-eq-at frame 0 "ALDB")) (not (fx= (bytes-u32-at frame 4) (fx- (len frame) 13))))
+      "" (dispatch-frame (alnrserver-owner srv) frame)))
+
+  ;; A status-only reply fits in a single receive. Read larger replies under the same deadline.
+  (def- read-reply-frame ((fd i64)) -> (? str) !io
+    (let* ((end (fx+ (net/acr-monotonic-ns) 30000000000)) (h (read-exact fd 14 end)))
+      (if (or (null h) (not (string-eq-at h 0 "ALDB"))) nil
+        (let ((n (bytes-u32-at h 4)))
+          (cond ((or (fx= n 0) (fx> n (alnr-frame-limit))) nil)
+            ((fx= n 1) h) (t (finish-frame fd h (fx+ 13 n) end)))))))
+
+  ;; Finish a fragmented frame without consuming the start of the next one.
+  (def- finish-frame ((fd i64) (prefix str) (n i64) (end i64)) -> (? str) !io
+    (let ((b (read-exact fd (fx- n (len prefix)) end)))
+      (if (null b) nil (cat prefix b))))
+
+  ;; Overread small frames in one receive, preserving any successor bytes for the next turn.
+  (def- read-buffered ((fd i64) (buf str)) -> (? (pair str str)) !io
+    (let* ((end (fx+ (net/acr-monotonic-ns) 5000000000))
+           (head (cond ((fx>= (len buf) 13) buf)
+                   ((fx= (len buf) 0)
+                    (let ((b (chunk fd 4096 end)))
+                      (cond ((or (null b) (fx= (len b) 0)) nil)
+                        ((fx>= (len b) 13) b) (t (finish-frame fd b 13 end)))))
+                   (t (finish-frame fd buf 13 end)))))
+      (if (or (null head) (not (string-eq-at head 0 "ALDB"))) nil
+        (let* ((n (bytes-u32-at head 4)) (stop (fx+ n 13)) (have (len head)))
+          (cond ((fx> n (alnr-frame-limit)) nil)
+            ((fx= stop have) (cons head ""))
+            ((fx< stop have) (cons (sub head 0 stop) (sub head stop have)))
+            (t (let ((f (finish-frame fd head stop end))) (if (null f) nil (cons f "")))))))))
+
+  ;; Parallel workers decode ingress; only the coordinator mutates database state.
+  (def- connection ((fd i64) (owner (pid Cmd)) (buf str)) -> i64 (!actors !io)
+    (if (recv-match ((Halt) t) ((:after 0) nil)) 0
+      (let ((r (read-buffered fd buf)))
+        (if (null r) 0
+          (let* ((f (car r)) (reply (dispatch-frame owner f))
+                 (n (net/acr-tcp-write-opt fd reply 5000)))
+            (if (or (null n) (not (fx= n (len reply)))) 0 (connection fd owner (cdr r))))))))
+
+  ;; Close on every request-loop outcome and release the listener's connection credit.
+  (def- worker ((fd i64) (owner (pid Cmd)) (listener (pid Cmd)) (id i64)) -> i64 (!actors !io !try)
+    (let* ((_up (send owner (Clients 1)))
+           (_r (xa-try (lambda () (connection fd owner ""))))
+           (_close (net/acr-tcp-close fd))
+           (_down (send owner (Clients -1)))
+           (_done (send listener (Done id)))) 0))
+
+  ;; Tell workers to finish their in-flight request, not kill them mid-commit.
+  (def- halt-workers ((ws (map i64 (pid Cmd))) (ids (list i64))) -> bool !actors
+    (if (null ids) t (let ((_ (send (get ws (car ids)) (Halt)))) (halt-workers ws (cdr ids)))))
+
+  ;; Wait for all admitted sessions before the caller stops the disk owner.
+  (def- await-workers ((ws (map i64 (pid Cmd)))) -> bool !actors
+    (if (fx= (len ws) 0) t
+      (recv-match ((Done id) (await-workers (del ws id))) ((:after 41000) nil))))
+
+  ;; Enforce a bounded number of workers and service stop/credit messages before accepting again.
+  (def- accept-loop ((fd i64) (owner (pid Cmd)) (ws (map i64 (pid Cmd))) (id i64)) -> i64 (!actors !io !try)
+    (recv-match
+      ((Stop who tag)
+       (let* ((_close (net/acr-tcp-close fd)) (_halt (halt-workers ws (map-keys ws)))
+              (ok (await-workers ws)) (_ack (send who (Lifecycle tag ok)))) 0))
+      ((Done finished) (accept-loop fd owner (del ws finished) id))
+      ((:after 0)
+       (let ((new (net/acr-tcp-accept-opt fd 25)))
+         (cond
+           ((null new) (accept-loop fd owner ws id))
+           ((fx>= (len ws) 64) (let ((_ (net/acr-tcp-close new))) (accept-loop fd owner ws id)))
+           (t (let ((p (spawn (lambda ((c i64) (o (pid Cmd)) (l (pid Cmd)) (n i64)) -> i64 (worker c o l n))
+                         (list new owner (self) id))))
+                (accept-loop fd owner (put ws id p) (fx+ id 1)))))))))
+
+  ;; Start on loopback only. A nil UUID reopens; a 16-byte UUID creates an empty database.
+  ;; All loopback callers are trusted (including CHECKPOINT and SET_SYNC). Port zero is ephemeral.
+  (def alnr-srv-start ((dir str) (uuid (? str)) (max-rows i64) (port i64)) -> (res/Result AlnrServer str)
+      (!actors !io !fs !fs-ro !try)
+    (if (or (fx< port 0) (fx> port 65535)) (res/Err "invalid loopback port")
+      (let ((lp (net/acr-tcp-listen-opt port)))
+        (if (null lp) (res/Err "ALNR bind failed")
+          (let* ((tag (net/acr-monotonic-ns))
+                 (o (spawn (lambda ((d str) (u (? str)) (m i64) (p (pid Cmd)) (r i64)) -> i64 (boot d u m p r))
+                      (list dir uuid max-rows (self) tag)))
+                 (why (recv-match ((Answer ref msg) :when (fx= ref tag) msg) ((:after 60000) "ALNR open timed out"))))
+            (if (fx> (len why) 0)
+              (let* ((_ (net/acr-tcp-close (car lp))) (_stop (send o (Stop (self) tag)))) (res/Err why))
+              (let ((listener (spawn (lambda ((fd i64) (p (pid Cmd))) -> i64 (accept-loop fd p (map) 1)) (list (car lp) o))))
+                (res/Ok (make-alnrserver o listener (cdr lp))))))))))
+
+  ;; Await a tagged lifecycle acknowledgement without consuming unrelated actor traffic.
+  (def- stop-actor ((p (pid Cmd)) (ms i64)) -> bool (!actors !io)
+    (let* ((tag (net/acr-monotonic-ns)) (_ (send p (Stop (self) tag))))
+      (recv-match ((Lifecycle ref ok) :when (fx= ref tag) ok) ((:after ms) nil))))
+
+  ;; Stop ingress, then flush WAL and release the database lock before returning.
+  (def alnr-srv-stop ((srv AlnrServer)) -> bool (!actors !io)
+    (let* ((a (stop-actor (alnrserver-listener srv) 45000)) (b (stop-actor (alnrserver-owner srv) 30000))) (and a b))))

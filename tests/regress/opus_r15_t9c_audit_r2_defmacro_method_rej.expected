@@ -1,0 +1,1 @@
+COMPILE-ERROR: Trait error: method cmp of trait ord collides with the definition of cmp in this unit

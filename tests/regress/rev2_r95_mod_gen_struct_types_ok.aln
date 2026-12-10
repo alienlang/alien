@@ -1,0 +1,56 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R94 M2: the guard read a lone struct spec `(v T)` as the typed field `v` only for 12 scalar types, so for every other
+;; builtin type and for a declared type it assumed the old-syntax field list `v T` and invented a `<struct>-<T>` helper:
+;; each generated definition below was rejected as conflicting with a helper the struct never defines. The guard now
+;; knows every builtin type the reader takes bare and the types the program declares (struct, data, alias, any order).
+(struct s1 (v vec))
+(struct s2 (v vector))
+(struct s3 (v list))
+(struct s4 (v pair))
+(struct s5 (v map))
+(struct s6 (v pvec))
+(struct s7 (v slice))
+(struct s8 (v strbuf))
+(struct s9 (v f64-vec))
+(struct s10 (v i64-vec))
+(struct s11 (v f32-vec))
+(struct s12 (v i32-vec))
+(struct s13 (v u8-vec))
+(struct s14 (v pid))
+(struct s15 (v fn))
+(struct s16 (v function))
+(struct s17 (v future))
+(struct s18 (v num))
+(struct s19 (v number))
+(struct inner (z i64))
+(struct wrap (v inner))
+(data color red green)
+(struct paint (c color))
+(type myint i64)
+(struct cnt (n myint))
+(struct fwd (v later))
+(struct later (q i64))
+
+(module mk
+  (export m)
+  (defmacro m ()
+    '(progn (def- s1-vec () 1) (def- s2-vector () 2) (def- s3-list () 3) (def- s4-pair () 4) (def- s5-map () 5)
+            (def- s6-pvec () 6) (def- s7-slice () 7) (def- s8-strbuf () 8) (def- s9-f64-vec () 9)
+            (def- s10-i64-vec () 10) (def- s11-f32-vec () 11) (def- s12-i32-vec () 12) (def- s13-u8-vec () 13)
+            (def- s14-pid () 14) (def- s15-fn () 15) (def- s16-function () 16) (def- s17-future () 17)
+            (def- s18-num () 18) (def- s19-number () 19) (def- wrap-inner () 20) (def- paint-color () 21)
+            (def- cnt-myint () 22) (def- fwd-later () 23))))
+
+(module ma
+  (export ga)
+  (import mk)
+  (m)
+  (def ga ()
+    (+ (s1-vec) (s2-vector) (s3-list) (s4-pair) (s5-map) (s6-pvec) (s7-slice) (s8-strbuf) (s9-f64-vec) (s10-i64-vec)
+       (s11-f32-vec) (s12-i32-vec) (s13-u8-vec) (s14-pid) (s15-fn) (s16-function) (s17-future) (s18-num) (s19-number)
+       (wrap-inner) (paint-color) (cnt-myint) (fwd-later))))
+
+(import ma)
+(def main ()
+  (list (ga) (s3-v (make-s3 (list 1 2))) (s18-v (make-s18 7)) (inner-z (wrap-v (make-wrap (make-inner 5))))
+        (cnt-n (make-cnt 9)) (later-q (fwd-v (make-fwd (make-later 4))))))

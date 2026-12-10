@@ -1,0 +1,166 @@
+#!/usr/bin/env alien-run
+;;; Wave 7 regression test for the Llama-3 TP engine's share twin, LLAMA3_RESUME and am=local (scaled fixture, 4 ranks).
+;;; Invariants checked on every rank (all engines batch-invariant, INIT option bi, so rows never depend on the batch):
+;;;   1. reference: a B = 1 engine prefills a 37-token prompt token by token, then decodes 12 tokens.
+;;;   2. twin: the same B = 1 engine (lender) parked, a spec=8 share twin over its weights and KV prefills the prompt
+;;;      8 positions per step (LLAMA3_SPEC_FILL), the lender resumes after the prompt (LLAMA3_RESUME) and decodes; the
+;;;      first token, the 12 decoded tokens and the last step's full logits (which read the whole twin-written KV
+;;;      history) equal the reference bit for bit.
+;;;   3. am=local: the reference with the sharded argmax gives the same tokens, and LLAMA3_LOGITS is refused.
+;;;   4. the lender cannot be closed while its twin is parked; after both closes no handles, blobs or graphs leak.
+;;;   5. all ranks agree on every token.
+;;; Compile from the repository root, then run under four GPU locks:
+;;;   build/alien --lib-dir lib --file tests/ml/m11_llama3_twin_test.aln --out-elf /path/to/twin
+;;;   /path/to/twin --call main
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
+
+;; Turns a failed operation into a test failure with its label and daemon response.
+(def- must ((label str) (result (pair sym any))) -> any
+  (if (eq (car result) 'ok) (cdr result) (error (cat label " failed. " (str (cdr result))))))
+
+;; Stops the test at the first violated invariant.
+(def- check ((label str) (passed bool)) -> bool
+  (if passed t (error label)))
+
+;; Value after key in args, or fallback.
+(def- opt ((args (list str)) (key str) (fallback str)) -> str
+  (cond ((null args) fallback)
+        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
+        (t (opt (cdr args) key fallback))))
+
+;; The 37-token prompt (fixture vocabulary 1024).
+(def- prompt ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 37) (reverse acc) (prompt (fx+ i 1) (cons (fxmod (fx+ 11 (fx* i 97)) 1024) acc))))
+
+;; n greedy decode steps after `first`: the token list including first.
+(def- decode ((sess rt/RtSession) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= n 0) (reverse acc) (decode sess (fx- n 1) (cons (nth 4 (must "decode" (l3/l3-run! sess 1))) acc))))
+
+;; Bit pattern list of the last run's logits (nil with am=local, where LLAMA3_LOGITS is refused).
+(def- logits-now ((sess rt/RtSession) (opts str)) -> (list i64) (!io !fs-ro !net !try)
+  (if (equal opts "bi,am=local")
+    nil
+    (let ((v (must "download logits" (rt/rt-download-bf16 sess (must "logits handle" (l3/l3-logits! sess))))))
+      (vec-bits v 0 (f32-vec-len v) nil))))
+
+;; Values of v[i..n) scaled to exact integers (bf16 values times 2^24), reversed onto acc.
+(def- vec-bits ((v f32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc (vec-bits v (fx+ i 1) n (cons (f64->int (f64* (f32-vec-ref v i) 16777216.0)) acc))))
+
+;; Reference tokens (then the last step's logits): token-by-token prefill then 12 decode steps on a B = 1 engine with
+;; INIT options opts.
+(def- reference ((sess rt/RtSession) (pg i64) (opts str)) -> (list i64) (!io !fs-ro !net !try)
+  (must "open reference" (l3/l3-open-opts! sess pg "scaled" 1 128 1 "fixture" opts))
+  (let* ((first (must "token prefill" (l3/l3-prefill-tokens! sess (prompt 0 nil))))
+         (toks (decode sess 12 (list first)))
+         (lg (logits-now sess opts)))
+    (if (equal opts "bi,am=local")
+      (check "LLAMA3_LOGITS must be refused with am=local" (eq (car (l3/l3-logits! sess)) 'err))
+      nil)
+    (must "close reference" (l3/l3-close! sess))
+    (append toks lg)))
+
+;; Twin tokens: lender (B = 1, bi) parked, spec=8 share twin prefills, the lender resumes and decodes 12 steps.
+(def- twin ((sess rt/RtSession) (pg i64) (lead bool)) -> (list i64) (!io !fs-ro !net !try)
+  (must "open lender" (l3/l3-open-opts! sess pg "scaled" 1 128 1 "fixture" "bi"))
+  (must "park lender" (l3/l3-aux-swap! sess))
+  (must "open twin" (l3/l3-open-opts! sess pg "scaled" 8 128 1 "fixture" "spec=8,share"))
+  (let* ((ids (prompt 0 nil))
+         (first (must "twin prefill" (l3/l3-spec-prefill! sess lead 8 ids)))
+         (_s (must "unpark lender" (l3/l3-aux-swap! sess)))
+         (_r (must "resume" (l3/l3-resume! sess (length ids) (list first))))
+         (toks (append (decode sess 12 (list first)) (logits-now sess "bi"))))
+    (check "closing a lender with a parked twin must fail" (eq (car (l3/l3-close! sess)) 'err))
+    (must "swap to twin" (l3/l3-aux-swap! sess))
+    (must "close twin" (l3/l3-close! sess))
+    (must "swap to lender" (l3/l3-aux-swap! sess))
+    (must "close lender" (l3/l3-close! sess))
+    toks))
+
+;; First n elements of xs.
+(def- take ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+;; Formats tokens as one line.
+(def- line ((xs (list i64))) -> str
+  (string-join (map-strs xs) " "))
+
+;; Decimal strings of xs.
+(def- map-strs ((xs (list i64))) -> (list str)
+  (if (null xs) nil (cons (str (car xs)) (map-strs (cdr xs)))))
+
+;; One rank: the three runs and their checks; prints "RANK r TOKENS ..." for the coordinator's consensus check.
+(def- rank-main ((rank i64) (port i64) (runtime str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device runtime "cuda" rank)))
+         (pg (must "init NCCL" (rt/rt-dist-init sess 0 rank 4 "nccl" "127.0.0.1" port (cat "l3twin_" (str port)) 20000)))
+         (_f (must "enable SHM" (rt/rt-enable-fast-ipc! sess)))
+         (ref (reference sess pg "bi"))
+         (am (reference sess pg "bi,am=local"))
+         (tw (twin sess pg (fx= rank 0)))
+         (info (must "runtime info" (rt/rt-info sess))))
+    (check (cat "am=local changed the tokens: " (line (take ref 13)) " vs " (line am)) (equal (take ref 13) am))
+    (check "the reference returned no logits" (fx> (length ref) 1000))
+    (check (cat "twin prefill + resume changed the tokens or logits: " (line (take ref 13)) " vs " (line (take tw 13)))
+           (equal ref tw))
+    (check "runtime leaked handles" (equal (get-or info "active_handles" "") "0"))
+    (check "runtime leaked graphs" (equal (get-or info "live_graphs" "") "0"))
+    (must "destroy NCCL group" (rt/rt-dist-destroy sess pg))
+    (check "daemon shutdown failed" (fx= (must "stop CUDA daemon" (rt/rt-stop sess)) 0))
+    (print (cat "RANK " (str rank) " TOKENS " (line (take ref 13)) " LOGITS " (str (fx- (length ref) 13))))
+    0))
+
+;; Spawns the four ranks.
+(def- spawn-ranks ((self str) (port i64) (runtime str) (rank i64) (acc (list i64))) -> (list i64) !exec
+  (if (fx= rank 4)
+    (reverse acc)
+    (spawn-ranks self port runtime (fx+ rank 1)
+                 (cons (proc-spawn (list self "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--runtime"
+                                         runtime))
+                       acc))))
+
+;; Reaps every worker: (exit code . first output line) per rank.
+(def- wait-ranks ((ps (list i64)) (acc (list any))) -> (list any) !exec
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (car ps)) (msg (proc-read-line p)) (rc (proc-wait p)))
+      (wait-ranks (cdr ps) (cons (cons rc msg) acc)))))
+
+;; Token part of a rank's "RANK r TOKENS ..." line.
+(def- tokens-of ((msg any)) -> str
+  (if (and (stringp msg) (s/contains msg " TOKENS ")) (sub msg (fx+ (s/index-of msg " TOKENS ") 8) (len msg)) ""))
+
+;; Every rank succeeded and printed the same tokens as rank 0.
+(def- consensus ((rs (list any)) (want str)) -> bool !io
+  (if (null rs)
+    t
+    (let ((r (car rs)))
+      (check (cat "rank failed: " (str (cdr r))) (and (fx= (car r) 0) (stringp (cdr r))))
+      (print (cdr r))
+      (check "ranks disagreed on the tokens" (equal (tokens-of (cdr r)) want))
+      (consensus (cdr rs) want))))
+
+;; Coordinator: four ranks, then the consensus check.
+(def- coordinator ((self str) (port i64) (runtime str)) -> i64 (!io !fs-ro !exec !try)
+  (check (cat "Alien runtime missing " runtime) (sh/exec-p runtime))
+  (let ((rs (wait-ranks (spawn-ranks self port runtime 0 nil) nil)))
+    (consensus rs (tokens-of (cdr (car rs))))
+    (print "M11_LLAMA3_TWIN_PASS")
+    0))
+
+;; The same compiled program is the coordinator (no --rank) and each rank.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rank (opt args "--rank" ""))
+         (runtime (let ((c (opt args "--runtime" ""))) (if (fx> (len c) 0) c (cdr (rt/rt-build-daemon "." nil)))))
+         (port (s/parse-int-strict (opt args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 20000)))))))
+    (if (equal rank "")
+      (coordinator (car (sys-argv)) port runtime)
+      (rank-main (s/parse-int-strict rank) port runtime))))
+
+;; Exposes the same test to the script runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

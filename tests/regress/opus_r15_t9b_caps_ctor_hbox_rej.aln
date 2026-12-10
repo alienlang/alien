@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Audit b58437e6 Crit 1: the same escape through a generated ADT variant constructor. `(HBox io-fn)` builds the
+;; `!io` callback into the value; laundered through an `any` parameter and called there, it must demand !dyn.
+(data (Box !e) (HBox (h (fn (i64) i64 !e))) (NoBox (n i64)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def pure-evil ((b any) (m i64)) -> i64 (funcall (at b 1) m))
+
+(def main () -> i64 !io (pure-evil (HBox io-fn) 41))

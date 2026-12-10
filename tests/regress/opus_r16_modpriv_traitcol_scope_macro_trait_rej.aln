@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 review HIGH-4: a top-level trait a macro wave emits is checked against module-scope bindings just like a
+;; written one, so the unqualified import inside mc cannot capture the generated method's calls either.
+(module mb (export bar) (def bar ((x i64)) -> i64 (+ x 100)))
+(module mc (export f) (import mb) (def f () -> i64 (bar 5)))
+(defmacro mk-trait () (quote (trait (Foo a) (bar ((x a)) -> i64))))
+(mk-trait)
+(impl (Foo bool) (def bar ((x bool)) -> i64 1))
+(import mc)
+(def main () -> (list i64) (list (f) (bar t)))

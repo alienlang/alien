@@ -1,0 +1,435 @@
+;;; lib/raster.aln -- Pure zero-dependency 2D anti-aliased vector rasterizer with gradients, strokes, and PNG export
+;;; Usage:
+;;;   (import raster :as r)
+;;;   (r/canvas-render-scene 256 256 (r/rgb 255 255 255) cmds (r/raster-default-limits))
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`). Analytic area-coverage anti-aliased scanline rasterizer
+;;; backed by affine `!u8-vec` RGBA buffers and `!f64-vec` edge/coverage buffers with strict pre-allocation
+;;; RasterLimits enforcement, non-zero and even-odd winding rules, cubic/quadratic Bezier and SVG elliptical
+;;; arc flattening, full stroke expansion (caps, joins, miter limit, dashes), linear/radial gradients,
+;;; Porter-Duff source-over compositing, clip rectangles, and direct export to image and png.
+
+(module raster
+  (export RasterLimits rasterlimits-p raster-default-limits raster-limits raster-check-canvas-dims
+          rasterlimits-max-width rasterlimits-max-height rasterlimits-max-pixels
+          rasterlimits-max-segments rasterlimits-max-edges
+          Matrix matrix-p make-matrix matrix-a matrix-b matrix-c matrix-d matrix-e matrix-f
+          mat-id mat-translate mat-scale mat-rotate mat-rotate-deg mat-skew-x mat-skew-y
+          mat-mul mat-apply-x mat-apply-y mat-invert mat-finite?
+          Color color-p make-color color-r color-g color-b color-a rgba rgb color-with-alpha
+          GradStop gradstop-p make-gradstop gradstop-offset gradstop-color grad-stop
+          Paint paint-solid paint-linear paint-radial
+          ClipRect cliprect-p make-cliprect cliprect-x0 cliprect-y0 cliprect-x1 cliprect-y1
+          clip-rect clip-full
+          PathCmd Path path-p path-empty path-count path-cmds
+          path-move-to path-line-to path-quad-to path-cubic-to path-arc-to path-close path-append
+          path-rect path-rounded-rect path-circle path-ellipse path-line path-polyline path-polygon
+          path-transform Bounds bounds-p bounds-valid bounds-min-x bounds-min-y bounds-max-x bounds-max-y path-bounds
+          Edges edges-p edges-count path-flatten-edges
+          StrokeStyle strokestyle-p strokestyle-width strokestyle-cap strokestyle-join
+          strokestyle-miter-limit strokestyle-dash-array strokestyle-dash-offset
+          stroke-default stroke-style stroke-path
+          DrawCmd DrawClear DrawFill DrawStroke
+          Canvas canvas-p canvas-width canvas-height canvas-pixels canvas-clip canvas-limits
+          canvas-new canvas-new-limits canvas-pixel-at canvas-set-clip canvas-clear-clip
+          canvas-clear canvas-fill-path canvas-stroke-path canvas-render-scene make-canvas-u8
+          buf-make buf-clear buf-fill-path buf-stroke-path buf-to-canvas buf-to-image buf-to-png
+          canvas-to-image canvas-to-png canvas-to-png-opts)
+
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import raster_math :as m)
+  (import raster_path :as rp)
+  (import raster_stroke :as rs)
+  (import raster_scan :as sc)
+
+  ;; Re-exported type aliases for callers importing only raster.
+  (type RasterLimits rp/RasterLimits)
+  (type Matrix m/Matrix)
+  (type Color sc/Color)
+  (type GradStop sc/GradStop)
+  (type Paint sc/Paint)
+  (type ClipRect sc/ClipRect)
+  (type PathCmd rp/PathCmd)
+  (type Path rp/Path)
+  (type Bounds rp/Bounds)
+  (type Edges rp/Edges)
+  (type StrokeStyle rs/StrokeStyle)
+
+  ;; Re-export constructors and accessors cleanly.
+  (def rasterlimits-p ((x RasterLimits)) -> bool (rp/rasterlimits-p x))
+  ;; Default raster limits (8192x8192, 64 MP, 1M segments, 1M edges).
+  (def raster-default-limits () -> RasterLimits (rp/raster-default-limits))
+  ;; Constructs clamped RasterLimits safely for any integer arguments.
+  (def (raster-limits a b c d e) ((mw a) (mh b) (mp c) (ms d) (me e)) -> RasterLimits (rp/raster-limits mw mh mp ms me))
+  ;; Validates canvas dimensions against limits before buffer allocation.
+  (def raster-check-canvas-dims ((w i64) (h i64) (lim RasterLimits)) -> (res/Result i64 str) (rp/raster-check-canvas-dims w h lim))
+  ;; Maximum allowed canvas width.
+  (def rasterlimits-max-width ((l RasterLimits)) -> i64 (rp/rasterlimits-max-width l))
+  ;; Maximum allowed canvas height.
+  (def rasterlimits-max-height ((l RasterLimits)) -> i64 (rp/rasterlimits-max-height l))
+  ;; Maximum allowed canvas pixels.
+  (def rasterlimits-max-pixels ((l RasterLimits)) -> i64 (rp/rasterlimits-max-pixels l))
+  ;; Maximum allowed flattened curve/stroke segments.
+  (def rasterlimits-max-segments ((l RasterLimits)) -> i64 (rp/rasterlimits-max-segments l))
+  ;; Maximum allowed rasterizer edges.
+  (def rasterlimits-max-edges ((l RasterLimits)) -> i64 (rp/rasterlimits-max-edges l))
+
+  ;; Matrix re-exports.
+  (def matrix-p ((x Matrix)) -> bool (m/matrix-p x))
+  ;; Constructs a 3x2 affine transform matrix(a, b, c, d, e, f).
+  (def make-matrix ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64)) -> Matrix (m/make-matrix a b c d e f))
+  ;; Matrix component a.
+  (def matrix-a ((x Matrix)) -> f64 (m/matrix-a x))
+  ;; Matrix component b.
+  (def matrix-b ((x Matrix)) -> f64 (m/matrix-b x))
+  ;; Matrix component c.
+  (def matrix-c ((x Matrix)) -> f64 (m/matrix-c x))
+  ;; Matrix component d.
+  (def matrix-d ((x Matrix)) -> f64 (m/matrix-d x))
+  ;; Matrix component e.
+  (def matrix-e ((x Matrix)) -> f64 (m/matrix-e x))
+  ;; Matrix component f.
+  (def matrix-f ((x Matrix)) -> f64 (m/matrix-f x))
+  ;; Identity transform matrix.
+  (def mat-id () -> Matrix (m/mat-id))
+  ;; Translation matrix.
+  (def mat-translate ((tx f64) (ty f64)) -> Matrix (m/mat-translate tx ty))
+  ;; Scaling matrix.
+  (def mat-scale ((sx f64) (sy f64)) -> Matrix (m/mat-scale sx sy))
+  ;; Rotation matrix (radians).
+  (def mat-rotate ((rad f64)) -> Matrix (m/mat-rotate rad))
+  ;; Rotation matrix (degrees).
+  (def mat-rotate-deg ((deg f64)) -> Matrix (m/mat-rotate-deg deg))
+  ;; Horizontal skew matrix (radians).
+  (def mat-skew-x ((rad f64)) -> Matrix (m/mat-skew-x rad))
+  ;; Vertical skew matrix (radians).
+  (def mat-skew-y ((rad f64)) -> Matrix (m/mat-skew-y rad))
+  ;; Matrix multiplication m1 * m2.
+  (def mat-mul ((m1 Matrix) (m2 Matrix)) -> Matrix (m/mat-mul m1 m2))
+  ;; Transformed x coordinate under m.
+  (def mat-apply-x ((mt Matrix) (x f64) (y f64)) -> f64 (m/mat-apply-x mt x y))
+  ;; Transformed y coordinate under m.
+  (def mat-apply-y ((mt Matrix) (x f64) (y f64)) -> f64 (m/mat-apply-y mt x y))
+  ;; Matrix inverse or nil if singular.
+  (def mat-invert ((mt Matrix)) -> (? Matrix) (m/mat-invert mt))
+  ;; True iff every matrix entry is finite.
+  (def mat-finite? ((mt Matrix)) -> bool (m/mat-finite? mt))
+
+  ;; Color, GradStop, Paint, and ClipRect re-exports.
+  (def color-p ((x Color)) -> bool (sc/color-p x))
+  ;; Unchecked Color constructor.
+  (def make-color ((r i64) (g i64) (b i64) (a i64)) -> Color (sc/make-color r g b a))
+  ;; Red channel (0..255).
+  (def color-r ((c Color)) -> i64 (sc/color-r c))
+  ;; Green channel (0..255).
+  (def color-g ((c Color)) -> i64 (sc/color-g c))
+  ;; Blue channel (0..255).
+  (def color-b ((c Color)) -> i64 (sc/color-b c))
+  ;; Alpha channel (0..255).
+  (def color-a ((c Color)) -> i64 (sc/color-a c))
+  ;; Clamped RGBA color constructor.
+  (def rgba ((r i64) (g i64) (b i64) (a i64)) -> Color (sc/rgba r g b a))
+  ;; Clamped opaque RGB color constructor.
+  (def rgb ((r i64) (g i64) (b i64)) -> Color (sc/rgb r g b))
+  ;; Scales color alpha by opacity in [0.0, 1.0].
+  (def color-with-alpha ((c Color) (op f64)) -> Color (sc/color-with-alpha c op))
+  ;; GradStop predicate.
+  (def gradstop-p ((x GradStop)) -> bool (sc/gradstop-p x))
+  ;; GradStop constructor.
+  (def make-gradstop ((off f64) (c Color)) -> GradStop (sc/make-gradstop off c))
+  ;; GradStop offset in [0.0, 1.0].
+  (def gradstop-offset ((s GradStop)) -> f64 (sc/gradstop-offset s))
+  ;; GradStop color.
+  (def gradstop-color ((s GradStop)) -> Color (sc/gradstop-color s))
+  ;; Clamped GradStop constructor.
+  (def grad-stop ((off f64) (c Color)) -> GradStop (sc/grad-stop off c))
+  ;; Solid RGBA paint.
+  (def paint-solid ((c Color)) -> Paint (sc/paint-solid c))
+  ;; Linear gradient paint.
+  (def paint-linear ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (stops (list GradStop)) (spread sym)) -> Paint
+    (sc/paint-linear x0 y0 x1 y1 stops spread))
+  ;; Radial gradient paint.
+  (def paint-radial ((cx f64) (cy f64) (r f64) (fx f64) (fy f64) (stops (list GradStop)) (spread sym)) -> Paint
+    (sc/paint-radial cx cy r fx fy stops spread))
+  ;; ClipRect predicate.
+  (def cliprect-p ((x ClipRect)) -> bool (sc/cliprect-p x))
+  ;; ClipRect constructor.
+  (def make-cliprect ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> ClipRect (sc/make-cliprect x0 y0 x1 y1))
+  ;; Clip left bound.
+  (def cliprect-x0 ((c ClipRect)) -> i64 (sc/cliprect-x0 c))
+  ;; Clip top bound.
+  (def cliprect-y0 ((c ClipRect)) -> i64 (sc/cliprect-y0 c))
+  ;; Clip right bound (exclusive).
+  (def cliprect-x1 ((c ClipRect)) -> i64 (sc/cliprect-x1 c))
+  ;; Clip bottom bound (exclusive).
+  (def cliprect-y1 ((c ClipRect)) -> i64 (sc/cliprect-y1 c))
+  ;; Constructs a ClipRect.
+  (def clip-rect ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> ClipRect (sc/clip-rect x0 y0 x1 y1))
+  ;; Full-canvas ClipRect [0, w) x [0, h).
+  (def clip-full ((w i64) (h i64)) -> ClipRect (sc/clip-full w h))
+
+  ;; Path and Stroke re-exports.
+  (def path-p ((x Path)) -> bool (rp/path-p x))
+  ;; Empty vector path.
+  (def path-empty () -> Path (rp/path-empty))
+  ;; Number of commands in p.
+  (def path-count ((p Path)) -> i64 (rp/path-count p))
+  ;; Commands of p in forward draw order.
+  (def path-cmds ((p Path)) -> (list PathCmd) (rp/path-cmds p))
+  ;; Starts a subpath at (x, y).
+  (def path-move-to ((p Path) (x f64) (y f64)) -> Path (rp/path-move-to p x y))
+  ;; Line segment to (x, y).
+  (def path-line-to ((p Path) (x f64) (y f64)) -> Path (rp/path-line-to p x y))
+  ;; Quadratic Bezier curve to (x, y).
+  (def path-quad-to ((p Path) (cx f64) (cy f64) (x f64) (y f64)) -> Path (rp/path-quad-to p cx cy x y))
+  ;; Cubic Bezier curve to (x, y).
+  (def path-cubic-to ((p Path) (c1x f64) (c1y f64) (c2x f64) (c2y f64) (x f64) (y f64)) -> Path
+    (rp/path-cubic-to p c1x c1y c2x c2y x y))
+  ;; SVG elliptical arc to (x, y).
+  (def path-arc-to ((p Path) (rx f64) (ry f64) (xrot f64) (la bool) (sw bool) (x f64) (y f64)) -> Path
+    (rp/path-arc-to p rx ry xrot la sw x y))
+  ;; Closes current subpath.
+  (def path-close ((p Path)) -> Path (rp/path-close p))
+  ;; Appends p2 onto p1.
+  (def path-append ((p1 Path) (p2 Path)) -> Path (rp/path-append p1 p2))
+  ;; Appends an axis-aligned rectangle.
+  (def path-rect ((p Path) (x f64) (y f64) (w f64) (h f64)) -> Path (rp/path-rect p x y w h))
+  ;; Appends a rounded rectangle.
+  (def path-rounded-rect ((p Path) (x f64) (y f64) (w f64) (h f64) (rx f64) (ry f64)) -> Path
+    (rp/path-rounded-rect p x y w h rx ry))
+  ;; Appends a circle.
+  (def path-circle ((p Path) (cx f64) (cy f64) (r f64)) -> Path (rp/path-circle p cx cy r))
+  ;; Appends an ellipse.
+  (def path-ellipse ((p Path) (cx f64) (cy f64) (rx f64) (ry f64)) -> Path (rp/path-ellipse p cx cy rx ry))
+  ;; Appends a line segment.
+  (def path-line ((p Path) (x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> Path (rp/path-line p x0 y0 x1 y1))
+  ;; Appends an open polyline.
+  (def path-polyline ((p Path) (pts (list (pair f64 f64)))) -> Path (rp/path-polyline p pts))
+  ;; Appends a closed polygon.
+  (def path-polygon ((p Path) (pts (list (pair f64 f64)))) -> Path (rp/path-polygon p pts))
+  ;; Transforms p by affine matrix mt.
+  (def path-transform ((p Path) (mt Matrix)) -> Path (rp/path-transform p mt))
+  ;; Bounds predicate.
+  (def bounds-p ((b Bounds)) -> bool (rp/bounds-p b))
+  ;; True iff bounds are non-empty.
+  (def bounds-valid ((b Bounds)) -> bool (rp/bounds-valid b))
+  ;; Bounds min-x.
+  (def bounds-min-x ((b Bounds)) -> f64 (rp/bounds-min-x b))
+  ;; Bounds min-y.
+  (def bounds-min-y ((b Bounds)) -> f64 (rp/bounds-min-y b))
+  ;; Bounds max-x.
+  (def bounds-max-x ((b Bounds)) -> f64 (rp/bounds-max-x b))
+  ;; Bounds max-y.
+  (def bounds-max-y ((b Bounds)) -> f64 (rp/bounds-max-y b))
+  ;; Tight bounding box of path p.
+  (def path-bounds ((p Path) (lim RasterLimits)) -> (res/Result Bounds str) (rp/path-bounds p lim))
+  ;; Edges predicate.
+  (def edges-p ((e Edges)) -> bool (rp/edges-p e))
+  ;; Number of non-horizontal edges in e.
+  (def edges-count ((e Edges)) -> i64 (rp/edges-count e))
+  ;; Flattens path p into packed Edges.
+  (def path-flatten-edges ((p Path) (tol f64) (lim RasterLimits)) -> (res/Result Edges str)
+    (rp/path-flatten-edges p tol lim))
+  ;; StrokeStyle predicate.
+  (def strokestyle-p ((s StrokeStyle)) -> bool (rs/strokestyle-p s))
+  ;; Stroke width.
+  (def strokestyle-width ((s StrokeStyle)) -> f64 (rs/strokestyle-width s))
+  ;; Stroke line cap.
+  (def strokestyle-cap ((s StrokeStyle)) -> sym (rs/strokestyle-cap s))
+  ;; Stroke line join.
+  (def strokestyle-join ((s StrokeStyle)) -> sym (rs/strokestyle-join s))
+  ;; Stroke miter limit.
+  (def strokestyle-miter-limit ((s StrokeStyle)) -> f64 (rs/strokestyle-miter-limit s))
+  ;; Stroke dash array.
+  (def strokestyle-dash-array ((s StrokeStyle)) -> (list f64) (rs/strokestyle-dash-array s))
+  ;; Stroke dash offset.
+  (def strokestyle-dash-offset ((s StrokeStyle)) -> f64 (rs/strokestyle-dash-offset s))
+  ;; Default stroke style.
+  (def stroke-default () -> StrokeStyle (rs/stroke-default))
+  ;; Validated StrokeStyle constructor.
+  (def stroke-style ((w f64) (cap sym) (join sym) (mlim f64) (dashes (list f64)) (doff f64)) -> StrokeStyle
+    (rs/stroke-style w cap join mlim dashes doff))
+  ;; Expands p into a fillable stroked outline Path.
+  (def stroke-path ((p Path) (st StrokeStyle) (lim RasterLimits)) -> (res/Result Path str)
+    (rs/stroke-path p st lim))
+
+  ;; Scene draw command executed in order on a single zero-copy affine RGBA buffer.
+  (data DrawCmd
+    (DrawClear (color Color))
+    (DrawFill (path Path) (fill-rule sym) (paint Paint) (clip (? ClipRect)))
+    (DrawStroke (path Path) (style StrokeStyle) (paint Paint) (clip (? ClipRect))))
+
+  ;; Immutable RGBA raster canvas backed by packed row-major u8-vec pixels.
+  (struct Canvas
+    (width i64)
+    (height i64)
+    (pixels u8-vec)
+    (clip ClipRect)
+    (limits RasterLimits))
+
+  ;; Copies shared u8-vec src into a fresh affine !u8-vec of length n.
+  (def- clone-u8-loop ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) dst (clone-u8-loop src (u8-vec-set dst i (u8-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Clones a shared u8-vec into a unique affine !u8-vec for in-place modification.
+  (def- clone-u8 ((src u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len src)))
+      (clone-u8-loop src (u8-vec-make n 0) 0 n)))
+
+  ;; Allocates a fresh zero-initialized affine RGBA buffer of w*h*4 bytes (empty buffer if dims invalid or > 64M px).
+  (def buf-make ((w i64) (h i64)) -> !u8-vec
+    (if (or (fx<= w 0) (fx<= h 0) (fx> w 65536) (fx> h 65536) (fx> (fx* w h) 67108864))
+      (u8-vec-make 0 0)
+      (u8-vec-make (fx* (fx* w h) 4) 0)))
+
+  ;; Clears an affine RGBA buffer to color c in place.
+  (def buf-clear ((buf !u8-vec) (c Color)) -> !u8-vec
+    (sc/raster-clear-buf buf c))
+
+  ;; Rasterizes pre-flattened Edges into an affine RGBA buffer in place with zero canvas copies.
+  (def buf-fill-path ((buf !u8-vec) (w i64) (h i64) (clip ClipRect) (ed Edges)
+                      (fill-rule sym) (paint Paint)) -> !u8-vec
+    (sc/raster-fill-edges-buf buf w h clip ed fill-rule paint))
+
+  ;; Rasterizes pre-expanded stroke Edges into an affine RGBA buffer in place with non-zero winding.
+  (def buf-stroke-path ((buf !u8-vec) (w i64) (h i64) (clip ClipRect) (ed Edges) (paint Paint)) -> !u8-vec
+    (sc/raster-fill-edges-buf buf w h clip ed 'nonzero paint))
+
+  ;; Freezes an affine RGBA buffer into an immutable Canvas.
+  (def buf-to-canvas ((buf !u8-vec) (w i64) (h i64) (lim RasterLimits)) -> Canvas
+    (make-canvas w h buf (clip-full w h) lim))
+
+  ;; Wraps an existing row-major RGBA u8-vec into an immutable Canvas.
+  (def make-canvas-u8 ((w i64) (h i64) (pixels u8-vec) (lim RasterLimits)) -> Canvas
+    (make-canvas w h pixels (clip-full w h) lim))
+
+  ;; Freezes an affine RGBA buffer into an image/Image.
+  (def buf-to-image ((buf !u8-vec) (w i64) (h i64)) -> (res/Result img/Image str)
+    (img/image-make w h 4 8 buf))
+
+  ;; Freezes an affine RGBA buffer and encodes it to PNG bytes via png.
+  (def buf-to-png ((buf !u8-vec) (w i64) (h i64)) -> (res/Result str str)
+    (match (img/image-make w h 4 8 buf)
+      ((res/Err e) (res/Err e))
+      ((res/Ok im) (png/png-encode im))))
+
+  ;; Creates a transparent w x h Canvas enforcing explicit RasterLimits before allocation.
+  (def canvas-new-limits ((w i64) (h i64) (lim RasterLimits)) -> (res/Result Canvas str)
+    (match (rp/raster-check-canvas-dims w h lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok nbytes)
+       (res/Ok (make-canvas w h (u8-vec-make nbytes 0) (clip-full w h) lim)))))
+
+  ;; Creates a transparent w x h Canvas under default RasterLimits.
+  (def canvas-new ((w i64) (h i64)) -> (res/Result Canvas str)
+    (canvas-new-limits w h (rp/raster-default-limits)))
+
+  ;; Reads straight RGBA Color at integer pixel (x, y), returning transparent black if out of bounds or short buffer.
+  (def canvas-pixel-at ((cv Canvas) (x i64) (y i64)) -> Color
+    (let ((w (canvas-width cv)) (h (canvas-height cv)))
+      (if (or (fx<= w 0) (fx<= h 0) (fx< x 0) (fx>= x w) (fx< y 0) (fx>= y h))
+        (rgba 0 0 0 0)
+        (let ((px (canvas-pixels cv))
+              (off (fxshl (fx+ (fx* y w) x) 2)))
+          (if (fx> (fx+ off 4) (u8-vec-len px))
+            (rgba 0 0 0 0)
+            (make-color (u8-vec-ref px off) (u8-vec-ref px (fx+ off 1))
+                        (u8-vec-ref px (fx+ off 2)) (u8-vec-ref px (fx+ off 3))))))))
+
+  ;; Returns a Canvas sharing pixels with clip rectangle updated to rect.
+  (def canvas-set-clip ((cv Canvas) (rect ClipRect)) -> Canvas
+    (canvas-with-clip cv rect))
+
+  ;; Resets clip rectangle to the full canvas bounds.
+  (def canvas-clear-clip ((cv Canvas)) -> Canvas
+    (canvas-with-clip cv (clip-full (canvas-width cv) (canvas-height cv))))
+
+  ;; True iff cv has valid positive dimensions matching its pixel buffer length.
+  (def- canvas-buf-valid? ((cv Canvas)) -> bool
+    (let ((w (canvas-width cv)) (h (canvas-height cv)))
+      (and (fx> w 0) (fx> h 0) (fx<= w 65536) (fx<= h 65536)
+           (fx>= (u8-vec-len (canvas-pixels cv)) (fxshl (fx* w h) 2)))))
+
+  ;; Returns a Canvas cleared to solid color c.
+  (def canvas-clear ((cv Canvas) (c Color)) -> Canvas
+    (if (not (canvas-buf-valid? cv))
+      cv
+      (let* ((nbytes (fx* (fx* (canvas-width cv) (canvas-height cv)) 4))
+             ((buf !u8-vec) (sc/raster-clear-buf (u8-vec-make nbytes 0) c)))
+        (canvas-with-pixels cv buf))))
+
+  ;; Fills path p onto cv with fill-rule ('nonzero|'evenodd) and paint, returning updated Canvas.
+  (def canvas-fill-path ((cv Canvas) (p Path) (fill-rule sym) (paint Paint)) -> (res/Result Canvas str)
+    (if (not (canvas-buf-valid? cv))
+      (res/Err "raster: canvas buffer size mismatch")
+      (match (rp/path-flatten-edges p 0.15 (canvas-limits cv))
+        ((res/Err e) (res/Err e))
+        ((res/Ok ed)
+         (let* (((buf !u8-vec) (clone-u8 (canvas-pixels cv)))
+                ((buf !u8-vec) (sc/raster-fill-edges-buf buf (canvas-width cv) (canvas-height cv)
+                                                         (canvas-clip cv) ed fill-rule paint)))
+           (res/Ok (canvas-with-pixels cv buf)))))))
+
+  ;; Strokes path p onto cv with StrokeStyle and paint, returning updated Canvas.
+  (def canvas-stroke-path ((cv Canvas) (p Path) (style StrokeStyle) (paint Paint)) -> (res/Result Canvas str)
+    (if (not (canvas-buf-valid? cv))
+      (res/Err "raster: canvas buffer size mismatch")
+      (match (rs/stroke-path-edges p style (canvas-limits cv))
+        ((res/Err e) (res/Err e))
+        ((res/Ok ed)
+         (let* (((buf !u8-vec) (clone-u8 (canvas-pixels cv)))
+                ((buf !u8-vec) (sc/raster-fill-edges-buf buf (canvas-width cv) (canvas-height cv)
+                                                         (canvas-clip cv) ed 'nonzero paint)))
+           (res/Ok (canvas-with-pixels cv buf)))))))
+
+  ;; Executes DrawCmd list into a single affine packed !i32-vec with zero canvas copies, converting once to u8-vec.
+  (def- exec-scene-loop ((cmds (list DrawCmd)) (px !i32-vec) (w i64) (h i64)
+                         (full-clip ClipRect) (lim RasterLimits)) -> (res/Result Canvas str)
+    (if (null cmds)
+      (res/Ok (make-canvas w h (sc/px32-to-u8vec px) full-clip lim))
+      (match (car cmds)
+        ((DrawClear c)
+         (exec-scene-loop (cdr cmds) (sc/px32-clear px c) w h full-clip lim))
+        ((DrawFill p fr pt cl)
+         (match (rp/path-flatten-edges p 0.15 lim)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ed)
+            (let* ((rc (if (null cl) full-clip cl))
+                   ((px !i32-vec) (sc/px32-fill-edges px w h rc ed fr pt)))
+              (exec-scene-loop (cdr cmds) px w h full-clip lim)))))
+        ((DrawStroke p st pt cl)
+         (match (rs/stroke-path-edges p st lim)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ed)
+            (let* ((rc (if (null cl) full-clip cl))
+                   ((px !i32-vec) (sc/px32-fill-edges px w h rc ed 'nonzero pt)))
+              (exec-scene-loop (cdr cmds) px w h full-clip lim))))))))
+
+  ;; Renders an entire scene of DrawCmds onto a w x h canvas initialized to bg with zero intermediate buffer copies.
+  (def canvas-render-scene ((w i64) (h i64) (bg Color) (cmds (list DrawCmd))
+                            (lim RasterLimits)) -> (res/Result Canvas str)
+    (match (rp/raster-check-canvas-dims w h lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let (((px !i32-vec) (sc/px32-make w h bg)))
+         (exec-scene-loop cmds px w h (clip-full w h) lim)))))
+
+  ;; Converts Canvas into an image/Image (8-bit RGBA).
+  (def canvas-to-image ((cv Canvas)) -> (res/Result img/Image str)
+    (img/image-make (canvas-width cv) (canvas-height cv) 4 8 (canvas-pixels cv)))
+
+  ;; Encodes Canvas to PNG bytes via png with explicit compression level (0..9) and filter mode.
+  (def canvas-to-png-opts ((cv Canvas) (level i64) (filter-mode sym)) -> (res/Result str str)
+    (match (canvas-to-image cv)
+      ((res/Err e) (res/Err e))
+      ((res/Ok im) (png/png-encode-opts im level filter-mode))))
+
+  ;; Encodes Canvas to PNG bytes via png using default adaptive filtering and level 6 deflate.
+  (def canvas-to-png ((cv Canvas)) -> (res/Result str str)
+    (match (canvas-to-image cv)
+      ((res/Err e) (res/Err e))
+      ((res/Ok im) (png/png-encode im))))
+)

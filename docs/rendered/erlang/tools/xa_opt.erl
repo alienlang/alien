@@ -1,0 +1,342 @@
+% [Alien pure view (erlang) | 10 fns, 0 structs | 6 effectful]
+-module(alien_mod).
+-export([xao_guard_keep_all/1, xao_optimize_program_guarded_res/6, xao_optimize_program_guarded_res_lg/7, xao_optimize_program_guarded_ex/7, xao_optimize_program_guarded/6, xao_law_notes_loop/2, xao_format_stats/8, xao_parse_program_file/2, xao_run_optimize_file/1, xa_cli_main/0]).
+
+%% Fail-closed result: every form kept verbatim, defuns counted, rewritten=0 verified=0, no Lean certificate records.
+% -spec xao_guard_keep_all(list(any())) -> any().
+xao_guard_keep_all(Forms) ->
+    N = xao_prog_ast_size(Forms),
+    {values, Forms, al_vec([xao_count_defuns(Forms, 0), 0, 0, N, N, 0]), nil}.
+
+%% Guarded optimizer over a precomputed resolution with the literal-get law on outside the certifying modes.
+% -spec xao_optimize_program_guarded_res(list(any()), any(), integer(), integer(), boolean(), list()) -> any().
+xao_optimize_program_guarded_res(Forms, Laws, MaxIters, NodeCap, RequireLeanCert, Res) ->
+    xao_optimize_program_guarded_res_lg(
+        Forms,
+        Laws,
+        MaxIters,
+        NodeCap,
+        RequireLeanCert,
+        Res,
+        (not al_truthy(RequireLeanCert))
+    ).
+
+%% Guarded optimizer over a precomputed resolution. Fails closed (nothing rewritten) on an unresolved import, on a
+%% trait or impl it cannot read or a reserved space-led declaration (Wave-T15), or when a top-level macro call or
+%% macro-generating macro (here or in an imported file) may define, or shadow, any built-in; otherwise defs that call
+%% known macros are kept verbatim and restored by position. `litget` switches the literal-get law.
+% -spec xao_optimize_program_guarded_res_lg(list(any()), any(), integer(), integer(), boolean(), list(), boolean()) -> any().
+xao_optimize_program_guarded_res_lg(Forms, Laws, MaxIters, NodeCap, RequireLeanCert, Res, Litget) ->
+    case (al_truthy(al_at(Res, 1)) orelse
+        al_truthy(al_at(Res, 4)) orelse
+        al_truthy(xao_t15_unsafe_forms_p(Forms))) of
+        true -> xao_guard_keep_all(Forms);
+        false ->
+            Sc = xao_mg_scan_toplevel(Forms, nil, al_at(Res, 0)),
+            Macros = al_cdr(Sc),
+            case al_truthy(al_car(Sc)) of
+                true -> xao_guard_keep_all(Forms);
+                false ->
+                    ModExps1 = xao_collect_mod_exports_with_imps(Forms, al_at(Res, 2)),
+                    ModTdecls = case (al_len(Res) > 5) of
+                        true -> al_at(Res, 5);
+                        false -> #{}
+                    end,
+                    Shadow = xao_shadow_merge(al_at(Res, 3), xao_collect_top_shadow(Forms, #{})),
+                    case (al_len(Macros) =:= 0) of
+                        true ->
+                            xao_optimize_program_cert_with_shadow_ex_tl(
+                                Forms,
+                                Laws,
+                                MaxIters,
+                                NodeCap,
+                                RequireLeanCert,
+                                Shadow,
+                                ModExps1,
+                                ModTdecls,
+                                Litget
+                            );
+                        false ->
+                            {values, Pforms, N} = xao_mg_protect_loop(Forms, Macros, nil, 0),
+                            case (N =:= 0) of
+                                true ->
+                                    xao_optimize_program_cert_with_shadow_ex_tl(
+                                        Forms,
+                                        Laws,
+                                        MaxIters,
+                                        NodeCap,
+                                        RequireLeanCert,
+                                        Shadow,
+                                        ModExps1,
+                                        ModTdecls,
+                                        Litget
+                                    );
+                                false ->
+                                    {values, Oforms, Sv, Crecs} = xao_optimize_program_cert_with_shadow_ex_tl(
+                                        Pforms,
+                                        Laws,
+                                        MaxIters,
+                                        NodeCap,
+                                        RequireLeanCert,
+                                        Shadow,
+                                        ModExps1,
+                                        ModTdecls,
+                                        Litget
+                                    ),
+                                    Rr = xao_mg_restore_loop(Forms, Oforms, Macros, nil),
+                                    case al_null(al_car(Rr)) of
+                                        true -> xao_guard_keep_all(Forms);
+                                        false ->
+                                            Rforms = al_cdr(Rr),
+                                            Onodes = xao_prog_ast_size(Forms),
+                                            Nnodes = case (al_at(Sv, 1) =:= 0) of
+                                                true -> Onodes;
+                                                false -> xao_prog_ast_size(Rforms)
+                                            end,
+                                            {values, Rforms, al_vec([al_at(Sv, 0), al_at(Sv, 1), al_at(Sv, 2), Onodes, Nnodes, al_at(Sv, 5)]), Crecs}
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Guarded optimizer resolving imports across dir and repeatable lib-dirs, failing closed on any unresolved or malformed import.
+% !caps: (!fs-ro !try)
+% -spec xao_optimize_program_guarded_ex(list(any()), any(), integer(), integer(), boolean(), string(), xao_str_list()) -> any().
+xao_optimize_program_guarded_ex(Forms, Laws, MaxIters, NodeCap, RequireLeanCert, Dir, LibDirs) ->
+    xao_optimize_program_guarded_res(
+        Forms,
+        Laws,
+        MaxIters,
+        NodeCap,
+        RequireLeanCert,
+        xao_mg_resolve(Forms, Dir, LibDirs)
+    ).
+
+%% Protect, optimize, and restore using entry directory dir with no additional --lib-dir search roots.
+% !caps: (!fs-ro !try)
+% -spec xao_optimize_program_guarded(list(any()), any(), integer(), integer(), boolean(), string()) -> any().
+xao_optimize_program_guarded(Forms, Laws, MaxIters, NodeCap, RequireLeanCert, Dir) ->
+    xao_optimize_program_guarded_ex(Forms, Laws, MaxIters, NodeCap, RequireLeanCert, Dir, nil).
+
+%% one stderr note per custom law (not a built-in) that the differential check cannot evaluate
+% !caps: (!io !fs)
+% -spec xao_law_notes_loop(list(list()), xao_sym_set()) -> any().
+xao_law_notes_loop(Laws, Bmap) ->
+    case (Laws =:= nil orelse Laws =:= []) of
+        true -> nil;
+        false ->
+            case maps:is_key(xao_law_name(al_car(Laws)), Bmap) of
+                true -> nil;
+                false -> xao_law_unchecked_note(al_car(Laws))
+            end,
+            xao_law_notes_loop(al_cdr(Laws), Bmap)
+    end.
+
+%% Format the single-line OPT summary showing defun, rewrite, verified, custom, AST-node, and timing stats.
+% -spec xao_format_stats(integer(), integer(), integer(), integer(), boolean(), integer(), integer(), integer()) -> string().
+xao_format_stats(Dcnt, Rcnt, Vcnt, Ucnt, Custom, Onodes, Nnodes, Ms) ->
+    ("OPT defuns=" ++ al_str(Dcnt) ++ " rewritten=" ++ al_str(Rcnt) ++ " verified=" ++ al_str(Vcnt) ++ case al_truthy(Custom) of
+    true -> (" unverified_custom=" ++ al_str(Ucnt));
+    false -> ""
+end ++ " orig_nodes=" ++ al_str(Onodes) ++ " opt_nodes=" ++ al_str(Nnodes) ++ " ms=" ++ al_str(Ms)).
+
+%% CLI reader: parse a file, resolve its imports once, then reject dotted code and malformed ->> outside known
+%% macro-call arguments (precise unless the guard keeps the program verbatim); returns (t . #(forms res)) or (nil . msg).
+% !caps: (!fs-ro !try)
+% -spec xao_parse_program_file(string(), xao_str_list()) -> {boolean(), any()}.
+xao_parse_program_file(InPath, LibDirs) ->
+    Rd = al_try(fun() -> read_file(InPath) end),
+    case (not (al_at(Rd, 0) =:= ok)) of
+        true -> al_cons(nil, ("cannot read file: " ++ InPath));
+        false ->
+            Src = al_at(Rd, 1),
+            R = xao_parse_program_raw(Src),
+            case al_null(al_car(R)) of
+                true -> al_cons(nil, ("parse error in " ++ InPath ++ ": " ++ al_cdr(R)));
+                false ->
+                    Forms = al_cdr(R),
+                    Res = xao_mg_resolve(Forms, xao_dirname(InPath), LibDirs),
+                    Err = xao_check_res(Forms, Src, Res),
+                    case (Err =:= nil orelse Err =:= []) of
+                        true -> al_cons(true, al_vec([Forms, Res]));
+                        false -> al_cons(nil, ("parse error in " ++ InPath ++ ": " ++ Err))
+                    end
+            end
+    end.
+
+%% Driver for --file mode: load laws, parse program, run guarded optimization, emit Lean cert, write output and stats.
+% !caps: (!io !fs !try)
+% -spec xao_run_optimize_file(xao_opts_map()) -> integer().
+xao_run_optimize_file(Opts) ->
+    InPath = maps:get("file", Opts, nil),
+    LawsPath = maps:get("laws", Opts, nil),
+    LeanProofPath = maps:get("emit-lean-proof", Opts, nil),
+    LibDirs = lists:reverse(maps:get("lib-dirs", Opts, nil)),
+    LibErr = xao_validate_lib_dirs(LibDirs),
+    case (InPath =:= nil orelse InPath =:= []) of
+        true -> xao_err("missing --file <in.aln> (or pass --self-test / --list-builtin-laws / --help)");
+        false -> case (not (LibErr =:= nil orelse LibErr =:= [])) of
+            true -> xao_err(LibErr);
+            false -> case ((not (LawsPath =:= nil orelse LawsPath =:= [])) andalso
+                (not (LeanProofPath =:= nil orelse LeanProofPath =:= []))) of
+                true -> xao_err("--laws cannot be combined with --emit-lean-proof: custom uncertified laws cannot be emitted into a Lean 4 certificate");
+                false -> case (not al_truthy(xao_regular_file_p(InPath))) of
+                    true -> xao_err(("input file not found: " ++ InPath));
+                    false -> T0 = sys_time_ns(),
+                    BaseLaws = xao_builtin_laws(),
+                    xao_let_ok_or(
+                        'xao-err',
+                        (laws(
+                            case (LawsPath =:= nil orelse LawsPath =:= []) of
+                                true -> al_cons(true, BaseLaws);
+                                false -> xao_let_ok((claws(xao_load_laws_file(LawsPath)))(), al_cons(true, xao_append_fast(BaseLaws, claws)))
+                            end
+                        ))(pf(xao_parse_program_file(InPath, LibDirs))),
+                        begin
+                            Iters = maps:get("iters", Opts, nil),
+                            Ncap = maps:get("node-cap", Opts, nil),
+                            OutPath = maps:get("out", Opts, nil),
+                            WantStats = maps:get("stats", Opts, nil),
+                            {values, Oforms, Sv, Crecs} = xao_optimize_program_guarded_res_lg(
+                                al_at(pf, 0),
+                                laws,
+                                Iters,
+                                Ncap,
+                                (not (LeanProofPath =:= nil orelse LeanProofPath =:= [])),
+                                al_at(pf, 1),
+                                ((LeanProofPath =:= nil orelse LeanProofPath =:= []) andalso
+                                    (not al_truthy(maps:get("equiv-orig", Opts, nil))))
+                            ),
+                            Dcnt = al_at(Sv, 0),
+                            Rcnt = al_at(Sv, 1),
+                            Vcnt = al_at(Sv, 2),
+                            Onodes = al_at(Sv, 3),
+                            Nnodes = al_at(Sv, 4),
+                            OutTxt = xao_format_out(Oforms),
+                            Ms = xao_ms_since(T0),
+                            StLine = xao_format_stats(
+                                Dcnt,
+                                Rcnt,
+                                Vcnt,
+                                al_at(Sv, 5),
+                                (not (LawsPath =:= nil orelse LawsPath =:= [])),
+                                Onodes,
+                                Nnodes,
+                                Ms
+                            ),
+                            case (not (LawsPath =:= nil orelse LawsPath =:= [])) of
+                                true -> xao_law_notes_loop(laws, xao_builtin_law_names_map());
+                                false -> nil
+                            end,
+                            case (not (LawsPath =:= nil orelse LawsPath =:= [])) of
+                                true -> xao_write_stderr(("alien-opt: warning: custom laws from " ++ LawsPath ++ " are TRUSTED, not proven (only a randomised integer sanity check ran); rewrites that use them are reported as unverified_custom=" ++ al_str(al_at(Sv, 5)) ++ ", not verified\n"));
+                                false -> nil
+                            end,
+                            case (not (LeanProofPath =:= nil orelse LeanProofPath =:= [])) of
+                                true -> write_file(LeanProofPath, xao_emit_lean_proof_text(Crecs, laws));
+                                false -> nil
+                            end,
+                            case (not (OutPath =:= nil orelse OutPath =:= [])) of
+                                true ->
+                                    write_file(OutPath, OutTxt),
+                                    case al_truthy(WantStats) of
+                                        true -> print(StLine);
+                                        false -> nil
+                                    end;
+                                false ->
+                                    xao_write_stdout(OutTxt),
+                                    case al_truthy(WantStats) of
+                                        true -> xao_write_stderr((StLine ++ "\n"));
+                                        false -> nil
+                                    end
+                            end,
+                            0
+                        end
+                    )
+                end
+            end
+        end
+    end.
+
+%% Exported CLI entrypoint dispatching help, built-in law listing, self-test, and file optimization modes.
+% !caps: (!io !fs !exec !actors !try)
+xa_cli_main() ->
+    Argv = sys_argv(),
+    Args = case (Argv =:= nil orelse Argv =:= []) of
+        true -> nil;
+        false -> al_cdr(Argv)
+    end,
+    case (Args =:= nil orelse Args =:= []) of
+        true -> xao_err("no arguments given (use --help for usage)");
+        false ->
+            xao_let_ok_or(
+                'xao-err',
+                (opts(xao_parse_args_loop(Args, xao_default_opts())))(),
+                case al_truthy(maps:get("help", opts, nil)) of
+                    true -> xao_print_help();
+                    false -> case al_truthy(maps:get("list-builtin-law-definitions", opts, nil)) of
+                        true -> xao_list_builtin_laws(true);
+                        false -> case al_truthy(maps:get("list-builtin-laws", opts, nil)) of
+                            true -> xao_list_builtin_laws(nil);
+                            false -> case al_truthy(maps:get("self-test-in", opts, nil)) of
+                                true -> xao_run_self_test_in_guarded(maps:get("self-test-in", opts, nil));
+                                false -> case al_truthy(maps:get("self-test", opts, nil)) of
+                                    true -> xao_run_self_test();
+                                    false -> xao_run_optimize_file(opts)
+                                end
+                            end
+                        end
+                    end
+                end
+            )
+    end.
+
+%% Alien semantics helpers
+
+al_truthy(nil) -> false;
+al_truthy(false) -> false;
+al_truthy(_) -> true.
+
+al_vec(Xs) -> {al_vec, Xs}.
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_cons(H, nil) -> [H];
+al_cons(H, T) -> [H | T].
+
+al_car([H | _]) -> H;
+al_car(_) -> nil.
+
+al_cdr([_ | T]) -> T;
+al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
+

@@ -1,0 +1,1161 @@
+;;; xa_render_selftest_t18.aln -- Wave-T18 Pillar A renderer self-tests (record/type patterns, binding forms)
+;;;
+;;; Verifies Contract Section 7 examples, defaults-phase ordering, absent/present nil, strict bool,
+;;; fix61 boundaries, mixed ADT/nil typed matches, compact round-trip, and fail-closed diagnostics
+;;; across all 10 targets with live execution on installed toolchains and explicit [SKIP] otherwise.
+
+;;; ============================================================================
+;;; Section 1: Shared Wave-T18 Self-Test Helpers
+;;; ============================================================================
+
+;; Render Alien source to one target, returning empty string if parsing fails.
+(def- xar-t18-st-render ((src str) (lang str)) -> str
+  (let ((pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      ""
+      (let ((forms (cdr pres)))
+        (cond
+          ((equal lang "compact-src") (xar-st-m-rcmp-src src forms (map)))
+          ((equal lang "compact-ast") (xar-st-m-rcmp forms "" (map)))
+          (t (xar-st-m-rs src forms lang nil)))))))
+
+;; Render Alien source inside `xa-try`, returning `(values ok output-or-error)`.
+(def- xar-t18-st-try-render ((src str) (lang str)) !try
+  (let ((pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      (values nil (cdr pres))
+      (let* ((forms (cdr pres))
+             (tr (xa-try
+                   (lambda ()
+                     (cond
+                       ((equal lang "compact-src") (xar-st-m-rcmp-src src forms (map)))
+                       ((equal lang "compact-ast") (xar-st-m-rcmp forms "" (map)))
+                       (t (xar-st-m-rs src forms lang nil)))))))
+        (if (and (vecp tr) (eq (at tr 0) 'ok))
+          (values t (str (at tr 1)))
+          (values nil (str (if (vecp tr) (at tr 1) tr))))))))
+
+;; Confirm rendered output is non-empty and leaks zero internal Wave-T18 or Wave-T15 markers.
+(def- xar-t18-st-no-markers-p ((out str)) -> bool
+  (and (fx> (len out) 0)
+       (xar-st-m-has-none out
+         "__xar_t18_kind" "__xar_t18_as" "__xar_t18_sym_kind" "__xar_t18_sym_as"
+         "__xar_t18_map_has" "__xar_t18_map_get" "__xar_t18_map_size" "__xar_t18_failure"
+         "__xar_t18_nominal" "__xar_t18_field" "__xar_t18_nonnil" "__xar_t18_equal"
+         "__xar_t18_exact" "__xar_t18_rs_some" "__xar_t15_call" "__xar_t15_generic")))
+
+;; Check that every substring in `needles` occurs in `hay`.
+(def- xar-t18-st-has-list ((hay str) needles) -> bool
+  (cond
+    ((null needles) t)
+    ((xar-str-contains-p hay (car needles)) (xar-t18-st-has-list hay (cdr needles)))
+    (t nil)))
+
+;; Verify a fail-closed diagnostic uses the exact Section 10.2 unsupported-construct format for `lang`.
+(def- xar-t18-st-unsupported-p ((msg str) (lang str)) -> bool
+  (and (xar-str-contains-p msg "render: ")
+       (xar-str-contains-p msg (cat " is not supported in " lang))))
+
+;; Probe whether the resolved `python3` binary is Python 3.12+ (supporting PEP 695 `type X = ...`).
+(def- xar-t18-st-py312-p ((pyb str)) -> bool !exec
+  (if (equal pyb "")
+    nil
+    (let ((r (sys-exec (list pyb "-c" "import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)") "")))
+      (fx= (car r) 0))))
+
+;; Rewrite top-level PEP 695 `type Name = ...` lines to `Name = ...` for Python < 3.12 live execution.
+(def- xar-t18-st-py-compat-loop ((s str) (i i64) (n i64) acc) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((nl (string-find s "\n" i))
+           (end (if (fx< nl 0) n (fx+ nl 1)))
+           (ln (sub s i end))
+           (ln2 (if (and (fx> (len ln) 5) (string-eq-at ln 0 "type ")
+                         (fx>= (string-find ln " = " 5) 0))
+                  (sub ln 5 (len ln))
+                  ln)))
+      (xar-t18-st-py-compat-loop s end n (cons ln2 acc)))))
+
+;; Adapt rendered Python for live execution on Python < 3.12 while keeping Python 3.12+ input unmodified.
+(def- xar-t18-st-py-compat ((py str) (is312 bool)) -> str
+  (if is312 py (xar-t18-st-py-compat-loop py 0 (len py) nil)))
+
+;; Prefer `/usr/bin/python3` when executable to avoid wrapper overhead, else fall back to cached `python3`.
+(def- xar-t18-st-py-bin (td) -> str (!fs !exec)
+  (if (xar-exec-file-p "/usr/bin/python3")
+    "/usr/bin/python3"
+    (xar-which-cached "python3" td)))
+
+;; Syntax-check and execute rendered Python with `tail`, adapting PEP 695 aliases only on Python < 3.12.
+(def- xar-t18-st-run-py (td (label str) (py str) (tail str) (want str) (is312 bool)) -> bool (!io !fs !exec)
+  (let ((pyb (xar-t18-st-py-bin td)))
+    (if (equal pyb "")
+      (progn (xar-skip "python3" label (cat td "/x")) t)
+      (let* ((code (xar-t18-st-py-compat py is312))
+             (r (sys-exec (list pyb "-") (cat code "\n" tail "\n")))
+             (got (xar-trim (cadr r))))
+        (if (and (fx= (car r) 0) (equal got want))
+          t
+          (progn
+            (print (cat "  " label " py: rc=" (str (car r)) " got=" got " want=" want " err=" (xar-trim (nth 2 r))))
+            nil))))))
+
+;; Type-check rendered TypeScript with `tsc --noEmit --strict` when installed, else emit `[SKIP]`.
+(def- xar-t18-st-check-tsc (td (stem str) (ts str)) (!io !fs !exec)
+  (let ((tsc (xar-which-cached "tsc" td)))
+    (if (equal tsc "")
+      (progn
+        (xar-skip "tsc" (cat stem " tsc --noEmit --strict") (cat td "/x"))
+        (values t "SKIPPED"))
+      (let* ((tp (xar-path-join td (cat stem "_strict.ts")))
+             (_w (write-file tp ts))
+             (r (sys-exec (list tsc "--noEmit" "--strict" "--target" "ES2022" "--module" "ES2022" tp) ""))
+             (err (xar-trim (cat (nth 1 r) " " (nth 2 r)))))
+        (xar-safe-unlink tp)
+        (if (fx= (car r) 0)
+          (values t "")
+          (progn (print (cat "  " stem " tsc: " err)) (values nil err)))))))
+
+;; Compile and execute the typed Swift view, or report the underlying tool is absent.
+(def- xar-t18-st-check-swift (td (stem str) (code str)) -> bool (!io !fs !exec)
+  (let ((swb (xar-which-cached "swiftc" td)))
+    (if (equal swb "")
+      (progn (xar-skip "swiftc" (cat stem " swift build+run") (cat td "/x")) t)
+      (let* ((p (xar-path-join td (cat stem ".swift")))
+             (bin (xar-path-join td stem))
+             (tail (cat "\nprint([classify(1), classify(2), opt(nil), opt(3), "
+                        "closed([\":a\": 7]), closed([\":a\": 7, \":b\": 8]), closed([\":b\": 8])].map { String($0) }.joined(separator: \"|\"))\n"))
+             (_w (write-file p (cat code tail)))
+             (r (sys-exec (list swb p "-o" bin) ""))
+             (run (if (fx= (car r) 0) (sys-exec (list bin) "") r)))
+        (xar-safe-unlink p)
+        (xar-safe-unlink bin)
+        (and (fx= (car run) 0) (equal (xar-trim (cadr run)) "7|8|0|3|1|1|0"))))))
+
+;; Compile and execute the typed Kotlin view, checking both the compiler and Java launcher.
+(def- xar-t18-st-check-kotlin (td (stem str) (code str)) -> bool (!io !fs !exec)
+  (let* ((ktb (xar-which-cached "kotlinc" td))
+         (java (xar-which-cached "java" td)))
+    (cond
+      ((equal ktb "") (progn (xar-skip "kotlinc" (cat stem " kotlin build+run") (cat td "/x")) t))
+      ((equal java "") (progn (xar-skip "java" (cat stem " kotlin build+run") (cat td "/x")) t))
+      (t
+       (let* ((p (xar-path-join td (cat stem ".kt")))
+              (jar (xar-path-join td (cat stem ".jar")))
+              (tail (cat "\nfun main() { println(listOf(classify(1L), classify(2L), opt(null), opt(3L), "
+                         "closed(mapOf(\":a\" to 7L)), closed(mapOf(\":a\" to 7L, \":b\" to 8L)), "
+                         "closed(mapOf(\":b\" to 8L))).joinToString(\"|\")) }\n"))
+              (_w (write-file p (cat code tail)))
+              (r (sys-exec (list ktb p "-include-runtime" "-d" jar) ""))
+              (run (if (fx= (car r) 0) (sys-exec (list java "-jar" jar) "") r)))
+         (xar-safe-unlink p)
+         (xar-safe-unlink jar)
+         (and (fx= (car run) 0) (equal (xar-trim (cadr run)) "7|8|0|3|1|1|0")))))))
+
+;; Build, vet, and execute a rendered Go view with a `main` driver in an offline temporary Go module.
+(def- xar-t18-st-run-go (td (tag str) (go-src str) (driver-body str) (want str)) -> bool (!io !fs !exec)
+  (let ((gob (xar-which-cached "go" (cat td "/x"))))
+    (if (equal gob "")
+      (progn (xar-skip "go" (cat tag " go build+run") (cat td "/x")) t)
+      (let* ((dir (xar-path-join td (cat tag "_go")))
+             (_mk (sys-mkdir dir))
+             (pkg-line "package alien\n")
+             (pos (string-find go-src pkg-line 0))
+             (view (if (fx>= pos 0)
+                     (cat (sub go-src 0 pos) "package main\n" (sub go-src (fx+ pos (len pkg-line)) (len go-src)))
+                     go-src))
+             (drv (cat "package main\nimport \"fmt\"\nfunc main() {\n" driver-body "\n}\n"))
+             (_m (write-file (xar-path-join dir "go.mod") (cat "module " tag "\n\ngo 1.21\n")))
+             (_v (write-file (xar-path-join dir "view.go") view))
+             (_d (write-file (xar-path-join dir "driver_main.go") drv))
+             (sh "cd \"$2\" && export GOFLAGS=-mod=mod GOTOOLCHAIN=local GOPROXY=off && \"$1\" vet ./... && \"$1\" build -o run_bin ./... && ./run_bin")
+             (r (sys-exec (list "/bin/sh" "-c" sh "_" gob dir) "")))
+        (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+        (if (and (fx= (car r) 0) (equal (xar-trim (cadr r)) want))
+          t
+          (progn
+            (print (cat "  " tag " go: rc=" (str (car r)) " out=" (xar-trim (cadr r)) " err=" (xar-trim (nth 2 r))))
+            nil))))))
+
+;; Compile and execute a rendered Rust program with optional prelude and `main` tail under `rustc`.
+(def- xar-t18-st-run-rust (td (stem str) (hdr str) (rs str) (tail str) (want str)) -> bool (!io !fs !exec)
+  (let ((rc (xar-which-cached "rustc" td)))
+    (if (equal rc "")
+      (progn (xar-skip "rustc" (cat stem " rust run") (cat td "/x")) t)
+      (let* ((src (xar-path-join td (cat stem ".rs")))
+             (exe (xar-path-join td (cat stem "_bin")))
+             (full (cat (if (fx> (len hdr) 0) (cat hdr "\n") "") rs "\n" tail "\n"))
+             (_w (write-file src full))
+             (cr (sys-exec (list rc "--edition=2021" "-o" exe src) "")))
+        (xar-safe-unlink src)
+        (if (not (fx= (car cr) 0))
+          (progn (print (cat "  " stem " rustc: " (xar-trim (nth 2 cr)))) nil)
+          (let ((rr (sys-exec (list exe) "")))
+            (xar-safe-unlink exe)
+            (if (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want))
+              t
+              (progn
+                (print (cat "  " stem " rust run: rc=" (str (car rr)) " out=" (xar-trim (cadr rr)) " err=" (xar-trim (nth 2 rr))))
+                nil))))))))
+
+;;; ============================================================================
+;;; Section 2: Contract Section 7 Worked Examples (Py / JS / TS / Erlang)
+;;; ============================================================================
+
+;; Verbatim Contract Section 7 worked examples fixture (`route`, `describe`, `f`, `g`, `h`).
+(def- xar-t18-st-sec7-src () -> str
+  (cat
+    "(type Req (record (:method str) (:path str) (:timeout :opt i64)))\n"
+    "(def route ((q Req)) -> i64\n"
+    "  (match q\n"
+    "    ((record (:method \"GET\") (:path p) (:timeout :opt tmo 5000)) (+ (len p) tmo))\n"
+    "    ((record (:method m) (:path _) (:timeout :opt _)) (len m))))\n"
+    "(def describe (v)\n"
+    "  (match v\n"
+    "    (nil 0)\n"
+    "    ((: n i64) n)\n"
+    "    ((: s str) (len s))\n"
+    "    ((record (:path p) &open) (len p))))\n"
+    "(def f (v) (match v ((record (:a x)) x) (_ 'no)))\n"
+    "(def g (v) (if-match (record (:a (: x i64)) &open) v (* x 2) -1))\n"
+    "(def h (a b) (if-some ((x a) (y (+ x b))) (list x y) 'none))\n"))
+
+;; Reduced Erlang Section 7 fixture omitting only `(: s str)` (which BEAM erases with integer lists).
+(def- xar-t18-st-sec7-erl-src () -> str
+  (cat
+    "(type Req (record (:method str) (:path str) (:timeout :opt i64)))\n"
+    "(def route ((q Req)) -> i64\n"
+    "  (match q\n"
+    "    ((record (:method \"GET\") (:path p) (:timeout :opt tmo 5000)) (+ (len p) tmo))\n"
+    "    ((record (:method m) (:path _) (:timeout :opt _)) (len m))))\n"
+    "(def describe (v)\n"
+    "  (match v\n"
+    "    (nil 0)\n"
+    "    ((: n i64) n)\n"
+    "    ((record (:path p) &open) (len p))))\n"
+    "(def f (v) (match v ((record (:a x)) x) (_ 'no)))\n"
+    "(def g (v) (if-match (record (:a (: x i64)) &open) v (* x 2) -1))\n"
+    "(def h (a b) (if-some ((x a) (y (+ x b))) (list x y) 'none))\n"))
+
+;; Python driver exercising all 17 Contract Section 7 assertions including Match failure and BigInt rejection.
+(def- xar-t18-st-sec7-py-drv () -> str
+  (cat
+    "def _mf(fn):\n"
+    "    try:\n"
+    "        fn()\n"
+    "        return 'noerr'\n"
+    "    except Exception as e:\n"
+    "        return 'mf' if 'Match failure' in str(e) else 'other:' + str(e)\n"
+    "out = [\n"
+    "    str(route({sym(':method'): 'GET', sym(':path'): '/ab'})),\n"
+    "    str(route({sym(':method'): 'GET', sym(':path'): '/ab', sym(':timeout'): 7})),\n"
+    "    str(route({sym(':method'): 'POST', sym(':path'): '/'})),\n"
+    "    str(describe(None)), str(describe(7)), str(describe('abc')),\n"
+    "    str(describe({sym(':path'): 'xy', sym(':z'): 1})),\n"
+    "    _mf(lambda: describe(sym('q'))),\n"
+    "    _mf(lambda: describe(1152921504606846976 * 4)),\n"
+    "    str(f({sym(':a'): 1})), str(f({sym(':a'): 1, sym(':b'): 2}) == sym('no')),\n"
+    "    str(f({sym(':a'): None}) is None), str(f({}) == sym('no')),\n"
+    "    str(g({sym(':a'): 4, sym(':q'): 0})), str(g({sym(':a'): 's'})),\n"
+    "    str(h(1, 2)), str(h(None, 2) == sym('none')),\n"
+    "]\n"
+    "print('|'.join(out))\n"))
+
+;; JavaScript/TypeScript driver exercising all 17 Contract Section 7 assertions.
+(def- xar-t18-st-sec7-js-drv ((is-ts bool)) -> str
+  (let ((ta (if is-ts ": () => unknown" ""))
+        (tr (if is-ts ": string" ""))
+        (ea (if is-ts ": any" ""))
+        (ma (if is-ts "<any, any>" "")))
+    (cat
+      "function _mf(fn" ta ")" tr " {\n"
+      "  try { fn(); return 'noerr'; }\n"
+      "  catch (e" ea ") { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; }\n"
+      "}\n"
+      "const out = [\n"
+      "  String(route(new Map" ma "([[sym(':method'), 'GET'], [sym(':path'), '/ab']]))),\n"
+      "  String(route(new Map" ma "([[sym(':method'), 'GET'], [sym(':path'), '/ab'], [sym(':timeout'), 7n]]))),\n"
+      "  String(route(new Map" ma "([[sym(':method'), 'POST'], [sym(':path'), '/']]))),\n"
+      "  String(describe(null)), String(describe(7n)), String(describe('abc')),\n"
+      "  String(describe(new Map" ma "([[sym(':path'), 'xy'], [sym(':z'), 1n]]))),\n"
+      "  _mf(() => describe(sym('q'))),\n"
+      "  _mf(() => describe(1152921504606846976n * 4n)),\n"
+      "  String(f(new Map" ma "([[sym(':a'), 1n]]))),\n"
+      "  String(f(new Map" ma "([[sym(':a'), 1n], [sym(':b'), 2n]])) === sym('no')),\n"
+      "  String(f(new Map" ma "([[sym(':a'), null]])) === null),\n"
+      "  String(f(new Map" ma "()) === sym('no')),\n"
+      "  String(g(new Map" ma "([[sym(':a'), 4n], [sym(':q'), 0n]]))),\n"
+      "  String(g(new Map" ma "([[sym(':a'), 's']]))),\n"
+      "  (h(1n, 2n)" (if is-ts " as any" "") ").map(String).join(','),\n"
+      "  String(h(null, 2n) === sym('none')),\n"
+      "];\n"
+      "console.log(out.join('|'));\n")))
+
+;; Erlang eval expression checking all 16 reduced Contract Section 7 assertions.
+(def- xar-t18-st-sec7-erl-expr () -> str
+  (cat
+    "begin MF = fun(Fn) -> try Fn(), noerr catch error:match_failure -> mf end end, "
+    "{alien_mod:route(#{':method' => \"GET\", ':path' => \"/ab\"}), "
+    "alien_mod:route(#{':method' => \"GET\", ':path' => \"/ab\", ':timeout' => 7}), "
+    "alien_mod:route(#{':method' => \"POST\", ':path' => \"/\"}), "
+    "alien_mod:describe(nil), alien_mod:describe(7), "
+    "alien_mod:describe(#{':path' => \"xy\", ':z' => 1}), "
+    "MF(fun() -> alien_mod:describe(q) end), "
+    "MF(fun() -> alien_mod:describe(1152921504606846976 * 4) end), "
+    "alien_mod:f(#{':a' => 1}), alien_mod:f(#{':a' => 1, ':b' => 2}), "
+    "alien_mod:f(#{':a' => nil}), alien_mod:f(#{}), "
+    "alien_mod:g(#{':a' => 4, ':q' => 0}), alien_mod:g(#{':a' => \"s\"}), "
+    "alien_mod:h(1, 2), alien_mod:h(nil, 2)} end"))
+
+;; Self-test 1: Contract Section 7 worked examples across Py/JS/TS/Erlang plus Erlang fail-closed str check.
+(def- xar-t18-st-sec7-dyn (td (is312 bool)) -> bool (!io !fs !exec !try)
+  (let* ((src (xar-t18-st-sec7-src))
+         (esrc (xar-t18-st-sec7-erl-src))
+         (py (xar-t18-st-render src "py"))
+         (js (xar-t18-st-render src "js"))
+         (ts (xar-t18-st-render src "ts"))
+         (erl (xar-t18-st-render esrc "erl"))
+         (py-want "5003|10|4|0|7|3|2|mf|mf|1|True|True|True|8|-1|[1, 3]|True")
+         (js-want "5003|10|4|0|7|3|2|mf|mf|1|true|true|true|8|-1|1,3|true")
+         (erl-want "{5003,10,4,0,7,2,mf,mf,1,no,nil,no,8,-1,[1,3],none}")
+         (nom (and (xar-t18-st-no-markers-p py) (xar-t18-st-no-markers-p js)
+                   (xar-t18-st-no-markers-p ts) (xar-t18-st-no-markers-p erl)))
+         (ok-py (xar-t18-st-run-py td "t18-sec7-py" py (xar-t18-st-sec7-py-drv) py-want is312))
+         (ok-js (xar-st-run-js td "t18-sec7-js" js (xar-t18-st-sec7-js-drv nil) js-want))
+         (ok-ts (xar-st-run-ts td "t18_sec7_ts" ts (xar-t18-st-sec7-js-drv t) js-want))
+         (ok-erl (xar-st-run-erl td "t18-sec7-erl" erl (xar-t18-st-sec7-erl-expr) erl-want)))
+    (bind (ef-ok ef-msg) (xar-t18-st-try-render src "erl")
+      (bind (tsc-ok tsc-err) (xar-t18-st-check-tsc td "t18_sec7" ts)
+        (let* ((erl-fc (and (not ef-ok) (xar-str-contains-p ef-msg "render: type pattern str is not supported in erl")))
+               (ok (and nom ok-py ok-js ok-ts tsc-ok ok-erl erl-fc)))
+          (xar-st-report "t18-sec7-dynamic" ok
+            (if ok
+              "Contract sec 7 (route/describe/f/g/h) live parity on py/js/ts/erl + erl fail-closed (: s str) ok"
+              (cat (xar-st-m-flags ("nom" nom) ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl) ("erl-fc" erl-fc))
+                   " tsc=" (xar-okstr tsc-ok tsc-err)
+                   (if erl-fc "" (cat " erl-msg=" ef-msg))))))))))
+
+;;; ============================================================================
+;;; Section 3: Semantics Edge Battery (Phases, Nil, Strict Bool, Fix61, ADTs)
+;;; ============================================================================
+
+;; Shared edge-case fixture avoiding `(: s str)` and PEP 634 ADT match so it executes on `/usr/bin/python3`, js, ts, and erl.
+(def- xar-t18-st-sem-src () -> str
+  (cat
+    "(def phase-order (v)\n"
+    "  (match v\n"
+    "    ((record (:a :opt x (error \"d1\")) (:b 1)) x)\n"
+    "    (_ 42)))\n"
+    "(def nested-phase (v)\n"
+    "  (match v\n"
+    "    ((record (:left (record (:x :opt xv (error \"ld\")))) (:right (record (:ok 1)))) xv)\n"
+    "    (_ 99)))\n"
+    "(def dflt-order (v)\n"
+    "  (match v\n"
+    "    ((record (:a :opt x (error \"first\")) (:b :opt y (error \"second\"))) (list x y))\n"
+    "    (_ 'miss)))\n"
+    "(def dflt-scope (v)\n"
+    "  (let ((x 100))\n"
+    "    (match v\n"
+    "      ((record (:x x) (:y :opt y (+ x 1))) (list x y))\n"
+    "      (_ 'miss))))\n"
+    "(def dflt-guard-trap (v)\n"
+    "  (match v\n"
+    "    ((record (:a :opt x (error \"boom\"))) :when nil x)\n"
+    "    (_ 55)))\n"
+    "(def dflt-once (v bump)\n"
+    "  (match v\n"
+    "    ((record (:a :opt x (funcall bump))) :when (> x 0) (+ x x))\n"
+    "    (_ -1)))\n"
+    "(def nil-cases (v)\n"
+    "  (match v\n"
+    "    ((record (:a nil)) 'req-nil)\n"
+    "    ((record (:a x)) (list 'req-val x))\n"
+    "    ((record (:b :opt nil)) 'opt-nil)\n"
+    "    ((record (:b :opt x)) (list 'opt-val x))\n"
+    "    (_ 'other)))\n"
+    "(def dflt-nil (v)\n"
+    "  (match v\n"
+    "    ((record (:a :opt x 99)) (if (null x) -1 x))\n"
+    "    (_ -2)))\n"
+    "(def strict-bool (v)\n"
+    "  (match v\n"
+    "    ((: b bool) (if b 'bt 'bf))\n"
+    "    ((: n i64) 'int)\n"
+    "    (_ 'other)))\n"
+    "(def strict-bool-rec (v)\n"
+    "  (match v\n"
+    "    ((: r (record (:b bool))) 'ok)\n"
+    "    (_ 'bad)))\n"
+    "(def bool-or-sym (v)\n"
+    "  (match v\n"
+    "    ((: x (or bool sym)) 'bs)\n"
+    "    (_ 'no)))\n"
+    "(def sym-only (v)\n"
+    "  (match v\n"
+    "    ((: s sym) 'sym)\n"
+    "    (nil 'was-nil)\n"
+    "    (_ 'other)))\n"
+    "(def fix61-kind (v)\n"
+    "  (match v\n"
+    "    ((: n i64) 'fix61)\n"
+    "    ((: b int) 'bigint)\n"
+    "    ((: f f64) 'float)\n"
+    "    (_ 'other)))\n"
+    "(def fixnum-test (v) (match v ((: n fixnum) 1) ((: _ int) 2) (_ 0)))\n"
+    "(def pun-demo (v) (match v ((record (:host) (:port p) &open) (list host p)) (_ 'no)))\n"
+    "(def when-some-demo (a b) (when-some ((x a) ((y i64) (+ x b))) (+ x y)))\n"
+    "(def when-match-demo (v) (when-match (record (:k (: n i64)) &open) v (+ n 1)))\n"
+    "(def if-some-short (a) (if-some ((x a) (y (error \"second-ran\"))) (+ x y) 'short))\n"))
+
+;; Mixed ADT + nil typed-match fixture, a parameterized `data` included (separated so Python 3.9 runs the core
+;; semantics without PEP 634 `match`).
+(def- xar-t18-st-adt-mix-src () -> str
+  (cat
+    "(data BoxA (Aa (v i64)))\n"
+    "(data BoxB (Bb (v i64)))\n"
+    "(def mk-aa ((v i64)) -> BoxA (Aa v))\n"
+    "(def mk-bb ((v i64)) -> BoxB (Bb v))\n"
+    "(def adt-mix (x) (match x (nil 0) ((Aa n) n) ((Bb n) (+ n 10))))\n"
+    "(data (BoxP a) (Pp (v a)) (Pe))\n"
+    "(def mk-pp ((v i64)) -> (BoxP i64) (Pp v))\n"
+    "(def adt-mix-p (x) (match x (nil 0) ((Pp n) (+ n 100)) (Pe 1)))\n"))
+
+;; Python driver for Section 3 verifying phases, nil, strict bool, fix61, puns, binding forms, and mixed ADTs.
+(def- xar-t18-st-sem-py-drv () -> str
+  (cat
+    "def _err(fn):\n"
+    "    try: fn(); return 'noerr'\n"
+    "    except Exception as e: return str(e)\n"
+    "c = [0]\n"
+    "def _b(v):\n"
+    "    def _f(): c[0] += 1; return v\n"
+    "    return _f\n"
+    "c[0] = 0; o1 = dflt_once({}, _b(5)); c1 = c[0]\n"
+    "c[0] = 0; o2 = dflt_once({}, _b(0)); c2 = c[0]\n"
+    "c[0] = 0; o3 = dflt_once({sym(':a'): 3}, _b(5)); c3 = c[0]\n"
+    "c[0] = 0; o4 = dflt_once({sym(':a'): 3, sym(':z'): 1}, _b(5)); c4 = c[0]\n"
+    "MN, MX = -1152921504606846976, 1152921504606846975\n"
+    "res = [\n"
+    "    phase_order({sym(':b'): 2}), phase_order({sym(':a'): 10, sym(':b'): 1}),\n"
+    "    phase_order({sym(':a'): None, sym(':b'): 1}) is None, _err(lambda: phase_order({sym(':b'): 1})),\n"
+    "    nested_phase({sym(':left'): {}, sym(':right'): {sym(':ok'): 2}}),\n"
+    "    _err(lambda: dflt_order({})), _err(lambda: dflt_order({sym(':a'): 1})), dflt_order({sym(':a'): 1, sym(':b'): 2}),\n"
+    "    dflt_scope({sym(':x'): 7}), dflt_scope({sym(':x'): 7, sym(':y'): 20}),\n"
+    "    _err(lambda: dflt_guard_trap({})), dflt_guard_trap({sym(':a'): 9}),\n"
+    "    (o1, c1, o2, c2, o3, c3, o4, c4),\n"
+    "    nil_cases({sym(':a'): None}), nil_cases({sym(':a'): 7}), nil_cases({}),\n"
+    "    nil_cases({sym(':b'): None}), nil_cases({sym(':b'): 9}), nil_cases({sym(':c'): 1}),\n"
+    "    (dflt_nil({}), dflt_nil({sym(':a'): None}), dflt_nil({sym(':a'): 5}), dflt_nil({sym(':a'): 5, sym(':b'): 1})),\n"
+    "    [strict_bool(v) for v in (True, None, 0, 1, sym('yes'), 'true')],\n"
+    "    [strict_bool_rec(v) for v in ({sym(':b'): True}, {sym(':b'): None}, {sym(':b'): 1}, {sym(':b'): 0}, {sym(':b'): sym('yes')}, {}, {sym(':b'): True, sym(':x'): 1})],\n"
+    "    [bool_or_sym(v) for v in (True, None, sym('a'), 0, 1, 'a')],\n"
+    "    [sym_only(v) for v in (sym('a'), sym(':k'), True, None, 1)],\n"
+    "    [fix61_kind(v) for v in (0, MN, MX, MN - 1, MX + 1, 1152921504606846976 * 4, 1.5, True, None)],\n"
+    "    [fixnum_test(v) for v in (MN, MX, MN - 1, MX + 1, True)],\n"
+    "    pun_demo({sym(':host'): 'srv', sym(':port'): 80, sym(':x'): 1}),\n"
+    "    (when_some_demo(3, 4), when_some_demo(None, 4) is None),\n"
+    "    (when_match_demo({sym(':k'): 5, sym(':z'): 0}), when_match_demo({sym(':k'): 'no'}) is None),\n"
+    "    if_some_short(None),\n"
+    "]\n"
+    "print('|'.join(str(x) for x in res))\n"))
+
+;; Expected Python output string for the Section 3 semantics edge battery.
+(def- xar-t18-st-sem-py-want () -> str
+  (cat
+    "42|10|True|d1|99|first|second|[1, 2]|[7, 101]|[7, 20]|boom|55|"
+    "(10, 1, -1, 1, 6, 0, -1, 0)|"
+    "req-nil|[req-val, 7]|opt-nil|opt-nil|[opt-val, 9]|other|"
+    "(99, -1, 5, -2)|"
+    "[bt, bf, int, int, other, other]|"
+    "[ok, ok, bad, bad, bad, bad, bad]|"
+    "[bs, bs, bs, no, no, no]|"
+    "[sym, sym, sym, was-nil, other]|"
+    "[fix61, fix61, fix61, bigint, bigint, bigint, float, other, other]|"
+    "[1, 1, 2, 2, 0]|"
+    "['srv', 80]|(10, True)|(6, True)|short"))
+
+;; JS/TS driver for Section 3 verifying phases, nil, strict bool, fix61, puns, binding forms, and mixed ADTs.
+(def- xar-t18-st-sem-js-drv ((is-ts bool)) -> str
+  (let ((ta (if is-ts ": () => unknown" ""))
+        (ea (if is-ts ": any" ""))
+        (va (if is-ts ": any" ""))
+        (ma (if is-ts "<any, any>" "")))
+    (cat
+      "const _err = (fn" ta ") => { try { fn(); return 'noerr'; } catch (e" ea ") { return String(e && e.message || e); } };\n"
+      "const _s = (x" va ")" (if is-ts ": string" "") " => typeof x === 'symbol' ? (Symbol.keyFor(x) ?? '') : (x === null ? 'nil' : (Array.isArray(x) ? '[' + x.map(_s).join(',') + ']' : String(x)));\n"
+      "const _m = (ps" (if is-ts ": [any, any][]" "") ") => new Map" ma "(ps);\n"
+      "let cnt = 0;\n"
+      "const _b = (v" (if is-ts ": bigint" "") ") => () => { cnt++; return v; };\n"
+      "cnt = 0; const o1 = dfltOnce(_m([]), _b(5n)), c1 = cnt;\n"
+      "cnt = 0; const o2 = dfltOnce(_m([]), _b(0n)), c2 = cnt;\n"
+      "cnt = 0; const o3 = dfltOnce(_m([[sym(':a'), 3n]]), _b(5n)), c3 = cnt;\n"
+      "cnt = 0; const o4 = dfltOnce(_m([[sym(':a'), 3n], [sym(':z'), 1n]]), _b(5n)), c4 = cnt;\n"
+      "const MN = -1152921504606846976n, MX = 1152921504606846975n;\n"
+      "const out = [\n"
+      "  _s(phaseOrder(_m([[sym(':b'), 2n]]))), _s(phaseOrder(_m([[sym(':a'), 10n], [sym(':b'), 1n]]))),\n"
+      "  _s(phaseOrder(_m([[sym(':a'), null], [sym(':b'), 1n]]))), _err(() => phaseOrder(_m([[sym(':b'), 1n]]))),\n"
+      "  _s(nestedPhase(_m([[sym(':left'), _m([])], [sym(':right'), _m([[sym(':ok'), 2n]])]]))),\n"
+      "  _err(() => dfltOrder(_m([]))), _err(() => dfltOrder(_m([[sym(':a'), 1n]]))), _s(dfltOrder(_m([[sym(':a'), 1n], [sym(':b'), 2n]]))),\n"
+      "  _s(dfltScope(_m([[sym(':x'), 7n]]))), _s(dfltScope(_m([[sym(':x'), 7n], [sym(':y'), 20n]]))),\n"
+      "  _err(() => dfltGuardTrap(_m([]))), _s(dfltGuardTrap(_m([[sym(':a'), 9n]]))),\n"
+      "  [o1, c1, o2, c2, o3, c3, o4, c4].map(String).join(','),\n"
+      "  _s(nilCases(_m([[sym(':a'), null]]))), _s(nilCases(_m([[sym(':a'), 7n]]))), _s(nilCases(_m([]))),\n"
+      "  _s(nilCases(_m([[sym(':b'), null]]))), _s(nilCases(_m([[sym(':b'), 9n]]))), _s(nilCases(_m([[sym(':c'), 1n]]))),\n"
+      "  [dfltNil(_m([])), dfltNil(_m([[sym(':a'), null]])), dfltNil(_m([[sym(':a'), 5n]])), dfltNil(_m([[sym(':a'), 5n], [sym(':b'), 1n]]))].map(String).join(','),\n"
+      "  [true, null, 0n, 1n, sym('yes'), 'true'].map((v) => _s(strictBool(v))).join(','),\n"
+      "  [_m([[sym(':b'), true]]), _m([[sym(':b'), null]]), _m([[sym(':b'), 1n]]), _m([[sym(':b'), 0n]]), _m([[sym(':b'), sym('yes')]]), _m([]), _m([[sym(':b'), true], [sym(':x'), 1n]])].map((v) => _s(strictBoolRec(v))).join(','),\n"
+      "  [true, null, sym('a'), 0n, 1n, 'a'].map((v) => _s(boolOrSym(v))).join(','),\n"
+      "  [sym('a'), sym(':k'), true, null, 1n].map((v) => _s(symOnly(v))).join(','),\n"
+      "  [0n, MN, MX, MN - 1n, MX + 1n, 1152921504606846976n * 4n, 1.5, true, null].map((v) => _s(fix61Kind(v))).join(','),\n"
+      "  [MN, MX, MN - 1n, MX + 1n, true].map((v) => String(fixnumTest(v))).join(','),\n"
+      "  _s(punDemo(_m([[sym(':host'), 'srv'], [sym(':port'), 80n], [sym(':x'), 1n]]))),\n"
+      "  _s(whenSomeDemo(3n, 4n)) + ',' + _s(whenSomeDemo(null, 4n)),\n"
+      "  _s(whenMatchDemo(_m([[sym(':k'), 5n], [sym(':z'), 0n]]))) + ',' + _s(whenMatchDemo(_m([[sym(':k'), 'no']]))),\n"
+      "  _s(ifSomeShort(null)),\n"
+      "];\n"
+      "console.log(out.join('|'));\n")))
+
+;; Expected JS/TS output string for the Section 3 semantics edge battery.
+(def- xar-t18-st-sem-js-want () -> str
+  (cat
+    "42|10|nil|d1|99|first|second|[1,2]|[7,101]|[7,20]|boom|55|"
+    "10,1,-1,1,6,0,-1,0|"
+    "req-nil|[req-val,7]|opt-nil|opt-nil|[opt-val,9]|other|"
+    "99,-1,5,-2|"
+    "bt,bf,int,int,other,other|"
+    "ok,ok,bad,bad,bad,bad,bad|"
+    "bs,bs,bs,no,no,no|"
+    "sym,sym,sym,was-nil,other|"
+    "fix61,fix61,fix61,bigint,bigint,bigint,float,other,other|"
+    "1,1,2,2,0|"
+    "[srv,80]|10,nil|6,nil|short"))
+
+;; Erlang eval expression for Section 3 comparing the full result tuple directly to avoid ~p line wrapping.
+(def- xar-t18-st-sem-erl-expr () -> str
+  (cat
+    "begin Err = fun(Fn) -> try Fn(), noerr catch error:R -> R end end, "
+    "MkB = fun(V) -> fun() -> put(c, get(c) + 1), V end end, "
+    "put(c, 0), O1 = alien_mod:dflt_once(#{}, MkB(5)), C1 = get(c), "
+    "put(c, 0), O2 = alien_mod:dflt_once(#{}, MkB(0)), C2 = get(c), "
+    "put(c, 0), O3 = alien_mod:dflt_once(#{':a' => 3}, MkB(5)), C3 = get(c), "
+    "put(c, 0), O4 = alien_mod:dflt_once(#{':a' => 3, ':z' => 1}, MkB(5)), C4 = get(c), "
+    "MN = -1152921504606846976, MX = 1152921504606846975, "
+    "Got = {alien_mod:phase_order(#{':b' => 2}), alien_mod:phase_order(#{':a' => 10, ':b' => 1}), "
+    "alien_mod:phase_order(#{':a' => nil, ':b' => 1}), Err(fun() -> alien_mod:phase_order(#{':b' => 1}) end), "
+    "alien_mod:nested_phase(#{':left' => #{}, ':right' => #{':ok' => 2}}), "
+    "Err(fun() -> alien_mod:dflt_order(#{}) end), Err(fun() -> alien_mod:dflt_order(#{':a' => 1}) end), "
+    "alien_mod:dflt_order(#{':a' => 1, ':b' => 2}), "
+    "alien_mod:dflt_scope(#{':x' => 7}), alien_mod:dflt_scope(#{':x' => 7, ':y' => 20}), "
+    "Err(fun() -> alien_mod:dflt_guard_trap(#{}) end), alien_mod:dflt_guard_trap(#{':a' => 9}), "
+    "{O1, C1, O2, C2, O3, C3, O4, C4}, "
+    "alien_mod:nil_cases(#{':a' => nil}), alien_mod:nil_cases(#{':a' => 7}), alien_mod:nil_cases(#{}), "
+    "alien_mod:nil_cases(#{':b' => nil}), alien_mod:nil_cases(#{':b' => 9}), alien_mod:nil_cases(#{':c' => 1}), "
+    "{alien_mod:dflt_nil(#{}), alien_mod:dflt_nil(#{':a' => nil}), alien_mod:dflt_nil(#{':a' => 5}), alien_mod:dflt_nil(#{':a' => 5, ':b' => 1})}, "
+    "[alien_mod:strict_bool(V) || V <- [true, nil, 0, 1, yes, \"true\"]], "
+    "[alien_mod:strict_bool_rec(V) || V <- [#{':b' => true}, #{':b' => nil}, #{':b' => 1}, #{':b' => 0}, #{':b' => yes}, #{}, #{':b' => true, ':x' => 1}]], "
+    "[alien_mod:bool_or_sym(V) || V <- [true, nil, a, 0, 1, \"a\"]], "
+    "[alien_mod:sym_only(V) || V <- [a, ':k', true, nil, 1]], "
+    "[alien_mod:fix61_kind(V) || V <- [0, MN, MX, MN - 1, MX + 1, 1152921504606846976 * 4, 1.5, true, nil]], "
+    "[alien_mod:fixnum_test(V) || V <- [MN, MX, MN - 1, MX + 1, true]], "
+    "alien_mod:pun_demo(#{':host' => \"srv\", ':port' => 80, ':x' => 1}), "
+    "{alien_mod:when_some_demo(3, 4), alien_mod:when_some_demo(nil, 4)}, "
+    "{alien_mod:when_match_demo(#{':k' => 5, ':z' => 0}), alien_mod:when_match_demo(#{':k' => \"no\"})}, "
+    "alien_mod:if_some_short(nil)}, "
+    "Want = {42,10,nil,\"d1\",99,\"first\",\"second\",[1,2],[7,101],[7,20],\"boom\",55,"
+    "{10,1,-1,1,6,0,-1,0},'req-nil',['req-val',7],'opt-nil','opt-nil',['opt-val',9],other,"
+    "{99,-1,5,-2},[bt,bf,int,int,other,other],[ok,ok,bad,bad,bad,bad,bad],[bs,bs,bs,no,no,no],"
+    "[sym,sym,sym,'was-nil',other],[fix61,fix61,fix61,bigint,bigint,bigint,float,other,other],"
+    "[1,1,2,2,0],[\"srv\",80],{10,nil},{6,nil},short}, "
+    "case Got =:= Want of true -> ok; false -> Got end end"))
+
+;; Execute the mixed ADT + nil typed-match fixture across py (>=3.10 for PEP 634), js, ts, and erl.
+(def- xar-t18-st-adt-mix-dyn (td) -> bool (!io !fs !exec)
+  (let* ((src (xar-t18-st-adt-mix-src))
+         (py (xar-t18-st-render src "py"))
+         (js (xar-t18-st-render src "js"))
+         (ts (xar-t18-st-render src "ts"))
+         (erl (xar-t18-st-render src "erl"))
+         (py-drv (cat "def _mf(fn):\n"
+                      "    try: fn(); return 'noerr'\n"
+                      "    except Exception as e: return 'mf' if 'Match failure' in str(e) else str(e)\n"
+                      "print(f'{adt_mix(None)}|{adt_mix(mk_aa(5))}|{adt_mix(mk_bb(7))}|{_mf(lambda: adt_mix(99))}|'"
+                      "f'{adt_mix_p(None)}|{adt_mix_p(mk_pp(5))}|{_mf(lambda: adt_mix_p(99))}')\n"))
+         (js-drv (cat "function _mf(fn) { try { fn(); return 'noerr'; } catch (e) { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; } }\n"
+                      "console.log([adtMix(null), adtMix(mkAa(5n)), adtMix(mkBb(7n)), _mf(() => adtMix(99n)),"
+                      " adtMixP(null), adtMixP(mkPp(5n)), _mf(() => adtMixP(99n))].map(String).join('|'));\n"))
+         (ts-drv (cat "function _mf(fn: () => unknown): string { try { fn(); return 'noerr'; } catch (e: any) { return String(e && e.message || e).includes('Match failure') ? 'mf' : 'other'; } }\n"
+                      "console.log([adtMix(null), adtMix(mkAa(5n)), adtMix(mkBb(7n)), _mf(() => adtMix(99n)),"
+                      " adtMixP(null), adtMixP(mkPp(5n)), _mf(() => adtMixP(99n))].map(String).join('|'));\n"))
+         (erl-expr (cat "begin MF = fun(Fn) -> try Fn(), noerr catch error:match_failure -> mf end end, {alien_mod:adt_mix(nil), alien_mod:adt_mix(alien_mod:mk_aa(5)), alien_mod:adt_mix(alien_mod:mk_bb(7)), MF(fun() -> alien_mod:adt_mix(99) end), "
+                   "alien_mod:adt_mix_p(nil), alien_mod:adt_mix_p(alien_mod:mk_pp(5)), MF(fun() -> alien_mod:adt_mix_p(99) end)} end")))
+    (and (xar-t18-st-no-markers-p py) (xar-t18-st-no-markers-p js)
+         (xar-t18-st-no-markers-p ts) (xar-t18-st-no-markers-p erl)
+         (xar-st-run-py td "t18-adt-mix-py" py py-drv "0|5|17|mf|0|105|mf")
+         (xar-st-run-js td "t18-adt-mix-js" js js-drv "0|5|17|mf|0|105|mf")
+         (xar-st-run-ts td "t18_adt_mix_ts" ts ts-drv "0|5|17|mf|0|105|mf")
+         (xar-st-run-erl td "t18-adt-mix-erl" erl erl-expr "{0,5,17,mf,0,105,mf}"))))
+
+;; Self-test 2: defaults-phase ordering, absent/present nil, strict bool, fix61, binding forms across py/js/ts/erl.
+(def- xar-t18-st-sem-dyn (td (is312 bool)) -> bool (!io !fs !exec)
+  (let* ((src (xar-t18-st-sem-src))
+         (py (xar-t18-st-render src "py"))
+         (js (xar-t18-st-render src "js"))
+         (ts (xar-t18-st-render src "ts"))
+         (erl (xar-t18-st-render src "erl"))
+         (nom (and (xar-t18-st-no-markers-p py) (xar-t18-st-no-markers-p js)
+                   (xar-t18-st-no-markers-p ts) (xar-t18-st-no-markers-p erl)))
+         (ok-py (xar-t18-st-run-py td "t18-sem-py" py (xar-t18-st-sem-py-drv) (xar-t18-st-sem-py-want) is312))
+         (ok-js (xar-st-run-js td "t18-sem-js" js (xar-t18-st-sem-js-drv nil) (xar-t18-st-sem-js-want)))
+         (ok-ts (xar-st-run-ts td "t18_sem_ts" ts (xar-t18-st-sem-js-drv t) (xar-t18-st-sem-js-want)))
+         (ok-erl (xar-st-run-erl td "t18-sem-erl" erl (xar-t18-st-sem-erl-expr) "ok"))
+         (ok-adt (xar-t18-st-adt-mix-dyn td))
+         (ok (and nom ok-py ok-js ok-ts ok-erl ok-adt)))
+    (xar-st-report "t18-semantics-edge" ok
+      (if ok
+        "defaults-phase ordering (2-phase, nested, scope, guard, once), absent/present nil, strict bool, fix61, puns, when-*/if-*, mixed ADT live across py/js/ts/erl ok"
+        (xar-st-m-flags ("nom" nom) ("py" ok-py) ("js" ok-js) ("ts" ok-ts) ("erl" ok-erl) ("adt" ok-adt))))))
+
+;;; ============================================================================
+;;; Section 4: Static Views (Go, C++20, Rust, Swift, Kotlin)
+;;; ============================================================================
+
+;; Go-compilable T18 fixture using typed arithmetic operands (Go `+` does not accept `any` operands).
+(def- xar-t18-st-go-src () -> str
+  (cat
+    "(type Req (record (:method str) (:path str) (:timeout :opt i64)))\n"
+    "(def route ((q Req)) -> i64\n"
+    "  (match q\n"
+    "    ((record (:method \"GET\") (:path p) (:timeout :opt tmo 5000)) (+ (len p) (int tmo)))\n"
+    "    ((record (:method m) (:path _) (:timeout :opt _)) (len m))))\n"
+    "(def describe (v) -> i64\n"
+    "  (match v\n"
+    "    (nil 0)\n"
+    "    ((: n i64) n)\n"
+    "    ((: s str) (len s))\n"
+    "    ((record (:path p) &open) (len p))))\n"
+    "(def f (v) (match v ((record (:a x)) x) (_ 'no)))\n"
+    "(def g (v) -> i64 (if-match (record (:a (: x i64)) &open) v (* x 2) -1))\n"
+    "(def h ((a (? i64)) (b i64)) -> any (if-some (((x i64) a) ((y i64) (+ x b))) (list x y) 'none))\n"
+    "(def phase-order (v)\n"
+    "  (match v ((record (:a :opt x (error \"d1\")) (:b 1)) x) (_ 42)))\n"
+    "(def dflt-nil (v) -> i64\n"
+    "  (match v ((record (:a :opt x 99)) (if (null x) -1 (int x))) (_ -2)))\n"
+    "(def strict-bool (v) -> i64\n"
+    "  (match v ((: b bool) (if b 1 2)) ((: n i64) 3) (_ 4)))\n"
+    "(def strict-bool-rec (v) -> i64\n"
+    "  (match v ((: r (record (:b bool))) 1) (_ 0)))\n"
+    "(def fix61-kind (v) -> i64\n"
+    "  (match v ((: n i64) 1) ((: b int) 2) ((: f f64) 3) (_ 4)))\n"
+    "(def if-some-short ((a (? i64))) -> i64\n"
+    "  (if-some (((x i64) a) ((y i64) (error \"second-ran\"))) (+ x y) 77))\n"))
+
+;; Go `main` driver body executing Section 7, phases, nil, strict bool, and fix61 boundaries live.
+(def- xar-t18-st-go-drv () -> str
+  (cat
+    "catchP := func(fn func()) (msg string) {\n"
+    "\tdefer func() { if r := recover(); r != nil { msg = fmt.Sprint(r) } }()\n"
+    "\tfn(); return \"noerr\"\n"
+    "}\n"
+    "var a1 int64 = 1\n"
+    "const mn int64 = -1152921504606846976\n"
+    "const mx int64 = 1152921504606846975\n"
+    "r1 := route(map[any]any{alSym(\":method\"): \"GET\", alSym(\":path\"): \"/ab\"})\n"
+    "r2 := route(map[any]any{alSym(\":method\"): \"GET\", alSym(\":path\"): \"/ab\", alSym(\":timeout\"): int64(7)})\n"
+    "r3 := route(map[any]any{alSym(\":method\"): \"POST\", alSym(\":path\"): \"/\"})\n"
+    "d1 := describe(nil); d2 := describe(int64(7)); d3 := describe(\"abc\")\n"
+    "d4 := describe(map[any]any{alSym(\":path\"): \"xy\", alSym(\":z\"): int64(1)})\n"
+    "d5 := catchP(func() { _ = describe(alSym(\"q\")) })\n"
+    "d6 := catchP(func() { _ = describe(int64(1152921504606846976) * 4) })\n"
+    "f1 := f(map[any]any{alSym(\":a\"): int64(1)})\n"
+    "f2 := f(map[any]any{alSym(\":a\"): int64(1), alSym(\":b\"): int64(2)}) == alSym(\"no\")\n"
+    "f3 := f(map[any]any{alSym(\":a\"): nil}) == nil\n"
+    "f4 := f(map[any]any{}) == alSym(\"no\")\n"
+    "g1 := g(map[any]any{alSym(\":a\"): int64(4), alSym(\":q\"): int64(0)})\n"
+    "g2 := g(map[any]any{alSym(\":a\"): \"s\"})\n"
+    "h1 := fmt.Sprint(h(&a1, 2)); h2 := h(nil, 2) == alSym(\"none\")\n"
+    "p1 := phaseOrder(map[any]any{alSym(\":b\"): int64(2)})\n"
+    "p2 := catchP(func() { _ = phaseOrder(map[any]any{alSym(\":b\"): int64(1)}) })\n"
+    "n1 := dfltNil(map[any]any{}); n2 := dfltNil(map[any]any{alSym(\":a\"): nil}); n3 := dfltNil(map[any]any{alSym(\":a\"): int64(5)})\n"
+    "sb := fmt.Sprintf(\"%d,%d,%d,%d,%d\", strictBool(true), strictBool(nil), strictBool(int64(0)), strictBool(int64(1)), strictBool(alSym(\"yes\")))\n"
+    "sr := fmt.Sprintf(\"%d,%d,%d,%d\", strictBoolRec(map[any]any{alSym(\":b\"): true}), strictBoolRec(map[any]any{alSym(\":b\"): nil}), strictBoolRec(map[any]any{alSym(\":b\"): int64(1)}), strictBoolRec(map[any]any{}))\n"
+    "fx := fmt.Sprintf(\"%d,%d,%d,%d,%d,%d,%d\", fix61Kind(mn), fix61Kind(mx), fix61Kind(mn-1), fix61Kind(mx+1), fix61Kind(1.5), fix61Kind(true), fix61Kind(nil))\n"
+    "sh := ifSomeShort(nil)\n"
+    "fmt.Printf(\"%d|%d|%d|%d|%d|%d|%d|%s|%s|%v|%v|%v|%v|%d|%d|%s|%v|%v|%s|%d,%d,%d|%s|%s|%s|%d\\n\", r1, r2, r3, d1, d2, d3, d4, d5, d6, f1, f2, f3, f4, g1, g2, h1, h2, p1, p2, n1, n2, n3, sb, sr, fx, sh)"))
+
+;; Self-test 3: Go builds the native-typed fixture and declines erased arithmetic in verbatim Section 7.
+(def- xar-t18-st-static-go (td) -> bool (!io !fs !exec !try)
+  (let* ((s7 (xar-t18-st-sec7-src))
+         (gs (xar-t18-st-go-src))
+         (want "5003|10|4|0|7|3|2|Match failure|Match failure|1|true|true|true|8|-1|[1 3]|true|42|d1|99,-1,5|1,2,3,3,4|1,1,0,0|1,1,2,2,3,4,4|77"))
+    (bind (ok7 g7) (xar-t18-st-try-render s7 "go")
+      (bind (okg go-out) (xar-t18-st-try-render gs "go")
+        (let ((diag (and (not ok7) (xar-str-contains-p g7 "render: optional binding with erased numeric operands is not supported in go"))))
+          (if (not okg)
+            (xar-st-report "t18-static-go" nil (cat "render err: " go-out))
+            (xar-st-m-with-val td ((gf-ok gf-err "t18_sec7.go" go-out "go"))
+              (let* ((nom (xar-t18-st-no-markers-p go-out))
+                     (run-ok (xar-t18-st-run-go td "t18go" go-out (xar-t18-st-go-drv) want))
+                     (ok (and diag nom gf-ok run-ok)))
+                (xar-st-report "t18-static-go" ok
+                  (if ok
+                    "Go compiles and runs the typed sec 7 and edge fixtures; erased arithmetic fails closed"
+                    (cat (xar-st-m-flags ("diag" diag) ("nom" nom) ("run" run-ok)) " gofmt=" (xar-okstr gf-ok gf-err))))))))))))
+
+;; C++20 `main` driver executing all 17 verbatim Contract Section 7 assertions under `g++ -std=c++20 -Werror`.
+(def- xar-t18-st-cpp-sec7-tail () -> str
+  (cat
+    "#include <iostream>\n"
+    "int main() {\n"
+    "  auto mf = [](auto fn) -> std::string {\n"
+    "    try { (void)fn(); return \"noerr\"; }\n"
+    "    catch (const std::exception& e) { return std::string(e.what()).find(\"Match failure\") != std::string::npos ? \"mf\" : e.what(); }\n"
+    "  };\n"
+    "  auto r1 = route(AlMap{{al_sym(\":method\"), \"GET\"}, {al_sym(\":path\"), \"/ab\"}});\n"
+    "  auto r2 = route(AlMap{{al_sym(\":method\"), \"GET\"}, {al_sym(\":path\"), \"/ab\"}, {al_sym(\":timeout\"), int64_t{7}}});\n"
+    "  auto r3 = route(AlMap{{al_sym(\":method\"), \"POST\"}, {al_sym(\":path\"), \"/\"}});\n"
+    "  auto d1 = static_cast<int64_t>(describe(AlVal(nullptr)));\n"
+    "  auto d2 = static_cast<int64_t>(describe(AlVal(int64_t{7})));\n"
+    "  auto d3 = static_cast<int64_t>(describe(AlVal(std::string(\"abc\"))));\n"
+    "  auto d4 = static_cast<int64_t>(describe(AlVal(AlMap{{al_sym(\":path\"), \"xy\"}, {al_sym(\":z\"), int64_t{1}}})));\n"
+    "  auto d5 = mf([&]() { return describe(AlVal(al_sym(\"q\"))); });\n"
+    "  auto d6 = mf([&]() { return describe(AlVal(int64_t{1152921504606846976LL} * 4)); });\n"
+    "  auto f1 = static_cast<int64_t>(f(AlVal(AlMap{{al_sym(\":a\"), int64_t{1}}})));\n"
+    "  auto f2 = (f(AlVal(AlMap{{al_sym(\":a\"), int64_t{1}}, {al_sym(\":b\"), int64_t{2}}})) == AlVal(al_sym(\"no\"))) ? 1 : 0;\n"
+    "  auto f3 = f(AlVal(AlMap{{al_sym(\":a\"), nullptr}})).is_null() ? 1 : 0;\n"
+    "  auto f4 = (f(AlVal(AlMap{})) == AlVal(al_sym(\"no\"))) ? 1 : 0;\n"
+    "  auto g1 = static_cast<int64_t>(g(AlVal(AlMap{{al_sym(\":a\"), int64_t{4}}, {al_sym(\":q\"), int64_t{0}}})));\n"
+    "  auto g2 = static_cast<int64_t>(g(AlVal(AlMap{{al_sym(\":a\"), \"s\"}})));\n"
+    "  auto hv = static_cast<std::vector<AlVal>>(h(AlVal(int64_t{1}), AlVal(int64_t{2})));\n"
+    "  auto h1 = (hv.size() == 2 && static_cast<int64_t>(hv[0]) == 1 && static_cast<int64_t>(hv[1]) == 3) ? 1 : 0;\n"
+    "  auto h2 = (h(AlVal(nullptr), AlVal(int64_t{2})) == AlVal(al_sym(\"none\"))) ? 1 : 0;\n"
+    "  std::cout << r1 << \"|\" << r2 << \"|\" << r3 << \"|\" << d1 << \"|\" << d2 << \"|\" << d3 << \"|\" << d4 << \"|\"\n"
+    "            << d5 << \"|\" << d6 << \"|\" << f1 << \"|\" << f2 << \"|\" << f3 << \"|\" << f4 << \"|\"\n"
+    "            << g1 << \"|\" << g2 << \"|\" << h1 << \"|\" << h2 << \"\\n\";\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; C++20 semantics fixture exercising phases, absent/present nil, strict bool, fix61, puns, and when-*/if-*.
+(def- xar-t18-st-cpp-sem-src () -> str
+  (cat
+    "(def phase-order (v) (match v ((record (:a :opt x (error \"d1\")) (:b 1)) x) (_ 42)))\n"
+    "(def nested-phase (v)\n"
+    "  (match v ((record (:left (record (:x :opt xv (error \"ld\")))) (:right (record (:ok 1)))) xv) (_ 99)))\n"
+    "(def dflt-scope (v)\n"
+    "  (let ((x 100)) (match v ((record (:x x) (:y :opt y (+ x 1))) (+ (* x 1000) y)) (_ -1))))\n"
+    "(def dflt-nil (v) (match v ((record (:a :opt x 99)) (if (null x) -1 x)) (_ -2)))\n"
+    "(def strict-bool (v) (match v ((: b bool) (if b 1 2)) ((: n i64) 3) (_ 4)))\n"
+    "(def strict-bool-rec (v) (match v ((: r (record (:b bool))) 1) (_ 0)))\n"
+    "(def fix61-kind (v) (match v ((: n i64) 1) ((: b int) 2) ((: f f64) 3) (_ 4)))\n"
+    "(def when-some-demo (a b) (when-some ((x a) ((y i64) (+ x b))) (+ x y)))\n"
+    "(def if-some-short (a) (if-some ((x a) (y (error \"second-ran\"))) (+ x y) 77))\n"))
+
+;; C++20 `main` driver for the semantics edge fixture.
+(def- xar-t18-st-cpp-sem-tail () -> str
+  (cat
+    "#include <iostream>\n"
+    "int main() {\n"
+    "  auto em = [](auto fn) -> std::string {\n"
+    "    try { (void)fn(); return \"noerr\"; }\n"
+    "    catch (const std::exception& e) { return e.what(); }\n"
+    "  };\n"
+    "  const int64_t mn = -1152921504606846976LL, mx = 1152921504606846975LL;\n"
+    "  std::cout << static_cast<int64_t>(phase_order(AlVal(AlMap{{al_sym(\":b\"), int64_t{2}}}))) << \"|\"\n"
+    "            << em([&]() { return phase_order(AlVal(AlMap{{al_sym(\":b\"), int64_t{1}}})); }) << \"|\"\n"
+    "            << static_cast<int64_t>(nested_phase(AlVal(AlMap{{al_sym(\":left\"), AlMap{}}, {al_sym(\":right\"), AlMap{{al_sym(\":ok\"), int64_t{2}}}}}))) << \"|\"\n"
+    "            << static_cast<int64_t>(dflt_scope(AlVal(AlMap{{al_sym(\":x\"), int64_t{7}}}))) << \"|\"\n"
+    "            << static_cast<int64_t>(dflt_nil(AlVal(AlMap{}))) << \",\"\n"
+    "            << static_cast<int64_t>(dflt_nil(AlVal(AlMap{{al_sym(\":a\"), nullptr}}))) << \",\"\n"
+    "            << static_cast<int64_t>(dflt_nil(AlVal(AlMap{{al_sym(\":a\"), int64_t{5}}}))) << \"|\"\n"
+    "            << static_cast<int64_t>(strict_bool(AlVal(true))) << \",\"\n"
+    "            << static_cast<int64_t>(strict_bool(AlVal(nullptr))) << \",\"\n"
+    "            << static_cast<int64_t>(strict_bool(AlVal(int64_t{0}))) << \",\"\n"
+    "            << static_cast<int64_t>(strict_bool(AlVal(int64_t{1}))) << \",\"\n"
+    "            << static_cast<int64_t>(strict_bool(AlVal(al_sym(\"yes\")))) << \"|\"\n"
+    "            << static_cast<int64_t>(strict_bool_rec(AlVal(AlMap{{al_sym(\":b\"), true}}))) << \",\"\n"
+    "            << static_cast<int64_t>(strict_bool_rec(AlVal(AlMap{{al_sym(\":b\"), nullptr}}))) << \",\"\n"
+    "            << static_cast<int64_t>(strict_bool_rec(AlVal(AlMap{{al_sym(\":b\"), int64_t{1}}}))) << \",\"\n"
+    "            << static_cast<int64_t>(strict_bool_rec(AlVal(AlMap{}))) << \"|\"\n"
+    "            << static_cast<int64_t>(fix61_kind(AlVal(mn))) << \",\"\n"
+    "            << static_cast<int64_t>(fix61_kind(AlVal(mx))) << \",\"\n"
+    "            << static_cast<int64_t>(fix61_kind(AlVal(mn - 1))) << \",\"\n"
+    "            << static_cast<int64_t>(fix61_kind(AlVal(mx + 1))) << \",\"\n"
+    "            << static_cast<int64_t>(fix61_kind(AlVal(1.5))) << \",\"\n"
+    "            << static_cast<int64_t>(fix61_kind(AlVal(true))) << \",\"\n"
+    "            << static_cast<int64_t>(fix61_kind(AlVal(nullptr))) << \"|\"\n"
+    "            << static_cast<int64_t>(when_some_demo(AlVal(int64_t{3}), AlVal(int64_t{4}))) << \",\"\n"
+    "            << (when_some_demo(AlVal(nullptr), AlVal(int64_t{4})).is_null() ? 1 : 0) << \"|\"\n"
+    "            << static_cast<int64_t>(if_some_short(AlVal(nullptr))) << \"\\n\";\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Self-test 4: C++20 renderer compiles and executes verbatim Section 7 and semantics edge battery under g++ -std=c++20 -Werror.
+(def- xar-t18-st-static-cpp (td) -> bool (!io !fs !exec !try)
+  (let ((s7 (xar-t18-st-sec7-src))
+        (ss (xar-t18-st-cpp-sem-src))
+        (w7 "5003|10|4|0|7|3|2|mf|mf|1|1|1|1|8|-1|1|1")
+        (ws "42|d1|99|7101|99,-1,5|1,2,3,3,4|1,1,0,0|1,1,2,2,3,4,4|10,1|77"))
+    (bind (ok7 c7) (xar-t18-st-try-render s7 "cpp")
+      (bind (oks cs) (xar-t18-st-try-render ss "cpp")
+        (if (or (not ok7) (not oks))
+          (xar-st-report "t18-static-cpp" nil (cat "render err: s7=" (if ok7 "ok" c7) " sem=" (if oks "ok" cs)))
+          (let* ((nom (and (xar-t18-st-no-markers-p c7) (xar-t18-st-no-markers-p cs)))
+                 (r7 (xar-st-run-cpp-one td "t18_sec7_cpp" c7 (xar-t18-st-cpp-sec7-tail) w7))
+                 (rs (xar-st-run-cpp-one td "t18_sem_cpp" cs (xar-t18-st-cpp-sem-tail) ws))
+                 (ok (and nom r7 rs)))
+            (xar-st-report "t18-static-cpp" ok
+              (if ok
+                "C++20 compiles (-std=c++20 -Werror) and executes verbatim sec 7 (17 checks) + phases/nil/strict-bool/fix61 ok"
+                (xar-st-m-flags ("nom" nom) ("sec7-run" r7) ("sem-run" rs))))))))))
+
+;; Self-contained Rust fixture exercising typed `if-match` / `when-match` over ADTs (always natively compilable in Rust).
+(def- xar-t18-st-rust-typed-src () -> str
+  (cat
+    "(data OptI64 (OptNone) (OptSome (v i64)))\n"
+    "(def opt-double ((o OptI64)) -> i64 (if-match (OptSome x) o (* x 2) -1))\n"
+    "(def opt-or-zero ((o OptI64)) -> i64 (if-match (OptSome x) o x 0))\n"))
+
+;; Check Swift or Kotlin target on `src`: deterministic, balanced delimiters, zero markers, plus optional compiler.
+(def- xar-t18-st-check-sk-lang (td (stem str) (src str) (lang str)) (!io !fs !exec !try)
+  (bind (ok1 o1) (xar-t18-st-try-render src lang)
+    (bind (ok2 o2) (xar-t18-st-try-render src lang)
+      (if (and ok1 ok2)
+        (let* ((det (equal o1 o2))
+               (bal (xar-st-sk-balanced-p o1))
+               (nom (xar-t18-st-no-markers-p o1))
+               (tool (if (equal lang "swift")
+                       (xar-t18-st-check-swift td stem o1)
+                       (xar-t18-st-check-kotlin td stem o1)))
+               (ok (and det bal nom tool)))
+          (vec ok (cat lang ":" (xar-st-m-flags ("det" det) ("bal" bal) ("nom" nom) ("tool" tool)))))
+        (let ((fc (and (not ok1) (xar-t18-st-unsupported-p o1 lang))))
+          (vec fc (cat lang ":" (if fc "unsupported-ok" (cat "err=" o1)))))))))
+
+;; A reduced Swift/Kotlin fixture keeps native arithmetic typed where the verbatim union fixture cannot.
+(def- xar-t18-st-sk-typed-src () -> str
+  (cat "(def classify ((x i64)) -> i64 (match x (1 7) ((: _ i64) 8) (_ 9)))\n"
+       "(def opt ((x (? i64))) -> i64 (if-some (y x) y 0))\n"
+       "(def closed ((x (record (:a i64) (:b :opt i64)))) -> i64\n"
+       "  (if-match (record (:a _) (:b :opt _)) x 1 0))\n"))
+
+;; Run the native-review reproducers for homogeneous maps, optionals, and literal precedence.
+(def- xar-t18-st-native-review-src () -> str
+  (cat "(def test-map ((x (map sym i64))) -> i64 (if-match (record (:a :opt a 4)) x a 0))\n"
+       "(def test-opt-map ((x (map sym (? i64)))) -> i64 (if-match (record (:a (: a i64)) &open) x a 0))\n"
+       "(def test-multi ((a (? i64)) (b i64)) -> i64 (if-some ((x a) (y (+ x b))) y 0))\n"
+       "(def test-literal ((x (? i64))) -> i64 (match x (1 7) ((: _ i64) 8) (nil 9)))\n"))
+
+;; Run the same typed cases through native Go and Rust compilers and compare their outputs.
+(def- xar-t18-st-native-review (td) -> bool (!io !fs !exec)
+  (let* ((src (xar-t18-st-native-review-src))
+         (go-out (xar-t18-st-render src "go"))
+         (rs-out (xar-t18-st-render src "rust"))
+         (header "use std::collections::HashMap;\npub type Symbol = &'static str;\nfn sym(s: &'static str) -> Symbol { s }\n")
+         (tail (cat "fn main() { println!(\"{}|{}|{}|{}|{}|{}|{}|{}\", "
+                   "test_map(HashMap::new()), test_map(HashMap::from([(\":a\", 7)])), "
+                   "test_opt_map(HashMap::from([(\":a\", None)])), test_opt_map(HashMap::from([(\":a\", Some(7))])), "
+                   "test_multi(Some(1), 2), test_multi(None, 2), test_literal(Some(1)), test_literal(None)); }"))
+         (driver (cat "one, seven := int64(1), int64(7)\n"
+                     "fmt.Printf(\"%d|%d|%d|%d|%d|%d|%d|%d\\n\", "
+                     "testMap(map[AlSym]int64{}), testMap(map[AlSym]int64{alSym(\":a\"): 7}), "
+                     "testOptMap(map[AlSym]*int64{alSym(\":a\"): nil}), testOptMap(map[AlSym]*int64{alSym(\":a\"): &seven}), "
+                     "testMulti(&one, 2), testMulti(nil, 2), testLiteral(&one), testLiteral(nil))"))
+         (want "4|7|0|7|3|0|7|9")
+         (go-ok (xar-t18-st-run-go td "t18gonative" go-out driver want))
+         (rs-ok (xar-t18-st-run-rust td "t18_rust_native" header rs-out tail want)))
+    (xar-st-report "t18-native-review-regressions" (and go-ok rs-ok)
+      (xar-st-m-flags ("go" go-ok) ("rust" rs-ok)))))
+
+;; Self-test 5: Rust live execution + fail-closed mixed nominal check, plus Swift and Kotlin views (with explicit [SKIP]).
+(def- xar-t18-st-static-rust-sk (td) -> bool (!io !fs !exec !try)
+  (let* ((s7 (xar-t18-st-sec7-src))
+         (rsrc (xar-t18-st-rust-typed-src))
+         (mix-src "(data A (Aa (v i64)))\n(def m (x) (match x (nil 0) ((Aa n) n)))\n")
+         (rs-tail "fn main() { println!(\"{}|{}|{}\", opt_double(OptI64::OptSome(4)), opt_double(OptI64::OptNone), opt_or_zero(OptI64::OptSome(9))); }\n"))
+    (bind (ok-r rs-out) (xar-t18-st-try-render rsrc "rust")
+      (bind (ok-r7 rs7) (xar-t18-st-try-render s7 "rust")
+        (bind (ok-rm rsm) (xar-t18-st-try-render mix-src "rust")
+          (let* ((r-run (and ok-r (xar-t18-st-no-markers-p rs-out)
+                             (xar-t18-st-run-rust td "t18_rust_typed" "" rs-out rs-tail "8|-1|9")))
+                 (r7-ok (if ok-r7
+                          (and (xar-t18-st-no-markers-p rs7) (xar-st-sk-balanced-p rs7))
+                          (xar-t18-st-unsupported-p rs7 "rust")))
+                 (rm-fc (and (not ok-rm) (xar-str-contains-p rsm "render: mixed nominal match is not supported in rust")))
+                 (sw (xar-t18-st-check-sk-lang td "t18_swift_typed" (xar-t18-st-sk-typed-src) "swift"))
+                 (kt (xar-t18-st-check-sk-lang td "t18_kotlin_typed" (xar-t18-st-sk-typed-src) "kotlin"))
+                 (sw-fc (xar-t18-st-diag-all s7 (list "swift") "render: optional binding with erased numeric operands is not supported in swift"))
+                 (kt-fc (xar-t18-st-diag-all s7 (list "kotlin") "render: optional binding with erased numeric operands is not supported in kotlin"))
+                 (ok (and r-run r7-ok rm-fc (at sw 0) (at kt 0) sw-fc kt-fc)))
+            (xar-st-report "t18-static-rust-swift-kotlin" ok
+              (if ok
+                "Rust live ADT if-match + sec 7 render/fail-closed + mixed-nominal fail-closed + Swift/Kotlin balanced/deterministic (optional swiftc/kotlinc [SKIP]) ok"
+                (cat (xar-st-m-flags ("rs-run" r-run) ("rs7" r7-ok) ("rs-mix-fc" rm-fc))
+                     " " (at sw 1) " " (at kt 1))))))))))
+
+;;; ============================================================================
+;;; Section 5: Compact Round-Trip and Fail-Closed Diagnostics
+;;; ============================================================================
+
+;; Assert that rendering `src` fails closed with `needle` for every language in `langs`.
+(def- xar-t18-st-diag-all ((src str) langs (needle str)) -> bool !try
+  (if (null langs)
+    t
+    (bind (ok msg) (xar-t18-st-try-render src (car langs))
+      (if (and (not ok) (xar-str-contains-p msg needle))
+        (xar-t18-st-diag-all src (cdr langs) needle)
+        nil))))
+
+;; Verify source-preserving and AST compact views preserve all Wave-T18 forms, re-parse, and are idempotent.
+(def- xar-t18-st-check-compact () -> bool
+  (let* ((s7 (xar-t18-st-sec7-src))
+         (ss (xar-t18-st-sem-src))
+         (c7s (xar-t18-st-render s7 "compact-src"))
+         (c7a (xar-t18-st-render s7 "compact-ast"))
+         (c7s2 (xar-t18-st-render c7s "compact-src"))
+         (css (xar-t18-st-render ss "compact-src"))
+         (csa (xar-t18-st-render ss "compact-ast"))
+         (p7s (xar-parse-lisp c7s))
+         (p7a (xar-parse-lisp c7a))
+         (p7std (xa-std-parse-lisp c7s))
+         (pss (xar-parse-lisp css))
+         (psa (xar-parse-lisp csa)))
+    (and (xar-t18-st-no-markers-p c7s) (xar-t18-st-no-markers-p c7a)
+         (xar-t18-st-no-markers-p css) (xar-t18-st-no-markers-p csa)
+         (equal c7s c7s2)
+         (not (null (car p7s))) (not (null (car p7a)))
+         (fx= (xar-proper-list-len p7std) 6)
+         (fx= (xar-proper-list-len (cdr p7s)) 6)
+         (not (null (car pss))) (not (null (car psa)))
+         (xar-t18-st-has-list c7s
+           (list "(record (:method \"GET\") (:path p) (:timeout :opt tmo 5000))"
+                 "(: n i64)" "(: s str)" "(record (:path p) &open)"
+                 "(if-match (record (:a (: x i64)) &open) v (* x 2) -1)"
+                 "(if-some ((x a) (y (+ x b))) (list x y) 'none)"))
+         (xar-t18-st-has-list css
+           (list "(record (:host) (:port p) &open)"
+                 "(when-some ((x a) ((y i64) (+ x b))) (+ x y))"
+                 "(when-match (record (:k (: n i64)) &open) v (+ n 1))"))
+         (xar-t18-st-has-list c7a
+           (list "(record" "(: n i64)" "(: s str)" "(if-match" "(if-some"))
+         (xar-t18-st-has-list csa
+           (list "(when-some" "(when-match")))))
+
+;; Verify Contract Section 6 pattern/binding diagnostics and Section 10.2 unsupported-construct diagnostics.
+(def- xar-t18-st-check-diags () !try
+  (let* ((dyn4 (list "py" "js" "ts" "erl"))
+         (d1 (xar-t18-st-diag-all "(def b (v) (match v ((record (a 1)) 1)))" dyn4
+               "Match error: record pattern key must be a keyword symbol, got a"))
+         (d2 (xar-t18-st-diag-all "(def b (v) (match v ((record (:a x) (:a y)) x)))" dyn4
+               "Match error: duplicate record pattern key :a"))
+         (d3 (xar-t18-st-diag-all "(def b (v) (match v ((record (:a 1 2)) 1)))" dyn4
+               "Match error: malformed record field pattern (:a 1 2), expected (:k), (:k p), (:k :opt p) or (:k :opt binder default)"))
+         (d4 (xar-t18-st-diag-all "(def b (v) (match v ((record (:a :opt (cons x y) 1)) x)))" dyn4
+               "Match error: record pattern default for :a needs a binder or _ (a refutable pattern cannot follow a default)"))
+         (d5 (xar-t18-st-diag-all "(def b (v) (match v ((record (:t)) 1)))" dyn4
+               "Match error: record pattern pun (:t) cannot bind t; write (:t name)"))
+         (d6 (xar-t18-st-diag-all "(def b (v) (match v ((record (:nil)) 1)))" dyn4
+               "Match error: record pattern pun (:nil) cannot bind nil; write (:nil name)"))
+         (d7 (xar-t18-st-diag-all "(def b (v) (match v ((record (:a :opt t 1)) 1)))" dyn4
+               "Match error: record pattern pun (:a :opt t 1) cannot bind t; write (:a name)"))
+         (d8 (xar-t18-st-diag-all "(def b (v) (match v ((record &open (:a x)) x)))" dyn4
+               "Match error: &open must end a record pattern"))
+         (d9 (xar-t18-st-diag-all "(def b (v) (match v ((: x) 1)))" dyn4
+               "Match error: type pattern expects (: pattern type), got (: x)"))
+         (d10 (xar-t18-st-diag-all "(def b (v) (if-some (1 v) 1 2))" dyn4
+                "if-some: expected (var expr) or ((var expr) ...) with valid variable symbols"))
+         (d11 (xar-t18-st-diag-all "(def b (v) (if-some (x v) 1 2 3))" dyn4
+                "if-some: expected at most 1 else expression"))
+         (d12 (xar-t18-st-diag-all "(def b (v) (when-some (t v) 1))" dyn4
+                "when-some: expected (var expr) or ((var expr) ...) with valid variable symbols"))
+         (d13 (xar-t18-st-diag-all "(def b (v) (if-match x v))" dyn4
+                "if-match: expected (if-match pattern expr then [else])"))
+         (d14 (xar-t18-st-diag-all "(def b (v) (when-match x v))" dyn4
+                "when-match: expected (when-match pattern expr body ...)"))
+         (d15 (xar-t18-st-diag-all "(def b (v) (->> v (if-some (x 1) x)))" (list "py" "js" "ts")
+                "Invalid ->> step"))
+         (d16 (xar-t18-st-diag-all "(def b () (recv-match ((record (:a x)) x)))" (list "py" "js" "erl")
+                "render: Wave-T18 recv-match pattern is not supported in "))
+         (ok (and d1 d2 d3 d4 d5 d6 d7 d8 d9 d10 d11 d12 d13 d14 d15 d16)))
+    (values ok
+      (if ok ""
+        (cat (xar-st-m-flags ("d1" d1) ("d2" d2) ("d3" d3) ("d4" d4) ("d5" d5) ("d6" d6) ("d7" d7) ("d8" d8))
+             (xar-st-m-flags ("d9" d9) ("d10" d10) ("d11" d11) ("d12" d12) ("d13" d13) ("d14" d14) ("d15" d15) ("d16" d16)))))))
+
+;; Self-test 6: compact round-trip (src + ast, re-parse, idempotent) and all Contract Section 6/10.2 diagnostics.
+(def- xar-t18-st-compact-diags () -> bool (!io !try)
+  (let ((cmp-ok (xar-t18-st-check-compact)))
+    (bind (diag-ok diag-detail) (xar-t18-st-check-diags)
+      (let ((ok (and cmp-ok diag-ok)))
+        (xar-st-report "t18-compact-and-diagnostics" ok
+          (if ok
+            "compact src/ast round-trip + idempotence + all Contract sec 6 and sec 10.2 fail-closed diagnostics ok"
+            (cat (xar-st-m-flags ("compact" cmp-ok) ("diagnostics" diag-ok)) diag-detail)))))))
+
+;; Exercise review regressions: lexical alias scopes, nested ADT projections, and escaped BEAM symbols.
+(def- xar-t18-st-review-src () -> str
+  (cat
+    "(def __xar_t18_kind (a b) 9)\n"
+    "(def marker () (__xar_t18_kind 'i64 1))\n"
+    "(def identity (if-some) if-some)\n"
+    "(module One (export test) (type R (record (:a i64)))\n"
+    "  (def test (v) (if-match (: _ R) v 11 12)))\n"
+    "(module Two (export test) (type R (record (:b i64)))\n"
+    "  (def test (v) (if-match (: _ R) v 21 22)))\n"
+    "(data Box (Wrap (x any)))\n"
+    "(def extract (v) (if-match (Wrap (: n i64)) v n 0))\n"
+    "(def nested (v) (if-match (Wrap (record (:x :opt n 42))) v n 0))\n"
+    "(def driver ()\n"
+    "  (list (marker) (identity 7) (one/test (map ':a 4)) (two/test (map ':a 4))\n"
+    "        (extract nil) (extract (Wrap 7)) (nested nil) (nested (Wrap (map)))\n"
+    "        (if-match (: _ bool) 'true 1 0) (if-match (: _ bool) 'false 1 0)\n"
+    "        (if-match (: _ bool) t 1 0)))\n"))
+
+;; Verify scope and nesting regressions against Python, JS, and Erlang, not only emitted text.
+(def- xar-t18-st-review-run (td (is312 bool)) -> bool (!io !fs !exec)
+  (let* ((src (xar-t18-st-review-src))
+         (py (xar-t18-st-render src "py"))
+         (js (xar-t18-st-render src "js"))
+         (erl (xar-t18-st-render src "erl"))
+         (p (xar-t18-st-run-py td "t18-review-py" py "print(driver())" "[9, 7, 11, 22, 0, 7, 0, 42, 0, 0, 1]" is312))
+         (j (xar-st-run-js td "t18-review-js" js "console.log(driver().map(String).join(','));" "9,7,11,22,0,7,0,42,0,0,1"))
+         (e (xar-st-run-erl td "t18-review-erl" erl "alien_mod:driver()" "[9,7,11,22,0,7,0,42,0,0,1]")))
+    (xar-st-report "t18-review-regressions" (and p j e)
+      (xar-st-m-flags ("py" p) ("js" j) ("erl" e)))))
+
+;; Positive fixture exercising str-disjoint `sym` type patterns across unions, i64 newtypes, and non-binder patterns.
+(def- xar-t18-st-sk-sym-src () -> str
+  (cat
+    "(type JobReq (record (:kind str) (:path str) (:timeout :opt i64)))\n"
+    "(type EventPayload (or i64 sym (? JobReq)))\n"
+    "(newtype Score i64)\n"
+    "(type ScoreOrSym (or Score sym))\n"
+    "(def describe-payload ((v EventPayload)) -> i64\n"
+    "  (match v (nil 0) ((: n i64) n) ((: tag sym) (len (str tag))) ((record (:path p) &open) 99)))\n"
+    "(def score-or-sym ((v ScoreOrSym)) -> i64\n"
+    "  (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+    "(def match-sym-t ((v (or i64 sym))) -> i64\n"
+    "  (match v ((: 't sym) 1) (_ 0)))\n"
+    "(def match-sym-or ((v (or i64 sym))) -> i64\n"
+    "  (match v ((: (or t 'hello) sym) 1) (_ 0)))\n"))
+
+;; Compile and execute the str-disjoint `sym` Swift fixture when `swiftc` is present, else emit `[SKIP]`.
+(def- xar-t18-st-run-swift-sym (td (code str)) -> bool (!io !fs !exec)
+  (let ((swb (xar-which-cached "swiftc" td)))
+    (if (equal swb "")
+      (progn (xar-skip "swiftc" "t18_swift_sym swift build+run" (cat td "/x")) t)
+      (let* ((p (xar-path-join td "t18_swift_sym.swift"))
+             (bin (xar-path-join td "t18_swift_sym"))
+             (tail (cat "\nprint([describePayload(nil), describePayload(Int64(17)), describePayload(\"hello\"), "
+                        "describePayload(true), describePayload([\":path\": \"/jobs\"]), scoreOrSym(\"xy\"), "
+                        "scoreOrSym(Score(val: 7)), matchSymT(true), matchSymT(\"hello\"), matchSymT(Int64(5)), "
+                        "matchSymOr(true), matchSymOr(\"hello\"), matchSymOr(\"other\"), matchSymOr(Int64(5))]"
+                        ".map { String($0) }.joined(separator: \"|\"))\n"))
+             (_w (write-file p (cat code tail)))
+             (r (sys-exec (list swb p "-o" bin) ""))
+             (run (if (fx= (car r) 0) (sys-exec (list bin) "") r)))
+        (xar-safe-unlink p)
+        (xar-safe-unlink bin)
+        (and (fx= (car run) 0) (equal (xar-trim (cadr run)) "0|17|5|1|99|2|0|1|0|0|1|1|0|0"))))))
+
+;; Compile and execute the str-disjoint `sym` Kotlin fixture when `kotlinc` and `java` are present, else `[SKIP]`.
+(def- xar-t18-st-run-kotlin-sym (td (code str)) -> bool (!io !fs !exec)
+  (let* ((ktb (xar-which-cached "kotlinc" td))
+         (java (xar-which-cached "java" td)))
+    (cond
+      ((equal ktb "") (progn (xar-skip "kotlinc" "t18_kotlin_sym kotlin build+run" (cat td "/x")) t))
+      ((equal java "") (progn (xar-skip "java" "t18_kotlin_sym kotlin build+run" (cat td "/x")) t))
+      (t
+       (let* ((p (xar-path-join td "t18_kotlin_sym.kt"))
+              (jar (xar-path-join td "t18_kotlin_sym.jar"))
+              (tail (cat "\nfun main() { println(listOf(describePayload(null), describePayload(17L), "
+                         "describePayload(\"hello\"), describePayload(true), describePayload(mapOf(\":path\" to \"/jobs\")), "
+                         "scoreOrSym(\"xy\"), scoreOrSym(Score(7L)), matchSymT(true), matchSymT(\"hello\"), matchSymT(5L), "
+                         "matchSymOr(true), matchSymOr(\"hello\"), matchSymOr(\"other\"), matchSymOr(5L))"
+                         ".joinToString(\"|\")) }\n"))
+              (_w (write-file p (cat code tail)))
+              (r (sys-exec (list ktb p "-include-runtime" "-d" jar) ""))
+              (run (if (fx= (car r) 0) (sys-exec (list java "-jar" jar) "") r)))
+         (xar-safe-unlink p)
+         (xar-safe-unlink jar)
+         (and (fx= (car run) 0) (equal (xar-trim (cadr run)) "0|17|5|1|99|2|0|1|0|0|1|1|0|0")))))))
+
+;; Verify non-binder `(: 't sym)` and `(: (or t 'hello) sym)` compare `v` directly without `__xar_t18_sym_as` narrowing.
+(def- xar-t18-st-sk-sym-lit-no-narrow () -> bool !try
+  (let ((src (cat "(def match-sym-t ((v (or i64 sym))) -> i64 (match v ((: 't sym) 1) (_ 0)))\n"
+                  "(def match-sym-or ((v (or i64 sym))) -> i64 (match v ((: (or t 'hello) sym) 1) (_ 0)))\n")))
+    (bind (sw-ok sw-out) (xar-t18-st-try-render src "swift")
+      (bind (kt-ok kt-out) (xar-t18-st-try-render src "kotlin")
+        (and sw-ok kt-ok (xar-t18-st-no-markers-p sw-out) (xar-t18-st-no-markers-p kt-out)
+             (xar-st-sk-balanced-p sw-out) (xar-st-sk-balanced-p kt-out)
+             (not (xar-str-contains-p sw-out "if let b = x as? Bool, b { return \"t\" }"))
+             (not (xar-str-contains-p kt-out "is String -> _x; true -> \"t\""))
+             (xar-str-contains-p sw-out ", true)") (xar-str-contains-p sw-out ", \"hello\")")
+             (xar-str-contains-p kt-out "== (true as Any?)")
+             (xar-str-contains-p kt-out "== (\"hello\" as Any?)"))))))
+
+;; Assert that every fixture in `srcs` fails closed on `sym` in both Swift and Kotlin.
+(def- xar-t18-st-sk-sym-fail-all (srcs) -> bool !try
+  (if (null srcs) t
+    (and (xar-t18-st-diag-all (car srcs) (list "swift") "render: type pattern sym is not supported in swift")
+         (xar-t18-st-diag-all (car srcs) (list "kotlin") "render: type pattern sym is not supported in kotlin")
+         (xar-t18-st-sk-sym-fail-all (cdr srcs)))))
+
+;; Verify fail-closed rejection of `sym` patterns whenever `str`, `bool`, shadowing binders, or type params are possible.
+(def- xar-t18-st-sk-sym-fail-closed () -> bool !try
+  (xar-t18-st-sk-sym-fail-all
+    (list
+      "(def f ((v (or str sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(def f ((v (or bool sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(def f (v) (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(newtype S str)\n(def f ((v (or S sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(def f ((v any)) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(struct T (x i64))\n(def (f T) ((v (or T sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(struct S (x i64))\n(module M (newtype S str) (def f ((v (or S sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n"
+      "(def f ((v (or i64 sym)) (s any)) -> i64 (match s (v (match v ((: tag sym) (len (str tag))) (_ 0)))))\n"
+      "(data Box (Box (x any)))\n(def f ((v (or i64 sym)) (b any)) -> i64 (match b ((Box v) (match v ((: tag sym) (len (str tag))) (_ 0))) (_ 0)))\n"
+      "(def f ((v (or i64 sym)) (s any)) -> i64 (if-match v s (match v ((: tag sym) (len (str tag))) (_ 0)) 0))\n"
+      "(def f ((v (or i64 sym)) (s any)) (when-match v s (match v ((: tag sym) (len (str tag))) (_ 0))))\n"
+      "(data Box (Box (x any)))\n(def f ((v (or i64 sym)) (b (or Box sym))) -> i64 (match b ((Box v) (match v ((: tag sym) (len (str tag))) (_ 0))) ((: tag sym) (len (str tag))) (_ 0)))\n"
+      "(struct A (x i64))\n(struct (Wrap t) (val t))\n(trait (Show x) (show ((self x) (v (or x sym))) -> i64))\n(impl ((A Show)) (Show (Wrap A)) (def show ((self (Wrap A)) (v (or A sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n"
+      "(struct A (x i64))\n(impl (Show A) (Wrap A) (def show ((self (Wrap A)) (v (or A sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n"
+      "(struct a (x i64))\n(newtype (Wrap a) a)\n(def f ((v (or (Wrap str) sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n")))
+
+;; Self-test 9: Swift/Kotlin str-disjoint `sym` patterns render cleanly and fail closed whenever `str` or `bool` is possible.
+(def- xar-t18-st-sk-sym-disjoint (td) -> bool (!io !fs !exec !try)
+  (let ((src (xar-t18-st-sk-sym-src)))
+    (bind (sw-ok sw-out) (xar-t18-st-try-render src "swift")
+      (bind (kt-ok kt-out) (xar-t18-st-try-render src "kotlin")
+        (let* ((sw-shape (and sw-ok (xar-t18-st-no-markers-p sw-out) (xar-st-sk-balanced-p sw-out)
+                              (xar-str-contains-p sw-out "if v is String { return true }; if let b = v as? Bool { return b }")
+                              (xar-str-contains-p sw-out "if let b = x as? Bool, b { return \"t\" }")))
+               (kt-shape (and kt-ok (xar-t18-st-no-markers-p kt-out) (xar-st-sk-balanced-p kt-out)
+                              (xar-str-contains-p kt-out "_x is String || _x == true")
+                              (xar-str-contains-p kt-out "is String -> _x; true -> \"t\"")))
+               (lit-ok (xar-t18-st-sk-sym-lit-no-narrow))
+               (sw-run (if sw-shape (xar-t18-st-run-swift-sym td sw-out) nil))
+               (kt-run (if kt-shape (xar-t18-st-run-kotlin-sym td kt-out) nil))
+               (fc-ok (xar-t18-st-sk-sym-fail-closed))
+               (ok (and sw-shape kt-shape lit-ok sw-run kt-run fc-ok)))
+          (xar-st-report "t18-sk-sym-disjoint" ok
+            (if ok
+              "Swift/Kotlin str-disjoint sym pattern (EventPayload, i64 newtype, non-binder 't/or) renders cleanly; str/bool/shadowed/tvar/impl fail closed"
+              (xar-st-m-flags ("sw" sw-shape) ("kt" kt-shape) ("lit" lit-ok) ("sw-run" sw-run) ("kt-run" kt-run) ("fc" fc-ok)))))))))
+
+;;; ==========================================================================
+;;; Public Entrypoint for `xar-st-run-one`
+;;; ==========================================================================
+
+;; Run all Wave-T18 Pillar A renderer self-tests across all 10 targets (hook into `xar-st-run-one`).
+(def xar-st-t18 (td) -> bool (!io !fs !exec !try)
+  (let* ((pyb (xar-t18-st-py-bin td))
+         (is312 (xar-t18-st-py312-p pyb))
+         (ok1 (xar-t18-st-sec7-dyn td is312))
+         (ok2 (xar-t18-st-sem-dyn td is312))
+         (ok3 (xar-t18-st-static-go td))
+         (ok4 (xar-t18-st-static-cpp td))
+         (ok5 (xar-t18-st-static-rust-sk td))
+         (ok6 (xar-t18-st-compact-diags))
+         (ok7 (xar-t18-st-review-run td is312))
+         (ok8 (xar-t18-st-native-review td))
+         (ok9 (xar-t18-st-sk-sym-disjoint td)))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9)))

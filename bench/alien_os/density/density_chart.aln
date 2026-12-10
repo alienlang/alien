@@ -1,0 +1,113 @@
+;;; Render the pinned medians and keep sweep topology visible beside latency.
+(module density.density_chart
+  (export svg)
+  (import str :as s)
+
+  ;; The standalone chart follows the active theme and defaults to light colors.
+  (def- style () -> str
+    (cat "<style>"
+         "svg{--bg:#fff;--fg:#172431;--soft:#475569;--line:#cbd5e1;--band:#eef2f6;--brand:#0e6865}"
+         "@media(prefers-color-scheme:dark){svg{--bg:#111820;--fg:#e8eef3;--soft:#b2c2d0;--line:#3b4a59;--band:#1c2935;--brand:#6ee7db}}"
+         "text{font:16px system-ui,sans-serif;fill:var(--fg)}.title{font-weight:750;font-size:23px}"
+         ".soft{fill:var(--soft);font-size:15px}.marker{fill:var(--soft);font-size:14px}"
+         ".heading{fill:var(--brand);font-weight:700;font-size:19px}"
+         ".number{font:15px ui-monospace,monospace;text-anchor:end}.box{fill:var(--bg);stroke:var(--line)}.band{fill:var(--band)}"
+         "</style>\n"))
+
+  ;; Escape dynamic labels, including measurements regenerated on other hosts.
+  (def- xml ((raw str)) -> str
+    (s/replace-all (s/replace-all (s/replace-all raw "&" "&amp;") "<" "&lt;") ">" "&gt;"))
+
+  ;; Share one layout for names, caveats and right-aligned metrics.
+  (def- text ((class str) (x i64) (y i64) (value str)) -> str
+    (cat "<text class=\"" class "\" x=\"" (str x) "\" y=\"" (str y) "\">" (xml value) "</text>\n"))
+
+  ;; Keep alternating row backgrounds inset from the frame.
+  (def- band ((y i64)) -> str
+    (cat "<rect class=\"band\" x=\"9\" y=\"" (str y) "\" width=\"442\" height=\"41\" rx=\"3\"/>\n"))
+
+  ;; Workload columns are keyed directly by the validated JSON metrics.
+  (def- columns ((id str)) -> (list (tuple str str i64))
+    (cond ((s/starts-with id "density_")
+           (list (vec "launch_ms" "Launch ms" 254) (vec "ping_ms" "Sweep ms" 351)
+                 (vec "pss_mib" "PSS MiB" 438)))
+          ((equal id "rpc_pipeline")
+           (list (vec "p50_us" "p50 µs" 221) (vec "p99_us" "p99 µs" 307) (vec "requests_per_s" "Requests/s" 438)))
+          (t (list (vec "recovery_ms" "Recovery ms" 438)))))
+
+  ;; Print headings when no sample is present; otherwise format the numeric medians.
+  (def- cells ((cols (list (tuple str str i64))) (y i64) (row (? map))) -> str
+    (if (null cols) ""
+      (let* ((col (car cols)) (value (if row (s/fmt-f64-2 (get row (at col 0))) (at col 1))))
+        (cat (text "number" (at col 2) y value) (cells (cdr cols) y row)))))
+
+  ;; Include compact boundary names without shrinking type on small screens.
+  (def- label ((arm map)) -> str
+    (let ((name (get arm "arm")))
+      (cond ((equal name "AlienOS L1 / KVM") "KVM Ring 3")
+            ((equal name "AlienOS L2 / ACR") "ACR actors")
+            ((equal name "Linux") "Linux processes")
+            ((equal name "Go") "Go goroutines")
+            (t name))))
+
+  ;; Label the isolation boundary and the maximum offered concurrency next to the result.
+  (def- marker ((arm map)) -> str
+    (let* ((raw (get arm "isolation_tier")) (mode (get-or arm "sweep_mode" nil))
+           (tier (if (s/starts-with raw "ACR capability scope") "ACR capability scope" raw)))
+      (if mode (cat tier " | " mode " / " (str (get arm "sweep_max_in_flight"))) tier)))
+
+  ;; Keep skipped arms visible instead of reporting an empty or zero result.
+  (def- rows ((arms (vec map)) (i i64) (y i64) (cols (list (tuple str str i64)))) -> str
+    (if (fx= i (len arms)) ""
+      (let* ((arm (at arms i)) (med (get-or arm "median" nil)))
+        (cat (if (fx= (fxand i 1) 0) (band (fx- y 20)) "")
+             (text "name" 18 y (label arm))
+             (if med (cells cols y med) (text "number" 438 y "Skipped"))
+             (text "marker" 18 (fx+ y 18) (marker arm))
+             (rows arms (fx+ i 1) (fx+ y 44) cols)))))
+
+  ;; Match the schema's five workloads before rendering any metric against a title.
+  (def- specs () -> (list (pair str str))
+    (list (cons "density_1000" "1,000 endpoints: density controls")
+          (cons "rpc_pipeline" "50,000 four-stage RPCs")
+          (cons "fault_storm_100" "100 faults with 900 healthy peers")
+          (cons "density_matched_1" "1,000 handoffs: 1 worker, 1 CPU")
+          (cons "density_matched_4" "1,000 handoffs: 4 workers, 4 CPUs")))
+
+  ;; Size each section by its actual arm count, including skipped arms. Return the next free baseline.
+  (def- sections ((work (vec map)) (spec (list (pair str str))) (i i64) (y i64) (out str)) -> (pair i64 str)
+    (if (null spec) (cons y out)
+      (let* ((w (at work i)) (id (caar spec)))
+        (if (not (and (mapp w) (equal (get-or w "id" nil) id))) (error (cat "density chart: expected workload " id)))
+        (let ((arms (get-or w "arms" nil)) (cs (columns id)))
+          (if (not (and (vecp arms) (fx> (len arms) 0))) (error (cat "density chart: no arms for " id)))
+          (sections work (cdr spec) (fx+ i 1) (fx+ y (fx+ 59 (fx* 44 (len arms))))
+            (cat out (text "heading" 18 y (cdar spec)) (cells cs (fx+ y 24) nil)
+                 (rows arms 0 (fx+ y 52) cs)))))))
+
+  ;; Share the measurement caveats between visible text and the screen-reader description.
+  (def- notes () -> (list str)
+    '("Sweep labels show mode / max requests in flight."
+      "Linux PSS/RSS omit VmPTE and host kernel stacks."
+      "KVM PSS includes guest page tables."
+      "ACR verifies only the pure RPC payload MIR,"
+      "not an end-to-end Verified-MIR SIP."))
+
+  ;; Place the footer after the last complete row, including its isolation marker.
+  (def- footer ((lines (list str)) (y i64)) -> str
+    (if (null lines) "" (cat (text "soft" 18 y (car lines)) (footer (cdr lines) (fx+ y 21)))))
+
+  ;; Stack the panels so mobile readers can keep the values at legible sizes.
+  (def svg ((data map)) -> str
+    (let* ((work (get-or data "workloads" nil)) (spec (specs)))
+      (if (not (and (vecp work) (fx= (len work) (length spec)))) (error "density chart: wrong workload count"))
+      (let* ((body (sections work spec 0 95 "")) (y (car body)) (lines (notes))
+             (h (fx+ y (fx* (length lines) 21))))
+        (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"460\" height=\"" (str h)
+             "\" viewBox=\"0 0 460 " (str h) "\" role=\"img\" aria-labelledby=\"title desc\">\n"
+             "<title id=\"title\">AlienOS density, RPC and recovery</title>\n"
+             "<desc id=\"desc\">Pinned medians across distinct isolation tiers. " (xml (string-join lines " ")) "</desc>\n"
+             (style) "<rect class=\"box\" x=\"1\" y=\"1\" width=\"458\" height=\"" (str (fx- h 2)) "\" rx=\"12\"/>\n"
+             (text "title" 18 35 "AlienOS benchmark results")
+             (text "soft" 18 59 (cat "Linux x86-64 | CPUs " (get data "cpu_list") " | " (str (get data "rounds")) " round medians"))
+             (cdr body) (footer lines y) "</svg>\n")))))

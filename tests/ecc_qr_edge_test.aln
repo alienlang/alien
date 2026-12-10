@@ -1,0 +1,184 @@
+;;; Fail-closed structural cases and 50,000 deterministic malformed RS/QR inputs.
+(import result :as r)
+(import gf256 :as g)
+(import reed_solomon :as rs)
+(import qr :as qr)
+(import qr_layout :as q)
+(import qr_decode :as d)
+(import qr_segments :as seg)
+
+;; Produces repeated bytes without constructing a list of intermediate strings.
+(def- repeat-byte ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+;; Exercises the documented ambiguity of a word outside the guaranteed radius.
+(def- rs-ambiguity? () -> bool
+  (match (rs/rs-encode "B" 2)
+    ((r/Ok valid-b)
+     (match (rs/rs-decode (cat "A" (sub valid-b 1 3)) 2 (i64-vec-make 0 0))
+       ((r/Ok p) (equal p "B")) (_ nil)))
+    (_ nil)))
+
+;; Checks endpoint parity counts and catches invalid lengths, parameters and erasure indices.
+(def- rs-edges? ((empty i64-vec)) -> bool
+  (and (r/err-p (rs/rs-encode "" 1)) (r/err-p (rs/rs-encode "a" 0)) (r/err-p (rs/rs-encode "a" 255))
+       (r/err-p (rs/rs-encode "a" 9223372036854775807)) (r/err-p (rs/rs-encode (repeat-byte 255 42) 1))
+       (r/err-p (rs/rs-decode "x" -1 empty)) (r/err-p (rs/rs-decode "x" 1 empty))
+       (r/err-p (rs/rs-decode "abcdef" 4 (i64-vec-make 1 -1)))
+       (r/err-p (rs/rs-decode "abcdef" 4 (i64-vec-make 1 6)))
+       (r/err-p (rs/rs-decode "abcdef" 4 (i64-vec-make 2 0)))
+       (r/err-p (rs/rs-decode "abcdef" 4 (i64-vec-make 5 0)))
+       (r/err-p (g/gf-field 284))
+       (r/err-p (rs/rs-codec (g/gf-default) 1 255))
+       (match (rs/rs-default-codec 2)
+         ((r/Ok c) (r/err-p (rs/rs-decode-exact-with c (repeat-byte 10 0) 11 empty))) (_ nil))
+       (r/err-p (g/gf-poly-divmod (g/gf-default) "a" (bytes-byte 0)))
+       (match (rs/rs-encode "a" 1)
+         ((r/Ok w) (match (rs/rs-decode (cat "b" (sub w 1 2)) 1 (i64-vec-make 1 0)) ((r/Ok p) (equal p "a")) (_ nil)))
+         (_ nil))
+       (match (rs/rs-encode "a" 254)
+         ((r/Ok w) (match (rs/rs-decode (cat "b" (sub w 1 255)) 254 empty) ((r/Ok p) (equal p "a")) (_ nil)))
+         (_ nil))
+       (rs-ambiguity?)))
+
+;; Tests that zero/small budgets fail before allocating a matrix, raster or oversized output.
+(def- budgets? ((c qr/QrCode)) -> bool
+  (and (r/err-p (qr/qr-limits 33554433 0 1)) (r/err-p (qr/qr-limits 0 33554433 1))
+       (r/err-p (qr/qr-limits 0 0 67108865)) (r/err-p (qr/qr-limits 0 0 18446744073709551616))
+       (match (qr/qr-limits 441 0 2)
+         ((r/Ok lim)
+          (and (r/err-p (d/qr-decode-matrix-opts (qr/qrcode-size c) (qr/qrcode-modules c) lim))
+               (r/err-p (qr/qr-to-ascii c 0 lim)) (r/err-p (qr/qr-to-svg c 1 0 lim))
+               (r/err-p (qr/qr-to-png c 1 0 lim)))) (_ nil))
+       (r/err-p (qr/qr-to-png c 33554432 8192 (qr/qr-default-limits)))
+       (r/err-p (qr/qr-to-ascii c -1 (qr/qr-default-limits)))
+       (r/err-p (qr/qr-to-svg c 0 0 (qr/qr-default-limits)))))
+
+;; Forces version/level/mode boundaries, including nonbyte capacities larger than 2,953.
+(def- capacity? ((lim qr/QrLimits)) -> bool
+  (and (match (qr/qr-encode "")
+         ((r/Ok c) (match (d/qr-decode-matrix 21 (qr/qrcode-modules c)) ((r/Ok x) (equal x "")) (_ nil))) (_ nil))
+       (match (qr/qr-options 40 'L 'byte 0 lim)
+         ((r/Ok opts) (and (r/ok-p (qr/qr-encode-opts (repeat-byte 2953 255) opts))
+                           (r/err-p (qr/qr-encode-opts (repeat-byte 2954 255) opts)))) (_ nil))
+       (match (qr/qr-options 40 'L 'numeric 0 lim)
+         ((r/Ok opts) (and (r/ok-p (qr/qr-encode-opts (repeat-byte 7089 49) opts))
+                           (r/err-p (qr/qr-encode-opts (repeat-byte 7090 49) opts))
+                           (r/err-p (qr/qr-encode-opts "12a" opts)))) (_ nil))
+       (r/err-p (qr/qr-options -1 'M 'auto 0 lim)) (r/err-p (qr/qr-options 41 'M 'auto 0 lim))
+       (r/err-p (qr/qr-options 1 'Z 'auto 0 lim)) (r/err-p (qr/qr-options 1 'M 'kanji 0 lim))
+       (r/err-p (qr/qr-options 1 'M 'auto 8 lim))))
+
+;; Checks segment failures that cannot be reached by our well-formed single-segment encoder.
+(def- segment-edges? () -> bool
+  (and (r/err-p (seg/qr-segments (bytes-byte 255) 1 10)) ; unsupported mode
+       (r/err-p (seg/qr-segments (bytes-byte 23) 1 10)) ; truncated numeric count
+       (r/err-p (seg/qr-segments (cat (bytes-byte 16) (bytes-byte 7) (bytes-byte 192)) 1 10)) ; value 15 for one numeric digit
+       (r/err-p (seg/qr-segments (bytes-byte 127) 1 10)) ; truncated ECI
+       (r/err-p (seg/qr-segments (cat (bytes-byte 126) (bytes-byte 0)) 1 10)) ; reserved ECI tag
+       (r/err-p (seg/qr-segments (cat (bytes-byte 79) (bytes-byte 255)) 1 10)))) ; overlong byte count
+
+;; Deterministic 31-bit PRNG yields identical edge inputs under both optimizers and architectures.
+(def- next ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
+
+;; Fills the bounded input with arbitrary bytes or binary modules as requested.
+(def- noise ((x i64) (mask i64) (i i64) (out !u8-vec)) -> u8-vec
+  (if (fx= i (len out)) out
+    (noise (next x) mask (fx+ i 1) (u8-vec-set out i (fxand x mask)))))
+
+;; Flips many modules while retaining the option of a correctly oriented symbol.
+(def- damage ((x i64) (route i32-vec) (left i64) (out !u8-vec)) -> u8-vec
+  (if (fx= left 0) out
+    (let* ((n (len out)) (p (if (fx= (fxand left 3) 0) (fxmod x n)
+                            (i32-vec-ref route (fxmod x (len route))))) (v (u8-vec-ref out p)))
+      (damage (next x) route (fx- left 1) (u8-vec-set out p (fxxor v 1))))))
+
+;; Exercises random RS syndromes as well as invalid nsym, dimensions and erasure headers.
+(def- hostile-rs ((codec rs/RsCodec) (empty i64-vec) (i i64) (seed i64)) -> bool
+  (let* ((k (fxand i 3)) (n (case k ((0) (fx+ (fxmod seed 20) 16)) ((1) (fxmod seed 16)) ((2) 32) (else (fx+ 256 (fxmod seed 32)))))
+         (w (bytes-from-tvec (noise seed 255 0 (u8-vec-make n 0)) 0 n)))
+    (r/err-p (rs/rs-decode-with codec w (if (fx= k 2) (i64-vec-make 1 (fx+ n (fxmod seed 10))) empty)))))
+
+;; Checks arbitrary binary matrices, malformed dimensions and noisy previously valid symbols.
+(def- hostile-qr ((src str) (route i32-vec) (i i64) (seed i64)) -> bool
+  (let ((k (fxand i 7)))
+    (cond
+      ((fx= k 1) (r/err-p (d/qr-decode-matrix 21 (noise seed 1 0 (u8-vec-make 441 0)))))
+      ((fx= k 3) (r/err-p (d/qr-decode-matrix 21 (noise seed 255 0 (u8-vec-make 441 0)))))
+      ((fx= k 5) (r/err-p (d/qr-decode-matrix (at (vec 0 20 22 181 177 21) (fxmod seed 6)) (u8-vec-make 420 0))))
+      (t (match (d/qr-decode-matrix 21 (damage seed route (fxmod seed 130) (u8-vec-copy-str (u8-vec-make 441 0) 0 src)))
+           ((r/Ok p) (equal p "EDGE/+")) ((r/Err _) t))))))
+
+;; Alternates 25,000 randomized inputs in each decoder and stops at the first unexpected result.
+(def- campaign ((codec rs/RsCodec) (empty i64-vec) (src str) (route i32-vec) (i i64) (seed i64)) -> str
+  (cond
+    ((fx= i 50000) "ALL_TESTS_PASSED MALFORMED=50000 RS=25000 QR=25000")
+    ((if (fx= (fxand i 1) 0) (hostile-rs codec empty (fxshr i 1) seed) (hostile-qr src route i seed))
+     (campaign codec empty src route (fx+ i 1) (next seed)))
+    (t (cat "FAIL malformed trial " (str i) " seed=" (str seed)))))
+
+;; Flips selected low-order BCH bits without touching the other metadata copy or any data modules.
+(def- flip-meta ((n i64) (copy i64) (ver bool) (bits i64) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx= bits 0) out
+    (let* ((p (if ver (q/qr-version-index n copy i) (q/qr-format-index n copy i)))
+           ((next !u8-vec) (if (fx= (fxand bits 1) 0) out (u8-vec-set out p (fxxor (u8-vec-ref out p) 1)))))
+      (flip-meta n copy ver (fxshr bits 1) (fx+ i 1) next))))
+
+;; Copies the encoder output so each independent mutation starts from untouched metadata.
+(def- clone-symbol ((c qr/QrCode)) -> !u8-vec
+  (let* ((m (qr/qrcode-modules c)) (len (len m)))
+    (u8-vec-copy-str (u8-vec-make len 0) 0 (bytes-from-tvec m 0 len))))
+
+;; Confirms a damaged test symbol decodes to its exact original bytes.
+(def- decodes? ((n i64) (m u8-vec) (expected str)) -> bool
+  (match (d/qr-decode-matrix n m) ((r/Ok p) (equal p expected)) (_ nil)))
+
+;; Confirms a conflicting format copy cannot override the intact copy, even when it looks correctable.
+(def m1-format () -> bool
+  (match (qr/qr-encode "HELLO")
+    ((r/Ok c)
+     (and (decodes? 21 (flip-meta 21 1 nil 23 0 (clone-symbol c)) "HELLO")
+          (decodes? 21 (flip-meta 21 0 nil 23 0 (clone-symbol c)) "HELLO")
+          (r/err-p (d/qr-decode-matrix 21 (flip-meta 21 0 nil 23 0 (flip-meta 21 1 nil 23 0 (clone-symbol c)))))))
+    (_ nil)))
+
+;; An exact false mask beats a three-bit-damaged true copy, but RS forces fallback to the true one.
+(def- format-fallback? () -> bool
+  (match (qr/qr-encode "HELLO")
+    ((r/Ok c)
+     (let* ((mask (qr/qrcode-mask c)) (correct (q/qr-format-word 1 mask))
+            (wrong (q/qr-format-word 1 (fxxor mask 1)))
+            (m (flip-meta 21 1 nil (fxxor correct wrong) 0 (flip-meta 21 0 nil 7 0 (clone-symbol c)))))
+       (decodes? 21 m "HELLO")))
+    (_ nil)))
+
+;; An intact version copy wins over one near the wrong codeword; both out-of-radius copies still fail.
+(def m1-version () -> bool
+  (match (qr/qr-options 7 'M 'byte 3 (qr/qr-default-limits))
+    ((r/Ok opts)
+     (match (qr/qr-encode-opts "version seven" opts)
+       ((r/Ok c)
+        (and (decodes? 45 (flip-meta 45 1 t 535 0 (clone-symbol c)) "version seven")
+             (decodes? 45 (flip-meta 45 0 t 535 0 (clone-symbol c)) "version seven")
+             (r/err-p (d/qr-decode-matrix 45 (flip-meta 45 0 t 23 0 (flip-meta 45 1 t 23 0 (clone-symbol c)))))))
+       (_ nil)))
+    (_ nil)))
+
+;; Keeps the initial valid symbol and known RS parameters outside the hostile loop.
+(def main () -> str
+  (let ((none (i64-vec-make 0 0)))
+    (cond
+      ((not (rs-edges? none)) "FAIL RS edges")
+      ((not (capacity? (qr/qr-default-limits))) "FAIL QR capacity limits")
+      ((not (segment-edges?)) "FAIL QR segment limits")
+      ((not (m1-format)) "FAIL dual-copy QR format recovery")
+      ((not (format-fallback?)) "FAIL QR format candidate fallback")
+      ((not (m1-version)) "FAIL dual-copy QR version recovery")
+      (t (match (qr/qr-encode "EDGE/+")
+           ((r/Ok c)
+            (if (not (budgets? c)) "FAIL QR resource budgets"
+              (match (rs/rs-default-codec 16)
+                ((r/Err e) (cat "FAIL " e))
+                ((r/Ok codec)
+                 (let ((route (q/qr-route (q/qr-layout 1 1) (q/qr-template 1 21))))
+                   (campaign codec none (bytes-from-tvec (qr/qrcode-modules c) 0 441) route 0 23887))))))
+           ((r/Err e) (cat "FAIL " e)))))))

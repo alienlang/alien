@@ -1,0 +1,29 @@
+;;; tests/multi_target/android/acr_lib.aln -- Android --acr --lib fixture behind acr_lib_host.c: a pure export and an
+;;; export that spawns green actors from the host thread. alien_lib_shutdown then stops and joins the joinable ACR
+;;; scheduler / reactor pthreads and frees the ACR memory (0), so the host may dlclose the library.
+
+;; Pure export body.
+(def al-twice ((n i64)) -> i64 (fx* n 2))
+
+;; Green child: reply i*i to the parent.
+(def al-sq ((parent pid) (i i64)) !actors (send parent (fx* i i)))
+
+;; Spawn n green children.
+(def al-spawn ((me pid) (i i64) (n i64)) -> i64 !actors
+  (if (fx>= i n) n (progn (spawn al-sq (list me i)) (al-spawn me (fx+ i 1) n))))
+
+;; Sum n replies (-1 on a timeout).
+(def al-col ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0)
+    acc
+    (let ((r (recv-timeout 10000)))
+      (if (pairp r) (al-col (fx- n 1) (fx+ acc (cdr r))) -1))))
+
+;; Fan out n green actors from the calling host thread and sum their replies.
+(def al-fan ((n i64)) -> i64 !actors
+  (let ((me (self)))
+    (al-spawn me 0 n)
+    (al-col n 0)))
+
+(export-c "gl_twice" al-twice ((n i64)) -> i64)
+(export-c "gl_fan" al-fan ((n i64)) -> i64)

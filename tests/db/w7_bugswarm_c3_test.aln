@@ -1,0 +1,465 @@
+;;; tests/db/w7_bugswarm_c3_test.aln -- Wave 7 Track 4 Bug Swarm Cycle 3 Regression & Fuzz Suite
+;;; Covers the Wave 6 DB modules kept after the AlienQL-only pivot: ssi, fts, jsonb, acr_mtls,
+;;; and embed_reactive, with regression tests for every bug found
+;;; and 800+ deterministic fuzz seeds across AFTS, AJNB, SSI, and embed_reactive.
+;;;
+;;; Run: build/alien --lib-dir lib --file tests/db/w7_bugswarm_c3_test.aln --run main -O2 --caps all
+
+(import result :as res)
+(import sh :as sh)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.ssi :as ssi)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.jsonb_gin :as jg)
+(import db.acr_mtls :as mtls)
+
+;; ---------------------------------------------------------------------------
+;; 0. Assertion, PRNG & Scratch-Dir Helpers
+;; ---------------------------------------------------------------------------
+
+;; Assert cond is true, aborting with label on failure.
+(def- assert! ((cond-val bool) (label str)) -> bool !io
+  (if cond-val
+    t
+    (error (cat "FAIL: " label))))
+
+;; Deterministic 31-bit fixnum-safe LCG PRNG step.
+(def- prng-next ((seed i64)) -> i64
+  (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+
+;; Keep all test disk writes inside an exception-safe scratch directory.
+(def- (in-storage-scratch !e) ((label str) (body (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
+  (match (res/from-try (xa-try (lambda () -> bool (sh/with-temp-dir "w7-c3-bugswarm" body))))
+    ((res/Ok ok) ok)
+    ((res/Err msg) (error (cat "FAIL [" label "]: " msg)))))
+
+;; Unwrap an Ok DbSnap or abort with the DbErr message.
+(def- ok-snap ((r (res/Result st/DbSnap dbt/DbErr))) -> st/DbSnap
+  (match r ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Unwrap an Ok SsiMgr or abort with the SsiErr message.
+(def- ok-ssi ((r (res/Result ssi/SsiMgr ssi/SsiErr))) -> ssi/SsiMgr
+  (match r ((res/Ok m) m) ((res/Err e) (error (ssi/ssi-err-msg e)))))
+
+;; Unwrap an Ok (SsiMgr . val) pair or abort with the SsiErr message.
+(def- (ok-ssi-pair a) ((r (res/Result (pair ssi/SsiMgr a) ssi/SsiErr))) -> (pair ssi/SsiMgr a)
+  (match r ((res/Ok p) p) ((res/Err e) (error (ssi/ssi-err-msg e)))))
+
+;; Unwrap an Ok Jsonb or abort with the DbErr message.
+(def- ok-jb ((r (res/Result jb/Jsonb dbt/DbErr))) -> jb/Jsonb
+  (match r ((res/Ok j) j) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Build a simple single-column (id, val) integer table in DbSnap.
+(def- make-kv-snap ((rows (list (pair i64 i64)))) -> st/DbSnap
+  (let* ((sc (dbt/make-tableschema 1 "kv" 1 "id"
+               (list (dbt/make-coldef "id" 'i64 nil "")
+                     (dbt/make-coldef "v" 'i64 t ""))
+               nil 'local))
+         (s0 (ok-snap (st/db-create-table (st/db-empty-snap "w7-c3") sc))))
+    (seed-kv-rows s0 rows)))
+
+;; Insert (pk . val) pairs into table 1 of snap.
+(def- seed-kv-rows ((s st/DbSnap) (rows (list (pair i64 i64)))) -> st/DbSnap
+  (if (null rows)
+    s
+    (let ((p (car rows)))
+      (seed-kv-rows
+        (ok-snap (st/db-snap-put s 1 (dbt/make-dbrow (car p) (vec (dbt/DbInt (car p)) (dbt/DbInt (cdr p))))))
+        (cdr rows)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. SSI Regression & 100-Seed Fuzz Suite
+;; ---------------------------------------------------------------------------
+
+;; Regression S1: ssi-abort on committed txn must be a no-op; double abort must be idempotent.
+(def- test-ssi-abort-idempotency () -> bool !io
+  (let* ((m0 (ssi/ssi-mgr-from-snap (make-kv-snap (list (cons 1 10) (cons 2 20)))))
+         (b1 (ssi/ssi-begin m0))
+         (m1 (car b1))
+         (t1 (cdr b1))
+         (b2 (ssi/ssi-begin m1))
+         (m2 (car b2))
+         (t2 (cdr b2))
+         (g1 (ok-ssi-pair (ssi/ssi-get m2 t1 1 1)))
+         (m3 (car g1))
+         (m4 (ok-ssi (ssi/ssi-put m3 t2 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 11))))))
+         (m5 (ok-ssi (ssi/ssi-commit m4 t2)))
+         (ac-before (ssi/ssimgr-aborted-count m5))
+         ;; Aborting already-committed t2 MUST NOT corrupt its state or increment aborted-count!
+         (m6 (ssi/ssi-abort m5 t2))
+         (_ (assert! (match (ssi/ssi-txn-state m6 t2) (ssi/SsiCommitted t) (_ nil))
+                     "ssi: aborting committed txn must keep SsiCommitted"))
+         (_ (assert! (fx= (ssi/ssimgr-aborted-count m6) ac-before)
+                     "ssi: aborting committed txn must not increment aborted-count"))
+         ;; Now t1 reads key 2 (written by t3) -> wait: if t2 kept its rw-edge from t1,
+         ;; another write by t1 to key 2 that t2 read would still be caught.
+         ;; Also test double-abort on active t1 is idempotent.
+         (m7 (ssi/ssi-abort m6 t1))
+         (ac1 (ssi/ssimgr-aborted-count m7))
+         (m8 (ssi/ssi-abort m7 t1))
+         (ac2 (ssi/ssimgr-aborted-count m8)))
+    (assert! (and (fx= ac1 (fx+ ac-before 1)) (fx= ac2 ac1))
+             "ssi: repeated ssi-abort must be idempotent")))
+
+;; Test 3-txn and 4-txn rw-antidependency cycles, range lock edge cases, and negative 61-bit bounds.
+(def- test-ssi-cycles-and-ranges () -> bool !io
+  ;; 3-txn cycle: T1 -rw-> T2 -rw-> T3 -rw-> T1
+  (let* ((m0 (ssi/ssi-mgr-from-snap (make-kv-snap (list (cons 1 0) (cons 2 0) (cons 3 0)))))
+         (b1 (ssi/ssi-begin m0)) (t1 (cdr b1))
+         (b2 (ssi/ssi-begin (car b1))) (t2 (cdr b2))
+         (b3 (ssi/ssi-begin (car b2))) (t3 (cdr b3))
+         (m1 (car (ok-ssi-pair (ssi/ssi-get (car b3) t1 1 1))))
+         (m2 (car (ok-ssi-pair (ssi/ssi-get m1 t2 1 2))))
+         (m3 (car (ok-ssi-pair (ssi/ssi-get m2 t3 1 3))))
+         (m4 (ok-ssi (ssi/ssi-put m3 t2 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 1))))))
+         (m5 (ok-ssi (ssi/ssi-put m4 t3 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 1))))))
+         (m6 (ok-ssi (ssi/ssi-put m5 t1 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbInt 1))))))
+         (c1 (ssi/ssi-commit m6 t1))
+         (_ (assert! (match c1 ((res/Err e) (ssi/ssi-is-serialization-failure-p e)) (_ nil))
+                     "ssi: 3-txn rw-cycle must abort pivot with 40001"))
+         ;; Predicate range edge cases: lo == hi, lo > hi, and 61-bit negative/positive bounds
+         (lo-min -1152921504606846976)
+         (hi-max 1152921504606846975)
+         (m7 (ssi/ssi-mgr-from-snap (make-kv-snap (list (cons lo-min 1) (cons 0 2) (cons hi-max 3)))))
+         (ba (ssi/ssi-begin m7)) (ta (cdr ba))
+         (bb (ssi/ssi-begin (car ba))) (tb (cdr bb))
+         ;; ta scans [lo-min, hi-max], tb scans [5, 5] (lo == hi) and [10, 5] (empty)
+         (r-all (ok-ssi-pair (ssi/ssi-range-scan (car bb) ta 1 lo-min hi-max)))
+         (_ (assert! (fx= (len (cdr r-all)) 3) "ssi: full 61-bit range scan returns 3 rows"))
+         (r-pt (ok-ssi-pair (ssi/ssi-range-scan (car r-all) tb 1 5 5)))
+         (_ (assert! (fx= (len (cdr r-pt)) 0) "ssi: point range [5, 5] empty"))
+         (r-emp (ok-ssi-pair (ssi/ssi-range-scan (car r-pt) tb 1 10 5)))
+         (_ (assert! (fx= (len (cdr r-emp)) 0) "ssi: inverted range [10, 5] empty"))
+         ;; ta inserts pk=5 (hits tb's PredRange [5,5]), tb inserts pk=-100 (hits ta's PredRange) -> write skew!
+         (m8 (ok-ssi (ssi/ssi-put (car r-emp) ta 1 (dbt/make-dbrow 5 (vec (dbt/DbInt 5) (dbt/DbInt 99))))))
+         (m9 (ok-ssi (ssi/ssi-put m8 tb 1 (dbt/make-dbrow -100 (vec (dbt/DbInt -100) (dbt/DbInt 88))))))
+         (ca (ssi/ssi-commit m9 ta)))
+    (assert! (match ca ((res/Err e) (ssi/ssi-is-serialization-failure-p e)) (_ nil))
+             "ssi: range lock skew with 61-bit bounds & lo==hi must abort 40001")))
+
+;; Deterministic 100-seed SSI fuzz step: runs 3 concurrent txns + random ops + GC + abort idempotency.
+(def- fuzz-ssi-loop ((i i64) (n i64) (seed i64)) -> bool !io
+  (if (fx>= i n)
+    t
+    (let* ((m0 (ssi/ssi-mgr-from-snap (make-kv-snap (list (cons 1 0) (cons 2 0) (cons 3 0)))))
+           (b1 (ssi/ssi-begin m0)) (t1 (cdr b1))
+           (b2 (ssi/ssi-begin (car b1))) (t2 (cdr b2))
+           (b3 (ssi/ssi-begin-ro (car b2))) (t3 (cdr b3))
+           (s1 (prng-next seed))
+           (k1 (fx+ 1 (fxmod s1 3)))
+           (s2 (prng-next s1))
+           (k2 (fx+ 1 (fxmod s2 3)))
+           (s3 (prng-next s2))
+           (k3 (fx+ 1 (fxmod s3 3)))
+           ;; t1 reads k1, writes k2; t2 reads k2, writes k1; t3 (RO) reads k3
+           (m1 (match (ssi/ssi-get (car b3) t1 1 k1) ((res/Ok p) (car p)) ((res/Err e) (ssi/ssi-err-mgr e (car b3)))))
+           (m2 (match (ssi/ssi-get m1 t2 1 k2) ((res/Ok p) (car p)) ((res/Err e) (ssi/ssi-err-mgr e m1))))
+           (m3 (match (ssi/ssi-get m2 t3 1 k3) ((res/Ok p) (car p)) ((res/Err e) (ssi/ssi-err-mgr e m2))))
+           (m4 (match (ssi/ssi-put m3 t1 1 (dbt/make-dbrow k2 (vec (dbt/DbInt k2) (dbt/DbInt (fx+ i 1)))))
+                 ((res/Ok m) m) ((res/Err e) (ssi/ssi-err-mgr e m3))))
+           (m5 (match (ssi/ssi-put m4 t2 1 (dbt/make-dbrow k1 (vec (dbt/DbInt k1) (dbt/DbInt (fx+ i 2)))))
+                 ((res/Ok m) m) ((res/Err e) (ssi/ssi-err-mgr e m4))))
+           (m6 (match (ssi/ssi-commit m5 t1) ((res/Ok m) m) ((res/Err e) (ssi/ssi-err-mgr e m5))))
+           ;; Adversarial abort of t1 after commit attempt (must never corrupt committed t1)
+           (m6b (ssi/ssi-abort m6 t1))
+           (m7 (ssi/ssi-gc m6b))
+           (m8 (match (ssi/ssi-commit m7 t2) ((res/Ok m) m) ((res/Err e) (ssi/ssi-err-mgr e m7))))
+           (m9 (match (ssi/ssi-commit m8 t3) ((res/Ok m) m) ((res/Err e) (ssi/ssi-err-mgr e m8))))
+           (m10 (ssi/ssi-gc m9))
+           ;; When k1 != k2, t1 and t2 form a write skew cycle: at most one of {t1, t2} may commit!
+           (both-comm (and (match (ssi/ssi-txn-state m8 t1) (ssi/SsiCommitted t) (_ nil))
+                           (match (ssi/ssi-txn-state m8 t2) (ssi/SsiCommitted t) (_ nil))))
+           (_ (assert! (or (fx= k1 k2) (not both-comm))
+                       (cat "ssi fuzz seed " (str i) ": write skew committed both txns")))
+           (_ (assert! (fx= (ssi/ssi-active-count m10) 0)
+                       (cat "ssi fuzz seed " (str i) ": leaked active txn"))))
+      (fuzz-ssi-loop (fx+ i 1) n (prng-next s3)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. FTS & JSONB Regressions + 600-Seed Binary Codec Fuzzers
+;; ---------------------------------------------------------------------------
+
+;; Recompute and stamp trailing CRC32C on a u8-vec payload (len >= 4).
+(def- stamp-afts-crc ((v u8-vec)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         (blen (fx- n 4))
+         (tbl (dbt/crc32c-make-table))
+         (crc (dbt/crc32c-u8-with-table tbl v 0 blen))
+         ((out !u8-vec) (u8-vec-copy-str (u8-vec-make n 0) 0 (bytes-from-tvec v 0 blen))))
+    (u8-vec-copy-str out blen (dbt/enc-u32 crc))))
+
+;; Regressions F1-F4 + FTS edge cases (duplicate adjacent phrase, stopwords, punctuation, delete-all).
+(def- test-fts-regressions () -> bool !io
+  (let* ((idx0 (fts/fts-build (fts/fts-config-english)
+                 (vec "a a b" "a b a" "the and of" "!!! ... ---" "hello world hello")))
+         ;; Duplicate adjacent words in phrase search ("a a" under default config where "a" is not stopword)
+         (idxd (fts/fts-build (fts/fts-config-default) (vec "a a b" "a b a" "!!! ...")))
+         (phr (fts/fts-search-phrase idxd "a a" 10))
+         (_ (assert! (and (fx= (len phr) 1) (fx= (car (car phr)) 0))
+                     "fts: duplicate adjacent phrase 'a a' matches only doc 0"))
+         ;; Stopword-only query under English config -> empty, no crash
+         (_ (assert! (null (fts/fts-search-bm25 idx0 "the and of" 10))
+                     "fts: stopword-only query returns nil"))
+         ;; F3: Huge k=1000000000 must NOT OOM!
+         (hk (fts/fts-search-bm25 idxd "a" 1000000000))
+         (_ (assert! (fx= (len hk) 2) "F3: huge k clamped safely"))
+         ;; Delete-all-docs -> N=0, avgdl=0, no divide-by-zero
+         (d1 (fts/fts-delete-doc (fts/fts-delete-doc (fts/fts-delete-doc idxd 0) 1) 2))
+         (_ (assert! (and (fx= (fts/fts-live-count d1) 0)
+                          (f64= (fts/fts-avgdl d1) 0.0)
+                          (null (fts/fts-search-bm25 d1 "a" 10))
+                          (null (fts/fts-search-phrase d1 "a" 10)))
+                     "fts: delete-all-docs safe with zero divide-by-zero"))
+         ;; F4: fts-term-count includes delta-only terms
+         (fresh (fts/fts-new (fts/fts-config-default)))
+         (added (car (fts/fts-add-doc fresh "alpha beta gamma")))
+         (_ (assert! (fx= (fts/fts-term-count added) 3) "F4: fts-term-count includes delta terms"))
+         ;; F1: Crafted AFTS payload with total-tokens >= 2^60 and valid CRC32C must return Err (no BigInt crash!)
+         (enc (fts/fts-encode idxd))
+         (n (u8-vec-len enc))
+         ((bad1 !u8-vec) (u8-vec-copy-str (u8-vec-make n 0) 0 (bytes-from-tvec enc 0 n)))
+         ;; Set byte 31 = 0x7F (tot-hi >= 2^28)
+         (bad1b (stamp-afts-crc (u8-vec-set bad1 31 127)))
+         (_ (assert! (match (fts/fts-decode bad1b) ((res/Err _) t) (_ nil))
+                     "F1: AFTS total-tokens >= 2^60 rejected cleanly"))
+         ;; F2: Crafted AFTS payload with live-docs != actual non-deleted count rejected cleanly
+         ((bad2 !u8-vec) (u8-vec-copy-str (u8-vec-make n 0) 0 (bytes-from-tvec enc 0 n)))
+         ;; Byte 16 is live-docs low byte (currently 3 -> set to 1 while tombstones are all 0)
+         (bad2b (stamp-afts-crc (u8-vec-set bad2 16 1))))
+    (assert! (match (fts/fts-decode bad2b) ((res/Err _) t) (_ nil))
+             "F2: AFTS live-docs mismatch rejected cleanly")))
+
+;; Mutate a u8-vec deterministically from seed (truncate, bit-flip, or random bytes + optional CRC repair).
+(def- mutate-u8-vec ((base u8-vec) (seed i64) (repair-crc? bool)) -> u8-vec
+  (let* ((bn (u8-vec-len base))
+         (mode (fxmod seed 4))
+         (s1 (prng-next seed)))
+    (cond
+      ((fx= mode 0)
+       ;; Truncate to random length in [0, bn]
+       (let ((nl (fxmod s1 (fx+ bn 1))))
+         (u8-vec-copy-str (u8-vec-make nl 0) 0 (bytes-from-tvec base 0 nl))))
+      ((fx= mode 1)
+       ;; Flip 1-3 random bytes (and optionally repair CRC32C to exercise deep body parser!)
+       (let* (((v !u8-vec) (u8-vec-copy-str (u8-vec-make bn 0) 0 (bytes-from-tvec base 0 bn)))
+              (p1 (fxmod s1 bn))
+              (v1 (u8-vec-set v p1 (fxxor (u8-vec-ref v p1) (fx+ 1 (fxmod (prng-next s1) 255))))))
+         (if (and repair-crc? (fx>= bn 4)) (stamp-afts-crc v1) v1)))
+      ((fx= mode 2)
+       ;; Random garbage bytes of length 0..64
+       (let ((nl (fxmod s1 65)))
+         (fill-rand-u8 (u8-vec-make nl 0) 0 nl (prng-next s1))))
+      (t
+       ;; Append trailing garbage
+       (let* ((s (bytes-from-tvec base 0 bn))
+              (s2 (cat s (bytes-byte (fxmod s1 256))))
+              (v (u8-vec-copy-str (u8-vec-make (len s2) 0) 0 s2)))
+         (if (and repair-crc? (fx>= (len s2) 4)) (stamp-afts-crc v) v))))))
+
+;; Fill u8-vec with deterministic pseudorandom bytes.
+(def- fill-rand-u8 ((v !u8-vec) (i i64) (n i64) (seed i64)) -> u8-vec
+  (if (fx>= i n)
+    v
+    (let ((s1 (prng-next seed)))
+      (fill-rand-u8 (u8-vec-set v i (fxand s1 255)) (fx+ i 1) n s1))))
+
+;; 300-seed deterministic AFTS binary decoder fuzzer (must never crash, OOM, or loop).
+(def- fuzz-afts-loop ((base u8-vec) (i i64) (n i64) (seed i64)) -> bool !io
+  (if (fx>= i n)
+    t
+    (let* ((mut (mutate-u8-vec base seed (fx= (fxmod i 2) 0)))
+           (r (fts/fts-decode mut)))
+      (match r
+        ((res/Ok idx)
+         ;; If a mutated payload somehow decoded validly, searching it must also be 100% crash-free
+         (let ((_ (fts/fts-search-bm25 idx "alpha" 5)))
+           (fuzz-afts-loop base (fx+ i 1) n (prng-next seed))))
+        ((res/Err _) (fuzz-afts-loop base (fx+ i 1) n (prng-next seed)))))))
+
+;; Build a deeply nested JSON array string of depth d.
+(def- nested-json-arr ((d i64) (acc (list str))) -> str
+  (if (fx<= d 0)
+    (bytes-concat acc)
+    (nested-json-arr (fx- d 1) (cons "[" (append acc (list "]"))))))
+
+;; Regressions J1-J3 + JSONB edge cases (UTF-8, surrogates, depth cap, dup keys, GIN rebuild).
+(def- test-jsonb-regressions () -> bool !io
+  (let* (;; J1: a crafted AJNB TAG-I64 holding INT64_MAX (outside the 61-bit fixnum range) must load without a crash.
+         ;; Since R70 the tag stores the whole i64 range exactly (jsonb-parse writes such ids) and every consumer is
+         ;; BigInt-safe, so the value renders exactly and contains itself instead of being rejected.
+         (raw-j1 (cat "AJNB" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                      (bytes-byte 3) (bytes-u32 4294967295) (bytes-u32 2147483647)))
+         (v-j1 (u8-vec-copy-str (u8-vec-make (len raw-j1) 0) 0 raw-j1))
+         (_ (assert! (match (jb/jsonb-from-u8-vec v-j1)
+                       ((res/Ok j) (and (equal (jb/jsonb-to-json j) "9223372036854775807") (jb/jsonb-contains? j j)))
+                       (_ nil))
+                     "J1: AJNB TAG-I64 INT64_MAX loads exactly and stays BigInt-safe"))
+         ;; J2: jsonb-parse must reject invalid UTF-8 bytes
+         (bad-utf8 (cat "\"" (bytes-byte 255) "\""))
+         (_ (assert! (match (jb/jsonb-parse bad-utf8) ((res/Err _) t) (_ nil))
+                     "J2: jsonb-parse rejects invalid UTF-8"))
+         ;; J3: parse-idx-str overflow on huge array path segment + L2 leading zeros
+         (arr-j (ok-jb (jb/jsonb-parse "[10, 20, 30]")))
+         (_ (assert! (equal (jb/jsonb-get-path-text arr-j (list "00000000001")) "20")
+                     "L2a: leading-zero array index 00000000001 resolves to index 1"))
+         (_ (assert! (null (jb/jsonb-get-path arr-j (list "00000000002147483648")))
+                     "L2b: leading-zero > 2147483647 array index returns nil"))
+         (_ (assert! (null (jb/jsonb-get-path arr-j (list "999999999999999999999999")))
+                     "J3a: huge array path index returns nil"))
+         (_ (assert! (match (jb/jsonb-set arr-j (list "999999999999999999999999") (ok-jb (jb/jsonb-parse "99")))
+                       ((res/Err _) t) (_ nil))
+                     "J3b: jsonb-set huge array path index returns Err"))
+         ;; Surrogate pair \uD83D\uDE00 valid; unpaired surrogate rejected
+         (emoji (ok-jb (jb/jsonb-parse "\"\\uD83D\\uDE00\"")))
+         (_ (assert! (match (jb/jsonb-from-u8-vec (jb/jsonb-to-u8-vec emoji)) ((res/Ok _) t) (_ nil))
+                     "jsonb: valid surrogate pair roundtrips UTF-8"))
+         (_ (assert! (match (jb/jsonb-parse "\"\\uD800\"") ((res/Err _) t) (_ nil))
+                     "jsonb: unpaired high surrogate rejected"))
+         ;; Deeply nested arrays > 128 rejected gracefully
+         (_ (assert! (match (jb/jsonb-parse (nested-json-arr 140 (list "1"))) ((res/Err _) t) (_ nil))
+                     "jsonb: nesting depth > 128 rejected"))
+         ;; Duplicate keys: last-wins per PostgreSQL jsonb semantics
+         (dup (ok-jb (jb/jsonb-parse "{\"a\":1,\"b\":2,\"a\":99}")))
+         (_ (assert! (equal (jb/jsonb-get-text dup "a") "99") "jsonb: duplicate key last-wins"))
+         ;; jsonb-set nested update + GIN rebuild consistency
+         (doc0 (ok-jb (jb/jsonb-parse "{\"user\":{\"role\":\"guest\"}}")))
+         (doc1 (ok-jb (jb/jsonb-set doc0 (list "user" "role") (ok-jb (jb/jsonb-parse "\"admin\"")))))
+         (gin (jg/jsonb-gin-build (vec doc0 doc1)))
+         (hits (jg/jsonb-gin-contains gin (ok-jb (jb/jsonb-parse "{\"user\":{\"role\":\"admin\"}}")))))
+    (assert! (and (fx= (len hits) 1) (fx= (car hits) 1))
+             "jsonb: nested jsonb-set + GIN contains exact")))
+
+;; 300-seed deterministic AJNB binary decoder fuzzer (must never crash, OOM, or loop).
+(def- fuzz-ajnb-loop ((base u8-vec) (i i64) (n i64) (seed i64)) -> bool !io
+  (if (fx>= i n)
+    t
+    (let* ((mut (mutate-u8-vec base seed nil))
+           (r (jb/jsonb-from-u8-vec mut)))
+      (match r
+        ((res/Ok j)
+         ;; If mutated payload decoded validly, rendering & containment must be 100% crash-free
+         (let* ((_ (jb/jsonb-to-json j))
+                (_ (jb/jsonb-contains? j j)))
+           (fuzz-ajnb-loop base (fx+ i 1) n (prng-next seed))))
+        ((res/Err _) (fuzz-ajnb-loop base (fx+ i 1) n (prng-next seed)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. mTLS Bounds & Embed Reactive Regressions + Fuzz
+;; ---------------------------------------------------------------------------
+
+;; Test acr_mtls input validation (bad port, bad timeout, bad pin/secret/peer lengths).
+(def- test-mtls-validation () -> bool (!io !fs-ro)
+  (let ((ok32 "01234567890123456789012345678901"))
+    (assert! (match (mtls/mtls-call "127.0.0.1" 0 ok32 "peer" ok32 "hi" 1000) ((res/Err _) t) (_ nil))
+             "M1: mtls port 0 rejected")
+    (assert! (match (mtls/mtls-call "127.0.0.1" 70000 ok32 "peer" ok32 "hi" 1000) ((res/Err _) t) (_ nil))
+             "M1: mtls port > 65535 rejected")
+    (assert! (match (mtls/mtls-call "127.0.0.1" 443 ok32 "peer" ok32 "hi" 0) ((res/Err _) t) (_ nil))
+             "M1: mtls timeout 0 rejected")
+    (assert! (match (mtls/mtls-call "127.0.0.1" 443 "short" "peer" ok32 "hi" 1000) ((res/Err _) t) (_ nil))
+             "M1: mtls short pin rejected")
+    (assert! (match (mtls/mtls-call "127.0.0.1" 443 ok32 "" ok32 "hi" 1000) ((res/Err _) t) (_ nil))
+             "M1: mtls empty peer rejected")))
+
+;; Generate standalone Alien driver for embed_reactive (requires --link-exe due to export-c).
+(def- reactive-driver-src () -> str
+  (cat
+    "(import db.embed_reactive :as react)\n"
+    "(def- assert! ((c bool) (msg str)) -> bool !io (if c t (error (cat \"FAIL: \" msg))))\n"
+    "(def- prng-next ((seed i64)) -> i64\n"
+    "  (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))\n"
+    "(def- react-sum-128 ((lo int) (hi i64)) -> int\n"
+    "  (if (if (< lo 0) (fx= hi -1) (fx= hi 0)) lo\n"
+    "    (+ lo (* (+ hi (if (< lo 0) 1 0)) 18446744073709551616))))\n"
+    "(def- react-resub-loop ((h int) (i i64) (n i64)) -> bool !ffi\n"
+    "  (if (fx>= i n) t\n"
+    "    (let* ((tid (fxmod i 32)) (sid (react/react-subscribe-table h tid 2 -1000 1000)))\n"
+    "      (if (fx<= sid 0) nil\n"
+    "        (let* ((_ (react/react-put-i64 h tid i (fxmod i 100)))\n"
+    "               (dm (react/react-dirty-mask h)) (u (react/react-unsubscribe h sid))\n"
+    "               (dm2 (react/react-dirty-mask h)))\n"
+    "          (if (and (not (fx= (fxand dm (fxshl 1 tid)) 0)) (fx= u 1)\n"
+    "                   (fx= (fxand dm2 (fxshl 1 tid)) 0))\n"
+    "            (react-resub-loop h (fx+ i 1) n) nil))))))\n"
+    "(def- ref-map-sum ((ks (list i64)) (m (map i64 int)) (lo int) (hi int) (acc int)) -> int\n"
+    "  (if (null ks) acc\n"
+    "    (let ((v (get m (car ks))))\n"
+    "      (ref-map-sum (cdr ks) m lo hi (if (and (<= lo v) (<= v hi)) (+ acc v) acc)))))\n"
+    "(def- fuzz-loop ((h int) (sid i64) (ref (map i64 int)) (i i64) (n i64) (seed i64)) -> bool (!io !ffi)\n"
+    "  (if (fx>= i n) t\n"
+    "    (let* ((s1 (prng-next seed)) (op (fxmod s1 3)) (s2 (prng-next s1))\n"
+    "           (pk (fxmod s2 12)) (s3 (prng-next s2))\n"
+    "           (v (cond ((fx= (fxmod s3 5) 0) 9000000000000000000)\n"
+    "                    ((fx= (fxmod s3 5) 1) -9000000000000000000)\n"
+    "                    (t (- (fxmod s3 2000) 1000))))\n"
+    "           (ref2 (if (fx= op 0) (let ((_ (react/react-del h 1 pk))) (del ref pk))\n"
+    "                   (let ((_ (react/react-put-i64 h 1 pk v))) (put ref pk v))))\n"
+    "           (_ (react/react-poll-dirty h sid))\n"
+    "           (got (react-sum-128 (react/react-result-i64 h sid) (react/react-result-aux h sid)))\n"
+    "           (exp (ref-map-sum (map-keys ref2) ref2 -9223372036854775808 9223372036854775807 0)))\n"
+    "      (assert! (= got exp) (cat \"reactive fuzz seed \" (str i)))\n"
+    "      (fuzz-loop h sid ref2 (fx+ i 1) n s3))))\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
+    "  (let* ((h (react/react-open)) (imax 9223372036854775807) (imin -9223372036854775808)\n"
+    "         (s (react/react-subscribe-table h 0 3 imin imax)))\n"
+    "    (assert! (fx> s 0) \"sub\")\n"
+    "    (react/react-put-i64 h 0 1 imin) (react/react-put-i64 h 0 2 -1)\n"
+    "    (assert! (fx= (react/react-poll-dirty h s) 1) \"dirty neg\")\n"
+    "    (assert! (= (react-sum-128 (react/react-result-i64 h s) (react/react-result-aux h s)) (- imin 1)) \"neg-1\")\n"
+    "    (react/react-put-i64 h 0 3 imin) (react/react-poll-dirty h s)\n"
+    "    (assert! (= (react-sum-128 (react/react-result-i64 h s) (react/react-result-aux h s)) (+ (* 2 imin) -1)) \"2*imin-1\")\n"
+    "    (react/react-del h 0 1) (react/react-del h 0 2) (react/react-del h 0 3)\n"
+    "    (react/react-put-i64 h 0 1 imax) (react/react-put-i64 h 0 2 imax) (react/react-poll-dirty h s)\n"
+    "    (assert! (= (react-sum-128 (react/react-result-i64 h s) (react/react-result-aux h s)) (* 2 imax)) \"2*imax\")\n"
+    "    (let ((dm (react/react-dirty-mask h)))\n"
+    "      (assert! (fx= (react/react-del h 0 99999) 0) \"del-absent\")\n"
+    "      (assert! (fx= (react/react-dirty-mask h) dm) \"dm-unchanged\"))\n"
+    "    (react/react-unsubscribe h s)\n"
+    "    (assert! (react-resub-loop h 0 100) \"100-resub\")\n"
+    "    (react/react-close h)\n"
+    "    (let* ((h2 (react/react-open)) (s2 (react/react-subscribe-table h2 1 3 imin imax)))\n"
+    "      (assert! (fuzz-loop h2 s2 (map) 0 100 5555) \"100-seed-fuzz\")\n"
+    "      (react/react-close h2))\n"
+    "    (assert! (and (fx= (react/react-revision 0) -1) (fx= (react/react-dirty-mask 0) -1)\n"
+    "                  (fx= (react/react-put-i64 0 0 1 1) -1) (fx= (react/react-del 0 0 1) -1)\n"
+    "                  (fx= (react/react-close 0) 0)) \"null-handle\")\n"
+    "    0))\n"))
+
+;; Compile and run the embed_reactive regression + 100-seed fuzz driver inside a scratch directory.
+(def- test-reactive-in-scratch ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (cat dir "/react_drv.aln"))
+         (bin (cat dir "/react_drv"))
+         (_ (assert! (sh/write-atomic src (reactive-driver-src) nil) "write react_drv.aln"))
+         (r1 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" src
+                                "--link-exe" bin "-O2" "--caps" "io,ffi") ""))
+         (_ (assert! (fx= (at r1 0) 0)
+                     (cat "compile react_drv failed: " (at r1 2))))
+         (r2 (sh/exec-cmd (list bin) "")))
+    (assert! (fx= (at r2 0) 0)
+             (cat "run react_drv failed: " (at r2 2)))))
+
+;; Run all Wave 7 Track 4 Bug Swarm Cycle 3 regression and fuzz tests.
+(def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (print "=== AlienDB Wave 7 Track 4 Bug Swarm Cycle 3 Suite ===")
+  (test-ssi-abort-idempotency)
+  (test-ssi-cycles-and-ranges)
+  (fuzz-ssi-loop 0 100 1337)
+  (print "  [PASS] SSI regressions (S1) + 3-txn cycle + 61-bit ranges + 100-seed fuzzer")
+  (test-fts-regressions)
+  (let* ((base-fts (fts/fts-encode (fts/fts-build (fts/fts-config-default)
+                                     (vec "alpha beta gamma" "beta delta" "alpha epsilon"))))
+         (_ (fuzz-afts-loop base-fts 0 300 9001)))
+    (print "  [PASS] FTS regressions (F1-F4) + 300-seed AFTS binary codec fuzzer"))
+  (test-jsonb-regressions)
+  (let* ((base-jb (jb/jsonb-to-u8-vec
+                    (ok-jb (jb/jsonb-parse "{\"a\":1,\"b\":[true,null,-42,3.14,\"hi\"],\"c\":{\"k\":\"v\"}}"))))
+         (_ (fuzz-ajnb-loop base-jb 0 300 7777)))
+    (print "  [PASS] JSONB regressions (J1-J3) + 300-seed AJNB binary codec fuzzer"))
+  (test-mtls-validation)
+  (print "  [PASS] acr_mtls framing/bounds validation (M1)")
+  (assert! (in-storage-scratch "Reactive" test-reactive-in-scratch) "embed_reactive failed")
+  (print "  [PASS] embed_reactive 128-bit neg/pos SUM, 100x resub, NULL safety + 100-seed fuzzer")
+  (print "W7_BUGSWARM_C3_ALL_PASS")
+  0)

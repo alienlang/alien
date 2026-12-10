@@ -1,0 +1,2 @@
+;; regress: modes=o1,o2,gc64k,eval
+(def main () (list (fxshl 3 70) (fxshl 3 -62) (fxshr 4096 66) (fxshr -4096 -61) (fxshl 1 -1000000000000000000000001) (fxshr 1024 98765432109876543210)))

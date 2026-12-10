@@ -1,0 +1,1347 @@
+;;; ml.cuda_gbdt_oblivious -- Pure-Alien GPU Oblivious (Symmetric) GBDT PTX Engine (sm_80..sm_100).
+;;;
+;;; 100% pure (--caps none, zero dynamic effects, zero C++ edits) GPU-native CatBoost-style Oblivious GBDT
+;;; training and branchless inference engine with bit-exact A/B/A determinism via 64-bit
+;;; fixed-point integer (s64) histogram accumulation:
+;;;   1. gbdt_quantize_u8         : binary-search quantize [F, N] f32 -> packed u8x4 [F, ceil(N/4)].
+;;;   2. gbdt_grad_hess_bce / mse : fused sigmoid/MSE gradient + Hessian -> interleaved s32 (g_q, h_q).
+;;;   3. gbdt_zero_u64            : vectorized zeroing for CUDA-Graph-resident histogram/leaf buffers.
+;;;   4. gbdt_hist_build_u8       : 32 KiB SMEM-privatized s64 histogram builder over packed u8x4
+;;;                                 column-major features with automatic leaf-chunking (D in 1..8,
+;;;                                 n_bins in 2..128) and associative s64 global flush (bit-exact).
+;;;   5. gbdt_find_best_split     : FP64 Hillis-Steele prefix scan + exact L2-regularized Newton
+;;;                                 oblivious split gain across all (feature, bin) candidates.
+;;;   6. gbdt_advance_leaf_id     : coalesced 4-row-per-thread bit-shift leaf index update.
+;;;   7. gbdt_leaf_totals         : SMEM-privatized s64 final-leaf (G, H) totals (D in 1..8).
+;;;   8. gbdt_compute_leaf_vals   : FP64 Newton leaf weights -lr * G / (H + l2) with min_hess guard.
+;;;   9. gbdt_apply_leaf_vals     : coalesced in-place prediction margin update preds[i] += val[lf].
+;;;  10. gbdt_oblivious_infer_u8  : branchless multi-tree oblivious inference over packed u8x4.
+
+(module ml.cuda_gbdt_oblivious
+  (import str :as s)
+  (import ml.cuda_moe_route_fused :as mr)
+
+  (export GbdtCudaCfg make-gbdtcudacfg gbdtcudacfg-p
+          gbdtcudacfg-n-rows gbdtcudacfg-n-feats gbdtcudacfg-n-bins
+          gbdtcudacfg-depth gbdtcudacfg-n-tiles gbdtcudacfg-loss
+          gbdtcudacfg-scale-bits gbdtcudacfg-inv-scale-bits
+          gbdtcudacfg-l2-bits gbdtcudacfg-min-hess-bits
+          gbdtcudacfg-lr-bits gbdtcudacfg-eps-bits
+          GbdtKSpec make-gbdtkspec gbdtkspec-p
+          gbdtkspec-name gbdtkspec-ptx gbdtkspec-threads
+          GbdtPlan make-gbdtplan gbdtplan-p
+          gbdtplan-lines gbdtplan-out-regs gbdtplan-out-names gbdtplan-regs
+          GbdtHandle make-gbdthandle gbdthandle-p
+          gbdthandle-pid gbdthandle-plan gbdthandle-kids
+          gbdt-f32-bits-scale-default gbdt-f32-bits-inv-scale-default
+          gbdt-f32-bits-eps-default gbdt-f32-bits-one
+          gbdt-arch-ok-p gbdt-cfg-ok-p gbdt-n-words gbdt-pow2 gbdt-leaf-chunk
+          gbdt-quantize-name gbdt-grad-hess-name gbdt-zero-u64-name
+          gbdt-hist-build-name gbdt-find-split-name gbdt-advance-leaf-name
+          gbdt-leaf-totals-name gbdt-compute-leaves-name gbdt-apply-leaves-name
+          gbdt-pick-feat-name gbdt-advance-leaf-dev-name gbdt-zero-u32-name gbdt-infer-name
+          gbdt-quantize-ptx-for gbdt-quantize-ptx
+          gbdt-grad-hess-ptx-for gbdt-grad-hess-ptx
+          gbdt-zero-u64-ptx-for gbdt-zero-u64-ptx
+          gbdt-hist-build-ptx-for gbdt-hist-build-ptx
+          gbdt-find-split-ptx-for gbdt-find-split-ptx
+          gbdt-advance-leaf-ptx-for gbdt-advance-leaf-ptx
+          gbdt-leaf-totals-ptx-for gbdt-leaf-totals-ptx
+          gbdt-compute-leaves-ptx-for gbdt-compute-leaves-ptx
+          gbdt-apply-leaves-ptx-for gbdt-apply-leaves-ptx
+          gbdt-pick-feat-ptx-for gbdt-pick-feat-ptx
+          gbdt-advance-leaf-dev-ptx-for gbdt-advance-leaf-dev-ptx
+          gbdt-zero-u32-ptx-for gbdt-zero-u32-ptx
+          gbdt-infer-ptx-for gbdt-infer-ptx
+          gbdt-all-kernels-for gbdt-all-kernels
+          gbdt-quantize-plan-build gbdt-quantize-plan-compile!
+          gbdt-level-plan-build gbdt-level-plan-compile!
+          gbdt-leaf-apply-plan-build gbdt-leaf-apply-plan-compile!
+          gbdt-tree-train-plan-build gbdt-tree-train-plan-compile!
+          gbdt-infer-plan-build gbdt-infer-plan-compile!
+          gbdt-plan-free!)
+
+  (defstruct GbdtCudaCfg
+    (n-rows i64)
+    (n-feats i64)
+    (n-bins i64)
+    (depth i64)
+    (n-tiles i64)
+    (loss sym)
+    (scale-bits i64)
+    (inv-scale-bits i64)
+    (l2-bits i64)
+    (min-hess-bits i64)
+    (lr-bits i64)
+    (eps-bits i64))
+
+  (defstruct GbdtKSpec
+    (name str)
+    (ptx str)
+    (threads i64))
+
+  (defstruct GbdtPlan
+    (lines (list str))
+    (out-regs (list i64))
+    (out-names (list str))
+    (regs i64))
+
+  (defstruct GbdtHandle
+    (pid i64)
+    (plan GbdtPlan)
+    (kids (map str i64)))
+
+  ;; Default fixed-point scale 2^22 = 4194304.0 (0x4a800000), inv = 2^-22 (0x34800000),
+  ;; eps = 1e-6 (0x358637bd), one = 1.0 (0x3f800000).
+  (def gbdt-f32-bits-scale-default () -> i64 1249902592)
+  (def gbdt-f32-bits-inv-scale-default () -> i64 880803840)
+  (def gbdt-f32-bits-eps-default () -> i64 897988541)
+  (def gbdt-f32-bits-one () -> i64 1065353216)
+
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  (def gbdt-n-words ((n i64)) -> i64 (ceil-div n 4))
+
+  (def gbdt-pow2 ((d i64)) -> i64
+    (if (fx<= d 0) 1 (fx* 2 (gbdt-pow2 (fx- d 1)))))
+
+  ;; Static SMEM holds 2048 (g64, h64) pairs = 32 KiB.
+  (def gbdt-leaf-chunk ((n-leaves i64) (n-bins i64)) -> i64
+    (let ((mx (fx/ 2048 n-bins)))
+      (cond
+        ((fx< mx 1) 1)
+        ((fx< n-leaves mx) n-leaves)
+        (t mx))))
+
+  (def gbdt-arch-ok-p ((arch str)) -> bool
+    (or (equal arch "sm_80") (equal arch "sm_86")
+        (equal arch "sm_90") (equal arch "sm_100")))
+
+  ;; True iff b is a valid 32-bit IEEE-754 finite f32 bit pattern (not NaN or +/-Inf).
+  (def- f32-bits-finite-p ((b i64)) -> bool
+    (and (fx>= b 0) (fx<= b 4294967295) (fx< (fxand (fxshr b 23) 255) 255)))
+
+  ;; Slow path for non-negative f32 bit patterns when any of the 4 fields has sign bit set (only -0.0 is valid).
+  (def- nonneg-f32-4-slow ((a i64) (b i64) (c i64) (d i64)) -> bool
+    (and (or (and (fx>= a 0) (fx< a 2139095040)) (fx= a 2147483648))
+         (or (and (fx>= b 0) (fx< b 2139095040)) (fx= b 2147483648))
+         (or (and (fx>= c 0) (fx< c 2139095040)) (fx= c 2147483648))
+         (or (and (fx>= d 0) (fx< d 2139095040)) (fx= d 2147483648))))
+
+  ;; True iff GbdtCudaCfg satisfies all host and device PTX dimension, overflow, and finite-hyperparameter bounds.
+  (def gbdt-cfg-ok-p ((c GbdtCudaCfg)) -> bool
+    (let ((nr (gbdtcudacfg-n-rows c))
+          (nf (gbdtcudacfg-n-feats c))
+          (nb (gbdtcudacfg-n-bins c))
+          (dep (gbdtcudacfg-depth c))
+          (nt (gbdtcudacfg-n-tiles c))
+          (loss (gbdtcudacfg-loss c))
+          (sc (gbdtcudacfg-scale-bits c))
+          (isc (gbdtcudacfg-inv-scale-bits c))
+          (l2 (gbdtcudacfg-l2-bits c))
+          (mh (gbdtcudacfg-min-hess-bits c))
+          (lr (gbdtcudacfg-lr-bits c))
+          (ep (gbdtcudacfg-eps-bits c)))
+      (and (fx> nr 0) (fx<= nr 1073741823)
+           (fx> nf 0) (fx<= nf 1073741823)
+           (fx>= nb 2) (fx<= nb 128)
+           (fx>= dep 1) (fx<= dep 8)
+           (fx>= nt 1) (fx<= nt 1073741823)
+           (fx<= (fx* nf (fx* (fxshl 1 (fx- dep 1)) nb)) 1073741823)
+           (or (eq loss 'bce) (eq loss 'mse))
+           (fx> sc 0) (fx< sc 2139095040)
+           (fx> isc 0) (fx< isc 2139095040)
+           (if (fx= (fxand (fxor (fxor l2 mh) (fxor lr ep)) -2147483648) 0)
+             (and (fx< l2 2139095040) (fx< mh 2139095040) (fx< lr 2139095040) (fx< ep 2139095040))
+             (nonneg-f32-4-slow l2 mh lr ep)))))
+
+  ;; Emits PTX blockDim == (bx, 1, 1) fail-closed trap using scratch u32 register r (placed before param loads).
+  (def- ptx-guard-ntid ((r str) (bx i64)) -> str
+    (cat "  mov.u32 " r ", %ntid.x; setp.ne.u32 %p0, " r ", " (str bx) "; @%p0 trap;\n"
+         "  mov.u32 " r ", %ntid.y; setp.ne.u32 %p0, " r ", 1; @%p0 trap;\n"
+         "  mov.u32 " r ", %ntid.z; setp.ne.u32 %p0, " r ", 1; @%p0 trap;"))
+
+  ;; Emits PTX 1D gridDim upper-bound trap (nctaid.y==1, nctaid.z==1, nctaid.x <= max-gx) using scratch u32 reg r.
+  (def- ptx-guard-grid1d ((r str) (max-gx i64)) -> str
+    (cat "  mov.u32 " r ", %nctaid.y; setp.ne.u32 %p0, " r ", 1; @%p0 trap;\n"
+         "  mov.u32 " r ", %nctaid.z; setp.ne.u32 %p0, " r ", 1; @%p0 trap;\n"
+         "  mov.u32 " r ", %nctaid.x; setp.gt.u32 %p0, " r ", " (str max-gx) "; @%p0 trap;"))
+
+  (def- check-arch! ((who str) (arch str)) -> str
+    (if (gbdt-arch-ok-p arch) arch (error (cat who ": unsupported arch " arch))))
+
+  (def- check-cfg! ((who str) (c GbdtCudaCfg)) -> GbdtCudaCfg
+    (if (gbdt-cfg-ok-p c) c (error (cat who ": invalid GbdtCudaCfg"))))
+
+  (def- ptx-hdr ((arch str)) -> str
+    (let ((ver (if (equal arch "sm_100") "8.6" "7.8")))
+      (cat ".version " ver "\n.target " arch "\n.address_size 64\n\n")))
+
+  ;; Joins PTX lines in a single O(N) linear pass.
+  (def- join-lines ((xs (list str))) -> str
+    (string-join xs "\n"))
+
+  ;; Kernel names
+  (def gbdt-quantize-name () -> str "gbdt_quantize_u8")
+  (def gbdt-grad-hess-name ((loss sym)) -> str
+    (if (eq loss 'mse) "gbdt_grad_hess_mse" "gbdt_grad_hess_bce"))
+  (def gbdt-zero-u64-name () -> str "gbdt_zero_u64")
+  (def gbdt-hist-build-name () -> str "gbdt_hist_build_u8")
+  (def gbdt-find-split-name () -> str "gbdt_find_best_split")
+  (def gbdt-advance-leaf-name () -> str "gbdt_advance_leaf_id")
+  (def gbdt-leaf-totals-name () -> str "gbdt_leaf_totals")
+  (def gbdt-compute-leaves-name () -> str "gbdt_compute_leaf_vals")
+  (def gbdt-apply-leaves-name () -> str "gbdt_apply_leaf_vals")
+  (def gbdt-pick-feat-name () -> str "gbdt_pick_best_feat")
+  (def gbdt-advance-leaf-dev-name () -> str "gbdt_advance_leaf_dev")
+  (def gbdt-zero-u32-name () -> str "gbdt_zero_u32")
+  (def gbdt-infer-name () -> str "gbdt_oblivious_infer_u8")
+
+  ;; =========================================================================
+  ;; 1. gbdt_quantize_u8: [F, N] f32 + cuts [F, n_bins-1] f32 -> packed u8x4 [F, N_words]
+  ;; Grid: (ceil(N_words / 256), F, 1), Block: 256.
+  ;; =========================================================================
+  (def gbdt-quantize-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-quantize-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_quantize_u8("
+          "  .param .u64 p_x, .param .u64 p_x_len,"
+          "  .param .u64 p_cuts, .param .u64 p_cuts_len,"
+          "  .param .u64 p_out, .param .u64 p_out_len,"
+          "  .param .u32 p_n, .param .u32 p_nwords, .param .u32 p_nfeats, .param .u32 p_nbins"
+          ") {"
+          "  .reg .u64 %px, %pxl, %pc, %pcl, %po, %pol, %req, %off, %addr;"
+          "  .reg .u32 %n, %nw, %nf, %nb, %nc, %f, %w, %tidx, %k, %r, %lo, %hi, %mid, %pack, %sh;"
+          "  .reg .f32 %xv, %cv;"
+          "  .reg .pred %p0, %p1;"
+          "  ld.param.u64 %px, [p_x]; ld.param.u64 %pxl, [p_x_len];"
+          "  ld.param.u64 %pc, [p_cuts]; ld.param.u64 %pcl, [p_cuts_len];"
+          "  ld.param.u64 %po, [p_out]; ld.param.u64 %pol, [p_out_len];"
+          "  ld.param.u32 %n, [p_n]; ld.param.u32 %nw, [p_nwords];"
+          "  ld.param.u32 %nf, [p_nfeats]; ld.param.u32 %nb, [p_nbins];"
+          (ptx-guard-ntid "%tidx" 256)
+          "  mov.u32 %tidx, %nctaid.z; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;"
+          "  mov.u32 %tidx, %nctaid.x; setp.gt.u32 %p0, %tidx, 16777215; @%p0 trap;"
+          "  setp.lt.u32 %p0, %nb, 2; @%p0 trap; setp.gt.u32 %p0, %nb, 256; @%p0 trap;"
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap; setp.gt.u32 %p0, %nw, 268435456; @%p0 trap;"
+          "  sub.u32 %nc, %nb, 1;"
+          "  mul.wide.u32 %req, %nf, %n; setp.lt.u64 %p0, %pxl, %req; @%p0 trap;"
+          "  mul.wide.u32 %req, %nf, %nc; setp.lt.u64 %p0, %pcl, %req; @%p0 trap;"
+          "  mul.wide.u32 %req, %nf, %nw; setp.lt.u64 %p0, %pol, %req; @%p0 trap;"
+          "  mov.u32 %f, %ctaid.y;"
+          "  setp.ge.u32 %p0, %f, %nf; @%p0 bra Q_RET;"
+          "  mov.u32 %tidx, %tid.x; mov.u32 %w, %ctaid.x; mad.lo.u32 %w, %w, 256, %tidx;"
+          "  setp.ge.u32 %p0, %w, %nw; @%p0 bra Q_RET;"
+          "  mov.u32 %pack, 0; mov.u32 %k, 0;"
+          "Q_KLOOP:"
+          "  setp.ge.u32 %p0, %k, 4; @%p0 bra Q_STORE;"
+          "  shl.b32 %r, %w, 2; add.u32 %r, %r, %k;"
+          "  setp.ge.u32 %p0, %r, %n; @%p0 bra Q_NEXTK;"
+          "  mul.wide.u32 %off, %f, %n; cvt.u64.u32 %req, %r; add.u64 %off, %off, %req;"
+          "  shl.b64 %off, %off, 2; add.u64 %addr, %px, %off; ld.global.f32 %xv, [%addr];"
+          "  mov.u32 %lo, 0; mov.u32 %hi, %nc;"
+          "Q_BSEARCH:"
+          "  setp.ge.u32 %p0, %lo, %hi; @%p0 bra Q_PACK;"
+          "  add.u32 %mid, %lo, %hi; shr.u32 %mid, %mid, 1;"
+          "  mul.wide.u32 %off, %f, %nc; cvt.u64.u32 %req, %mid; add.u64 %off, %off, %req;"
+          "  shl.b64 %off, %off, 2; add.u64 %addr, %pc, %off; ld.global.f32 %cv, [%addr];"
+          "  setp.gt.f32 %p1, %xv, %cv;"
+          "  @%p1 add.u32 %lo, %mid, 1;"
+          "  @!%p1 mov.u32 %hi, %mid;"
+          "  bra Q_BSEARCH;"
+          "Q_PACK:"
+          "  shl.b32 %sh, %k, 3; shl.b32 %lo, %lo, %sh; or.b32 %pack, %pack, %lo;"
+          "Q_NEXTK:"
+          "  add.u32 %k, %k, 1; bra Q_KLOOP;"
+          "Q_STORE:"
+          "  mul.wide.u32 %off, %f, %nw; cvt.u64.u32 %req, %w; add.u64 %off, %off, %req;"
+          "  shl.b64 %off, %off, 2; add.u64 %addr, %po, %off; st.global.u32 [%addr], %pack;"
+          "Q_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-quantize-ptx () -> str (gbdt-quantize-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 2. gbdt_grad_hess_{bce,mse}: preds, labels, weights -> interleaved s32 (g_q, h_q)
+  ;; Grid: (ceil(N / 256), 1, 1), Block: 256.
+  ;; =========================================================================
+  (def gbdt-grad-hess-ptx-for ((arch str) (loss sym)) -> str
+    (let ((_a (check-arch! "gbdt-grad-hess-ptx-for" arch))
+          (nm (gbdt-grad-hess-name loss))
+          (is-mse (eq loss 'mse)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          (cat ".visible .entry " nm "(")
+          "  .param .u64 p_pred, .param .u64 p_pred_len,"
+          "  .param .u64 p_y, .param .u64 p_y_len,"
+          "  .param .u64 p_w, .param .u64 p_w_len,"
+          "  .param .u64 p_gh, .param .u64 p_gh_len,"
+          "  .param .u32 p_n, .param .u32 p_scale_bits, .param .u32 p_eps_bits"
+          ") {"
+          "  .reg .u64 %pp, %ppl, %py, %pyl, %pw, %pwl, %pgh, %pghl, %req, %off, %addr;"
+          "  .reg .u32 %n, %sb, %eb, %i, %tidx;"
+          "  .reg .s32 %gq, %hq;"
+          "  .reg .f32 %z, %y, %w, %sc, %eps, %p, %om, %g, %h, %t;"
+          "  .reg .pred %p0;"
+          "  ld.param.u64 %pp, [p_pred]; ld.param.u64 %ppl, [p_pred_len];"
+          "  ld.param.u64 %py, [p_y]; ld.param.u64 %pyl, [p_y_len];"
+          "  ld.param.u64 %pw, [p_w]; ld.param.u64 %pwl, [p_w_len];"
+          "  ld.param.u64 %pgh, [p_gh]; ld.param.u64 %pghl, [p_gh_len];"
+          "  ld.param.u32 %n, [p_n]; ld.param.u32 %sb, [p_scale_bits]; ld.param.u32 %eb, [p_eps_bits];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap;"
+          "  cvt.u64.u32 %req, %n; "
+          "  setp.lt.u64 %p0, %ppl, %req; @%p0 trap;"
+          "  setp.lt.u64 %p0, %pyl, %req; @%p0 trap;"
+          "  setp.lt.u64 %p0, %pwl, %req; @%p0 trap;"
+          "  shl.b64 %req, %req, 1; setp.lt.u64 %p0, %pghl, %req; @%p0 trap;"
+          "  mov.u32 %tidx, %tid.x; mov.u32 %i, %ctaid.x; mad.lo.u32 %i, %i, 256, %tidx;"
+          "  setp.ge.u32 %p0, %i, %n; @%p0 bra GH_RET;"
+          "  mov.b32 %sc, %sb; mov.b32 %eps, %eb;"
+          "  cvt.u64.u32 %off, %i; shl.b64 %off, %off, 2;"
+          "  add.u64 %addr, %pp, %off; ld.global.f32 %z, [%addr];"
+          "  add.u64 %addr, %py, %off; ld.global.f32 %y, [%addr];"
+          "  add.u64 %addr, %pw, %off; ld.global.f32 %w, [%addr];"
+          (if is-mse
+            "  sub.f32 %t, %z, %y; mul.f32 %g, %w, %t; mov.f32 %h, %w;"
+            (join-lines (list
+              "  max.NaN.f32 %z, %z, 0fC1A00000; min.NaN.f32 %z, %z, 0f41A00000;"
+              "  neg.f32 %t, %z; mul.f32 %t, %t, 0f3FB8AA3B; ex2.approx.f32 %t, %t;"
+              "  add.f32 %t, %t, 0f3F800000; rcp.approx.f32 %p, %t;"
+              "  sub.f32 %om, 0f3F800000, %p; sub.f32 %t, %p, %y; mul.f32 %g, %w, %t;"
+              "  mul.f32 %t, %p, %om; max.NaN.f32 %t, %t, %eps; mul.f32 %h, %w, %t;")))
+          "  mul.f32 %g, %g, %sc; max.NaN.f32 %g, %g, 0fCEFF0000; min.NaN.f32 %g, %g, 0f4EFF0000;"
+          "  mul.f32 %h, %h, %sc; max.NaN.f32 %h, %h, 0f00000000; min.NaN.f32 %h, %h, 0f4EFF0000;"
+          "  setp.eq.f32 %p0, %g, %g; setp.eq.and.f32 %p0, %h, %h, %p0;"
+          "  selp.f32 %g, %g, 0f00000000, %p0; selp.f32 %h, %h, 0f00000000, %p0;"
+          "  cvt.rni.s32.f32 %gq, %g; cvt.rni.s32.f32 %hq, %h;"
+          "  shl.b64 %off, %off, 1; add.u64 %addr, %pgh, %off;"
+          "  st.global.v2.s32 [%addr], {%gq, %hq};"
+          "GH_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-grad-hess-ptx ((loss sym)) -> str (gbdt-grad-hess-ptx-for "sm_80" loss))
+
+  ;; =========================================================================
+  ;; 3. gbdt_zero_u64: zero n_u64 64-bit elements (stored in i32[2*n_u64]).
+  ;; Grid: (ceil(n_u64 / 256), 1, 1), Block: 256.
+  ;; =========================================================================
+  (def gbdt-zero-u64-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-zero-u64-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_zero_u64("
+          "  .param .u64 p_buf, .param .u64 p_buf_len, .param .u32 p_nu64"
+          ") {"
+          "  .reg .u64 %pb, %pbl, %req, %off, %addr;"
+          "  .reg .u32 %n, %i, %tidx;"
+          "  .reg .pred %p0;"
+          "  ld.param.u64 %pb, [p_buf]; ld.param.u64 %pbl, [p_buf_len]; ld.param.u32 %n, [p_nu64];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
+          "  cvt.u64.u32 %req, %n; shl.b64 %req, %req, 1; setp.lt.u64 %p0, %pbl, %req; @%p0 trap;"
+          "  mov.u32 %tidx, %tid.x; mov.u32 %i, %ctaid.x; mad.lo.u32 %i, %i, 256, %tidx;"
+          "  setp.ge.u32 %p0, %i, %n; @%p0 bra Z_RET;"
+          "  cvt.u64.u32 %off, %i; shl.b64 %off, %off, 3; add.u64 %addr, %pb, %off;"
+          "  st.global.u64 [%addr], 0;"
+          "Z_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-zero-u64-ptx () -> str (gbdt-zero-u64-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 4. gbdt_hist_build_u8: 32 KiB SMEM-privatized s64 histogram over packed u8x4 [F, N_words].
+  ;; Grid: (n_feats, n_tiles, ceil(n_leaves / leaf_chunk)), Block: 256.
+  ;; hist_out layout: [n_feats, n_leaves, n_bins, 2] of u64 (16 B per (f, leaf, bin)).
+  ;; =========================================================================
+  (def- ptx-bfly-u64-step ((d i64)) -> (list str)
+    (let ((ds (str d)))
+      (list "  mov.b64 {%glo, %ghi}, %ag; mov.b64 {%hlo, %hhi}, %ah;"
+            (cat "  shfl.sync.bfly.b32 %oglo, %glo, " ds ", 31, 0xffffffff; shfl.sync.bfly.b32 %oghi, %ghi, " ds ", 31, 0xffffffff;")
+            "  mov.b64 %tg, {%oglo, %oghi}; add.u64 %ag, %ag, %tg;"
+            (cat "  shfl.sync.bfly.b32 %ohlo, %hlo, " ds ", 31, 0xffffffff; shfl.sync.bfly.b32 %ohhi, %hhi, " ds ", 31, 0xffffffff;")
+            "  mov.b64 %th, {%ohlo, %ohhi}; add.u64 %ah, %ah, %th;")))
+
+  (def- ptx-bfly-u64-warp () -> str
+    (join-lines (append (ptx-bfly-u64-step 16) (ptx-bfly-u64-step 8)
+                        (ptx-bfly-u64-step 4) (ptx-bfly-u64-step 2) (ptx-bfly-u64-step 1))))
+
+  (def gbdt-hist-build-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-hist-build-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_hist_build_u8("
+          "  .param .u64 p_qmat, .param .u64 p_qmat_len,"
+          "  .param .u64 p_lf, .param .u64 p_lf_len,"
+          "  .param .u64 p_gh, .param .u64 p_gh_len,"
+          "  .param .u64 p_hist, .param .u64 p_hist_len,"
+          "  .param .u32 p_n, .param .u32 p_nw, .param .u32 p_nf,"
+          "  .param .u32 p_nl, .param .u32 p_nb, .param .u32 p_wpt, .param .u32 p_lc"
+          ") {"
+          "  .shared .align 8 .u64 smem_gh[4096];"
+          "  .reg .u64 %pq, %pql, %plf, %plfl, %pgh, %pghl, %ph, %phl, %req, %off, %addr, %sbase, %sa;"
+          "  .reg .u64 %g64, %h64, %old, %ag, %ah, %tg, %th;"
+          "  .reg .u32 %n, %nw, %nf, %nl, %nb, %wpt, %lc, %f, %tile, %lstart, %lend, %lcnt, %nslots;"
+          "  .reg .u32 %tidx, %wid, %lane, %copies, %copy_id, %tot_slots, %wbase;"
+          "  .reg .u32 %s, %ws, %we, %w, %word, %k, %r, %lf, %bin, %slot, %nbm1, %pslot, %c, %cidx;"
+          "  .reg .u32 %mmask, %glo, %ghi, %hlo, %hhi, %oglo, %oghi, %ohlo, %ohhi;"
+          "  .reg .s32 %gi, %hi;"
+          "  .reg .pred %p0, %p1, %p2, %p3, %has_p, %all_same;"
+          (ptx-guard-ntid "%tidx" 256)
+          "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];"
+          "  ld.param.u64 %plf, [p_lf]; ld.param.u64 %plfl, [p_lf_len];"
+          "  ld.param.u64 %pgh, [p_gh]; ld.param.u64 %pghl, [p_gh_len];"
+          "  ld.param.u64 %ph, [p_hist]; ld.param.u64 %phl, [p_hist_len];"
+          "  ld.param.u32 %n, [p_n]; ld.param.u32 %nw, [p_nw]; ld.param.u32 %nf, [p_nf];"
+          "  ld.param.u32 %nl, [p_nl]; ld.param.u32 %nb, [p_nb];"
+          "  ld.param.u32 %wpt, [p_wpt]; ld.param.u32 %lc, [p_lc];"
+          "  setp.lt.u32 %p0, %nb, 2; @%p0 trap; setp.gt.u32 %p0, %nb, 128; @%p0 trap;"
+          "  setp.eq.u32 %p0, %nl, 0; @%p0 trap; setp.gt.u32 %p0, %nl, 256; @%p0 trap;"
+          "  setp.eq.u32 %p0, %lc, 0; @%p0 trap; setp.eq.u32 %p0, %wpt, 0; @%p0 trap;"
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap; setp.gt.u32 %p0, %nw, 268435456; @%p0 trap;"
+          "  mul.wide.u32 %req, %lc, %nb; setp.gt.u64 %p0, %req, 2048; @%p0 trap;"
+          "  mul.wide.u32 %req, %nf, %nw; setp.lt.u64 %p0, %pql, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %plfl, %req; @%p0 trap;"
+          "  shl.b64 %req, %req, 1; setp.lt.u64 %p0, %pghl, %req; @%p0 trap;"
+          "  mul.wide.u32 %req, %nf, %nl; shr.u64 %off, %req, 32; setp.ne.u64 %p0, %off, 0; @%p0 trap;"
+          "  cvt.u64.u32 %off, %nb; mul.lo.u64 %req, %req, %off;"
+          "  shl.b64 %req, %req, 2; setp.lt.u64 %p0, %phl, %req; @%p0 trap;"
+          "  mov.u32 %f, %ctaid.x; mov.u32 %tile, %ctaid.y; mov.u32 %tidx, %tid.x;"
+          "  shr.u32 %wid, %tidx, 5; and.b32 %lane, %tidx, 31;"
+          "  setp.ge.u32 %p0, %f, %nf; @%p0 bra HB_RET;"
+          "  mov.u32 %lstart, %ctaid.z; mul.wide.u32 %off, %lstart, %lc; cvt.u64.u32 %req, %nl;"
+          "  setp.ge.u64 %p0, %off, %req; @%p0 bra HB_RET;"
+          "  cvt.u32.u64 %lstart, %off;"
+          "  add.u32 %lend, %lstart, %lc; min.u32 %lend, %lend, %nl; sub.u32 %lcnt, %lend, %lstart;"
+          "  mul.lo.u32 %nslots, %lcnt, %nb; sub.u32 %nbm1, %nb, 1;"
+          "  // Warp-replicated SMEM copies in {1, 2, 4, 8} fitting inside 2048 slots (32 KiB)."
+          "  mov.u32 %copies, 1;"
+          "  setp.le.u32 %p0, %nslots, 1024; @%p0 mov.u32 %copies, 2;"
+          "  setp.le.u32 %p0, %nslots, 512;  @%p0 mov.u32 %copies, 4;"
+          "  setp.le.u32 %p0, %nslots, 256;  @%p0 mov.u32 %copies, 8;"
+          "  sub.u32 %c, %copies, 1; and.b32 %copy_id, %wid, %c;"
+          "  mul.lo.u32 %wbase, %copy_id, %nslots;"
+          "  mul.lo.u32 %tot_slots, %copies, %nslots;"
+          "  mov.u64 %sbase, smem_gh;"
+          "  mov.u32 %s, %tidx;"
+          "HB_ZERO:"
+          "  setp.ge.u32 %p0, %s, %tot_slots; @%p0 bra HB_ZDONE;"
+          "  cvt.u64.u32 %off, %s; shl.b64 %off, %off, 4; add.u64 %sa, %sbase, %off;"
+          "  st.shared.u64 [%sa], 0; st.shared.u64 [%sa+8], 0;"
+          "  add.u32 %s, %s, 256; bra HB_ZERO;"
+          "HB_ZDONE:"
+          "  bar.sync 0;"
+          "  mul.wide.u32 %off, %tile, %wpt; cvt.u64.u32 %req, %nw;"
+          "  setp.ge.u64 %p0, %off, %req; @%p0 bra HB_FLUSH_SYNC;"
+          "  cvt.u32.u64 %ws, %off; cvt.u64.u32 %addr, %wpt; add.u64 %off, %off, %addr; min.u64 %off, %off, %req; cvt.u32.u64 %we, %off;"
+          "  sub.u32 %c, %we, %ws; add.u32 %c, %c, 255; and.b32 %c, %c, 0xFFFFFF00; add.u32 %c, %ws, %c;"
+          "  add.u32 %w, %ws, %tidx;"
+          "HB_WLOOP:"
+          "  setp.ge.u32 %p0, %w, %c; @%p0 bra HB_FLUSH_SYNC;"
+          "  setp.lt.u32 %p3, %w, %we;"
+          "  mov.u32 %word, 0;"
+          "  @%p3 mul.wide.u32 %off, %f, %nw;"
+          "  @%p3 cvt.u64.u32 %req, %w;"
+          "  @%p3 add.u64 %off, %off, %req;"
+          "  @%p3 shl.b64 %off, %off, 2;"
+          "  @%p3 add.u64 %addr, %pq, %off;"
+          "  @%p3 ld.global.nc.u32 %word, [%addr];"
+          "  // Coalesce up to 4 rows within this word + warp all-same fast-path!"
+          "  mov.u32 %pslot, 0xFFFFFFFF; mov.u64 %ag, 0; mov.u64 %ah, 0; mov.u32 %k, 0;"
+          "HB_KLOOP:"
+          "  setp.ge.u32 %p0, %k, 4; @%p0 bra HB_KFLUSH;"
+          "  shl.b32 %r, %w, 2; add.u32 %r, %r, %k;"
+          "  setp.lt.u32 %p1, %r, %n; and.pred %p1, %p1, %p3;"
+          "  @!%p1 bra HB_KNEXT;"
+          "  cvt.u64.u32 %off, %r; shl.b64 %off, %off, 2; add.u64 %addr, %plf, %off;"
+          "  ld.global.nc.u32 %lf, [%addr];"
+          "  setp.lt.u32 %p1, %lf, %lstart; setp.ge.u32 %p2, %lf, %lend; or.pred %p1, %p1, %p2;"
+          "  @%p1 bra HB_KNEXT;"
+          "  and.b32 %bin, %word, 255; min.u32 %bin, %bin, %nbm1;"
+          "  shl.b64 %off, %off, 1; add.u64 %addr, %pgh, %off;"
+          "  ld.global.nc.v2.s32 {%gi, %hi}, [%addr];"
+          "  cvt.s64.s32 %g64, %gi; cvt.s64.s32 %h64, %hi;"
+          "  sub.u32 %slot, %lf, %lstart; mad.lo.u32 %slot, %slot, %nb, %bin;"
+          "  setp.eq.u32 %p1, %slot, %pslot; @%p1 bra HB_SAME_LOCAL;"
+          "  setp.ne.u32 %p2, %pslot, 0xFFFFFFFF; @!%p2 bra HB_SET_LOCAL;"
+          "  add.u32 %cidx, %wbase, %pslot; cvt.u64.u32 %off, %cidx; shl.b64 %off, %off, 4; add.u64 %sa, %sbase, %off;"
+          "  red.shared.add.u64 [%sa], %ag; red.shared.add.u64 [%sa+8], %ah;"
+          "HB_SET_LOCAL:"
+          "  mov.u32 %pslot, %slot; mov.u64 %ag, %g64; mov.u64 %ah, %h64; bra HB_KNEXT;"
+          "HB_SAME_LOCAL:"
+          "  add.u64 %ag, %ag, %g64; add.u64 %ah, %ah, %h64;"
+          "HB_KNEXT:"
+          "  shr.u32 %word, %word, 8; add.u32 %k, %k, 1; bra HB_KLOOP;"
+          "HB_KFLUSH:"
+          "  // Warp all-same fast-path: if all 32 lanes target the same valid pslot, butterfly-reduce!"
+          "  match.any.sync.b32 %mmask, %pslot, 0xffffffff;"
+          "  setp.eq.u32 %all_same, %mmask, 0xffffffff;"
+          "  setp.ne.u32 %has_p, %pslot, 0xFFFFFFFF;"
+          "  and.pred %all_same, %all_same, %has_p;"
+          "  @!%all_same bra HB_SCATTER_FLUSH;"
+          (ptx-bfly-u64-warp)
+          "  setp.eq.u32 %p1, %lane, 0; @!%p1 bra HB_WNEXT;"
+          "  add.u32 %cidx, %wbase, %pslot; cvt.u64.u32 %off, %cidx; shl.b64 %off, %off, 4; add.u64 %sa, %sbase, %off;"
+          "  red.shared.add.u64 [%sa], %ag; red.shared.add.u64 [%sa+8], %ah;"
+          "  bra HB_WNEXT;"
+          "HB_SCATTER_FLUSH:"
+          "  @!%has_p bra HB_WNEXT;"
+          "  add.u32 %cidx, %wbase, %pslot; cvt.u64.u32 %off, %cidx; shl.b64 %off, %off, 4; add.u64 %sa, %sbase, %off;"
+          "  red.shared.add.u64 [%sa], %ag; red.shared.add.u64 [%sa+8], %ah;"
+          "HB_WNEXT:"
+          "  add.u32 %w, %w, 256; bra HB_WLOOP;"
+          "HB_FLUSH_SYNC:"
+          "  bar.sync 0;"
+          "  mul.lo.u32 %s, %f, %nl; add.u32 %s, %s, %lstart; mul.wide.u32 %req, %s, %nb;"
+          "  mov.u32 %s, %tidx;"
+          "HB_FLUSH:"
+          "  setp.ge.u32 %p0, %s, %nslots; @%p0 bra HB_RET;"
+          "  mov.u64 %ag, 0; mov.u64 %ah, 0; mov.u32 %k, 0;"
+          "HB_CP_LOOP:"
+          "  setp.ge.u32 %p0, %k, %copies; @%p0 bra HB_CP_DONE;"
+          "  mad.lo.u32 %cidx, %k, %nslots, %s; cvt.u64.u32 %off, %cidx; shl.b64 %off, %off, 4;"
+          "  add.u64 %sa, %sbase, %off; ld.shared.u64 %g64, [%sa]; ld.shared.u64 %h64, [%sa+8];"
+          "  add.u64 %ag, %ag, %g64; add.u64 %ah, %ah, %h64;"
+          "  add.u32 %k, %k, 1; bra HB_CP_LOOP;"
+          "HB_CP_DONE:"
+          "  or.b64 %old, %ag, %ah; setp.eq.u64 %p1, %old, 0; @%p1 bra HB_FNEXT;"
+          "  cvt.u64.u32 %off, %s; add.u64 %off, %req, %off; shl.b64 %off, %off, 4;"
+          "  add.u64 %addr, %ph, %off;"
+          "  red.global.add.u64 [%addr], %ag;"
+          "  red.global.add.u64 [%addr+8], %ah;"
+          "HB_FNEXT:"
+          "  add.u32 %s, %s, 256; bra HB_FLUSH;"
+          "HB_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-hist-build-ptx () -> str (gbdt-hist-build-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 5. gbdt_find_best_split: FP64 Hillis-Steele prefix scan + oblivious Newton gain.
+  ;; Grid: (n_feats, 1, 1), Block: 128 (supports n_bins in 2..128).
+  ;; =========================================================================
+  (def gbdt-find-split-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-find-split-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_find_best_split("
+          "  .param .u64 p_hist, .param .u64 p_hist_len,"
+          "  .param .u64 p_cmask, .param .u64 p_cmask_len,"
+          "  .param .u64 p_bgain, .param .u64 p_bgain_len,"
+          "  .param .u64 p_bbin, .param .u64 p_bbin_len,"
+          "  .param .u32 p_nf, .param .u32 p_nl, .param .u32 p_nb,"
+          "  .param .u32 p_inv_scale_bits, .param .u32 p_l2_bits, .param .u32 p_minh_bits"
+          ") {"
+          "  .shared .align 8 .f64 smem_g[128];"
+          "  .shared .align 8 .f64 smem_h[128];"
+          "  .reg .u64 %ph, %phl, %pcm, %pcml, %pbg, %pbgl, %pbb, %pbbl, %req, %off, %addr;"
+          "  .reg .u64 %sbg, %sbh, %sa, %sb;"
+          "  .reg .s64 %g64, %h64;"
+          "  .reg .u32 %nf, %nl, %nb, %nbm1, %f, %tidx, %cm, %lf, %st, %j, %bb;"
+          "  .reg .u32 %isb, %l2b, %mhb;"
+          "  .reg .f32 %ft, %outg;"
+          "  .reg .f64 %inv_sc, %l2, %minh, %my_gain, %gv, %hv, %og, %oh, %lg, %lh;"
+          "  .reg .f64 %gr, %hr, %den, %bs, %sl, %sr, %dg, %bestg;"
+          "  .reg .pred %p0, %p1, %p2;"
+          (ptx-guard-ntid "%tidx" 128)
+          "  mov.u32 %tidx, %nctaid.y; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;"
+          "  mov.u32 %tidx, %nctaid.z; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;"
+          "  ld.param.u64 %ph, [p_hist]; ld.param.u64 %phl, [p_hist_len];"
+          "  ld.param.u64 %pcm, [p_cmask]; ld.param.u64 %pcml, [p_cmask_len];"
+          "  ld.param.u64 %pbg, [p_bgain]; ld.param.u64 %pbgl, [p_bgain_len];"
+          "  ld.param.u64 %pbb, [p_bbin]; ld.param.u64 %pbbl, [p_bbin_len];"
+          "  ld.param.u32 %nf, [p_nf]; ld.param.u32 %nl, [p_nl]; ld.param.u32 %nb, [p_nb];"
+          "  ld.param.u32 %isb, [p_inv_scale_bits]; ld.param.u32 %l2b, [p_l2_bits]; ld.param.u32 %mhb, [p_minh_bits];"
+          "  setp.lt.u32 %p0, %nb, 2; @%p0 trap; setp.gt.u32 %p0, %nb, 128; @%p0 trap;"
+          "  setp.eq.u32 %p0, %nl, 0; @%p0 trap; setp.gt.u32 %p0, %nl, 256; @%p0 trap;"
+          "  mul.wide.u32 %req, %nf, %nl; shr.u64 %off, %req, 32; setp.ne.u64 %p0, %off, 0; @%p0 trap;"
+          "  cvt.u64.u32 %off, %nb; mul.lo.u64 %req, %req, %off;"
+          "  shl.b64 %req, %req, 2; setp.lt.u64 %p0, %phl, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %nf; "
+          "  setp.lt.u64 %p0, %pcml, %req; @%p0 trap;"
+          "  setp.lt.u64 %p0, %pbgl, %req; @%p0 trap;"
+          "  setp.lt.u64 %p0, %pbbl, %req; @%p0 trap;"
+          "  mov.u32 %f, %ctaid.x; mov.u32 %tidx, %tid.x;"
+          "  setp.ge.u32 %p0, %f, %nf; @%p0 bra FS_RET;"
+          "  cvt.u64.u32 %off, %f; shl.b64 %off, %off, 2; add.u64 %addr, %pcm, %off;"
+          "  ld.global.u32 %cm, [%addr];"
+          "  setp.eq.u32 %p0, %cm, 0; @%p0 bra FS_SKIP;"
+          "  mov.b32 %ft, %isb; cvt.f64.f32 %inv_sc, %ft;"
+          "  mov.b32 %ft, %l2b; cvt.f64.f32 %l2, %ft;"
+          "  mov.b32 %ft, %mhb; cvt.f64.f32 %minh, %ft;"
+          "  sub.u32 %nbm1, %nb, 1;"
+          "  mov.u64 %sbg, smem_g; mov.u64 %sbh, smem_h;"
+          "  mov.f64 %my_gain, 0d0000000000000000;"
+          "  mov.u32 %lf, 0;"
+          "FS_LFLOOP:"
+          "  setp.ge.u32 %p0, %lf, %nl; @%p0 bra FS_REDUCE;"
+          "  setp.lt.u32 %p1, %tidx, %nb;"
+          "  mov.f64 %gv, 0d0000000000000000; mov.f64 %hv, 0d0000000000000000;"
+          "  @!%p1 bra FS_LD_DONE;"
+          "  mul.lo.u32 %j, %f, %nl; add.u32 %j, %j, %lf; mul.wide.u32 %off, %j, %nb;"
+          "  cvt.u64.u32 %req, %tidx; add.u64 %off, %off, %req; shl.b64 %off, %off, 4;"
+          "  add.u64 %addr, %ph, %off;"
+          "  ld.global.s64 %g64, [%addr]; ld.global.s64 %h64, [%addr+8];"
+          "  cvt.rn.f64.s64 %gv, %g64; mul.f64 %gv, %gv, %inv_sc;"
+          "  cvt.rn.f64.s64 %hv, %h64; mul.f64 %hv, %hv, %inv_sc;"
+          "FS_LD_DONE:"
+          "  cvt.u64.u32 %off, %tidx; shl.b64 %off, %off, 3;"
+          "  add.u64 %sa, %sbg, %off; st.shared.f64 [%sa], %gv;"
+          "  add.u64 %sb, %sbh, %off; st.shared.f64 [%sb], %hv;"
+          "  bar.sync 0;"
+          "  mov.u32 %st, 1;"
+          "FS_SCAN:"
+          "  setp.ge.u32 %p0, %st, %nb; @%p0 bra FS_SCANDONE;"
+          "  setp.ge.u32 %p1, %tidx, %st;"
+          "  mov.f64 %og, 0d0000000000000000; mov.f64 %oh, 0d0000000000000000;"
+          "  @!%p1 bra FS_SCAN_B1;"
+          "  sub.u32 %j, %tidx, %st; cvt.u64.u32 %off, %j; shl.b64 %off, %off, 3;"
+          "  add.u64 %addr, %sbg, %off; ld.shared.f64 %og, [%addr];"
+          "  add.u64 %addr, %sbh, %off; ld.shared.f64 %oh, [%addr];"
+          "FS_SCAN_B1:"
+          "  bar.sync 0;"
+          "  @%p1 add.f64 %gv, %gv, %og; @%p1 add.f64 %hv, %hv, %oh;"
+          "  st.shared.f64 [%sa], %gv; st.shared.f64 [%sb], %hv;"
+          "  bar.sync 0;"
+          "  shl.b32 %st, %st, 1; bra FS_SCAN;"
+          "FS_SCANDONE:"
+          "  setp.lt.u32 %p1, %tidx, %nbm1; @!%p1 bra FS_LFNEXT;"
+          "  cvt.u64.u32 %off, %nbm1; shl.b64 %off, %off, 3;"
+          "  add.u64 %addr, %sbg, %off; ld.shared.f64 %lg, [%addr];"
+          "  add.u64 %addr, %sbh, %off; ld.shared.f64 %lh, [%addr];"
+          "  sub.f64 %gr, %lg, %gv; sub.f64 %hr, %lh, %hv;"
+          "  setp.ge.f64 %p1, %hv, %minh; setp.ge.f64 %p2, %hr, %minh; and.pred %p1, %p1, %p2;"
+          "  @!%p1 bra FS_LFNEXT;"
+          "  add.f64 %den, %lh, %l2; setp.gt.f64 %p2, %den, 0d0000000000000000;"
+          "  mov.f64 %bs, 0d0000000000000000;"
+          "  @%p2 div.rn.f64 %bs, %lg, %den; @%p2 mul.f64 %bs, %lg, %bs;"
+          "  add.f64 %den, %hv, %l2; setp.gt.f64 %p2, %den, 0d0000000000000000; mov.f64 %sl, 0d0000000000000000;"
+          "  @!%p2 bra FS_SL0; div.rn.f64 %sl, %gv, %den; mul.f64 %sl, %gv, %sl;"
+          "FS_SL0:"
+          "  add.f64 %den, %hr, %l2; setp.gt.f64 %p2, %den, 0d0000000000000000; mov.f64 %sr, 0d0000000000000000;"
+          "  @!%p2 bra FS_SR0; div.rn.f64 %sr, %gr, %den; mul.f64 %sr, %gr, %sr;"
+          "FS_SR0:"
+          "  add.f64 %dg, %sl, %sr; sub.f64 %dg, %dg, %bs; add.f64 %my_gain, %my_gain, %dg;"
+          "FS_LFNEXT:"
+          "  bar.sync 0; add.u32 %lf, %lf, 1; bra FS_LFLOOP;"
+          "FS_REDUCE:"
+          "  setp.lt.u32 %p1, %tidx, %nbm1;"
+          "  @!%p1 mov.f64 %my_gain, 0dBFF0000000000000;"
+          "  cvt.u64.u32 %off, %tidx; shl.b64 %off, %off, 3; add.u64 %sa, %sbg, %off;"
+          "  st.shared.f64 [%sa], %my_gain;"
+          "  bar.sync 0;"
+          "  setp.ne.u32 %p0, %tidx, 0; @%p0 bra FS_RET;"
+          "  mov.f64 %bestg, 0dBFF0000000000000; mov.u32 %bb, 0; mov.u32 %j, 0;"
+          "FS_ARGMAX:"
+          "  setp.ge.u32 %p0, %j, %nbm1; @%p0 bra FS_WRITE;"
+          "  cvt.u64.u32 %off, %j; shl.b64 %off, %off, 3; add.u64 %addr, %sbg, %off;"
+          "  ld.shared.f64 %gv, [%addr];"
+          "  setp.gt.f64 %p1, %gv, %bestg;"
+          "  @%p1 mov.f64 %bestg, %gv; @%p1 mov.u32 %bb, %j;"
+          "  add.u32 %j, %j, 1; bra FS_ARGMAX;"
+          "FS_WRITE:"
+          "  cvt.rn.f32.f64 %outg, %bestg;"
+          "  cvt.u64.u32 %off, %f; shl.b64 %off, %off, 2;"
+          "  add.u64 %addr, %pbg, %off; st.global.f32 [%addr], %outg;"
+          "  add.u64 %addr, %pbb, %off; st.global.u32 [%addr], %bb;"
+          "  bra FS_RET;"
+          "FS_SKIP:"
+          "  setp.ne.u32 %p0, %tidx, 0; @%p0 bra FS_RET;"
+          "  cvt.u64.u32 %off, %f; shl.b64 %off, %off, 2;"
+          "  add.u64 %addr, %pbg, %off; st.global.f32 [%addr], 0fC0000000;"
+          "  add.u64 %addr, %pbb, %off; st.global.u32 [%addr], 0;"
+          "FS_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-find-split-ptx () -> str (gbdt-find-split-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 6. gbdt_advance_leaf_id: leaf_id[r] = (leaf_id[r] << 1) | (qmat[best_f, r] > best_b)
+  ;; Grid: (ceil(N_words / 256), 1, 1), Block: 256.
+  ;; =========================================================================
+  (def gbdt-advance-leaf-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-advance-leaf-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_advance_leaf_id("
+          "  .param .u64 p_qmat, .param .u64 p_qmat_len,"
+          "  .param .u64 p_lf, .param .u64 p_lf_len,"
+          "  .param .u32 p_n, .param .u32 p_nw, .param .u32 p_nf,"
+          "  .param .u32 p_bf, .param .u32 p_bb"
+          ") {"
+          "  .reg .u64 %pq, %pql, %plf, %plfl, %req, %off, %addr;"
+          "  .reg .u32 %n, %nw, %nf, %bf, %bb, %w, %tidx, %word, %k, %r, %lf, %bin, %bit;"
+          "  .reg .pred %p0, %p1;"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
+          "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];"
+          "  ld.param.u64 %plf, [p_lf]; ld.param.u64 %plfl, [p_lf_len];"
+          "  ld.param.u32 %n, [p_n]; ld.param.u32 %nw, [p_nw]; ld.param.u32 %nf, [p_nf];"
+          "  ld.param.u32 %bf, [p_bf]; ld.param.u32 %bb, [p_bb];"
+          "  shr.u32 %k, %n, 30; setp.ne.u32 %p0, %k, 0; @%p0 trap; setp.gt.u32 %p0, %nw, 268435456; @%p0 trap;"
+          "  mul.wide.u32 %req, %nf, %nw; setp.lt.u64 %p0, %pql, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %plfl, %req; @%p0 trap;"
+          "  setp.ge.u32 %p0, %bf, %nf; @%p0 trap;"
+          "  mov.u32 %tidx, %tid.x; mov.u32 %w, %ctaid.x; mad.lo.u32 %w, %w, 256, %tidx;"
+          "  setp.ge.u32 %p0, %w, %nw; @%p0 bra AL_RET;"
+          "  mul.wide.u32 %off, %bf, %nw; cvt.u64.u32 %req, %w; add.u64 %off, %off, %req;"
+          "  shl.b64 %off, %off, 2; add.u64 %addr, %pq, %off; ld.global.u32 %word, [%addr];"
+          "  mov.u32 %k, 0;"
+          "AL_KLOOP:"
+          "  setp.ge.u32 %p0, %k, 4; @%p0 bra AL_RET;"
+          "  shl.b32 %r, %w, 2; add.u32 %r, %r, %k;"
+          "  setp.ge.u32 %p0, %r, %n; @%p0 bra AL_RET;"
+          "  and.b32 %bin, %word, 255;"
+          "  setp.gt.u32 %p1, %bin, %bb; selp.u32 %bit, 1, 0, %p1;"
+          "  cvt.u64.u32 %off, %r; shl.b64 %off, %off, 2; add.u64 %addr, %plf, %off;"
+          "  ld.global.u32 %lf, [%addr]; shl.b32 %lf, %lf, 1; or.b32 %lf, %lf, %bit;"
+          "  st.global.u32 [%addr], %lf;"
+          "  shr.u32 %word, %word, 8; add.u32 %k, %k, 1; bra AL_KLOOP;"
+          "AL_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-advance-leaf-ptx () -> str (gbdt-advance-leaf-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 6b. gbdt_zero_u32: zero n u32 elements (leaf_id reset in CUDA Graph).
+  ;; Grid: (ceil(N / 256), 1, 1), Block: 256.
+  ;; =========================================================================
+  (def gbdt-zero-u32-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-zero-u32-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_zero_u32("
+          "  .param .u64 p_buf, .param .u64 p_buf_len, .param .u32 p_n"
+          ") {"
+          "  .reg .u64 %pb, %pbl, %req, %off, %addr;"
+          "  .reg .u32 %n, %i, %tidx;"
+          "  .reg .pred %p0;"
+          "  ld.param.u64 %pb, [p_buf]; ld.param.u64 %pbl, [p_buf_len]; ld.param.u32 %n, [p_n];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
+          "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %pbl, %req; @%p0 trap;"
+          "  mov.u32 %tidx, %tid.x; mov.u32 %i, %ctaid.x; mad.lo.u32 %i, %i, 256, %tidx;"
+          "  setp.ge.u32 %p0, %i, %n; @%p0 bra Z32_RET;"
+          "  cvt.u64.u32 %off, %i; shl.b64 %off, %off, 2; add.u64 %addr, %pb, %off;"
+          "  st.global.u32 [%addr], 0;"
+          "Z32_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-zero-u32-ptx () -> str (gbdt-zero-u32-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 6c. gbdt_pick_best_feat: 1-CTA deterministic argmax_f over best_gain[F] -> writes
+  ;;     out_feats[lvl] and out_bins[lvl] in device memory (0 host sync!).
+  ;; Grid: (1, 1, 1), Block: 1.
+  ;; =========================================================================
+  (def gbdt-pick-feat-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-pick-feat-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_pick_best_feat("
+          "  .param .u64 p_bg, .param .u64 p_bg_len,"
+          "  .param .u64 p_bb, .param .u64 p_bb_len,"
+          "  .param .u64 p_of, .param .u64 p_of_len,"
+          "  .param .u64 p_ob, .param .u64 p_ob_len,"
+          "  .param .u32 p_nf, .param .u32 p_lvl, .param .u32 p_depth"
+          ") {"
+          "  .reg .u64 %pbg, %pbgl, %pbb, %pbbl, %pof, %pofl, %pob, %pobl, %req, %off, %addr;"
+          "  .reg .u32 %nf, %lvl, %dep, %f, %bf, %bb, %cb;"
+          "  .reg .f32 %bestg, %cg;"
+          "  .reg .pred %p0, %p1;"
+          "  ld.param.u64 %pbg, [p_bg]; ld.param.u64 %pbgl, [p_bg_len];"
+          "  ld.param.u64 %pbb, [p_bb]; ld.param.u64 %pbbl, [p_bb_len];"
+          "  ld.param.u64 %pof, [p_of]; ld.param.u64 %pofl, [p_of_len];"
+          "  ld.param.u64 %pob, [p_ob]; ld.param.u64 %pobl, [p_ob_len];"
+          "  ld.param.u32 %nf, [p_nf]; ld.param.u32 %lvl, [p_lvl]; ld.param.u32 %dep, [p_depth];"
+          (ptx-guard-ntid "%f" 1)
+          (ptx-guard-grid1d "%f" 1)
+          "  setp.eq.u32 %p0, %nf, 0; @%p0 trap;"
+          "  cvt.u64.u32 %req, %nf; "
+          "  setp.lt.u64 %p0, %pbgl, %req; @%p0 trap;"
+          "  setp.lt.u64 %p0, %pbbl, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %dep; "
+          "  setp.lt.u64 %p0, %pofl, %req; @%p0 trap;"
+          "  setp.lt.u64 %p0, %pobl, %req; @%p0 trap;"
+          "  setp.ge.u32 %p0, %lvl, %dep; @%p0 trap;"
+          "  mov.f32 %bestg, 0fC0000000; mov.u32 %bf, 0; mov.u32 %bb, 0; mov.u32 %f, 0;"
+          "PF_LOOP:"
+          "  setp.ge.u32 %p0, %f, %nf; @%p0 bra PF_STORE;"
+          "  cvt.u64.u32 %off, %f; shl.b64 %off, %off, 2;"
+          "  add.u64 %addr, %pbg, %off; ld.global.f32 %cg, [%addr];"
+          "  setp.gt.f32 %p1, %cg, %bestg;"
+          "  @!%p1 bra PF_NEXT;"
+          "  mov.f32 %bestg, %cg; mov.u32 %bf, %f;"
+          "  add.u64 %addr, %pbb, %off; ld.global.u32 %bb, [%addr];"
+          "PF_NEXT:"
+          "  add.u32 %f, %f, 1; bra PF_LOOP;"
+          "PF_STORE:"
+          "  cvt.u64.u32 %off, %lvl; shl.b64 %off, %off, 2;"
+          "  add.u64 %addr, %pof, %off; st.global.u32 [%addr], %bf;"
+          "  add.u64 %addr, %pob, %off; st.global.u32 [%addr], %bb;"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-pick-feat-ptx () -> str (gbdt-pick-feat-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 6d. gbdt_advance_leaf_dev: reads (bf, bb) from device arrays out_feats[lvl], out_bins[lvl]
+  ;;     so full depth-D tree growth runs in ONE zero-host-sync CUDA Graph!
+  ;; Grid: (ceil(N_words / 256), 1, 1), Block: 256.
+  ;; =========================================================================
+  (def gbdt-advance-leaf-dev-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-advance-leaf-dev-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_advance_leaf_dev("
+          "  .param .u64 p_qmat, .param .u64 p_qmat_len,"
+          "  .param .u64 p_lf, .param .u64 p_lf_len,"
+          "  .param .u64 p_of, .param .u64 p_of_len,"
+          "  .param .u64 p_ob, .param .u64 p_ob_len,"
+          "  .param .u32 p_n, .param .u32 p_nw, .param .u32 p_nf, .param .u32 p_lvl, .param .u32 p_depth"
+          ") {"
+          "  .reg .u64 %pq, %pql, %plf, %plfl, %pof, %pofl, %pob, %pobl, %req, %off, %addr;"
+          "  .reg .u32 %n, %nw, %nf, %lvl, %dep, %bf, %bb, %w, %tidx, %word, %k, %r, %lf, %bin, %bit;"
+          "  .reg .pred %p0, %p1;"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
+          "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];"
+          "  ld.param.u64 %plf, [p_lf]; ld.param.u64 %plfl, [p_lf_len];"
+          "  ld.param.u64 %pof, [p_of]; ld.param.u64 %pofl, [p_of_len];"
+          "  ld.param.u64 %pob, [p_ob]; ld.param.u64 %pobl, [p_ob_len];"
+          "  ld.param.u32 %n, [p_n]; ld.param.u32 %nw, [p_nw]; ld.param.u32 %nf, [p_nf];"
+          "  ld.param.u32 %lvl, [p_lvl]; ld.param.u32 %dep, [p_depth];"
+          "  shr.u32 %k, %n, 30; setp.ne.u32 %p0, %k, 0; @%p0 trap; setp.gt.u32 %p0, %nw, 268435456; @%p0 trap;"
+          "  mul.wide.u32 %req, %nf, %nw; setp.lt.u64 %p0, %pql, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %plfl, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %dep; setp.lt.u64 %p0, %pofl, %req; @%p0 trap; setp.lt.u64 %p0, %pobl, %req; @%p0 trap;"
+          "  setp.ge.u32 %p0, %lvl, %dep; @%p0 trap;"
+          "  cvt.u64.u32 %off, %lvl; shl.b64 %off, %off, 2;"
+          "  add.u64 %addr, %pof, %off; ld.global.u32 %bf, [%addr];"
+          "  add.u64 %addr, %pob, %off; ld.global.u32 %bb, [%addr];"
+          "  setp.ge.u32 %p0, %bf, %nf; @%p0 trap;"
+          "  mov.u32 %tidx, %tid.x; mov.u32 %w, %ctaid.x; mad.lo.u32 %w, %w, 256, %tidx;"
+          "  setp.ge.u32 %p0, %w, %nw; @%p0 bra ALD_RET;"
+          "  mul.wide.u32 %off, %bf, %nw; cvt.u64.u32 %req, %w; add.u64 %off, %off, %req;"
+          "  shl.b64 %off, %off, 2; add.u64 %addr, %pq, %off; ld.global.u32 %word, [%addr];"
+          "  mov.u32 %k, 0;"
+          "ALD_KLOOP:"
+          "  setp.ge.u32 %p0, %k, 4; @%p0 bra ALD_RET;"
+          "  shl.b32 %r, %w, 2; add.u32 %r, %r, %k;"
+          "  setp.ge.u32 %p0, %r, %n; @%p0 bra ALD_RET;"
+          "  and.b32 %bin, %word, 255;"
+          "  setp.gt.u32 %p1, %bin, %bb; selp.u32 %bit, 1, 0, %p1;"
+          "  cvt.u64.u32 %off, %r; shl.b64 %off, %off, 2; add.u64 %addr, %plf, %off;"
+          "  ld.global.u32 %lf, [%addr]; shl.b32 %lf, %lf, 1; or.b32 %lf, %lf, %bit;"
+          "  st.global.u32 [%addr], %lf;"
+          "  shr.u32 %word, %word, 8; add.u32 %k, %k, 1; bra ALD_KLOOP;"
+          "ALD_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-advance-leaf-dev-ptx () -> str (gbdt-advance-leaf-dev-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 7. gbdt_leaf_totals: SMEM-privatized s64 totals [n_leaves, 2] u64 (n_leaves <= 256).
+  ;; Grid: (n_tiles, 1, 1), Block: 256.
+  ;; =========================================================================
+  (def gbdt-leaf-totals-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-leaf-totals-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_leaf_totals("
+          "  .param .u64 p_lf, .param .u64 p_lf_len,"
+          "  .param .u64 p_gh, .param .u64 p_gh_len,"
+          "  .param .u64 p_lgh, .param .u64 p_lgh_len,"
+          "  .param .u32 p_n, .param .u32 p_nl, .param .u32 p_rpt"
+          ") {"
+          "  .shared .align 8 .u64 smem_lgh[512];"
+          "  .reg .u64 %plf, %plfl, %pgh, %pghl, %plgh, %plghl, %req, %off, %addr, %sbase, %sa;"
+          "  .reg .u64 %g64, %h64, %old;"
+          "  .reg .u32 %n, %nl, %rpt, %tidx, %rs, %re, %r, %lf;"
+          "  .reg .s32 %gi, %hi;"
+          "  .reg .pred %p0, %p1;"
+          "  ld.param.u64 %plf, [p_lf]; ld.param.u64 %plfl, [p_lf_len];"
+          "  ld.param.u64 %pgh, [p_gh]; ld.param.u64 %pghl, [p_gh_len];"
+          "  ld.param.u64 %plgh, [p_lgh]; ld.param.u64 %plghl, [p_lgh_len];"
+          "  ld.param.u32 %n, [p_n]; ld.param.u32 %nl, [p_nl]; ld.param.u32 %rpt, [p_rpt];"
+          (ptx-guard-ntid "%tidx" 256)
+          "  mov.u32 %tidx, %nctaid.y; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;"
+          "  mov.u32 %tidx, %nctaid.z; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;"
+          "  setp.eq.u32 %p0, %nl, 0; @%p0 trap; setp.gt.u32 %p0, %nl, 256; @%p0 trap;"
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap; setp.eq.u32 %p0, %rpt, 0; @%p0 trap;"
+          "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %plfl, %req; @%p0 trap;"
+          "  shl.b64 %req, %req, 1; setp.lt.u64 %p0, %pghl, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %nl; shl.b64 %req, %req, 2; setp.lt.u64 %p0, %plghl, %req; @%p0 trap;"
+          "  mov.u32 %tidx, %tid.x; mov.u64 %sbase, smem_lgh;"
+          "  setp.lt.u32 %p0, %tidx, %nl;"
+          "  @!%p0 bra LT_ZDONE;"
+          "  cvt.u64.u32 %off, %tidx; shl.b64 %off, %off, 4; add.u64 %sa, %sbase, %off;"
+          "  st.shared.u64 [%sa], 0; st.shared.u64 [%sa+8], 0;"
+          "LT_ZDONE:"
+          "  bar.sync 0;"
+          "  mov.u32 %rs, %ctaid.x; mul.wide.u32 %off, %rs, %rpt; cvt.u64.u32 %req, %n;"
+          "  setp.ge.u64 %p0, %off, %req; @%p0 bra LT_FLUSH;"
+          "  cvt.u32.u64 %rs, %off; cvt.u64.u32 %addr, %rpt; add.u64 %off, %off, %addr; min.u64 %off, %off, %req; cvt.u32.u64 %re, %off;"
+          "  add.u32 %r, %rs, %tidx;"
+          "LT_LOOP:"
+          "  setp.ge.u32 %p0, %r, %re; @%p0 bra LT_FLUSH;"
+          "  cvt.u64.u32 %off, %r; shl.b64 %off, %off, 2; add.u64 %addr, %plf, %off;"
+          "  ld.global.u32 %lf, [%addr];"
+          "  setp.ge.u32 %p1, %lf, %nl; @%p1 bra LT_NEXT;"
+          "  shl.b64 %off, %off, 1; add.u64 %addr, %pgh, %off;"
+          "  ld.global.v2.s32 {%gi, %hi}, [%addr];"
+          "  cvt.s64.s32 %g64, %gi; cvt.s64.s32 %h64, %hi;"
+          "  cvt.u64.u32 %off, %lf; shl.b64 %off, %off, 4; add.u64 %sa, %sbase, %off;"
+          "  red.shared.add.u64 [%sa], %g64;"
+          "  red.shared.add.u64 [%sa+8], %h64;"
+          "LT_NEXT:"
+          "  add.u32 %r, %r, 256; bra LT_LOOP;"
+          "LT_FLUSH:"
+          "  bar.sync 0;"
+          "  setp.ge.u32 %p0, %tidx, %nl; @%p0 bra LT_RET;"
+          "  cvt.u64.u32 %off, %tidx; shl.b64 %off, %off, 4;"
+          "  add.u64 %sa, %sbase, %off; ld.shared.u64 %g64, [%sa]; ld.shared.u64 %h64, [%sa+8];"
+          "  or.b64 %old, %g64, %h64; setp.eq.u64 %p1, %old, 0; @%p1 bra LT_RET;"
+          "  add.u64 %addr, %plgh, %off;"
+          "  red.global.add.u64 [%addr], %g64;"
+          "  red.global.add.u64 [%addr+8], %h64;"
+          "LT_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-leaf-totals-ptx () -> str (gbdt-leaf-totals-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 8. gbdt_compute_leaf_vals: FP64 Newton leaf values -lr * G / (H + l2).
+  ;; Grid: (1, 1, 1), Block: 256.
+  ;; =========================================================================
+  (def gbdt-compute-leaves-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-compute-leaves-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_compute_leaf_vals("
+          "  .param .u64 p_lgh, .param .u64 p_lgh_len,"
+          "  .param .u64 p_vals, .param .u64 p_vals_len,"
+          "  .param .u32 p_nl, .param .u32 p_inv_scale_bits,"
+          "  .param .u32 p_lr_bits, .param .u32 p_l2_bits, .param .u32 p_minh_bits"
+          ") {"
+          "  .reg .u64 %plgh, %plghl, %pv, %pvl, %req, %off, %addr;"
+          "  .reg .s64 %g64, %h64;"
+          "  .reg .u32 %nl, %tidx, %isb, %lrb, %l2b, %mhb;"
+          "  .reg .f32 %ft, %out;"
+          "  .reg .f64 %inv_sc, %lr, %l2, %minh, %gv, %hv, %den, %val;"
+          "  .reg .pred %p0, %p1, %p2;"
+          "  ld.param.u64 %plgh, [p_lgh]; ld.param.u64 %plghl, [p_lgh_len];"
+          "  ld.param.u64 %pv, [p_vals]; ld.param.u64 %pvl, [p_vals_len];"
+          "  ld.param.u32 %nl, [p_nl]; ld.param.u32 %isb, [p_inv_scale_bits];"
+          "  ld.param.u32 %lrb, [p_lr_bits]; ld.param.u32 %l2b, [p_l2_bits]; ld.param.u32 %mhb, [p_minh_bits];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 1)
+          "  setp.eq.u32 %p0, %nl, 0; @%p0 trap; setp.gt.u32 %p0, %nl, 256; @%p0 trap;"
+          "  cvt.u64.u32 %req, %nl; shl.b64 %req, %req, 2; setp.lt.u64 %p0, %plghl, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %nl; setp.lt.u64 %p0, %pvl, %req; @%p0 trap;"
+          "  mov.u32 %tidx, %tid.x; setp.ge.u32 %p0, %tidx, %nl; @%p0 bra CL_RET;"
+          "  mov.b32 %ft, %isb; cvt.f64.f32 %inv_sc, %ft;"
+          "  mov.b32 %ft, %lrb; cvt.f64.f32 %lr, %ft;"
+          "  mov.b32 %ft, %l2b; cvt.f64.f32 %l2, %ft;"
+          "  mov.b32 %ft, %mhb; cvt.f64.f32 %minh, %ft;"
+          "  cvt.u64.u32 %off, %tidx; shl.b64 %off, %off, 4; add.u64 %addr, %plgh, %off;"
+          "  ld.global.s64 %g64, [%addr]; ld.global.s64 %h64, [%addr+8];"
+          "  cvt.rn.f64.s64 %gv, %g64; mul.f64 %gv, %gv, %inv_sc;"
+          "  cvt.rn.f64.s64 %hv, %h64; mul.f64 %hv, %hv, %inv_sc;"
+          "  add.f64 %den, %hv, %l2;"
+          "  setp.gt.f64 %p1, %hv, 0d0000000000000000; setp.ge.f64 %p2, %hv, %minh; and.pred %p1, %p1, %p2;"
+          "  setp.gt.f64 %p2, %den, 0d0000000000000000; and.pred %p1, %p1, %p2;"
+          "  mov.f64 %val, 0d0000000000000000;"
+          "  @%p1 div.rn.f64 %val, %gv, %den; @%p1 mul.f64 %val, %val, %lr; @%p1 neg.f64 %val, %val;"
+          "  cvt.rn.f32.f64 %out, %val;"
+          "  cvt.u64.u32 %off, %tidx; shl.b64 %off, %off, 2; add.u64 %addr, %pv, %off;"
+          "  st.global.f32 [%addr], %out;"
+          "CL_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-compute-leaves-ptx () -> str (gbdt-compute-leaves-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 9. gbdt_apply_leaf_vals: preds[i] += leaf_vals[leaf_id[i]].
+  ;; Grid: (ceil(N / 256), 1, 1), Block: 256.
+  ;; =========================================================================
+  (def gbdt-apply-leaves-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-apply-leaves-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_apply_leaf_vals("
+          "  .param .u64 p_lf, .param .u64 p_lf_len,"
+          "  .param .u64 p_vals, .param .u64 p_vals_len,"
+          "  .param .u64 p_pred, .param .u64 p_pred_len,"
+          "  .param .u32 p_n, .param .u32 p_nl"
+          ") {"
+          "  .reg .u64 %plf, %plfl, %pv, %pvl, %pp, %ppl, %req, %off, %addr;"
+          "  .reg .u32 %n, %nl, %i, %tidx, %lf;"
+          "  .reg .f32 %z, %dv;"
+          "  .reg .pred %p0;"
+          "  ld.param.u64 %plf, [p_lf]; ld.param.u64 %plfl, [p_lf_len];"
+          "  ld.param.u64 %pv, [p_vals]; ld.param.u64 %pvl, [p_vals_len];"
+          "  ld.param.u64 %pp, [p_pred]; ld.param.u64 %ppl, [p_pred_len];"
+          "  ld.param.u32 %n, [p_n]; ld.param.u32 %nl, [p_nl];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap; setp.eq.u32 %p0, %nl, 0; @%p0 trap;"
+          "  cvt.u64.u32 %req, %n; "
+          "  setp.lt.u64 %p0, %plfl, %req; @%p0 trap;"
+          "  setp.lt.u64 %p0, %ppl, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %nl; setp.lt.u64 %p0, %pvl, %req; @%p0 trap;"
+          "  mov.u32 %tidx, %tid.x; mov.u32 %i, %ctaid.x; mad.lo.u32 %i, %i, 256, %tidx;"
+          "  setp.ge.u32 %p0, %i, %n; @%p0 bra AP_RET;"
+          "  cvt.u64.u32 %off, %i; shl.b64 %off, %off, 2;"
+          "  add.u64 %addr, %plf, %off; ld.global.u32 %lf, [%addr];"
+          "  setp.ge.u32 %p0, %lf, %nl; @%p0 bra AP_RET;"
+          "  cvt.u64.u32 %req, %lf; shl.b64 %req, %req, 2; add.u64 %addr, %pv, %req;"
+          "  ld.global.f32 %dv, [%addr];"
+          "  add.u64 %addr, %pp, %off; ld.global.f32 %z, [%addr];"
+          "  add.f32 %z, %z, %dv; st.global.f32 [%addr], %z;"
+          "AP_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-apply-leaves-ptx () -> str (gbdt-apply-leaves-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; 10. gbdt_oblivious_infer_u8: branchless ensemble scoring over packed u8x4 [F, N_words].
+  ;; Grid: (ceil(N / 256), 1, 1), Block: 256.
+  ;; =========================================================================
+  (def gbdt-infer-ptx-for ((arch str)) -> str
+    (let ((_a (check-arch! "gbdt-infer-ptx-for" arch)))
+      (cat (ptx-hdr arch)
+        (join-lines (list
+          ".visible .entry gbdt_oblivious_infer_u8("
+          "  .param .u64 p_qmat, .param .u64 p_qmat_len,"
+          "  .param .u64 p_tf, .param .u64 p_tf_len,"
+          "  .param .u64 p_tb, .param .u64 p_tb_len,"
+          "  .param .u64 p_tl, .param .u64 p_tl_len,"
+          "  .param .u64 p_out, .param .u64 p_out_len,"
+          "  .param .u32 p_n, .param .u32 p_nw, .param .u32 p_nf,"
+          "  .param .u32 p_nt, .param .u32 p_depth, .param .u32 p_base_bits"
+          ") {"
+          "  .reg .u64 %pq, %pql, %ptf, %ptfl, %ptb, %ptbl, %ptl, %ptll, %po, %pol, %req, %off, %addr;"
+          "  .reg .u32 %n, %nw, %nf, %nt, %dep, %nl, %bb, %r, %tidx, %w, %sh, %t, %d, %idx;"
+          "  .reg .u32 %feat, %thr, %word, %bin, %bit;"
+          "  .reg .f32 %acc, %lv;"
+          "  .reg .pred %p0, %p1;"
+          "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];"
+          "  ld.param.u64 %ptf, [p_tf]; ld.param.u64 %ptfl, [p_tf_len];"
+          "  ld.param.u64 %ptb, [p_tb]; ld.param.u64 %ptbl, [p_tb_len];"
+          "  ld.param.u64 %ptl, [p_tl]; ld.param.u64 %ptll, [p_tl_len];"
+          "  ld.param.u64 %po, [p_out]; ld.param.u64 %pol, [p_out_len];"
+          "  ld.param.u32 %n, [p_n]; ld.param.u32 %nw, [p_nw]; ld.param.u32 %nf, [p_nf];"
+          "  ld.param.u32 %nt, [p_nt]; ld.param.u32 %dep, [p_depth]; ld.param.u32 %bb, [p_base_bits];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap;"
+          "  setp.eq.u32 %p0, %dep, 0; @%p0 trap; setp.gt.u32 %p0, %dep, 16; @%p0 trap;"
+          "  cvt.u64.u32 %req, %n; add.u64 %req, %req, 3; shr.u64 %req, %req, 2;"
+          "  cvt.u64.u32 %off, %nw; setp.lt.u64 %p0, %off, %req; @%p0 trap;"
+          "  mov.u32 %nl, 1; shl.b32 %nl, %nl, %dep;"
+          "  mul.wide.u32 %req, %nf, %nw; setp.lt.u64 %p0, %pql, %req; @%p0 trap;"
+          "  mul.wide.u32 %req, %nt, %dep; "
+          "  setp.lt.u64 %p0, %ptfl, %req; @%p0 trap;"
+          "  setp.lt.u64 %p0, %ptbl, %req; @%p0 trap;"
+          "  mul.wide.u32 %req, %nt, %nl; setp.lt.u64 %p0, %ptll, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %pol, %req; @%p0 trap;"
+          "  mov.u32 %tidx, %tid.x; mov.u32 %r, %ctaid.x; mad.lo.u32 %r, %r, 256, %tidx;"
+          "  setp.ge.u32 %p0, %r, %n; @%p0 bra INF_RET;"
+          "  shr.u32 %w, %r, 2; and.b32 %sh, %r, 3; shl.b32 %sh, %sh, 3;"
+          "  mov.b32 %acc, %bb; mov.u32 %t, 0;"
+          "INF_TLOOP:"
+          "  setp.ge.u32 %p0, %t, %nt; @%p0 bra INF_STORE;"
+          "  mov.u32 %idx, 0; mov.u32 %d, 0;"
+          "INF_DLOOP:"
+          "  setp.ge.u32 %p0, %d, %dep; @%p0 bra INF_LEAF;"
+          "  mul.wide.u32 %off, %t, %dep; cvt.u64.u32 %req, %d; add.u64 %off, %off, %req; shl.b64 %off, %off, 2;"
+          "  add.u64 %addr, %ptf, %off; ld.global.u32 %feat, [%addr];"
+          "  setp.ge.u32 %p0, %feat, %nf; @%p0 trap;"
+          "  add.u64 %addr, %ptb, %off; ld.global.u32 %thr, [%addr];"
+          "  mul.wide.u32 %off, %feat, %nw; cvt.u64.u32 %req, %w; add.u64 %off, %off, %req;"
+          "  shl.b64 %off, %off, 2; add.u64 %addr, %pq, %off; ld.global.u32 %word, [%addr];"
+          "  shr.u32 %bin, %word, %sh; and.b32 %bin, %bin, 255;"
+          "  setp.gt.u32 %p1, %bin, %thr; selp.u32 %bit, 1, 0, %p1;"
+          "  shl.b32 %idx, %idx, 1; or.b32 %idx, %idx, %bit;"
+          "  add.u32 %d, %d, 1; bra INF_DLOOP;"
+          "INF_LEAF:"
+          "  mul.wide.u32 %off, %t, %nl; cvt.u64.u32 %req, %idx; add.u64 %off, %off, %req;"
+          "  shl.b64 %off, %off, 2; add.u64 %addr, %ptl, %off; ld.global.f32 %lv, [%addr];"
+          "  add.f32 %acc, %acc, %lv; add.u32 %t, %t, 1; bra INF_TLOOP;"
+          "INF_STORE:"
+          "  cvt.u64.u32 %off, %r; shl.b64 %off, %off, 2; add.u64 %addr, %po, %off;"
+          "  st.global.f32 [%addr], %acc;"
+          "INF_RET:"
+          "  ret;"
+          "}")))))
+
+  (def gbdt-infer-ptx () -> str (gbdt-infer-ptx-for "sm_80"))
+
+  ;; =========================================================================
+  ;; Kernel catalog + CUDA-Graph PLAN_CREATE builders & compilers
+  ;; =========================================================================
+  (def gbdt-all-kernels-for ((arch str)) -> (list GbdtKSpec)
+    (let ((_a (check-arch! "gbdt-all-kernels-for" arch)))
+      (list
+        (make-gbdtkspec (gbdt-quantize-name) (gbdt-quantize-ptx-for arch) 256)
+        (make-gbdtkspec (gbdt-grad-hess-name 'bce) (gbdt-grad-hess-ptx-for arch 'bce) 256)
+        (make-gbdtkspec (gbdt-grad-hess-name 'mse) (gbdt-grad-hess-ptx-for arch 'mse) 256)
+        (make-gbdtkspec (gbdt-zero-u64-name) (gbdt-zero-u64-ptx-for arch) 256)
+        (make-gbdtkspec (gbdt-hist-build-name) (gbdt-hist-build-ptx-for arch) 256)
+        (make-gbdtkspec (gbdt-find-split-name) (gbdt-find-split-ptx-for arch) 128)
+        (make-gbdtkspec (gbdt-advance-leaf-name) (gbdt-advance-leaf-ptx-for arch) 256)
+        (make-gbdtkspec (gbdt-zero-u32-name) (gbdt-zero-u32-ptx-for arch) 256)
+        (make-gbdtkspec (gbdt-pick-feat-name) (gbdt-pick-feat-ptx-for arch) 1)
+        (make-gbdtkspec (gbdt-advance-leaf-dev-name) (gbdt-advance-leaf-dev-ptx-for arch) 256)
+        (make-gbdtkspec (gbdt-leaf-totals-name) (gbdt-leaf-totals-ptx-for arch) 256)
+        (make-gbdtkspec (gbdt-compute-leaves-name) (gbdt-compute-leaves-ptx-for arch) 256)
+        (make-gbdtkspec (gbdt-apply-leaves-name) (gbdt-apply-leaves-ptx-for arch) 256)
+        (make-gbdtkspec (gbdt-infer-name) (gbdt-infer-ptx-for arch) 256))))
+
+  (def gbdt-all-kernels () -> (list GbdtKSpec) (gbdt-all-kernels-for "sm_80"))
+
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+  (def- u32a ((v i64)) -> str (cat "s:u32:" (str v)))
+
+  ;; Pure PLAN_CREATE builder for GPU binary-search quantization [F, N] f32 -> packed u8x4 [F, N_words].
+  (def gbdt-quantize-plan-build ((n i64) (nf i64) (nb i64) (refs (map str str)) (kids (map str i64))) -> GbdtPlan
+    (let* ((_v (if (and (fx> n 0) (fx<= n 1073741823) (fx> nf 0) (fx<= nf 1073741823) (fx>= nb 2) (fx<= nb 128))
+                 0
+                 (error "gbdt-quantize-plan-build: invalid n/nf/nb")))
+           (nw (gbdt-n-words n))
+           (rx (mr/pe-ref-of "gbdt-q" refs "x"))
+           (rc (mr/pe-ref-of "gbdt-q" refs "cuts"))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'i32 (fx* nf nw) nil))
+           (qr (mr/pe-last-reg p1))
+           (p2 (mr/pe-klaunch "gbdt-q" p1 kids (gbdt-quantize-name) (list (ceil-div nw 256) nf 1) 256
+                              (list (rd 'f32 rx) (rd 'f32 rc) (wr 'i32 (mr/pe-rref qr))
+                                    (u32a n) (u32a nw) (u32a nf) (u32a nb)))))
+      (make-gbdtplan (reverse (mr/mpe-rev p2)) (list qr) (list "qmat") (fx+ qr 1))))
+
+  ;; Single-graph level histogram + split finder plan (returns best_gain[F], best_bin[F]).
+  (def gbdt-level-plan-build ((c GbdtCudaCfg) (lvl i64) (refs (map str str)) (kids (map str i64))) -> GbdtPlan
+    (let* ((_c (check-cfg! "gbdt-level-plan-build" c))
+           (_l (if (and (fx>= lvl 0) (fx< lvl (gbdtcudacfg-depth c)))
+                 0
+                 (error "gbdt-level-plan-build: lvl out of [0, depth)")))
+           (n (gbdtcudacfg-n-rows c)) (nw (gbdt-n-words n))
+           (nf (gbdtcudacfg-n-feats c)) (nb (gbdtcudacfg-n-bins c))
+           (nt (gbdtcudacfg-n-tiles c)) (nl (gbdt-pow2 lvl))
+           (lc (gbdt-leaf-chunk nl nb)) (gz (ceil-div nl lc))
+           (wpt (ceil-div nw nt)) (nu64 (fx* (fx* (fx* nf nl) nb) 2))
+           (rq (mr/pe-ref-of "gbdt-lvl" refs "qmat"))
+           (rl (mr/pe-ref-of "gbdt-lvl" refs "leaf_id"))
+           (rg (mr/pe-ref-of "gbdt-lvl" refs "gh_q"))
+           (rc (mr/pe-ref-of "gbdt-lvl" refs "col_mask"))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'i32 (fx* nu64 2) nil)) (hr (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 'f32 nf nil)) (bgr (mr/pe-last-reg p2))
+           (p3 (mr/pe-alloc p2 'i32 nf nil)) (bbr (mr/pe-last-reg p3))
+           (p4 (mr/pe-klaunch "gbdt-lvl" p3 kids (gbdt-zero-u64-name) (list (ceil-div nu64 256) 1 1) 256
+                              (list (wr 'i32 (mr/pe-rref hr)) (u32a nu64))))
+           (p5 (mr/pe-klaunch "gbdt-lvl" p4 kids (gbdt-hist-build-name) (list nf nt gz) 256
+                              (list (rd 'i32 rq) (rd 'i32 rl) (rd 'i32 rg) (wr 'i32 (mr/pe-rref hr))
+                                    (u32a n) (u32a nw) (u32a nf) (u32a nl) (u32a nb) (u32a wpt) (u32a lc))))
+           (p6 (mr/pe-klaunch "gbdt-lvl" p5 kids (gbdt-find-split-name) (list nf 1 1) 128
+                              (list (rd 'i32 (mr/pe-rref hr)) (rd 'i32 rc)
+                                    (wr 'f32 (mr/pe-rref bgr)) (wr 'i32 (mr/pe-rref bbr))
+                                    (u32a nf) (u32a nl) (u32a nb)
+                                    (u32a (gbdtcudacfg-inv-scale-bits c))
+                                    (u32a (gbdtcudacfg-l2-bits c))
+                                    (u32a (gbdtcudacfg-min-hess-bits c))))))
+      (make-gbdtplan (reverse (mr/mpe-rev p6)) (list bgr bbr) (list "best_gain" "best_bin") (fx+ bbr 1))))
+
+  ;; Single-graph final leaf totals + Newton leaf values + prediction update plan.
+  (def gbdt-leaf-apply-plan-build ((c GbdtCudaCfg) (refs (map str str)) (kids (map str i64))) -> GbdtPlan
+    (let* ((_c (check-cfg! "gbdt-leaf-apply-plan-build" c))
+           (n (gbdtcudacfg-n-rows c)) (nt (gbdtcudacfg-n-tiles c))
+           (nl (gbdt-pow2 (gbdtcudacfg-depth c))) (rpt (ceil-div n nt)) (nu64 (fx* nl 2))
+           (rl (mr/pe-ref-of "gbdt-la" refs "leaf_id"))
+           (rg (mr/pe-ref-of "gbdt-la" refs "gh_q"))
+           (rp (mr/pe-ref-of "gbdt-la" refs "preds"))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'i32 (fx* nu64 2) nil)) (lghr (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 'f32 nl nil)) (vr (mr/pe-last-reg p2))
+           (p3 (mr/pe-klaunch "gbdt-la" p2 kids (gbdt-zero-u64-name) (list (ceil-div nu64 256) 1 1) 256
+                              (list (wr 'i32 (mr/pe-rref lghr)) (u32a nu64))))
+           (p4 (mr/pe-klaunch "gbdt-la" p3 kids (gbdt-leaf-totals-name) (list nt 1 1) 256
+                              (list (rd 'i32 rl) (rd 'i32 rg) (wr 'i32 (mr/pe-rref lghr))
+                                    (u32a n) (u32a nl) (u32a rpt))))
+           (p5 (mr/pe-klaunch "gbdt-la" p4 kids (gbdt-compute-leaves-name) (list 1 1 1) 256
+                              (list (rd 'i32 (mr/pe-rref lghr)) (wr 'f32 (mr/pe-rref vr))
+                                    (u32a nl) (u32a (gbdtcudacfg-inv-scale-bits c))
+                                    (u32a (gbdtcudacfg-lr-bits c)) (u32a (gbdtcudacfg-l2-bits c))
+                                    (u32a (gbdtcudacfg-min-hess-bits c)))))
+           (p6 (mr/pe-klaunch "gbdt-la" p5 kids (gbdt-apply-leaves-name) (list (ceil-div n 256) 1 1) 256
+                              (list (rd 'i32 rl) (rd 'f32 (mr/pe-rref vr)) (wr 'f32 rp) (u32a n) (u32a nl)))))
+      (make-gbdtplan (reverse (mr/mpe-rev p6)) (list vr) (list "leaf_vals") (fx+ vr 1))))
+
+  ;; Recursive level loop emitter for single-CUDA-Graph full depth-D oblivious tree growth.
+  (def- emit-tree-levels ((c GbdtCudaCfg) (lvl i64) (dep i64) (rq str) (rc str) (kids (map str i64))
+                          (lfr i64) (ghr i64) (hr i64) (bgr i64) (bbr i64) (tfr i64) (tbr i64)
+                          (pe mr/Mpe)) -> mr/Mpe
+    (if (fx>= lvl dep) pe
+      (let* ((n (gbdtcudacfg-n-rows c)) (nw (gbdt-n-words n))
+             (nf (gbdtcudacfg-n-feats c)) (nb (gbdtcudacfg-n-bins c))
+             (nt (gbdtcudacfg-n-tiles c)) (nl (gbdt-pow2 lvl))
+             (lc (gbdt-leaf-chunk nl nb)) (gz (ceil-div nl lc))
+             (wpt (ceil-div nw nt)) (nu64 (fx* (fx* (fx* nf nl) nb) 2))
+             (p1 (mr/pe-klaunch "gbdt-tr" pe kids (gbdt-zero-u64-name) (list (ceil-div nu64 256) 1 1) 256
+                                (list (wr 'i32 (mr/pe-rref hr)) (u32a nu64))))
+             (p2 (mr/pe-klaunch "gbdt-tr" p1 kids (gbdt-hist-build-name) (list nf nt gz) 256
+                                (list (rd 'i32 rq) (rd 'i32 (mr/pe-rref lfr)) (rd 'i32 (mr/pe-rref ghr))
+                                      (wr 'i32 (mr/pe-rref hr))
+                                      (u32a n) (u32a nw) (u32a nf) (u32a nl) (u32a nb) (u32a wpt) (u32a lc))))
+             (p3 (mr/pe-klaunch "gbdt-tr" p2 kids (gbdt-find-split-name) (list nf 1 1) 128
+                                (list (rd 'i32 (mr/pe-rref hr)) (rd 'i32 rc)
+                                      (wr 'f32 (mr/pe-rref bgr)) (wr 'i32 (mr/pe-rref bbr))
+                                      (u32a nf) (u32a nl) (u32a nb)
+                                      (u32a (gbdtcudacfg-inv-scale-bits c))
+                                      (u32a (gbdtcudacfg-l2-bits c))
+                                      (u32a (gbdtcudacfg-min-hess-bits c)))))
+             (p4 (mr/pe-klaunch "gbdt-tr" p3 kids (gbdt-pick-feat-name) (list 1 1 1) 1
+                                (list (rd 'f32 (mr/pe-rref bgr)) (rd 'i32 (mr/pe-rref bbr))
+                                      (wr 'i32 (mr/pe-rref tfr)) (wr 'i32 (mr/pe-rref tbr))
+                                      (u32a nf) (u32a lvl) (u32a dep))))
+             (p5 (mr/pe-klaunch "gbdt-tr" p4 kids (gbdt-advance-leaf-dev-name) (list (ceil-div nw 256) 1 1) 256
+                                (list (rd 'i32 rq) (wr 'i32 (mr/pe-rref lfr))
+                                      (rd 'i32 (mr/pe-rref tfr)) (rd 'i32 (mr/pe-rref tbr))
+                                      (u32a n) (u32a nw) (u32a nf) (u32a lvl) (u32a dep)))))
+        (emit-tree-levels c (fx+ lvl 1) dep rq rc kids lfr ghr hr bgr bbr tfr tbr p5))))
+
+  ;; Complete 1-CUDA-Graph depth-D oblivious tree trainer (0 host syncs per tree!).
+  ;; Inputs: qmat, preds (updated in-place), labels, weights, col_mask.
+  ;; Outputs: tree_feats[D], tree_bins[D], tree_leaves[2^D].
+  (def gbdt-tree-train-plan-build ((c GbdtCudaCfg) (refs (map str str)) (kids (map str i64))) -> GbdtPlan
+    (let* ((_c (check-cfg! "gbdt-tree-train-plan-build" c))
+           (n (gbdtcudacfg-n-rows c)) (nf (gbdtcudacfg-n-feats c))
+           (nb (gbdtcudacfg-n-bins c)) (dep (gbdtcudacfg-depth c))
+           (nt (gbdtcudacfg-n-tiles c)) (nl-max (gbdt-pow2 (fx- dep 1)))
+           (nl-fin (gbdt-pow2 dep)) (rpt (ceil-div n nt))
+           (max-hist-i32 (fx* (fx* (fx* (fx* nf nl-max) nb) 2) 2))
+           (lgh-nu64 (fx* nl-fin 2))
+           (rq (mr/pe-ref-of "gbdt-tr" refs "qmat"))
+           (rp (mr/pe-ref-of "gbdt-tr" refs "preds"))
+           (ry (mr/pe-ref-of "gbdt-tr" refs "labels"))
+           (rw (mr/pe-ref-of "gbdt-tr" refs "weights"))
+           (rc (mr/pe-ref-of "gbdt-tr" refs "col_mask"))
+           (p0 (mr/pe-alloc (mr/make-mpe nil 0) 'i32 n nil)) (lfr (mr/pe-last-reg p0))
+           (p1 (mr/pe-alloc p0 'i32 (fx* n 2) nil)) (ghr (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 'i32 max-hist-i32 nil)) (hr (mr/pe-last-reg p2))
+           (p3 (mr/pe-alloc p2 'f32 nf nil)) (bgr (mr/pe-last-reg p3))
+           (p4 (mr/pe-alloc p3 'i32 nf nil)) (bbr (mr/pe-last-reg p4))
+           (p5 (mr/pe-alloc p4 'i32 dep nil)) (tfr (mr/pe-last-reg p5))
+           (p6 (mr/pe-alloc p5 'i32 dep nil)) (tbr (mr/pe-last-reg p6))
+           (p7 (mr/pe-alloc p6 'i32 (fx* lgh-nu64 2) nil)) (lghr (mr/pe-last-reg p7))
+           (p8 (mr/pe-alloc p7 'f32 nl-fin nil)) (tlr (mr/pe-last-reg p8))
+           (p9 (mr/pe-klaunch "gbdt-tr" p8 kids (gbdt-grad-hess-name (gbdtcudacfg-loss c))
+                              (list (ceil-div n 256) 1 1) 256
+                              (list (rd 'f32 rp) (rd 'f32 ry) (rd 'f32 rw) (wr 'i32 (mr/pe-rref ghr))
+                                    (u32a n) (u32a (gbdtcudacfg-scale-bits c)) (u32a (gbdtcudacfg-eps-bits c)))))
+           (p10 (mr/pe-klaunch "gbdt-tr" p9 kids (gbdt-zero-u32-name) (list (ceil-div n 256) 1 1) 256
+                               (list (wr 'i32 (mr/pe-rref lfr)) (u32a n))))
+           (p11 (emit-tree-levels c 0 dep rq rc kids lfr ghr hr bgr bbr tfr tbr p10))
+           (p12 (mr/pe-klaunch "gbdt-tr" p11 kids (gbdt-zero-u64-name) (list (ceil-div lgh-nu64 256) 1 1) 256
+                               (list (wr 'i32 (mr/pe-rref lghr)) (u32a lgh-nu64))))
+           (p13 (mr/pe-klaunch "gbdt-tr" p12 kids (gbdt-leaf-totals-name) (list nt 1 1) 256
+                               (list (rd 'i32 (mr/pe-rref lfr)) (rd 'i32 (mr/pe-rref ghr))
+                                     (wr 'i32 (mr/pe-rref lghr)) (u32a n) (u32a nl-fin) (u32a rpt))))
+           (p14 (mr/pe-klaunch "gbdt-tr" p13 kids (gbdt-compute-leaves-name) (list 1 1 1) 256
+                               (list (rd 'i32 (mr/pe-rref lghr)) (wr 'f32 (mr/pe-rref tlr))
+                                     (u32a nl-fin) (u32a (gbdtcudacfg-inv-scale-bits c))
+                                     (u32a (gbdtcudacfg-lr-bits c)) (u32a (gbdtcudacfg-l2-bits c))
+                                     (u32a (gbdtcudacfg-min-hess-bits c)))))
+           (p15 (mr/pe-klaunch "gbdt-tr" p14 kids (gbdt-apply-leaves-name) (list (ceil-div n 256) 1 1) 256
+                               (list (rd 'i32 (mr/pe-rref lfr)) (rd 'f32 (mr/pe-rref tlr)) (wr 'f32 rp)
+                                     (u32a n) (u32a nl-fin)))))
+      (make-gbdtplan (reverse (mr/mpe-rev p15)) (list tfr tbr tlr)
+                     (list "tree_feats" "tree_bins" "tree_leaves") (fx+ tlr 1))))
+
+  ;; Single-graph branchless ensemble inference plan.
+  (def gbdt-infer-plan-build ((n i64) (nf i64) (ntrees i64) (depth i64) (base-bits i64)
+                              (refs (map str str)) (kids (map str i64))) -> GbdtPlan
+    (let* ((_v (if (and (fx> n 0) (fx<= n 1073741823) (fx> nf 0) (fx<= nf 1073741823)
+                        (fx> ntrees 0) (fx<= ntrees 1073741823)
+                        (fx>= depth 1) (fx<= depth 16) (f32-bits-finite-p base-bits))
+                 0
+                 (error "gbdt-infer-plan-build: invalid inference dimensions or base-bits")))
+           (nw (gbdt-n-words n))
+           (rq (mr/pe-ref-of "gbdt-inf" refs "qmat"))
+           (rf (mr/pe-ref-of "gbdt-inf" refs "tree_feats"))
+           (rb (mr/pe-ref-of "gbdt-inf" refs "tree_bins"))
+           (rl (mr/pe-ref-of "gbdt-inf" refs "tree_leaves"))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'f32 n nil)) (pr (mr/pe-last-reg p1))
+           (p2 (mr/pe-klaunch "gbdt-inf" p1 kids (gbdt-infer-name) (list (ceil-div n 256) 1 1) 256
+                              (list (rd 'i32 rq) (rd 'i32 rf) (rd 'i32 rb) (rd 'f32 rl)
+                                    (wr 'f32 (mr/pe-rref pr))
+                                    (u32a n) (u32a nw) (u32a nf) (u32a ntrees) (u32a depth) (u32a base-bits)))))
+      (make-gbdtplan (reverse (mr/mpe-rev p2)) (list pr) (list "preds") (fx+ pr 1))))
+
+  (def- (load-ks! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                       (ks (list GbdtKSpec)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks)) (r (funcall load-fn (gbdtkspec-name k) (gbdtkspec-ptx k) (gbdtkspec-threads k))))
+        (if (eq (car r) 'err) r (load-ks! load-fn (cdr ks) (put acc (gbdtkspec-name k) (cdr r)))))))
+
+  (def (gbdt-quantize-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                         (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                         (n i64) (nf i64) (nb i64) (refs (map str str)) (nin i64)) -> (pair sym any) !e
+    (let ((rk (load-ks! load-fn (gbdt-all-kernels) (map))))
+      (if (eq (car rk) 'err) rk
+        (let* ((kids (cdr rk)) (pl (gbdt-quantize-plan-build n nf nb refs kids))
+               (rp (funcall create-fn nin (gbdtplan-out-regs pl) (gbdtplan-lines pl))))
+          (if (eq (car rp) 'err) rp (cons 'ok (make-gbdthandle (cdr rp) pl kids)))))))
+
+  (def (gbdt-level-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                      (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                      (c GbdtCudaCfg) (lvl i64) (refs (map str str)) (nin i64)) -> (pair sym any) !e
+    (let ((rk (load-ks! load-fn (gbdt-all-kernels) (map))))
+      (if (eq (car rk) 'err) rk
+        (let* ((kids (cdr rk)) (pl (gbdt-level-plan-build c lvl refs kids))
+               (rp (funcall create-fn nin (gbdtplan-out-regs pl) (gbdtplan-lines pl))))
+          (if (eq (car rp) 'err) rp (cons 'ok (make-gbdthandle (cdr rp) pl kids)))))))
+
+  (def (gbdt-leaf-apply-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                           (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                           (c GbdtCudaCfg) (refs (map str str)) (nin i64)) -> (pair sym any) !e
+    (let ((rk (load-ks! load-fn (gbdt-all-kernels) (map))))
+      (if (eq (car rk) 'err) rk
+        (let* ((kids (cdr rk)) (pl (gbdt-leaf-apply-plan-build c refs kids))
+               (rp (funcall create-fn nin (gbdtplan-out-regs pl) (gbdtplan-lines pl))))
+          (if (eq (car rp) 'err) rp (cons 'ok (make-gbdthandle (cdr rp) pl kids)))))))
+
+  (def (gbdt-tree-train-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                           (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                           (c GbdtCudaCfg) (refs (map str str)) (nin i64)) -> (pair sym any) !e
+    (let ((rk (load-ks! load-fn (gbdt-all-kernels) (map))))
+      (if (eq (car rk) 'err) rk
+        (let* ((kids (cdr rk)) (pl (gbdt-tree-train-plan-build c refs kids))
+               (rp (funcall create-fn nin (gbdtplan-out-regs pl) (gbdtplan-lines pl))))
+          (if (eq (car rp) 'err) rp (cons 'ok (make-gbdthandle (cdr rp) pl kids)))))))
+
+  (def (gbdt-infer-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                      (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                      (n i64) (nf i64) (ntrees i64) (depth i64) (base-bits i64)
+                                      (refs (map str str)) (nin i64)) -> (pair sym any) !e
+    (let ((rk (load-ks! load-fn (gbdt-all-kernels) (map))))
+      (if (eq (car rk) 'err) rk
+        (let* ((kids (cdr rk)) (pl (gbdt-infer-plan-build n nf ntrees depth base-bits refs kids))
+               (rp (funcall create-fn nin (gbdtplan-out-regs pl) (gbdtplan-lines pl))))
+          (if (eq (car rp) 'err) rp (cons 'ok (make-gbdthandle (cdr rp) pl kids)))))))
+
+  (def (gbdt-plan-free! !e) ((free-fn (fn (i64) (pair sym any) !e)) (h GbdtHandle)) -> (pair sym any) !e
+    (funcall free-fn (gbdthandle-pid h))))

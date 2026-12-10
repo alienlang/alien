@@ -1,0 +1,133 @@
+{
+  "wave": "W12-0",
+  "title": "AlienDB Modular Pay-For-What-You-Use Opt-In Binary Size Measurements",
+  "generator": "bench/db/bench_lite_sizes_w12.aln",
+  "wave_13_2_size_tradeoff": "Historical W13-2 gzip sizes: Wasm 100,987 B before review, 101,462 B after; lite C grew from 198.8 to 205.8 KiB on ARM64 Darwin and 199.2 to 206.5 KiB on AArch64 Linux. The current Wasm sizes below are for native --wasm-strip release binaries.",
+  "compiler_flags": {
+    "wasm32": "--target wasm32 --caps none --strict-types -O2 --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16",
+    "c_abi_x86_64": "--strict-types -O2 --lib --out-obj",
+    "c_abi_aarch64_linux": "--target aarch64-linux --strict-types -O2 --lib --out-obj",
+    "c_abi_aarch64_darwin": "--target aarch64-apple-darwin --strict-types -O2 --lib --out-obj",
+    "elf_x86_64": "--caps none --strict-types -O2 --out-elf",
+    "elf_aarch64_linux": "--target aarch64-linux --caps none --strict-types -O2 --out-elf",
+    "wasm_release": "native --wasm-strip omits the custom name section",
+    "compression": "gzip -9 -n"
+  },
+  "wasm32": {
+    "embed_lite_wasm": {
+      "source": "lib/db/embed_lite_wasm.aln",
+      "raw_bytes": 200607,
+      "gzip_bytes": 84741,
+      "raw_kib": 195.9,
+      "gzip_kib": 82.8,
+      "imports": ["result", "db.types", "db.store", "db.embed_wasm_accounts", "db.embed_lite_core"]
+    },
+    "embed_wasm_full": {
+      "source": "lib/db/embed_wasm.aln",
+      "raw_bytes": 396340,
+      "gzip_bytes": 170315,
+      "raw_kib": 387.1,
+      "gzip_kib": 166.3,
+      "imports": ["result", "db.types", "db.store", "db.embed_lite_wasm", "db.vector", "db.fts"]
+    },
+    "reduction_lite_vs_full_gzip_pct": 50.24,
+    "sql_js": {
+      "source": "sql.js/dist/sql-wasm.wasm",
+      "raw_bytes": 688280,
+      "gzip_bytes": 336396,
+      "raw_kib": 672.1,
+      "gzip_kib": 328.5
+    },
+    "reduction_lite_vs_sqljs_gzip_pct": 74.81,
+    "ratio_sqljs_over_lite_gzip": 3.97
+  },
+  "c_abi_object": {
+    "x86_64_linux": {
+      "embed_lite_c": {
+        "source": "lib/db/embed_lite_c.aln",
+        "raw_bytes": 778616,
+        "gzip_bytes": 219401,
+        "raw_kib": 760.4,
+        "gzip_kib": 214.3
+      },
+      "embed_wasm_full": {
+        "source": "lib/db/embed_wasm.aln",
+        "raw_bytes": 712688,
+        "gzip_bytes": 218191,
+        "raw_kib": 696.0,
+        "gzip_kib": 213.1
+      },
+      "reduction_gzip_pct": -0.55
+    },
+    "aarch64_linux": {
+      "embed_lite_c": {
+        "source": "lib/db/embed_lite_c.aln",
+        "raw_bytes": 728512,
+        "gzip_bytes": 208699,
+        "raw_kib": 711.4,
+        "gzip_kib": 203.8
+      },
+      "embed_wasm_full": {
+        "source": "lib/db/embed_wasm.aln",
+        "raw_bytes": 627536,
+        "gzip_bytes": 196508,
+        "raw_kib": 612.8,
+        "gzip_kib": 191.9
+      },
+      "reduction_gzip_pct": -6.20
+    },
+    "aarch64_apple_darwin": {
+      "embed_lite_c": {
+        "source": "lib/db/embed_lite_c.aln",
+        "raw_bytes": 641704,
+        "gzip_bytes": 204989,
+        "raw_kib": 626.7,
+        "gzip_kib": 200.2
+      },
+      "embed_wasm_full": {
+        "source": "lib/db/embed_wasm.aln",
+        "raw_bytes": 556160,
+        "gzip_bytes": 193273,
+        "raw_kib": 543.1,
+        "gzip_kib": 188.7
+      },
+      "reduction_gzip_pct": -6.06
+    }
+  },
+  "aql_standalone_elf": {
+    "x86_64_linux": {
+      "aql_core": {
+        "source": "lib/db/aql.aln",
+        "raw_bytes": 932648,
+        "gzip_bytes": 316419,
+        "raw_kib": 910.8,
+        "gzip_kib": 309.0
+      },
+      "aql_multi_full": {
+        "source": "lib/db/aql_multi.aln",
+        "raw_bytes": 1716792,
+        "gzip_bytes": 580185,
+        "raw_kib": 1676.6,
+        "gzip_kib": 566.6
+      },
+      "reduction_gzip_pct": 45.46
+    },
+    "aarch64_linux": {
+      "aql_core": {
+        "source": "lib/db/aql.aln",
+        "raw_bytes": 758952,
+        "gzip_bytes": 248009,
+        "raw_kib": 741.2,
+        "gzip_kib": 242.2
+      },
+      "aql_multi_full": {
+        "source": "lib/db/aql_multi.aln",
+        "raw_bytes": 1370536,
+        "gzip_bytes": 441563,
+        "raw_kib": 1338.4,
+        "gzip_kib": 431.2
+      },
+      "reduction_gzip_pct": 43.83
+    }
+  }
+}

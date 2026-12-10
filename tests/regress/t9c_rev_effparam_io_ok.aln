@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C (C1): an effect-parameterized constrained generic instantiated at an `!io` argument. The
+;; specialization keeps its `!e` header parameter, so the capability it propagates stays checkable.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(def (apply-ord (a Ord) !e) ((f (fn (a) a !e)) (x a) (y a)) -> a !e
+  (funcall f (if (> (cmp x y) 0) x y)))
+
+(def bump ((n i64)) -> i64 (+ n 1))
+
+(def shout ((n i64)) -> i64 !io (progn (if nil (print (str n)) nil) (+ n 2)))
+
+(def main () -> (list i64) !io
+  (list (apply-ord bump 7 3) (apply-ord shout 7 3)))

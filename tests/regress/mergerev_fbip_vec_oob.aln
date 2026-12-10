@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; MergeRev-5Way regression: rt_fbip_vec_set must raise Index out of bounds on non-fixnum index (matching rt_b_vec_set & GC64K).
+
+(def- dyn (x) x)
+
+(def- garbage ((n i64) (acc list)) -> list
+  (if (<= n 0)
+    acc
+    (garbage (- n 1) (cons (cat "g_" (str n)) acc))))
+
+(def- tenured-bad-put () -> vec
+  (let* (((u !vec) (vec 1 2))
+         (_g (len (garbage 2000 nil))))
+    (put u (dyn "bad") 9)))
+
+(def main () !try
+  (let ((shared (vec 1 2)))
+    (list (at shared 0)
+      (xa-try (lambda () (put shared (dyn "bad") 9)))
+      (xa-try (lambda () (put (vec 1 2) (dyn "bad") 9)))
+      (xa-try (lambda () (tenured-bad-put))))))

@@ -1,0 +1,375 @@
+;;; tests/ml/m13_spec_decode_perf_r16_test.aln -- Regression tests for GEMV_ROWS, small-M GEMM/GEMM_EPI,
+;;; InferEngine DecodePlan integration, skip-logits/all-rows, and speculative decoding parity + backoff.
+;;;
+;;; Run from repo root:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m13_spec_decode_perf_r16_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.sampling :as samp)
+(import ml.hf_llama :as llama)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.kv_pager :as kp)
+(import ml.infer_model :as mdl)
+(import ml.infer_engine :as eng)
+(import ml.static_plan :as sp)
+
+;; Unwraps (ok . val) or raises with label.
+(def- assert-ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "ASSERTION FAILED (" label "): " (format-sexp r)))))
+
+;; Raises unless cond-val is truthy.
+(def- assert-true ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERTION FAILED: " label))))
+
+;; Raises unless expected equals actual.
+(def- assert-eq ((label str) (expected any) (actual any)) -> bool
+  (if (equal expected actual) t
+    (error (cat "ASSERTION FAILED (" label "): expected "
+                (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Generates deterministic non-dyadic f32 values with positive and negative lanes.
+(def- gen-f32-loop ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nxt (fxmod (fx+ (fx* seed 48271) 1) 2147483647))
+           (x (f64/ (f64 (fx- (fxmod nxt 2003) 1001)) 1997.0))
+           ((v2 !f32-vec) (put v i x)))
+      (gen-f32-loop v2 (fx+ i 1) n nxt))))
+
+;; Builds a deterministic f32-vec of length n from seed.
+(def- gen-f32 ((n i64) (seed i64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0)))
+    (gen-f32-loop v 0 n seed)))
+
+;; Returns a greedy neutral sampling config with eos-id.
+(def- greedy-cfg ((eos i64)) -> samp/SamplingConfig
+  (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 42 (list eos) nil))
+
+;; Asserts daemon active_handles equals want.
+(def- assert-handles! ((label str) (sess rt/RtSession) (want i64)) -> bool (!io !net !try)
+  (let ((info (assert-ok "rt-info" (rt/rt-info sess))))
+    (assert-eq (cat label " active_handles") (str want) (map-get-or info "active_handles" "-1"))))
+
+;; Copies rows [r, m) of a via M = 1 GEMM trans_b=1 and returns concatenated raw bytes.
+(def- ref-gemv-rows-bytes! ((sess rt/RtSession) (ha i64) (hb i64) (m i64) (n i64) (k i64)
+                            (r i64) (acc str)) -> str (!io !fs !net !try)
+  (if (fx>= r m) acc
+    (let* ((s-op (cat "COPY_STRIDED h:" (str ha) " 1 " (str (fx* r k)) " " (str k) " 1 " (str k) " 0 1"))
+           (g-op (cat "GEMM r:0 h:" (str hb) " 1 " (str n) " " (str k) " 0 1"))
+           (hs (assert-ok "ref m1" (rt/rt-batch-run sess nil '(1) (list s-op g-op))))
+           (raw (assert-ok "dl ref" (rt/rt-download-bytes sess (car hs))))
+           (_f (assert-ok "fr ref" (rt/rt-free sess (car hs)))))
+      (ref-gemv-rows-bytes! sess ha hb m n k (fx+ r 1) (cat acc raw)))))
+
+;; Verifies GEMV_ROWS matches M sequential M=1 GEMVs bit-for-bit and 1T == 8T.
+(def- check-gemv-rows-shape! ((s1 rt/RtSession) (s8 rt/RtSession)
+                              (m i64) (n i64) (k i64) (seed i64)) -> bool (!io !fs !net !try)
+  (let* ((a (gen-f32 (fx* m k) seed))
+         (b (gen-f32 (fx* n k) (fx+ seed 97)))
+         (ha1 (assert-ok "up a1" (rt/rt-upload-f32 s1 a)))
+         (hb1 (assert-ok "up b1" (rt/rt-upload-f32 s1 b)))
+         (ha8 (assert-ok "up a8" (rt/rt-upload-f32 s8 a)))
+         (hb8 (assert-ok "up b8" (rt/rt-upload-f32 s8 b)))
+         (ref (ref-gemv-rows-bytes! s1 ha1 hb1 m n k 0 ""))
+         (op1 (cat "GEMV_ROWS h:" (str ha1) " h:" (str hb1) " " (str m) " " (str n) " " (str k)))
+         (op8 (cat "GEMV_ROWS h:" (str ha8) " h:" (str hb8) " " (str m) " " (str n) " " (str k)))
+         (o1 (assert-ok "gr1" (rt/rt-batch-run s1 nil '(0) (list op1))))
+         (o8 (assert-ok "gr8" (rt/rt-batch-run s8 nil '(0) (list op8))))
+         (b1 (assert-ok "dl1" (rt/rt-download-bytes s1 (car o1))))
+         (b8 (assert-ok "dl8" (rt/rt-download-bytes s8 (car o8))))
+         (tag (cat "GEMV_ROWS " (str m) "x" (str n) "x" (str k))))
+    (assert-eq (cat tag " == M x M=1") ref b1)
+    (assert-eq (cat tag " 1T == 8T") b1 b8)
+    (assert-ok "f1" (rt/rt-free s1 (car o1)))
+    (assert-ok "f2" (rt/rt-free s1 hb1))
+    (assert-ok "f3" (rt/rt-free s1 ha1))
+    (assert-ok "f4" (rt/rt-free s8 (car o8)))
+    (assert-ok "f5" (rt/rt-free s8 hb8))
+    (assert-ok "f6" (rt/rt-free s8 ha8))
+    t))
+
+;; Runs GEMV_ROWS bitwise tests across strips (M=1..13), N%4 tails, K tails, and error paths.
+(def- test-gemv-rows! ((s1 rt/RtSession) (s8 rt/RtSession)) -> bool (!io !fs !net !try)
+  (check-gemv-rows-shape! s1 s8 1 37 65 11)
+  (check-gemv-rows-shape! s1 s8 2 1 1 12)
+  (check-gemv-rows-shape! s1 s8 2 3 15 13)
+  (check-gemv-rows-shape! s1 s8 3 5 17 14)
+  (check-gemv-rows-shape! s1 s8 4 15 31 15)
+  (check-gemv-rows-shape! s1 s8 5 17 33 16)
+  (check-gemv-rows-shape! s1 s8 5 64 128 17)
+  (check-gemv-rows-shape! s1 s8 6 131 67 18)
+  (check-gemv-rows-shape! s1 s8 7 128 128 19)
+  (check-gemv-rows-shape! s1 s8 13 67 35 20)
+  ;; Large pooled shape (> 262144 MACs, exercises multi-threaded sharding on unit=16).
+  (check-gemv-rows-shape! s1 s8 5 256 256 21)
+  (check-gemv-rows-shape! s1 s8 5 259 257 22)
+  ;; Error paths: bad dtype and shape mismatch must fail cleanly without leaking handles.
+  (let* ((hi (assert-ok "up i32" (rt/rt-upload-i32 s1 (i32-vec-from-list '(1 2 3 4)))))
+         (hf (assert-ok "up f32" (rt/rt-upload-f32 s1 (gen-f32 8 23))))
+         (r-dt (rt/rt-batch-run s1 nil '(0) (list (cat "GEMV_ROWS h:" (str hi) " h:" (str hf) " 1 2 4"))))
+         (r-sh (rt/rt-batch-run s1 nil '(0) (list (cat "GEMV_ROWS h:" (str hf) " h:" (str hf) " 4 4 4")))))
+    (assert-eq "GEMV_ROWS bad dtype rejected" 'err (car r-dt))
+    (assert-eq "GEMV_ROWS shape mismatch rejected" 'err (car r-sh))
+    (assert-ok "fi" (rt/rt-free s1 hi))
+    (assert-ok "ff" (rt/rt-free s1 hf)))
+  (print "  [OK] Section 1: GEMV_ROWS bitwise == M x M=1 & 1T==8T across 12 shapes + error paths")
+  t)
+
+;; Verifies small-M (M=2..8) GEMM and GEMM_EPI trans_b=1 match unfused trans_b=0 bit-for-bit.
+(def- test-small-m-gemm-epi! ((s1 rt/RtSession) (s8 rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((m 5) (n 256) (k 256)
+         (a (gen-f32 (fx* m k) 31))
+         (b (gen-f32 (fx* n k) 32))
+         (res (gen-f32 (fx* m n) 33))
+         (ha (assert-ok "a" (rt/rt-upload-f32 s8 a)))
+         (hb (assert-ok "b" (rt/rt-upload-f32 s8 b)))
+         (hr (assert-ok "r" (rt/rt-upload-f32 s8 res)))
+         (op-g (cat "GEMM h:" (str ha) " h:" (str hb) " 5 256 256 0 1"))
+         (op-a (cat "EW_BINARY add h:" (str hr) " r:0"))
+         (op-s "EW_UNARY silu r:1")
+         (op-e (cat "GEMM_EPI silu h:" (str ha) " h:" (str hb) " none h:" (str hr) " 5 256 256 0 1"))
+         (hu (assert-ok "unfused" (rt/rt-batch-run s8 nil '(2) (list op-g op-a op-s))))
+         (he (assert-ok "epi" (rt/rt-batch-run s8 nil '(0) (list op-e))))
+         (bu (assert-ok "dlu" (rt/rt-download-bytes s8 (car hu))))
+         (be (assert-ok "dle" (rt/rt-download-bytes s8 (car he)))))
+    (assert-eq "M=5 GEMM_EPI silu+res == unfused bitwise" bu be)
+    (assert-ok "f1" (rt/rt-free s8 (car hu)))
+    (assert-ok "f2" (rt/rt-free s8 (car he)))
+    (assert-ok "f3" (rt/rt-free s8 hr))
+    (assert-ok "f4" (rt/rt-free s8 hb))
+    (assert-ok "f5" (rt/rt-free s8 ha)))
+  (let ((ha1 (assert-ok "a1" (rt/rt-upload-f32 s1 (gen-f32 (fx* 4 128) 41))))
+        (hb1 (assert-ok "b1" (rt/rt-upload-f32 s1 (gen-f32 (fx* 256 128) 42)))))
+    (let* ((o1 (assert-ok "g1" (rt/rt-batch-run s1 nil '(0)
+                 (list (cat "GEMM h:" (str ha1) " h:" (str hb1) " 4 256 128 0 1")))))
+           (ha8 (assert-ok "a8" (rt/rt-upload-f32 s8 (gen-f32 (fx* 4 128) 41))))
+           (hb8 (assert-ok "b8" (rt/rt-upload-f32 s8 (gen-f32 (fx* 256 128) 42))))
+           (o8 (assert-ok "g8" (rt/rt-batch-run s8 nil '(0)
+                 (list (cat "GEMM h:" (str ha8) " h:" (str hb8) " 4 256 128 0 1")))))
+           (b1 (assert-ok "d1" (rt/rt-download-bytes s1 (car o1))))
+           (b8 (assert-ok "d8" (rt/rt-download-bytes s8 (car o8)))))
+      (assert-eq "M=4 GEMM trans_b=1 1T==8T" b1 b8)
+      (assert-ok "f1" (rt/rt-free s1 (car o1))) (assert-ok "f2" (rt/rt-free s1 hb1)) (assert-ok "f3" (rt/rt-free s1 ha1))
+      (assert-ok "f4" (rt/rt-free s8 (car o8))) (assert-ok "f5" (rt/rt-free s8 hb8)) (assert-ok "f6" (rt/rt-free s8 ha8))))
+  (print "  [OK] Section 2: M=4..5 GEMM/GEMM_EPI small-M trans_b=1 bitwise & thread-invariant")
+  t)
+
+;; Verifies InferEngine attaches DecodePlan, matches eager logits/tokens, and leaks zero handles.
+(def- test-decode-plan-engine! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 2 4 2 128 32 256 256 512 1.0e-5 10000.0 0 (list 255) nil))
+         (params (llama/llama-init-params (llama/make-llamaconfig 256 128 256 2 4 2 512 1.0e-5 10000.0 nil) 42))
+         (prompt (list 10 1 2 3 4 5 6 7))
+         (scfg (greedy-cfg 255))
+         (e-fp (assert-ok "init fp" (eng/infer-engine-init-live! sess cfg params 'none 64 4 t)))
+         (e-q4 (assert-ok "init q4" (eng/infer-engine-init-live! sess cfg params 'q4_g32 64 4 t)))
+         (pl-fp (eng/weightsnapshot-plan (car (eng/inferengine-weight-snaps e-fp))))
+         (pl-q4 (eng/weightsnapshot-plan (car (eng/inferengine-weight-snaps e-q4)))))
+    (assert-true "FP32 DecodePlan attached" (fx> (mdl/fwdplan-dec-plan-id pl-fp) 0))
+    (assert-true "Q4_G32 DecodePlan attached" (fx> (mdl/fwdplan-dec-plan-id pl-q4) 0))
+    ;; Test skip-logits KV bit-identity vs full forward on a 4-token chunk.
+    (let* ((mw (eng/weightsnapshot-weights (car (eng/inferengine-weight-snaps e-fp))))
+           (kp1 (eng/inferengine-k-pools e-fp)) (vp1 (eng/inferengine-v-pools e-fp))
+           (_r1 (assert-ok "full" (mdl/infer-ragged-forward-plan-opts! sess mw pl-fp kp1 vp1
+                                    nil 0 '(0 0 0 1 0 2 0 3) '(10 1 2 3) '(0 1 2 3) '(4) '(4) '(0) 1 nil t nil nil nil)))
+           (k1a (assert-ok "dk1" (rt/rt-download-bytes sess (nth 1 kp1))))
+           (v1a (assert-ok "dv1" (rt/rt-download-bytes sess (nth 1 vp1))))
+           (_r2 (assert-ok "skip" (mdl/infer-ragged-forward-plan-opts! sess mw pl-fp kp1 vp1
+                                    nil 0 '(1 0 1 1 1 2 1 3) '(10 1 2 3) '(0 1 2 3) '(4) '(4) '(1) 1 nil t nil nil t)))
+           (k1b (assert-ok "dk2" (rt/rt-download-bytes sess (nth 1 kp1))))
+           (v1b (assert-ok "dv2" (rt/rt-download-bytes sess (nth 1 vp1)))))
+      (assert-eq "skip-logits layer-1 K block 0 == block 1" (sub k1a 0 1024) (sub k1b 1024 2048))
+      (assert-eq "skip-logits layer-1 V block 0 == block 1" (sub v1a 0 1024) (sub v1b 1024 2048)))
+    ;; Run publish-weights! to verify old DecodePlan is freed without leaking.
+    (let* ((e-fp2 (assert-ok "pub" (eng/infer-publish-weights! e-fp params t)))
+           (r1 (assert-ok "gen1" (eng/infer-generate-batch! e-fp2 (list prompt) "" scfg nil 12)))
+           (r2 (assert-ok "gen2" (eng/infer-generate-batch! e-q4 (list prompt) "" scfg nil 12))))
+      (assert-eq "gen1 len" 12 (length (eng/rolloutresult-gen-ids (car (cdr r1)))))
+      (assert-eq "gen2 len" 12 (length (eng/rolloutresult-gen-ids (car (cdr r2)))))
+      (assert-ok "td1" (eng/infer-engine-teardown! (car r1)))
+      (assert-ok "td2" (eng/infer-engine-teardown! (car r2)))))
+  ;; GPT-2 DecodePlan attachment (both kv_cap == max_seq_len and kv_cap < max_seq_len) + eligibility guard.
+  (let* ((graw (gpt2/make-gpt2config 64 32 32 2 2 1.0e-5 nil))
+         (gcfg (mdl/infer-config-from-gpt2 graw))
+         (gp (gpt2/gpt2-init-params graw 7))
+         (eg (assert-ok "init gpt2" (eng/infer-engine-init-live! sess gcfg gp 'none 8 4 t)))
+         (rg (assert-ok "gen gpt2" (eng/infer-generate-batch! eg (list '(1 2 3 4 5)) "" (greedy-cfg 63) nil 6)))
+         ;; MEDIUM-1: kv_cap = 16 < max_seq_len = 32 must still attach DecodePlan and match full-cap output.
+         (eg-sm (assert-ok "init gpt2 small kv" (eng/infer-engine-init-live! sess gcfg gp 'none 4 4 t)))
+         (pl-sm (eng/weightsnapshot-plan (car (eng/inferengine-weight-snaps eg-sm))))
+         (rg-sm (assert-ok "gen gpt2 small kv" (eng/infer-generate-batch! eg-sm (list '(1 2 3 4 5)) "" (greedy-cfg 63) nil 6)))
+         ;; MEDIUM-1: decode-plan-eligible-p must reject GPT-2 pos >= max_seq_len even when pos < w * bs.
+         (g13 (mdl/make-infermodelconfig 'gpt2 2 2 2 32 16 64 64 13 1.0e-5 10000.0 0 (list 63) t))
+         (pl13 (mdl/fwdplan-with-decode (mdl/infer-fwd-plan (eng/weightsnapshot-weights (car (eng/inferengine-weight-snaps eg))))
+                                        99 4 4)))
+    (assert-true "GPT-2 DecodePlan attached (kv_cap == msl)"
+                 (fx> (mdl/fwdplan-dec-plan-id (eng/weightsnapshot-plan (car (eng/inferengine-weight-snaps eg)))) 0))
+    (assert-true "GPT-2 DecodePlan attached (kv_cap < msl)" (fx> (mdl/fwdplan-dec-plan-id pl-sm) 0))
+    (assert-eq "GPT-2 small-kv tokens == full-kv tokens"
+               (eng/rolloutresult-gen-ids (car (cdr rg)))
+               (eng/rolloutresult-gen-ids (car (cdr rg-sm))))
+    (assert-true "GPT-2 decode-plan-eligible-p allows pos = msl - 1"
+                 (sp/decode-plan-eligible-p g13 pl13 0 nil '(1) '(12) '(1) '(13) '(3 0) '(0 1 2 3) nil))
+    (assert-eq "GPT-2 decode-plan-eligible-p rejects pos == msl (< w*bs)" nil
+               (sp/decode-plan-eligible-p g13 pl13 0 nil '(1) '(13) '(1) '(14) '(3 1) '(0 1 2 3) nil))
+    (assert-ok "td gpt2" (eng/infer-engine-teardown! (car rg)))
+    (assert-ok "td gpt2 small kv" (eng/infer-engine-teardown! (car rg-sm))))
+  (print "  [OK] Section 3: InferEngine DecodePlan (Llama + GPT-2 full & small-kv + bounds), skip-logits, drain")
+  t)
+
+;; Verifies speculative decoding parity on aligned, misaligned (0%-accept backoff), and multi-round runs.
+(def- test-spec-backoff-and-parity! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'llama 2 4 2 128 32 256 256 512 1.0e-5 10000.0 0 (list 255) nil))
+         (p-tgt (llama/llama-init-params (llama/make-llamaconfig 256 128 256 2 4 2 512 1.0e-5 10000.0 nil) 42))
+         (p-bad (llama/llama-init-params (llama/make-llamaconfig 256 128 256 2 4 2 512 1.0e-5 10000.0 nil) 999))
+         (prompt (list 10 1 2 3 4 5 6 7))
+         (scfg (greedy-cfg 255))
+         (ref-e (assert-ok "ref" (eng/infer-engine-init-live! sess cfg p-tgt 'none 64 4 t)))
+         (rref (assert-ok "gen ref" (eng/infer-generate-batch! ref-e (list prompt) "" scfg nil 20)))
+         (want (eng/rolloutresult-gen-ids (car (cdr rref))))
+         ;; Misaligned draft (seed 999 -> ~0% acceptance) exercises exponential backoff + multi-token d-feed.
+         (d-bad (assert-ok "dbad" (eng/infer-engine-init-live! sess cfg p-bad 'q4_g32 64 4 t)))
+         (t-bad (assert-ok "tbad" (eng/infer-engine-init-live! sess cfg p-tgt 'none 64 4 t)))
+         (s-bad (assert-ok "spec bad" (eng/infer-spec-generate! d-bad t-bad prompt scfg 4 20)))
+         ;; Aligned Q8_VNNI draft (high acceptance) exercises rapid kcur ramp (1 -> 2 -> 4).
+         (d-ok (assert-ok "dok" (eng/infer-engine-init-live! sess cfg p-tgt 'q8_vnni 64 4 t)))
+         (t-ok (assert-ok "tok" (eng/infer-engine-init-live! sess cfg p-tgt 'none 64 4 t)))
+         (s-ok (assert-ok "spec ok" (eng/infer-spec-generate! d-ok t-ok prompt scfg 4 20))))
+    (assert-eq "misaligned draft exact token parity" want (nth 0 s-bad))
+    ;; Backoff must keep drafted proposals well below max_new - 1 (19) on a 0%-accept draft.
+    (assert-true (cat "backoff reduced wasted drafts (" (str (nth 2 s-bad)) " <= 10)") (fx<= (nth 2 s-bad) 10))
+    (assert-eq "aligned Q8_VNNI draft exact token parity" want (nth 0 s-ok))
+    (assert-true "aligned Q8_VNNI accepted >= 12" (fx>= (nth 1 s-ok) 12))
+    (assert-ok "tdr" (eng/infer-engine-teardown! (car rref)))
+    (assert-ok "td1" (eng/infer-engine-teardown! (nth 5 s-bad)))
+    (assert-ok "td2" (eng/infer-engine-teardown! (nth 6 s-bad)))
+    (assert-ok "td3" (eng/infer-engine-teardown! (nth 5 s-ok)))
+    (assert-ok "td4" (eng/infer-engine-teardown! (nth 6 s-ok))))
+  (print "  [OK] Section 4: Speculative decode exact parity + zero-acceptance backoff + rapid kcur ramp")
+  t)
+
+;; Writes a small wrapper launching rt-bin with ALIEN_ML_THREADS=nt.
+(def- make-rt-wrap! ((dir str) (name str) (rt-bin str) (nt i64)) -> str (!fs !exec)
+  (let* ((p (sh/path-join dir name))
+         (body (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str nt) "\nexec '" rt-bin "' \"$@\"\n"))
+         (_w (write-file p body))
+         (r (sh/exec-cmd (list "/bin/chmod" "+x" p) "")))
+    (if (fx= (at r 0) 0) p (error "chmod failed"))))
+
+;; Builds a trapping (-ffp-contract=fast + feenableexcept) daemon with cc to cover MEDIUM-2 and MEDIUM-3.
+(def- build-trap-fast-daemon! ((dir str) (cc str) (tag str)) -> str (!fs !fs-ro !exec)
+  (let* ((src (sh/path-join dir (cat "trap_fast_" tag ".c")))
+         (out (sh/path-join dir (cat "rt_trap_fast_" tag)))
+         (_w (write-file src (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n"
+                                  "#include <fenv.h>\nint feenableexcept(int);\n"
+                                  "int main(int argc, char **argv) {\n"
+                                  "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
+                                  "    return rt_daemon_main(argc, argv);\n}\n")))
+         (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=fast" "-fno-fast-math"
+                                "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml")
+                                src "-o" out "-pthread" "-ldl" "-lm") "")))
+    (if (fx= (at rc 0) 0) out (error (cat "trap-fast daemon build failed (" tag "): " (at rc 2))))))
+
+;; Runs GEMM (tb=1, tb=0), GEMM_EPI, and GEMV_ROWS with +-Inf in A and 1.0 in B on trapping daemon ts.
+(def- check-fpe-shape! ((ts rt/RtSession) (m i64) (n i64) (k i64)) -> bool (!io !fs !net !try)
+  (let* (((av0 !f32-vec) (f32-vec-make (fx* m k) 1.0))
+         ((av1 !f32-vec) (put av0 0 (num/f64-inf)))
+         (av (if (fx> m 1) (put av1 (fx- (fx* m k) 1) (num/f64-ninf)) av1))
+         (ha (assert-ok "fpe a" (rt/rt-upload-f32 ts av)))
+         (hb (assert-ok "fpe b" (rt/rt-fill ts 'f32 (fx* n k) 1.0)))
+         (dims (cat " " (str m) " " (str n) " " (str k)))
+         (o1 (assert-ok "fpe tb1" (rt/rt-batch-run ts nil '(0) (list (cat "GEMM h:" (str ha) " h:" (str hb) dims " 0 1")))))
+         (o2 (assert-ok "fpe tb0" (rt/rt-batch-run ts nil '(0) (list (cat "GEMM h:" (str ha) " h:" (str hb) dims " 0 0")))))
+         (o3 (assert-ok "fpe gr" (rt/rt-batch-run ts nil '(0) (list (cat "GEMV_ROWS h:" (str ha) " h:" (str hb) dims)))))
+         (o4 (assert-ok "fpe epi" (rt/rt-batch-run ts nil '(0)
+               (list (cat "GEMM_EPI none h:" (str ha) " h:" (str hb) " none none" dims " 0 1")))))
+         (v1 (assert-ok "dl1" (rt/rt-download-f32 ts (car o1))))
+         (v2 (assert-ok "dl2" (rt/rt-download-f32 ts (car o2))))
+         (v3 (assert-ok "dl3" (rt/rt-download-f32 ts (car o3))))
+         (v4 (assert-ok "dl4" (rt/rt-download-f32 ts (car o4)))))
+    (assert-true "fpe tb1 +Inf" (f64= (f32-vec-ref v1 0) (num/f64-inf)))
+    (assert-true "fpe tb0 +Inf" (f64= (f32-vec-ref v2 0) (num/f64-inf)))
+    (assert-true "fpe gr +Inf" (f64= (f32-vec-ref v3 0) (num/f64-inf)))
+    (assert-true "fpe epi +Inf" (f64= (f32-vec-ref v4 0) (num/f64-inf)))
+    (assert-ok "f1" (rt/rt-free ts (car o1))) (assert-ok "f2" (rt/rt-free ts (car o2)))
+    (assert-ok "f3" (rt/rt-free ts (car o3))) (assert-ok "f4" (rt/rt-free ts (car o4)))
+    (assert-ok "fb" (rt/rt-free ts hb)) (assert-ok "fa" (rt/rt-free ts ha))
+    t))
+
+;; Sweeps K values for one (m, n) FPE trap check.
+(def- fpe-sweep-k! ((ts rt/RtSession) (m i64) (n i64) (ks (list i64))) -> bool (!io !fs !net !try)
+  (if (null ks) t (progn (check-fpe-shape! ts m n (car ks)) (fpe-sweep-k! ts m n (cdr ks)))))
+
+;; Sweeps odd N values for one M FPE trap check.
+(def- fpe-sweep-n! ((ts rt/RtSession) (m i64) (ns (list i64)) (ks (list i64))) -> bool (!io !fs !net !try)
+  (if (null ns) t (progn (fpe-sweep-k! ts m (car ns) ks) (fpe-sweep-n! ts m (cdr ns) ks))))
+
+;; Sweeps M in [m, m-end] for FPE trap checks.
+(def- fpe-sweep-m! ((ts rt/RtSession) (m i64) (m-end i64) (ns (list i64)) (ks (list i64))) -> bool (!io !fs !net !try)
+  (if (fx> m m-end) t (progn (fpe-sweep-n! ts m ns ks) (fpe-sweep-m! ts (fx+ m 1) m-end ns ks))))
+
+;; Verifies MEDIUM-2 (zero padding-lane SIGFPE) and MEDIUM-3 (-ffp-contract=fast GEMV_ROWS parity) for cc.
+(def- test-trap-and-contract-cc! ((tmp str) (cc str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (build-trap-fast-daemon! tmp cc tag))
+         (ts (assert-ok "start trap-fast" (rt/rt-start bin "cpu"))))
+    ;; MEDIUM-3: bit-exact GEMV_ROWS == M x M=1 GEMV even under -ffp-contract=fast.
+    (check-gemv-rows-shape! ts ts 2 1 32 71)
+    (check-gemv-rows-shape! ts ts 2 1 33 72)
+    (check-gemv-rows-shape! ts ts 2 37 67 73)
+    (check-gemv-rows-shape! ts ts 5 37 67 74)
+    ;; MEDIUM-2: zero spurious FE_INVALID on padding lanes across M=1..9, odd N in {1..65}, K in {1,7,17,33}.
+    (fpe-sweep-m! ts 1 9 '(1 3 5 7 15 17 31 33 63 65) '(1 7 17 33))
+    (assert-handles! (cat "trap-fast " tag) ts 0)
+    ;; Control: sqrt(-1) must kill the trapping daemon, proving FE_INVALID traps were live.
+    (let* ((hm1 (assert-ok "up -1" (rt/rt-upload-f32 ts (f32-vec-from-list '(-1.0)))))
+           (ctl (xa-try (lambda () (rt/rt-ew-unary ts "sqrt" hm1))))
+           (_st (xa-try (lambda () (rt/rt-stop ts)))))
+      (assert-true (cat "control sqrt(-1) traps (" tag ")")
+                   (not (and (vecp ctl) (eq (at ctl 0) 'ok) (pairp (at ctl 1)) (eq (car (at ctl 1)) 'ok)))))
+    (print (cat "  [OK] Section 5 (" tag "): M=1..9 odd-N FPE trap-free + -ffp-contract=fast GEMV_ROWS bit-exact"))
+    t))
+
+;; Runs Section 5 on GCC and (when present) Clang.
+(def- test-trap-and-contract! ((tmp str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((gcc (sh/sys-which "gcc"))
+        (clang (sh/sys-which "clang")))
+    (if (null gcc)
+      (print "  [SKIP] Section 5 (gcc): gcc not found")
+      (test-trap-and-contract-cc! tmp gcc "gcc"))
+    (if (null clang)
+      (print "  [SKIP] Section 5 (clang): clang not found")
+      (test-trap-and-contract-cc! tmp clang "clang"))
+    t))
+
+;; Entrypoint running all 5 test sections and verifying zero handle leaks.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m13_spec_r16_"))
+         (res (xa-try
+                (lambda ()
+                  (let* ((override (sh/getenv-or "ALIEN_TEST_RT_BIN" ""))
+                         (rt-bin (if (and (fx> (len override) 0) (sh/exec-p override))
+                                   override
+                                   (assert-ok "build daemon" (rt/rt-build-daemon (sh/path-join tmp "rt") nil))))
+                         (w1 (make-rt-wrap! tmp "rt1.sh" rt-bin 1))
+                         (w8 (make-rt-wrap! tmp "rt8.sh" rt-bin 8))
+                         (s1 (assert-ok "start 1t" (rt/rt-start w1 "cpu")))
+                         (s8 (assert-ok "start 8t" (rt/rt-start w8 "cpu"))))
+                    (print (cat "=== M13 Spec Decode & DecodePlan R16 Test Suite (rt=" rt-bin ") ==="))
+                    (test-gemv-rows! s1 s8)
+                    (test-small-m-gemm-epi! s1 s8)
+                    (test-decode-plan-engine! s8)
+                    (test-spec-backoff-and-parity! s8)
+                    (assert-handles! "1T final" s1 0)
+                    (assert-handles! "8T final" s8 0)
+                    (assert-ok "stop 1t" (rt/rt-stop s1))
+                    (assert-ok "stop 8t" (rt/rt-stop s8))
+                    (test-trap-and-contract! tmp)
+                    (print "M13_SPEC_DECODE_PERF_R16_ALL_PASSED")
+                    t))))
+         (_rm (sh/rm-rf tmp)))
+    (if (and (vecp res) (eq (at res 0) 'ok)) 0
+      (error (cat "M13_SPEC_DECODE_PERF_R16 FAILED: " (format-sexp res))))))

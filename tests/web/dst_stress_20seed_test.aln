@@ -1,0 +1,621 @@
+;;; tests/web/dst_stress_20seed_test.aln -- 20-seed deterministic fault-injection stress for AlienWeb dev/RPC actors
+;;; Drives the ALNR v1 loopback server and client (web.rpc_net + web.aln_rpc), the alien-dev-v1 hot-reload
+;;; server (web.dev_reload), the static/Wasm dev host (web.dev_host) and SSE streaming (web.sse) with
+;;; half-closed sockets, slowloris partial-byte writes, client bursts past the max-clients / max-conns caps,
+;;; abrupt disconnects during writes, and garbage frames. Every workload seed must finish with zero panics, zero
+;;; leaked FDs, zero hangs, and an outcome digest that equals the seed's predicted digest.
+;;; Run under several DST scheduler seeds (each run sweeps 20 workload seeds derived from the scheduler seed):
+;;;   for s in 1 7 42 1337 99999; do
+;;;     ALIEN_ACR_SIM_SEED=$s build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/dst_stress_20seed_test.aln --run main
+;;;   done
+;;; DST_ROUNDS=<n> (environment) overrides the 20-round sweep for quick local iteration.
+
+(import result :as res)
+(import acr_net :as net)
+(import web.types :as wt)
+(import web.ws :as ws)
+(import web.sse :as sse)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.rpc_net :as rnet)
+(import web.dev_reload :as dr)
+(import web.dev_host :as dh)
+
+;; Fail loudly with the violated invariant label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Sleep the calling actor for ms milliseconds.
+(def- nap ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Advance a 31-bit LCG (overflow-free on 61-bit fixnums).
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* (fxand s 16777215) 1103515245) 12345) 2147483647))
+
+;; Number of open file descriptors in this process, or -1 without procfs.
+(def- fd-count () -> i64 !fs-ro
+  (if (null (sys-stat "/proc/self/fd")) -1 (len (sys-readdir "/proc/self/fd"))))
+
+;; Parse a decimal integer starting at s[i], stopping at the first non-digit.
+(def- parse-dec ((s str) (i i64) (acc i64)) -> i64
+  (if (or (fx>= i (len s)) (fx< (byte s i) 48) (fx> (byte s i) 57))
+    acc
+    (parse-dec s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Integer value of environment variable key (with trailing '='), or dflt when unset.
+(def- env-int ((key str) (dflt i64)) -> i64 !fs-ro
+  (let* ((env (if (null (sys-stat "/proc/self/environ")) "" (read-file "/proc/self/environ")))
+         (p (string-find env key 0)))
+    (if (or (fx< p 0) (and (fx> p 0) (not (fx= (byte env (fx- p 1)) 0))))
+      dflt
+      (parse-dec env (fx+ p (len key)) 0))))
+
+;; Poll until the FD count returns to at most base (absorbs asynchronous closes), returning the last count.
+(def- settle-fds ((base i64) (tries i64)) -> i64 (!fs-ro !actors)
+  (let ((n (fd-count)))
+    (if (or (fx< base 0) (fx<= n base) (fx<= tries 0)) n (progn (nap 50) (settle-fds base (fx- tries 1))))))
+
+;; Poll until connecting to port is refused (listener closed), closing any probe that still connects.
+(def- wait-refused ((port i64) (tries i64)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 300)))
+    (cond
+      ((null fd) t)
+      ((fx<= tries 0) (net/acr-tcp-close fd) nil)
+      (t (net/acr-tcp-close fd) (nap 50) (wait-refused port (fx- tries 1))))))
+
+;; Drain every pending message so later sections start with an empty mailbox.
+(def- drain-mailbox () -> bool !actors
+  (recv-match
+    (_ (drain-mailbox))
+    ((:after 0) t)))
+
+;; Collect n integer reports (>= 0 good, < 0 violation) until the deadline; returns (good-sum . bad-count).
+(def- collect ((n i64) (sum i64) (bad i64) (dl-ns i64)) -> (pair i64 i64) (!io !actors)
+  (if (fx<= n 0)
+    (cons sum bad)
+    (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem 0)
+        (cons sum (fx+ bad (fx* n 1000)))
+        (recv-match
+          (v :when (numberp v) (if (fx< v 0) (collect (fx- n 1) sum (fx+ bad 1) dl-ns) (collect (fx- n 1) (fx+ sum v) bad dl-ns)))
+          ((:after rem) (cons sum (fx+ bad (fx* n 1000)))))))))
+
+;; Write all bytes of data to fd, returning nil on any failed or short write.
+(def- write-all ((fd i64) (data str) (off i64) (tmo i64)) -> bool !io
+  (if (fx>= off (len data))
+    t
+    (let ((w (net/acr-tcp-write-opt fd (if (fx= off 0) data (sub data off (len data))) tmo)))
+      (if (or (null w) (fx<= w 0)) nil (write-all fd data (fx+ off w) tmo)))))
+
+;; Write data one byte per write with a 1 ms pause (slowloris), stopping early after limit bytes.
+(def- trickle ((fd i64) (data str) (i i64) (limit i64)) -> bool (!io !actors)
+  (cond
+    ((or (fx>= i (len data)) (fx>= i limit)) t)
+    ((null (net/acr-tcp-write-opt fd (sub data i (fx+ i 1)) 500)) nil)
+    (t (progn (nap 1) (trickle fd data (fx+ i 1) limit)))))
+
+;; Read everything until EOF or the deadline.
+(def- read-all ((fd i64) (acc (list str)) (dl-ns i64)) -> str !io
+  (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= rem 0)
+      (bytes-concat (reverse acc))
+      (let ((r (net/acr-tcp-read-opt fd 65536 rem)))
+        (if (or (null r) (fx= (len r) 0)) (bytes-concat (reverse acc)) (read-all fd (cons r acc) dl-ns))))))
+
+;; Build n LCG-derived random bytes from seed s.
+(def- rand-blob ((s i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (let ((s1 (lcg s)))
+      (rand-blob s1 (fx- n 1) (strbuf-push-byte! sb (fxand (fxshr s1 9) 255))))))
+
+;; ---------------------------------------------------------------------------
+;; 1. ALNR v1 RPC server chaos
+;; ---------------------------------------------------------------------------
+
+;; Unary service: method 1 triples an ABV1 i61 argument.
+(def- triple-svc () -> (rpc/RpcService !pure)
+  (match (rpc/rpc-service-build "alien.dst.v1" "Calc"
+           (list (rpc/make-rpcmethod 1 "triple" (rpc/RpcUnary) (rpc/AuthRead) 2000 t
+                   (lambda ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
+                     (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
+                       ((res/Err e) (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
+                       ((res/Ok p1) (res/Ok (bytes-u64 (fx* (car p1) 3)))))))))
+    ((res/Ok s) s)
+    ((res/Err e) (error (cat "FAIL: service build " e)))))
+
+;; One REQ_OPEN frame on stream sid calling triple(arg).
+(def- req-open-wire ((svc (rpc/RpcService !pure)) (sid i64) (arg i64)) -> str
+  (let ((pl (match (alnr/alnr-encode-req-open
+                     (alnr/make-alnrreqopen (rpc/rpcservice-id svc) 1 (rpc/rpcservice-schema-hash svc) 0 1 4096 nil (bytes-u64 arg)) nil)
+              ((res/Ok p) p) ((res/Err e) (error e)))))
+    (match (alnr/alnr-encode-frame (alnr/make-alnrframe (alnr/ALNR-K-REQ-OPEN) (alnr/ALNR-F-FIN) sid pl) 4194304)
+      ((res/Ok w) w) ((res/Err e) (error e)))))
+
+;; Issue n sequential triple calls on c, returning the number answered correctly or -1 on a wrong answer.
+(def- good-calls ((c rnet/AlnrClient) (i i64) (n i64) (okc i64)) -> (pair i64 rnet/AlnrClient) !io
+  (if (fx>= i n)
+    (cons okc c)
+    (let* ((arg (fx- (fx* i 7919) 50))
+           (r (rnet/alnr-client-call-unary c 1 (bytes-u64 arg) 3000)))
+      (match (car r)
+        ((res/Ok b) (if (fx= (bytes-i64-at b 0) (fx* arg 3)) (good-calls (cdr r) (fx+ i 1) n (fx+ okc 1)) (cons -1 (cdr r))))
+        ((res/Err _) (cons okc (cdr r)))))))
+
+;; Well-behaved client: n calls plus a ping; reports the calls answered (n on success).
+(def- alnr-good ((rp (pid i64)) (port i64) (svc (rpc/RpcService !pure)) (n i64)) -> bool (!io !actors)
+  (match (rnet/alnr-client-connect "127.0.0.1" port (rpc/rpcservice-id svc) (rpc/rpcservice-schema-hash svc) 2000)
+    ((res/Err _) (send rp -1))
+    ((res/Ok c)
+     (let* ((r (good-calls c 0 n 0))
+            (pg (rnet/alnr-client-ping (cdr r) "dstping!" 2000)))
+       (rnet/alnr-client-close (cdr pg))
+       (send rp (if (car pg) (car r) -1))))))
+
+;; Hostile client by kind: half-written header, slowloris, garbage, request-then-vanish, or burst-then-abort.
+(def- alnr-hostile ((rp (pid i64)) (port i64) (svc (rpc/RpcService !pure)) (kind i64) (s i64)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
+        (ro (req-open-wire svc 1 s)))
+    (if (null fd)
+      (send rp -1)
+      (progn
+        (cond
+          ((fx= kind 0) (net/acr-tcp-write-opt fd (sub ro 0 10) 500))
+          ((fx= kind 1) (trickle fd ro 0 (fx+ 4 (fxmod s 20))))
+          ((fx= kind 2) (progn (net/acr-tcp-write-opt fd (rand-blob s (fx+ 16 (fxmod s 200)) (strbuf-new 256)) 500)
+                               (read-all fd nil (fx+ (net/acr-monotonic-ns) 300000000))))
+          ((fx= kind 3) (net/acr-tcp-write-opt fd ro 500))
+          (t (net/acr-tcp-write-opt fd (cat ro (req-open-wire svc 3 s) (req-open-wire svc 5 s) (sub ro 0 7)) 500)))
+        (net/acr-tcp-close fd)
+        (send rp 0)))))
+
+;; Spawn the round's client mix: every third client is well-behaved, the rest cycle through hostile kinds.
+(def- spawn-alnr-mix ((rp (pid i64)) (port i64) (svc (rpc/RpcService !pure)) (i i64) (n i64) (s i64) (want i64))
+  -> i64 (!io !actors)
+  (if (fx>= i n)
+    want
+    (let ((s1 (lcg s))
+          (calls (fx+ 1 (fxmod i 3))))
+      (if (fx= (fxmod i 3) 0)
+        (progn (spawn (lambda () (alnr-good rp port svc calls)) nil)
+               (spawn-alnr-mix rp port svc (fx+ i 1) n s1 (fx+ want calls)))
+        (progn (spawn (lambda () (alnr-hostile rp port svc (fxmod (fxshr s1 4) 5) s1)) nil)
+               (spawn-alnr-mix rp port svc (fx+ i 1) n s1 want))))))
+
+;; One ALNR round: chaos mix, liveness probe, stop, listener closed, FDs back to baseline; returns the call digest.
+(def- alnr-round ((s i64) (base i64)) -> i64 (!io !fs-ro !actors)
+  (let ((svc (triple-svc)))
+    (match (rnet/alnr-server-start 0 2 svc)
+      ((res/Err e) (chk (cat "alnr-start " e) nil) -1)
+      ((res/Ok srv)
+       (let* ((port (rnet/alnr-server-port srv))
+              ((rp (pid i64)) (self))
+              (n (fx+ 9 (fxmod s 7)))
+              (want (spawn-alnr-mix rp port svc 0 n s 0))
+              (got (collect n 0 0 (fx+ (net/acr-monotonic-ns) 20000000000)))
+              (_l (spawn (lambda () (alnr-good rp port svc 2)) nil))
+              (live (collect 1 0 0 (fx+ (net/acr-monotonic-ns) 10000000000)))
+              (_s (rnet/alnr-server-stop srv))
+              (refused (wait-refused port 60))
+              (fd1 (settle-fds base 80)))
+         (drain-mailbox)
+         (chk (cat "alnr-no-bad-clients s=" (str s) " bad=" (str (cdr got))) (fx= (cdr got) 0))
+         (chk (cat "alnr-calls s=" (str s) " got=" (str (car got)) " want=" (str want)) (fx= (car got) want))
+         (chk (cat "alnr-liveness s=" (str s)) (and (fx= (cdr live) 0) (fx= (car live) 2)))
+         (chk (cat "alnr-listener-closed s=" (str s)) refused)
+         (chk (cat "alnr-no-fd-leak s=" (str s) " base=" (str base) " now=" (str fd1)) (or (fx< base 0) (fx<= fd1 base)))
+         want)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. alien-dev-v1 hot-reload server chaos (web.dev_reload)
+;; ---------------------------------------------------------------------------
+
+;; Raw alien-dev-v1 upgrade request for port.
+(def- dr-upgrade-wire ((port i64)) -> str
+  (let ((ps (str port)))
+    (cat "GET /__alien_dev/ws HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+         "Origin: http://127.0.0.1:" ps "\r\nSec-WebSocket-Protocol: alien-dev-v1\r\n\r\n")))
+
+;; Read until the HTTP head terminator, returning the bytes after it, or nil on EOF/timeout/non-101.
+(def- read-101 ((fd i64) (buf str) (dl-ns i64)) -> (? str) !io
+  (let ((hit (string-find buf "\r\n\r\n" 0)))
+    (if (fx>= hit 0)
+      (if (string-eq-at buf 0 "HTTP/1.1 101") (sub buf (fx+ hit 4) (len buf)) nil)
+      (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem 0)
+          nil
+          (let ((c (net/acr-tcp-read-opt fd 4096 rem)))
+            (if (or (null c) (fx= (len c) 0)) nil (read-101 fd (cat buf c) dl-ns))))))))
+
+;; Read one server-to-client frame (client-side decoder rejects masked frames); nil on EOF/timeout/error.
+(def- read-frame ((fd i64) (buf str) (dl-ns i64)) -> (? (pair ws/WsFrameData str)) !io
+  (match (ws/ws-decode-server-frame buf 1048576)
+    ((ws/WsFrame f consumed) (cons f (sub buf consumed (len buf))))
+    ((ws/WsErr _ _) nil)
+    ((ws/WsNeedMore _)
+     (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+       (if (fx<= rem 0)
+         nil
+         (let ((c (net/acr-tcp-read-opt fd 4096 rem)))
+           (if (or (null c) (fx= (len c) 0)) nil (read-frame fd (cat buf c) dl-ns))))))))
+
+;; Big-endian close status of a close frame payload (0 when absent).
+(def- close-code ((f ws/WsFrameData)) -> i64
+  (let ((pl (ws/wsframedata-payload f)))
+    (if (fx< (len pl) 2) 0 (fxor (fxshl (byte pl 0) 8) (byte pl 1)))))
+
+;; Read reload frames until Close; returns revisions seen (contiguous from expect) or -1 on a gap/out-of-order rev.
+;; quit-after > 0 makes the client vanish abruptly after that many revisions (reported as 1000 + count).
+(def- dr-follow ((fd i64) (buf str) (expect i64) (seen i64) (quit-after i64)) -> i64 !io
+  (if (and (fx> quit-after 0) (fx>= seen quit-after))
+    (fx+ 1000 seen)
+    (let ((fr (read-frame fd buf (fx+ (net/acr-monotonic-ns) 8000000000))))
+      (if (null fr)
+        -2
+        (let ((f (car fr)))
+          (cond
+            ((fx= (ws/wsframedata-opcode f) (ws/WS-OP-CLOSE)) (if (fx= (close-code f) 1000) seen -3))
+            ((not (fx= (ws/wsframedata-opcode f) (ws/WS-OP-BIN))) -4)
+            (t
+             (match (dr/dev-reload-decode-payload (ws/wsframedata-payload f))
+               ((res/Err _) -5)
+               ((res/Ok rv)
+                (if (fx= (car rv) expect)
+                  (dr-follow fd (cdr fr) (fx+ expect 1) (fx+ seen 1) quit-after)
+                  -1))))))))))
+
+;; Burst client: upgrade, take hello, then the snapshot (joined, report 1 to jp) or Close 1013 (full, report 0).
+;; Joined clients then follow revisions; the final report on rp is revisions seen (or 1000 + n for quitters).
+(def- dr-client ((jp (pid i64)) (rp (pid i64)) (port i64) (quit-after i64)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      (progn (send jp -1) (send rp -1))
+      (let* ((_w (write-all fd (dr-upgrade-wire port) 0 1000))
+             (extra (read-101 fd "" (fx+ (net/acr-monotonic-ns) 4000000000)))
+             (f1 (if (null extra) nil (read-frame fd extra (fx+ (net/acr-monotonic-ns) 4000000000)))))
+        (cond
+          ((null f1) (send jp -1) (send rp -1))
+          ((fx= (ws/wsframedata-opcode (car f1)) (ws/WS-OP-CLOSE))
+           (send jp (if (fx= (close-code (car f1)) 1013) 0 -1))
+           (send rp 0))
+          (t
+           (let ((snap (read-frame fd (cdr f1) (fx+ (net/acr-monotonic-ns) 4000000000))))
+             (if (null snap)
+               (progn (send jp -1) (send rp -1))
+               (progn
+                 (send jp 1)
+                 (send rp (dr-follow fd (cdr snap) 2 0 quit-after)))))))
+        (net/acr-tcp-close fd)
+        t))))
+
+;; Pre-upgrade nuisance: slowloris partial head, half head then vanish, or a garbage request.
+(def- dr-nuisance ((rp (pid i64)) (port i64) (kind i64) (s i64)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
+        (wire (dr-upgrade-wire port)))
+    (if (null fd)
+      (send rp -1)
+      (progn
+        (cond
+          ((fx= kind 0) (trickle fd wire 0 (fx+ 10 (fxmod s 40))))
+          ((fx= kind 1) (net/acr-tcp-write-opt fd (sub wire 0 (fxmod s 60)) 500))
+          (t (progn (net/acr-tcp-write-opt fd (cat (rand-blob s 40 (strbuf-new 48)) "\r\n\r\n") 500)
+                    (read-all fd nil (fx+ (net/acr-monotonic-ns) 500000000)))))
+        (net/acr-tcp-close fd)
+        (send rp 0)))))
+
+;; Spawn burst clients i..n-1; client i quits abruptly after (i mod 3) revisions when i < 6 and i mod 3 is non-zero.
+(def- spawn-dr-burst ((jp (pid i64)) (rp (pid i64)) (port i64) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn (lambda () (dr-client jp rp port (if (fx< i 6) (fxmod i 3) 0))) nil)
+      (spawn-dr-burst jp rp port (fx+ i 1) n))))
+
+;; Publish revisions 2..(1 + n) back to back.
+(def- publish-n ((srv dr/DevReloadServer) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n) t (progn (dr/dev-reload-publish srv (cat "AMBC" (str i))) (publish-n srv (fx+ i 1) n))))
+
+;; Poll the hub client count until it equals want.
+(def- wait-clients ((srv dr/DevReloadServer) (want i64) (tries i64)) -> i64 (!io !actors)
+  (let ((c (dr/dev-reload-client-count srv)))
+    (if (or (fx= c want) (fx<= tries 0)) c (progn (nap 20) (wait-clients srv want (fx- tries 1))))))
+
+;; Collect the final reports of quitters and survivors, returning (quit-sum . survivor-sum) or -1 sums on violation.
+(def- dr-finals ((n i64) (q i64) (sv i64) (bad i64) (dl-ns i64)) -> (tuple i64 i64 i64) (!io !actors)
+  (if (fx<= n 0)
+    (vec q sv bad)
+    (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem 0)
+        (vec q sv (fx+ bad n))
+        (recv-match
+          (v :when (numberp v)
+           (cond
+             ((fx< v 0) (dr-finals (fx- n 1) q sv (fx+ bad 1) dl-ns))
+             ((fx>= v 1000) (dr-finals (fx- n 1) (fx+ q (fx- v 1000)) sv bad dl-ns))
+             (t (dr-finals (fx- n 1) q (fx+ sv v) bad dl-ns))))
+          ((:after rem) (vec q sv (fx+ bad n))))))))
+
+;; One dev-reload round: a 70-connection burst past the 64 max-conns cap, an 8-client burst filling the cap, a 4-client burst past it (Close 1013), pre-upgrade
+;; nuisances, back-to-back publishes with abrupt quitters, then a clean stop (Close 1000) with no FD leak.
+(def- dr-round ((s i64) (base i64)) -> i64 (!io !fs-ro !actors)
+  (match (dr/dev-reload-start-with 0 "dst" 1 "AMBC-init")
+    ((res/Err e) (chk (cat "dr-start " e) nil) -1)
+    ((res/Ok srv)
+     (let* ((port (dr/dev-reload-port srv))
+            (base-srv (fd-count))
+            (idle (open-idle port 70 nil))
+            (_iw (nap 300))
+            (closed (count-closed idle 0))
+            (_ic (close-all idle))
+            (fd-mid (if (fx>= base-srv 0) (settle-fds base-srv 200) (progn (nap 250) -1)))
+            ((jp (pid i64)) (self))
+            ((rp (pid i64)) (spawn (lambda () (dr-relay jp)) nil))
+            (_n (spawn-dr-nuisances jp port 0 4 s))
+            (_b (spawn-dr-burst jp rp port 0 8))
+            (joins (collect 12 0 0 (fx+ (net/acr-monotonic-ns) 15000000000)))
+            (_b2 (spawn-dr-burst jp rp port 8 12))
+            (fulls (collect 4 0 0 (fx+ (net/acr-monotonic-ns) 15000000000)))
+            (pubs (fx+ 3 (fxmod s 4)))
+            (_p (publish-n srv 0 pubs))
+            (survivors (wait-clients srv 4 150))
+            (_st (dr/dev-reload-stop srv))
+            (_rl (send rp -100))
+            (fin (dr-finals 12 0 0 0 (fx+ (net/acr-monotonic-ns) 15000000000)))
+            (fd1 (settle-fds base 160)))
+       (drain-mailbox)
+       (chk (cat "dr-max-conns-enforced s=" (str s) " closed=" (str closed)) (fx>= closed 6))
+       (chk (cat "dr-idle-reaped s=" (str s) " base=" (str base-srv) " now=" (str fd-mid))
+         (or (fx< base-srv 0) (fx<= fd-mid base-srv)))
+       (chk (cat "dr-burst-joins s=" (str s) " sum=" (str (car joins)) " bad=" (str (cdr joins)))
+         (and (fx= (car joins) 8) (fx= (cdr joins) 0)))
+       (chk (cat "dr-cap-close-1013 s=" (str s) " sum=" (str (car fulls)) " bad=" (str (cdr fulls)))
+         (and (fx= (car fulls) 0) (fx= (cdr fulls) 0)))
+       (chk (cat "dr-survivors-registered s=" (str s) " n=" (str survivors)) (fx= survivors 4))
+       (chk (cat "dr-finals-clean s=" (str s) " bad=" (str (at fin 2))) (fx= (at fin 2) 0))
+       (chk (cat "dr-quitters-exact s=" (str s) " q=" (str (at fin 0))) (fx= (at fin 0) 6))
+       (chk (cat "dr-survivors-saw-every-rev s=" (str s) " sv=" (str (at fin 1))) (fx= (at fin 1) (fx* 4 pubs)))
+       (chk (cat "dr-no-fd-leak s=" (str s) " base=" (str base) " now=" (str fd1)) (or (fx< base 0) (fx<= fd1 base)))
+       pubs))))
+
+;; Forward final client reports to the round owner once it asks (keeps join and final reports separate).
+(def- dr-relay ((owner (pid i64))) -> bool !actors
+  (dr-relay-loop owner nil nil))
+
+;; Buffer reports until the owner's -100 release, then forward them all in order and keep forwarding.
+(def- dr-relay-loop ((owner (pid i64)) (held (list i64)) (released bool)) -> bool !actors
+  (recv-match
+    (v :when (numberp v)
+     (cond
+       ((fx= v -100) (forward-all owner (reverse held)) (dr-relay-loop owner nil t))
+       (released (send owner v) (dr-relay-loop owner nil t))
+       (t (dr-relay-loop owner (cons v held) nil))))
+    ((:after 30000) t)))
+
+;; Send every buffered report to owner.
+(def- forward-all ((owner (pid i64)) (xs (list i64))) -> bool !actors
+  (if (null xs) t (progn (send owner (car xs)) (forward-all owner (cdr xs)))))
+
+;; Spawn n pre-upgrade nuisances reporting 0 on jp.
+(def- spawn-dr-nuisances ((jp (pid i64)) (port i64) (i i64) (n i64) (s i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (let ((s1 (lcg (fx+ s i))))
+      (spawn (lambda () (dr-nuisance jp port (fxmod i 3) s1)) nil)
+      (spawn-dr-nuisances jp port (fx+ i 1) n s1))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Dev host WebSocket + max-conns burst + SSE streaming (web.dev_host, web.sse)
+;; ---------------------------------------------------------------------------
+
+;; Raw dev-host upgrade request for port.
+(def- dh-upgrade-wire ((port i64)) -> str
+  (let ((ps (str port)))
+    (cat "GET /__alien_dev/ws HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: http://127.0.0.1:" ps "\r\n\r\n")))
+
+;; Dev-host reload client: upgrade, then count reload text frames until Close 1000 (vanishing early when quit).
+(def- dh-client ((rp (pid i64)) (port i64) (quit bool)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      (send rp -1)
+      (let ((extra (and (write-all fd (dh-upgrade-wire port) 0 1000)
+                        (read-101 fd "" (fx+ (net/acr-monotonic-ns) 4000000000)))))
+        (cond
+          ((null extra) (send rp -1))
+          (quit (send rp 0))
+          (t (send rp (dh-follow fd extra 0))))
+        (net/acr-tcp-close fd)
+        t))))
+
+;; Count reload text frames until a Close 1000 frame; -1 on anything else.
+(def- dh-follow ((fd i64) (buf str) (n i64)) -> i64 !io
+  (let ((fr (read-frame fd buf (fx+ (net/acr-monotonic-ns) 8000000000))))
+    (cond
+      ((null fr) -1)
+      ((fx= (ws/wsframedata-opcode (car fr)) (ws/WS-OP-CLOSE)) (if (fx= (close-code (car fr)) 1000) n -1))
+      ((fx>= (string-find (ws/wsframedata-payload (car fr)) "\"type\":\"reload\"" 0) 0) (dh-follow fd (cdr fr) (fx+ n 1)))
+      (t -1))))
+
+;; Open n idle TCP connections to port.
+(def- open-idle ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0)
+    acc
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+      (open-idle port (fx- n 1) (if (null fd) acc (cons fd acc))))))
+
+;; Count connections the server already closed (EOF within a short read window).
+(def- count-closed ((fds (list i64)) (acc i64)) -> i64 !io
+  (if (null fds)
+    acc
+    (let ((r (net/acr-tcp-read-opt (car fds) 16 30)))
+      (count-closed (cdr fds) (if (and (not (null r)) (fx= (len r) 0)) (fx+ acc 1) acc)))))
+
+;; Close every fd in fds.
+(def- close-all ((fds (list i64))) -> bool !io
+  (if (null fds) t (progn (net/acr-tcp-close (car fds)) (close-all (cdr fds)))))
+
+;; Notify the hub n times.
+(def- notify-n ((hub (pid dh/DevHubCmd)) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n) t (progn (dh/dev-reload-notify hub (cat "v" (str i))) (notify-n hub (fx+ i 1) n))))
+
+;; Spawn dev-host clients i..n-1 (quitters vanish right after upgrading).
+(def- spawn-dh ((rp (pid i64)) (port i64) (i i64) (n i64) (quit bool)) -> bool (!io !actors)
+  (if (fx>= i n) t (progn (spawn (lambda () (dh-client rp port quit)) nil) (spawn-dh rp port (fx+ i 1) n quit))))
+
+;; Poll the hub client count until it equals want.
+(def- wait-hub ((hub (pid dh/DevHubCmd)) (want i64) (tries i64)) -> i64 (!io !actors)
+  (let ((c (dh/dev-reload-client-count hub)))
+    (if (or (fx= c want) (fx<= tries 0)) c (progn (nap 20) (wait-hub hub want (fx- tries 1))))))
+
+;; One dev-host round: max-conns burst (64 cap), WS survivors, quitters racing notifications, stop with Close 1000.
+(def- dh-round ((s i64) (base i64)) -> i64 (!io !fs-ro !actors)
+  (match (dh/dev-host-ws-start 0 (dh/dev-host-default-cfg))
+    ((res/Err e) (chk (cat "dh-start " e) nil) -1)
+    ((res/Ok srv)
+     (let* ((port (dh/dev-host-ws-port srv))
+            (hub (dh/dev-host-ws-hub srv))
+            (base-srv (fd-count))
+            (idle (open-idle port 70 nil))
+            (_w (nap 300))
+            (closed (count-closed idle 0))
+            (_c (close-all idle))
+            (fd-mid (if (fx>= base-srv 0) (settle-fds base-srv 200) (progn (nap 250) -1)))
+            ((rp (pid i64)) (self))
+            (q (fx+ 1 (fxmod s 3)))
+            (_s (spawn-dh rp port 0 (fx- 6 q) nil))
+            (reg (wait-hub hub (fx- 6 q) 150))
+            (_q (spawn-dh rp port 0 q t))
+            (notes (fx+ 2 (fxmod s 3)))
+            (_n (notify-n hub 0 notes))
+            (_x (nap 150))
+            (_st (dh/dev-host-ws-stop srv))
+            (got (collect 6 0 0 (fx+ (net/acr-monotonic-ns) 15000000000)))
+            (fd1 (settle-fds base 120)))
+       (drain-mailbox)
+       (chk (cat "dh-max-conns-enforced s=" (str s) " closed=" (str closed)) (fx>= closed 6))
+       (chk (cat "dh-idle-reaped s=" (str s) " base=" (str base-srv) " now=" (str fd-mid))
+         (or (fx< base-srv 0) (fx<= fd-mid base-srv)))
+       (chk (cat "dh-registered s=" (str s) " reg=" (str reg)) (fx= reg (fx- 6 q)))
+       (chk (cat "dh-clients-clean s=" (str s) " bad=" (str (cdr got))) (fx= (cdr got) 0))
+       (chk (cat "dh-every-notify-delivered s=" (str s) " sum=" (str (car got))) (fx= (car got) (fx* notes (fx- 6 q))))
+       (chk (cat "dh-no-fd-leak s=" (str s) " base=" (str base) " now=" (str fd1)) (or (fx< base 0) (fx<= fd1 base)))
+       notes))))
+
+;; Random SSE payload of n bytes mixing text, CR, LF and CRLF line breaks.
+(def- sse-data ((s i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (let* ((s1 (lcg s))
+           (k (fxmod (fxshr s1 5) 12)))
+      (sse-data s1 (fx- n 1)
+        (cond ((fx= k 0) (strbuf-push-byte! sb 10)) ((fx= k 1) (strbuf-push-byte! sb 13))
+              ((fx= k 2) (strbuf-push-str! sb "\r\n")) (t (strbuf-push-byte! sb (fx+ 97 k))))))))
+
+;; Unwrap an optional descriptor or fail with label.
+(def- must-fd ((x (? i64)) (label str)) -> i64
+  (if (null x) (error (cat "FAIL: " label)) x))
+
+;; Count occurrences of needle in s from i.
+(def- count-sub ((s str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find s needle i)))
+    (if (fx< p 0) acc (count-sub s needle (fx+ p (len needle)) (fx+ acc 1)))))
+
+;; SSE round: stream events over a live socket pair, verify framing, then keep writing after the peer vanishes.
+(def- sse-round ((s i64) (base i64)) -> i64 (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (progn (chk "sse-listen" nil) -1)
+      (let* ((cfd (must-fd (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 1000) "sse-connect"))
+             (sfd (must-fd (net/acr-tcp-accept-opt (car lp) 2000) "sse-accept"))
+             (n (fx+ 3 (fxmod s 5)))
+             (evs (sse-events s 0 n nil))
+             (inj-ok (and (not (dh/dev-host-write-sse-event sfd (cat "ev" (bytes-byte 10) "x") "d" "" 500))
+                          (not (dh/dev-host-write-sse-event sfd "ev" "d" (cat "i" (bytes-byte 13)) 500))
+                          (not (dh/dev-host-write-sse-event sfd "ev" "d" (cat "i" (bytes-byte 0)) 500))))
+             (sent (dh/dev-host-send-sse sfd evs 1000))
+             (_w (net/acr-tcp-close sfd))
+             (wire (read-all cfd nil (fx+ (net/acr-monotonic-ns) 2000000000)))
+             (blocks (count-sub wire "\n\n" 0 0))
+             (_c (net/acr-tcp-close cfd))
+             (cfd2 (must-fd (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 1000) "sse-connect2"))
+             (sfd2 (must-fd (net/acr-tcp-accept-opt (car lp) 2000) "sse-accept2"))
+             (_x (net/acr-tcp-close cfd2))
+             (_y (nap 20))
+             (after (sse-write-until-fail sfd2 0 64)))
+        (net/acr-tcp-close sfd2)
+        (net/acr-tcp-close (car lp))
+        (chk (cat "sse-injection-rejected s=" (str s)) inj-ok)
+        (chk (cat "sse-sent s=" (str s)) sent)
+        (chk (cat "sse-framing s=" (str s) " blocks=" (str blocks) " n=" (str n))
+          (and (string-eq-at wire 0 "HTTP/1.1 200 OK\r\n") (fx= blocks n)))
+        (chk (cat "sse-write-after-peer-close-fails s=" (str s)) (fx< after 64))
+        (chk (cat "sse-no-fd-leak s=" (str s)) (let ((f (settle-fds base 40))) (or (fx< base 0) (fx<= f base))))
+        n))))
+
+;; Build n SSE event tuples with random multi-line data.
+(def- sse-events ((s i64) (i i64) (n i64) (acc (list (tuple str str str)))) -> (list (tuple str str str))
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((s1 (lcg (fx+ s i))))
+      (sse-events s1 (fx+ i 1) n (cons (vec (cat "e" (str i)) (sse-data s1 (fx+ 1 (fxmod s1 64)) (strbuf-new 80)) (str i)) acc)))))
+
+;; Keep writing 4 KiB SSE events to a socket whose peer closed, returning how many writes succeeded (< max).
+(def- sse-write-until-fail ((fd i64) (i i64) (mx i64)) -> i64 (!io !actors)
+  (cond
+    ((fx>= i mx) i)
+    ((dh/dev-host-write-sse-event fd "e" (sse-data (fx+ i 17) 4096 (strbuf-new 4200)) "" 200)
+     (progn (nap 1) (sse-write-until-fail fd (fx+ i 1) mx)))
+    (t i)))
+
+;; ---------------------------------------------------------------------------
+;; 4. Seed sweep
+;; ---------------------------------------------------------------------------
+
+;; Predicted digest for workload seed s (the same formula the rounds must reproduce).
+(def- predicted ((s i64)) -> str
+  (cat "alnr=" (str (alnr-want (fx+ 9 (fxmod s 7)) s 0 0)) " dr=" (str (fx+ 3 (fxmod s 4)))
+       " dh=" (str (fx+ 2 (fxmod s 3))) " sse=" (str (fx+ 3 (fxmod s 5)))))
+
+;; Pure replay of spawn-alnr-mix's well-behaved call total.
+(def- alnr-want ((n i64) (s i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (alnr-want n (lcg s) (fx+ i 1) (if (fx= (fxmod i 3) 0) (fx+ acc (fx+ 1 (fxmod i 3))) acc))))
+
+;; Run every family for workload seed s and compare the observed digest with the prediction.
+(def- run-seed ((s i64) (base i64)) -> bool (!io !fs-ro !actors)
+  (let* ((a (alnr-round s base))
+         (d (dr-round s base))
+         (h (dh-round s base))
+         (e (sse-round s base))
+         (dig (cat "alnr=" (str a) " dr=" (str d) " dh=" (str h) " sse=" (str e))))
+    (print (cat "[DST] seed=" (str s) " " dig))
+    (chk (cat "deterministic-digest s=" (str s) " got=" dig " want=" (predicted s)) (equal dig (predicted s)))))
+
+;; Sweep rounds workload seeds derived from the scheduler seed.
+(def- sweep ((i i64) (n i64) (s i64) (base i64)) -> bool (!io !fs-ro !actors)
+  (if (fx>= i n) t (and (run-seed s base) (sweep (fx+ i 1) n (lcg (fx+ s i)) base))))
+
+;; Warm the runtime's lazily opened descriptors so the FD baseline is stable.
+(def- warm-up () -> bool (!io !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      nil
+      (let* ((c (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 1000))
+             (a (net/acr-tcp-accept-opt (car lp) 1000)))
+        (if (null c) nil (net/acr-tcp-close c))
+        (if (null a) nil (net/acr-tcp-close a))
+        (net/acr-tcp-close (car lp))
+        (nap 50)
+        t))))
+
+;; Entry point: 20 workload seeds (DST_ROUNDS overrides) under the ALIEN_ACR_SIM_SEED scheduler seed.
+(def main () -> i64 (!io !fs-ro !actors)
+  (let* ((sim (env-int "ALIEN_ACR_SIM_SEED=" 1))
+         (rounds (env-int "DST_ROUNDS=" 20))
+         (_w (warm-up))
+         (base (fd-count)))
+    (print (cat "[DST] scheduler seed " (str sim) ", " (str rounds) " workload seeds, fd baseline " (str base)))
+    (if (sweep 0 rounds (lcg (fx+ sim 104729)) base)
+      (progn (print (cat "ALL DST 20-SEED STRESS TESTS PASSED (" (str rounds) " seeds)")) 0)
+      1)))

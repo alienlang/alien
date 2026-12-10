@@ -1,0 +1,94 @@
+;; regress: modes=o1,a64
+;; Rev-W2+W6 W2-5: corrupted high aligned prev_fp (> 16 MiB delta) terminates backtrace cleanly instead of SIGSEGV.
+(def- has-all (s toks)
+  (cond
+    ((null toks) t)
+    ((< (string-find s (car toks) 0) 0) nil)
+    (t (has-all s (cdr toks)))))
+
+(def- run-self (fn) (!exec !io)
+  (let* ((bin (car (sys-argv)))
+         (cmd "bin=\"$1\"; fn=\"$2\"; if [ \"$(uname -m)\" != aarch64 ] && [ \"$(od -An -tx1 -j18 -N2 \"$bin\" | tr -d ' \\n')\" = b700 ]; then q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" \"$bin\" --call \"$fn\"; fi; exec \"$bin\" --call \"$fn\"")
+         (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin fn) "")))
+    (list (car r) (nth 2 r))))
+
+(def- mk-x64-fpcap-pkg (err-addr jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     ;; offset 0: corrupt_fp() -> push rbp; mov rbp,rsp; lea rax,[rbp+0x2000000]; mov [rbp],rax; movabs rax,err; call rax; pause; pop rbp; ret
+                     (bytes-byte 85)
+                     (bytes-byte 72) (bytes-byte 137) (bytes-byte 229)
+                     (bytes-byte 72) (bytes-byte 141) (bytes-byte 133) (bytes-u32 33554432)
+                     (bytes-byte 72) (bytes-byte 137) (bytes-byte 69) (bytes-byte 0)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 err-addr)
+                     (bytes-byte 255) (bytes-byte 208)
+                     (bytes-byte 243) (bytes-byte 144)
+                     (bytes-byte 93) (bytes-byte 195)
+                     ;; pad +31..+47 (17 nops)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144)
+                     ;; offset 48: xa_init_program = ret
+                     (bytes-byte 195))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "corrupt_fp" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 jitvbase) (bytes-u64 0) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 16)) (bytes-u64 0)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff (+ jitvbase 48) (+ dva 56) (+ dva 104) (+ dva 104) (list tbytes pad dbytes))))
+
+(def- mk-a64-fpcap-pkg (err-addr jitvbase)
+  (let* ((w0 (fxand err-addr 65535))
+         (w1 (fxand (fxshr err-addr 16) 65535))
+         (w2 (fxand (fxshr err-addr 32) 65535))
+         (w3 (fxand (fxshr err-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     ;; offset 0: corrupt_fp()
+                     (bytes-u32 2847865853)             ;; stp x29, x30, [sp, #-16]!
+                     (bytes-u32 2432697341)             ;; mov x29, sp
+                     (bytes-u32 3533717521)             ;; movz x17, #0x0200, lsl #16 (32 MiB)
+                     (bytes-u32 2333148081)             ;; add x17, x29, x17
+                     (bytes-u32 4177527729)             ;; str x17, [x29, #0]
+                     (bytes-u32 (+ 3531603984 (* w0 32))) ;; movz x16, #w0
+                     (bytes-u32 (+ 4070572048 (* w1 32))) ;; movk x16, #w1, lsl #16
+                     (bytes-u32 (+ 4072669200 (* w2 32))) ;; movk x16, #w2, lsl #32
+                     (bytes-u32 (+ 4074766352 (* w3 32))) ;; movk x16, #w3, lsl #48
+                     (bytes-u32 3594453504)             ;; blr x16
+                     (bytes-u32 3558866944)             ;; brk #0
+                     (bytes-u32 2831252477)             ;; ldp x29, x30, [sp], #16
+                     (bytes-u32 3596551104)             ;; ret
+                     ;; offset 52: xa_init_program = ret
+                     (bytes-u32 3596551104))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "corrupt_fp" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 jitvbase) (bytes-u64 0) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 16)) (bytes-u64 0)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff (+ jitvbase 52) (+ dva 56) (+ dva 104) (+ dva 104) (list tbytes pad dbytes))))
+
+(def xa-jit-compile (forms symalist jitvbase)
+  (let ((eh (assoc "rt_err_pair" symalist)))
+    (cond
+      ((null eh) (error "missing rt_err_pair in rt_jit_symtab"))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-fpcap-pkg (cdr eh) jitvbase))
+      (t (mk-x64-fpcap-pkg (cdr eh) jitvbase)))))
+
+(def run-corrupt-fp () !jit
+  (cons 1 (xa-jit-call nil "corrupt_fp" nil)))
+
+(def main () (!exec !io)
+  (let ((r (run-self "run-corrupt-fp")))
+    (and (= (car r) 1)
+         (has-all (cadr r) (list "LispError: Expected pair\n" "Backtrace:\n" "  at corrupt_fp\n")))))

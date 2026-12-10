@@ -1,0 +1,457 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_freestanding_test.aln -- Verification & differential parity suite for
+;;; lib/os_net_freestanding.aln (F1..F6) and bench/verify/os/OsNetFreestandingBridge.lean.
+;;;
+;;; Covers every Wave 4 freestanding bullet in docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 9.2:
+;;;   1. Pure zero-import check of lib/os_net_freestanding.aln (--caps none --check-only).
+;;;   2. x86-64 AND AArch64 MIR dump emission via xa-os-s-dump-target-mirs verified with
+;;;      build/alien-ir-verify --strict-unpriv (mir_fns=6 on both targets).
+;;;   3. Real native x86-64 (and AArch64 under qemu-aarch64, reporting [SKIP] when absent) ELF
+;;;      execution differential parity of all 6 compiled freestanding leaves against
+;;;      lib/os_net_access.aln across:
+;;;        - all 70 IPv4 classifier vectors (os_net_zone_v4 vs os-net-zone-v4),
+;;;        - boundary inFix61 tuples (os_net_prov_ok, os_net_zone_ok),
+;;;        - valid & mutated 36-word (288 B) os_net_dial_allowed_core, 27-word (216 B)
+;;;          os_net_tx_chunk_ok, 25-word (200 B) os_net_rx_chunk_ok, and short-slice fail-closed (0).
+;;;   4. 0-drift Lean extraction & capstone AST parity check (--os-net-freestanding --check).
+;;;   5. Optional --require-lean gate: bench/verify/run_verify.aln --verify-acr-file on
+;;;      ExtractedOsNetFreestanding.lean and OsNetFreestandingBridge.lean (F1..F6, 0 sorry).
+;;; Usage: tests/run_os_net_freestanding_test.aln [--require-lean]
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import os_net_access :as acc)
+(import os_net_freestanding :as netfs)
+
+;; Record one boolean check and print diagnostic on failure.
+(def- chk ((ok bool) (name str) (acc bool)) -> bool !io
+  (if ok
+    acc
+    (progn (print-err (cat "[FAIL] " name)) nil)))
+
+;; Convert bool to 0/1 integer.
+(def- b01 ((b bool)) -> i64 (if b 1 0))
+
+;; Check exact `mir_fns=<want>` trailer from `alien-ir-verify --strict-unpriv`.
+(def- mir-pass-p ((out str) (want i64)) -> bool
+  (let ((fields (reverse (s/split-ws out))))
+    (and (fx< (string-find out "\n" 0) 0)
+         (s/starts-with out "IR-VERIFY PASS (")
+         (pairp fields) (pairp (cdr fields)) (pairp (cdr (cdr fields)))
+         (s/starts-with (car fields) "mir_insts=")
+         (equal (car (cdr fields)) (cat "mir_fns=" (str want)))
+         (s/starts-with (car (cdr (cdr fields))) "air_fns="))))
+
+;; Run build/alien-ir-verify --strict-unpriv --air-file on one MIR dump.
+(def- verify-strict-mir ((verifier str) (p str) (want i64)) -> bool (!fs-ro !io !exec)
+  (let* ((r (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" p) ""))
+         (out (s/rstrip-nl (at r 1))))
+    (if (and (fx= (at r 0) 0) (mir-pass-p out want))
+      (progn (print out) t)
+      (progn (print-err (cat "[FAIL] strict-unpriv MIR " p ": " out (at r 2))) nil))))
+
+;; 70 IPv4 classifier vectors covering every deny block, loopback, RFC1918/6598 LAN, public, and OOB octets.
+(def- ipv4-vectors () -> (list (vec i64))
+  (list
+    ;; Out-of-range octets -> 0
+    (vec -1 0 0 1) (vec 256 0 0 1) (vec 10 -1 0 1) (vec 10 256 0 1)
+    (vec 10 0 -1 1) (vec 10 0 256 1) (vec 10 0 0 -1) (vec 10 0 0 256)
+    ;; 0.0.0.0/8 deny -> 0
+    (vec 0 0 0 0) (vec 0 0 0 1) (vec 0 255 255 255)
+    ;; Alibaba IMDS 100.100.100.200 deny -> 0
+    (vec 100 100 100 200) (vec 100 100 100 199) (vec 100 100 100 201)
+    ;; Azure WireServer 168.63.129.16 deny -> 0
+    (vec 168 63 129 16) (vec 168 63 129 15) (vec 168 63 129 17)
+    ;; Link-local / AWS IMDS 169.254.0.0/16 deny -> 0
+    (vec 169 254 0 0) (vec 169 254 169 254) (vec 169 254 255 255) (vec 169 253 0 1) (vec 169 255 0 1)
+    ;; Special-purpose 192.* deny blocks -> 0
+    (vec 192 0 0 0) (vec 192 0 0 1) (vec 192 0 0 255)
+    (vec 192 0 2 0) (vec 192 0 2 1) (vec 192 0 2 255)
+    (vec 192 31 196 0) (vec 192 31 196 1)
+    (vec 192 52 193 0) (vec 192 52 193 1)
+    (vec 192 88 99 0) (vec 192 88 99 1)
+    (vec 192 175 48 0) (vec 192 175 48 1)
+    ;; Benchmarking 198.18.0.0/15 & TEST-NET-2 198.51.100.0/24 & TEST-NET-3 203.0.113.0/24 -> 0
+    (vec 198 18 0 0) (vec 198 18 0 1) (vec 198 19 255 255) (vec 198 17 0 1) (vec 198 20 0 1)
+    (vec 198 51 100 0) (vec 198 51 100 1) (vec 198 51 101 1)
+    (vec 203 0 113 0) (vec 203 0 113 1) (vec 203 0 114 1)
+    ;; Multicast & reserved >= 224 -> 0
+    (vec 224 0 0 0) (vec 224 0 0 1) (vec 239 255 255 255) (vec 240 0 0 1) (vec 255 255 255 255)
+    ;; Loopback 127.0.0.0/8 -> 1
+    (vec 127 0 0 0) (vec 127 0 0 1) (vec 127 255 255 255)
+    ;; RFC 1918 & RFC 6598 LAN -> 2
+    (vec 10 0 0 0) (vec 10 0 0 1) (vec 10 255 255 255)
+    (vec 100 64 0 1) (vec 100 127 255 254) (vec 100 63 255 255) (vec 100 128 0 1)
+    (vec 172 16 0 1) (vec 172 31 255 254) (vec 172 15 0 1) (vec 172 32 0 1)
+    (vec 192 168 0 1) (vec 192 168 255 254)
+    ;; Public -> 3
+    (vec 1 1 1 1) (vec 8 8 8 8) (vec 93 184 216 34)))
+
+;; Append one little-endian i64 word to affine strbuf.
+(def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((sb !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 32) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 40) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 48) 255))))
+    (strbuf-push-byte! sb (fxand (fxshr v 56) 255))))
+
+;; Pack a list of i64 words into a little-endian byte string.
+(def- pack-words-loop ((ws (list i64)) (sb !strbuf)) -> str
+  (if (null ws)
+    (strbuf-to-str sb)
+    (pack-words-loop (cdr ws) (push-u64-le sb (car ws)))))
+
+;; Pack a list of i64 words into little-endian 8-byte slots.
+(def- pack-words ((ws (list i64))) -> str
+  (pack-words-loop ws (strbuf-new (fx* (length ws) 8))))
+
+;; Replace index idx of word list ws with val.
+(def- replace-word ((ws (list i64)) (idx i64) (val i64)) -> (list i64)
+  (cond
+    ((null ws) nil)
+    ((fx= idx 0) (cons val (cdr ws)))
+    (t (cons (car ws) (replace-word (cdr ws) (fx- idx 1) val)))))
+
+;; Repeat zero bytes using tail recursion.
+(def- zero-bytes-loop ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (zero-bytes-loop (fx+ i 1) n (strbuf-push-byte! sb 0))))
+
+;; Build one fixed 352 B binary stdin test vector for the freestanding ELF probe.
+(def- encode-probe-cmd ((op i64) (a i64) (b i64) (c i64) (d i64) (buf str)) -> str
+  (let* ((blen (len buf))
+         (hdr (pack-words (list op a b c d blen)))
+         (pad-n (fx- 304 blen)))
+    (cat hdr buf (if (fx> pad-n 0) (zero-bytes-loop 0 pad-n (strbuf-new pad-n)) ""))))
+
+;; Typed Alien-S probe harness dispatching 352 B command records across all 6 freestanding leaves.
+;; op 1 = os_net_zone_v4(a,b,c,d), 2 = os_net_prov_ok(a,b,c,d), 3 = os_net_zone_ok(a,b,c,d),
+;; op 4 = os_net_dial_allowed_core(buf), 5 = os_net_tx_chunk_ok(buf), 6 = os_net_rx_chunk_ok(buf).
+(def- probe-harness-src () -> list
+  '((def os_net_fs_probe ((cmd (slice u8)) (buf (slice u8))) -> i64
+      (if (< (len cmd) 352) (return 255))
+      (let* ((op i64 (load-u64 cmd 0))
+             (a i64 (load-u64 cmd 8))
+             (b i64 (load-u64 cmd 16))
+             (c i64 (load-u64 cmd 24))
+             (d i64 (load-u64 cmd 32)))
+        (if (= op 1) (return (call-leaf os_net_zone_v4 a b c d)))
+        (if (= op 2) (return (call-leaf os_net_prov_ok a b c d)))
+        (if (= op 3) (return (call-leaf os_net_zone_ok a b c d)))
+        (if (= op 4) (return (call-leaf os_net_dial_allowed_core buf)))
+        (if (= op 5) (return (call-leaf os_net_tx_chunk_ok buf)))
+        (if (= op 6) (return (call-leaf os_net_rx_chunk_ok buf)))
+        (return 254)))))
+
+;; Emit the compiler driver source that dumps x64/A64 MIRs and builds x64 & A64 probe ELFs.
+(def- driver-extra-src ((fs-mod-s str) (probe-mod-s str)) -> str
+  (cat
+    "\n(def xa-netfs-dump-mirs (dir) !fs-rw\n"
+    "  (xa-os-s-dump-target-mirs '" fs-mod-s " (cat dir \"/os_net_fs\"))\n"
+    "  \"ok\")\n"
+    "(def xa-netfs-emit-probe (target out) !fs-rw\n"
+    "  (let* ((rs (xa-air-rt-s-expand-mod '" probe-mod-s "))\n"
+    "         (labels (xa-os-s-build-labels rs (map)))\n"
+    "         (m (xa-os-s-lower-and-verify rs target))\n"
+    "         (data (list (list 0 \"cmd_buf\") (list 49 352)\n"
+    "                     (list 0 \"out_buf\") (list 49 8)))\n"
+    "         (entry-x64 (reverse (xa-asm nil\n"
+    "           (label \"_start\")\n"
+    "           (label \"next_rec\")\n"
+    "           (mov-ri 12 0)\n"
+    "           (label \"read_loop\")\n"
+    "           (lea-rip 6 \"cmd_buf\") (add-rr 6 12)\n"
+    "           (mov-ri 2 352) (sub-rr 2 12)\n"
+    "           (mov-ri 7 0) (mov-ri 0 0) (syscall)\n"
+    "           (cmp-ri 0 0) (jcc \"le\" \"eof_exit\")\n"
+    "           (add-rr 12 0) (cmp-ri 12 352) (jcc \"l\" \"read_loop\")\n"
+    "           (lea-rip 7 \"cmd_buf\") (mov-ri 6 352)\n"
+    "           (lea-rip 2 \"cmd_buf\") (add-ri 2 48)\n"
+    "           (mov-rm 1 7 40)\n"
+    "           (call \"os_net_fs_probe\")\n"
+    "           (lea-rip 6 \"out_buf\") (mov-mr 6 0 0)\n"
+    "           (mov-ri 0 1) (mov-ri 7 1) (mov-ri 2 1) (syscall)\n"
+    "           (jmp \"next_rec\")\n"
+    "           (label \"eof_exit\")\n"
+    "           (mov-ri 7 0) (mov-ri 0 60) (syscall))))\n"
+    "         (entry-a64 '((lbl \"_start\")\n"
+    "                      (movz 28 0 0)\n"
+    "                      (lbl \"next_rec\")\n"
+    "                      (movz 19 0 0)\n"
+    "                      (lbl \"read_loop\")\n"
+    "                      (adr-lbl 1 \"cmd_buf\") (add-r 1 1 19)\n"
+    "                      (movz 2 352 0) (sub-r 2 2 19)\n"
+    "                      (movz 0 0 0) (movz 8 63 0) (svc 0)\n"
+    "                      (cmp-i 0 0) (bcond \"le\" \"eof_exit\")\n"
+    "                      (add-r 19 19 0) (cmp-i 19 352) (bcond \"lt\" \"read_loop\")\n"
+    "                      (adr-lbl 0 \"cmd_buf\") (movz 1 352 0)\n"
+    "                      (add-i 2 0 48) (ldr-x 3 0 40)\n"
+    "                      (bl \"os_net_fs_probe\")\n"
+    "                      (adr-lbl 1 \"out_buf\") (str-x 0 1 0)\n"
+    "                      (movz 0 1 0) (movz 2 1 0) (movz 8 64 0) (svc 0)\n"
+    "                      (b \"next_rec\")\n"
+    "                      (lbl \"eof_exit\")\n"
+    "                      (movz 0 0 0) (movz 8 93 0) (svc 0))))\n"
+    "    (xa-os-s-emit-elf target m labels entry-x64 entry-a64 data out)))\n"))
+
+;; Build a valid 36-word dial argument list matching Appendix A.4.
+(def- valid-dial-words () -> (list i64)
+  (list 1 1 1 1 9 9 1 1 1 1 1 1 5000 10000 0
+        0 0 0 16 0 1 0 16 4 1 3 443 443
+        1 1 443 3 1 0 0 1))
+
+;; Build a valid 27-word tx-chunk argument list matching Appendix A.4.
+(def- valid-tx-words () -> (list i64)
+  (list 1 0 1 1 1 1 1 9 9 1 1 1 1 1 1 1 1 5000 10000 0
+        0 0 16 16 100 512 4096))
+
+;; Build a valid 25-word rx-chunk argument list matching Appendix A.4.
+(def- valid-rx-words () -> (list i64)
+  (list 1 0 1 1 1 1 1 9 9 1 1 1 1 1 1 1 1 5000 10000 0
+        1 16 100 512 4096))
+
+;; Evaluate reference os-net-dial-allowed-core on a 36-word list.
+(def- ref-dial ((w (list i64))) -> i64
+  (b01 (acc/os-net-dial-allowed-core
+         (nth 0 w) (nth 1 w) (nth 2 w) (nth 3 w) (nth 4 w) (nth 5 w)
+         (nth 6 w) (nth 7 w) (nth 8 w) (nth 9 w) (nth 10 w) (nth 11 w)
+         (nth 12 w) (nth 13 w) (nth 14 w) (nth 15 w) (nth 16 w) (nth 17 w)
+         (nth 18 w) (nth 19 w) (nth 20 w) (nth 21 w) (nth 22 w) (nth 23 w)
+         (nth 24 w) (nth 25 w) (nth 26 w) (nth 27 w) (nth 28 w) (nth 29 w)
+         (nth 30 w) (nth 31 w) (nth 32 w) (nth 33 w) (nth 34 w) (nth 35 w))))
+
+;; Evaluate reference os-net-tx-chunk-ok on a 27-word list.
+(def- ref-tx ((w (list i64))) -> i64
+  (b01 (acc/os-net-tx-chunk-ok
+         (nth 0 w) (nth 1 w) (nth 2 w) (nth 3 w) (nth 4 w) (nth 5 w)
+         (nth 6 w) (nth 7 w) (nth 8 w) (nth 9 w) (nth 10 w) (nth 11 w)
+         (nth 12 w) (nth 13 w) (nth 14 w) (nth 15 w) (nth 16 w) (nth 17 w)
+         (nth 18 w) (nth 19 w) (nth 20 w) (nth 21 w) (nth 22 w) (nth 23 w)
+         (nth 24 w) (nth 25 w) (nth 26 w))))
+
+;; Evaluate reference os-net-rx-chunk-ok on a 25-word list.
+(def- ref-rx ((w (list i64))) -> i64
+  (b01 (acc/os-net-rx-chunk-ok
+         (nth 0 w) (nth 1 w) (nth 2 w) (nth 3 w) (nth 4 w) (nth 5 w)
+         (nth 6 w) (nth 7 w) (nth 8 w) (nth 9 w) (nth 10 w) (nth 11 w)
+         (nth 12 w) (nth 13 w) (nth 14 w) (nth 15 w) (nth 16 w) (nth 17 w)
+         (nth 18 w) (nth 19 w) (nth 20 w) (nth 21 w) (nth 22 w) (nth 23 w)
+         (nth 24 w))))
+
+;; Build (stdin-bytes . expected-bytes) for all 70 IPv4 vectors.
+(def- build-v4-cases ((vecs (list (vec i64))) (in-acc (list str)) (exp-acc (list i64)))
+  -> (pair (list str) (list i64))
+  (if (null vecs)
+    (cons (reverse in-acc) (reverse exp-acc))
+    (let* ((v (car vecs)) (a (at v 0)) (b (at v 1)) (c (at v 2)) (d (at v 3))
+           (cmd (encode-probe-cmd 1 a b c d ""))
+           (want (acc/os-net-zone-v4 a b c d)))
+      (build-v4-cases (cdr vecs) (cons cmd in-acc) (cons want exp-acc)))))
+
+;; Build (stdin-cmds . expected-bytes) for 4-arg scalar tuples (op=2 prov_ok, op=3 zone_ok).
+(def- build-4arg-cases ((op i64) (tups (list (vec i64))) (in-acc (list str)) (exp-acc (list i64)))
+  -> (pair (list str) (list i64))
+  (if (null tups)
+    (cons (reverse in-acc) (reverse exp-acc))
+    (let* ((v (car tups)) (a (at v 0)) (b (at v 1)) (c (at v 2)) (d (at v 3))
+           (cmd (encode-probe-cmd op a b c d ""))
+           (want (if (fx= op 2) (b01 (acc/os-net-prov-ok a b c d))
+                                (b01 (acc/os-net-zone-ok a b c d)))))
+      (build-4arg-cases op (cdr tups) (cons cmd in-acc) (cons want exp-acc)))))
+
+;; Encode a list of word-lists into 352 B probe commands for op (4=dial, 5=tx, 6=rx).
+(def- encode-slice-list ((op i64) (ws (list (list i64))) (acc (list str))) -> (list str)
+  (if (null ws)
+    (reverse acc)
+    (encode-slice-list op (cdr ws) (cons (encode-probe-cmd op 0 0 0 0 (pack-words (car ws))) acc))))
+
+;; Evaluate reference os_net_access predicate over a list of word-lists for op (4=dial, 5=tx, 6=rx).
+(def- eval-slice-list ((op i64) (ws (list (list i64))) (acc (list i64))) -> (list i64)
+  (if (null ws)
+    (reverse acc)
+    (let ((v (cond ((fx= op 4) (ref-dial (car ws)))
+                   ((fx= op 5) (ref-tx (car ws)))
+                   (t (ref-rx (car ws))))))
+      (eval-slice-list op (cdr ws) (cons v acc)))))
+
+;; Build (stdin-cmds . expected-bytes) for valid, mutated, and short-slice dial/tx/rx cases.
+(def- build-slice-cases () -> (pair (list str) (list i64))
+  (let* ((dw (valid-dial-words)) (tw (valid-tx-words)) (rw (valid-rx-words))
+         (d-muts (list dw (replace-word dw 0 0) (replace-word dw 14 1) (replace-word dw 12 10001)
+                       (replace-word dw 15 1) (replace-word dw 16 3) (replace-word dw 30 80)
+                       (replace-word dw 31 2) (replace-word dw 33 1) (replace-word dw 35 0)))
+         (t-muts (list tw (replace-word tw 0 0) (replace-word tw 15 0) (replace-word tw 16 0)
+                       (replace-word tw 19 1) (replace-word tw 20 3) (replace-word tw 25 0)
+                       (replace-word tw 25 4000) (replace-word tw 25 65537)))
+         (r-muts (list rw (replace-word rw 0 0) (replace-word rw 15 0) (replace-word rw 16 0)
+                       (replace-word rw 19 1) (replace-word rw 23 0) (replace-word rw 23 4000)
+                       (replace-word rw 23 65537)))
+         (d-cmds (encode-slice-list 4 d-muts nil))
+         (d-exps (eval-slice-list 4 d-muts nil))
+         (t-cmds (encode-slice-list 5 t-muts nil))
+         (t-exps (eval-slice-list 5 t-muts nil))
+         (r-cmds (encode-slice-list 6 r-muts nil))
+         (r-exps (eval-slice-list 6 r-muts nil))
+         ;; Short-slice fail-closed traps (< 288 B, < 216 B, < 200 B) MUST return 0!
+         (sh-cmds (list (encode-probe-cmd 4 0 0 0 0 "")
+                        (encode-probe-cmd 4 0 0 0 0 (sub (pack-words dw) 0 280))
+                        (encode-probe-cmd 4 0 0 0 0 (sub (pack-words dw) 0 287))
+                        (encode-probe-cmd 5 0 0 0 0 "")
+                        (encode-probe-cmd 5 0 0 0 0 (sub (pack-words tw) 0 208))
+                        (encode-probe-cmd 5 0 0 0 0 (sub (pack-words tw) 0 215))
+                        (encode-probe-cmd 6 0 0 0 0 "")
+                        (encode-probe-cmd 6 0 0 0 0 (sub (pack-words rw) 0 192))
+                        (encode-probe-cmd 6 0 0 0 0 (sub (pack-words rw) 0 199))))
+         (sh-exps (list 0 0 0 0 0 0 0 0 0)))
+    (cons (append d-cmds (append t-cmds (append r-cmds sh-cmds)))
+          (append d-exps (append t-exps (append r-exps sh-exps))))))
+
+;; Build the complete differential vector suite: (concatenated-stdin . expected-byte-list).
+(def- build-all-probe-vectors () -> (pair str (list i64))
+  (let* ((v4 (build-v4-cases (ipv4-vectors) nil nil))
+         (p-tups (list (vec 0 0 16 16) (vec 0 0 8 8) (vec 2 0 8 8) (vec 2 0 16 16)
+                       (vec 3 0 63 8) (vec 0 2 63 8) (vec -1 0 16 16) (vec 5 0 16 16)
+                       (vec 0 0 64 16) (vec 0 0 16 4)))
+         (z-tups (list (vec 1 1 0 1) (vec 1 1 0 0) (vec 1 1 1 1) (vec 2 2 0 0)
+                       (vec 2 2 1 0) (vec 3 4 0 0) (vec 3 4 1 0) (vec 0 7 0 1)
+                       (vec 4 7 0 1) (vec 3 3 0 0) (vec 3 -1 0 0) (vec 3 8 0 0)))
+         (pv (build-4arg-cases 2 p-tups nil nil))
+         (zv (build-4arg-cases 3 z-tups nil nil))
+         (sv (build-slice-cases))
+         (cmds (append (car v4) (append (car pv) (append (car zv) (car sv)))))
+         (exps (append (cdr v4) (append (cdr pv) (append (cdr zv) (cdr sv))))))
+    (cons (bytes-concat cmds) exps)))
+
+;; Compare every output byte from a probe ELF run against expected integer list.
+(def- check-probe-bytes ((label str) (got str) (exps (list i64)) (idx i64)) -> bool !io
+  (cond
+    ((null exps) t)
+    ((fx>= idx (len got))
+     (progn (print-err (cat "[FAIL] " label ": output truncated at index " (str idx))) nil))
+    ((not (fx= (byte got idx) (car exps)))
+     (progn (print-err (cat "[FAIL] " label ": mismatch at vector #" (str idx)
+                            " got=" (str (byte got idx)) " want=" (str (car exps))))
+            nil))
+    (t (check-probe-bytes label got (cdr exps) (fx+ idx 1)))))
+
+;; Run one compiled probe ELF (direct on x86-64 or via qemu-aarch64) over all vectors.
+(def- run-probe-elf ((label str) (argv (list str)) (stdin-bytes str) (exps (list i64)))
+  -> bool (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 30 nil argv stdin-bytes))
+         (rc (at r 0))
+         (out (at r 1)))
+    (cond
+      ((not (fx= rc 0))
+       (progn (print-err (cat "[FAIL] " label ": exit=" (str rc) " stderr=" (at r 2))) nil))
+      ((not (fx= (len out) (length exps)))
+       (progn (print-err (cat "[FAIL] " label ": got " (str (len out)) " bytes, want " (str (length exps)))) nil))
+      (t (let ((ok (check-probe-bytes label out exps 0)))
+           (if ok (print (cat "[PASS] " label ": " (str (length exps)) "/" (str (length exps))
+                              " compiled machine-code verdicts match lib/os_net_access.aln")))
+           ok)))))
+
+;; Verify pure zero-import check and ABI constants of lib/os_net_freestanding.aln.
+(def- check-module-purity-and-abi () -> bool (!io !fs-ro !exec)
+  (let* ((ok t)
+         (ok (chk (fx>= (length (ipv4-vectors)) 70) "at least 70 IPv4 classifier vectors present" ok))
+         (ok (chk (equal (netfs/os-net-freestanding-leaf-names)
+                         (list "os_net_zone_v4" "os_net_prov_ok" "os_net_zone_ok"
+                               "os_net_dial_allowed_core" "os_net_tx_chunk_ok" "os_net_rx_chunk_ok"))
+                  "all 6 freestanding leaf names exported in exact order" ok))
+         (ok (chk (and (fx= (netfs/OS-NET-DIAL-ARGS-BYTES) 288)
+                       (fx= (netfs/OS-NET-TX-ARGS-BYTES) 216)
+                       (fx= (netfs/OS-NET-RX-ARGS-BYTES) 200))
+                  "exact bounded-slice ABI lengths 288 / 216 / 200 B" ok))
+         (pure-r (sh/exec-cmd
+                   (list "build/alien" "--no-macro-cache" "--caps" "none" "--check-only"
+                         "--lib-dir" "lib" "--file" "lib/os_net_freestanding.aln")
+                   ""))
+         (ok (chk (fx= (at pure-r 0) 0) "lib/os_net_freestanding.aln passes --caps none --check-only" ok)))
+    ok))
+
+;; Compile MIR/probe driver, verify x86-64+AArch64 --strict-unpriv MIRs, and execute native x64 + A64 probe ELFs.
+(def- check-mirs-and-native-probes ((work str) (comp str) (verifier str)) -> bool (!fs-ro !fs !io !exec !try)
+  (let* ((fs-s (format-sexp (netfs/os-net-freestanding-mod-src)))
+         (probe-s (format-sexp (append (netfs/os-net-freestanding-mod-src) (probe-harness-src))))
+         (src-path (cat work "/netfs_driver.aln"))
+         (drv-bin (cat work "/netfs_driver.elf"))
+         (x64-probe (cat work "/netfs_probe_x64.elf"))
+         (a64-probe (cat work "/netfs_probe_a64.elf"))
+         (combined (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                       (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                       (driver-extra-src fs-s probe-s))))
+         (_ (write-file src-path combined))
+         (build-r (sh/exec-timeout 180 nil
+                    (list comp "--call" "xa-compile-air-m4b-elf-packed"
+                          "--aln-file-arg" src-path "--out-elf" drv-bin) "")))
+    (if (not (fx= (at build-r 0) 0))
+      (progn (print-err (cat "[FAIL] compile netfs driver: " (at build-r 1) (at build-r 2))) nil)
+      (let* ((dump-r (sh/exec-timeout 60 nil
+                       (list drv-bin "--call" "xa-netfs-dump-mirs"
+                             "--args" (cat "(" (format-sexp work) ")")) ""))
+             (mirs-ok (and (fx= (at dump-r 0) 0)
+                           (verify-strict-mir verifier (cat work "/os_net_fs_x64.mir") 6)
+                           (verify-strict-mir verifier (cat work "/os_net_fs_a64.mir") 6)))
+             (ex64-r (sh/exec-timeout 60 nil
+                       (list drv-bin "--call" "xa-netfs-emit-probe"
+                             "--args" (cat "(\"x86-64\" " (format-sexp x64-probe) ")")) ""))
+             (ea64-r (sh/exec-timeout 60 nil
+                       (list drv-bin "--call" "xa-netfs-emit-probe"
+                             "--args" (cat "(\"aarch64\" " (format-sexp a64-probe) ")")) ""))
+             (vecs (build-all-probe-vectors))
+             (stdin-b (car vecs))
+             (exps (cdr vecs))
+             (x64-ok (and (fx= (at ex64-r 0) 0)
+                          (run-probe-elf "x86-64 native freestanding probe"
+                                         (list x64-probe) stdin-b exps)))
+             (qemu (sh/find-qemu-aarch64))
+             (a64-ok (cond
+                       ((not (fx= (at ea64-r 0) 0))
+                        (progn (print-err (cat "[FAIL] emit aarch64 probe: " (at ea64-r 1) (at ea64-r 2))) nil))
+                       ((null qemu)
+                        (progn (print "[SKIP] AArch64 freestanding probe: qemu-aarch64 not found") t))
+                       (t (run-probe-elf "AArch64 qemu-aarch64 freestanding probe"
+                                         (list qemu a64-probe) stdin-b exps)))))
+        (and mirs-ok x64-ok a64-ok)))))
+
+;; CLI entry point for the freestanding AlienNet leaves & Lean bridge test suite.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (comp "build/alien-compiler")
+         (verifier "build/alien-ir-verify")
+         (work (sh/mktemp-dir "alien-os-net-fs"))
+         (asm-chk (tk/check-assembled ".")))
+    (cond
+      ((not (car asm-chk))
+       (progn (print-err (cat "[FAIL] src/xa_compiler_all.aln stale: " (cdr asm-chk))) 1))
+      ((or (null work) (not (sh/mkdir-p work)) (not (sh/exec-p verifier)))
+       (progn (print-err "[FAIL] missing work dir or build/alien-ir-verify") 1))
+      (t
+       (let* ((ok t)
+              (ok (and (check-module-purity-and-abi) ok))
+              (ok (and (check-mirs-and-native-probes work comp verifier) ok))
+              ;; 0-drift Lean extraction & capstone AST parity check for ExtractedOsNetFreestanding.lean.
+              (ext-r (sh/exec-timeout 60 nil
+                       (list "build/alien-run" "--lib-dir" "lib" "tools/os_unified_extract.aln"
+                             "--os-net-freestanding" "--check") ""))
+              (ok (chk (fx= (at ext-r 0) 0)
+                       "tools/os_unified_extract.aln --os-net-freestanding --check (0 drift + AST parity)" ok))
+              ;; Optional --require-lean gate: run_verify.aln --verify-acr-file on F1..F6 bridge.
+              (ok (if req-lean
+                    (let* ((v1 (sh/exec-timeout 180 nil
+                                 (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                                       "--verify-acr-file" "bench/verify/os/extract/ExtractedOsNetFreestanding.lean") ""))
+                           (v2 (sh/exec-timeout 180 nil
+                                 (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                                       "--verify-acr-file" "bench/verify/os/OsNetFreestandingBridge.lean") "")))
+                      (and (chk (fx= (at v1 0) 0) "Lean verify ExtractedOsNetFreestanding.lean" ok)
+                           (chk (fx= (at v2 0) 0) "Lean verify OsNetFreestandingBridge.lean (F1..F6, 0 sorry)" ok)))
+                    ok)))
+         (sh/rm-rf work)
+         (if ok
+           (progn (print "[PASS] run_os_net_freestanding_test: 6/6 leaves x64+A64 --strict-unpriv, native ELF parity & 0-drift extract OK") 0)
+           (progn (print-err "[FAIL] run_os_net_freestanding_test: one or more checks failed") 1)))))))

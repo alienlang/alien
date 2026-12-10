@@ -1,0 +1,365 @@
+;;; tests/web/ws_devhost_test.aln -- RFC 6455 WebSocket, SSE & Wasm Dev-Host live ACR test suite
+;;; Run with:
+;;;   build/alien --acr --strict-types --lib-dir lib --file tests/web/ws_devhost_test.aln --run main
+
+(import result :as res)
+(import acr_net :as net)
+(import crypto :as crypto)
+(import web.types :as wt)
+(import web.ws :as ws)
+(import web.sse :as sse)
+(import web.dev_host :as dhost)
+
+;; Assert ok or abort with a diagnostic label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Repeat string s n times using a single !strbuf.
+(def- repeat-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (repeat-str-loop s (fx+ i 1) n (strbuf-push-str! sb s))))
+
+;; Build a string repeating s n times.
+(def- repeat-str ((s str) (n i64)) -> str
+  (repeat-str-loop s 0 n (strbuf-new (fx* (len s) n))))
+
+;; Build a synthetic HTTP/1.1 WebReq for pure upgrade and handler tests.
+(def- mk-req ((meth str) (path str) (hdrs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) meth path "" "localhost" hdrs (vec) (wt/ReqEmpty) "127.0.0.1" "" 0 "req-1"))
+
+;; Read all bytes from a TCP socket until clean EOF or timeout.
+(def- read-all-tcp ((fd i64) (acc (list str))) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 4096 2000)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      (bytes-concat (reverse acc))
+      (read-all-tcp fd (cons chunk acc)))))
+
+;; Send raw HTTP/1.1 bytes to 127.0.0.1:port and read back the full response until EOF.
+(def- raw-probe ((port i64) (wire str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      ""
+      (let* ((_w (net/acr-tcp-write-opt fd wire 2000))
+             (r (read-all-tcp fd nil))
+             (_c (net/acr-tcp-close fd)))
+        r))))
+
+;; Unwrap a Result or abort with label.
+(def- ok-str ((label str) (r (res/Result str str))) -> str
+  (match r
+    ((res/Ok s) s)
+    ((res/Err e) (error (cat "FAIL: " label ": " e)))))
+
+;; Check whether header name key appears in header list hs.
+(def- has-hdr-p ((hs (list (pair str str))) (key str)) -> bool
+  (cond
+    ((null hs) nil)
+    ((equal (car (car hs)) key) t)
+    (t (has-hdr-p (cdr hs) key))))
+
+;; 1. Verify RFC 3174 SHA-1 vectors, RFC 6455 section 1.3 accept key, fail-closed upgrade validation, and 101/426 wire format.
+(def- test-ws-sha1-handshake () -> bool
+  (let* ((h-empty (crypto/hex-encode (ws/ws-sha1 "")))
+         (h-abc (crypto/hex-encode (ws/ws-sha1 "abc")))
+         (acc (ws/ws-accept-key "dGhlIHNhbXBsZSBub25jZQ=="))
+         (good-hdrs (list (cons "upgrade" "WebSocket")
+                          (cons "connection" "keep-alive, Upgrade")
+                          (cons "sec-websocket-version" "13")
+                          (cons "sec-websocket-key" "dGhlIHNhbXBsZSBub25jZQ==")
+                          (cons "origin" "http://localhost:8080")))
+         (r-ok (ws/ws-upgrade-validate (mk-req "GET" "/ws" good-hdrs) (list "http://localhost:8080")))
+         (r-empty-allow (ws/ws-upgrade-validate (mk-req "GET" "/ws" good-hdrs) nil))
+         (r-bad-orig (ws/ws-upgrade-validate (mk-req "GET" "/ws" good-hdrs) (list "https://allowed.example")))
+         (r-no-orig (ws/ws-upgrade-validate
+                      (mk-req "GET" "/ws" (list (cons "upgrade" "websocket") (cons "connection" "Upgrade")
+                                                (cons "sec-websocket-version" "13")
+                                                (cons "sec-websocket-key" "dGhlIHNhbXBsZSBub25jZQ==")))
+                      (list "http://localhost:8080")))
+         (r-post (ws/ws-upgrade-validate (mk-req "POST" "/ws" good-hdrs) (list "http://localhost:8080")))
+         (r-ver (ws/ws-upgrade-validate
+                  (mk-req "GET" "/ws" (list (cons "upgrade" "websocket") (cons "connection" "Upgrade")
+                                            (cons "sec-websocket-version" "12")
+                                            (cons "sec-websocket-key" "dGhlIHNhbXBsZSBub25jZQ==")))
+                  (list "http://localhost:8080")))
+         (r-key (ws/ws-upgrade-validate
+                  (mk-req "GET" "/ws" (list (cons "upgrade" "websocket") (cons "connection" "Upgrade")
+                                            (cons "sec-websocket-version" "13")
+                                            (cons "sec-websocket-key" "c2hvcnQ=")))
+                  (list "http://localhost:8080")))
+         (resp101 (ws/ws-upgrade-response-bytes acc))
+         (ver-wire (match r-ver ((res/Err e) (ws/ws-upgrade-error-response-bytes e)) (_ ""))))
+    (and (chk "sha1-empty" (equal h-empty "da39a3ee5e6b4b0d3255bfef95601890afd80709"))
+         (chk "sha1-abc" (equal h-abc "a9993e364706816aba3e25717850c26c9cd0d89d"))
+         (chk "rfc6455-accept-vector" (equal acc "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+         (chk "upgrade-ok" (match r-ok ((res/Ok k) (equal k "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")) (_ nil)))
+         (chk "upgrade-empty-allowlist-403" (match r-empty-allow ((res/Err (wt/WebErrForbidden _)) t) (_ nil)))
+         (chk "upgrade-origin-denied" (match r-bad-orig ((res/Err (wt/WebErrForbidden _)) t) (_ nil)))
+         (chk "upgrade-missing-origin-denied" (match r-no-orig ((res/Err (wt/WebErrForbidden _)) t) (_ nil)))
+         (chk "upgrade-post-405" (match r-post ((res/Err (wt/WebErrMethodNotAllowed _)) t) (_ nil)))
+         (chk "upgrade-bad-ver" (match r-ver ((res/Err (wt/WebErrBadRequest _)) t) (_ nil)))
+         (chk "upgrade-bad-ver-header" (and (fx>= (string-find ver-wire "426 Upgrade Required" 0) 0)
+                                            (fx>= (string-find ver-wire "Sec-WebSocket-Version: 13\r\n" 0) 0)))
+         (chk "upgrade-bad-key" (match r-key ((res/Err (wt/WebErrBadRequest _)) t) (_ nil)))
+         (chk "resp-101-wire" (and (fx>= (string-find resp101 "HTTP/1.1 101 Switching Protocols\r\n" 0) 0)
+                                   (fx>= (string-find resp101 "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" 0) 0))))))
+
+;; 2. Verify RFC 6455 frame encode/decode for 7-bit, 16-bit, 64-bit, masked, partial reads, and protocol rejections.
+(def- test-ws-frames () -> bool
+  (let* ((mk (cat (bytes-byte 55) (bytes-byte 250) (bytes-byte 33) (bytes-byte 61)))
+         (p7 "hello-ws")
+         (p16 (repeat-str "a" 1000))
+         (p64 (repeat-str "b" 65536))
+         (f7 (ws/ws-encode-frame t (ws/WS-OP-TEXT) p7))
+         (f16 (ws/ws-encode-frame t (ws/WS-OP-BIN) p16))
+         (f64 (ws/ws-encode-frame t (ws/WS-OP-BIN) p64))
+         (fm (ok-str "enc-masked" (ws/ws-encode-masked-frame t (ws/WS-OP-TEXT) mk p16)))
+         (f-rsv (cat (bytes-byte 193) (bytes-byte 128) mk))
+         (f-ctrl-big (cat (bytes-byte 137) (bytes-byte 254) (bytes-byte 0) (bytes-byte 126) mk (repeat-str "x" 126)))
+         (f-ctrl-frag (ok-str "enc-frag-ping" (ws/ws-encode-masked-frame nil (ws/WS-OP-PING) mk "p")))
+         (f-close-1b (ok-str "enc-close-1b" (ws/ws-encode-masked-frame t (ws/WS-OP-CLOSE) mk "x")))
+         (f-bad-op (cat (bytes-byte 131) (bytes-byte 128) mk))
+         (f-ctrl-capped (ws/ws-encode-frame t (ws/WS-OP-PING) (repeat-str "z" 200))))
+    (and (chk "dec-7bit"
+           (match (ws/ws-decode-frame f7 nil 65536)
+             ((ws/WsFrame d c) (and (ws/wsframedata-fin d) (fx= (ws/wsframedata-opcode d) 1)
+                                    (equal (ws/wsframedata-payload d) p7) (fx= c (len f7))))
+             (_ nil)))
+         (chk "dec-16bit"
+           (match (ws/ws-decode-frame f16 nil 65536)
+             ((ws/WsFrame d c) (and (fx= (ws/wsframedata-opcode d) 2) (equal (ws/wsframedata-payload d) p16) (fx= c (len f16))))
+             (_ nil)))
+         (chk "dec-64bit"
+           (match (ws/ws-decode-frame f64 nil 131072)
+             ((ws/WsFrame d c) (and (fx= (len (ws/wsframedata-payload d)) 65536) (fx= c (len f64))))
+             (_ nil)))
+         (chk "dec-masked-xor"
+           (match (ws/ws-decode-frame fm t 65536)
+             ((ws/WsFrame d c) (and (ws/wsframedata-masked d) (equal (ws/wsframedata-payload d) p16) (fx= c (len fm))))
+             (_ nil)))
+         (chk "enc-masked-bad-key-3"
+           (match (ws/ws-encode-masked-frame t (ws/WS-OP-TEXT) "abc" "hi") ((res/Err _) t) (_ nil)))
+         (chk "enc-masked-bad-key-5"
+           (match (ws/ws-encode-masked-frame t (ws/WS-OP-TEXT) "abcde" "hi") ((res/Err _) t) (_ nil)))
+         (chk "enc-masked-ctrl-over-125"
+           (match (ws/ws-encode-masked-frame t (ws/WS-OP-PING) mk (repeat-str "z" 126)) ((res/Err _) t) (_ nil)))
+         (chk "enc-server-ctrl-capped-125"
+           (match (ws/ws-decode-frame f-ctrl-capped nil 4096)
+             ((ws/WsFrame d _) (and (fx= (ws/wsframedata-opcode d) (ws/WS-OP-PING))
+                                    (fx= (len (ws/wsframedata-payload d)) 125)))
+             (_ nil)))
+         (chk "reject-unmasked-client"
+           (match (ws/ws-decode-frame f7 t 65536) ((ws/WsErr 1002 _) t) (_ nil)))
+         (chk "reject-rsv-bits"
+           (match (ws/ws-decode-frame f-rsv t 65536) ((ws/WsErr 1002 _) t) (_ nil)))
+         (chk "reject-ctrl-over-125"
+           (match (ws/ws-decode-frame f-ctrl-big t 65536) ((ws/WsErr 1002 _) t) (_ nil)))
+         (chk "reject-ctrl-fragmented"
+           (match (ws/ws-decode-frame f-ctrl-frag t 65536) ((ws/WsErr 1002 _) t) (_ nil)))
+         (chk "reject-close-1-byte"
+           (match (ws/ws-decode-frame f-close-1b t 65536) ((ws/WsErr 1002 _) t) (_ nil)))
+         (chk "reject-bad-opcode"
+           (match (ws/ws-decode-frame f-bad-op t 65536) ((ws/WsErr 1002 _) t) (_ nil)))
+         (chk "reject-max-frame"
+           (match (ws/ws-decode-frame f16 nil 500) ((ws/WsErr 1009 _) t) (_ nil)))
+         (chk "partial-0" (match (ws/ws-decode-frame "" t 65536) ((ws/WsNeedMore 2) t) (_ nil)))
+         (chk "partial-1" (match (ws/ws-decode-frame (sub fm 0 1) t 65536) ((ws/WsNeedMore 2) t) (_ nil)))
+         (chk "partial-hdr" (match (ws/ws-decode-frame (sub fm 0 5) t 65536) ((ws/WsNeedMore 8) t) (_ nil)))
+         (chk "partial-body" (match (ws/ws-decode-frame (sub fm 0 100) t 65536) ((ws/WsNeedMore _) t) (_ nil))))))
+
+;; 3. Verify SSE event/comment/retry encoding, multi-line splitting, HTTP/2-safe headers, and CRLF/LF/NUL rejection.
+(def- test-sse () -> bool
+  (let* ((e1 (sse/sse-event-bytes "update" "line1\nline2\r\nline3\rline4" "id-9"))
+         (bad-ev (sse/sse-event-bytes "bad\nevent: fake" "ok" "1"))
+         (bad-id (sse/sse-event-bytes "ok" "ok" "1\r\ndata: evil"))
+         (c-ok (sse/sse-comment-bytes "keepalive"))
+         (c-bad (sse/sse-comment-bytes "bad\ndata: evil"))
+         (r-ok (sse/sse-retry-bytes 2500))
+         (r-bad (sse/sse-retry-bytes -5))
+         (hdrs (sse/sse-resp-headers))
+         (head (sse/sse-resp-head-bytes)))
+    (and (chk "sse-multiline"
+           (match e1
+             ((res/Ok s) (equal s "event: update\nid: id-9\ndata: line1\ndata: line2\ndata: line3\ndata: line4\n\n"))
+             (_ nil)))
+         (chk "sse-reject-event-lf" (match bad-ev ((res/Err _) t) (_ nil)))
+         (chk "sse-reject-id-crlf" (match bad-id ((res/Err _) t) (_ nil)))
+         (chk "sse-comment-ok" (match c-ok ((res/Ok s) (equal s ": keepalive\n\n")) (_ nil)))
+         (chk "sse-comment-reject-lf" (match c-bad ((res/Err _) t) (_ nil)))
+         (chk "sse-retry-ok" (match r-ok ((res/Ok s) (equal s "retry: 2500\n\n")) (_ nil)))
+         (chk "sse-retry-reject-neg" (match r-bad ((res/Err _) t) (_ nil)))
+         (chk "sse-headers-no-h2-connection" (not (has-hdr-p hdrs "connection")))
+         (chk "sse-headers-present" (and (fx= (len hdrs) 3)
+                                         (fx>= (string-find head "text/event-stream; charset=utf-8" 0) 0)
+                                         (fx>= (string-find head "Cache-Control: no-cache, no-store" 0) 0)
+                                         (fx>= (string-find head "X-Content-Type-Options: nosniff" 0) 0))))))
+
+;; 4. Verify dev_host MIME types, CSP presets, ETag/304 (no body), COOP/COEP, live TCP WS reload, and live TCP SSE.
+(def- test-dev-host-live () -> bool (!io !actors)
+  (let* ((csp-w (dhost/dev-host-csp t ""))
+         (csp-n (dhost/dev-host-csp nil ""))
+         (cfg0 (dhost/make-devhostcfg (map) (map) t t (list "http://localhost:8080") "/__alien_dev/ws"))
+         (cfg1 (match (dhost/dev-host-add-asset cfg0 "/dist" "/app.wasm" "\0asm1234" "\"wasm-v1\"" nil)
+                 ((res/Ok c) c)
+                 ((res/Err e) (error e))))
+         (cfg2 (match (dhost/dev-host-add-asset cfg1 "/dist" "/index.html" "<!doctype html><h1>UI</h1>" "\"html-v1\"" t)
+                 ((res/Ok c) c)
+                 ((res/Err e) (error e)))))
+    (match (dhost/dev-host-ws-start 0 cfg2)
+      ((res/Err _) (chk "dev-host-start" nil))
+      ((res/Ok srv)
+       (let* ((p (dhost/dev-host-ws-port srv))
+              (hub (dhost/dev-host-ws-hub srv))
+              (r-wasm (raw-probe p "GET /app.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+              (r-304 (raw-probe p "GET /app.wasm HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"wasm-v1\"\r\nConnection: close\r\n\r\n"))
+              (sep304 (string-find r-304 "\r\n\r\n" 0))
+              (body304 (if (fx>= sep304 0) (sub r-304 (fx+ sep304 4) (len r-304)) "nonempty"))
+              (r-bad-orig (raw-probe p
+                            (cat "GET /__alien_dev/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                                 "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                 "Sec-WebSocket-Version: 13\r\nOrigin: https://evil.example\r\n\r\n")))
+              ;; Live WebSocket reload + Ping/Pong test
+              (ws-fd (net/acr-tcp-connect-opt "127.0.0.1" p 2000))
+              (ws-ok
+                (if (null ws-fd)
+                  nil
+                  (let* ((up-req (cat "GET /__alien_dev/ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
+                                      "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                      "Sec-WebSocket-Version: 13\r\nOrigin: http://localhost:8080\r\n\r\n"))
+                         (_w1 (net/acr-tcp-write-opt ws-fd up-req 2000))
+                         (h101 (net/acr-tcp-read-opt ws-fd 4096 2000))
+                         (_wait (recv-match ((:after 30) t)))
+                         (mk (cat (bytes-byte 11) (bytes-byte 22) (bytes-byte 33) (bytes-byte 44)))
+                         (ping-f (ok-str "enc-ping" (ws/ws-encode-masked-frame t (ws/WS-OP-PING) mk "hi")))
+                         (_wp (net/acr-tcp-write-opt ws-fd ping-f 2000))
+                         (pong-raw (net/acr-tcp-read-opt ws-fd 4096 2000))
+                         (pong-ok (and (not (null pong-raw))
+                                       (match (ws/ws-decode-frame pong-raw nil 4096)
+                                         ((ws/WsFrame d _) (and (fx= (ws/wsframedata-opcode d) (ws/WS-OP-PONG))
+                                                                (equal (ws/wsframedata-payload d) "hi")))
+                                         (_ nil))))
+                         (ncnt (dhost/dev-reload-notify hub "build-42"))
+                         (push-raw (net/acr-tcp-read-opt ws-fd 4096 2000))
+                         (push-ok (and (fx>= ncnt 1) (not (null push-raw))
+                                       (match (ws/ws-decode-frame push-raw nil 4096)
+                                         ((ws/WsFrame d _) (and (fx= (ws/wsframedata-opcode d) (ws/WS-OP-TEXT))
+                                                                (fx>= (string-find (ws/wsframedata-payload d) "build-42" 0) 0)))
+                                         (_ nil))))
+                         (close-f (ok-str "enc-close" (ws/ws-encode-masked-frame t (ws/WS-OP-CLOSE) mk "")))
+                         (_wc (net/acr-tcp-write-opt ws-fd close-f 2000))
+                         (_cl (net/acr-tcp-close ws-fd)))
+                    (and (not (null h101))
+                         (fx>= (string-find h101 "101 Switching Protocols" 0) 0)
+                         (fx>= (string-find h101 "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" 0) 0)
+                         pong-ok push-ok))))
+              ;; Live TCP dev-host-send-sse test
+              (sse-lp (net/acr-tcp-listen-opt 0))
+              (sse-ok
+                (if (null sse-lp)
+                  nil
+                  (let* ((slfd (car sse-lp))
+                         (sp (cdr sse-lp))
+                         (_sp (spawn (lambda ()
+                                       (let ((cfd (net/acr-tcp-accept-opt slfd 2000)))
+                                         (if (not (null cfd))
+                                           (progn
+                                             (dhost/dev-host-send-sse cfd
+                                               (list (vec "reload" "lineA\nlineB" "1")) 2000)
+                                             (net/acr-tcp-close cfd))
+                                           nil))
+                                       (net/acr-tcp-close slfd))
+                                     nil))
+                         (cfd2 (net/acr-tcp-connect-opt "127.0.0.1" sp 2000))
+                         (sraw (if (null cfd2) "" (let ((r (read-all-tcp cfd2 nil)))
+                                                    (net/acr-tcp-close cfd2)
+                                                    r))))
+                    (and (fx>= (string-find sraw "text/event-stream; charset=utf-8" 0) 0)
+                         (fx>= (string-find sraw "event: reload\nid: 1\ndata: lineA\ndata: lineB\n\n" 0) 0)))))
+              (_stop (dhost/dev-host-ws-stop srv)))
+         (and (chk "mime-wasm" (equal (dhost/dev-mime-for-path "/a/b.wasm") "application/wasm"))
+              (chk "mime-js" (equal (dhost/dev-mime-for-path "/a.js") "application/javascript"))
+              (chk "mime-css" (equal (dhost/dev-mime-for-path "/a.css") "text/css"))
+              (chk "mime-html" (equal (dhost/dev-mime-for-path "/a.html") "text/html; charset=utf-8"))
+              (chk "mime-png" (equal (dhost/dev-mime-for-path "/a.png") "image/png"))
+              (chk "mime-default" (equal (dhost/dev-mime-for-path "/a.bin") "application/octet-stream"))
+              (chk "csp-wasm-unsafe-eval" (and (fx>= (string-find csp-w "'wasm-unsafe-eval'" 0) 0)
+                                               (fx< (string-find csp-w "'unsafe-eval'" 0) 0)))
+              (chk "csp-no-wasm" (fx< (string-find csp-n "'wasm-unsafe-eval'" 0) 0))
+              (chk "live-wasm-200" (and (fx>= (string-find r-wasm "200 OK" 0) 0)
+                                        (fx>= (string-find r-wasm "application/wasm" 0) 0)
+                                        (fx>= (string-find r-wasm "cross-origin-opener-policy: same-origin" 0) 0)
+                                        (fx>= (string-find r-wasm "cross-origin-embedder-policy: require-corp" 0) 0)
+                                        (fx>= (string-find r-wasm "'wasm-unsafe-eval'" 0) 0)
+                                        (fx< (string-find r-wasm "'unsafe-eval'" 0) 0)))
+              (chk "live-304-no-body" (and (fx>= (string-find r-304 "304 Not Modified" 0) 0)
+                                           (fx= (len body304) 0)))
+              (chk "live-ws-origin-403" (fx>= (string-find r-bad-orig "403 Forbidden" 0) 0))
+              (chk "live-ws-reload-and-ping" ws-ok)
+              (chk "live-tcp-sse" sse-ok)))))))
+
+;; 5. Verify fail-closed default config (Host & Origin 403, Wasm CSP opt-in, HEAD content-length, 426 version mismatch).
+(def- test-dev-host-defaults-and-security () -> bool (!io !actors)
+  (let* ((def-cfg (dhost/dev-host-default-cfg))
+         (cfg1 (match (dhost/dev-host-add-asset def-cfg "/dist" "/app.wasm" "\0asm1234" "\"wasm-v1\"" nil)
+                 ((res/Ok c) c)
+                 ((res/Err e) (error e)))))
+    (match (dhost/dev-host-ws-start 0 cfg1)
+      ((res/Err _) (chk "def-host-start" nil))
+      ((res/Ok srv)
+       (let* ((p (dhost/dev-host-ws-port srv))
+              (ps (str p))
+              (r-head (raw-probe p (cat "HEAD /app.wasm HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nConnection: close\r\n\r\n")))
+              (sep-h (string-find r-head "\r\n\r\n" 0))
+              (body-h (if (fx>= sep-h 0) (sub r-head (fx+ sep-h 4) (len r-head)) "nonempty"))
+              (r-bad-host (raw-probe p "GET /app.wasm HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"))
+              (r-ws-bad-host (raw-probe p
+                               (cat "GET /__alien_dev/ws HTTP/1.1\r\nHost: evil.example\r\nUpgrade: websocket\r\n"
+                                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                    "Sec-WebSocket-Version: 13\r\nOrigin: http://127.0.0.1:" ps "\r\n\r\n")))
+              (r-ws-bad-orig (raw-probe p
+                               (cat "GET /__alien_dev/ws HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nUpgrade: websocket\r\n"
+                                    "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                    "Sec-WebSocket-Version: 13\r\nOrigin: https://evil.example\r\n\r\n")))
+              (r-ws-bad-ver (raw-probe p
+                              (cat "GET /__alien_dev/ws HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nUpgrade: websocket\r\n"
+                                   "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                   "Sec-WebSocket-Version: 12\r\nOrigin: http://127.0.0.1:" ps "\r\n\r\n")))
+              (ws-fd (net/acr-tcp-connect-opt "127.0.0.1" p 2000))
+              (ws-loopback-ok
+                (if (null ws-fd)
+                  nil
+                  (let* ((req (cat "GET /__alien_dev/ws HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nUpgrade: websocket\r\n"
+                                   "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                                   "Sec-WebSocket-Version: 13\r\nOrigin: http://127.0.0.1:" ps "\r\n\r\n"))
+                         (_w (net/acr-tcp-write-opt ws-fd req 2000))
+                         (h101 (net/acr-tcp-read-opt ws-fd 4096 2000))
+                         (_cl (net/acr-tcp-close ws-fd)))
+                    (and (not (null h101)) (fx>= (string-find h101 "101 Switching Protocols" 0) 0)))))
+              (_stop (dhost/dev-host-ws-stop srv)))
+         (and (chk "default-wasm-csp-opt-in" (not (dhost/devhostcfg-enable-wasm-csp def-cfg)))
+              (chk "valid-host-loopback" (and (dhost/dev-host-valid-host-p "localhost")
+                                              (dhost/dev-host-valid-host-p "127.0.0.1:8080")
+                                              (dhost/dev-host-valid-host-p "[::1]:3000")
+                                              (not (dhost/dev-host-valid-host-p "evil.example"))
+                                              (not (dhost/dev-host-valid-host-p "localhost.evil.example"))
+                                              (not (dhost/dev-host-valid-host-p "localhost:99999"))))
+              (chk "head-real-content-length" (and (fx>= (string-find r-head "200 OK" 0) 0)
+                                                   (fx>= (string-find r-head "content-length: 8\r\n" 0) 0)
+                                                   (fx= (len body-h) 0)
+                                                   (fx< (string-find r-head "'wasm-unsafe-eval'" 0) 0)))
+              (chk "default-host-evil-403" (fx>= (string-find r-bad-host "403 Forbidden" 0) 0))
+              (chk "default-ws-host-evil-403" (fx>= (string-find r-ws-bad-host "403 Forbidden" 0) 0))
+              (chk "default-ws-origin-evil-403" (fx>= (string-find r-ws-bad-orig "403 Forbidden" 0) 0))
+              (chk "default-ws-bad-ver-426" (and (fx>= (string-find r-ws-bad-ver "426 Upgrade Required" 0) 0)
+                                                 (fx>= (string-find r-ws-bad-ver "Sec-WebSocket-Version: 13\r\n" 0) 0)))
+              (chk "default-ws-loopback-101" ws-loopback-ok)))))))
+
+;; Run all RFC 6455 WebSocket, SSE, and Wasm dev-host tests.
+(def main () -> i64 (!io !actors)
+  (if (and (test-ws-sha1-handshake)
+           (test-ws-frames)
+           (test-sse)
+           (test-dev-host-live)
+           (test-dev-host-defaults-and-security))
+    (progn (print "[PASS] ALL WS + SSE + DEV_HOST TESTS PASSED!") 0)
+    1))

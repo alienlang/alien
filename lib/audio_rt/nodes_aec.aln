@@ -1,0 +1,582 @@
+;;; audio_rt.nodes_aec -- W9 Dual-Filter (Shadow + Main) Partitioned-Block Frequency-Domain Adaptive
+;;; Filter (PFDAF) Acoustic Echo Canceller with capture-validity discontinuity freeze, double-talk
+;;; protection, and spectral residual echo suppression (docs/ALIEN-AUDIO-DSP-DESIGN.md §§8.5, 9, 10). Pure.
+;;;
+;;; Full-duplex voice bus layout (section 8.5):
+;;;   Inputs:  0 = capture (microphone), 1 = far_end (render reference), 2 = capture_validity (0.0 or 1.0)
+;;;   Outputs: 0 = speaker (render pass-through), 1 = send (echo-cancelled microphone signal)
+;;; Algorithm:
+;;;   - Block size B = 128 frames, FFT size N = 256 (2-in-1 stereo SIMD128 FFT via `audio_rt.nodes_fft`).
+;;;   - P = 12 partitions (96 ms tail at 16 kHz; FDL ring of 16 slots, transposed `[j][slot]` SIMD128 layout).
+;;;   - Dual-filter (main + shadow) architecture with zero extra prediction/error FFTs (main in Real channel,
+;;;     shadow in Imag channel of the 2-in-1 stereo IFFT and error FFT):
+;;;     * Main filter `W_m` adapts strictly when far-end is active, capture is valid, and no double-talk is
+;;;       detected (`mu_m = 0.55`), protecting against arbitrarily long double-talk with zero divergence.
+;;;     * Shadow filter `W_s` stays synced to `W_m` during `!dt_raw` and adapts strictly during `dt_raw`
+;;;       (`mu_s = 0.60`, so at most ONE bank runs NLMS + projection per block) to track abrupt echo-path shifts.
+;;;     * When smoothed shadow residual energy beats main (`sm_es < 0.45 * sm_em && sm_es < 0.35 * sm_mic &&
+;;;       e_es < 0.55 * e_em`) and either main is misaligned (`sm_dot` outside `[0.65, 1.35] * sm_yh`), shadow
+;;;       proves strong absolute echo cancellation (`sm_es < 0.08 * sm_mic && e_es < 0.12 * e_mic`), OR 24+
+;;;       frozen blocks with `sm_es < 0.25 * sm_mic && e_es < 0.28 * e_mic` (`s_stall`), `W_s` copies into `W_m`.
+(module audio_rt.nodes_aec
+  (export
+    w9-aec-program)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_fft :as nfft)
+
+  ;; Exact f32 constant expression.
+  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; Exact TF32x4 splat constant expression.
+  (def- kv4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
+
+  ;; Signed 32-bit integer constant expression.
+  (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
+
+  ;; Guarded + denormal-flushed scalar or vector expression for §5.3 state stores.
+  (def- safe-t ((ty ir/Ty) (u ir/Expr)) -> ir/Expr
+    (ir/XFUn (ir/FFlush) ty (ir/XGuard ty u (if (equal ty (ir/TF32x4)) (kv4 0.0) (kf32 0.0)))))
+
+  ;; Complex FMA helper: `a * b + c` or `c - a * b` when `sub-p`.
+  (def- fmac ((fused bool) (ty ir/Ty) (sub-p bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (if fused
+      (ir/XFma ty (if sub-p (ir/XFUn (ir/FNeg) ty a) a) b c)
+      (ir/XFBin (if sub-p (ir/FSub) (ir/FAdd)) ty c (ir/XFBin (ir/FMul) ty a b))))
+
+  ;; Emit dual-filter echo estimation (`Y_m = FDL * W_m`, `Y_s = FDL * W_s`) + FDL push + per-bin power `px`.
+  (def- emit-aec-predict ((fused bool)) -> (list ir/Stmt)
+    (let* ((i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (fdl-wr (ir/IAdd (ir/IMulc 64 (ir/IVar "j")) (ir/IMulc 4 (ir/IClamp 0 15 (ir/IVar "pos")))))
+           (fdl-rd (ir/IAdd (ir/IMulc 64 (ir/IVar "j")) (ir/IMulc 4 (ir/IClamp 0 15 (ir/IVar "slot")))))
+           (w-ix (ir/IAdd (ir/IMulc 48 (ir/IVar "j")) (ir/IMulc 4 (ir/IVar "p"))))
+           (bin-ix (ir/IMulc 4 (ir/IVar "j"))))
+      (list
+        (ir/SFor "j" 33
+          (list
+            (ir/SStore v4 "aec_fdl_r" fdl-wr (safe-t v4 (ir/XLoad v4 "aec_xr" bin-ix)))
+            (ir/SStore v4 "aec_fdl_m" fdl-wr (safe-t v4 (ir/XLoad v4 "aec_xm" bin-ix)))
+            (ir/SLet "yr" v4 (kv4 0.0))
+            (ir/SLet "ym" v4 (kv4 0.0))
+            (ir/SLet "syr" v4 (kv4 0.0))
+            (ir/SLet "sym" v4 (kv4 0.0))
+            (ir/SLet "px" v4 (kv4 1.0e-5))
+            (ir/SFor "p" 12
+              (list
+                (ir/SLet "slot" i32 (ir/XIBin (ir/IAnd) i32
+                                              (ir/XIBin (ir/ISubW) i32 (ir/XVar "pos") (ir/XIdx (ir/IVar "p")))
+                                              (ki32 15)))
+                (ir/SLet "xr" v4 (ir/XLoad v4 "aec_fdl_r" fdl-rd))
+                (ir/SLet "xm" v4 (ir/XLoad v4 "aec_fdl_m" fdl-rd))
+                (ir/SLet "wr" v4 (ir/XLoad v4 "aec_wr" w-ix))
+                (ir/SLet "wm" v4 (ir/XLoad v4 "aec_wm" w-ix))
+                (ir/SLet "swr" v4 (ir/XLoad v4 "aec_swr" w-ix))
+                (ir/SLet "swm" v4 (ir/XLoad v4 "aec_swm" w-ix))
+                (ir/SSet "yr" (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "wr") (ir/XVar "yr")))
+                (ir/SSet "yr" (fmac fused v4 t (ir/XVar "xm") (ir/XVar "wm") (ir/XVar "yr")))
+                (ir/SSet "ym" (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "wm") (ir/XVar "ym")))
+                (ir/SSet "ym" (fmac fused v4 nil (ir/XVar "xm") (ir/XVar "wr") (ir/XVar "ym")))
+                (ir/SSet "syr" (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "swr") (ir/XVar "syr")))
+                (ir/SSet "syr" (fmac fused v4 t (ir/XVar "xm") (ir/XVar "swm") (ir/XVar "syr")))
+                (ir/SSet "sym" (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "swm") (ir/XVar "sym")))
+                (ir/SSet "sym" (fmac fused v4 nil (ir/XVar "xm") (ir/XVar "swr") (ir/XVar "sym")))
+                (ir/SSet "px" (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "xr") (ir/XVar "px")))
+                (ir/SSet "px" (fmac fused v4 nil (ir/XVar "xm") (ir/XVar "xm") (ir/XVar "px")))))
+            (ir/SStore v4 "aec_yr" bin-ix (safe-t v4 (ir/XVar "yr")))
+            (ir/SStore v4 "aec_ym" bin-ix (safe-t v4 (ir/XVar "ym")))
+            (ir/SStore v4 "aec_syr" bin-ix (safe-t v4 (ir/XVar "syr")))
+            (ir/SStore v4 "aec_sym" bin-ix (safe-t v4 (ir/XVar "sym")))
+            (ir/SStore v4 "aec_px" bin-ix (safe-t v4 (ir/XVar "px"))))))))
+
+  ;; Emit time-domain main/shadow errors, energies, and far-end/capture-validity activity flags.
+  (def- emit-aec-error-and-dtd ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (list
+        (ir/SLet "e_mic" f32 (kf32 0.0))
+        (ir/SLet "e_em" f32 (kf32 0.0))
+        (ir/SLet "e_es" f32 (kf32 0.0))
+        (ir/SLet "e_far" f32 (kf32 0.0))
+        (ir/SLet "e_yh" f32 (kf32 0.0))
+        (ir/SLet "dot_my" f32 (kf32 0.0))
+        (ir/SLet "e_fdl" f32 (kf32 0.0))
+        (ir/SFor "j" 33
+          (list (ir/SSet "e_fdl" (ir/XFBin (ir/FAdd) f32 (ir/XVar "e_fdl")
+                                           (ir/XHadd (ir/TF32x4) (ir/XLoad (ir/TF32x4) "aec_px" (ir/IMulc 4 (ir/IVar "j"))))))))
+        (ir/SFor "i" 128
+          (list
+            (ir/SStore f32 "aec_err_t" (ir/IVar "i") (kf32 0.0))
+            (ir/SStore f32 "aec_serr_t" (ir/IVar "i") (kf32 0.0))
+            (ir/SLet "mc" f32 (ir/XLoad f32 "aec_mic" (ir/IAdd (ir/IConst 128) (ir/IVar "i"))))
+            (ir/SLet "fr" f32 (ir/XLoad f32 "aec_far" (ir/IAdd (ir/IConst 128) (ir/IVar "i"))))
+            (ir/SLet "yh" f32 (ir/XLoad f32 "aec_re" (ir/IAdd (ir/IConst 128) (ir/IVar "i"))))
+            (ir/SLet "ys" f32 (ir/XLoad f32 "aec_im" (ir/IAdd (ir/IConst 128) (ir/IVar "i"))))
+            (ir/SLet "er" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "mc") (ir/XVar "yh")))
+            (ir/SLet "es" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "mc") (ir/XVar "ys")))
+            (ir/SStore f32 "aec_err_t" (ir/IAdd (ir/IConst 128) (ir/IVar "i")) (safe-t f32 (ir/XVar "er")))
+            (ir/SStore f32 "aec_serr_t" (ir/IAdd (ir/IConst 128) (ir/IVar "i")) (safe-t f32 (ir/XVar "es")))
+            (ir/SSet "e_mic" (fmac fused f32 nil (ir/XVar "mc") (ir/XVar "mc") (ir/XVar "e_mic")))
+            (ir/SSet "e_em" (fmac fused f32 nil (ir/XVar "er") (ir/XVar "er") (ir/XVar "e_em")))
+            (ir/SSet "e_es" (fmac fused f32 nil (ir/XVar "es") (ir/XVar "es") (ir/XVar "e_es")))
+            (ir/SSet "e_far" (fmac fused f32 nil (ir/XVar "fr") (ir/XVar "fr") (ir/XVar "e_far")))
+            (ir/SSet "e_yh" (fmac fused f32 nil (ir/XVar "yh") (ir/XVar "yh") (ir/XVar "e_yh")))
+            (ir/SSet "dot_my" (fmac fused f32 nil (ir/XVar "mc") (ir/XVar "yh") (ir/XVar "dot_my")))))
+        (ir/SLet "far_act" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 0.02) (ir/XVar "e_fdl")))
+        (ir/SLet "cap_m" (ir/TMask) (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "cap_ok")))
+        (ir/SLet "upd_ok" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "cap_m") (ir/XVar "far_act")
+                             (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1)))))))
+
+  ;; Emit smoothed EMA energies and dual-filter shadow<->main transfer flags (`copy_s2m`, `copy_m2s`, `m_misalign`).
+  (def- emit-aec-dtd-and-transfer ((fused bool)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (list
+        ;; Smoothed residual/mic/alignment energies (`aec_sm[0]=sm_mic, [1]=sm_em, [2]=sm_es, [3]=sm_yh, [4]=sm_dot`, alpha=0.25).
+        ;; Key invariant: during double-talk (`mic = y_m + near`, `near ⊥ y_m`), `E[dot_my] == e_yh`, while on
+        ;; inverted/+10 dB shifts `sm_dot` departs sharply from `sm_yh`, and on partial shifts (`rho in [0.65, 0.85)`)
+        ;; shadow reaches `s_deep` or sustained 24-block stall superiority (`stall_p`) to transfer cleanly!
+        (ir/SLet "sm_mic0" f32 (ir/XFBin (ir/FPmax) f32 (kf32 0.0) (ir/XLoad f32 "aec_sm" (ir/IConst 0))))
+        (ir/SLet "sm_em0" f32 (ir/XFBin (ir/FPmax) f32 (kf32 0.0) (ir/XLoad f32 "aec_sm" (ir/IConst 1))))
+        (ir/SLet "sm_es0" f32 (ir/XFBin (ir/FPmax) f32 (kf32 0.0) (ir/XLoad f32 "aec_sm" (ir/IConst 2))))
+        (ir/SLet "sm_yh0" f32 (ir/XFBin (ir/FPmax) f32 (kf32 0.0) (ir/XLoad f32 "aec_sm" (ir/IConst 3))))
+        (ir/SLet "sm_dot0" f32 (ir/XLoad f32 "aec_sm" (ir/IConst 4)))
+        (ir/SLet "sm_mic" f32
+                 (ir/XSelect f32 (ir/XVar "upd_ok")
+                             (fmac fused f32 nil (kf32 0.75) (ir/XVar "sm_mic0") (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "e_mic")))
+                             (ir/XVar "sm_mic0")))
+        (ir/SLet "sm_em" f32
+                 (ir/XSelect f32 (ir/XVar "upd_ok")
+                             (fmac fused f32 nil (kf32 0.75) (ir/XVar "sm_em0") (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "e_em")))
+                             (ir/XVar "sm_em0")))
+        (ir/SLet "sm_es" f32
+                 (ir/XSelect f32 (ir/XVar "upd_ok")
+                             (fmac fused f32 nil (kf32 0.75) (ir/XVar "sm_es0") (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "e_es")))
+                             (ir/XVar "sm_es0")))
+        (ir/SLet "sm_yh" f32
+                 (ir/XSelect f32 (ir/XVar "upd_ok")
+                             (fmac fused f32 nil (kf32 0.75) (ir/XVar "sm_yh0") (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "e_yh")))
+                             (ir/XVar "sm_yh0")))
+        (ir/SLet "sm_dot" f32
+                 (ir/XSelect f32 (ir/XVar "upd_ok")
+                             (fmac fused f32 nil (kf32 0.75) (ir/XVar "sm_dot0") (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "dot_my")))
+                             (ir/XVar "sm_dot0")))
+        ;; Load clamped `dt_cnt` (`0..24`) for sustained partial-shift stall override (`stall_p: dt_c0 >= 24`).
+        (ir/SLet "dt_raw_c" i32 (ir/XLoad i32 "aec_meta" (ir/IConst 2)))
+        (ir/SLet "dt_c0" i32
+                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "dt_raw_c") (ki32 0)) (ki32 0)
+                             (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 24) (ir/XVar "dt_raw_c"))
+                                         (ki32 24) (ir/XVar "dt_raw_c"))))
+        (ir/SLet "stall_p" (ir/TMask) (ir/XICmp (ir/ILeS) i32 (ki32 24) (ir/XVar "dt_c0")))
+        ;; Main filter is misaligned when `sm_dot` strongly disagrees with `sm_yh`
+        ;; (`< 0.65 * sm_yh` or `> 1.35 * sm_yh`, or cold start `sm_yh < 1e-4`).
+        (ir/SLet "m_mis_lo" (ir/TMask)
+                 (ir/XFCmp (ir/FLt) f32 (ir/XVar "sm_dot") (ir/XFBin (ir/FMul) f32 (kf32 0.65) (ir/XVar "sm_yh"))))
+        (ir/SLet "m_mis_hi" (ir/TMask)
+                 (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FMul) f32 (kf32 1.35) (ir/XVar "sm_yh")) (ir/XVar "sm_dot")))
+        (ir/SLet "m_cold" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (ir/XVar "sm_yh") (kf32 1.0e-4)))
+        (ir/SLet "m_misalign" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "m_cold") (ir/XICmp (ir/IEqI) i32 (ki32 1) (ki32 1))
+                             (ir/XSelect (ir/TMask) (ir/XVar "m_mis_lo")
+                                         (ir/XICmp (ir/IEqI) i32 (ki32 1) (ki32 1))
+                                         (ir/XVar "m_mis_hi"))))
+        ;; Shadow-to-main transfer: shadow must cancel echo strictly below BOTH main (0.45x) and mic (0.35x)
+        ;; AND either `m_misalign`, `s_deep` (> 11 dB absolute cancellation), OR `stall_p` (24+ frozen blocks,
+        ;; recovering from noisy partial shifts `rho in [0.65, 0.85)` at 5-10 dB ENR without DT false triggers!).
+        (ir/SLet "s_lt_m" (ir/TMask)
+                 (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "sm_es") (kf32 1.0e-7))
+                           (ir/XFBin (ir/FMul) f32 (kf32 0.45) (ir/XVar "sm_em"))))
+        (ir/SLet "s_lt_d" (ir/TMask)
+                 (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "sm_es") (kf32 1.0e-7))
+                           (ir/XFBin (ir/FMul) f32 (kf32 0.35) (ir/XVar "sm_mic"))))
+        (ir/SLet "s_blk_lt" (ir/TMask)
+                 (ir/XFCmp (ir/FLt) f32 (ir/XVar "e_es") (ir/XFBin (ir/FMul) f32 (kf32 0.55) (ir/XVar "e_em"))))
+        (ir/SLet "s_deep" (ir/TMask)
+                 (ir/XSelect (ir/TMask)
+                             (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "sm_es") (kf32 1.0e-7))
+                                       (ir/XFBin (ir/FMul) f32 (kf32 0.08) (ir/XVar "sm_mic")))
+                             (ir/XFCmp (ir/FLt) f32 (ir/XVar "e_es")
+                                       (ir/XFBin (ir/FMul) f32 (kf32 0.12) (ir/XVar "e_mic")))
+                             (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
+        (ir/SLet "s_stall" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "stall_p")
+                             (ir/XSelect (ir/TMask)
+                                         (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "sm_es") (kf32 1.0e-7))
+                                                   (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "sm_mic")))
+                                         (ir/XFCmp (ir/FLt) f32 (ir/XVar "e_es")
+                                                   (ir/XFBin (ir/FMul) f32 (kf32 0.28) (ir/XVar "e_mic")))
+                                         (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1)))
+                             (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
+        (ir/SLet "s_gate" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "m_misalign")
+                             (ir/XICmp (ir/IEqI) i32 (ki32 1) (ki32 1))
+                             (ir/XSelect (ir/TMask) (ir/XVar "s_deep")
+                                         (ir/XICmp (ir/IEqI) i32 (ki32 1) (ki32 1))
+                                         (ir/XVar "s_stall"))))
+        (ir/SLet "copy_s2m" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "upd_ok")
+                             (ir/XSelect (ir/TMask) (ir/XVar "s_gate")
+                                         (ir/XSelect (ir/TMask) (ir/XVar "s_lt_m")
+                                                     (ir/XSelect (ir/TMask) (ir/XVar "s_lt_d") (ir/XVar "s_blk_lt")
+                                                                 (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1)))
+                                                     (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1)))
+                                         (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1)))
+                             (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
+        ;; Main-to-shadow heal: main is strictly better than shadow (double-talk perturbed shadow!).
+        (ir/SLet "m_lt_s" (ir/TMask)
+                 (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "sm_em") (kf32 1.0e-7))
+                           (ir/XFBin (ir/FMul) f32 (kf32 0.55) (ir/XVar "sm_es"))))
+        (ir/SLet "copy_m2s" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "upd_ok")
+                             (ir/XSelect (ir/TMask) (ir/XVar "copy_s2m")
+                                         (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))
+                                         (ir/XVar "m_lt_s"))
+                             (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
+        (ir/SStore f32 "aec_sm" (ir/IConst 0) (safe-t f32 (ir/XVar "sm_mic")))
+        (ir/SStore f32 "aec_sm" (ir/IConst 1)
+                   (safe-t f32 (ir/XSelect f32 (ir/XVar "copy_s2m") (ir/XVar "sm_es") (ir/XVar "sm_em"))))
+        (ir/SStore f32 "aec_sm" (ir/IConst 2)
+                   (safe-t f32 (ir/XSelect f32 (ir/XVar "copy_m2s") (ir/XVar "sm_em") (ir/XVar "sm_es"))))
+        (ir/SStore f32 "aec_sm" (ir/IConst 3) (safe-t f32 (ir/XVar "sm_yh")))
+        (ir/SStore f32 "aec_sm" (ir/IConst 4) (safe-t f32 (ir/XVar "sm_dot"))))))
+
+  ;; Emit Benesty NCC + trough double-talk detector, bounded `dt_cnt`/`div_cnt` matching `AdspWave345.lean`,
+  ;; and mutually-exclusive main/shadow step sizes (`mu_m` when `!dt_raw`, `mu_s` only when `dt_raw`).
+  (def- emit-aec-dtd () -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+      (list
+        ;; Benesty NCC (`rho^2 < 0.72`) + syllabic-trough (`e_mic > 3 * e_yh` once converged) DTD:
+        ;; freezes main filter `W_m` and bypasses RES whenever near-end speech or a sudden echo shift appears.
+        (ir/SLet "e_ref" f32 (ir/XFBin (ir/FPmax) f32 (ir/XVar "e_far") (ir/XFBin (ir/FMul) f32 (kf32 0.0003) (ir/XVar "e_fdl"))))
+        (ir/SLet "act_p" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 1.0e-6) (ir/XVar "e_yh"))
+                             (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FMul) f32 (kf32 0.01) (ir/XVar "e_ref")) (ir/XVar "e_yh"))
+                             (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
+        (ir/SLet "rho_n" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "dot_my") (ir/XVar "dot_my")))
+        (ir/SLet "rho_d" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "e_mic") (ir/XVar "e_yh")))
+        (ir/SLet "dt_ncc" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "act_p")
+                             (ir/XFCmp (ir/FLt) f32 (ir/XVar "rho_n") (ir/XFBin (ir/FMul) f32 (kf32 0.72) (ir/XVar "rho_d")))
+                             (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
+        ;; Freeze main once adapted (`sm_yh0 > 1e-5` or `sm_em0 < 0.25 * sm_mic0`) whenever mic jumps above
+        ;; `3 * e_yh` (sustained & syllabic-trough double-talk; shadow handles echo-path shifts via `copy_s2m`).
+        (ir/SLet "adapted_p" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 1.0e-5) (ir/XVar "sm_yh0"))
+                             (ir/XICmp (ir/IEqI) i32 (ki32 1) (ki32 1))
+                             (ir/XFCmp (ir/FLt) f32 (ir/XVar "sm_em0") (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "sm_mic0")))))
+        (ir/SLet "dt_trough" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 1.0e-5) (ir/XVar "e_mic"))
+                             (ir/XSelect (ir/TMask) (ir/XVar "adapted_p")
+                                         (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FMul) f32 (kf32 3.0) (ir/XVar "e_yh")) (ir/XVar "e_mic"))
+                                         (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1)))
+                             (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
+        (ir/SLet "dt_raw" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "dt_ncc")
+                             (ir/XICmp (ir/IEqI) i32 (ki32 1) (ki32 1))
+                             (ir/XVar "dt_trough")))
+        ;; Bounded counters matching `AdspWave345.lean` (`aecDtNext` `0..24`, `aecDivNext` `0..6` with latch at 6).
+        (ir/SLet "dt_inc" i32
+                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "dt_c0") (ki32 24))
+                             (ir/XIBin (ir/IAddW) i32 (ir/XVar "dt_c0") (ki32 1)) (ki32 24)))
+        (ir/SLet "dt_cn" i32
+                 (ir/XSelect i32 (ir/XVar "far_act")
+                             (ir/XSelect i32 (ir/XVar "copy_s2m") (ki32 0)
+                                         (ir/XSelect i32 (ir/XVar "dt_raw") (ir/XVar "dt_inc") (ki32 0)))
+                             (ki32 0)))
+        (ir/SStore i32 "aec_meta" (ir/IConst 2)
+                   (ir/XSelect i32 (ir/XVar "cap_m") (ir/XVar "dt_cn") (ir/XVar "dt_c0")))
+        (ir/SLet "dv_raw_c" i32 (ir/XLoad i32 "aec_meta" (ir/IConst 4)))
+        (ir/SLet "dv_c0" i32
+                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "dv_raw_c") (ki32 0)) (ki32 0)
+                             (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 6) (ir/XVar "dv_raw_c"))
+                                         (ki32 6) (ir/XVar "dv_raw_c"))))
+        (ir/SLet "dv_step" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XICmp (ir/ILeS) i32 (ki32 6) (ir/XVar "dv_c0"))
+                             (ir/XICmp (ir/IEqI) i32 (ki32 1) (ki32 1))
+                             (ir/XVar "m_misalign")))
+        (ir/SLet "dv_inc" i32
+                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "dv_c0") (ki32 4))
+                             (ir/XIBin (ir/IAddW) i32 (ir/XVar "dv_c0") (ki32 2)) (ki32 6)))
+        (ir/SLet "dv_dec" i32
+                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 0) (ir/XVar "dv_c0"))
+                             (ir/XIBin (ir/ISubW) i32 (ir/XVar "dv_c0") (ki32 1)) (ki32 0)))
+        (ir/SLet "dv_cn" i32
+                 (ir/XSelect i32 (ir/XVar "far_act")
+                             (ir/XSelect i32 (ir/XVar "dt_raw")
+                                         (ir/XSelect i32 (ir/XVar "dv_step") (ir/XVar "dv_inc") (ir/XVar "dv_dec"))
+                                         (ki32 0))
+                             (ki32 0)))
+        (ir/SStore i32 "aec_meta" (ir/IConst 4)
+                   (ir/XSelect i32 (ir/XVar "cap_m") (ir/XVar "dv_cn") (ir/XVar "dv_c0")))
+        ;; At most ONE bank runs NLMS + projection per block: `!dt_raw` -> main updates (`mu_m = 0.55`, syncs shadow);
+        ;; `dt_raw` -> main freezes (`mu_m = 0`), shadow adapts (`mu_s = 0.60`) to track any echo-path shift!
+        (ir/SLet "dt_res" (ir/TMask) (ir/XVar "dt_raw"))
+        (ir/SLet "mu_m" f32
+                 (ir/XSelect f32 (ir/XVar "upd_ok")
+                             (ir/XSelect f32 (ir/XVar "dt_raw") (kf32 0.0) (kf32 0.55))
+                             (kf32 0.0)))
+        (ir/SLet "mu_s" f32
+                 (ir/XSelect f32 (ir/XVar "upd_ok")
+                             (ir/XSelect f32 (ir/XVar "dt_raw") (kf32 0.60) (kf32 0.0))
+                             (kf32 0.0))))))
+
+  ;; Emit NLMS update + 2-in-1 causal projection for one weight bank `(wr-reg, wm-reg)` using error `(er-reg, em-reg)`.
+  (def- emit-bank-update ((fused bool) (wr-reg str) (wm-reg str) (er-reg str) (em-reg str) (mu-var str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (fdl-rd (ir/IAdd (ir/IMulc 64 (ir/IVar "j")) (ir/IMulc 4 (ir/IClamp 0 15 (ir/IVar "slot")))))
+           (w-ix (ir/IAdd (ir/IMulc 48 (ir/IVar "j")) (ir/IMulc 4 (ir/IVar "p"))))
+           (bin-ix (ir/IMulc 4 (ir/IVar "j"))))
+      (append
+        (list
+          (ir/SLet "vmu" v4 (ir/XSplat v4 (ir/XVar mu-var)))
+          (ir/SFor "j" 33
+            (list
+              (ir/SLet "er" v4 (ir/XLoad v4 er-reg bin-ix))
+              (ir/SLet "em" v4 (ir/XLoad v4 em-reg bin-ix))
+              (ir/SLet "pxs" v4 (ir/XFBin (ir/FPmax) v4 (ir/XLoad v4 "aec_px" bin-ix) (kv4 1.0e-5)))
+              (ir/SLet "invp" v4 (ir/XFBin (ir/FDiv) v4 (ir/XVar "vmu") (ir/XVar "pxs")))
+              (ir/SLet "ser" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "er") (ir/XVar "invp")))
+              (ir/SLet "sem" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "invp")))
+              (ir/SFor "p" 12
+                (list
+                  (ir/SLet "slot" i32 (ir/XIBin (ir/IAnd) i32
+                                                (ir/XIBin (ir/ISubW) i32 (ir/XVar "pos") (ir/XIdx (ir/IVar "p")))
+                                                (ki32 15)))
+                  (ir/SLet "xr" v4 (ir/XLoad v4 "aec_fdl_r" fdl-rd))
+                  (ir/SLet "xm" v4 (ir/XLoad v4 "aec_fdl_m" fdl-rd))
+                  (ir/SLet "wr1" v4 (fmac fused v4 nil (ir/XVar "xm") (ir/XVar "sem")
+                                          (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "ser")
+                                                (ir/XFBin (ir/FMul) v4 (kv4 0.9999) (ir/XLoad v4 wr-reg w-ix)))))
+                  (ir/SLet "wm1" v4 (fmac fused v4 t (ir/XVar "xm") (ir/XVar "ser")
+                                          (fmac fused v4 nil (ir/XVar "xr") (ir/XVar "sem")
+                                                (ir/XFBin (ir/FMul) v4 (kv4 0.9999) (ir/XLoad v4 wm-reg w-ix)))))
+                  (ir/SStore v4 wr-reg w-ix (safe-t v4 (ir/XVar "wr1")))
+                  (ir/SStore v4 wm-reg w-ix (safe-t v4 (ir/XVar "wm1")))))))
+          (ir/SFor "j" 33
+            (let ((w0-ix (ir/IMulc 48 (ir/IVar "j")))
+                  (w1-ix (ir/IAdd (ir/IMulc 48 (ir/IVar "j")) (ir/IMulc 4 (ir/IClamp 1 11 (ir/IVar "p1"))))))
+              (list (ir/SStore v4 "aec_dr" bin-ix (ir/XLoad v4 wr-reg w0-ix))
+                    (ir/SStore v4 "aec_dm" bin-ix (ir/XLoad v4 wm-reg w0-ix))
+                    (ir/SStore v4 "aec_zr" bin-ix (ir/XLoad v4 wr-reg w1-ix))
+                    (ir/SStore v4 "aec_zm" bin-ix (ir/XLoad v4 wm-reg w1-ix))))))
+        (append (nfft/emit-stereo-ifft-pack 256 "aec_dr" "aec_dm" "aec_zr" "aec_zm" "aec_pk_r" "aec_pk_m")
+          (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im")
+            (append (nfft/emit-fft-stages 256 t fused "aec_re" "aec_im" "aec256_tw")
+              (append (nfft/emit-fft-scale 256 "aec_re" "aec_im")
+                (append
+                  (list (ir/SFor "i" 32
+                          (let ((lo (ir/IMulc 4 (ir/IVar "i"))) (hi (ir/IAdd (ir/IConst 128) (ir/IMulc 4 (ir/IVar "i")))))
+                            (list (ir/SStore v4 "aec_pk_r" lo (ir/XLoad v4 "aec_re" lo))
+                                  (ir/SStore v4 "aec_pk_r" hi (kv4 0.0))
+                                  (ir/SStore v4 "aec_pk_m" lo (ir/XLoad v4 "aec_im" lo))
+                                  (ir/SStore v4 "aec_pk_m" hi (kv4 0.0))))))
+                  (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im")
+                    (append (nfft/emit-fft-stages 256 nil fused "aec_re" "aec_im" "aec256_tw")
+                      (append (nfft/emit-stereo-fft-unpack 256 "aec_re" "aec_im" "aec_dr" "aec_dm" "aec_zr" "aec_zm")
+                        (list (ir/SFor "j" 33
+                                (let ((w0-ix (ir/IMulc 48 (ir/IVar "j")))
+                                      (w1-ix (ir/IAdd (ir/IMulc 48 (ir/IVar "j")) (ir/IMulc 4 (ir/IClamp 1 11 (ir/IVar "p1"))))))
+                                  (list (ir/SStore v4 wr-reg w0-ix (safe-t v4 (ir/XLoad v4 "aec_dr" bin-ix)))
+                                        (ir/SStore v4 wm-reg w0-ix (safe-t v4 (ir/XLoad v4 "aec_dm" bin-ix)))
+                                        (ir/SStore v4 wr-reg w1-ix (safe-t v4 (ir/XLoad v4 "aec_zr" bin-ix)))
+                                        (ir/SStore v4 wm-reg w1-ix (safe-t v4 (ir/XLoad v4 "aec_zm" bin-ix))))))))))))))))))
+
+  ;; Emit dual-filter NLMS updates, shadow<->main weight transfer, and unity-bypass RES.
+  (def- emit-aec-update-and-res ((fused bool)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (bin-ix (ir/IMulc 4 (ir/IVar "j"))))
+      (list
+        ;; Advance rotating tail partition `p1 in 1..11` (`aec_meta[3]` in `0..10`) when either filter adapts.
+        (ir/SLet "prot_raw" i32 (ir/XLoad i32 "aec_meta" (ir/IConst 3)))
+        (ir/SLet "prot" i32
+                 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "prot_raw") (ki32 0)) (ki32 0)
+                             (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ki32 10) (ir/XVar "prot_raw"))
+                                         (ki32 10) (ir/XVar "prot_raw"))))
+        (ir/SLet "p1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "prot") (ki32 1)))
+        (ir/SIf (ir/XVar "upd_ok")
+          (list
+            (ir/SStore i32 "aec_meta" (ir/IConst 3)
+                       (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "prot") (ki32 10)) (ir/XVar "p1") (ki32 0))))
+          nil)
+        ;; 1. Update shadow filter whenever `mu_s > 0` (`upd_ok && dt_raw`).
+        (ir/SIf (ir/XFCmp (ir/FLt) f32 (kf32 0.0) (ir/XVar "mu_s"))
+          (emit-bank-update fused "aec_swr" "aec_swm" "aec_ser" "aec_sem" "mu_s")
+          nil)
+        ;; 2. Copy shadow -> main when shadow strictly outperforms main (echo-path shift / cold convergence);
+        ;;    else update main filter strictly when `mu_m > 0` (far-end active, no double-talk).
+        (ir/SIf (ir/XVar "copy_s2m")
+          (list
+            (ir/SFor "k" 396
+              (let ((ix (ir/IMulc 4 (ir/IVar "k"))))
+                (list (ir/SStore v4 "aec_wr" ix (safe-t v4 (ir/XLoad v4 "aec_swr" ix)))
+                      (ir/SStore v4 "aec_wm" ix (safe-t v4 (ir/XLoad v4 "aec_swm" ix))))))
+            (ir/SFor "j" 33
+              (list (ir/SStore v4 "aec_er" bin-ix (ir/XLoad v4 "aec_ser" bin-ix))
+                    (ir/SStore v4 "aec_em" bin-ix (ir/XLoad v4 "aec_sem" bin-ix))
+                    (ir/SStore v4 "aec_yr" bin-ix (ir/XLoad v4 "aec_syr" bin-ix))
+                    (ir/SStore v4 "aec_ym" bin-ix (ir/XLoad v4 "aec_sym" bin-ix)))))
+          (list
+            (ir/SIf (ir/XFCmp (ir/FLt) f32 (kf32 0.0) (ir/XVar "mu_m"))
+              (append (emit-bank-update fused "aec_wr" "aec_wm" "aec_er" "aec_em" "mu_m")
+                ;; Keep shadow synced to converged main during `!dt_raw` at zero extra FFT cost!
+                (list
+                  (ir/SFor "k" 396
+                    (let ((ix (ir/IMulc 4 (ir/IVar "k"))))
+                      (list (ir/SStore v4 "aec_swr" ix (safe-t v4 (ir/XLoad v4 "aec_wr" ix)))
+                            (ir/SStore v4 "aec_swm" ix (safe-t v4 (ir/XLoad v4 "aec_wm" ix))))))))
+              (list
+                (ir/SIf (ir/XVar "copy_m2s")
+                  (list
+                    (ir/SFor "k" 396
+                      (let ((ix (ir/IMulc 4 (ir/IVar "k"))))
+                        (list (ir/SStore v4 "aec_swr" ix (safe-t v4 (ir/XLoad v4 "aec_wr" ix)))
+                              (ir/SStore v4 "aec_swm" ix (safe-t v4 (ir/XLoad v4 "aec_wm" ix)))))))
+                  nil)))))
+        ;; 3. Residual echo suppressor: true unity bypass during double-talk or silent far-end.
+        (ir/SFor "j" 33
+          (list (ir/SStore v4 "aec_zr" bin-ix (kv4 0.0)) (ir/SStore v4 "aec_zm" bin-ix (kv4 0.0))))
+        (ir/SIf (ir/XVar "far_act")
+          (list
+            (ir/SIf (ir/XVar "dt_res")
+              nil
+              (list
+                (ir/SFor "j" 33
+                  (list
+                    (ir/SLet "er" v4 (ir/XLoad v4 "aec_er" bin-ix))
+                    (ir/SLet "em" v4 (ir/XLoad v4 "aec_em" bin-ix))
+                    (ir/SLet "yr" v4 (ir/XLoad v4 "aec_yr" bin-ix))
+                    (ir/SLet "ym" v4 (ir/XLoad v4 "aec_ym" bin-ix))
+                    (ir/SLet "pe" v4 (fmac fused v4 nil (ir/XVar "er") (ir/XVar "er") (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "em"))))
+                    (ir/SLet "py" v4 (fmac fused v4 nil (ir/XVar "yr") (ir/XVar "yr") (ir/XFBin (ir/FMul) v4 (ir/XVar "ym") (ir/XVar "ym"))))
+                    (ir/SLet "spe" v4 (fmac fused v4 nil (kv4 0.5) (ir/XLoad v4 "aec_spe" bin-ix) (ir/XFBin (ir/FMul) v4 (kv4 0.5) (ir/XVar "pe"))))
+                    (ir/SLet "spy" v4 (fmac fused v4 nil (kv4 0.5) (ir/XLoad v4 "aec_spy" bin-ix) (ir/XFBin (ir/FMul) v4 (kv4 0.5) (ir/XVar "py"))))
+                    (ir/SStore v4 "aec_spe" bin-ix (safe-t v4 (ir/XVar "spe")))
+                    (ir/SStore v4 "aec_spy" bin-ix (safe-t v4 (ir/XVar "spy")))
+                    (ir/SLet "num" v4 (ir/XFBin (ir/FPmax) v4 (kv4 0.0)
+                                                (ir/XFBin (ir/FSub) v4 (ir/XVar "spe") (ir/XFBin (ir/FMul) v4 (kv4 0.15) (ir/XVar "spy")))))
+                    (ir/SLet "gn" v4 (ir/XFBin (ir/FPmax) v4 (kv4 0.05)
+                                               (ir/XFBin (ir/FDiv) v4 (ir/XVar "num") (ir/XFBin (ir/FAdd) v4 (ir/XVar "spe") (kv4 1.0e-8)))))
+                    (ir/SStore v4 "aec_er" bin-ix (safe-t v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "er") (ir/XVar "gn"))))
+                    (ir/SStore v4 "aec_em" bin-ix (safe-t v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "gn")))))))))
+          nil))))
+
+  ;; Build certified W9 Acoustic Echo Canceller Program (`sr` in `{16000, 32000, 48000}`, `B = 128`, `latency = 128`,
+  ;; 3 in `[capture, far_end, capture_validity]` -> 2 out `[speaker, send]`).
+  (def w9-aec-program ((sr i64) (fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (kname (cat "adsp_w9_aec_" (str (fx/ sr 1000)) "k"))
+           (regs (append (nfft/fft-const-regions "aec256" 256)
+                         (list
+                           (ir/make-region "aec_far" (ir/EF32) 256 16 (ir/KState) "aec")
+                           (ir/make-region "aec_mic" (ir/EF32) 256 16 (ir/KState) "aec")
+                           (ir/make-region "aec_fdl_r" (ir/EF32) 2112 16 (ir/KState) "aec")
+                           (ir/make-region "aec_fdl_m" (ir/EF32) 2112 16 (ir/KState) "aec")
+                           (ir/make-region "aec_wr" (ir/EF32) 1584 16 (ir/KState) "aec")
+                           (ir/make-region "aec_wm" (ir/EF32) 1584 16 (ir/KState) "aec")
+                           (ir/make-region "aec_swr" (ir/EF32) 1584 16 (ir/KState) "aec")
+                           (ir/make-region "aec_swm" (ir/EF32) 1584 16 (ir/KState) "aec")
+                           (ir/make-region "aec_sm" (ir/EF32) 8 16 (ir/KState) "aec")
+                           (ir/make-region "aec_spe" (ir/EF32) 132 16 (ir/KState) "aec")
+                           (ir/make-region "aec_spy" (ir/EF32) 132 16 (ir/KState) "aec")
+                           (ir/make-region "aec_out_spk" (ir/EF32) 128 16 (ir/KState) "aec")
+                           (ir/make-region "aec_out_snd" (ir/EF32) 128 16 (ir/KState) "aec")
+                           ;; `[0]=fdl_pos, [1]=rd_idx, [2]=dt_cnt, [3]=proj_rot, [4]=div_cnt`
+                           (ir/make-region "aec_meta" (ir/EI32) 8 16 (ir/KState) "aec")
+                           ;; Working buffers
+                           (ir/make-region "aec_re" (ir/EF32) 256 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_im" (ir/EF32) 256 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_xr" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_xm" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_dr" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_dm" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_yr" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_ym" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_syr" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_sym" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_px" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_er" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_em" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_ser" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_sem" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_zr" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_zm" (ir/EF32) 132 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_err_t" (ir/EF32) 256 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_serr_t" (ir/EF32) 256 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_pk_r" (ir/EF32) 256 16 (ir/KScratch) "aec")
+                           (ir/make-region "aec_pk_m" (ir/EF32) 256 16 (ir/KScratch) "aec"))))
+           (in-shift
+             (list
+               (ir/SFor "i" 33
+                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))) (zv (kv4 0.0)))
+                   (list (ir/SStore v4 "aec_xr" ix zv) (ir/SStore v4 "aec_xm" ix zv)
+                         (ir/SStore v4 "aec_dr" ix zv) (ir/SStore v4 "aec_dm" ix zv)
+                         (ir/SStore v4 "aec_er" ix zv) (ir/SStore v4 "aec_em" ix zv)
+                         (ir/SStore v4 "aec_ser" ix zv) (ir/SStore v4 "aec_sem" ix zv)
+                         (ir/SStore v4 "aec_zr" ix zv) (ir/SStore v4 "aec_zm" ix zv))))
+               (ir/SFor "i" 64
+                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))) (zv (kv4 0.0)))
+                   (list (ir/SStore v4 "aec_err_t" ix zv) (ir/SStore v4 "aec_serr_t" ix zv)
+                         (ir/SStore v4 "aec_pk_r" ix zv) (ir/SStore v4 "aec_pk_m" ix zv))))
+               (ir/SLet "cap_ok" i32 (ki32 1))
+               (ir/SFor "i" 128
+                 (let ((hi (ir/IAdd (ir/IVar "i") (ir/IConst 128))))
+                   (list
+                     (ir/SStore f32 "aec_far" (ir/IVar "i") (safe-t f32 (ir/XLoad f32 "aec_far" hi)))
+                     (ir/SStore f32 "aec_mic" (ir/IVar "i") (safe-t f32 (ir/XLoad f32 "aec_mic" hi)))
+                     (ir/SLet "mc" f32 (safe-t f32 (ir/XBlockIn 0 (ir/IVar "i"))))
+                     (ir/SLet "fr" f32 (safe-t f32 (ir/XBlockIn 1 (ir/IVar "i"))))
+                     (ir/SLet "cv" f32 (ir/XGuard f32 (ir/XBlockIn 2 (ir/IVar "i")) (kf32 0.0)))
+                     (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XVar "cv") (kf32 0.5))
+                       (list (ir/SSet "cap_ok" (ki32 0))) nil)
+                     (ir/SStore f32 "aec_mic" hi (ir/XVar "mc"))
+                     (ir/SStore f32 "aec_far" hi (ir/XVar "fr"))
+                     (ir/SStore f32 "aec_out_spk" (ir/IVar "i") (ir/XVar "fr")))))
+               (ir/SLet "pos" i32 (ir/XIBin (ir/IAnd) i32 (ir/XLoad i32 "aec_meta" (ir/IConst 0)) (ki32 15)))))
+           (pack-y-ifft
+             (append (nfft/emit-stereo-ifft-pack 256 "aec_yr" "aec_ym" "aec_syr" "aec_sym" "aec_pk_r" "aec_pk_m")
+               (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im")
+                 (append (nfft/emit-fft-stages 256 t fused "aec_re" "aec_im" "aec256_tw")
+                         (nfft/emit-fft-scale 256 "aec_re" "aec_im")))))
+           (fft-err
+             (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_err_t" "aec_serr_t" "aec_re" "aec_im")
+               (append (nfft/emit-fft-stages 256 nil fused "aec_re" "aec_im" "aec256_tw")
+                       (nfft/emit-stereo-fft-unpack 256 "aec_re" "aec_im" "aec_er" "aec_em" "aec_ser" "aec_sem"))))
+           (ifft-send
+             (append (nfft/emit-stereo-ifft-pack 256 "aec_er" "aec_em" "aec_zr" "aec_zm" "aec_pk_r" "aec_pk_m")
+               (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im")
+                 (append (nfft/emit-fft-stages 256 t fused "aec_re" "aec_im" "aec256_tw")
+                   (append (nfft/emit-fft-scale 256 "aec_re" "aec_im")
+                     (list
+                       (ir/SFor "i" 32
+                         (let ((ix (ir/IMulc 4 (ir/IVar "i")))
+                               (hi (ir/IAdd (ir/IConst 128) (ir/IMulc 4 (ir/IVar "i")))))
+                           (list (ir/SStore v4 "aec_out_snd" ix (safe-t v4 (ir/XLoad v4 "aec_re" hi))))))
+                       (ir/SStore i32 "aec_meta" (ir/IConst 0)
+                                  (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "pos") (ki32 1)) (ki32 15)))
+                       (ir/SStore i32 "aec_meta" (ir/IConst 1) (ki32 0))))))))
+           (blk-body
+             (append in-shift
+               (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_far" "aec_mic" "aec_re" "aec_im")
+                 (append (nfft/emit-fft-stages 256 nil fused "aec_re" "aec_im" "aec256_tw")
+                   (append (nfft/emit-stereo-fft-unpack 256 "aec_re" "aec_im" "aec_xr" "aec_xm" "aec_dr" "aec_dm")
+                     (append (emit-aec-predict fused)
+                       (append pack-y-ifft
+                         (append (emit-aec-error-and-dtd fused)
+                           (append (emit-aec-dtd-and-transfer fused)
+                             (append (emit-aec-dtd)
+                               (append fft-err
+                                 (append (emit-aec-update-and-res fused) ifft-send))))))))))))
+           (fr-body (list
+                      (ir/SLet "ri" i32 (ir/XLoad i32 "aec_meta" (ir/IConst 1)))
+                      (ir/SOut 0 (ir/XLoad f32 "aec_out_spk" (ir/IMask 7 (ir/IVar "ri"))))
+                      (ir/SOut 1 (ir/XLoad f32 "aec_out_snd" (ir/IMask 7 (ir/IVar "ri"))))
+                      (ir/SStore i32 "aec_meta" (ir/IConst 1)
+                                 (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ki32 1)) (ki32 127)))))
+           (st-blk (ir/make-step "aec" (ir/SKBlock 128) 3 0 blk-body))
+           (st-fr (ir/make-step "aec" (ir/SKFrame) 0 2 fr-body))
+           (kern (ir/make-kernel kname 128 3 2 (list sr) 6 8 4 fused 67108864 regs (list st-blk st-fr))))
+      (sc/program-build kern 128 nil nil nil nil
+                        (list (list (sc/WireIn 0) (sc/WireIn 1) (sc/WireIn 2)) nil)
+                        (list (sc/WireOut 1 0) (sc/WireOut 1 1))
+                        nil (nfft/fft-const-inits "aec256" 256) nil))))

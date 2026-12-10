@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 433" width="390" height="433" role="img" aria-label="Actor Ping-Pong (ns/hop)">
+  <title>Actor Ping-Pong (ns/hop)</title>
+  <desc>6-language actor ping-pong latency.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="429.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">Actor Ping-Pong (ns/hop)</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Linear · Lower is better</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Rust as text (gap too large)</text>
+  <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#f0f6fc">Alien ACR</text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">71.0 ns</text>
+  <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="96.0" width="4.2" height="11.0" rx="4" fill="#2dd4bf"/>
+  <text x="16.0" y="127.0" font-size="14.5" font-weight="600" fill="#94a3b8">Go</text>
+  <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">158.2 ns</text>
+  <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="134.0" width="9.3" height="11.0" rx="4" fill="#38bdf8"/>
+  <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#94a3b8">Erlang</text>
+  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">370.6 ns</text>
+  <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="172.0" width="21.7" height="11.0" rx="4" fill="#f472b6"/>
+  <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#94a3b8">Node.js</text>
+  <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">136.4 ns</text>
+  <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="210.0" width="8.0" height="11.0" rx="4" fill="#4ade80"/>
+  <text x="16.0" y="241.0" font-size="14.5" font-weight="600" fill="#94a3b8">C</text>
+  <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">6,032 ns</text>
+  <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#94a3b8"/>
+  <text x="16.0" y="279.0" font-size="14.5" font-weight="600" fill="#94a3b8">Rust</text>
+  <text x="370.0" y="279.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">6,868 ns</text>
+  <text x="16.0" y="297.0" font-size="13.0" font-style="italic" fill="#8b949e">97x slower than Alien ACR</text>
+  <text x="16.0" y="313.5" font-size="13.0" font-style="italic" fill="#8b949e">too large for this chart</text>
+  <rect x="16.0" y="368.5" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
+  <text x="193.0" y="388.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">55% faster: Go · 48% Node.js</text>
+  <text x="193.0" y="406.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">81% Erlang · 99% C/Rust</text>
+</svg>

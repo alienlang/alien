@@ -1,0 +1,91 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/test_r79_aot_const_str.aln -- BugSwarm R79 AOT string-literal
+;;; per-code-slot interning parity harness (VM == AOT on AM_SLAB_WIDGET).
+
+(import sh :as sh)
+(import touch.bc_emit :as bc)
+(import touch.aot_c11 :as aot)
+
+;; Core C11 sources linked into the probe.
+(def- core-srcs () -> (list str)
+  (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+        "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
+
+;; Fixture: 20,000-iteration self-tail loop referencing a 64-byte string literal
+;; (>1.44 MB if copied per evaluation vs AM_SLAB_WIDGET's 256 KiB frame arena)
+;; and returning an interned constant string into committed State across GC turns.
+(def- fixture-src () -> str
+  (cat
+    "(struct S (n i64) (tag str))\n"
+    "(def- spin ((k i64) (acc i64)) -> i64\n"
+    "  (if (<= k 0)\n"
+    "    acc\n"
+    "    (let ((s \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"))\n"
+    "      (spin (- k 1) (+ acc (str-byte-len s))))))\n"
+    "(def init () -> S (make-s (spin 20000 0) \"boot-interned-const-str\"))\n"
+    "(def update ((st S) (ev Event))\n"
+    "  (let* ((n (s-n st))\n"
+    "         (extra (spin 20000 0))\n"
+    "         (tag (if (= (% n 2) 0) \"even-const-tag\" \"odd-const-tag\")))\n"
+    "    (cons (make-s (+ n (+ 1 (% extra 7))) tag) nil)))\n"
+    "(def view ((st S))\n"
+    "  (v-node 1 1\n"
+    "    (vec (make-prop 100 (s-tag st)))\n"
+    "    (vec (make-bind 2 10))\n"
+    "    nil (default-style) nil))\n"))
+
+;; Execute argv and return 0 on success, 1 on failure.
+(def- run ((label str) (argv (list str))) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (if (> (len out) 0) (print out) nil)
+    (if (> (len err) 0) (print-err err) nil)
+    (if (= rc 0)
+      (progn (print (cat "[PASS] " label)) 0)
+      (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) 1))))
+
+;; Emit AMBC + AOT C11 fixture and verify under UBSan-trap, Valgrind, and Release.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw)
+  (let* ((args (cdr (sys-argv)))
+         (dir (if (null args) "build/r79-const-str" (car args))))
+    (progn
+      (sh/exec-cmd (list "mkdir" "-p" dir) "")
+      (let* ((src (fixture-src))
+             (bc-res (bc/bc-compile-src src))
+             (aot-res (aot/aot-compile-src src "r79_str_loop")))
+        (if (or (not (bc/bc-ok? bc-res)) (not (aot/aot-ok? aot-res)))
+          (progn
+            (print (cat "[FAIL] compile r79_str_loop fixture failed: bc=" (bc/bc-err-msg bc-res)
+                        " aot=" (aot/aot-err-msg aot-res)))
+            1)
+          (let* ((ambc-path (cat dir "/str_loop.ambc"))
+                 (c-path (cat dir "/r79_str_loop.c")))
+            (write-file ambc-path (bc/bc-ok-bytes bc-res))
+            (write-file c-path (aot/aot-ok-c aot-res))
+            (let ((clang (sh/which "clang")))
+              (if (null clang)
+                (progn (print "[SKIP] R79 const-str intern C probe: clang not found") 0)
+                (let* ((ubsan-bin (cat dir "/r79-const-str-ubsan"))
+                       (rel-bin (cat dir "/r79-const-str-rel"))
+                       (srcs (append (list "tests/touch/test_r79_aot_const_str.c" c-path) (core-srcs)))
+                       (f1 (run "R79 const-str intern UBSan-trap compile"
+                             (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                           "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                           "-Iext/touch/core")
+                                     (append srcs (list "-o" ubsan-bin)))))
+                       (f2 (if (= f1 0) (run "R79 const-str intern UBSan-trap run" (list ubsan-bin dir)) 1))
+                       (f3 (run "R79 const-str intern release compile"
+                             (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                                           "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core")
+                                     (append srcs (list "-o" rel-bin)))))
+                       (f4 (if (= f3 0) (run "R79 const-str intern release run" (list rel-bin dir)) 1))
+                       (vg (sh/which "valgrind"))
+                       (f5 (cond
+                             ((not (= f3 0)) 1)
+                             ((null vg) (progn (print "[SKIP] R79 const-str intern valgrind") 0))
+                             (t (run "R79 const-str intern Valgrind"
+                                  (list vg "--leak-check=full" "--error-exitcode=1" rel-bin dir))))))
+                  (+ f1 (+ f2 (+ f3 (+ f4 f5)))))))))))))

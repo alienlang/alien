@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+(data Color Red Blue)
+;; Exercise the regression through the normal executable entry point.
+(def main () (match (Blue) ((or Red t) 3)))

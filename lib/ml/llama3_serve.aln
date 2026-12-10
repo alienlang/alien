@@ -1,0 +1,1222 @@
+;;; lib/ml/llama3_serve.aln -- End-to-end W4A16 Llama-3 serving engine
+;;;
+;;; Loads a HuggingFace-layout Llama-3 checkpoint through the zero-copy safetensors loader
+;;; (ml.safetensors), quantizes every linear projection to the W4T INT4 layout on the
+;;; GPU (fused QKV and gate+up rows), and serves continuous-batching greedy or sampled
+;;; generation from a paged KV cache:
+;;;   decode   one CUDA Graph per engine (ml.cuda_graph) replayed through the POSIX SHM
+;;;            ring: L3_STEP_PREP (positions, slot mapping, per-slot RoPE rows) -> embedding ->
+;;;            32 x [RMSNorm -> W4 QKV -> RoPE (q, k; v re-laid out) -> paged KV write ->
+;;;            PagedAttention decode -> W4 O (+residual) -> RMSNorm -> W4 gate+up ->
+;;;            SwiGLU -> W4 down (+residual)] -> RMSNorm -> LM head -> penalties + sampling.
+;;;            W4 GEMMs use W4T_GEMV for M <= 8 and L3_W4_GEMM (batched tensor-core W4A16)
+;;;            for larger batches; tokens stay on the GPU and only the sampled ids are read back.
+;;;   prefill  per chunk of equal-length prompts: W4 -> bf16 dequant + cuBLASLt GEMMs, RoPE and
+;;;            head re-layouts, paged KV write, FlashAttention-2 (causal, GQA), fused
+;;;            residual RMSNorm, SwiGLU, then the LM head and sampling of the first token.
+;;; Numerics: activations bf16, every reduction f32. Decode GEMMs apply the f32 group scale after
+;;; the tensor-core contraction; prefill uses bf16(q - 8) * scale weights (cuBLASLt operand).
+;;; RoPE tables are f64 rounded once to f32 (NeoX / HF rotate_half convention, theta from config).
+
+(module ml.llama3_serve
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as sj)
+  (import ml.runtime :as rt)
+  (import ml.safetensors :as st)
+  (import ml.cuda_graph :as cg)
+  (import ml.cuda_xform_ops :as xf)
+  (import ml.cuda_paged_attn :as pa)
+  (import ml.cuda_sampling :as cs)
+  (import ml.cuda_quant_w4_turbo :as w4t)
+  (export L3Config make-l3config l3config-n-layers l3config-dim l3config-n-heads l3config-n-kv
+          l3config-head-dim l3config-ffn l3config-vocab l3config-theta l3config-eps
+          L3RopeScaling make-l3ropescaling l3ropescaling-factor l3ropescaling-low-freq
+          l3ropescaling-high-freq l3ropescaling-orig-max-pos l3-rope-scaling-31
+          l3-config-8b l3-config-scaled l3-parse-config-json l3-config-tie-embeddings l3-select-lm-head-name
+          l3-param-names l3-param-count
+          L3Sampling make-l3sampling l3-greedy
+          l3-x! l3-call! l3-alloc! l3-free-all! l3-set-ctx!
+          l3-make-random-checkpoint!
+          L3Model l3model-cfg l3model-rope-scaling l3model-handles l3model-load-ms l3model-weight-bytes
+          l3-load! l3-load-with-rope! l3-load-dir! l3-model-free!
+          L3Engine l3engine-model l3engine-max-batch l3engine-max-ctx l3engine-gid l3engine-logits
+          l3engine-kv-bytes l3engine-kv-dtype
+          l3-engine-new! l3-engine-new-kv! l3-engine-free!
+          l3-prefill! l3-decode-step! l3-decode-eager! l3-set-tokens! l3-admit! l3-release! l3-sched-init l3-publish! l3-admit-logits! l3-step-sched!
+          l3-export-w4-codes!
+          l3-generate! l3-generate-batch!
+          l3-download-logits l3-gemm! l3-step-weight-bytes l3-step-weight-bytes-kv)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Llama-3 architecture hyper-parameters (HF config names in comments).
+  (struct L3Config
+    (n-layers i64)   ; num_hidden_layers
+    (dim i64)        ; hidden_size
+    (n-heads i64)    ; num_attention_heads
+    (n-kv i64)       ; num_key_value_heads
+    (head-dim i64)   ; hidden_size / num_attention_heads
+    (ffn i64)        ; intermediate_size
+    (vocab i64)      ; vocab_size
+    (theta f64)      ; rope_theta
+    (eps f64)) ; rms_norm_eps
+
+  ;; Llama-3.1/3.3 smooth-frequency RoPE scaling parameters (HF rope_scaling.rope_type == "llama3").
+  (struct L3RopeScaling
+    (factor f64)        ; rope_scaling.factor (8.0 for Llama-3.1/3.3)
+    (low-freq f64)      ; rope_scaling.low_freq_factor (1.0)
+    (high-freq f64)     ; rope_scaling.high_freq_factor (4.0)
+    (orig-max-pos i64)) ; rope_scaling.original_max_position_embeddings (8192)
+
+  ;; Standard Llama-3.1/3.3 RoPE scaling (factor=8, low=1, high=4, orig_max_pos=8192).
+  (def l3-rope-scaling-31 () -> L3RopeScaling
+    (make-l3ropescaling 8.0 1.0 4.0 8192))
+
+  ;; Llama-3 8B: 32 layers, 4096 wide, 32 query / 8 KV heads of 128, FFN 14336, vocab 128256.
+  (def l3-config-8b () -> L3Config
+    (make-l3config 32 4096 32 8 128 14336 128256 500000.0 0.00001))
+
+  ;; Llama-3 8B widths with a reduced layer count (parity and smoke tests).
+  (def l3-config-scaled ((n-layers i64)) -> L3Config
+    (make-l3config n-layers 4096 32 8 128 14336 128256 500000.0 0.00001))
+
+  ;; Parses a HuggingFace Llama config.json string into (ok . (L3Config . L3RopeScaling-or-nil)).
+  (def l3-parse-config-json ((src str)) -> (pair sym any)
+    (let ((dec (sj/decode src)))
+      (if (not (eq (car dec) 'ok))
+        dec
+        (let ((m (cdr dec)))
+          (if (not (mapp m))
+            (cons 'err "l3-parse-config-json: root must be a JSON object")
+            (let* ((nl (sj/jget-int m "num_hidden_layers" 0))
+                   (d (sj/jget-int m "hidden_size" 0))
+                   (nh (sj/jget-int m "num_attention_heads" 0))
+                   (nkv (sj/jget-int m "num_key_value_heads" nh))
+                   (ffn (sj/jget-int m "intermediate_size" 0))
+                   (v (sj/jget-int m "vocab_size" 0))
+                   (theta (sj/jget-f64 m "rope_theta" 500000.0))
+                   (eps (sj/jget-f64 m "rms_norm_eps" 0.00001))
+                   (rsm (sj/jget-map m "rope_scaling" nil))
+                   (rs (if (null rsm)
+                         nil
+                         (let ((rt-name (sj/jget-str rsm "rope_type" (sj/jget-str rsm "type" ""))))
+                           (if (equal rt-name "llama3")
+                             (make-l3ropescaling (sj/jget-f64 rsm "factor" 8.0)
+                                                 (sj/jget-f64 rsm "low_freq_factor" 1.0)
+                                                 (sj/jget-f64 rsm "high_freq_factor" 4.0)
+                                                 (sj/jget-int rsm "original_max_position_embeddings" 8192))
+                             nil)))))
+              (if (or (fx< nl 1) (fx< d 1) (fx< nh 1) (fx< nkv 1) (not (fx= (fxmod d nh) 0))
+                      (fx< ffn 1) (fx< v 1))
+                (cons 'err "l3-parse-config-json: missing or invalid Llama architecture fields")
+                (cons 'ok (cons (make-l3config nl d nh nkv (fx/ d nh) ffn v theta eps) rs)))))))))
+
+  ;; Returns true when a HuggingFace config.json enables tied input/output word embeddings.
+  (def l3-config-tie-embeddings ((src str)) -> bool
+    (let ((dec (sj/decode src)))
+      (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+        (sj/jget-bool (cdr dec) "tie_word_embeddings" nil)
+        nil)))
+
+  ;; Chooses lm_head.weight or falls back to model.embed_tokens.weight only when tied and ERR_NOT_FOUND.
+  (def l3-select-lm-head-name ((tie-emb bool) (lm-info (pair sym any))) -> (pair sym any)
+    (cond ((eq (car lm-info) 'ok) (cons 'ok "lm_head.weight"))
+          ((and tie-emb (s/contains (str (cdr lm-info)) "ERR_NOT_FOUND"))
+           (cons 'ok "model.embed_tokens.weight"))
+          (t lm-info)))
+
+  ;; Sampling parameters; temperature <= 0 selects greedy argmax.
+  (struct L3Sampling
+    (temperature f64)
+    (top-k i64)
+    (top-p f64)
+    (seed i64)
+    (repetition f64)
+    (presence f64)
+    (frequency f64))
+
+  ;; Greedy decoding without penalties.
+  (def l3-greedy () -> L3Sampling
+    (make-l3sampling 0.0 0 1.0 0 1.0 0.0 0.0))
+
+  ;; True when any logit penalty is active.
+  (def- sampling-penalties-p ((sp L3Sampling)) -> bool
+    (or (not (f64= (l3sampling-repetition sp) 1.0)) (not (f64= (l3sampling-presence sp) 0.0))
+        (not (f64= (l3sampling-frequency sp) 0.0))))
+
+  ;; Fused projection widths.
+  (def- qkv-width ((c L3Config)) -> i64
+    (fx* (fx+ (l3config-n-heads c) (fx* 2 (l3config-n-kv c))) (l3config-head-dim c)))
+  ;; Width of the fused K (or V) projection rows.
+  (def- kv-width ((c L3Config)) -> i64
+    (fx* (l3config-n-kv c) (l3config-head-dim c)))
+  ;; Width of the query projection rows.
+  (def- q-width ((c L3Config)) -> i64
+    (fx* (l3config-n-heads c) (l3config-head-dim c)))
+
+  ;; HF parameter name helpers.
+  (def- lname ((l i64) (suffix str)) -> str
+    (cat "model.layers." (str l) "." suffix))
+
+  ;; Accumulates (name shape mean std) for every parameter of layers l..n-1 (reversed). Residual output
+  ;; projections use the Megatron / GPT-2 scaled init 0.02 / sqrt(2 * n-layers).
+  (def- layer-params ((c L3Config) (l i64) (acc (list any))) -> (list any)
+    (if (fx>= l (l3config-n-layers c))
+      acc
+      (let* ((d (l3config-dim c)) (f (l3config-ffn c)) (q (q-width c)) (kv (kv-width c))
+             (os (f64/ 0.02 (f64sqrt (f64 (fx* 2 (l3config-n-layers c)))))))
+        (layer-params c (fx+ l 1)
+                      (append (list (list (lname l "mlp.down_proj.weight") (list d f) 0.0 os)
+                                    (list (lname l "mlp.up_proj.weight") (list f d) 0.0 0.02)
+                                    (list (lname l "mlp.gate_proj.weight") (list f d) 0.0 0.02)
+                                    (list (lname l "self_attn.o_proj.weight") (list d q) 0.0 os)
+                                    (list (lname l "self_attn.v_proj.weight") (list kv d) 0.0 0.02)
+                                    (list (lname l "self_attn.k_proj.weight") (list kv d) 0.0 0.02)
+                                    (list (lname l "self_attn.q_proj.weight") (list q d) 0.0 0.02)
+                                    (list (lname l "post_attention_layernorm.weight") (list d) 1.0 0.05)
+                                    (list (lname l "input_layernorm.weight") (list d) 1.0 0.05))
+                              acc)))))
+
+  ;; Every HF parameter as (name shape init-mean init-std), embeddings first; lm-std is the LM head init std.
+  (def l3-param-names ((c L3Config) (lm-std f64)) -> (list any)
+    (append (list (list "model.embed_tokens.weight" (list (l3config-vocab c) (l3config-dim c)) 0.0 0.02))
+            (append (reverse (layer-params c 0 nil))
+                    (list (list "model.norm.weight" (list (l3config-dim c)) 1.0 0.05)
+                          (list "lm_head.weight" (list (l3config-vocab c) (l3config-dim c)) 0.0 lm-std)))))
+
+  ;; Product of a shape.
+  (def- prod ((xs (list i64))) -> i64
+    (if (null xs) 1 (fx* (car xs) (prod (cdr xs)))))
+
+  ;; Total parameter count of a configuration.
+  (def l3-param-count ((c L3Config)) -> i64
+    (sum-params (l3-param-names c 0.02) 0))
+
+  ;; Sums parameter element counts.
+  (def- sum-params ((ps (list any)) (acc i64)) -> i64
+    (if (null ps) acc (sum-params (cdr ps) (fx+ acc (prod (nth 1 (car ps)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Transport: S1 shared-ring RPCs (socket fallback) that raise on error
+  ;; ---------------------------------------------------------------------------
+
+  ;; Positive request id from the monotonic clock.
+  (def- next-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Sends one V1 command over the shared ring when attached (socket otherwise): (ok . payload) | (err . msg).
+  (def l3-x! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (next-id)))
+           (line (cat "V1 " rid " " cmd))
+           (rr (if (fx<= (len line) 2000) (rt/rt-fast-raw-rpc! sess line) (rt/rt-raw-rpc sess line))))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)) (okp (cat "OK " rid)))
+          (cond
+            ((equal resp okp) (cons 'ok ""))
+            ((s/starts-with resp (cat okp " ")) (cons 'ok (sub resp (fx+ (len okp) 1) (len resp))))
+            (t (cons 'err (cat cmd " -> " resp))))))))
+
+  ;; l3-x! that raises on failure and returns the payload.
+  (def l3-call! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+    (let ((r (l3-x! sess cmd)))
+      (if (eq (car r) 'ok) (cdr r) (error (cat "llama3_serve: " (str (cdr r)))))))
+
+  ;; Raises unless a client-module call returned (ok . _).
+  (def- ok! ((what str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat "llama3_serve: " what ": " (str (cdr r))))))
+
+  ;; Allocates an uninitialized device slot and returns its handle.
+  (def l3-alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (let ((v (s/parse-int-strict (s/trim (l3-call! sess (cat "ALLOC " dt " " (str n)))))))
+      (if (null v) (error "llama3_serve: ALLOC returned no handle") v)))
+
+  ;; Frees every handle of the list (ignores stale ones).
+  (def l3-free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs) t (let ((_f (l3-x! sess (cat "FREE " (str (car hs)))))) (l3-free-all! sess (cdr hs)))))
+
+  ;; Joins tokens with spaces.
+  (def- j ((xs (list any))) -> str
+    (string-join (map-str xs) " "))
+
+  ;; Formats every element with str.
+  (def- map-str ((xs (list any))) -> (list str)
+    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
+
+  ;; Fills a mutable i32-vec from a list.
+  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Uploads an i32 list into a fresh slot.
+  (def- upload-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+    (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
+      (ok! "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
+
+  ;; Overwrites an existing i32 slot in place (stable device address for graph replays).
+  (def- update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> bool (!io !fs !net !try)
+    (let ((src (upload-i32! sess xs)))
+      (l3-call! sess (cat "COPY_INTO " (str src) " " (str dst)))
+      (l3-call! sess (cat "FREE " (str src)))
+      t))
+
+  ;; Decodes little-endian i32 values from a lowercase hex string.
+  (def- hex-i32s ((hex str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((o (fx* i 8))
+             (u (fxor (fxor (hexbyte hex o) (fxshl (hexbyte hex (fx+ o 2)) 8))
+                      (fxor (fxshl (hexbyte hex (fx+ o 4)) 16) (fxshl (hexbyte hex (fx+ o 6)) 24)))))
+        (hex-i32s hex (fx+ i 1) n (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
+
+  ;; Byte value of two hex digits at offset o.
+  (def- hexbyte ((h str) (o i64)) -> i64
+    (fx+ (fx* 16 (hexdig (byte h o))) (hexdig (byte h (fx+ o 1)))))
+
+  ;; Value of one hex digit byte.
+  (def- hexdig ((b i64)) -> i64
+    (cond ((fx<= b 57) (fx- b 48)) ((fx<= b 70) (fx- b 55)) (t (fx- b 87))))
+
+  ;; Reads an i32 slot of n elements through the shared ring (DOWNLOAD_INLINE hex reply).
+  (def- download-i32! ((sess rt/RtSession) (h i64) (n i64)) -> (list i64) (!io !fs-ro !net !try)
+    (let* ((p (l3-call! sess (cat "DOWNLOAD_INLINE " (str h))))
+           (parts (s/split-ws p)))
+      (if (and (fx= (length parts) 3) (equal (car parts) "INLINE"))
+        (hex-i32s (nth 2 parts) 0 n nil)
+        (let ((r (ok! "download i32" (rt/rt-download-i32 sess h))))
+          (i32-list r 0 n nil)))))
+
+  ;; First n elements of an i32-vec as a list.
+  (def- i32-list ((v i32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (i32-list v (fx+ i 1) n (cons (i32-vec-ref v i) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Synthetic checkpoints (deterministic Philox weights written by the C writer)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Generates and saves params [index..] into writer wid; returns the handles to free (reversed).
+  (def- gen-params ((sess rt/RtSession) (wid i64) (ps (list any)) (seed i64) (idx i64) (acc (list i64)))
+    -> (list i64) (!io !net !try)
+    (if (null ps)
+      acc
+      (let* ((p (car ps))
+             (h (l3-alloc! sess "bf16" (prod (nth 1 p)))))
+        (l3-call! sess (j (list "L3_RANDN" h seed idx (nth 2 p) (nth 3 p))))
+        (ok! "save add" (st/st-save-add! sess wid (nth 0 p) (nth 1 p) h))
+        (gen-params sess wid (cdr ps) seed (fx+ idx 1) (cons h acc)))))
+
+  ;; Writes a bf16 HF-layout Llama-3 checkpoint with deterministic N(mean, std) weights to path (LM head
+  ;; init std lm-std): (ok . bytes).
+  (def l3-make-random-checkpoint! ((sess rt/RtSession) (c L3Config) (path str) (seed i64) (lm-std f64)) -> (pair sym any)
+    (!io !net !try)
+    (let ((b (st/st-save-begin! sess path)))
+      (if (eq (car b) 'err)
+        b
+        (let* ((wid (cdr b))
+               (_e (rt/rt-epoch-push sess))
+               (r (xa-try (lambda ()
+                            (gen-params sess wid (l3-param-names c lm-std) seed 0 nil)
+                            (ok! "save commit" (st/st-save-commit! sess wid)))))
+               (_p (rt/rt-epoch-pop sess nil)))
+          (if (eq (at r 0) 'ok)
+            (cons 'ok (at r 1))
+            (let ((_a (st/st-save-abort! sess wid))) (cons 'err (str (at r 1)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Model loading
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-layer device handles: bf16 norms and W4T packed weights + f32 group scales.
+  (struct L3Layer
+    (attn-norm i64) (ffn-norm i64)
+    (qkv-p i64) (qkv-s i64) (o-p i64) (o-s i64)
+    (gu-p i64) (gu-s i64) (down-p i64) (down-s i64))
+
+  ;; A loaded W4A16 model; lm-mode is 'bf16 (cuBLAS head) or 'w4 (quantized head); rope-scaling is L3RopeScaling or nil.
+  (struct L3Model
+    (cfg L3Config)
+    (rope-scaling any)
+    (embed i64)
+    (final-norm i64)
+    (lm-mode sym)
+    (lm-head i64)
+    (lm-p i64)
+    (lm-s i64)
+    (layers (list L3Layer))
+    (handles (list i64))
+    (load-ms f64)
+    (weight-bytes i64))
+
+  ;; Allocates W4T storage for an [n, k] matrix: (packed . scales).
+  (def- alloc-w4! ((sess rt/RtSession) (n i64) (k i64)) -> (pair i64 i64) (!io !net !try)
+    (cons (l3-alloc! sess "u32" (w4t/w4t-packed-numel n k)) (l3-alloc! sess "f32" (fx* n (fx/ k 128)))))
+
+  ;; Loads and quantizes one fused projection (rows of names concatenated).
+  (def- load-w4! ((sess rt/RtSession) (fid i64) (n i64) (k i64) (names (list str))) -> (pair i64 i64) (!io !net !try)
+    (let ((ps (alloc-w4! sess n k)))
+      (ok! (cat "quantize " (car names)) (st/st-load-quant-w4! sess fid (car ps) (cdr ps) 0 128 names))
+      ps))
+
+  ;; Loads layers l..n-1 (reversed onto acc).
+  (def- load-layers ((sess rt/RtSession) (fid i64) (c L3Config) (l i64) (acc (list L3Layer))) -> (list L3Layer)
+    (!io !net !try)
+    (if (fx>= l (l3config-n-layers c))
+      (reverse acc)
+      (let* ((d (l3config-dim c)) (f (l3config-ffn c))
+             (an (ok! "attn norm" (st/st-load! sess fid (lname l "input_layernorm.weight") "bf16")))
+             (fn (ok! "ffn norm" (st/st-load! sess fid (lname l "post_attention_layernorm.weight") "bf16")))
+             (qkv (load-w4! sess fid (qkv-width c) d
+                            (list (lname l "self_attn.q_proj.weight") (lname l "self_attn.k_proj.weight")
+                                  (lname l "self_attn.v_proj.weight"))))
+             (o (load-w4! sess fid d (q-width c) (list (lname l "self_attn.o_proj.weight"))))
+             (gu (load-w4! sess fid (fx* 2 f) d (list (lname l "mlp.gate_proj.weight") (lname l "mlp.up_proj.weight"))))
+             (dn (load-w4! sess fid d f (list (lname l "mlp.down_proj.weight")))))
+        (load-layers sess fid c (fx+ l 1)
+                     (cons (make-l3layer an fn (car qkv) (cdr qkv) (car o) (cdr o) (car gu) (cdr gu) (car dn) (cdr dn))
+                           acc)))))
+
+  ;; Every handle owned by the layers.
+  (def- layer-handles ((ls (list L3Layer)) (acc (list i64))) -> (list i64)
+    (if (null ls)
+      acc
+      (let ((x (car ls)))
+        (layer-handles (cdr ls)
+                       (append (list (l3layer-attn-norm x) (l3layer-ffn-norm x) (l3layer-qkv-p x) (l3layer-qkv-s x)
+                                     (l3layer-o-p x) (l3layer-o-s x) (l3layer-gu-p x) (l3layer-gu-s x)
+                                     (l3layer-down-p x) (l3layer-down-s x))
+                               acc)))))
+
+  ;; Device bytes of the quantized model weights.
+  (def- model-bytes ((c L3Config) (lm-mode sym)) -> i64
+    (let* ((d (l3config-dim c)) (f (l3config-ffn c)) (v (l3config-vocab c))
+           (layer (fx+ (fx* 4 d)
+                       (fx+ (w4-bytes (qkv-width c) d)
+                            (fx+ (w4-bytes d (q-width c)) (fx+ (w4-bytes (fx* 2 f) d) (w4-bytes d f)))))))
+      (fx+ (fx* (l3config-n-layers c) layer)
+           (fx+ (fx* 2 (fx* v d)) (fx+ (fx* 2 d) (if (eq lm-mode 'w4) (w4-bytes v d) (fx* 2 (fx* v d))))))))
+
+  ;; Bytes of a W4T packed [n, k] matrix plus its f32 group-128 scales.
+  (def- w4-bytes ((n i64) (k i64)) -> i64
+    (fx+ (fx* 4 (w4t/w4t-packed-numel n k)) (fx* 4 (fx* n (fx/ k 128)))))
+
+  ;; Opens a single .safetensors file or a multi-shard .safetensors.index.json file.
+  (def- open-ckpt! ((sess rt/RtSession) (path str)) -> (pair sym any) (!io !net !try)
+    (if (s/ends-with path ".index.json")
+      (st/st-open-index! sess path)
+      (st/st-open! sess path)))
+
+  ;; Loads a HF-layout Llama-3 checkpoint (single file or .index.json), quantizing all projections to W4T: (ok . L3Model).
+  (def l3-load! ((sess rt/RtSession) (c L3Config) (path str) (lm-mode sym)) -> (pair sym any) (!io !net !try)
+    (l3-load-with-rope! sess c path lm-mode nil))
+
+  ;; Loads a HF-layout Llama-3/3.1/3.3 checkpoint with optional Llama-3.1 RoPE scaling (L3RopeScaling or nil): (ok . L3Model).
+  (def l3-load-with-rope! ((sess rt/RtSession) (c L3Config) (path str) (lm-mode sym) (rope-scaling any))
+    -> (pair sym any) (!io !net !try)
+    (load-with-opts! sess c path lm-mode rope-scaling nil))
+
+  ;; Internal loader supporting optional RoPE scaling and HuggingFace tie_word_embeddings fallback.
+  (def- load-with-opts! ((sess rt/RtSession) (c L3Config) (path str) (lm-mode sym) (rope-scaling any) (tie-emb bool))
+    -> (pair sym any) (!io !net !try)
+    (let ((o (open-ckpt! sess path)))
+      (if (eq (car o) 'err)
+        o
+        (let* ((fid (car (cdr o)))
+               (_e (rt/rt-epoch-push sess))
+               (r (load-body sess c rope-scaling fid lm-mode tie-emb))
+               (_c (st/st-close! sess fid)))
+          ;; Keep the model slots on success; release everything allocated so far on failure.
+          (if (eq (car r) 'ok)
+            (let ((p (rt/rt-epoch-pop sess (l3model-handles (cdr r))))) (if (eq (car p) 'err) p r))
+            (let ((_p (rt/rt-epoch-pop sess nil))) r))))))
+
+  ;; Loads a HuggingFace checkpoint directory (reads config.json + model.safetensors.index.json or model.safetensors): (ok . L3Model).
+  (def l3-load-dir! ((sess rt/RtSession) (dir str) (lm-mode sym)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let* ((cfg-path (sh/path-join dir "config.json"))
+           (idx-path (sh/path-join dir "model.safetensors.index.json"))
+           (one-path (sh/path-join dir "model.safetensors"))
+           (ckpt-path (cond ((sh/file-p idx-path) idx-path)
+                            ((sh/file-p one-path) one-path)
+                            (t ""))))
+      (cond
+        ((not (sh/file-p cfg-path)) (cons 'err (cat "l3-load-dir!: missing " cfg-path)))
+        ((fx= (len ckpt-path) 0) (cons 'err (cat "l3-load-dir!: missing model.safetensors[.index.json] in " dir)))
+        (t
+         (let ((raw (xa-try (lambda () (read-file cfg-path)))))
+           (if (not (eq (at raw 0) 'ok))
+             (cons 'err (cat "l3-load-dir!: failed to read " cfg-path ": " (str (at raw 1))))
+             (let ((parsed (l3-parse-config-json (at raw 1))))
+               (if (eq (car parsed) 'err)
+                 parsed
+                 (load-with-opts! sess (car (cdr parsed)) ckpt-path lm-mode (cdr (cdr parsed))
+                                  (l3-config-tie-embeddings (at raw 1)))))))))))
+
+  ;; Model loading body (inside an epoch, file already open): (ok . L3Model) or (err . msg).
+  (def- load-body ((sess rt/RtSession) (c L3Config) (rope-scaling any) (fid i64) (lm-mode sym) (tie-emb bool))
+    -> (pair sym any) (!io !net !try)
+    (let ((r (xa-try (lambda ()
+                       (let* ((t0 (sys-time-ns))
+                              (_p (l3-call! sess "L3_PREPARE"))
+                              (emb (ok! "embed" (st/st-load! sess fid "model.embed_tokens.weight" "bf16")))
+                              (layers (load-layers sess fid c 0 nil))
+                              (fnorm (ok! "final norm" (st/st-load! sess fid "model.norm.weight" "bf16")))
+                              (lm-name (str (ok! "lm head info" (l3-select-lm-head-name tie-emb (st/st-info! sess fid "lm_head.weight")))))
+                              (lmh (if (eq lm-mode 'w4) 0 (ok! "lm head" (st/st-load! sess fid lm-name "bf16"))))
+                              (lmq (if (eq lm-mode 'w4)
+                                     (load-w4! sess fid (l3config-vocab c) (l3config-dim c) (list lm-name))
+                                     (cons 0 0)))
+                              (_s (l3-call! sess "SYNC"))
+                              (hs (append (list emb fnorm) (append (if (eq lm-mode 'w4) (list (car lmq) (cdr lmq)) (list lmh))
+                                                                   (layer-handles layers nil)))))
+                         (make-l3model c rope-scaling emb fnorm lm-mode lmh (car lmq) (cdr lmq) layers hs
+                                       (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0) (model-bytes c lm-mode)))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Re-quantizes every projection of a checkpoint keeping the INT4 codes and writes them with their scales to
+  ;; out-path as l<i>.<qkv|o|gu|down>.codes (u32 [N, K/8]) / .scales (f32 [N, K/128]) for reference checks.
+  (def l3-export-w4-codes! ((sess rt/RtSession) (c L3Config) (ckpt str) (out-path str)) -> (pair sym any) (!io !net !try)
+    (let ((o (open-ckpt! sess ckpt)))
+      (if (eq (car o) 'err)
+        o
+        (let* ((fid (car (cdr o)))
+               (b (st/st-save-begin! sess out-path))
+               (_e (rt/rt-epoch-push sess))
+               (r (xa-try (lambda ()
+                            (let ((wid (ok! "save begin" b)))
+                              (export-layers sess fid wid c 0 nil)
+                              (ok! "save commit" (st/st-save-commit! sess wid))))))
+               (_p (rt/rt-epoch-pop sess nil))
+               (_c (st/st-close! sess fid)))
+          (if (eq (at r 0) 'ok)
+            (cons 'ok (at r 1))
+            (let ((_a (if (eq (car b) 'ok) (st/st-save-abort! sess (cdr b)) nil))) (cons 'err (str (at r 1)))))))))
+
+  ;; Quantizes the four projections of layers l.. into writer wid; returns all temporary handles.
+  (def- export-layers ((sess rt/RtSession) (fid i64) (wid i64) (c L3Config) (l i64) (acc (list i64))) -> (list i64)
+    (!io !net !try)
+    (if (fx>= l (l3config-n-layers c))
+      acc
+      (let* ((d (l3config-dim c)) (f (l3config-ffn c))
+             (specs (list (list "qkv" (qkv-width c) d (list (lname l "self_attn.q_proj.weight") (lname l "self_attn.k_proj.weight")
+                                                            (lname l "self_attn.v_proj.weight")))
+                          (list "o" d (q-width c) (list (lname l "self_attn.o_proj.weight")))
+                          (list "gu" (fx* 2 f) d (list (lname l "mlp.gate_proj.weight") (lname l "mlp.up_proj.weight")))
+                          (list "down" d f (list (lname l "mlp.down_proj.weight"))))))
+        (export-layers sess fid wid c (fx+ l 1) (export-specs sess fid wid l specs acc)))))
+
+  ;; Quantizes each (tag n k names) spec with a codes slot and adds codes + scales to the writer.
+  (def- export-specs ((sess rt/RtSession) (fid i64) (wid i64) (l i64) (specs (list any)) (acc (list i64))) -> (list i64)
+    (!io !net !try)
+    (if (null specs)
+      acc
+      (let* ((sp (car specs)) (n (nth 1 sp)) (k (nth 2 sp))
+             (ps (alloc-w4! sess n k))
+             (codes (l3-alloc! sess "u32" (fx* n (fx/ k 8))))
+             (tag (cat "l" (str l) "." (nth 0 sp))))
+        (ok! (cat "quantize " tag) (st/st-load-quant-w4! sess fid (car ps) (cdr ps) codes 128 (nth 3 sp)))
+        (ok! "add codes" (st/st-save-add! sess wid (cat tag ".codes") (list n (fx/ k 8)) codes))
+        (ok! "add scales" (st/st-save-add! sess wid (cat tag ".scales") (list n (fx/ k 128)) (cdr ps)))
+        (export-specs sess fid wid l (cdr specs) (append (list (car ps) (cdr ps) codes) acc)))))
+
+  ;; Releases every model slot.
+  (def l3-model-free! ((sess rt/RtSession) (m L3Model)) -> bool (!io !net !try)
+    (l3-free-all! sess (l3model-handles m)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine (static decode batch, paged KV cache, captured decode graph)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decode-time device state. Index buffers keep stable addresses so the graph replays them.
+  (struct L3Engine
+    (model L3Model)
+    (max-batch i64) (max-ctx i64) (mbps i64) (nblocks i64)
+    (sampling L3Sampling)
+    (gemm sym)               ; 'auto | 'w4t | 'l3
+    (kv-dtype sym)           ; 'bf16 | 'int8 | 'fp8
+    (kc (list i64)) (vc (list i64))
+    (ks (list i64)) (vs (list i64))
+    (tok i64) (ctx i64) (bt i64) (pos i64) (slots i64) (attn-len i64) (err i64) (hist i64) (step i64)
+    (cos-tab i64) (sin-tab i64) (cos-rows i64) (sin-rows i64)
+    (h i64) (h2 i64) (xn i64) (qkv i64) (q i64) (knew i64) (vnew i64) (attn i64) (gu i64) (act i64)
+    (logits i64) (ws i64) (sem i64) (wbuf i64)
+    (gid i64)
+    (handles (list i64))
+    (kv-bytes i64))
+
+  ;; Workspace floats needed by L3_W4_GEMM for M rows of the projections (0 when no split is used).
+  (def- ws-need ((sess rt/RtSession) (m i64) (shapes (list any)) (acc i64)) -> i64 (!io !net !try)
+    (if (null shapes)
+      acc
+      (let* ((sh (car shapes))
+             (p (s/split-ws (l3-call! sess (j (list "L3_PLAN" m (car sh) (nth 1 sh))))))
+             (w (s/parse-int-strict (nth 1 p))))
+        (ws-need sess m (cdr shapes) (if (fx> w acc) w acc)))))
+
+  ;; True when explicit 'w4t mode requests the W4T_GEMV path (M <= 8); 'auto and 'l3 use L3_W4_GEMM
+  ;; (specialized l3_w4_gemv_m1 for M=1 and N=128 batched TC GEMM for M=2..64).
+  (def- use-w4t ((e L3Engine) (m i64)) -> bool
+    (and (fx<= m 8) (eq (l3engine-gemm e) 'w4t)))
+
+  ;; out[M,N] = x[M,K] @ W4^T (+ residual) with W4T_GEMV (M <= 8) or L3_W4_GEMM.
+  (def l3-gemm! ((sess rt/RtSession) (e L3Engine) (x i64) (wp i64) (ws i64) (res i64) (out i64)
+                 (m i64) (n i64) (k i64)) -> bool (!io !net !try)
+    (if (use-w4t e m)
+      (ok! "w4t gemv" (w4t/w4t-gemv! sess x wp ws 0 0 res out m n k 128))
+      (l3-call! sess (j (list "L3_W4_GEMM" x wp ws res out (l3engine-ws e) (l3engine-sem e) m n k 0))))
+    t)
+
+  ;; Fused QKV split + RoPE(Q, K) + PagedKV write(K, V) in ONE kernel launch per layer (bf16, int8, or fp8).
+  (def- rope-kv-write! ((sess rt/RtSession) (e L3Engine) (kc i64) (vc i64) (ks i64) (vs i64)) -> bool (!io !net !try)
+    (let* ((c (l3model-cfg (l3engine-model e)))
+           (b (l3engine-max-batch e)) (hq (l3config-n-heads c)) (hkv (l3config-n-kv c))
+           (hd (l3config-head-dim c)) (kdt (l3engine-kv-dtype e)))
+      (cond
+        ((eq kdt 'bf16)
+         (l3-call! sess (j (list "L3_ROPE_KV_WRITE_BF16" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
+                                 (l3engine-slots e) (l3engine-q e) kc vc b hq hkv hd 16))))
+        ((eq kdt 'int8)
+         (l3-call! sess (j (list "L3_ROPE_KV_WRITE_INT8" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
+                                 (l3engine-slots e) (l3engine-q e) kc vc ks vs b hq hkv hd 16))))
+        (t
+         (l3-call! sess (j (list "L3_ROPE_KV_WRITE_FP8" (l3engine-qkv e) (l3engine-cos-rows e) (l3engine-sin-rows e)
+                                 (l3engine-slots e) (l3engine-q e) kc vc ks vs b hq hkv hd 16)))))
+      t))
+
+  ;; Emits one decoder layer of the decode step (h holds residual stream, xn holds pre-normed input;
+  ;; fuses residual add + next-norm RMSNorm, QKV split + RoPE + PagedKV write, and SwiGLU).
+  (def- decode-layer! ((sess rt/RtSession) (e L3Engine) (ly L3Layer) (next-norm i64) (kc i64) (vc i64) (ks i64) (vs i64))
+    -> bool (!io !net !try)
+    (let* ((c (l3model-cfg (l3engine-model e)))
+           (b (l3engine-max-batch e)) (d (l3config-dim c)) (hq (l3config-n-heads c)) (hkv (l3config-n-kv c))
+           (hd (l3config-head-dim c)) (f (l3config-ffn c)) (qw (qkv-width c))
+           (eps (l3config-eps c)) (qkv (l3engine-qkv e))
+           (kdt (l3engine-kv-dtype e)) (sc (f64/ 1.0 (f64sqrt (f64 hd)))))
+      (l3-gemm! sess e (l3engine-xn e) (l3layer-qkv-p ly) (l3layer-qkv-s ly) 0 qkv b qw d)
+      (rope-kv-write! sess e kc vc ks vs)
+      (cond
+        ((eq kdt 'bf16)
+         (ok! "paged attn" (pa/pa-decode! sess (l3engine-attn e) (l3engine-q e) kc vc (l3engine-bt e) (l3engine-attn-len e)
+                                          b hq hkv hd 16 (l3engine-mbps e) sc)))
+        ((eq kdt 'int8)
+         (l3-call! sess (j (list "PAGED_ATTN_DECODE_INT8" (l3engine-attn e) (l3engine-q e) kc vc ks vs
+                                 (l3engine-bt e) (l3engine-attn-len e) b hq hkv hd 16 (l3engine-mbps e) sc 0 0))))
+        (t
+         (l3-call! sess (j (list "PAGED_ATTN_DECODE_FP8" (l3engine-attn e) (l3engine-q e) kc vc ks vs
+                                 (l3engine-bt e) (l3engine-attn-len e) b hq hkv hd 16 (l3engine-mbps e) sc 0 0)))))
+      (l3-gemm! sess e (l3engine-attn e) (l3layer-o-p ly) (l3layer-o-s ly) 0 (l3engine-h2 e) b d (q-width c))
+      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) (l3engine-h2 e) (l3layer-ffn-norm ly)
+                              (l3engine-h e) (l3engine-xn e) b d eps)))
+      (l3-gemm! sess e (l3engine-xn e) (l3layer-gu-p ly) (l3layer-gu-s ly) 0 (l3engine-gu e) b (fx* 2 f) d)
+      (l3-call! sess (j (list "L3_SWIGLU_FUSED_BF16" (l3engine-gu e) (l3engine-act e) b f)))
+      (l3-gemm! sess e (l3engine-act e) (l3layer-down-p ly) (l3layer-down-s ly) 0 (l3engine-h2 e) b d f)
+      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) (l3engine-h2 e) next-norm
+                              (l3engine-h e) (l3engine-xn e) b d eps)))
+      t))
+
+  ;; Emits every layer, fusing each layer's down_proj residual with the next layer's attn norm (or final norm).
+  (def- decode-layers! ((sess rt/RtSession) (e L3Engine) (ls (list L3Layer)) (kcs (list i64)) (vcs (list i64))
+                        (kss (list i64)) (vss (list i64)))
+    -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (let ((next (if (null (cdr ls)) (l3model-final-norm (l3engine-model e)) (l3layer-attn-norm (car (cdr ls))))))
+        (decode-layer! sess e (car ls) next (car kcs) (car vcs) (if (null kss) 0 (car kss)) (if (null vss) 0 (car vss)))
+        (decode-layers! sess e (cdr ls) (cdr kcs) (cdr vcs) (if (null kss) nil (cdr kss)) (if (null vss) nil (cdr vss))))))
+
+  ;; LM head into f32 logits [M, V] for activations x [M, D] (bf16 cuBLAS or W4).
+  (def- lm-head! ((sess rt/RtSession) (e L3Engine) (x i64) (logits i64) (m i64)) -> bool (!io !net !try)
+    (let* ((md (l3engine-model e)) (c (l3model-cfg md)))
+      (if (eq (l3model-lm-mode md) 'w4)
+        (l3-call! sess (j (list "L3_W4_GEMM" x (l3model-lm-p md) (l3model-lm-s md) 0 logits (l3engine-ws e) (l3engine-sem e)
+                                m (l3config-vocab c) (l3config-dim c) 0)))
+        (ok! "lm head gemm" (xf/xf-gemm! sess x (l3model-lm-head md) logits 1 m (l3config-vocab c) (l3config-dim c)
+                                         nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+      t))
+
+  ;; Penalties (when enabled) and sampling of logits [M, V] into tok.
+  (def- sample! ((sess rt/RtSession) (e L3Engine) (logits i64) (tok i64) (m i64) (hist i64) (hlen i64)) -> bool
+    (!io !net !try)
+    (let* ((sp (l3engine-sampling e)) (v (l3config-vocab (l3model-cfg (l3engine-model e)))))
+      (if (and (sampling-penalties-p sp) (not (fx= hist 0)))
+        (ok! "penalties" (cs/cs-rep-penalty! sess logits hist m v hlen (l3sampling-repetition sp) (l3sampling-presence sp)
+                                             (l3sampling-frequency sp)))
+        nil)
+      (if (not (f64> (l3sampling-temperature sp) 0.0))
+        (ok! "argmax" (cs/cs-argmax! sess logits tok m v))
+        (ok! "sample" (cs/cs-topk-topp! sess logits tok (l3engine-step e) m v (l3sampling-top-k sp) (l3sampling-top-p sp)
+                                        (l3sampling-temperature sp) (l3sampling-seed sp) t)))
+      t))
+
+  ;; Emits one full decode step for the static batch (eager, or recorded inside a graph capture).
+  (def- decode-step-ops! ((sess rt/RtSession) (e L3Engine)) -> bool (!io !net !try)
+    (let* ((md (l3engine-model e)) (c (l3model-cfg md)) (b (l3engine-max-batch e))
+           (first-norm (l3layer-attn-norm (car (l3model-layers md)))))
+      (l3-call! sess (j (list "L3_STEP_PREP" (l3engine-ctx e) (l3engine-bt e) (l3engine-tok e) (l3engine-hist e)
+                              (l3engine-pos e) (l3engine-slots e) (l3engine-attn-len e) (l3engine-cos-tab e)
+                              (l3engine-sin-tab e) (l3engine-cos-rows e) (l3engine-sin-rows e) b (l3engine-mbps e)
+                              (l3engine-max-ctx e) (l3engine-err e))))
+      (ok! "embed" (xf/xf-embed-fwd-v! sess (l3model-embed md) (l3engine-tok e) nil (l3engine-h e) b (l3config-dim c) 1 1 nil
+                                       (l3config-vocab c) 0))
+      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (l3engine-h e) 0 first-norm 0 (l3engine-xn e)
+                              b (l3config-dim c) (l3config-eps c))))
+      (decode-layers! sess e (l3model-layers md) (l3engine-kc e) (l3engine-vc e) (l3engine-ks e) (l3engine-vs e))
+      (lm-head! sess e (l3engine-xn e) (l3engine-logits e) b)
+      (sample! sess e (l3engine-logits e) (l3engine-tok e) b (l3engine-hist e) (l3engine-max-ctx e))
+      t))
+
+  ;; Allocates and zero-fills a slot.
+  (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (let ((h (l3-alloc! sess dt n)))
+      (l3-call! sess (j (list "XFORM_ZERO" h n)))
+      h))
+
+  ;; Initializes page padding for vector loads that run before the attention mask is applied.
+  (def- zero-pool! ((sess rt/RtSession) (h i64) (start i64) (left i64)) -> i64 (!io !net !try)
+    (if (fx<= left 0)
+      h
+      (let ((n (if (fx> left 2147483647) 2147483647 left)))
+        (l3-call! sess (j (list "SV_ZERO" (cat (str h) "+" (str start)) n)))
+        (zero-pool! sess h (fx+ start n) (fx- left n)))))
+
+  ;; Allocates and initializes per-layer KV pools, accumulating handles in reverse order.
+  (def- alloc-pools ((sess rt/RtSession) (dt str) (n i64) (numel i64) (acc (list i64))) -> (list i64) (!io !net !try)
+    (if (fx<= n 0) acc
+        (let ((h (l3-alloc! sess dt numel)))
+          (alloc-pools sess dt (fx- n 1) numel (cons (zero-pool! sess h 0 numel) acc)))))
+
+  ;; Repeats v n times.
+  (def- rep ((v i64) (n i64)) -> (list i64)
+    (rep-go v n nil))
+  ;; Tail-recursive accumulator of rep.
+  (def- rep-go ((v i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (rep-go v (fx- n 1) (cons v acc))))
+
+  ;; Builds an engine for up to max-batch concurrent sequences of max-ctx tokens with BF16 KV cache and
+  ;; captures its decode graph (use-graph nil keeps eager decode). gemm is 'auto, 'w4t or 'l3.
+  (def l3-engine-new! ((sess rt/RtSession) (md L3Model) (max-batch i64) (max-ctx i64) (sp L3Sampling)
+                       (gemm sym) (use-graph bool)) -> (pair sym any) (!io !fs !net !try)
+    (l3-engine-new-kv! sess md max-batch max-ctx sp gemm use-graph 'bf16))
+
+  ;; Builds an engine with an explicit KV-cache dtype ('bf16, 'int8, or 'fp8) and captures its decode graph.
+  ;; Quantized modes store u8 K/V blocks with f16 per-token per-head scales, halving KV VRAM and bandwidth.
+  (def l3-engine-new-kv! ((sess rt/RtSession) (md L3Model) (max-batch i64) (max-ctx i64) (sp L3Sampling)
+                          (gemm sym) (use-graph bool) (kv-dtype sym)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((_e (rt/rt-epoch-push sess))
+           (r (xa-try (lambda () (engine-new sess md max-batch max-ctx sp gemm use-graph kv-dtype)))))
+      ;; Keep the engine slots on success; free every partially allocated buffer on failure.
+      (if (eq (at r 0) 'ok)
+        (let ((p (rt/rt-epoch-pop sess (l3engine-handles (at r 1)))))
+          (if (eq (car p) 'err) p (cons 'ok (at r 1))))
+        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+
+  ;; Engine construction (raises on failure).
+  (def- engine-new ((sess rt/RtSession) (md L3Model) (b i64) (max-ctx i64) (sp L3Sampling) (gemm sym)
+                     (use-graph bool) (kv-dtype sym))
+    -> L3Engine (!io !fs !net !try)
+    (if (or (fx< b 1) (fx> b 64) (fx< max-ctx 16))
+      (error "llama3_serve: max-batch must be 1..64 and max-ctx >= 16")
+      nil)
+    (if (and (not (eq kv-dtype 'bf16)) (not (eq kv-dtype 'int8)) (not (eq kv-dtype 'fp8)))
+      (error (cat "llama3_serve: kv-dtype must be bf16, int8 or fp8, got " (str kv-dtype)))
+      nil)
+    (let* ((_t (l3-call! sess "L3_TRIM_POOL"))
+           (c (l3model-cfg md)) (d (l3config-dim c)) (hd (l3config-head-dim c)) (half (fx/ hd 2))
+           (f (l3config-ffn c)) (v (l3config-vocab c)) (hkv (l3config-n-kv c)) (nl (l3config-n-layers c))
+           (mbps (fx/ (fx+ max-ctx 15) 16))
+           (nblocks (fx* b mbps))
+           (pool (fx* nblocks (fx* hkv (fx* 16 hd))))
+           (sc-pool (fx* nblocks (fx* hkv 16)))
+           (quant-p (not (eq kv-dtype 'bf16)))
+           (kc (alloc-pools sess (if quant-p "u8" "bf16") nl pool nil))
+           (vc (alloc-pools sess (if quant-p "u8" "bf16") nl pool nil))
+           (ks (if quant-p (alloc-pools sess "f16" nl sc-pool nil) nil))
+           (vs (if quant-p (alloc-pools sess "f16" nl sc-pool nil) nil))
+           (kv-bytes (if quant-p (fx* 2 (fx* nl (fx+ pool (fx* 2 sc-pool)))) (fx* 4 (fx* nl pool))))
+           (tok (zalloc! sess "i32" b))
+           (ctx (upload-i32! sess (rep -1 b)))
+           (bt (zalloc! sess "i32" (fx* b mbps)))
+           (pos (zalloc! sess "i32" b)) (slots (zalloc! sess "i32" b)) (attn-len (zalloc! sess "i32" b))
+           (err (zalloc! sess "i32" 1))
+           (hist (if (sampling-penalties-p sp) (upload-i32! sess (rep -1 (fx* b max-ctx))) 0))
+           (step (ok! "step" (cs/cs-new-step! sess 0)))
+           (cos-tab (l3-alloc! sess "f32" (fx* max-ctx half))) (sin-tab (l3-alloc! sess "f32" (fx* max-ctx half)))
+           (rs (l3model-rope-scaling md))
+           (_rt (if (null rs)
+                  (l3-call! sess (j (list "L3_ROPE_TABLE" cos-tab sin-tab max-ctx half (l3config-theta c))))
+                  (l3-call! sess (j (list "L3_ROPE_TABLE_LLAMA3" cos-tab sin-tab max-ctx half (l3config-theta c)
+                                          (l3ropescaling-factor rs) (l3ropescaling-low-freq rs)
+                                          (l3ropescaling-high-freq rs) (l3ropescaling-orig-max-pos rs))))))
+           (cos-rows (zalloc! sess "f32" (fx* b half))) (sin-rows (zalloc! sess "f32" (fx* b half)))
+           (h (zalloc! sess "bf16" (fx* b d))) (h2 (zalloc! sess "bf16" (fx* b d))) (xn (zalloc! sess "bf16" (fx* b d)))
+           (qkv (zalloc! sess "bf16" (fx* b (qkv-width c)))) (q (zalloc! sess "bf16" (fx* b (q-width c))))
+           (knew (zalloc! sess "bf16" (fx* b (kv-width c)))) (vnew (zalloc! sess "bf16" (fx* b (kv-width c))))
+           (attn (zalloc! sess "bf16" (fx* b (q-width c))))
+           (gu (zalloc! sess "bf16" (fx* b (fx* 2 f)))) (act (zalloc! sess "bf16" (fx* b f)))
+           (logits (zalloc! sess "f32" (fx* b v)))
+           (wsn (ws-need sess (fx* 64 (fx/ (fx+ b 63) 64))
+                         (list (list (qkv-width c) d) (list d (q-width c)) (list (fx* 2 f) d) (list d f) (list v d)) 1))
+           (ws (l3-alloc! sess "f32" (fx* wsn (fx/ (fx+ b 63) 64))))
+           (sem (zalloc! sess "i32" (fx+ 1 (fx/ v 64))))
+           (wbuf (l3-alloc! sess "bf16" (max-wbuf c)))
+           (hs (append kc (append vc (append ks (append vs (list tok ctx bt pos slots attn-len err step cos-tab sin-tab
+                                                                 cos-rows sin-rows h h2 xn qkv q knew vnew attn gu act
+                                                                 logits ws sem wbuf))))))
+           (hs2 (if (fx= hist 0) hs (cons hist hs)))
+           (e0 (make-l3engine md b max-ctx mbps nblocks sp gemm kv-dtype kc vc ks vs tok ctx bt pos slots attn-len err hist
+                              step cos-tab sin-tab cos-rows sin-rows h h2 xn qkv q knew vnew attn gu act logits ws sem wbuf
+                              0 hs2 kv-bytes)))
+      ;; Eager warm-up with every slot idle loads all kernels, plans and cuBLAS/cuBLASLt state.
+      (ok! "flash prepare" (rt/rt-raw-rpc sess "V1 1 FLASH_ATTN_PREPARE"))
+      (decode-step-ops! sess e0)
+      (l3-call! sess "SYNC")
+      ;; Hand cached free blocks back to the driver so CGRAPH_END cannot pin them into this graph.
+      (l3-call! sess "L3_TRIM_POOL")
+      (if (not use-graph)
+        e0
+        (let* ((_b (ok! "graph begin" (cg/cg-begin! sess)))
+               (cap (xa-try (lambda () (decode-step-ops! sess e0))))
+               (gid (if (eq (at cap 0) 'ok)
+                      (ok! "graph end" (cg/cg-end! sess))
+                      (error (cat "llama3_serve: decode capture failed: " (str (at cap 1)))))))
+          (set-gid e0 gid)))))
+
+  ;; Copy of an engine with a graph id.
+  (def- set-gid ((e L3Engine) (gid i64)) -> L3Engine
+    (make-l3engine (l3engine-model e) (l3engine-max-batch e) (l3engine-max-ctx e) (l3engine-mbps e) (l3engine-nblocks e)
+                   (l3engine-sampling e) (l3engine-gemm e) (l3engine-kv-dtype e) (l3engine-kc e) (l3engine-vc e)
+                   (l3engine-ks e) (l3engine-vs e) (l3engine-tok e) (l3engine-ctx e)
+                   (l3engine-bt e) (l3engine-pos e) (l3engine-slots e) (l3engine-attn-len e) (l3engine-err e) (l3engine-hist e)
+                   (l3engine-step e) (l3engine-cos-tab e) (l3engine-sin-tab e) (l3engine-cos-rows e) (l3engine-sin-rows e)
+                   (l3engine-h e) (l3engine-h2 e) (l3engine-xn e) (l3engine-qkv e) (l3engine-q e) (l3engine-knew e)
+                   (l3engine-vnew e) (l3engine-attn e) (l3engine-gu e) (l3engine-act e) (l3engine-logits e) (l3engine-ws e)
+                   (l3engine-sem e) (l3engine-wbuf e) gid (l3engine-handles e) (l3engine-kv-bytes e)))
+
+  ;; Largest projection matrix (bf16 dequant scratch for prefill).
+  (def- max-wbuf ((c L3Config)) -> i64
+    (let* ((d (l3config-dim c)) (f (l3config-ffn c)) (a (fx* (fx* 2 f) d)) (b (fx* (qkv-width c) d)))
+      (if (fx> a b) a b)))
+
+  ;; Frees the engine graph and slots (the model stays loaded).
+  (def l3-engine-free! ((sess rt/RtSession) (e L3Engine)) -> bool (!io !net !try)
+    (if (fx> (l3engine-gid e) 0) (ok! "graph free" (cg/cg-free! sess (l3engine-gid e))) nil)
+    (l3-free-all! sess (l3engine-handles e)))
+
+  ;; Low-level decode step for every slot: graph replay (or eager ops) and token readback (list of B ids). It does not
+  ;; update any host scheduler state; see l3-step-sched!.
+  (def l3-decode-step! ((sess rt/RtSession) (e L3Engine)) -> (list i64) (!io !fs-ro !net !try)
+    (if (fx> (l3engine-gid e) 0)
+      (ok! "graph run" (cg/cg-run! sess (l3engine-gid e) nil 1))
+      (decode-step-ops! sess e))
+    (download-i32! sess (l3engine-tok e) (l3engine-max-batch e)))
+
+  ;; Reads and clears the device error word of L3_STEP_PREP; raises on a capacity / block-table fault.
+  (def- check-err! ((sess rt/RtSession) (e L3Engine)) -> bool (!io !fs-ro !net !try)
+    (let ((v (car (download-i32! sess (l3engine-err e) 1))))
+      (if (fx= v 0)
+        t
+        (progn (l3-call! sess (j (list "XFORM_ZERO" (l3engine-err e) 1)))
+               (error (cat "llama3_serve: decode step fault (err=" (str v) "): a sequence exceeded its KV blocks"))))))
+
+  ;; Scheduler-aware decode step: replays the step, checks the device error word and mirrors the device-side
+  ;; ctx += 1 / next-token update into state. Use this (not l3-decode-step!) together with l3-admit!,
+  ;; l3-release! and l3-publish!, which republish the host state. Returns (tokens . new-state).
+  (def l3-step-sched! ((sess rt/RtSession) (e L3Engine) (state (list any))) -> (pair (list i64) (list any))
+    (!io !fs-ro !net !try)
+    (let ((toks (l3-decode-step! sess e)))
+      (check-err! sess e)
+      (cons toks (state-advance state toks))))
+
+  ;; Overwrites the next decode step's input token ids in place (e.g. teacher-forced evaluation).
+  (def l3-set-tokens! ((sess rt/RtSession) (e L3Engine) (toks (list i64))) -> bool (!io !fs !net !try)
+    (update-i32! sess (l3engine-tok e) toks))
+
+  ;; Overwrites the per-slot context lengths in place so a speculative draft can roll back rejected tokens.
+  (def l3-set-ctx! ((sess rt/RtSession) (e L3Engine) (ctxs (list i64))) -> bool (!io !fs !net !try)
+    (update-i32! sess (l3engine-ctx e) ctxs))
+
+  ;; One eager (uncaptured) decode step regardless of the engine graph (parity checks).
+  (def l3-decode-eager! ((sess rt/RtSession) (e L3Engine)) -> (list i64) (!io !fs-ro !net !try)
+    (decode-step-ops! sess e)
+    (download-i32! sess (l3engine-tok e) (l3engine-max-batch e)))
+
+  ;; Downloads f32 logits [M, V] of the last decode step (or prefill when given that slot).
+  (def l3-download-logits ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+    (ok! "download logits" (rt/rt-download-f32 sess h)))
+
+  ;; Bytes read from HBM by one decode step of M tokens at total context ctx-tokens (weights + BF16 KV).
+  (def l3-step-weight-bytes ((md L3Model) (ctx-tokens i64)) -> i64
+    (l3-step-weight-bytes-kv md ctx-tokens 'bf16))
+
+  ;; Bytes read from HBM by one decode step at total context ctx-tokens for kv-dtype ('bf16, 'int8, or 'fp8).
+  (def l3-step-weight-bytes-kv ((md L3Model) (ctx-tokens i64) (kv-dtype sym)) -> i64
+    (let* ((c (l3model-cfg md))
+           (kv-per-tok (if (eq kv-dtype 'bf16)
+                         (fx* 4 (kv-width c))
+                         (fx* 2 (fx+ (kv-width c) (fx* 2 (l3config-n-kv c)))))))
+      (fx+ (fx- (l3model-weight-bytes md) (fx* 2 (fx* (l3config-vocab c) (l3config-dim c))))
+           (fx* ctx-tokens (fx* (l3config-n-layers c) kv-per-tok)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Prefill
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one prefill layer over T = bp * s tokens (h holds the residual stream, xn the normed input).
+  (def- prefill-layer! ((sess rt/RtSession) (e L3Engine) (ly L3Layer) (next-norm i64) (kc i64) (vc i64)
+                        (ks i64) (vs i64) (bufs (list i64)) (bp i64) (sl i64)) -> bool (!io !net !try)
+    (let* ((c (l3model-cfg (l3engine-model e)))
+           (tt (fx* bp sl)) (d (l3config-dim c)) (hq (l3config-n-heads c)) (hkv (l3config-n-kv c))
+           (hd (l3config-head-dim c)) (f (l3config-ffn c)) (qw (qkv-width c)) (kvw (kv-width c)) (qd (q-width c))
+           (eps (l3config-eps c)) (wb (l3engine-wbuf e)) (kdt (l3engine-kv-dtype e))
+           (h (nth 0 bufs)) (h2 (nth 1 bufs)) (xn (nth 2 bufs)) (qkv (nth 3 bufs)) (q4 (nth 4 bufs))
+           (ktok (nth 5 bufs)) (vtok (nth 6 bufs)) (kb (nth 7 bufs)) (vb (nth 8 bufs)) (o4 (nth 9 bufs))
+           (lse (nth 10 bufs)) (attn (nth 11 bufs)) (proj (nth 12 bufs)) (gu (nth 13 bufs)) (act (nth 14 bufs))
+           (slots (nth 15 bufs)) (ct (l3engine-cos-tab e)) (stb (l3engine-sin-tab e)))
+      (l3-call! sess (j (list "L3_W4_DEQUANT" (l3layer-qkv-p ly) (l3layer-qkv-s ly) wb qw d)))
+      (l3-call! sess (j (list "LT_GEMM" "none" xn wb qkv tt qw d 0 1 0 0)))
+      (l3-call! sess (j (list "XFORM_ROPE_FWD" qkv 0 0 q4 0 0 ct stb bp sl hq hd 1 0 qw 1 0 0 0)))
+      (l3-call! sess (j (list "XFORM_ROPE_FWD" (xf/xf-at qkv qd) (xf/xf-at qkv (fx+ qd kvw)) 0 ktok vtok 0 ct stb
+                              bp sl hkv hd 1 0 qw 0 kvw 0 0)))
+      (cond
+        ((eq kdt 'bf16) (l3-call! sess (j (list "PAGED_KV_WRITE" ktok vtok kc vc slots hkv hd 16))))
+        ((eq kdt 'int8) (l3-call! sess (j (list "PAGED_KV_WRITE_INT8" ktok vtok kc vc ks vs slots hkv hd 16))))
+        (t (l3-call! sess (j (list "PAGED_KV_WRITE_FP8" ktok vtok kc vc ks vs slots hkv hd 16)))))
+      (l3-call! sess (j (list "XFORM_ROPE_FWD" ktok vtok 0 kb vb 0 0 0 bp sl hkv hd 0 0 kvw 1 0 0 0)))
+      (l3-call! sess (j (list "FLASH_ATTN_FWD" q4 kb vb o4 lse 0 bp hq hkv sl sl hd (f64/ 1.0 (f64sqrt (f64 hd))) 1)))
+      (l3-call! sess (j (list "XFORM_ROPE_FWD" o4 0 0 attn 0 0 0 0 bp sl hq hd 0 1 0 0 qd 0 0)))
+      (l3-call! sess (j (list "L3_W4_DEQUANT" (l3layer-o-p ly) (l3layer-o-s ly) wb d qd)))
+      (l3-call! sess (j (list "LT_GEMM" "none" attn wb proj tt d qd 0 1 0 0)))
+      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" h proj (l3layer-ffn-norm ly) h2 xn tt d eps)))
+      (l3-call! sess (j (list "L3_W4_DEQUANT" (l3layer-gu-p ly) (l3layer-gu-s ly) wb (fx* 2 f) d)))
+      (l3-call! sess (j (list "LT_GEMM" "none" xn wb gu tt (fx* 2 f) d 0 1 0 0)))
+      (l3-call! sess (j (list "L3_SWIGLU_FUSED_BF16" gu act tt f)))
+      (l3-call! sess (j (list "L3_W4_DEQUANT" (l3layer-down-p ly) (l3layer-down-s ly) wb d f)))
+      (l3-call! sess (j (list "LT_GEMM" "none" act wb proj tt d f 0 1 0 0)))
+      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" h2 proj next-norm h xn tt d eps)))
+      t))
+
+  ;; Emits every prefill layer.
+  (def- prefill-layers! ((sess rt/RtSession) (e L3Engine) (ls (list L3Layer)) (kcs (list i64)) (vcs (list i64))
+                         (kss (list i64)) (vss (list i64)) (bufs (list i64)) (bp i64) (sl i64)) -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (let ((next (if (null (cdr ls)) (l3model-final-norm (l3engine-model e)) (l3layer-attn-norm (car (cdr ls))))))
+        (prefill-layer! sess e (car ls) next (car kcs) (car vcs)
+                        (if (null kss) 0 (car kss)) (if (null vss) 0 (car vss)) bufs bp sl)
+        (prefill-layers! sess e (cdr ls) (cdr kcs) (cdr vcs)
+                         (if (null kss) nil (cdr kss)) (if (null vss) nil (cdr vss)) bufs bp sl))))
+
+  ;; True when every prompt has n tokens.
+  (def- same-len ((ps (list any)) (n i64)) -> bool
+    (cond ((null ps) t) ((not (fx= (length (car ps)) n)) nil) (t (same-len (cdr ps) n))))
+
+  ;; Flattens prompt token lists.
+  (def- flat ((xs (list any)) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc) (flat (cdr xs) (rev-onto (car xs) acc))))
+  ;; Reverses xs onto acc.
+  (def- rev-onto ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Paged-KV slot mapping for positions 0..sl-1 of every sequence's block list.
+  (def- prefill-slots ((blocks (list any)) (sl i64) (acc (list i64))) -> (list i64)
+    (if (null blocks) (reverse acc) (prefill-slots (cdr blocks) sl (seq-slots (car blocks) 0 sl acc))))
+  ;; Slot ids of positions p..sl-1 of one block list (reversed onto acc).
+  (def- seq-slots ((bl (list i64)) (p i64) (sl i64) (acc (list i64))) -> (list i64)
+    (pa/pa-slots-onto bl p sl 16 acc))
+
+  ;; Index of the last prompt token of each sequence in the flattened batch.
+  (def- last-idx ((bp i64) (sl i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i bp) (reverse acc) (last-idx bp sl (fx+ i 1) (cons (fx- (fx* (fx+ i 1) sl) 1) acc))))
+
+  ;; Prefills bp equal-length prompts whose KV blocks are given (lists of physical block ids), writing the KV
+  ;; cache and sampling each sequence's first token. Returns (first-tokens . logits-handle-or-0); when
+  ;; keep-logits is t the f32 [bp, V] logits slot survives the epoch and must be freed by the caller.
+  (def l3-prefill! ((sess rt/RtSession) (e L3Engine) (prompts (list any)) (blocks (list any)) (keep-logits bool))
+    -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
+    (let* ((_e (ok! "epoch push" (rt/rt-epoch-push sess)))
+           (r (xa-try (lambda () (prefill-body sess e prompts blocks keep-logits)))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (let ((_p (rt/rt-epoch-pop sess nil)))
+          (error (str (at r 1)))))))
+
+  ;; Prefill body inside an open epoch; pops it (keeping the logits slot when asked) on success.
+  (def- prefill-body ((sess rt/RtSession) (e L3Engine) (prompts (list any)) (blocks (list any)) (keep-logits bool))
+    -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
+    (let* ((md (l3engine-model e)) (c (l3model-cfg md))
+           (bp (length prompts)) (sl (length (car prompts))) (tt (fx* bp sl))
+           (d (l3config-dim c)) (hq (l3config-n-heads c)) (hkv (l3config-n-kv c)) (hd (l3config-head-dim c))
+           (f (l3config-ffn c)) (v (l3config-vocab c)) (qd (q-width c)) (kvw (kv-width c))
+           (_chk (if (or (fx> sl (l3engine-max-ctx e)) (fx< sl 1) (fx> bp 64) (not (same-len prompts sl))
+                         (not (fx= (length blocks) bp)))
+                   (error "llama3_serve: prefill needs 1..64 prompts of one length <= max-ctx, one block list each")
+                   nil))
+           (ids (upload-i32! sess (flat prompts nil)))
+           (slots (upload-i32! sess (prefill-slots blocks sl nil)))
+           (lidx (upload-i32! sess (last-idx bp sl 0 nil)))
+           (adt "bf16")
+           (bufs (list (l3-alloc! sess "bf16" (fx* tt d)) (l3-alloc! sess "bf16" (fx* tt d)) (l3-alloc! sess "bf16" (fx* tt d))
+                       (l3-alloc! sess "bf16" (fx* tt (qkv-width c))) (l3-alloc! sess adt (fx* tt qd))
+                       (l3-alloc! sess "bf16" (fx* tt kvw)) (l3-alloc! sess "bf16" (fx* tt kvw))
+                       (l3-alloc! sess adt (fx* tt kvw)) (l3-alloc! sess adt (fx* tt kvw))
+                       (l3-alloc! sess adt (fx* tt qd)) (l3-alloc! sess "f32" (fx* bp (fx* hq sl)))
+                       (l3-alloc! sess "bf16" (fx* tt qd)) (l3-alloc! sess "bf16" (fx* tt d))
+                       (l3-alloc! sess "bf16" (fx* tt (fx* 2 f))) (l3-alloc! sess "bf16" (fx* tt f)) slots))
+           (xlast (l3-alloc! sess "bf16" (fx* bp d)))
+           (logits (l3-alloc! sess "f32" (fx* bp v)))
+           (tok (l3-alloc! sess "i32" bp))
+           (first-norm (l3layer-attn-norm (car (l3model-layers md)))))
+      (l3-call! sess (j (list "XFORM_EMBED_FWD" (l3model-embed md) ids 0 (nth 0 bufs) tt d 1 1 0 v 0)))
+      (l3-call! sess (j (list "L3_ADD_RMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) tt d (l3config-eps c))))
+      (prefill-layers! sess e (l3model-layers md) (l3engine-kc e) (l3engine-vc e) (l3engine-ks e) (l3engine-vs e) bufs bp sl)
+      (l3-call! sess (j (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast bp d 1 1 0 tt 0)))
+      (lm-head! sess e xlast logits bp)
+      ;; Penalties for the first token see the prompt: ids is [bp, sl] row-major.
+      (sample! sess e logits tok bp ids sl)
+      (let* ((toks (download-i32! sess tok bp))
+             (_p (ok! "epoch pop" (rt/rt-epoch-pop sess (if keep-logits (list logits) nil)))))
+        (cons toks (if keep-logits logits 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Continuous batching scheduler
+  ;; ---------------------------------------------------------------------------
+
+  ;; Replaces element i of xs with v.
+  (def- set-nth ((xs (list any)) (i i64) (v any)) -> (list any)
+    (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (set-nth (cdr xs) (fx- i 1) v))))
+
+  ;; Admits prompt into slot: allocates blocks for prompt + max-new tokens from free, prefills, and publishes
+  ;; the slot's context length, first token and block-table row to the decode buffers.
+  ;; state = (free ctxs toks tables); returns (first-token . new-state).
+  (def l3-admit! ((sess rt/RtSession) (e L3Engine) (state (list any)) (slot i64) (prompt (list i64)) (max-new i64))
+    -> (pair i64 (list any)) (!io !fs !fs-ro !net !try)
+    (let ((r (admit-go sess e state slot prompt max-new nil)))
+      (cons (car r) (nth 1 (cdr r)))))
+
+  ;; Admission body; returns (first-token logits-handle-or-0 new-state).
+  (def- admit-go ((sess rt/RtSession) (e L3Engine) (state (list any)) (slot i64) (prompt (list i64)) (max-new i64)
+                  (keep-logits bool)) -> (list any) (!io !fs !fs-ro !net !try)
+    (let* ((free (nth 0 state)) (ctxs (nth 1 state)) (toks (nth 2 state)) (tables (nth 3 state))
+           (_s (if (or (fx< slot 0) (fx>= slot (l3engine-max-batch e)) (not (fx< (nth slot ctxs) 0)))
+                 (error "llama3_serve: admit into a busy or invalid slot")
+                 nil))
+           (_l (if (fx> (fx+ (length prompt) max-new) (l3engine-max-ctx e))
+                 (error "llama3_serve: prompt + max-new exceeds max-ctx")
+                 nil))
+           (need (pa/pa-blocks-needed (fx+ (length prompt) max-new) 16))
+           (al (pa/pa-bm-alloc free need)))
+      (if (eq (car al) 'err) (error (cat "llama3_serve: " (str (cdr al)))) nil)
+      (let* ((blocks (car (cdr al))) (free2 (cdr (cdr al)))
+             (pre (l3-prefill! sess e (list prompt) (list blocks) keep-logits))
+             (first (car (car pre)))
+             (_h (set-hist-row! sess e slot prompt))
+             (st2 (list free2 (set-nth ctxs slot (length prompt)) (set-nth toks slot first) (set-nth tables slot blocks))))
+        (l3-publish! sess e st2)
+        (list first (cdr pre) st2))))
+
+  ;; Resets a slot's penalty-history row to prompt followed by -1 padding (no-op without penalties).
+  (def- set-hist-row! ((sess rt/RtSession) (e L3Engine) (slot i64) (prompt (list i64))) -> bool (!io !fs !net !try)
+    (if (fx= (l3engine-hist e) 0)
+      t
+      (let* ((h (l3engine-max-ctx e))
+             (row (upload-i32! sess (append prompt (rep -1 (fx- h (length prompt)))))))
+        (l3-call! sess (j (list "L3_COPY_I32" row (l3engine-hist e) (fx* slot h) h)))
+        (l3-call! sess (cat "FREE " (str row)))
+        t)))
+
+  ;; Publishes a scheduler state (block tables, context lengths, next tokens) to the decode buffers.
+  (def l3-publish! ((sess rt/RtSession) (e L3Engine) (state (list any))) -> bool (!io !fs !net !try)
+    (update-i32! sess (l3engine-bt e) (block-table (nth 3 state) (l3engine-mbps e)))
+    (update-i32! sess (l3engine-ctx e) (nth 1 state))
+    (update-i32! sess (l3engine-tok e) (nth 2 state)))
+
+  ;; Admits like l3-admit! and also keeps the prefill logits: (first-token logits-handle new-state).
+  (def l3-admit-logits! ((sess rt/RtSession) (e L3Engine) (state (list any)) (slot i64) (prompt (list i64))
+                         (max-new i64)) -> (list any) (!io !fs !fs-ro !net !try)
+    (admit-go sess e state slot prompt max-new t))
+
+  ;; Releases slot: returns its blocks and marks it idle (ctx -1) on the device.
+  (def l3-release! ((sess rt/RtSession) (e L3Engine) (state (list any)) (slot i64)) -> (list any) (!io !fs !net !try)
+    (let* ((free (pa/pa-bm-release (nth 0 state) (nth slot (nth 3 state))))
+           (ctxs (set-nth (nth 1 state) slot -1))
+           (tables (set-nth (nth 3 state) slot nil)))
+      (update-i32! sess (l3engine-ctx e) ctxs)
+      (list free ctxs (nth 2 state) tables)))
+
+  ;; Row-major [B, mbps] block table with unused entries -1 (L3_STEP_PREP flags any position without a block).
+  (def- block-table ((seqs (list any)) (mbps i64)) -> (list i64)
+    (if (null seqs) nil (append (bt-row (car seqs) mbps nil) (block-table (cdr seqs) mbps))))
+  ;; One block-table row of n entries, padded with -1.
+  (def- bt-row ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (cond ((fx<= n 0) (reverse acc))
+          ((null xs) (bt-row nil (fx- n 1) (cons -1 acc)))
+          (t (bt-row (cdr xs) (fx- n 1) (cons (car xs) acc)))))
+
+  ;; Fresh scheduler state for an engine: (free-blocks ctx-lens next-tokens block-lists).
+  (def l3-sched-init ((e L3Engine)) -> (list any)
+    (sched-init e))
+
+  ;; Fresh scheduler state (internal).
+  (def- sched-init ((e L3Engine)) -> (list any)
+    (list (pa/pa-bm-new (l3engine-nblocks e)) (rep -1 (l3engine-max-batch e)) (rep 0 (l3engine-max-batch e))
+          (rep-nil (l3engine-max-batch e) nil)))
+  ;; List of n nils.
+  (def- rep-nil ((n i64) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc (rep-nil (fx- n 1) (cons nil acc))))
+
+  ;; Request bookkeeping per slot: (id remaining out-tokens-reversed) or nil.
+  ;; Runs the generation loop: admits queued (id prompt max-new) requests into idle slots, steps the decode
+  ;; graph, appends tokens, retires finished sequences (max-new reached or stop token) and returns
+  ;; ((id . tokens) ...) in completion order.
+  (def l3-generate! ((sess rt/RtSession) (e L3Engine) (requests (list any)) (stop-token i64)) -> (pair sym any)
+    (!io !fs !fs-ro !net !try)
+    (let ((r (xa-try (lambda ()
+                       (validate-requests e requests)
+                       (gen-loop sess e requests stop-token (sched-init e) (rep-nil (l3engine-max-batch e) nil) nil)))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Rejects the whole queue before any work when a request cannot fit (prompt >= 1 token, max-new >= 1,
+  ;; prompt + max-new <= max-ctx).
+  (def- validate-requests ((e L3Engine) (rs (list any))) -> bool
+    (cond ((null rs) t)
+          ((let ((r (car rs)))
+             (or (fx< (length (nth 1 r)) 1) (fx< (nth 2 r) 1)
+                 (fx> (fx+ (length (nth 1 r)) (nth 2 r)) (l3engine-max-ctx e))))
+           (error (cat "llama3_serve: request " (str (nth 0 (car rs))) " does not fit the engine")))
+          (t (validate-requests e (cdr rs)))))
+
+  ;; Index of the first nil slot, or -1.
+  (def- idle-slot ((reqs (list any)) (i i64)) -> i64
+    (cond ((null reqs) -1) ((null (car reqs)) i) (t (idle-slot (cdr reqs) (fx+ i 1)))))
+
+  ;; True when every slot is idle.
+  (def- all-idle ((reqs (list any))) -> bool
+    (cond ((null reqs) t) ((null (car reqs)) (all-idle (cdr reqs))) (t nil)))
+
+  ;; Admits queued requests while idle slots remain (finishing any whose first token already ends them).
+  (def- admit-all ((sess rt/RtSession) (e L3Engine) (queue (list any)) (stop i64) (state (list any)) (reqs (list any))
+                   (done (list any))) -> (list any) (!io !fs !fs-ro !net !try)
+    (let ((slot (idle-slot reqs 0)))
+      (if (or (null queue) (fx< slot 0))
+        (list queue state reqs done)
+        (let* ((rq (car queue)) (id (nth 0 rq)) (prompt (nth 1 rq)) (max-new (nth 2 rq))
+               (ad (l3-admit! sess e state slot prompt max-new))
+               (first (car ad)) (st2 (cdr ad)))
+          (if (or (fx<= max-new 1) (fx= first stop))
+            (admit-all sess e (cdr queue) stop (l3-release! sess e st2 slot) reqs (cons (cons id (list first)) done))
+            (admit-all sess e (cdr queue) stop st2 (set-nth reqs slot (list id (fx- max-new 1) (list first))) done))))))
+
+  ;; Appends this step's tokens to every active request; returns (reqs finished-slots done).
+  (def- absorb ((reqs (list any)) (toks (list i64)) (stop i64) (i i64) (acc (list any)) (fin (list i64)) (done (list any)))
+    -> (list any)
+    (if (null reqs)
+      (list (reverse acc) fin done)
+      (let ((rq (car reqs)) (tk (car toks)))
+        (if (null rq)
+          (absorb (cdr reqs) (cdr toks) stop (fx+ i 1) (cons nil acc) fin done)
+          (let* ((rem (fx- (nth 1 rq) 1)) (out (cons tk (nth 2 rq))))
+            (if (or (fx<= rem 0) (fx= tk stop))
+              (absorb (cdr reqs) (cdr toks) stop (fx+ i 1) (cons nil acc) (cons i fin) (cons (cons (nth 0 rq) (reverse out)) done))
+              (absorb (cdr reqs) (cdr toks) stop (fx+ i 1) (cons (list (nth 0 rq) rem out) acc) fin done)))))))
+
+  ;; Releases finished slots.
+  (def- release-all ((sess rt/RtSession) (e L3Engine) (state (list any)) (fin (list i64))) -> (list any) (!io !fs !net !try)
+    (if (null fin) state (release-all sess e (l3-release! sess e state (car fin)) (cdr fin))))
+
+  ;; Scheduler loop (iteration-level continuous batching).
+  (def- gen-loop ((sess rt/RtSession) (e L3Engine) (queue (list any)) (stop i64) (state (list any)) (reqs (list any))
+                  (done (list any))) -> (list any) (!io !fs !fs-ro !net !try)
+    (let* ((ad (admit-all sess e queue stop state reqs done))
+           (queue2 (nth 0 ad)) (state2 (nth 1 ad)) (reqs2 (nth 2 ad)) (done2 (nth 3 ad)))
+      (if (all-idle reqs2)
+        (if (null queue2) (reverse done2) (gen-loop sess e queue2 stop state2 reqs2 done2))
+        (let* ((stp (l3-step-sched! sess e state2))
+               (toks (car stp))
+               (ab (absorb reqs2 toks stop 0 nil nil done2))
+               (state3 (release-all sess e (cdr stp) (nth 1 ab))))
+          (gen-loop sess e queue2 stop state3 (nth 0 ab) (nth 2 ab))))))
+
+  ;; Mirrors a decode step on the host: active slots advance ctx by one and their next token becomes the sampled id
+  ;; (republishing stale tokens on a later admission would otherwise rewind in-flight sequences).
+  (def- state-advance ((state (list any)) (toks (list i64))) -> (list any)
+    (list (nth 0 state) (ctx-advance (nth 1 state) nil) toks (nth 3 state)))
+  ;; Advances every active (ctx >= 0) context length by one.
+  (def- ctx-advance ((ctxs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ctxs)
+      (reverse acc)
+      (ctx-advance (cdr ctxs) (cons (if (fx< (car ctxs) 0) (car ctxs) (fx+ (car ctxs) 1)) acc))))
+
+  ;; Static-batch generation (benchmarks): prefills all prompts (equal length, chunks of chunk sequences),
+  ;; runs warmup untimed decode steps, then steps timed decode steps (graph replay + token readback each).
+  ;; Returns (ok . (prefill-ns decode-ns first-tokens step-token-lists)).
+  (def l3-generate-batch! ((sess rt/RtSession) (e L3Engine) (prompts (list any)) (warmup i64) (steps i64) (chunk i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((r (xa-try (lambda () (batch-run sess e prompts warmup steps chunk)))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Splits xs into the first n elements and the rest.
+  (def- take ((xs (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
+    (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Allocates block lists for n sequences of need blocks each (reversed).
+  (def- alloc-seqs ((free (list i64)) (n i64) (need i64) (acc (list any))) -> (pair (list any) (list i64))
+    (if (fx<= n 0)
+      (cons (reverse acc) free)
+      (let ((al (pa/pa-bm-alloc free need)))
+        (if (eq (car al) 'err) (error (cat "llama3_serve: " (str (cdr al)))) nil)
+        (alloc-seqs (cdr (cdr al)) (fx- n 1) need (cons (car (cdr al)) acc)))))
+
+  ;; Prefills prompt chunks; returns first tokens in order.
+  (def- prefill-chunks ((sess rt/RtSession) (e L3Engine) (prompts (list any)) (blocks (list any)) (chunk i64) (acc (list i64)))
+    -> (list i64) (!io !fs !fs-ro !net !try)
+    (if (null prompts)
+      acc
+      (let* ((pt (take prompts chunk nil)) (bt (take blocks chunk nil))
+             (toks (car (l3-prefill! sess e (car pt) (car bt) nil))))
+        (prefill-chunks sess e (cdr pt) (cdr bt) chunk (append acc toks)))))
+
+  ;; Runs n graph steps collecting token lists (reversed).
+  (def- run-steps ((sess rt/RtSession) (e L3Engine) (n i64) (acc (list any))) -> (list any) (!io !fs-ro !net !try)
+    (if (fx<= n 0) acc (run-steps sess e (fx- n 1) (cons (l3-decode-step! sess e) acc))))
+
+  ;; Resets the penalty-history rows of slots 0.. to their prompts.
+  (def- batch-hist! ((sess rt/RtSession) (e L3Engine) (prompts (list any)) (slot i64)) -> bool (!io !fs !net !try)
+    (if (or (null prompts) (fx= (l3engine-hist e) 0))
+      t
+      (progn (set-hist-row! sess e slot (car prompts)) (batch-hist! sess e (cdr prompts) (fx+ slot 1)))))
+
+  ;; Static batch body.
+  (def- batch-run ((sess rt/RtSession) (e L3Engine) (prompts (list any)) (warmup i64) (steps i64) (chunk i64)) -> (list any) (!io !fs !fs-ro !net !try)
+    (let* ((b (length prompts))
+           (sl (length (car prompts)))
+           (_c (if (or (fx> b (l3engine-max-batch e)) (fx> (fx+ sl (fx+ warmup (fx+ steps 1))) (l3engine-max-ctx e)))
+                 (error "llama3_serve: batch exceeds engine max-batch or max-ctx")
+                 nil))
+           (need (pa/pa-blocks-needed (fx+ sl (fx+ warmup (fx+ steps 1))) 16))
+           (al (alloc-seqs (pa/pa-bm-new (l3engine-nblocks e)) b need nil))
+           (blocks (car al))
+           (ck
+             (cond
+               ((fx> chunk 64) 64)
+               ((fx< chunk 1) 1)
+               (t chunk)))
+           ;; Untimed warm-up prefill of one chunk (kernel loading, cuBLASLt plans); the timed pass overwrites its KV.
+           (_w (l3-prefill! sess e (car (take prompts ck nil)) (car (take blocks ck nil)) nil))
+           (_s (l3-call! sess "SYNC"))
+           (t0 (sys-time-ns))
+           (firsts (prefill-chunks sess e prompts blocks ck nil))
+           (t1 (sys-time-ns))
+           (ctxs (append (rep sl b) (rep -1 (fx- (l3engine-max-batch e) b))))
+           (toks (append firsts (rep 0 (fx- (l3engine-max-batch e) b))))
+           (tables (append blocks (rep-nil (fx- (l3engine-max-batch e) b) nil))))
+      (update-i32! sess (l3engine-bt e) (block-table tables (l3engine-mbps e)))
+      (update-i32! sess (l3engine-ctx e) ctxs)
+      (update-i32! sess (l3engine-tok e) toks)
+      (batch-hist! sess e prompts 0)
+      (l3-call! sess "SYNC")
+      (run-steps sess e warmup nil)
+      (let* ((t2 (sys-time-ns))
+             (outs (run-steps sess e steps nil))
+             (t3 (sys-time-ns))
+             (_e (check-err! sess e)))
+        (list (fx- t1 t0) (fx- t3 t2) firsts (reverse outs))))))

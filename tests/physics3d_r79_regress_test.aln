@@ -1,0 +1,85 @@
+;;; Regressions for R79 deep adversarial findings in physics3d_{quat,collide,world}.
+(import result :as r)
+(import physics3d_quat :as q)
+(import physics3d_collide :as c)
+(import physics3d_world :as p)
+
+;; Fails fast with a named diagnostic when an invariant breaks.
+(def- check ((ok bool) (tag str)) -> bool
+  (if ok t (error (cat "physics3d r79 regression: " tag))))
+
+;; Unwraps an expected valid physics result.
+(def- (must a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Tests scalar closeness within tolerance tol.
+(def- near ((a f64) (b f64) (tol f64)) -> bool
+  (q/le (q/absf (f64- a b)) tol))
+
+;; Checks that unit-or normalizes huge, tiny, and subnormal finite vectors and falls back on invalid ones.
+(def- test-unit-or-extreme () -> bool
+  (let* ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (fb (q/ez))
+         (u-big (q/unit-or (q/make-v3 1.0e200 0.0 0.0) fb))
+         (u-tiny (q/unit-or (q/make-v3 1.0e-200 0.0 0.0) fb))
+         (u-sub (q/unit-or (q/make-v3 0.0 1.0e-320 0.0) fb))
+         (u-diag (q/unit-or (q/make-v3 1.0e308 1.0e308 0.0) fb))
+         (u-zero (q/unit-or (q/zero) fb))
+         (u-nan (q/unit-or (q/make-v3 nan 1.0 0.0) fb))
+         (u-inf (q/unit-or (q/make-v3 inf 0.0 0.0) fb))
+         (inv-rt2 (f64/ 1.0 (f64sqrt 2.0))))
+    (and (check (and (near (q/v3-x u-big) 1.0 1.0e-14) (near (q/norm u-big) 1.0 1.0e-14)) "unit-or 1e200")
+         (check (and (near (q/v3-x u-tiny) 1.0 1.0e-14) (near (q/norm u-tiny) 1.0 1.0e-14)) "unit-or 1e-200")
+         (check (and (near (q/v3-y u-sub) 1.0 1.0e-14) (near (q/norm u-sub) 1.0 1.0e-14)) "unit-or subnormal")
+         (check (and (near (q/v3-x u-diag) inv-rt2 1.0e-14) (near (q/v3-y u-diag) inv-rt2 1.0e-14)) "unit-or 1e308 diag")
+         (check (near (q/v3-z u-zero) 1.0 1.0e-14) "unit-or zero fallback")
+         (check (near (q/v3-z u-nan) 1.0 1.0e-14) "unit-or NaN fallback")
+         (check (near (q/v3-z u-inf) 1.0 1.0e-14) "unit-or Inf fallback"))))
+
+;; Checks that axis-angle and p3d-hinge accept extreme-magnitude finite axes without overflow or underflow.
+(def- test-axis-angle-and-hinge-extreme () -> bool
+  (let* ((q-big (must (q/axis-angle (q/make-v3 1.0e200 0.0 0.0) 1.5707963267948966)))
+         (q-tiny (must (q/axis-angle (q/make-v3 1.0e-200 0.0 0.0) 1.5707963267948966)))
+         (v-big (q/rotate q-big (q/ey)))
+         (v-tiny (q/rotate q-tiny (q/ey)))
+         (h-big (p/p3d-hinge 0 1 (q/zero) (q/zero) (q/make-v3 1.0e200 0.0 0.0) (q/make-v3 1.0e-200 0.0 0.0))))
+    (and (check (and (q/unit-quat? q-big) (near (q/v3-z v-big) 1.0 1.0e-13)) "axis-angle 1e200")
+         (check (and (q/unit-quat? q-tiny) (near (q/v3-z v-tiny) 1.0 1.0e-13)) "axis-angle 1e-200")
+         (check (r/ok-p h-big) "p3d-hinge extreme axes"))))
+
+;; Checks that advance-rotation integrates tiny momentum when inv * momentum is O(1) without underflowing norm2.
+(def- test-advance-rotation-underflow () -> bool
+  (let* ((ar (q/advance-rotation (q/identity) (q/make-v3 1.0e200 1.0e200 1.0e200)
+               (q/make-v3 1.0e-200 0.0 0.0) 1.0))
+         (still (q/advance-rotation (q/identity) (q/make-v3 1.0 1.0 1.0) (q/zero) 1.0)))
+    (and (check (q/unit-quat? ar) "advance-rotation tiny L unit")
+         (check (near (q/quat-w ar) 0.8775825618903728 1.0e-3) "advance-rotation tiny L w")
+         (check (near (q/quat-x ar) 0.479425538604203 1.0e-3) "advance-rotation tiny L x")
+         (check (near (q/quat-w still) 1.0 1.0e-15) "advance-rotation zero L stays identity"))))
+
+;; Steps a world k times and requires every step to succeed cleanly.
+(def- step-n ((w p/World) (dt f64) (iters int) (k i64)) -> p/World
+  (if (fx= k 0) w (step-n (must (p/p3d-step w dt iters)) dt iters (fx- k 1))))
+
+;; Verifies extreme mass ratio rebound, antiparallel hinge recovery, and far-coordinate box-on-plane stability.
+(def- test-world-extremes () -> bool
+  (let* ((lim (c/p3d-default-limits)) (z (q/zero)) (id (q/identity))
+         (heavy (must (p/p3d-dynamic (c/Sphere 1.0) (q/make-v3 -1.0 0.0 0.0) id (q/make-v3 1.0 0.0 0.0) z 1.0e9 1.0 0.0)))
+         (light (must (p/p3d-dynamic (c/Sphere 1.0) (q/make-v3 0.99 0.0 0.0) id (q/make-v3 -1.0 0.0 0.0) z 1.0e-9 1.0 0.0)))
+         (w-mr (step-n (must (p/p3d-new (vec heavy light) (vec) z lim)) 0.01 16 10))
+         (v1 (q/v3-x (p/body-velocity (must (p/p3d-body-at w-mr 1)))))
+         (st0 (must (p/p3d-static (c/Sphere 0.1) z id 0.0 0.0)))
+         (dy0 (must (p/p3d-dynamic (c/Box (q/make-v3 0.5 0.5 0.5)) z id z z 1.0 0.0 0.0)))
+         (jh (must (p/p3d-hinge 0 1 z z (q/ez) (q/scale (q/ez) -1.0))))
+         (w-anti (step-n (must (p/p3d-new (vec st0 dy0) (vec jh) z lim)) 0.01 16 100))
+         (b1 (must (p/p3d-body-at w-anti 1)))
+         (ub (q/rotate (c/collider-orientation (p/body-collider b1)) (q/scale (q/ez) -1.0))))
+    (and (check (near v1 3.0 1.0e-6) "extreme mass ratio 1e9:1e-9 elastic rebound")
+         (check (f64> (q/dot ub (q/ez)) 0.99) "antiparallel 180-deg hinge recovery"))))
+
+;; Executes all R79 physics3d regression checks across native modes and AArch64.
+(def main () -> str
+  (test-unit-or-extreme)
+  (test-axis-angle-and-hinge-extreme)
+  (test-advance-rotation-underflow)
+  (test-world-extremes)
+  "PHYSICS3D_R79_REGRESS_OK")

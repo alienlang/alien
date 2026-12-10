@@ -1,0 +1,1045 @@
+#!/usr/bin/env alien-run
+;; tests/run_os_unified_a64_test.aln -- End-to-end Tier-1 & Tier-2 verification gate for
+;; examples/alien_os/unified_a64/ (A64-T1a/b, A64-T2a/b, A64-T3a, A64-T4a, Tier-2 compile, A64-T8).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Parses a 32-bit little-endian unsigned integer from bytes b at offset off.
+(def- rd-u32 ((b str) (off i64)) -> i64
+  (fxor (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8))
+        (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24))))
+
+;; Parses a 64-bit little-endian signed integer from bytes b at offset off.
+(def- rd-i64 ((b str) (off i64)) -> i64
+  (fxor (rd-u32 b off) (fxshl (rd-u32 b (fx+ off 4)) 32)))
+
+;; Parses a 16-bit little-endian unsigned integer from bytes b at offset off.
+(def- rd-u16 ((b str) (off i64)) -> i64
+  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+;; Converts raw bytes to lowercase hex string.
+(def- to-hex ((b str)) -> str
+  (to-hex-loop b 0 (len b) ""))
+
+;; Tail-recursive lowercase hex encoder.
+(def- to-hex-loop ((b str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((v (byte b i))
+           (h (fxshr v 4))
+           (l (fxand v 15))
+           (hs (sub "0123456789abcdef" h (fx+ h 1)))
+           (ls (sub "0123456789abcdef" l (fx+ l 1))))
+      (to-hex-loop b (fx+ i 1) n (cat acc hs ls)))))
+
+;; Reads a NUL-terminated ASCII string from byte buffer b starting at off.
+(def- rd-cstr ((b str) (off i64)) -> str
+  (rd-cstr-loop b off off (len b)))
+
+;; Tail-recursive NUL scan for ELF .strtab / .shstrtab strings.
+(def- rd-cstr-loop ((b str) (start i64) (cur i64) (n i64)) -> str
+  (if (or (fx>= cur n) (fx= (byte b cur) 0))
+    (sub b start cur)
+    (rd-cstr-loop b start (fx+ cur 1) n)))
+
+;; Finds the SHT_SYMTAB (type 2) section header index in an ELF64 object, or -1 if absent.
+(def- elf-find-symtab ((b str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> i64
+  (if (fx>= i shnum) -1
+    (let ((off (fx+ shoff (fx* i shent))))
+      (if (fx= (rd-u32 b (fx+ off 4)) 2) i
+        (elf-find-symtab b shoff shent shnum (fx+ i 1))))))
+
+;; Finds the `.text` section in an ELF64 object; returns `(shndx sh_addr sh_offset sh_size)` or `(-1 0 0 0)`.
+(def- elf-find-text-sec ((b str)) -> (list i64)
+  (let* ((shoff (rd-i64 b 40))
+         (shent (rd-u16 b 58))
+         (shnum (rd-u16 b 60))
+         (shstrndx (rd-u16 b 62))
+         (sstr-sh (fx+ shoff (fx* shstrndx shent)))
+         (sstr-off (rd-i64 b (fx+ sstr-sh 24)))
+         (sstr-sz (rd-i64 b (fx+ sstr-sh 32)))
+         (shstrtab (sub b sstr-off (fx+ sstr-off sstr-sz))))
+    (elf-find-text-loop b shoff shent shnum shstrtab 0)))
+
+;; Iterates ELF64 section headers to locate `.text` and return `(shndx sh_addr sh_offset sh_size)`.
+(def- elf-find-text-loop ((b str) (shoff i64) (shent i64) (shnum i64) (shstrtab str) (i i64)) -> (list i64)
+  (if (fx>= i shnum) (list -1 0 0 0)
+    (let* ((sh (fx+ shoff (fx* i shent)))
+           (nm (rd-cstr shstrtab (rd-u32 b sh))))
+      (if (equal nm ".text")
+        (list i (rd-i64 b (fx+ sh 16)) (rd-i64 b (fx+ sh 24)) (rd-i64 b (fx+ sh 32)))
+        (elf-find-text-loop b shoff shent shnum shstrtab (fx+ i 1))))))
+
+;; Parses all named ELF64 .symtab entries into `name -> (bind stype shndx st_value st_size)`.
+(def- elf-parse-all-syms ((b str)) -> (map str (list i64))
+  (let* ((shoff (rd-i64 b 40))
+         (shent (rd-u16 b 58))
+         (shnum (rd-u16 b 60))
+         (si (elf-find-symtab b shoff shent shnum 0)))
+    (if (fx< si 0) (map)
+      (let* ((sh (fx+ shoff (fx* si shent)))
+             (sym-off (rd-i64 b (fx+ sh 24)))
+             (sym-sz (rd-i64 b (fx+ sh 32)))
+             (str-idx (rd-u32 b (fx+ sh 40)))
+             (sym-ent (rd-i64 b (fx+ sh 56)))
+             (str-sh (fx+ shoff (fx* str-idx shent)))
+             (str-off (rd-i64 b (fx+ str-sh 24)))
+             (str-sz (rd-i64 b (fx+ str-sh 32)))
+             (strtab (sub b str-off (fx+ str-off str-sz))))
+        (elf-sym-loop b sym-off (fx+ sym-off sym-sz) sym-ent strtab (map))))))
+
+;; Iterates ELF64 Elf64_Sym entries and collects named symbols as `(bind stype shndx st_value st_size)`.
+(def- elf-sym-loop ((b str) (cur i64) (end i64) (ent i64) (strtab str)
+                    (acc (map str (list i64)))) -> (map str (list i64))
+  (if (fx>= cur end) acc
+    (let* ((st-name (rd-u32 b cur))
+           (st-info (byte b (fx+ cur 4)))
+           (st-shndx (rd-u16 b (fx+ cur 6)))
+           (st-val (rd-i64 b (fx+ cur 8)))
+           (st-sz (rd-i64 b (fx+ cur 16)))
+           (bind (fxshr st-info 4))
+           (stype (fxand st-info 15))
+           (nm (rd-cstr strtab st-name)))
+      (if (equal nm "")
+        (elf-sym-loop b (fx+ cur ent) end ent strtab acc)
+        (elf-sym-loop b (fx+ cur ent) end ent strtab (put acc nm (list bind stype st-shndx st-val st-sz)))))))
+
+;; Finds an AArch64-capable ELF linker via ld.lld (PATH or $HOME/.local/bin), aarch64-linux-gnu-ld, or clang.
+(def- find-a64-linker ((clang str)) -> (list str) (!fs-ro !exec)
+  (let* ((lld (sh/which "ld.lld"))
+         (home (sh/getenv "HOME"))
+         (hlld (if (or (null home) (equal home "")) "" (cat home "/.local/bin/ld.lld"))))
+    (cond
+      ((not (null lld)) (list lld))
+      ((and (not (equal hlld "")) (sh/exists-p hlld)) (list hlld))
+      (t
+       (let ((gld (sh/which "aarch64-linux-gnu-ld")))
+         (if (not (null gld))
+           (list gld)
+           (let* ((pr (sh/exec-timeout 15 nil (list clang "--print-prog-name=ld.lld") ""))
+                  (cand (s/trim (at pr 1))))
+             (if (and (fx= (at pr 0) 0) (s/starts-with cand "/") (sh/exists-p cand))
+               (list cand)
+               nil))))))))
+
+;; Authoritative 65-symbol set for Tier-1 AArch64 provenance verification (60 Class (a) + 1 Class (b) + 4 Class (c)).
+(def- expected-leaf-symbols () -> (list str)
+  (list "sha256_init_k0" "sha256_init_k1" "sha256_init" "sha256_compress" "sha256_update"
+        "sha256_final" "cap_sha256" "cap_aosb1_leaf" "cap_aosb1_node" "cap_crc32c"
+        "aosc_slot_ok" "cap_aosc_valid" "cap_aosc_check" "cap_aosslot1_frame_check"
+        "cap_ba_release_admit" "cap_egress_allowed" "cap_ui_commit_allowed"
+        "cap_ui_consent_admit" "cap_ui_activation_ok" "capstone_consent_mint_admit"
+        "ipc_ring_push32" "ipc_take32" "ipc_retire32" "sha512_init_k0" "sha512_init_k1"
+        "sha512_init_k2" "sha512_init_k3" "sha512_init" "sha512_compress" "sha512_update"
+        "sha512_final" "fe_set_u" "fe_copy" "fe_carry" "fe_add" "fe_sub" "fe_mul" "fe_pack"
+        "fe_eq" "fe_pow2523" "ed_load_fe_consts" "ed_load_base_l" "ed_scalar_lt_l" "ed_mod_l"
+        "pt_add" "pt_shamir_verify_mul" "ed_decode_valid" "cap_ed25519_verify"
+        "os_net_zone_v4" "os_net_zone_ok" "os_net_prov_ok" "os_net_dial_allowed_core"
+        "os_net_tx_chunk_ok" "os_net_rx_chunk_ok" "capstone_export_tx_ok"
+        "capstone_export_admit" "cap_ks_op_admit" "cap_aosk_fresh_admit"
+        "cap_hybrid_sig_count" "cap_classical_sig_count"
+        "elf_hdr_check" "elf_hdr_check_a64"
+        "a64_pte_encode" "a64_pte_tombstone" "a64_pte_classify"))
+
+;; Authoritative 64-symbol set for Tier-2 production AArch64 object (strictly excludes Class (b) elf_hdr_check).
+(def- expected-tier2-symbols () -> (list str)
+  (filter-out-sym (expected-leaf-symbols) "elf_hdr_check" nil))
+
+;; Removes target symbol from syms, preserving order.
+(def- filter-out-sym ((syms (list str)) (drop str) (acc (list str))) -> (list str)
+  (cond
+    ((null syms) (reverse acc))
+    ((equal (car syms) drop) (filter-out-sym (cdr syms) drop acc))
+    (t (filter-out-sym (cdr syms) drop (cons (car syms) acc)))))
+
+;; Parses every provenance row (<sym> <mir_sha256> <obj_sha256> <elf_sha256> BYTE_EQ=1) into sym -> obj_sha256.
+(def- parse-prov-lines ((lines (list str)) (seen (map str str))) -> (map str str) !io
+  (if (null lines) seen
+    (let ((ln (s/trim (car lines))))
+      (if (equal ln "")
+        (parse-prov-lines (cdr lines) seen)
+        (let ((toks (s/split-str ln " ")))
+          (if (not (fx= (len toks) 5))
+            (progn (print-err (cat "FAIL provenance malformed row: " ln)) (map))
+            (let ((sym (nth 0 toks))
+                  (mir-h (nth 1 toks))
+                  (obj-h (nth 2 toks))
+                  (elf-h (nth 3 toks))
+                  (beq (nth 4 toks)))
+              (if (or (not (fx= (len mir-h) 64)) (not (fx= (len obj-h) 64))
+                      (not (fx= (len elf-h) 64)) (not (equal obj-h elf-h))
+                      (not (equal beq "BYTE_EQ=1")) (has seen sym))
+                (progn (print-err (cat "FAIL provenance check on row: " ln)) (map))
+                (parse-prov-lines (cdr lines) (put seen sym obj-h))))))))))
+
+;; Verifies that every expected symbol is present in the parsed provenance map.
+(def- verify-prov-syms ((syms (list str)) (seen (map str str))) -> i64 !io
+  (if (null syms) 0
+    (let ((sym (car syms)))
+      (if (has seen sym)
+        (verify-prov-syms (cdr syms) seen)
+        (progn (print-err (cat "FAIL provenance missing symbol: " sym)) 1)))))
+
+;; Verifies exact symbol set equality and BYTE_EQ=1 + matching SHA-256 on every provenance row.
+(def- verify-provenance-set ((prov str) (exp-syms (list str)) (tag str)) -> i64 !io
+  (let ((seen (parse-prov-lines (s/split-lines prov) (map))))
+    (if (not (fx= (len seen) (len exp-syms)))
+      (progn (print-err (cat "FAIL " tag " provenance symbol count got=" (str (len seen))
+                             " want=" (str (len exp-syms)))) 1)
+      (verify-prov-syms exp-syms seen))))
+
+;; Verifies Tier-2 A64-T1b provenance: non-tautological different-length t2-ref, 64/64 Class (a)+(c) leaves
+;; BYTE_EQ=1, and Class (b) elf_hdr_check strictly absent. Returns parsed sym -> obj_sha256 map (empty on error).
+(def- verify-tier2-provenance ((work str)) -> (map str str) (!fs-ro !io)
+  (let* ((prov (read-file (cat work "/a64_tier2_provenance.txt")))
+         (asm (read-file (cat work "/a64_tier2_leaves.S")))
+         (mir (read-file (cat work "/tier2_leaves.a64.airdump")))
+         (t2-elf-b (read-file (cat work "/a64_tier2_leaves.elf")))
+         (t2-ref-b (read-file (cat work "/a64_tier2_ref.elf")))
+         (exp (expected-tier2-symbols))
+         (pmap (parse-prov-lines (s/split-lines prov) (map))))
+    (cond
+      ((fx= (len t2-elf-b) (len t2-ref-b))
+       (progn (print-err "FAIL A64-T1b: a64_tier2_leaves.elf and a64_tier2_ref.elf have identical size (tautological prefix)") (map)))
+      ((or (not (fx= (len pmap) (len exp))) (not (fx= (verify-prov-syms exp pmap) 0))) (map))
+      ((fx>= (string-find prov "elf_hdr_check " 0) 0)
+       (progn (print-err "FAIL A64-T1b: Class (b) elf_hdr_check leaked into Tier-2 provenance") (map)))
+      ((fx>= (string-find asm ".globl elf_hdr_check\n" 0) 0)
+       (progn (print-err "FAIL A64-T1b: Class (b) elf_hdr_check leaked into a64_tier2_leaves.S") (map)))
+      ((fx>= (string-find mir "\"elf_hdr_check\"" 0) 0)
+       (progn (print-err "FAIL A64-T1b: Class (b) elf_hdr_check leaked into tier2_leaves.a64.airdump") (map)))
+      (t
+       (print (cat "PASS A64-T1b Tier-2 provenance: " (str (len exp)) "/" (str (len exp))
+                   " Class (a)+(c) leaves BYTE_EQ=1 (shifted ref delta="
+                   (str (fx- (len t2-ref-b) (len t2-elf-b))) " B), Class (b) elf_hdr_check strictly excluded"))
+       pmap))))
+
+;; Independently committed expected (op_id vec_id expected_rc) table for all 60 vectors across 30 leaves.
+(def- expected-vector-table () -> (list (list i64))
+  (list
+    ;; Class (a): SHA-256, CRC32C, Ed25519 (valid/bad-sig/noncanon-S/small-order), AOSC, AOSSLOT1, AOSB1
+    (list 1 1 0) (list 1 2 0)
+    (list 2 1 3808858755) (list 2 2 0)
+    (list 3 1 1) (list 3 2 0) (list 3 3 0) (list 3 4 0)
+    (list 4 1 -1) (list 4 2 -1)
+    (list 5 1 -1) (list 5 2 -1)
+    (list 6 1 -1) (list 6 2 -1) (list 6 3 -1)
+    (list 7 1 0) (list 8 1 0)
+    ;; Class (a): Root 3 release_admit, egress_allowed, UI commit/consent/activation/consent_mint, IpcDesc32
+    (list 9 1 0) (list 9 2 0)
+    (list 10 1 0) (list 10 2 1)
+    (list 11 1 0) (list 11 2 0)
+    (list 12 1 0) (list 13 1 0) (list 14 1 1)
+    (list 15 1 -1) (list 16 1 -2) (list 17 1 -1)
+    ;; Class (a): AlienNet (all 8 leaves)
+    (list 18 1 1) (list 18 2 3) (list 18 3 0)
+    (list 19 1 1) (list 19 2 0)
+    (list 20 1 1) (list 20 2 0)
+    (list 21 1 0) (list 22 1 0) (list 23 1 0) (list 24 1 0) (list 25 1 0)
+    ;; Class (b): legacy elf_hdr_check (valid x64=1, rejected A64=-1)
+    (list 26 1 1) (list 26 2 -1)
+    ;; Class (c): elf_hdr_check_a64 (valid=2, x64=-1, W+X=-2, overlap=-6, OOB=-5, bad_entry=-7, misalign=-8, huge_memsz=-5) + a64_pte_*
+    (list 27 1 2) (list 27 2 -1) (list 27 3 -2) (list 27 4 -6) (list 27 5 -5) (list 27 6 -7) (list 27 7 -8) (list 27 8 -5)
+    (list 28 1 9007200328486851) (list 28 2 -3) (list 28 3 -2) (list 28 4 -3) (list 28 5 27021598837966599)
+    (list 29 1 36028797018963968)
+    (list 30 1 0) (list 30 2 -2) (list 30 3 1)))
+
+;; Indexes all 48B observed output rows into an order-independent relational map keyed by "op:vid".
+(def- index-observed-rows ((out str) (idx i64) (cnt i64) (acc (map str i64))) -> (map str i64) !io
+  (if (fx>= idx cnt) acc
+    (let* ((off (fx* idx 48))
+           (k (cat (str (rd-u32 out off)) ":" (str (rd-u32 out (fx+ off 4)))))
+           (rc (rd-i64 out (fx+ off 8))))
+      (if (has acc k)
+        (progn (print-err (cat "FAIL duplicate observed key: " k)) (map))
+        (index-observed-rows out (fx+ idx 1) cnt (put acc k rc))))))
+
+;; Performs an order-independent relational set-join between observed rows and expected-vector-table.
+(def- verify-rows-join ((obs (map str i64)) (exp (list (list i64)))) -> i64 !io
+  (if (null exp) 0
+    (let* ((row (car exp))
+           (k (cat (str (nth 0 row)) ":" (str (nth 1 row))))
+           (want-rc (nth 2 row)))
+      (if (not (has obs k))
+        (progn (print-err (cat "FAIL missing relational key: " k)) 1)
+        (let ((got-rc (get obs k)))
+          (if (fx= got-rc want-rc)
+            (verify-rows-join obs (cdr exp))
+            (progn
+              (print-err (cat "FAIL relational key " k " got=" (str got-rc) " want=" (str want-rc)))
+              1)))))))
+
+;; Verifies exact relational set equality between observed 48B output rows and expected-vector-table.
+(def- verify-rows ((out str) (exp (list (list i64)))) -> i64 !io
+  (let* ((cnt (len exp))
+         (obs (index-observed-rows out 0 cnt (map))))
+    (if (not (fx= (len obs) cnt))
+      1
+      (verify-rows-join obs exp))))
+
+;; Finds qemu-aarch64 via PATH or $HOME/.local/bin/qemu-aarch64.
+(def- find-qemu-user () -> (list str) (!fs-ro !exec)
+  (let ((q (sh/which "qemu-aarch64")))
+    (if (not (null q))
+      (list q)
+      (let* ((home (sh/getenv "HOME"))
+             (cand (if (or (null home) (equal home "")) "" (cat home "/.local/bin/qemu-aarch64"))))
+        (if (and (not (equal cand "")) (sh/exists-p cand))
+          (list cand)
+          nil)))))
+
+;; Checks if a string contains a NUL-delimited symbol name inside an ELF object's .strtab.
+(def- elf-has-sym-str-p ((b str) (name str)) -> bool
+  (fx>= (string-find b (cat (bytes-byte 0) name (bytes-byte 0)) 0) 0))
+
+;; Verifies per-symbol `.text` instruction bytes of an ELF64 `.o` (is-exec=nil) or linked ELF (is-exec=t)
+;; directly against the provenance receipt map `pmap` (`sym -> obj_sha256`).
+(def- verify-elf-syms-provenance ((syms (list str)) (eb str) (tinfo (list i64)) (esym (map str (list i64)))
+                                  (pmap (map str str)) (is-exec bool) (label str)) -> i64 !io
+  (if (null syms) 0
+    (let ((nm (car syms)))
+      (if (or (not (has esym nm)) (not (has pmap nm)))
+        (progn (print-err (cat "FAIL A64-T1b " label " missing symbol: " nm)) 1)
+        (let* ((info (get esym nm))
+               (bind (nth 0 info))
+               (stype (nth 1 info))
+               (shndx (nth 2 info))
+               (st-val (nth 3 info))
+               (st-sz (nth 4 info))
+               (t-shndx (nth 0 tinfo))
+               (t-addr (nth 1 tinfo))
+               (t-off (nth 2 tinfo))
+               (t-sz (nth 3 tinfo))
+               (rel-off (if is-exec (fx- st-val t-addr) st-val)))
+          (if (or (not (fx= bind 1)) (not (fx= stype 2)) (not (fx= shndx t-shndx))
+                  (fx<= st-sz 0) (fx< rel-off 0) (fx> (fx+ rel-off st-sz) t-sz))
+            (progn (print-err (cat "FAIL A64-T1b " label " invalid symtab entry for " nm)) 1)
+            (let* ((slice (sub eb (fx+ t-off rel-off) (fx+ t-off (fx+ rel-off st-sz))))
+                   (got-h (to-hex (sha256 slice)))
+                   (want-h (get pmap nm)))
+              (if (equal got-h want-h)
+                (verify-elf-syms-provenance (cdr syms) eb tinfo esym pmap is-exec label)
+                (progn
+                  (print-err (cat "FAIL A64-T1b " label " SHA-256 mismatch on " nm
+                                  ": got=" got-h " want=" want-h))
+                  1)))))))))
+
+;; Authoritative 13-symbol HW-HAL leaf list verified present in zero-stub unified_a64_full.elf.
+(def- expected-hal-symbols () -> (list str)
+  (list "hal_a64_gic_redist_wake" "hal_a64_gic_dist_enable" "hal_a64_gic_spi_enable"
+        "hal_a64_gic_intid_allowed" "hal_a64_virtio_probe_slot" "hal_a64_virtio_role_classify"
+        "hal_a64_virtio_reset_slot" "hal_a64_virtio_io_admit" "hal_a64_gic_cpu_init"
+        "hal_a64_gic_send_sgi0" "hal_a64_gic_ack" "hal_a64_gic_eoi" "hal_a64_gic_mpidr_aff"))
+
+;; Emits real HW-HAL leaves (a64_hal_leaves.S + x64_hal_leaves.S) into work/hal using a64_hal_emitter.aln.
+(def- emit-real-hal-leaves ((work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((hal-dir (cat work "/hal"))
+         (emit-src (cat hal-dir "/hal_emitter.aln"))
+         (exe (cat hal-dir "/hal_emitter")))
+    (sh/mkdir-p hal-dir)
+    (write-file emit-src
+      (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                          (read-file "tests/alien_s_os_selftest.aln") "\n"
+                          (read-file "examples/alien_os/unified_a64/a64_hal_leaves.aln") "\n"
+                          (read-file "examples/alien_os/unified_a64/a64_hal_emitter.aln") "\n")))
+    (let ((rc (sh/exec-timeout 600 nil
+                (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                      "--aln-file-arg" emit-src "--out-elf" exe) "")))
+      (if (not (fx= (at rc 0) 0))
+        (progn (print-err (cat "FAIL emit-real-hal-leaves compiler:\n" (at rc 2))) 1)
+        (let ((re (sh/exec-timeout 300 nil
+                    (list exe "--call" "xa-a64-hal-emit-all" "--args" (str (list hal-dir))) "")))
+          (if (not (fx= (at re 0) 0))
+            (progn (print-err (cat "FAIL emit-real-hal-leaves run:\n" (at re 2))) 1)
+            0))))))
+
+;; Verifies every symbol in syms is defined (GLOBAL, FUNC, non-zero shndx) in esym.
+(def- verify-defined-syms ((syms (list str)) (esym (map str (list i64))) (label str)) -> i64 !io
+  (if (null syms) 0
+    (let ((nm (car syms)))
+      (if (not (has esym nm))
+        (progn (print-err (cat "FAIL " label " missing defined symbol: " nm)) 1)
+        (let* ((info (get esym nm))
+               (bind (nth 0 info))
+               (shndx (nth 2 info)))
+          (if (and (fx= bind 1) (not (fx= shndx 0)))
+            (verify-defined-syms (cdr syms) esym label)
+            (progn (print-err (cat "FAIL " label " symbol " nm " unresolved (shndx=" (str shndx) ")")) 1)))))))
+
+;; Iterates ELF64 PT_LOAD program headers and verifies none overlap A64_BOOT_INFO_GPA (0x43fff000) or DMA.
+(def- elf-check-bootinfo-loop ((eb str) (phoff i64) (phent i64) (phnum i64) (i i64)
+                               (seen i64) (max-pa i64)) -> (pair i64 i64) !io
+  (if (fx>= i phnum) (cons seen max-pa)
+    (let* ((ph (fx+ phoff (fx* i phent)))
+           (ptype (rd-u32 eb ph)))
+      (if (not (fx= ptype 1))
+        (elf-check-bootinfo-loop eb phoff phent phnum (fx+ i 1) seen max-pa)
+        (let* ((pa-lo (rd-i64 eb (fx+ ph 24)))
+               (memsz (rd-i64 eb (fx+ ph 40)))
+               (pa-hi (fx+ pa-lo memsz))
+               (bi-lo 1140846592)
+               (bi-hi 1140850688)
+               (dma-hi 1145044992)
+               (new-max (if (fx> pa-hi max-pa) pa-hi max-pa)))
+          (cond
+            ((or (fx< pa-lo 0) (fx< memsz 0) (fx< pa-hi pa-lo))
+             (progn (print-err (cat "FAIL C3 unified_a64_full.elf invalid PT_LOAD PA range: "
+                                    (str pa-lo) ".." (str pa-hi))) (cons -1 0)))
+            ((and (fx< pa-lo bi-hi) (fx< bi-lo pa-hi))
+             (progn (print-err (cat "FAIL C3 A64_BOOT_INFO_GPA [0x43fff000,0x44000000) overlaps PT_LOAD PA ["
+                                    (str pa-lo) "," (str pa-hi) ")")) (cons -1 0)))
+            ((and (fx< pa-lo dma-hi) (fx< bi-hi pa-hi))
+             (progn (print-err (cat "FAIL C3 DMA aperture [0x44000000,0x44400000) overlaps PT_LOAD PA ["
+                                    (str pa-lo) "," (str pa-hi) ")")) (cons -1 0)))
+            (t (elf-check-bootinfo-loop eb phoff phent phnum (fx+ i 1) (fx+ seen 1) new-max))))))))
+
+;; Verifies A64_BOOT_INFO_GPA (0x43fff000) does not overlap ANY PT_LOAD PA range of unified_a64_full.elf.
+(def- verify-bootinfo-nonoverlap ((eb str)) -> i64 !io
+  (let* ((phoff (rd-i64 eb 32))
+         (phent (rd-u16 eb 54))
+         (phnum (rd-u16 eb 56))
+         (res (if (and (fx>= phoff 64) (fx= phent 56) (fx> phnum 0))
+                (elf-check-bootinfo-loop eb phoff phent phnum 0 0 0)
+                (cons -1 0))))
+    (if (fx<= (car res) 0)
+      (progn (print-err "FAIL C3 unified_a64_full.elf PT_LOAD / A64_BOOT_INFO_GPA non-overlap check failed") 1)
+      (progn
+        (print (cat "PASS C3 A64_BOOT_INFO_GPA non-overlap: 0x43fff000 disjoint from all "
+                    (str (car res)) " PT_LOAD PA ranges (max_pa=" (str (cdr res)) ") and DMA [0x44000000,0x44400000)"))
+        0))))
+
+;; Hardened EL1 runtime symbols required in unified_a64_full.elf (H3 per-CPU stacks + L-8a/L1 fatal fault).
+(def- expected-hardening-symbols () -> (list str)
+  (list "__el1_stacks_base" "a64_el1_fatal_fault" "a64_el1_psci_system_off" "a64_el1_wfe_halt"))
+
+;; Verifies a64_elf_linker.aln rejects out-of-range R_AARCH64_PREL32 (type 261) instead of truncating.
+(def- check-linker-prel32-range ((clang str) (work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((src (cat work "/neg_prel32.S"))
+         (obj (cat work "/neg_prel32.o"))
+         (out (cat work "/neg_prel32.elf")))
+    (write-file src ".text\n.globl _start\n_start:\n  .word __kernel_pa_start - .\n")
+    (let ((ra (sh/exec-timeout 30 nil
+                (list clang "--target=aarch64-unknown-none-elf" "-c" src "-o" obj) "")))
+      (if (not (fx= (at ra 0) 0))
+        (progn (print-err (cat "FAIL L2 neg_prel32.S assemble:\n" (at ra 2))) 1)
+        (let ((rl (sh/exec-timeout 60 nil
+                    (list "./build/alien-run" "--lib-dir" "lib"
+                          "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                          "--mode" "el1" "-o" out obj) "")))
+          (if (or (fx= (at rl 0) 0) (sh/exists-p out)
+                  (fx< (string-find (at rl 2) "R_AARCH64_PREL32 out of range" 0) 0))
+            (progn
+              (print-err (cat "FAIL L2 a64_elf_linker.aln did not reject out-of-range R_AARCH64_PREL32: rc="
+                              (str (at rl 0)) " err=" (at rl 2)))
+              1)
+            (progn
+              (print "PASS L2 a64_elf_linker.aln: out-of-range R_AARCH64_PREL32 rejected cleanly")
+              0)))))))
+
+;; Links ONE real ZERO-STUB combined unified_a64_full.elf combining entry/mmu/gicv3/virtio_mmio/kernel
+;; + REAL a64_hal_leaves.o + REAL a64_tier2_leaves.o using ld.lld/GNU ld when available or the pure-Alien
+;; a64_elf_linker.aln (--mode el1) fallback, verifying 64/64 Tier-2 SHA-256 provenance, 13/13 HW-HAL
+;; leaves defined, Class (b) absent, high-half entry VMA, and 0 FP/SIMD/FPCR/FPSR insns.
+(def- check-tier2-elf-link-prov ((clang str) (work str) (pmap (map str str)) (req-qemu bool)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((ld (find-a64-linker clang))
+         (hal-dir (cat work "/hal"))
+         (hal-o (cat hal-dir "/a64_hal_leaves.o"))
+         (out-elf (cat work "/unified_a64_full.elf"))
+         (linker-label (if (null ld) "a64_elf_linker.aln" (car ld)))
+         (r-as (sh/exec-timeout 60 nil
+                 (list clang "--target=aarch64-unknown-none-elf" "-march=armv8.1-a"
+                       "-I" hal-dir "-c" (cat hal-dir "/a64_hal_leaves.S") "-o" hal-o) ""))
+         (r-ld (cond
+                 ((not (fx= (at r-as 0) 0))
+                  (vec 1 "" (cat "a64_hal_leaves.S assemble failed: " (at r-as 2))))
+                 ((null ld)
+                  (sh/exec-timeout 120 nil
+                    (list "./build/alien-run" "--lib-dir" "lib"
+                          "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                          "--mode" "el1" "-o" out-elf
+                          (cat work "/entry_a64.S.o") (cat work "/mmu_a64.c.o")
+                          (cat work "/gicv3_a64.c.o") (cat work "/virtio_mmio_a64.c.o")
+                          (cat work "/kernel_a64.c.o") hal-o (cat work "/a64_tier2_leaves.o")) ""))
+                 (t
+                  (sh/exec-timeout 60 nil
+                    (list (car ld) "-static" "-T" "examples/alien_os/unified_a64/linker_a64.ld"
+                          (cat work "/entry_a64.S.o") (cat work "/mmu_a64.c.o")
+                          (cat work "/gicv3_a64.c.o") (cat work "/virtio_mmio_a64.c.o")
+                          (cat work "/kernel_a64.c.o") hal-o (cat work "/a64_tier2_leaves.o")
+                          "-o" out-elf) ""))))
+         (_ req-qemu))
+    (if (not (fx= (at r-ld 0) 0))
+      (progn (print-err (cat "FAIL A64-T1b ZERO-STUB unified_a64_full.elf link (" linker-label "):\n" (at r-ld 2))) 1)
+      (let* ((eb (read-file out-elf))
+             (tinfo (elf-find-text-sec eb))
+             (esym (elf-parse-all-syms eb))
+             (exp (expected-tier2-symbols))
+             (fp-cnt (elf-count-a64-fp eb))
+             (e-entry (rd-i64 eb 24)))
+        (cond
+          ((not (fx= (rd-u16 eb 18) 183))
+           (progn (print-err "FAIL A64-T1b unified_a64_full.elf e_machine != 183") 1))
+          ((or (fx>= e-entry 0) (fx< e-entry -281473902968832))
+           (progn (print-err "FAIL A64-T1b unified_a64_full.elf e_entry not in high-half TTBR1_EL1") 1))
+          ((has esym "elf_hdr_check")
+           (progn (print-err "FAIL A64-T1b unified_a64_full.elf contains forbidden Class (b) elf_hdr_check") 1))
+          ((fx> fp-cnt 0)
+           (progn (print-err (cat "FAIL A64-T2a unified_a64_full.elf contains " (str fp-cnt) " FP/SIMD/FPCR/FPSR insn(s)")) 1))
+          ((not (fx= (verify-elf-syms-provenance exp eb tinfo esym pmap t "unified_a64_full.elf") 0)) 1)
+          ((not (fx= (verify-defined-syms (expected-hal-symbols) esym "unified_a64_full.elf") 0)) 1)
+          ((not (fx= (verify-defined-syms (expected-hardening-symbols) esym "unified_a64_full.elf") 0)) 1)
+          ((not (fx= (verify-bootinfo-nonoverlap eb) 0)) 1)
+          ((not (fx= (check-linker-prel32-range clang work) 0)) 1)
+          (t
+           (print (cat "PASS A64-T1b ZERO-STUB unified_a64_full.elf (" linker-label ", " (str (len eb)) " B): "
+                       (str (len exp)) "/" (str (len exp))
+                       " Tier-2 leaves SHA-256 == receipt, 13/13 real HW-HAL leaves, 0 stubs, 0 FP/SIMD insns"))
+           0))))))
+
+;; Compiles every Tier-2 freestanding AArch64 kernel source + a64_tier2_leaves.S with clang, verifies
+;; EM_AARCH64 (183), real .symtab/.text per-symbol SHA-256 provenance of all 64 leaves against the receipt,
+;; strict absence of Class (b) elf_hdr_check, and optional linked unified_a64.elf provenance.
+(def- check-tier2-compile ((work str) (pmap (map str str)) (req-user bool) (req-qemu bool)) -> i64 (!fs-ro !fs !io !exec)
+  (let ((clang (sh/which "clang")))
+    (if (null clang)
+      (if req-user
+        (progn (print-err "FAIL Tier-2 freestanding AArch64 compile: --require-a64-user set but clang not found") 1)
+        (progn (print "[SKIP] Tier-2 freestanding AArch64 compile: clang not found") 0))
+      (let* ((files (list "entry_a64.S" "user_a64_start.S" "mmu_a64.c" "gicv3_a64.c"
+                          "virtio_mmio_a64.c" "kernel_a64.c"))
+             (rc (check-tier2-loop clang work files)))
+        (if (not (fx= rc 0))
+          rc
+          (let* ((t2-s (cat work "/a64_tier2_leaves.S"))
+                 (t2-o (cat work "/a64_tier2_leaves.o"))
+                 (r (sh/exec-timeout 60 nil
+                      (list clang "--target=aarch64-unknown-none-elf" "-march=armv8.1-a"
+                            "-I" work "-c" t2-s "-o" t2-o) "")))
+            (if (not (fx= (at r 0) 0))
+              (progn (print-err (cat "FAIL clang a64_tier2_leaves.S:\n" (at r 2))) 1)
+              (let* ((b (read-file t2-o))
+                     (em (if (fx>= (len b) 20) (rd-u16 b 18) 0))
+                     (tinfo (elf-find-text-sec b))
+                     (esym (elf-parse-all-syms b))
+                     (exp (expected-tier2-symbols)))
+                (cond
+                  ((not (fx= em 183))
+                   (progn (print-err (cat "FAIL a64_tier2_leaves.o e_machine=" (str em) " expected 183")) 1))
+                  ((or (has esym "elf_hdr_check") (elf-has-sym-str-p b "elf_hdr_check"))
+                   (progn (print-err "FAIL A64-T1b: Class (b) elf_hdr_check present in a64_tier2_leaves.o symtab") 1))
+                  ((not (fx= (verify-elf-syms-provenance exp b tinfo esym pmap nil "a64_tier2_leaves.o") 0)) 1)
+                  (t
+                   (print (cat "PASS A64-T1b Tier-2 a64_tier2_leaves.o: EM_AARCH64 (183), "
+                               (str (len exp)) "/" (str (len exp))
+                               " .text symtab slices SHA-256 == receipt, Class (b) elf_hdr_check excluded"))
+                   (check-tier2-elf-link-prov clang work pmap req-qemu)))))))))))
+
+;; Flips bit 0 at byte offset pos inside string b.
+(def- flip-byte-at ((b str) (pos i64)) -> str
+  (cat (sub b 0 pos) (bytes-byte (fxxor (byte b pos) 1)) (sub b (fx+ pos 1) (len b))))
+
+;; Runs negative CLI tests for M2 (bad A64 policy shapes d1/d2), M3 (tampered AOSC mirror 1), and L1 (trailing pad).
+(def- check-a64-packer-negatives ((work str) (a64-elf str) (ok-img str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((bad-d1 (cat work "/bad_a64_d1_nonic.img"))
+         (bad-d2 (cat work "/bad_a64_d2_w3.img"))
+         (ok-svn3 (cat work "/capstone_a64_svn3.img"))
+         (bad-m1 (cat work "/bad_a64_mirror1.img"))
+         (bad-pad (cat work "/bad_a64_pad.img"))
+         (r-d1 (sh/exec-timeout 120 nil
+                 (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                       "--arch" "aarch64" "--pack-disk" bad-d1
+                       "--kernel" a64-elf "--init" a64-elf "--blk" a64-elf
+                       "--files" a64-elf "--svn" "2") ""))
+         (r-d2 (sh/exec-timeout 120 nil
+                 (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                       "--arch" "aarch64" "--pack-disk" bad-d2
+                       "--kernel" a64-elf "--init" a64-elf "--blk" a64-elf
+                       "--files" a64-elf "--display" a64-elf "--alienpic" a64-elf
+                       "--nic" a64-elf "--svn" "2") ""))
+         (r-s3 (sh/exec-timeout 120 nil
+                 (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                       "--arch" "aarch64" "--pack-disk" ok-svn3
+                       "--kernel" a64-elf "--init" a64-elf "--blk" a64-elf
+                       "--files" a64-elf "--nic" a64-elf "--svn" "3") "")))
+    (cond
+      ((or (fx= (at r-d1 0) 0) (sh/exists-p bad-d1))
+       (progn (print-err "FAIL A64-W3 M2: --arch aarch64 without --nic (d1.img) was not rejected cleanly") 1))
+      ((or (fx= (at r-d2 0) 0) (sh/exists-p bad-d2))
+       (progn (print-err "FAIL A64-W3 M2: --arch aarch64 with --display/--alienpic (d2.img) was not rejected cleanly") 1))
+      ((not (fx= (at r-s3 0) 0))
+       (progn (print-err "FAIL A64-W3 M3: failed to pack reference svn=3 AArch64 disk") 1))
+      (t
+       (let* ((b-ok (read-file ok-img))
+              (b-s3 (read-file ok-svn3))
+              (b-m1 (cat (sub b-ok 0 4096) (sub b-s3 4096 4224) (sub b-ok 4224 (len b-ok))))
+              (b-pad (flip-byte-at b-ok 2105343))
+              (_ (write-file bad-m1 b-m1))
+              (_ (write-file bad-pad b-pad))
+              (r-vm1 (sh/exec-timeout 120 nil
+                       (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                             "--verify-disk" bad-m1 "--arch" "aarch64") ""))
+              (r-vpad (sh/exec-timeout 120 nil
+                        (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                              "--verify-disk" bad-pad "--arch" "aarch64") "")))
+         (cond
+           ((fx= (at r-vm1 0) 0)
+            (progn (print-err "FAIL A64-W3 M3: tampered AOSC mirror 1 unexpectedly passed --verify-disk") 1))
+           ((fx= (at r-vpad 0) 0)
+            (progn (print-err "FAIL A64-W3 L1: non-zero Slot A trailing byte unexpectedly passed --verify-disk") 1))
+           (t 0)))))))
+
+;; Verifies Wave A64-W3 tools/os_capstone_pack.aln --arch aarch64 positive packing, --verify-disk, policy header,
+;; policy-shape & AOSC mirror-1 & padding tamper rejection, and negative cross-arch ELF rejection.
+(def- check-a64-packer-gate ((work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((a64-elf (cat work "/a64_leaf_runner"))
+         (x64-elf (cat work "/x64_leaf_runner"))
+         (ok-img (cat work "/capstone_a64_disk.img"))
+         (bad-allx64 (cat work "/bad_allx64.img"))
+         (bad-mixed (cat work "/bad_mixed.img"))
+         (bad-a64x64 (cat work "/bad_a64_on_x64.img"))
+         (hdr-a64 (cat work "/capstone_a64_policy.h"))
+         (r-pack (sh/exec-timeout 120 nil
+                   (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                         "--arch" "aarch64" "--pack-disk" ok-img
+                         "--kernel" a64-elf "--init" a64-elf "--blk" a64-elf
+                         "--files" a64-elf "--nic" a64-elf "--svn" "2") ""))
+         (r-vok (sh/exec-timeout 120 nil
+                  (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                        "--verify-disk" ok-img "--arch" "aarch64") ""))
+         (r-vbad (sh/exec-timeout 120 nil
+                   (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                         "--verify-disk" ok-img "--arch" "x86_64") ""))
+         (r-allx64 (sh/exec-timeout 120 nil
+                     (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                           "--arch" "aarch64" "--pack-disk" bad-allx64
+                           "--kernel" x64-elf "--init" x64-elf "--blk" x64-elf
+                           "--files" x64-elf "--nic" x64-elf "--svn" "2") ""))
+         (r-mixed (sh/exec-timeout 120 nil
+                    (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                          "--arch" "aarch64" "--pack-disk" bad-mixed
+                          "--kernel" a64-elf "--init" a64-elf "--blk" a64-elf
+                          "--files" x64-elf "--nic" a64-elf "--svn" "2") ""))
+         (r-a64x64 (sh/exec-timeout 120 nil
+                     (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                           "--pack-disk" bad-a64x64
+                           "--kernel" a64-elf "--init" a64-elf "--blk" a64-elf
+                           "--files" a64-elf "--svn" "2") ""))
+         (r-hdr (sh/exec-timeout 120 nil
+                  (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                        "--arch" "aarch64" "--emit-policy-header" hdr-a64) ""))
+         (hdr-txt (if (sh/exists-p hdr-a64) (read-file hdr-a64) "")))
+    (cond
+      ((not (fx= (at r-pack 0) 0))
+       (progn (print-err (cat "FAIL A64-W3 packer positive --arch aarch64:\n" (at r-pack 1) (at r-pack 2))) 1))
+      ((not (fx= (at r-vok 0) 0))
+       (progn (print-err (cat "FAIL A64-W3 --verify-disk --arch aarch64:\n" (at r-vok 1) (at r-vok 2))) 1))
+      ((fx= (at r-vbad 0) 0)
+       (progn (print-err "FAIL A64-W3: AArch64 disk unexpectedly passed --verify-disk --arch x86_64") 1))
+      ((or (fx= (at r-allx64 0) 0) (sh/exists-p bad-allx64))
+       (progn (print-err "FAIL A64-W3: --arch aarch64 failed to reject pure x86-64 ELFs cleanly") 1))
+      ((or (fx= (at r-mixed 0) 0) (sh/exists-p bad-mixed))
+       (progn (print-err "FAIL A64-W3: --arch aarch64 failed to reject mixed a64/x64 ELFs cleanly") 1))
+      ((or (fx= (at r-a64x64 0) 0) (sh/exists-p bad-a64x64))
+       (progn (print-err "FAIL A64-W3: default --arch x86_64 failed to reject AArch64 ELFs cleanly") 1))
+      ((or (not (fx= (at r-hdr 0) 0))
+           (fx< (string-find hdr-txt "CAP_A64_INTID_BLK" 0) 0)
+           (fx< (string-find hdr-txt "CAP_A64_INTID_NET" 0) 0)
+           (fx< (string-find hdr-txt "CAP_A64_INTID_FLOOR" 0) 0)
+           (fx< (string-find hdr-txt "CAP_A64_DIGEST_AOSH1_A64" 0) 0)
+           (fx< (string-find hdr-txt "CAP_A64_DIGEST_AOSN1_A64" 0) 0))
+       (progn (print-err "FAIL A64-W3: --arch aarch64 --emit-policy-header missing AOSH1-A64/AOSN1-A64/INTID 48..50") 1))
+      ((not (fx= (check-a64-packer-negatives work a64-elf ok-img) 0)) 1)
+      (t
+       (print "PASS A64-W3 packer (--arch aarch64): AOSH1-A64/AOSN1-A64/AOSI1-A64 + dual AOSC + zero-pad verified; bad shapes (d1/d2), mirror-1/pad tamper, & cross-arch ELFs rejected")
+       0))))
+
+;; Returns true iff 32-bit AArch64 instruction word w is an FP/SIMD/SVE instruction or FPCR/FPSR sysreg access:
+;; op0 in {2, 6, 7, 14, 15} (ARMv8 C4.1) OR (w & 0xFFDFFFC0) == 0xD51B4400 (MRS/MSR FPCR/FPSR).
+(def- a64-insn-fp-simd-p ((w i64)) -> bool
+  (let ((op0 (fxand (fxshr w 25) 15)))
+    (or (fx= op0 2) (fx= op0 6) (fx= op0 7) (fx= op0 14) (fx= op0 15)
+        (fx= (fxand w 4292870080) 3575333888))))
+
+;; Counts FP/SIMD/SVE instructions inside byte range [pos, end) of an AArch64 executable section.
+(def- count-a64-fp-range ((b str) (pos i64) (end i64) (acc i64)) -> i64
+  (if (fx> (fx+ pos 4) end) acc
+    (let ((hit (if (a64-insn-fp-simd-p (rd-u32 b pos)) 1 0)))
+      (count-a64-fp-range b (fx+ pos 4) end (fx+ acc hit)))))
+
+;; Scans all SHT_PROGBITS + SHF_EXECINSTR sections in an ELF64 AArch64 object; returns total FP/SIMD instruction count.
+(def- elf-count-a64-fp-loop ((b str) (shoff i64) (shent i64) (shnum i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i shnum) acc
+    (let* ((sh (fx+ shoff (fx* i shent)))
+           (shtype (rd-u32 b (fx+ sh 4)))
+           (shflags (rd-i64 b (fx+ sh 8)))
+           (soff (rd-i64 b (fx+ sh 24)))
+           (ssz (rd-i64 b (fx+ sh 32)))
+           (is-exec (and (fx= shtype 1) (not (fx= (fxand shflags 4) 0)) (fx> ssz 0)))
+           (hits (if is-exec (count-a64-fp-range b soff (fx+ soff ssz) 0) 0)))
+      (elf-count-a64-fp-loop b shoff shent shnum (fx+ i 1) (fx+ acc hits)))))
+
+;; Counts all AArch64 FP/SIMD/SVE instructions across every executable section of ELF64 object bytes b.
+(def- elf-count-a64-fp ((b str)) -> i64
+  (let ((shoff (rd-i64 b 40))
+        (shent (rd-u16 b 58))
+        (shnum (rd-u16 b 60)))
+    (elf-count-a64-fp-loop b shoff shent shnum 0 0)))
+
+;; Verifies every symbol in req appears as a GLOBAL SHN_UNDEF (bind=1, shndx=0) reference in esym.
+(def- verify-undef-refs ((req (list str)) (esym (map str (list i64))) (label str)) -> i64 !io
+  (if (null req) 0
+    (let ((nm (car req)))
+      (if (not (has esym nm))
+        (progn (print-err (cat "FAIL A64-T2a " label " missing unresolved Tier-2 leaf reference: " nm)) 1)
+        (let* ((info (get esym nm))
+               (bind (nth 0 info))
+               (shndx (nth 2 info)))
+          (if (and (fx= bind 1) (fx= shndx 0))
+            (verify-undef-refs (cdr req) esym label)
+            (progn
+              (print-err (cat "FAIL A64-T2a " label " symbol " nm " is not GLOBAL SHN_UNDEF (bind="
+                              (str bind) " shndx=" (str shndx) ")"))
+              1)))))))
+
+;; Non-vacuous self-check for a64-insn-fp-simd-p: verifies fadd, ldr q0, and MRS/MSR FPCR/FPSR
+;; are flagged as forbidden while integer add x0,x1,x2 is allowed.
+(def- a64-fp-detector-selfcheck () -> bool
+  (and (a64-insn-fp-simd-p 509749280)
+       (a64-insn-fp-simd-p 1035993088)
+       (a64-insn-fp-simd-p 3577431040)
+       (a64-insn-fp-simd-p 3575333888)
+       (a64-insn-fp-simd-p 3577431073)
+       (a64-insn-fp-simd-p 3575333921)
+       (not (a64-insn-fp-simd-p 2332164128))))
+
+;; Compiles real negative-control AArch64 .o files (double FP math + MRS FPCR/FPSR) and verifies
+;; elf-count-a64-fp catches both (L5 non-vacuity proof).
+(def- check-fp-negative-controls ((clang str) (work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((fp-c (cat work "/neg_fp.c"))
+         (fp-o (cat work "/neg_fp.o"))
+         (sr-s (cat work "/neg_fpsr.S"))
+         (sr-o (cat work "/neg_fpsr.o")))
+    (write-file fp-c "double neg_add_fp(double a, double b) { return a + b; }\n")
+    (write-file sr-s ".text\n.globl neg_sys\nneg_sys:\n  mrs x0, fpcr\n  mrs x1, fpsr\n  ret\n")
+    (let ((r1 (sh/exec-timeout 30 nil (list clang "--target=aarch64-linux-gnu" "-O2" "-c" fp-c "-o" fp-o) ""))
+          (r2 (sh/exec-timeout 30 nil (list clang "--target=aarch64-linux-gnu" "-c" sr-s "-o" sr-o) "")))
+      (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)))
+        (progn (print-err "FAIL L5 negative-control FP .o compile failed") 1)
+        (let ((c1 (elf-count-a64-fp (read-file fp-o)))
+              (c2 (elf-count-a64-fp (read-file sr-o))))
+          (if (and (fx> c1 0) (fx>= c2 2))
+            (progn (print (cat "PASS A64-T2a L5 negative controls: compiled FP .o hits=" (str c1)
+                               ", FPCR/FPSR sysreg .o hits=" (str c2))) 0)
+            (progn (print-err (cat "FAIL L5 negative-control detector missed FP/FPCR: c1=" (str c1) " c2=" (str c2))) 1)))))))
+
+;; Returns true iff byte c is a C identifier start character ([A-Za-z_]).
+(def- c-id-start-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+;; Returns true iff byte c is a C identifier continuation character ([A-Za-z0-9_]).
+(def- c-id-cont-p ((c i64)) -> bool
+  (or (c-id-start-p c) (and (fx>= c 48) (fx<= c 57))))
+
+;; Advances past a // comment, /* */ comment, string literal, or C identifier.
+(def- skip-line-cmt ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= (byte s i) 10)) i (skip-line-cmt s (fx+ i 1) n)))
+
+;; Advances past a /* ... */ block comment.
+(def- skip-blk-cmt ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((and (fx< (fx+ i 1) n) (fx= (byte s i) 42) (fx= (byte s (fx+ i 1)) 47)) (fx+ i 2))
+    (t (skip-blk-cmt s (fx+ i 1) n))))
+
+;; Advances past a quoted C string or character literal.
+(def- skip-c-lit ((s str) (i i64) (n i64) (q i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte s i) 92) (skip-c-lit s (fx+ i 2) n q))
+    ((fx= (byte s i) q) (fx+ i 1))
+    (t (skip-c-lit s (fx+ i 1) n q))))
+
+;; Advances to the end of a C identifier token.
+(def- scan-c-id-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (c-id-cont-p (byte s i))) (scan-c-id-end s (fx+ i 1) n) i))
+
+;; Scans C source s outside comments/literals for any token in bad; returns first hit or "".
+(def- scan-c-bad-toks ((s str) (i i64) (n i64) (bad (list str))) -> str
+  (if (fx>= i n) ""
+    (let ((c (byte s i))
+          (c1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+      (cond
+        ((and (fx= c 47) (fx= c1 47)) (scan-c-bad-toks s (skip-line-cmt s (fx+ i 2) n) n bad))
+        ((and (fx= c 47) (fx= c1 42)) (scan-c-bad-toks s (skip-blk-cmt s (fx+ i 2) n) n bad))
+        ((or (fx= c 34) (fx= c 39)) (scan-c-bad-toks s (skip-c-lit s (fx+ i 1) n c) n bad))
+        ((c-id-start-p c)
+         (let* ((j (scan-c-id-end s (fx+ i 1) n))
+                (tok (sub s i j)))
+           (if (not (null (member tok bad))) tok (scan-c-bad-toks s j n bad))))
+        (t (scan-c-bad-toks s (fx+ i 1) n bad))))))
+
+;; H3 tokenized source audit: ensures gicv3/virtio_mmio have 0 asm/volatile tokens and kernel_a64.c
+;; has 0 volatile tokens and 0 VirtIO/GIC MMIO bypasses (routes strictly through virtio_mmio_a64.c / HAL).
+(def- check-tier2-mmio-source-audit () -> i64 (!fs-ro !io)
+  (let* ((g (read-file "examples/alien_os/unified_a64/gicv3_a64.c"))
+         (v (read-file "examples/alien_os/unified_a64/virtio_mmio_a64.c"))
+         (k (read-file "examples/alien_os/unified_a64/kernel_a64.c"))
+         (hal-bad (list "asm" "__asm" "__asm__" "volatile"))
+         (k-bad (list "asm" "__asm" "__asm__" "volatile" "a64_mmio_rd32" "a64_mmio_wr32"
+                      "a64_kblk_init" "a64_kblk_xfer" "A64_VIO_REG_MAGIC" "A64_VIO_REG_STATUS"
+                      "A64_VIRTIO_BASE" "A64_FLOOR_MMIO_BASE" "A64_GICD_BASE" "A64_GICR_BASE"
+                      "A64_DMA_BLK_PA" "A64_DMA_FLOOR_PA"))
+         (fg (scan-c-bad-toks g 0 (len g) hal-bad))
+         (fv (scan-c-bad-toks v 0 (len v) hal-bad))
+         (fk (scan-c-bad-toks k 0 (len k) k-bad)))
+    (if (or (not (equal fg "")) (not (equal fv "")) (not (equal fk "")))
+      (progn (print-err (cat "FAIL H3 source audit: gicv3=" fg " virtio=" fv " kernel=" fk)) 1)
+      (progn (print "PASS H3 source audit: 0 asm/volatile in gicv3/virtio_mmio, 0 volatile/MMIO bypasses in kernel_a64.c") 0))))
+
+;; Builds and audits the 4 real freestanding EM_AARCH64 EL0 Capstone services (cap_{init,blk,files,nic}_a64.elf)
+;; and executes their pure policy/framing unit suite live under qemu-aarch64 via build_a64_user.aln.
+(def- build-real-el0-services ((work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((el0-dir (cat work "/el0"))
+         (r (sh/exec-timeout 180 nil
+              (list "./build/alien-run" "--lib-dir" "lib"
+                    "examples/alien_os/unified_a64/build_a64_user.aln"
+                    "--build" el0-dir "--unit-test") "")))
+    (if (fx= (at r 0) 0)
+      (progn (print (s/trim (at r 1))) 0)
+      (progn (print-err (cat "FAIL build_a64_user.aln:\n" (at r 1) (at r 2))) 1))))
+
+;; Packs a REAL signed CAPSTONE-A64-V1 disk from unified_a64_full.elf + the 4 real EL0 ELFs, verifies it
+;; via os_capstone_pack.aln --verify-disk --arch aarch64, and EXECUTES the real -DA64_HOST_TEST harness
+;; against kernel_a64.c + mmu_a64.c + virtio_mmio_a64.c + gicv3_a64.c + real x64_leaves.o + x64_hal_leaves.o.
+(def- run-tier2-host-unit-harness ((work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((arch-r (sh/exec-timeout 10 nil (list "uname" "-m") ""))
+         (arch (s/trim (at arch-r 1)))
+         (clang (sh/which "clang"))
+         (as-bin (sh/which "as")))
+    (if (or (not (equal arch "x86_64")) (null clang) (null as-bin))
+      (progn (print "[SKIP] Tier-2 host unit harness: requires x86_64 host with clang & as") 0)
+      (let* ((el0-rc (build-real-el0-services work)))
+        (if (not (fx= el0-rc 0))
+          el0-rc
+          (let* ((hal-dir (cat work "/hal"))
+                 (el0-dir (cat work "/el0"))
+                 (hal-x64-o (cat hal-dir "/x64_hal_leaves.o"))
+                 (k-elf (cat work "/unified_a64_full.elf"))
+                 (i-elf (cat el0-dir "/cap_init_a64.elf"))
+                 (b-elf (cat el0-dir "/cap_blk_a64.elf"))
+                 (f-elf (cat el0-dir "/cap_files_a64.elf"))
+                 (n-elf (cat el0-dir "/cap_nic_a64.elf"))
+                 (host-disk (cat work "/capstone_a64_real.img"))
+                 (host-bin (cat work "/host_test_a64_kernel"))
+                 (r-pack (sh/exec-timeout 120 nil
+                           (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                                 "--arch" "aarch64" "--pack-disk" host-disk
+                                 "--kernel" k-elf "--init" i-elf "--blk" b-elf
+                                 "--files" f-elf "--nic" n-elf "--svn" "2") ""))
+                 (r-vok (if (fx= (at r-pack 0) 0)
+                          (sh/exec-timeout 120 nil
+                            (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                                  "--verify-disk" host-disk "--arch" "aarch64") "")
+                          (vec 1 "" "pack failed")))
+                 (r-as (if (fx= (at r-vok 0) 0)
+                         (sh/exec-timeout 60 nil
+                           (list as-bin "-I" hal-dir (cat hal-dir "/x64_hal_leaves.S") "-o" hal-x64-o) "")
+                         (vec 1 "" "verify-disk failed")))
+                 (r-cc (if (fx= (at r-as 0) 0)
+                         (sh/exec-timeout 60 nil
+                           (list clang "-O2" "-Wall" "-Wextra" "-Werror" "-DA64_HOST_TEST"
+                                 "-I" "examples/alien_os/unified_a64"
+                                 "examples/alien_os/unified_a64/host_test_a64_kernel.c"
+                                 "examples/alien_os/unified_a64/kernel_a64.c"
+                                 "examples/alien_os/unified_a64/mmu_a64.c"
+                                 "examples/alien_os/unified_a64/virtio_mmio_a64.c"
+                                 "examples/alien_os/unified_a64/gicv3_a64.c"
+                                 (cat work "/x64_leaves.o") hal-x64-o "-o" host-bin) "")
+                         (vec 1 "" (cat "as x64_hal_leaves.S failed: " (at r-as 2))))))
+            (cond
+              ((not (fx= (at r-pack 0) 0))
+               (progn (print-err (cat "FAIL real CAPSTONE-A64-V1 pack disk:\n" (at r-pack 1) (at r-pack 2))) 1))
+              ((not (fx= (at r-vok 0) 0))
+               (progn (print-err (cat "FAIL real CAPSTONE-A64-V1 --verify-disk:\n" (at r-vok 1) (at r-vok 2))) 1))
+              ((not (fx= (at r-cc 0) 0))
+               (progn (print-err (cat "FAIL host harness compile:\n" (at r-cc 2))) 1))
+              (t
+               (print (cat "PASS real CAPSTONE-A64-V1 disk pack & --verify-disk --arch aarch64 ("
+                           (str (len (read-file host-disk))) " B, unified_a64_full.elf + 4 real EL0 ELFs)"))
+               (let ((r-run (sh/exec-timeout 60 nil
+                              (list host-bin "--disk" host-disk "--kernel" k-elf) "")))
+                 (if (fx= (at r-run 0) 0)
+                   (progn (print (s/trim (at r-run 1))) 0)
+                   (progn (print-err (cat "FAIL Tier-2 host unit harness rc=" (str (at r-run 0)) "\n"
+                                          (at r-run 1) (at r-run 2))) 1)))))))))))
+
+;; Verifies kernel_a64.c.o and mmu_a64.c.o reference the real linked Tier-2 Alien-S leaves (zero C crypto/PTE duplication).
+(def- check-tier2-leaf-refs ((clang str) (work str)) -> i64 (!fs-ro !fs !io !exec)
+  (if (not (a64-fp-detector-selfcheck))
+    (progn (print-err "FAIL A64-T2a FP/SIMD/FPCR/FPSR opcode detector self-check failed") 1)
+    (let* ((rc-neg (check-fp-negative-controls clang work))
+           (rc-src (if (fx= rc-neg 0) (check-tier2-mmio-source-audit) 1))
+           (kb (read-file (cat work "/kernel_a64.c.o")))
+           (mb (read-file (cat work "/mmu_a64.c.o")))
+           (ksym (elf-parse-all-syms kb))
+           (msym (elf-parse-all-syms mb))
+           (kreq (list "cap_ed25519_verify" "cap_sha256" "cap_aosb1_leaf" "cap_aosb1_node"
+                       "cap_crc32c" "cap_aosc_valid" "cap_aosc_check" "cap_aosslot1_frame_check"
+                       "cap_ba_release_admit" "elf_hdr_check_a64"))
+           (mreq (list "a64_pte_encode" "a64_pte_tombstone" "a64_pte_classify"))
+           (rc1 (if (fx= rc-src 0) (verify-undef-refs kreq ksym "kernel_a64.c.o") 1))
+           (rc2 (if (fx= rc1 0) (verify-undef-refs mreq msym "mmu_a64.c.o") 1)))
+      (if (fx= rc2 0)
+        (progn
+          (print (cat "PASS A64-T2a Tier-2 leaf references: kernel_a64.c.o (" (str (len kreq)) "/"
+                      (str (len kreq)) ") + mmu_a64.c.o (" (str (len mreq)) "/" (str (len mreq))
+                      ") GLOBAL SHN_UNDEF verified"))
+          0)
+        1))))
+
+;; Finds an AArch64-capable disassembler (llvm-objdump, aarch64-linux-gnu-objdump, /usr/local/bin/objdump, or objdump).
+(def- find-a64-objdump () -> (list str) (!fs-ro !exec)
+  (let ((lo (sh/which "llvm-objdump"))
+        (ao (sh/which "aarch64-linux-gnu-objdump"))
+        (bo (sh/which "objdump")))
+    (cond
+      ((not (null lo)) (list lo))
+      ((not (null ao)) (list ao))
+      ((sh/exists-p "/usr/local/bin/objdump") (list "/usr/local/bin/objdump"))
+      ((not (null bo)) (list bo))
+      (t nil))))
+
+;; Optional AArch64 objdump/llvm-objdump disassembly cross-check (falls back cleanly if host objdump lacks AArch64 target).
+(def- check-objdump-disasm ((obj str) (label str)) -> i64 (!fs-ro !io !exec)
+  (let ((od (find-a64-objdump)))
+    (if (null od) 0
+      (let* ((r (sh/exec-timeout 30 nil (list (car od) "-d" obj) ""))
+             (err (at r 2)))
+        (cond
+          ((fx= (at r 0) 0) 0)
+          ((fx>= (string-find err "UNKNOWN" 0) 0) 0)
+          (t (progn (print-err (cat "FAIL A64-T2a objdump -d " label ":\n" err)) 1)))))))
+
+;; Compiles each Tier-2 source with --target=aarch64-linux-gnu -ffreestanding -mgeneral-regs-only -O2,
+;; verifying EM_AARCH64 (183), zero FP/SIMD/SVE/FPCR/FPSR instructions, and clean disassembly.
+(def- check-tier2-loop ((clang str) (work str) (files (list str))) -> i64 (!fs-ro !fs !io !exec)
+  (if (null files)
+    (progn
+      (print "PASS A64-T2a Tier-2 freestanding AArch64 compile (6/6 EM_AARCH64 -mgeneral-regs-only -O2, 0 FP/SIMD insns)")
+      (check-tier2-leaf-refs clang work))
+    (let* ((f (car files))
+           (src (cat "examples/alien_os/unified_a64/" f))
+           (obj (cat work "/" f ".o"))
+           (r (sh/exec-timeout 60 nil
+                (list clang "--target=aarch64-linux-gnu" "-march=armv8.1-a"
+                      "-ffreestanding" "-mgeneral-regs-only" "-O2" "-fno-pic"
+                      "-Wall" "-Wextra" "-Werror" "-c" src "-o" obj) "")))
+      (if (not (fx= (at r 0) 0))
+        (progn (print-err (cat "FAIL clang " f ":\n" (at r 2))) 1)
+        (let* ((b (read-file obj))
+               (em (if (fx>= (len b) 20) (rd-u16 b 18) 0))
+               (fp-cnt (if (fx= em 183) (elf-count-a64-fp b) -1)))
+          (cond
+            ((not (fx= em 183))
+             (progn (print-err (cat "FAIL " f " e_machine=" (str em) " expected 183 (EM_AARCH64)")) 1))
+            ((fx> fp-cnt 0)
+             (progn (print-err (cat "FAIL A64-T2a " f " contains " (str fp-cnt) " forbidden FP/SIMD/SVE instruction(s)")) 1))
+            ((not (fx= (check-objdump-disasm obj f) 0)) 1)
+            (t (check-tier2-loop clang work (cdr files)))))))))
+
+;; Checks if flag is present in argv list.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag (cdr args) flag))))
+
+;; Checks A64-T8 honest gating for --require-a64-qemu and --require-a64-kvm.
+(def- check-a64-t8-gating ((req-qemu bool) (req-kvm bool)) -> i64 (!fs-ro !io !exec)
+  (let* ((qsys (sh/which "qemu-system-aarch64"))
+         (lld (sh/which "ld.lld"))
+         (has-t2 (and (not (null qsys)) (not (null lld))))
+         (has-kvm (and has-t2 (sh/exists-p "/dev/kvm"))))
+    (cond
+      ((and req-qemu (not has-t2))
+       (print-err "FAIL A64-T8: --require-a64-qemu set but qemu-system-aarch64 or ld.lld not found")
+       1)
+      ((and req-kvm (not has-kvm))
+       (print-err "FAIL A64-T8: --require-a64-kvm set but qemu-system-aarch64/ld.lld or /dev/kvm not available")
+       1)
+      (t
+       (if (not has-t2)
+         (print "[SKIP] Tier-2 live QEMU boot (A64-T5..T10): qemu-system-aarch64/ld.lld not found"))
+       (if (not has-kvm)
+         (print "[SKIP] Tier-2 KVM-arm64 qualification (A64-T8): /dev/kvm arm64 not available"))
+       0))))
+
+;; Runs Tier-1 x86-64 == AArch64 execution parity under qemu-aarch64, or prints honest [SKIP] when absent.
+(def- run-tier1-qemu-parity ((work str) (q-list (list str)) (req-user bool)) -> i64 (!fs-ro !io !exec)
+  (if (null q-list)
+    (if req-user
+      (progn (print-err "FAIL A64-T8: --require-a64-user set but qemu-aarch64 not found") 1)
+      (progn (print "[SKIP] Tier-1 AArch64 execution (A64-T2a/b, A64-T3a, A64-T4a): qemu-aarch64 not found") 0))
+    (let* ((vecs (read-file "examples/alien_os/unified_a64/leaf_vectors.bin"))
+           (rx (sh/exec-timeout 60 nil (list (cat work "/x64_leaf_runner")) vecs))
+           (ra (sh/exec-timeout 60 nil (list (car q-list) (cat work "/a64_leaf_runner")) vecs))
+           (xout (at rx 1))
+           (aout (at ra 1))
+           (exp (expected-vector-table)))
+      (if (or (not (fx= (at rx 0) 0)) (not (fx= (at ra 0) 0))
+              (not (fx= (len aout) (fx* (len exp) 48)))
+              (not (equal xout aout))
+              (not (fx= (verify-rows aout exp) 0)))
+        (progn
+          (print-err (cat "FAIL Tier-1 parity: rx=" (str (at rx 0)) " ra=" (str (at ra 0))
+                          " xlen=" (str (len xout)) " alen=" (str (len aout))))
+          1)
+        (progn
+          (print (cat "PASS A64-T2a/b & A64-T3a & A64-T4a: " (str (len exp))
+                      "/" (str (len exp)) " vectors bit-for-bit x86-64 == AArch64 (relational set-join)"))
+          0)))))
+
+;; Main test runner for Wave A64-W1..W3: always runs non-qemu provenance, Tier-2 compile, and packer gates.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((raw (cdr (sys-argv)))
+         (args (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw))
+         (req-user (has-flag args "--require-a64-user"))
+         (req-qemu (has-flag args "--require-a64-qemu"))
+         (req-kvm (has-flag args "--require-a64-kvm"))
+         (q-list (find-qemu-user))
+         ;; 1. Verify pinned leaf_vectors.bin SHA-256
+         (rc-chk (at (sh/exec-timeout 60 nil
+                       (list "./build/alien-run" "--lib-dir" "lib"
+                             "examples/alien_os/unified_a64/build_a64_leaves.aln" "--check") "") 0)))
+    (cond
+      ((not (fx= rc-chk 0))
+       (progn (print-err "FAIL: leaf_vectors.bin --check failed") 1))
+      ;; 2. Check A64-T8 gating for QEMU/KVM
+      ((not (fx= (check-a64-t8-gating req-qemu req-kvm) 0)) 1)
+      ;; 3. Fail early if --require-a64-user is set without qemu-aarch64
+      ((and req-user (null q-list))
+       (progn (print-err "FAIL A64-T8: --require-a64-user set but qemu-aarch64 not found") 1))
+      (t
+       (let* ((work (sh/mktemp-dir "a64_unified_test"))
+              (rb (sh/exec-timeout 360 nil
+                    (list "./build/alien-run" "--lib-dir" "lib"
+                          "examples/alien_os/unified_a64/build_a64_leaves.aln" "--build" work) "")))
+         (if (not (fx= (at rb 0) 0))
+           (progn (print-err (cat "FAIL build_a64_leaves:\n" (at rb 1) (at rb 2))) (sh/rm-rf work) 1)
+           (let* ((_ (print (s/trim (at rb 1))))
+                  (prov (read-file (cat work "/a64_provenance.txt")))
+                  (prov-rc (verify-provenance-set prov (expected-leaf-symbols) "Tier-1")))
+             (if (not (fx= prov-rc 0))
+               (progn (sh/rm-rf work) 1)
+               (progn
+                 (print (cat "PASS A64-T1a: " (str (len (expected-leaf-symbols))) "/"
+                             (str (len (expected-leaf-symbols)))
+                             " Tier-1 leaves --strict-unpriv + byte-for-byte SHA-256 provenance"))
+                 (let* ((q-rc (run-tier1-qemu-parity work q-list req-user))
+                        (t2-map (if (fx= q-rc 0) (verify-tier2-provenance work) (map)))
+                        (hal-rc (if (fx> (len t2-map) 0) (emit-real-hal-leaves work) 1))
+                        (t2c-rc (if (fx= hal-rc 0) (check-tier2-compile work t2-map req-user req-qemu) 1))
+                        (hu-rc (if (fx= t2c-rc 0) (run-tier2-host-unit-harness work) 1))
+                        (pk-rc (if (fx= hu-rc 0) (check-a64-packer-gate work) 1)))
+                   (sh/rm-rf work)
+                   pk-rc))))))))))

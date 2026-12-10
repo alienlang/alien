@@ -1,0 +1,428 @@
+#!/usr/bin/env alien-run
+;;; OCP E4M3FN codec, four-architecture spill checks, and FP8 RecSys execution.
+;;; Set ALIEN_ML_FP8_GPU=1 inside your exclusive GPU allocation for live CUDA and graph replay.
+;;; Also set ALIEN_ML_FP8_NATIVE=1 to exercise opt-in tensor cores on sm_89+.
+(import ml.runtime :as rt)
+(import ml.fp8 :as fp)
+(import ml.plan_opt_rt :as po)
+(import ml.num :as num)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the gate with its specific assertion label.
+(def- check ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "FP8: " label))))
+
+;; Unwraps a daemon result, preserving protocol errors in the diagnostic.
+(def- ok ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FP8 RPC: " (str (cdr r))))))
+
+;; Counts the occurrences used to match one ptxas spill report to each entry.
+(def- count ((txt str) (s str) (pos i64) (n i64)) -> i64
+  (let ((i (string-find txt s pos)))
+    (if (fx< i 0) n (count txt s (fx+ i (len s)) (fx+ n 1)))))
+
+;; Assembles the daemon's extracted PTX unchanged, with an explicit architecture.
+(def- certify ((ptxas str) (dir str) (kind str) (ptx str) (arch str) (entries i64)) -> bool (!io !exec)
+  (let* ((out (sh/path-join dir (cat kind "-" arch ".cubin")))
+         (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) ptx "-o" out) ""))
+         (log (cat (at r 1) (at r 2))))
+    (check (fx= (at r 0) 0) log)
+    (check (and (fx> entries 0) (fx= entries (count log "0 bytes spill stores, 0 bytes spill loads" 0 0))) log)
+    (print (cat "[PASS] " kind " " arch ": " (str entries) " zero-spill entries"))
+    t))
+
+;; Certifies the same module for each supported architecture.
+(def- certify-targets ((ptxas str) (dir str) (kind str) (ptx str) (archs (list str)) (entries i64)) -> bool (!io !exec)
+  (if (null archs) t
+    (let ((_r (certify ptxas dir kind ptx (car archs) entries)))
+      (certify-targets ptxas dir kind ptx (cdr archs) entries))))
+
+;; Verifies the portable kernels on Ampere through Blackwell and the native kernels on Ada and later.
+(def- certify-module ((ptxas str) (bin str) (dir str) (kind str) (archs (list str))) -> bool (!io !fs !exec !try)
+  (let* ((r (sh/exec-cmd (list bin kind) ""))
+         (_r (check (fx= (at r 0) 0) (at r 2)))
+         (ptx (at r 1))
+         (file (sh/path-join dir (cat kind ".ptx")))
+         (_w (sh/write-atomic file ptx 384))
+         (entries (count ptx ".visible .entry" 0 0)))
+    (certify-targets ptxas dir kind file archs entries)))
+
+;; Runs every byte and every midpoint through the C codec, then verifies its CUDA consumers.
+(def- codec-and-ptx ((cc str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bin (sh/path-join dir "codec"))
+         (build (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wno-unused-function" "-Iext/ml"
+                                   "tests/ml/fixtures/m13_fp8_codec.c" "-o" bin "-lm") ""))
+         (_b (check (fx= (at build 0) 0) (at build 2)))
+         (r (sh/exec-cmd (list bin) ""))
+         (p (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
+         (ptxas (if (sh/exec-p p) p (sh/which "ptxas"))))
+    (check (fx= (at r 0) 0) (at r 2))
+    (print "[PASS] all 256 E4M3FN codes, midpoint ties, scale extremes, and native opt-in policy")
+    (if (null ptxas)
+      (print "[SKIP] FP8 PTX spill checks: ptxas not found")
+      (let ((archs (list "sm_80" "sm_86" "sm_90" "sm_100")))
+        (certify-module ptxas bin dir "tbe" archs)
+        (certify-module ptxas bin dir "qgemm" archs)
+        (certify-module ptxas bin dir "native" (list "sm_89" "sm_90" "sm_100"))))
+    t))
+
+;; Builds all byte values in wire order.
+(def- bytes-256 ((n i64) (raw str)) -> str
+  (if (fx= n 256) raw (bytes-256 (fx+ n 1) (cat raw (bytes-byte n)))))
+
+;; Oracle for the decoded magnitude in units of 2^-9.
+(def- expected-code ((c i64)) -> f64
+  (let ((exp (fxand (fxshr c 3) 15)) (mant (fxand c 7)))
+    (if (fx= (fxand c 127) 127)
+      (num/f64-nan)
+      (let ((units (if (fx= exp 0) mant (fxshl (fx+ mant 8) (fx- exp 1)))))
+        (f64/ (f64 (if (fx< c 128) units (fx- 0 units))) 512.0)))))
+
+;; Compares vectors element-wise, treating a NaN as equal only to another NaN.
+(def- near-lanes ((a f32-vec) (b f32-vec) (tol f64) (i i64)) -> bool
+  (if (fx= i (len a)) t
+    (let* ((x (at a i)) (y (at b i)) (d (num/f64-abs (f64- x y))))
+      (if (or (f64= x y) (and (not (f64= x x)) (not (f64= y y)))
+              (f64< d (f64* tol (f64+ 1.0 (num/f64-abs x)))))
+        (near-lanes a b tol (fx+ i 1))
+        (error (cat "lane " (str i) ": expected " (str x) ", got " (str y)))))))
+
+;; Checks shapes as well as comparison tolerances.
+(def- near ((a f32-vec) (b f32-vec) (tol f64) (label str)) -> bool
+  (check (fx= (len a) (len b)) label)
+  (near-lanes a b tol 0))
+
+;; Downloads F32 results for comparison outside the daemon.
+(def- down ((s rt/RtSession) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (ok (rt/rt-download-f32 s h)))
+
+;; Compares each decoded byte to the independent oracle.
+(def- check-codes ((v f32-vec) (i i64)) -> bool
+  (if (fx= i 256) t
+    (let ((x (at v i)) (y (expected-code i)))
+      (check (or (f64= x y) (and (not (f64= x x)) (not (f64= y y)))) (cat "TBE codec " (str i)))
+      (check-codes v (fx+ i 1)))))
+
+;; Verifies all byte encodings through actual pooling and checks rejection of short scales.
+(def- table-test ((s rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((raw (bytes-256 0 ""))
+         (w (ok (rt/rt-upload-bytes s "u8" 256 raw)))
+         (sc (ok (rt/rt-upload-f32 s (f32-vec-make 1 1.0))))
+         (ro (ok (rt/rt-upload-i64 s (i64-vec-from-list (list 0 1)))))
+         (idx (ok (rt/rt-upload-i32 s (i32-vec-make 1 0))))
+         (bo (ok (rt/rt-upload-i32 s (i32-vec-from-list (list 0 1)))))
+         (h (ok (fp/rt-tbe-fwd s w sc ro idx bo nil 1 1 256 0)))
+         (v (down s h)))
+    (check-codes v 0)
+    (check (eq 'err (car (fp/rt-tbe-fwd s w sc ro idx bo nil 1 1 128 0))) "TBE rejects inconsistent packed shape")
+    t))
+
+;; A nonempty batch can refer to a zero-row table as long as all bags are empty.
+(def- empty-table-test ((s rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((weights (ok (rt/rt-upload-f32 s (f32-vec-make 1 1.0))))
+         (p (ok (fp/rt-pack s weights 0 17)))
+         (offsets (ok (rt/rt-upload-i32 s (i32-vec-make 2 0))))
+         (indices (ok (rt/rt-upload-i32 s (i32-vec-make 1 0))))
+         (h (ok (fp/rt-tbe-fwd s (car p) (cdr p) offsets indices offsets nil 1 1 17 1))))
+    (near (f32-vec-make 17 0.0) (down s h) 0.0 "zero-row TBE produces an empty-bag zero")))
+
+;; Fills deterministic data without reallocating the vector at every element.
+(def- fill-values ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx= i n) v
+    (let (((next !f32-vec) (put v i (f64* scale (f64 (fx- (fxmod (fx+ (fx* i 73) seed) 251) 125))))))
+      (fill-values next (fx+ i 1) n seed scale))))
+
+;; Generates bounded, nonuniform binary32 rows for the plan and BF16 tests.
+(def- sample-values ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (fill-values (f32-vec-make n 0.0) 0 n seed scale))
+
+;; Fills nonuniform rows using values exactly representable at the row's FP8 scale.
+(def- ternary-fill ((v !f32-vec) (i i64) (n i64) (seed i64) (absval f64)) -> !f32-vec
+  (if (fx= i n) v
+    (let* ((j (fxmod (fx+ (fx* i 61) seed) 257))
+           ((w !f32-vec) (put v i (f64* absval (f64 (fx- (fxmod j 3) 1))))))
+      (ternary-fill w (fx+ i 1) n seed absval))))
+
+;; Makes nonuniform, exactly packable rows for testing transpose and tile indexing.
+(def- ternary ((n i64) (seed i64) (absval f64)) -> f32-vec
+  (ternary-fill (f32-vec-make n 0.0) 0 n seed absval))
+
+;; Tests both activation dtypes on odd and tensor-core-aligned shapes, with an independent GEMM reference.
+(def- gemm-test ((s rt/RtSession) (m i64) (n i64) (k i64) (exact bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (ok (rt/rt-upload-f32 s (if exact (ternary (fx* m k) 19 1.25)
+                                     (sample-values (fx* m k) 11 0.003)))))
+         (bf (ok (rt/rt-cast s 'bf16 a)))
+         (a32 (ok (rt/rt-cast s 'f32 bf)))
+         (weights (ternary (fx* n k) 99 0.5))
+         (w32 (ok (rt/rt-upload-f32 s weights)))
+         (packed (ok (fp/rt-pack s w32 n k)))
+         (w (car packed)) (sc (cdr packed))
+         (g (ok (fp/rt-qgemm s a w sc m n k)))
+         (gb (ok (rt/rt-rpc-i64 s (cat "QGEMM e4m3 " (str bf) " " (str w) " " (str sc) " " (str m) " " (str n) " " (str k)) "alias")))
+         (ref (ok (rt/rt-gemm s a w32 m n k nil t)))
+         (refb (ok (rt/rt-gemm s a32 w32 m n k nil t)))
+         (nan-w (ok (rt/rt-upload-bytes s "u8" 1 (bytes-byte 255))))
+         (one (ok (rt/rt-upload-f32 s (f32-vec-make 1 1.0))))
+         (nan-out (at (down s (ok (fp/rt-qgemm s one nan-w one 1 1 1))) 0))
+         (smw (ok (rt/rt-upload-bytes s "u8" 1 (bytes-byte 254))))
+         (sm (at (down s (ok (fp/rt-qgemm s one smw one 1 1 1))) 0)))
+    (check (f64= sm -448.0) (cat "scalar QGEMM: " (str sm)))
+    (near (down s ref) (down s g) 0.00005 "FP32 QGEMM reference")
+    (near (down s refb) (down s gb) 0.00005 "BF16 QGEMM reference")
+    (check (not (f64= nan-out nan-out)) "QGEMM must propagate E4M3FN NaN")
+    (check (eq 'err (car (fp/rt-qgemm s a w sc m n (fx+ k 1)))) "QGEMM rejects inconsistent K")
+    (check (eq 'err (car (fp/rt-qgemm s a w w m n k))) "QGEMM rejects U8 scales")
+    (check (eq 'err (car (fp/rt-qgemm s a w one m n k))) "QGEMM rejects short scales")
+    (check (eq 'err (car (fp/rt-qgemm s w w sc m n k))) "QGEMM rejects U8 activations")
+    (check (eq 'err (car (fp/rt-qgemm s a w32 sc m n k))) "QGEMM rejects unpacked weights")
+    t))
+
+;; Generates asymmetric signed normal FP8 values with nonzero mantissas and varied exponents.
+(def- wide-code ((x i64)) -> i64
+  (fx+ (fxand (fxshr x 13) 128) (fx+ 8 (fxmod (fxshr x 24) 56))))
+
+;; Advances independent activation and weight streams without using low-period low bits.
+(def- wide-next ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Fills activation bytes' exact F32 values; BF16 can also represent every one.
+(def- wide-activations ((v !f32-vec) (i i64) (x i64)) -> !f32-vec
+  (if (fx= i (len v)) v
+    (let (((next !f32-vec) (put v i (expected-code (wide-code x)))))
+      (wide-activations next (fx+ i 1) (wide-next x)))))
+
+;; Fills the weight handle with raw normal bytes, avoiding a packer's rounding in the oracle.
+(def- wide-weights ((v !u8-vec) (i i64) (x i64)) -> !u8-vec
+  (if (fx= i (len v)) v
+    (let (((next !u8-vec) (put v i (wide-code x))))
+      (wide-weights next (fx+ i 1) (wide-next x)))))
+
+;; Varies exact per-column scales to detect mistakes in the post-MMA epilogue.
+(def- wide-scales ((v !f32-vec) (i i64)) -> !f32-vec
+  (if (fx= i (len v)) v
+    (let (((next !f32-vec) (put v i (f64/ (f64 (fxshl 1 (fxmod i 5))) 4.0))))
+      (wide-scales next (fx+ i 1)))))
+
+;; Computes a binary64 reference and the sum of absolute products, even for near-zero dots.
+(def- wide-dot ((a f32-vec) (w u8-vec) (ai i64) (wi i64) (left i64) (scale f64)
+                 (sum f64) (mass f64)) -> (pair f64 f64)
+  (if (fx= left 0) (cons sum mass)
+    (let ((p (f64* (at a ai) (f64* scale (expected-code (at w wi))))))
+      (wide-dot a w (fx+ ai 1) (fx+ wi 1) (fx- left 1) scale (f64+ sum p) (f64+ mass (num/f64-abs p))))))
+
+;; Checks each output against its own magnitude bound, so cancellation cannot hide a lane error.
+(def- wide-check ((a f32-vec) (w u8-vec) (sc f32-vec) (v f32-vec) (k i64) (i i64) (tol f64)) -> bool
+  (if (fx= i (len v)) t
+    (let* ((n (len sc)) (col (fxmod i n))
+           (ref (wide-dot a w (fx* (fx/ i n) k) (fx* col k) k (at sc col) 0.0 0.0))
+           (err (f64/ (num/f64-abs (f64- (car ref) (at v i))) (cdr ref))))
+      (check (f64< err tol) (cat "wide QGEMM lane " (str i) ": normalized error " (str err)))
+      (wide-check a w sc v k (fx+ i 1) tol))))
+
+;; Stresses both warp halves and 32 K-steps with exact operands but nontrivial accumulation.
+(def- wide-test ((s rt/RtSession) (tol f64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 16) (n 32) (k 1024)
+         (a (wide-activations (f32-vec-make (fx* m k) 0.0) 0 193))
+         (w (wide-weights (u8-vec-make (fx* n k) 0) 0 689))
+         (sc (wide-scales (f32-vec-make n 0.0) 0))
+         (ap (ok (rt/rt-upload-f32 s a)))
+         (bp (ok (rt/rt-cast s 'bf16 ap)))
+         (wp (ok (rt/rt-upload-bytes s "u8" (len w) w)))
+         (sp (ok (rt/rt-upload-f32 s sc)))
+         (av (down s (ok (fp/rt-qgemm s ap wp sp m n k))))
+         (bv (down s (ok (fp/rt-qgemm s bp wp sp m n k)))))
+    (check (and (fx= (len av) (fx* m n)) (fx= (len bv) (fx* m n))) "wide QGEMM output shape")
+    (wide-check a w sc av k 0 tol)
+    (wide-check a w sc bv k 0 tol)))
+
+;; Builds a complete DLRM forward: TBE, bottom projection, interaction, top MLP, and sigmoid.
+(def- dlrm-lines () -> (list str)
+  (list (fp/tbe-plan-line "p:4" "p:5" "p:1" "p:2" "p:3" "p:6" 2 2 17 1)
+        (fp/qgemm-plan-line "p:0" "p:7" "p:8" 2 17 33)
+        "GEMM_EPI relu r:1 r:1 none r:1 2 17 0 0 0"
+        "INTERACT_DOT_FWD r:2 r:0 2 2 17"
+        (fp/qgemm-plan-line "r:3" "p:9" "p:10" 2 9 20)
+        "GEMM_EPI relu r:4 r:4 none r:4 2 9 0 0 0"
+        (fp/qgemm-plan-line "r:5" "p:11" "p:12" 2 1 9)
+        "GEMM_EPI sigmoid r:6 r:6 none r:6 2 1 0 0 0"))
+
+;; Returns packed projection handles in plan input order.
+(def- weight-pair ((s rt/RtSession) (n i64) (k i64) (seed i64)) -> (list i64) (!io !fs !net !try)
+  (let* ((h (ok (rt/rt-upload-f32 s (sample-values (fx* n k) seed 0.001))))
+         (p (ok (fp/rt-pack s h n k))))
+    (list (car p) (cdr p))))
+
+;; Runs a graph and donates the previous output so replay exercises normal handle lifetimes.
+(def- replay ((s rt/RtSession) (p i64) (base (list i64)) (x i64) (prev (list i64)) (n i64)) -> (list i64)
+  (!io !net !try)
+  (if (fx= n 0) prev
+    (replay s p base x (ok (rt/rt-plan-run s p (cons x base) prev)) (fx- n 1))))
+
+;; Replays an aligned QGEMM with representable then nonrepresentable activations,
+;; so an eligible native backend must re-evaluate its lossless guard at replay.
+(def- aligned-replay-test ((s rt/RtSession) (gpu bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 16) (n 16) (k 64)
+         (a (ok (rt/rt-upload-f32 s (ternary (fx* m k) 27 1.25))))
+         (b (ok (rt/rt-upload-f32 s (sample-values (fx* m k) 31 0.003))))
+         (wref (ok (rt/rt-upload-f32 s (ternary (fx* n k) 99 0.5))))
+         (packed (ok (fp/rt-pack s wref n k)))
+         (inputs (list (car packed) (cdr packed)))
+         (p (ok (rt/rt-plan-create s 3 (list 0) (list (fp/qgemm-plan-line "p:0" "p:1" "p:2" m n k)))))
+         (first (replay s p inputs a nil 1))
+         (refa (ok (rt/rt-gemm s a wref m n k nil t))))
+    (near (down s refa) (down s (car first)) 0.00005 "aligned capture reference")
+    (let* ((next (replay s p inputs b first 2)) (refb (ok (rt/rt-gemm s b wref m n k nil t)))
+           (info (ok (rt/rt-plan-info s p))))
+      (near (down s refb) (down s (car next)) 0.00005 "aligned fallback replay reference")
+      (if gpu (check (fx>= (po/plan-info-int info "replays") 2) info) t)
+      (ok (rt/rt-plan-free s p))
+      t)))
+
+;; Exercises mixed CSR widths, empty bags, weighted mean, and changed inputs during replay.
+(def- dlrm-test ((s rt/RtSession) (gpu bool)) -> (list f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((x (ok (rt/rt-upload-f32 s (sample-values 66 17 0.01))))
+         (x2 (ok (rt/rt-upload-f32 s (sample-values 66 111 -0.02))))
+         (ro (ok (rt/rt-upload-i64 s (i64-vec-from-list (list 0 2 4)))))
+         (idx (ok (rt/rt-upload-i32 s (i32-vec-from-list (list 0 1 1 0)))))
+         (bo (ok (rt/rt-upload-i64 s (i64-vec-from-list (list 0 2 2 3 4)))))
+         (ps (ok (rt/rt-upload-f32 s (f32-vec-from-list (list 1.0 0.5 1.0 -0.25)))))
+         (tbl (weight-pair s 4 17 33))
+         (base (append (list ro idx bo (car tbl) (cadr tbl) ps)
+                       (weight-pair s 17 33 35) (weight-pair s 9 20 41) (weight-pair s 1 9 49)))
+         (plan (ok (rt/rt-plan-create s 13 (list 7) (dlrm-lines))))
+         (first (replay s plan base x nil 1))
+         (a (down s (car first)))
+         (next (replay s plan base x2 first 12))
+         (b (down s (car next)))
+         (info (ok (rt/rt-plan-info s plan))))
+    (check (not (equal a b)) "changing a plan input must change output")
+    (if gpu
+      (check (and (fx= (po/plan-info-int info "cgraph") 1) (fx>= (po/plan-info-int info "captures") 1)
+                  (fx>= (po/plan-info-int info "replays") 10)) (cat "real CUDA Graph replay: " info))
+      t)
+    (ok (rt/rt-plan-free s plan))
+    (print (cat "[PASS] DLRM " (rt/rtsession-backend s) " " info))
+    (list a b)))
+
+;; Runs the default suite in a scoped epoch and returns the raw CUDA architecture with its DLRM results.
+(def- suite ((bin str) (backend str)) -> (pair str (list f32-vec)) (!io !fs !fs-ro !net !exec !try)
+  (let* ((s (ok (rt/rt-start bin backend)))
+         (cuda (equal backend "cuda"))
+         (res (xa-try (lambda ()
+                        (check (equal backend (rt/rtsession-backend s)) "wrong daemon backend")
+                        (let ((out (ok (rt/with-ml-epoch s (lambda ()
+                                                           (table-test s)
+                                                           (empty-table-test s)
+                                                           (gemm-test s 17 19 33 nil)
+                                                           (gemm-test s 16 16 32 t)
+                                                           (gemm-test s 16 16 32 nil)
+                                                           (wide-test s 0.00001)
+                                                           (aligned-replay-test s cuda)
+                                                           (dlrm-test s cuda)) nil)))
+                              (info (ok (rt/rt-info s))))
+                          (check (equal (get info "active_handles") "0") "active_handles == 0")
+                          (check (equal (get info "fp8_qgemm") (if cuda "portable" "none")) "default QGEMM dispatch")
+                          (cons (get info "sm_arch") out))))))
+    (ok (rt/rt-stop s))
+    (check (eq (at res 0) 'ok) (str (at res 1)))
+    (at res 1)))
+
+;; Quotes the executable path as one shell word, even when it contains spaces or quotes.
+(def- shell-path ((path str)) -> str
+  (cat "'" (s/replace-all path "'" "'\"'\"'") "'"))
+
+;; The test, not the caller's shell, enables graph capture. Scope overrides to this daemon only.
+(def- launcher ((dir str) (bin str) (mode sym)) -> str (!fs !try)
+  (let* ((path (sh/path-join dir (cat "daemon-" (str mode))))
+         (fp8-env (cond
+                    ((eq mode 'portable) "unset ALIEN_ML_FP8_NATIVE\n")
+                    ((eq mode 'mma) "export ALIEN_ML_FP8_NATIVE=1 ALIEN_ML_FP8_LT=0\n")
+                    (t "export ALIEN_ML_FP8_NATIVE=1\n"))))
+    (check (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\n" fp8-env
+                                      "exec " (shell-path bin) " \"$@\"\n") 448) "write CUDA test launcher")
+    path))
+
+;; Distinguishes the two eager Lt launches from native MMA and tests guard failure under replay.
+(def- native-check ((s rt/RtSession) (mode sym) (lt-policy sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((before (s/parse-int-strict (get (ok (rt/rt-info s)) "cublas_calls")))
+         (_w (wide-test s 0.001))
+         (info (ok (rt/rt-info s)))
+         (after (s/parse-int-strict (get info "cublas_calls"))))
+    (check (not (or (null before) (null after))) "missing cuBLAS launch count")
+    (check (equal (get info "fp8_qgemm") "native") "opt-in did not load native FP8 PTX")
+    (let ((calls (fx- after before)))
+      (cond
+        ((eq mode 'mma) (check (fx= calls 0) "MMA-only test launched cuBLASLt")
+         (print "[PASS] native MMA wide FP8 numerics (F32 and BF16)"))
+        ((eq lt-policy 'disabled) (check (fx= calls 0) "disabled cuBLASLt was used")
+         (print "[SKIP] native cuBLASLt FP8: disabled by environment"))
+        ((fx= calls 2) (print "[PASS] native cuBLASLt wide FP8 numerics (F32 and BF16)"))
+        ((and (fx= calls 0) (not (eq lt-policy 'required)))
+         (print "[SKIP] native cuBLASLt FP8: no workspace-free heuristic for the fixture"))
+        (t (error (cat "expected two cuBLASLt FP8 launches, got " (str calls))))))
+    (aligned-replay-test s t)))
+
+;; Releases the native session even when a numerical, dispatch, or replay check fails.
+(def- native-suite ((bin str) (mode sym) (lt-policy sym)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((s (ok (rt/rt-start bin "cuda")))
+         (r (xa-try (lambda ()
+                      (ok (rt/with-ml-epoch s (lambda () (native-check s mode lt-policy)) nil))
+                      (check (equal (get (ok (rt/rt-info s)) "active_handles") "0") "native test leaked handles")))))
+    (ok (rt/rt-stop s))
+    (check (eq (at r 0) 'ok) (str (at r 1)))))
+
+;; Treats explicit Lt opt-in as a certification requirement, subject to the global opt-out.
+(def- native-lt-policy () -> sym !exec
+  (let ((opt (sh/getenv-or "ALIEN_ML_FP8_LT" "")))
+    (cond
+      ((or (equal opt "0") (equal (sh/getenv-or "ALIEN_ML_NO_CUBLASLT_GEMM" "0") "1")) 'disabled)
+      ((equal opt "1") 'required)
+      (t 'optional))))
+
+;; Native arithmetic certification requires both explicit opt-in and physical sm_89+ hardware.
+(def- maybe-native ((bin str) (dir str) (arch str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((cap (if (s/starts-with arch "sm_") (s/parse-int-strict (sub arch 3 (len arch))) nil)))
+    (cond
+      ((or (null cap) (fx< cap 89)) (print (cat "[SKIP] native FP8 CUDA: sm_89+ required, found " arch)))
+      ((not (equal (sh/getenv-or "ALIEN_ML_FP8_NATIVE" "0") "1"))
+       (print "[SKIP] native FP8 CUDA: set ALIEN_ML_FP8_NATIVE=1 to certify opt-in tensor cores"))
+      (t (native-suite (launcher dir bin 'mma) 'mma 'disabled)
+       (native-suite (launcher dir bin 'lt) 'lt (native-lt-policy))))
+    t))
+
+;; Resolves only a caller-supplied executable or the source-fingerprinted build cache.
+(def- daemon () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Requires real captures and replay with changed DLRM inputs before emitting the silicon marker.
+(def- live-test ((bin str) (dir str) (cpu (list f32-vec))) -> bool (!io !fs !fs-ro !net !exec !try)
+  (check (not (equal (sh/getenv-or "ALIEN_ML_ALLOW_MOCK" "0") "1")) "live CUDA cannot allow a mock")
+  (check (sh/exec-p "/bin/sh") "FP8 CUDA test launcher needs /bin/sh")
+  (let* ((res (suite (launcher dir bin 'portable) "cuda")) (gpu (cdr res)))
+    (near (car cpu) (car gpu) 0.00001 "DLRM first-run CPU/CUDA parity")
+    (near (cadr cpu) (cadr gpu) 0.00001 "DLRM updated-input graph CPU/CUDA parity")
+    (maybe-native bin dir (car res))
+    (print "M13_FP8_CUDA_GRAPH_PASSED")
+    t))
+
+;; Runs the independent gates with scratch cleanup even on a failing assertion.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (print "[SKIP] FP8 RecSys: cc not found")
+      (let* ((dir (sh/mktemp-dir "alien-fp8"))
+             (r (xa-try (lambda ()
+                          (codec-and-ptx cc dir)
+                          (let* ((bin (daemon)) (cpu (cdr (suite bin "cpu"))))
+                            (if (equal (sh/getenv-or "ALIEN_ML_FP8_GPU" "0") "1")
+                              (live-test bin dir cpu)
+                              (print "[SKIP] live FP8 CUDA: set ALIEN_ML_FP8_GPU=1 within an exclusive GPU allocation")))))))
+        (sh/rm-rf dir)
+        (check (eq (at r 0) 'ok) (str (at r 1)))
+        (print "M13_FP8_RECSYS_PASSED"))))
+  0)

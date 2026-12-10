@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 B2: a default method is a slot like any other: the thunk calls the impl's inherited helper.
+(trait (Greet s) (who ((x s)) -> str) (def hello ((x s)) -> str (cat "hello " (who x))))
+(struct P (n str))
+(impl (Greet P) (def who ((x P)) -> str (P-n x)))
+(def main () -> str (let ((g (pack-dyn Greet (make-P "ann")))) (hello g)))

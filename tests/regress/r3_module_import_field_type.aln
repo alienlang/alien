@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; A 1-field module struct referencing an imported type must not register a bogus 2nd field accessor.
+(module a
+  (export Real)
+  (type Real f64))
+
+(module c
+  (export wrap-real)
+  (def wrap-real () 99))
+
+(module b
+  (export Wrap make-wrap wrap-x call-c)
+  (import a)
+  (import c)
+  (struct Wrap (x Real))
+  (def call-c () (wrap-real)))
+
+(module d
+  (export Wrap2 make-wrap2 wrap2-x call-c2)
+  (import a :only (Real))
+  (import c)
+  (struct Wrap2 (x Real))
+  (def call-c2 () (wrap-real)))
+
+(import b)
+(import d)
+
+;; Exercises both unqualified and :only imported types in 1-field structs alongside imported wrap-real.
+(def main ()
+  (list (wrap-x (make-wrap 2.5)) (call-c) (wrap2-x (make-wrap2 3.5)) (call-c2)))

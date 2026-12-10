@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: Exact struct, record and scalar types are admissible against any.
+(struct Pt (x i64) (y i64))
+(type Cfg (record (:name str) (:port :opt i64)))
+(def f (v) (match v ((: p Pt) (pt-y p)) ((: c Cfg) (len (get c ':name))) ((: n i64) n) ((: b bool) (if b 1 0)) (_ -1)))
+(def main () (list (f (make-pt 1 2)) (f (map ':name "ab")) (f (map ':name "ab" ':port "x")) (f 9) (f t) (f nil) (f "s")))

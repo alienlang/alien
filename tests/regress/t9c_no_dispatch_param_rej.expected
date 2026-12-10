@@ -1,0 +1,1 @@
+COMPILE-ERROR: Trait error: method mk of trait mk must take a parameter of type a

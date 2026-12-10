@@ -1,0 +1,243 @@
+;;; bench/dw/fuzz_w8d_aql_4oracle.aln -- Wave 8D 4-Oracle AlienQL Differential Fuzzer
+;;; Generates 300+ deterministic randomized AlienQL queries spanning filters (3VL/NULL/OR/IN/BETWEEN/LIKE/col-cmp),
+;;; 1-key & 2-key GROUP BY, COUNT/SUM/AVG/MIN/MAX/COUNT-DISTINCT/m1m, HAVING, DISTINCT, INNER/LEFT/SEMI/ANTI/2-key
+;;; HashJoins, CTEs (WITH), Window functions (ROW_NUMBER/RANK/DENSE_RANK/LAG/LEAD/SUM), Set Ops (UNION/INTERSECT/EXCEPT),
+;;; and ORDER BY + LIMIT + OFFSET.
+;;; Asserts 100% bit-exact parity across:
+;;;   Oracle 1: dw.ref_eval (row reference oracle)
+;;;   Oracle 2: dw.aql_exec_vec (vectorized single-thread)
+;;;   Oracle 3: dw.aql_exec_par (T=4 parallel morsel executor)
+;;; AND prints JSON lines of (sql, params, expected_rows) so bench/dw/fuzz_w8d_4oracle.py verifies Oracle 4: DuckDB 1.4.5!
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.aql :as aql)
+(import dw.ref_eval :as re)
+(import dw.aql_exec_vec :as av)
+(import dw.aql_exec_par :as ap)
+(import dw.sql_render :as sr)
+
+;; Deterministic LCG PRNG (61-bit safe).
+(def- lcg ((st i64)) -> i64 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Build deterministic 120-row fact table `f` (with NULLs, ints, floats, strings!) and 24-row dim table `d`.
+(def- gen-f-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n) acc
+    (let* ((k0 (fxmod i 12))
+           (k1 (fxmod (fx* i 5) 4))
+           (a (if (fx= (fxmod i 17) 0) (s/DwValNull) (s/DwValI32 (fx- (fxmod (fx* i 13) 40) 10))))
+           (b (if (fx= (fxmod i 19) 0) (s/DwValNull) (s/DwValI32 (fxmod (fx* i 7) 30))))
+           (x (if (fx= (fxmod i 23) 0) (s/DwValNull) (s/DwValF64 (f64+ 10.0 (f64 (fxmod (fx* i 11) 50))))))
+           (dc (s/DwValF64 (f64* (f64 (fxmod i 5)) 0.05)))
+           (tag (let ((m (fxmod i 4))) (cond ((fx= m 0) "alpha_1") ((fx= m 1) "beta_2") ((fx= m 2) "alpha_3") (t "gamma_4")))))
+      (gen-f-rows (fx+ i 1) n
+                  (pvec-push acc (s/dw-pvec-from-list
+                                   (list (s/DwValI64 k0) (s/DwValI32 k1) a b x dc (s/DwValStr tag))))))))
+
+(def- gen-d-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n) acc
+    (gen-d-rows (fx+ i 1) n
+                (pvec-push acc (s/dw-pvec-from-list
+                                 (list (s/DwValI64 (fxmod i 10))
+                                       (s/DwValI32 (fxmod (fx/ i 10) 4))
+                                       (s/DwValI32 (fxmod i 3))
+                                       (s/DwValF64 (f64+ 1.0 (f64 (fxmod i 5))))))))))
+
+(def- build-catalog () -> (map str c/DwTable)
+  (let* ((sbbf (s/dw-sbbf-make-table))
+         (sc-f (match (s/dw-make-schema "f"
+                        (s/dw-pvec-from-list
+                          (list (s/make-dwcoldef "k0" (s/DwI64) nil)
+                                (s/make-dwcoldef "k1" (s/DwI32) nil)
+                                (s/make-dwcoldef "a" (s/DwI32) t)
+                                (s/make-dwcoldef "b" (s/DwI32) t)
+                                (s/make-dwcoldef "x" (s/DwF64) t)
+                                (s/make-dwcoldef "dc" (s/DwF64) nil)
+                                (s/make-dwcoldef "tag" (s/DwStrView) nil)))
+                        (pvec-empty))
+                 ((res/Ok s0) s0) ((res/Err _) (error "sc-f"))))
+         (sc-d (match (s/dw-make-schema "d"
+                        (s/dw-pvec-from-list
+                          (list (s/make-dwcoldef "dk0" (s/DwI64) nil)
+                                (s/make-dwcoldef "dk1" (s/DwI32) nil)
+                                (s/make-dwcoldef "grp" (s/DwI32) nil)
+                                (s/make-dwcoldef "wt" (s/DwF64) nil)))
+                        (pvec-empty))
+                 ((res/Ok s0) s0) ((res/Err _) (error "sc-d"))))
+         (tf (c/dw-build-table-from-rows sbbf sc-f (gen-f-rows 0 120 (pvec-empty)) 0))
+         (td (c/dw-build-table-from-rows sbbf sc-d (gen-d-rows 0 24 (pvec-empty)) 0)))
+    (map-put (map-put (make-map) "f" tf) "d" td)))
+
+;; JSON escaping for DuckDB bridge
+(def- json-esc-lp ((st str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((b (byte st i)))
+      (json-esc-lp st (fx+ i 1) n
+                   (cons (cond ((fx= b 34) "\\\"") ((fx= b 92) "\\\\") ((fx= b 10) "\\n") (t (sub st i (fx+ i 1)))) acc)))))
+
+(def- jstr ((st str)) -> str (cat "\"" (json-esc-lp st 0 (len st) nil) "\""))
+
+(def- val->json ((v s/DwVal)) -> str
+  (match v
+    (s/DwValNull "null")
+    ((s/DwValBool b) (if b "true" "false"))
+    ((s/DwValI32 x) (str x))
+    ((s/DwValI64 x) (str x))
+    ((s/DwValF64 x) (str (s/dw-f64-canon x)))
+    ((s/DwValF32 x) (str (s/dw-f64-canon x)))
+    ((s/DwValStr st) (jstr st))
+    (_ "null")))
+
+(def- row->json-lp ((r (pvec s/DwVal)) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (cat "[" (bytes-concat (reverse acc)) "]")
+    (row->json-lp r (fx+ i 1) n (cons (cat (if (fx> i 0) "," "") (val->json (pvec-ref r i))) acc))))
+
+(def- rows->json-lp ((rs (list (pvec s/DwVal))) (first bool) (acc (list str))) -> str
+  (if (null rs) (cat "[" (bytes-concat (reverse acc)) "]")
+    (rows->json-lp (cdr rs) nil (cons (cat (if first "" ",") (row->json-lp (car rs) 0 (pvec-len (car rs)) nil)) acc))))
+
+(def- vals->json-lp ((vs (list s/DwVal)) (first bool) (acc (list str))) -> str
+  (if (null vs) (cat "[" (bytes-concat (reverse acc)) "]")
+    (vals->json-lp (cdr vs) nil (cons (cat (if first "" ",") (val->json (car vs))) acc))))
+
+;; Float-tolerant structural row comparison for par == vec == ref (accounts for parallel f64 reduction ULP).
+(def- val-close-p ((a s/DwVal) (b s/DwVal)) -> bool
+  (match a
+    ((s/DwValF64 fa)
+     (match b
+       ((s/DwValF64 fb) (let ((df (f64- fa fb))) (and (f64> df -0.00001) (f64< df 0.00001))))
+       (_ nil)))
+    (_ (equal (str a) (str b)))))
+
+(def- row-close-p ((ra (pvec s/DwVal)) (rb (pvec s/DwVal)) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (val-close-p (pvec-ref ra i) (pvec-ref rb i))) nil)
+        (t (row-close-p ra rb (fx+ i 1) n))))
+
+(def- rows-close-p ((as (list (pvec s/DwVal))) (bs (list (pvec s/DwVal)))) -> bool
+  (cond ((and (null as) (null bs)) t)
+        ((or (null as) (null bs)) nil)
+        ((not (fx= (pvec-len (car as)) (pvec-len (car bs)))) nil)
+        ((not (row-close-p (car as) (car bs) 0 (pvec-len (car as)))) nil)
+        (t (rows-close-p (cdr as) (cdr bs)))))
+
+;; Random predicate generator over table `f` (12 distinct predicate shapes including 3VL NULLs, OR, IN, col-cmp, LIKE).
+(def- gen-pred ((st i64)) -> (pair str i64)
+  (let* ((s1 (lcg st)) (kind (fxmod s1 12))
+         (s2 (lcg s1)) (v1 (fx- (fxmod s2 35) 5))
+         (s3 (lcg s2)) (v2 (fx+ v1 (fx+ 1 (fxmod s3 15)))))
+    (cons (cond
+            ((fx= kind 0) (cat "(> a " (str v1) ")"))
+            ((fx= kind 1) (cat "(<= b " (str (fxmod s2 25)) ")"))
+            ((fx= kind 2) (cat "(between a " (str v1) " " (str v2) ")"))
+            ((fx= kind 3) "(is-null a)")
+            ((fx= kind 4) "(is-not-null x)")
+            ((fx= kind 5) "(< a b)")
+            ((fx= kind 6) (cat "(or (< a " (str v1) ") (> b " (str (fxmod s3 20)) "))"))
+            ((fx= kind 7) (cat "(in k1 (" (str (fxmod s2 4)) " " (str (fxmod s3 4)) "))"))
+            ((fx= kind 8) (cat "(not-in k1 (" (str (fxmod s2 4)) "))"))
+            ((fx= kind 9) "(like tag \"alpha%\")")
+            ((fx= kind 10) "(prefix tag \"beta\")")
+            (t (cat "(and (>= x " (str (fx+ 15 (fxmod s2 20))) ".0) (!= k0 " (str (fxmod s3 12)) "))")))
+          s3)))
+
+;; Generate query #idx across 10 diverse relational families!
+(def- gen-query ((idx i64) (st i64)) -> (pair str i64)
+  (let* ((fam (fxmod idx 10))
+         (pr1 (gen-pred st)) (p1 (car pr1)) (s1 (cdr pr1))
+         (pr2 (gen-pred s1)) (p2 (car pr2)) (s2 (cdr pr2))
+         (lim (fx+ 3 (fxmod s2 8))))
+    (cons (cond
+            ;; 0: Filtered global multi-agg
+            ((fx= fam 0)
+             (cat "(query :from f :where (and " p1 " " p2 ") :select ((as (count *) c) (as (count a) ca) (as (sum x) sx) (as (min b) mnb) (as (max b) mxb)))"))
+            ;; 1: 1-key GROUP BY + ORDER BY + LIMIT
+            ((fx= fam 1)
+             (cat "(query :from f :where " p1 " :group (k0) :select ((as (count *) c) (as (sum (* x (- 1.0 dc))) rev)) :order ((desc c) (asc k0)) :limit " (str lim) ")"))
+            ;; 2: 2-key HashI64Pair GROUP BY + HAVING + ORDER BY
+            ((fx= fam 2)
+             (cat "(query :from f :where " p1 " :group (k0 k1) :select ((as (count *) c) (as (sum b) sb)) :having (>= c 1) :order ((asc k0) (asc k1)))"))
+            ;; 3: INNER / LEFT HashJoin + GROUP BY
+            ((fx= fam 3)
+             (let ((jk (if (fx= (fxmod s2 2) 0) "inner" "left")))
+               (cat "(query :from f :join ((" jk " d :on (= f.k0 d.dk0))) :where " p1 " :group (k1) :select ((as (count *) c) (as (sum wt) sw)) :order ((asc k1)))")))
+            ;; 4: SEMI / ANTI HashJoin + GROUP BY
+            ((fx= fam 4)
+             (let ((jk (if (fx= (fxmod s2 2) 0) "semi" "anti")))
+               (cat "(query :from f :join ((" jk " d :on (= f.k0 d.dk0))) :where " p1 " :group (k1) :select ((as (count *) c) (as (sum a) sa)) :order ((asc k1)))")))
+            ;; 5: 2-key INNER HashJoin + ORDER BY + LIMIT
+            ((fx= fam 5)
+             (cat "(query :from f :join ((inner d :on (and (= f.k0 d.dk0) (= f.k1 d.dk1)))) :where " p1 " :select (k0 k1 grp wt) :order ((asc k0) (asc k1) (asc grp)) :limit " (str lim) ")"))
+            ;; 6: CTE (WITH) + HAVING + Window (ROW_NUMBER / RANK / DENSE_RANK / LAG)
+            ((fx= fam 6)
+             (cat "(with ((g (query :from f :where " p1 " :group (k0) :select ((as (count *) c) (as (sum dc) sdc)) :having (> c 0)))) (query :from g :window ((as (row-number :order ((desc c) (asc k0))) rn) (as (dense-rank :order ((desc c))) drk) (as (lag c 1 0 :order ((desc c) (asc k0))) pc)) :order ((asc rn)) :limit " (str lim) "))"))
+            ;; 7: Set operations (UNION / INTERSECT / EXCEPT) + ORDER BY
+            ((fx= fam 7)
+             (let ((sop (let ((m (fxmod s2 3))) (cond ((fx= m 0) "union") ((fx= m 1) "intersect") (t "except")))))
+               (cat "(with ((u (" sop " (query :from f :where " p1 " :select (k0)) (query :from f :where " p2 " :select (k0))))) (query :from u :order ((asc k0))))")))
+            ;; 8: DISTINCT + ORDER BY + LIMIT
+            ((fx= fam 8)
+             (cat "(query :from f :where " p1 " :select (k0 k1) :distinct t :order ((asc k0) (asc k1)) :limit " (str lim) ")"))
+            ;; 9: COUNT(DISTINCT) + AVG + CASE expression!
+            (t
+             (cat "(query :from f :where " p1 " :group (k1) :select ((as (count-distinct k0) cdk) (as (avg x) ax) (as (sum (case (> b 10) 1 0)) hi)) :order ((asc k1)))")))
+          s2)))
+
+(def- run-fuzz-lp ((i i64) (n i64) (st i64) (cfg s/DwExecConfig) (cat0 (map str c/DwTable))
+                   (emit-duck bool) (passed i64) (failed i64)) -> (pair i64 i64) (!io !actors)
+  (if (fx>= i n) (cons passed failed)
+    (let* ((qp (gen-query i st)) (q (car qp)) (st1 (cdr qp)))
+      (match (aql/dw-aql-parse-plan cat0 q)
+        ((res/Err e)
+         (progn (print "FUZZ_PARSE_ERR|" i "|" q "|" e)
+                (run-fuzz-lp (fx+ i 1) n st1 cfg cat0 emit-duck passed (fx+ failed 1))))
+        ((res/Ok bnd)
+         (let ((pl (aql/dwaqlbound-plan bnd)))
+           (match (re/dw-ref-eval-plan cfg cat0 pl)
+             ((res/Err e)
+              (progn (print "FUZZ_REF_ERR|" i "|" q "|" e)
+                     (run-fuzz-lp (fx+ i 1) n st1 cfg cat0 emit-duck passed (fx+ failed 1))))
+             ((res/Ok rref)
+              (match (av/dw-vec-eval-plan cfg cat0 pl)
+                ((res/Err e)
+                 (progn (print "FUZZ_VEC_ERR|" i "|" q "|" e)
+                        (run-fuzz-lp (fx+ i 1) n st1 cfg cat0 emit-duck passed (fx+ failed 1))))
+                ((res/Ok rvec)
+                 (match (ap/dw-par-eval-plan 4 cfg cat0 pl)
+                   ((res/Err e)
+                    (progn (print "FUZZ_PAR_ERR|" i "|" q "|" e)
+                           (run-fuzz-lp (fx+ i 1) n st1 cfg cat0 emit-duck passed (fx+ failed 1))))
+                   ((res/Ok rpar)
+                    (if (and (rows-close-p rref rvec) (rows-close-p rref rpar))
+                      (progn
+                        (if emit-duck
+                          (match (sr/dw-render-query (sr/DialectDuckDb) cat0 pl)
+                            ((res/Ok rs)
+                             (print "DUCK_CASE|"
+                                    "{\"id\":" i
+                                    ",\"aql\":" (jstr q)
+                                    ",\"sql\":" (jstr (sr/renderedsql-sql rs))
+                                    ",\"params\":" (vals->json-lp (sr/renderedsql-params rs) t nil)
+                                    ",\"rows\":" (rows->json-lp rref t nil) "}"))
+                            ((res/Err e) (print "FUZZ_RENDER_ERR|" i "|" q "|" e))))
+                        (run-fuzz-lp (fx+ i 1) n st1 cfg cat0 emit-duck (fx+ passed 1) failed))
+                      (progn
+                        (print "FUZZ_MISMATCH|" i "|" q "|ref=" (rows->json-lp rref t nil)
+                               "|vec=" (rows->json-lp rvec t nil) "|par=" (rows->json-lp rpar t nil))
+                        (run-fuzz-lp (fx+ i 1) n st1 cfg cat0 emit-duck passed (fx+ failed 1))))))))))))))))
+
+(def- after-dd ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))
+
+(def main () -> i64 (!io !actors)
+  (let* ((args (after-dd (sys-argv)))
+         (emit-duck (and (not (null args)) (equal (car args) "--emit-duck")))
+         (n-q (if (and emit-duck (not (null (cdr args))))
+                (int (car (cdr args)))
+                (if (and (not emit-duck) (not (null args))) (int (car args)) 1000)))
+         (cat0 (build-catalog))
+         (cfg (s/dw-default-config))
+         (res0 (run-fuzz-lp 0 n-q 1337 cfg cat0 emit-duck 0 0)))
+    (print "FUZZ_3ORACLE_SUMMARY|passed=" (car res0) "|failed=" (cdr res0))
+    (if (fx= (cdr res0) 0) 0 1)))

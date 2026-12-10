@@ -1,0 +1,34 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-1 R21: a closed union element type whose member is an application of a parameterized user type
+;; (`(Box i64)`, `(Opt i64)`) under a container return (`-> (list (or (Box i64) str))`) is a type, not an
+;; `(or ...)` refinement predicate. The reader folds symbol case, so only the declarations tell `(box i64)`
+;; apart from a predicate call; predicate disjunctions such as `(or (= n 1) (= n 2))` stay refinements.
+(struct (Box a) (v a))
+
+(data (Opt a) (Non) (Som (v a)))
+
+(type (Pair2 a) (pair a a))
+
+;; Union element types built from a generic struct, an ADT and a generic alias.
+(def boxes ((n i64)) -> (list (or (Box i64) str))
+  (list (make-Box n) "tag"))
+
+(def opts ((n i64)) -> (vec (or (Opt i64) str))
+  (vec (Som n) "tag" (Non)))
+
+(def pairs ((n i64)) -> (list (or (Pair2 i64) sym))
+  (list (cons n n) (quote k)))
+
+;; A predicate disjunction over parameters is still a refinement on the bare container.
+(def pick ((n i64)) -> (list (or (= n 1) (= n 2)))
+  (list n))
+
+;; Sums the union elements back out through flow narrowing.
+(def box-sum ((xs (list (or (Box i64) str)))) -> i64
+  (if (null xs)
+    0
+    (let ((x (car xs)))
+      (+ (if (stringp x) (string-length x) (Box-v x)) (box-sum (cdr xs))))))
+
+(def main () -> (list i64)
+  (list (box-sum (boxes 4)) (len (opts 2)) (len (pairs 3)) (car (pick 5))))

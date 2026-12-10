@@ -1,0 +1,130 @@
+;;; tests/db/r93_sql_storage_regress_test.aln -- Round 93+ regressions for AlienDB SQL rendering (render only)
+;;; Run with: build/alien --lib-dir lib --file tests/db/r93_sql_storage_regress_test.aln --run main
+;;;
+;;; AlienDB executes AlienQL only; db.sql_render emits SQL for external databases and exports. Kept regressions:
+;;; (1) db.sql_render quoted only a short keyword list, so a column named left, with, when, unique, cross,
+;;;     using, glob, cast or full was rendered bare (and to, window, grant broke PostgreSQL DDL).
+;;; (3) Round 95: if and raise went unquoted, and CHECK string, f64 and t/nil literals rendered inconsistently.
+;;; (4) Round 97: db-render-ddl emitted a bare CHECK atom without parentheses (CHECK active, CHECK TRUE), which sqlite3
+;;;     and PostgreSQL reject.
+;;; (7) Round 97: a CHECK string literal holding a backslash rendered as '...\...', which PostgreSQL with
+;;;     standard_conforming_strings off reads as an escape (\' ends no string), so render now refuses it.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.sql_render :as sr)
+(import testkit :as tk)
+
+;; Prints a failure line for name unless ok holds, returning ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " name)) nil)))
+
+;; True when every flag in oks holds; callers evaluate each chk eagerly so every failure is printed.
+(def- all-ok ((oks (list bool))) -> bool
+  (cond ((null oks) t) ((car oks) (all-ok (cdr oks))) (t nil)))
+
+;; True when needle occurs in hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Two-column table edges(id, <cname>) with table id 7.
+(def- edge-schema ((cname str)) -> dbt/TableSchema
+  (dbt/make-tableschema 7 "edges" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef cname 'i64 nil ""))
+    nil 'raft))
+
+;; Checks one reserved column name: quoted in PostgreSQL DDL and in rendered SQLite queries.
+(def- reserved-col-ok ((cname str)) -> bool !io
+  (let* ((sc0 (edge-schema cname))
+         (quoted (cat "\"" cname "\""))
+         (ddl-ok (match (sr/db-render-ddl (sr/DialectPostgres) sc0)
+                   ((res/Ok d) (has-sub d (cat "  " quoted " BIGINT NOT NULL"))) (_ nil)))
+         (q-ast (sr/make-queryast "q" "edges" (list cname) (sr/PredGe cname (dbt/DbInt 0)) nil -1 (sr/AggNone) ""))
+         (q-ok (match (sr/db-render-query (sr/DialectSqlite) q-ast)
+                 ((res/Ok r) (has-sub (sr/renderedsql-sql r) (cat "SELECT " quoted " FROM edges WHERE " quoted " >= ?1")))
+                 (_ nil))))
+    (chk (cat "reserved column " cname " (ddl " (str ddl-ok) " query " (str q-ok) ")") (and ddl-ok q-ok))))
+
+;; Runs reserved-col-ok over names, returning t only when every name passes.
+(def- reserved-cols-loop ((names (list str)) (ok bool)) -> bool !io
+  (if (null names) ok (reserved-cols-loop (cdr names) (and (reserved-col-ok (car names)) ok))))
+
+;; Section 1: reserved identifiers of sql, PostgreSQL and SQLite are quoted wherever they are rendered.
+(def- test-reserved-identifiers () -> bool !io
+  (let ((names (list "left" "right" "full" "with" "when" "then" "else" "unique" "cross" "using" "glob" "cast"
+                     "to" "window" "grant" "for" "only" "column" "analyze" "transaction" "if" "raise")))
+    (and (reserved-cols-loop names t)
+         (chk "plain identifiers stay bare" (match (sr/sql-quote-ident "balance") ((res/Ok s) (equal s "balance")) (_ nil))))))
+
+;; Table ck(id, x i64 with CHECK x-chk, y f64 with CHECK y-chk, on bool) with table id 15.
+(def- ck-schema ((x-chk str) (y-chk str)) -> dbt/TableSchema
+  (dbt/make-tableschema 15 "ck" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "x" 'i64 nil x-chk) (dbt/make-coldef "y" 'f64 nil y-chk)
+          (dbt/make-coldef "on" 'bool nil ""))
+    nil 'raft))
+
+;; Rendered PostgreSQL DDL of ck with the given CHECKs, or "ERR: <message>".
+(def- ck-ddl ((x-chk str) (y-chk str)) -> str
+  (match (sr/db-render-ddl (sr/DialectPostgres) (ck-schema x-chk y-chk))
+    ((res/Ok d) d)
+    ((res/Err e) (cat "ERR: " (dbt/db-err-msg e)))))
+
+;; Table lit(id, owner str with CHECK o-chk, on bool with CHECK b-chk) with table id 18.
+(def- lit-schema ((o-chk str) (b-chk str)) -> dbt/TableSchema
+  (dbt/make-tableschema 18 "lit" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "owner" 'str nil o-chk)
+          (dbt/make-coldef "on" 'bool nil b-chk))
+    nil 'raft))
+
+;; Section 8: sql_render renders and rejects CHECK literals consistently (strings, f64s, t/nil, 61 bits).
+(def- test-check-literals () -> bool !io
+  (let ((str-ddl (match (sr/db-render-ddl (sr/DialectPostgres) (lit-schema "(!= owner \"a'b\")" "(= on t)"))
+                   ((res/Ok d) d) ((res/Err e) (dbt/db-err-msg e))))
+        (nil-ddl (match (sr/db-render-ddl (sr/DialectPostgres) (lit-schema "" "(!= on nil)"))
+                   ((res/Ok d) d) ((res/Err e) (dbt/db-err-msg e)))))
+    (all-ok
+      (list (chk "string literal rendered with '' escaping" (has-sub str-ddl "CHECK (owner != 'a''b')"))
+            (chk "t rendered as TRUE" (has-sub str-ddl "CHECK (\"on\" = TRUE)"))
+            (chk "nil rendered as FALSE" (has-sub nil-ddl "CHECK (\"on\" != FALSE)"))
+            (chk "f64 literal rendered" (has-sub (ck-ddl "" "(>= y 0.5)") "CHECK (y >= 0.5)"))
+            (chk "exponent f64 literal rendered" (has-sub (ck-ddl "" "(<= y 1e300)") "CHECK (y <= 1.0e+300)"))
+            (chk "61-bit literal rendered"
+                 (has-sub (ck-ddl "(< x 1152921504606846975)" "") "CHECK (x < 1152921504606846975)"))
+            (chk "render rejects a literal past 61 bits"
+                 (has-sub (ck-ddl "(< x 1152921504606846976)" "") "outside 61 bits"))
+            (chk "render rejects an infinite literal" (has-sub (ck-ddl "" "(< y 1e400)") "not a finite number"))
+            (chk "render refuses a string literal holding a backslash"
+                 (match (sr/db-render-ddl (sr/DialectPostgres) (lit-schema "(!= owner \"a\\\\');--\")" ""))
+                   ((res/Err (dbt/DbErrSql m)) (has-sub m "backslash"))
+                   (_ nil)))))))
+
+;; Table bc(id, active bool with CHECK b-chk, n i64 with CHECK n-chk) with table id 19.
+(def- bc-schema ((b-chk str) (n-chk str)) -> dbt/TableSchema
+  (dbt/make-tableschema 19 "bc" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "active" 'bool nil b-chk) (dbt/make-coldef "n" 'i64 nil n-chk))
+    nil 'raft))
+
+;; Rendered DDL of bc in dialect d with the given CHECKs, or "ERR: <message>".
+(def- bc-ddl ((d sr/SqlDialect) (b-chk str) (n-chk str)) -> str
+  (match (sr/db-render-ddl d (bc-schema b-chk n-chk))
+    ((res/Ok x) x)
+    ((res/Err e) (cat "ERR: " (dbt/db-err-msg e)))))
+
+;; Section 9: a bare CHECK atom (a bool column, t, nil) renders parenthesized and compound CHECKs keep one pair.
+(def- test-check-atoms () -> bool !io
+  (all-ok
+    (list (chk "bare bool column CHECK rendered as CHECK (active)"
+               (has-sub (bc-ddl (sr/DialectSqlite) "active" "") "active INTEGER NOT NULL CHECK (active)"))
+          (chk "t rendered as CHECK (TRUE)" (has-sub (bc-ddl (sr/DialectPostgres) "t" "") "BOOLEAN NOT NULL CHECK (TRUE)"))
+          (chk "nil rendered as CHECK (FALSE)" (has-sub (bc-ddl (sr/DialectSqlite) "nil" "") "NOT NULL CHECK (FALSE)"))
+          (chk "a compound CHECK keeps a single pair of parentheses"
+               (let ((d (bc-ddl (sr/DialectPostgres) "" "(>= n 0)")))
+                 (and (has-sub d "CHECK (n >= 0)") (not (has-sub d "CHECK (("))))))))
+
+;; Runs every section and returns 0 only when all pass; any failure exits nonzero via tk/finish!.
+(def main () -> i64 !io
+  (let* ((t1 (test-reserved-identifiers))
+         (t8 (test-check-literals))
+         (t9 (test-check-atoms)))
+    (tk/finish! (and t1 t8 t9)
+                "[PASS] AlienDB r93 SQL rendering regressions ALL PASSED" "AlienDB r93 rendering regressions had failures")))

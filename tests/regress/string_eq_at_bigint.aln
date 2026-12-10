@@ -1,0 +1,39 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test for Sol #2: string-eq-at with BigInt offsets returns nil (matching alien-eval)
+;; while non-integer offsets (f64, string, nil) still raise Expected integer.
+
+;; Probe string-eq-at under xa-try and return #(ok v) or #(err tag).
+(def seq-try (th) (!try !dyn)
+  (let ((r (xa-try th)))
+    (if (eq (at r 0) 'ok)
+      r
+      (vec 'err
+        (cond
+          ((>= (string-find (at r 1) "Expected string" 0) 0) 'not-str)
+          ((>= (string-find (at r 1) "Expected integer" 0) 0) 'not-int)
+          (t (at r 1)))))))
+
+;; Verify string-eq-at on fixnum boundary, BigInt offsets (both signs), valid hits, and type errors.
+(def main () (!try !dyn)
+  (let ((big-pos (+ 1152921504606846975 1))
+        (big-neg (- -1152921504606846976 1))
+        (huge-pos (* 1000000000000 1000000000000))
+        (huge-neg (- 0 (* 1000000000000 1000000000000))))
+    (list
+      (string-eq-at "xy" 0 "x")
+      (string-eq-at "xy" 1 "y")
+      (string-eq-at "xy" 2 "")
+      (string-eq-at "xy" 3 "")
+      (string-eq-at "xy" -1 "x")
+      (string-eq-at "xy" 1152921504606846975 "x")
+      (string-eq-at "xy" -1152921504606846976 "x")
+      (string-eq-at "xy" big-pos "x")
+      (string-eq-at "xy" big-neg "x")
+      (string-eq-at "xy" huge-pos "x")
+      (string-eq-at "xy" huge-neg "x")
+      (string-eq-at "xy" big-pos "")
+      (seq-try (lambda () (string-eq-at "xy" 1.0 "x")))
+      (seq-try (lambda () (string-eq-at "xy" "1" "x")))
+      (seq-try (lambda () (string-eq-at "xy" nil "x")))
+      (seq-try (lambda () (string-eq-at 42 big-pos "x")))
+      (seq-try (lambda () (string-eq-at "xy" big-pos 42))))))

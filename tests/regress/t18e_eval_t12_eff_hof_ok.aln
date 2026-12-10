@@ -1,0 +1,16 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E: accepted neighbours of the join and higher-order effect checks: joins, `cond` arms, `funcall`,
+;; `apply` and a directly applied typed `lambda` over pure routers only.
+;; Router: an effect-parameterized handler record, as in the other T18E effect cases.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") x)
+(def pure-h ((x i64)) -> i64 (+ x 1))
+(def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
+(def pure-r ((r (Router !pure))) -> i64 (funcall (Router-h r) 41))
+(def main () -> i64
+  (+ (pure-r (if (= 1 2) (make-Router pure-h) (make-Router (lambda ((x i64)) -> i64 (* x 2)))))
+     (pure-r (cond ((= 1 2) (make-Router pure-h)) (t (make-Router pure-h))))
+     (pure-run (vec (if (= 1 1) (make-Router pure-h) (make-Router pure-h))))
+     (funcall pure-r (make-Router pure-h))
+     (apply pure-r (list (make-Router pure-h)))
+     (funcall (lambda ((r (Router !pure))) -> i64 (funcall (Router-h r) 1)) (make-Router pure-h))))

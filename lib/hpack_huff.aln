@@ -1,0 +1,283 @@
+;;; lib/hpack_huff.aln -- RFC 7541 Appendix B canonical Huffman codec shared by hpack
+;;;
+;;; Pure (`--caps none --strict-types`). Encoding walks a 257-entry packed code table (code << 5 | bit length) and
+;;; flushes a big-endian bit accumulator 32 bits at a time. Decoding uses a 12-bit two-symbol lookup table (4,096
+;;; entries, built once per decoder and shared by every string it decodes) plus a canonical first-code walk for the
+;;; codes longer than 12 bits. RFC 7541 Section 5.2 is enforced: padding longer than 7 bits, padding that is not a
+;;; prefix of the EOS code, and an explicit EOS symbol are decoding errors. Never raises on any input bytes.
+
+(module hpack_huff
+  (export huff-codes huff-encoded-len huff-encode-into huff-encode huff-lut-new huff-decode huff-decode-limit
+          huff-err-text)
+
+  ;; RFC 7541 Appendix B codes packed as (code << 5) | bit-length for symbols 0..255, then EOS (symbol 256).
+  (def huff-codes () -> (vec i64)
+    #(261901 268434199 8589933660 8589933692 8589933724 8589933756 8589933788 8589933820 8589933852 536870232
+      34359738270 8589933884 8589933916 34359738302 8589933948 8589933980 8589934012 8589934044 8589934076 8589934108
+      8589934140 8589934172 34359738334 8589934204 8589934236 8589934268 8589934300 8589934332 8589934364 8589934396
+      8589934428 8589934460 646 32522 32554 130892 261933 678 7944 65355
+      32586 32618 7976 65387 8008 710 742 774 5 37
+      69 806 838 870 902 934 966 998 2951 8040
+      1048463 1030 130924 32650 261965 1062 2983 3015 3047 3079
+      3111 3143 3175 3207 3239 3271 3303 3335 3367 3399
+      3431 3463 3495 3527 3559 3591 3623 3655 8072 3687
+      8104 261997 16776723 262029 524174 1094 1048495 101 1126 133
+      1158 165 1190 1222 1254 197 3719 3751 1286 1318
+      1350 229 1382 3783 1414 261 293 1446 3815 3847
+      3879 3911 3943 1048527 65419 524206 262061 8589934492 33553620 134216278
+      33553652 33553684 134216310 134216342 134216374 268434231 134216406 268434263 268434295 268434327
+      268434359 268434391 536870264 268434423 536870296 536870328 134216438 268434455 536870360 268434487
+      268434519 268434551 268434583 67107733 134216470 268434615 134216502 268434647 268434679 536870392
+      134216534 67107765 33553716 134216566 134216598 268434711 268434743 67107797 268434775 134216630
+      134216662 536870424 67107829 134216694 268434807 268434839 67107861 67107893 134216726 67107925
+      268434871 134216758 268434903 268434935 33553748 134216790 134216822 134216854 268434967 134216886
+      134216918 268434999 2147482650 2147482682 33553780 16776755 134216950 268435031 134216982 1073741209
+      2147482714 2147482746 2147482778 4294966235 4294966267 2147482810 536870456 1073741241 16776787 67107957
+      2147482842 4294966299 4294966331 2147482874 4294966363 536870488 67107989 67108021 2147482906 2147482938
+      8589934524 4294966395 4294966427 4294966459 33553812 536870520 33553844 67108053 134217014 67108085
+      67108117 268435063 134217046 134217078 1073741273 1073741305 536870552 536870584 2147482970 268435095
+      2147483002 4294966491 2147483034 2147483066 4294966523 4294966555 4294966587 4294966619 4294966651 8589934556
+      4294966683 4294966715 4294966747 4294966779 4294966811 2147483098 34359738366))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Encoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sums the code lengths of s[i..n) into acc bits.
+  (def- bits-loop ((tb (vec i64)) (s str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((w (bytes-u32-at s i)))
+         (bits-loop tb s (fx+ i 4) n
+                    (fx+ (fx+ (fx+ acc (fxand (at tb (fxand w 255)) 31)) (fxand (at tb (fxand (fxshr w 8) 255)) 31))
+                         (fx+ (fxand (at tb (fxand (fxshr w 16) 255)) 31) (fxand (at tb (fxshr w 24)) 31))))))
+      ((fx< i n) (bits-loop tb s (fx+ i 1) n (fx+ acc (fxand (at tb (byte s i)) 31))))
+      (t acc)))
+
+  ;; Huffman-encoded octet length of s[i..n): the code bit total rounded up to a whole octet.
+  (def huff-encoded-len ((s str) (i i64) (n i64)) -> i64
+    (fxshr (fx+ (bits-loop (huff-codes) s i n 0) 7) 3))
+
+  ;; Reverses the four octets of a 32-bit word, turning a big-endian word into strbuf-push-u32! order.
+  (def- bswap32 ((w i64)) -> i64
+    (fxor (fxor (fxshl (fxand w 255) 24) (fxshl (fxand w 65280) 8))
+          (fxor (fxand (fxshr w 8) 65280) (fxand (fxshr w 24) 255))))
+
+  ;; Flushes the final nb (< 32) accumulator bits, padding the last octet with the most significant bits of EOS.
+  (def- enc-tail ((acc i64) (nb i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx<= nb 0) sb)
+      ((fx>= nb 8) (enc-tail acc (fx- nb 8) (strbuf-push-byte! sb (fxand (fxshr acc (fx- nb 8)) 255))))
+      (t (let ((pad (fx- 8 nb)))
+           (strbuf-push-byte! sb (fxand (fxor (fxshl acc pad) (fx- (fxshl 1 pad) 1)) 255))))))
+
+  ;; Appends codes for s[i..n) to the (acc, nb) accumulator, flushing 32 big-endian bits whenever nb reaches 32 (a
+  ;; second octet is taken in the same step while no flush is due). acc keeps only its low nb bits after a flush, so a
+  ;; 30-bit code shifted onto 31 pending bits stays within 61 bits.
+  (def- enc-loop ((tb (vec i64)) (s str) (i i64) (n i64) (acc i64) (nb i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (enc-tail acc nb sb)
+      (let* ((c (at tb (byte s i)))
+             (l (fxand c 31))
+             (a2 (fxor (fxshl acc l) (fxshr c 5)))
+             (n2 (fx+ nb l)))
+        (cond
+          ((fx>= n2 32)
+           (let ((r (fx- n2 32)))
+             (enc-loop tb s (fx+ i 1) n (fxand a2 (fx- (fxshl 1 r) 1)) r
+                       (strbuf-push-u32! sb (bswap32 (fxand (fxshr a2 r) 4294967295))))))
+          ((fx>= (fx+ i 1) n) (enc-tail a2 n2 sb))
+          (t (let* ((c2 (at tb (byte s (fx+ i 1))))
+                    (l2 (fxand c2 31))
+                    (a3 (fxor (fxshl a2 l2) (fxshr c2 5)))
+                    (n3 (fx+ n2 l2)))
+               (if (fx< n3 32)
+                 (enc-loop tb s (fx+ i 2) n a3 n3 sb)
+                 (let ((r (fx- n3 32)))
+                   (enc-loop tb s (fx+ i 2) n (fxand a3 (fx- (fxshl 1 r) 1)) r
+                             (strbuf-push-u32! sb (bswap32 (fxand (fxshr a3 r) 4294967295))))))))))))
+
+  ;; Appends the Huffman encoding of s[i..n), EOS-padded to an octet boundary, to sb.
+  (def huff-encode-into ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (enc-loop (huff-codes) s i n 0 0 sb))
+
+  ;; Huffman-encodes the whole of s.
+  (def huff-encode ((s str)) -> str
+    (let ((n (len s)))
+      (strbuf-to-str (huff-encode-into (strbuf-new (fx+ (huff-encoded-len s 0 n) 8)) s 0 n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Decode table: [0, 4096) fast entries keyed by the next 12 input bits, each
+  ;; (len1 | len1+len2 << 4 | sym1 << 8 | sym2 << 16) with len1 = 0 for codes longer than 12 bits, so
+  ;; (entry >> 8) & 0xffff is both symbols in output order; then the
+  ;; canonical long-code tables: [4096 + L] first code of length L, [4128 + L] code count of length L,
+  ;; [4160 + L] canonical-order index of the first symbol of length L, and from 4192 the 257 symbols in canonical
+  ;; order (ascending length, then symbol).
+  ;; ---------------------------------------------------------------------------
+
+  ;; Counts the codes of every bit length into slots 4128 + L.
+  (def- count-lens ((tb (vec i64)) (s i64) (lut !i64-vec)) -> !i64-vec
+    (if (fx> s 256)
+      lut
+      (let ((k (fx+ 4128 (fxand (at tb s) 31))))
+        (count-lens tb (fx+ s 1) (i64-vec-set lut k (fx+ (i64-vec-ref lut k) 1))))))
+
+  ;; Stores the canonical first code (4096 + L) and first symbol index (4160 + L) of each length 1..30, and seeds the
+  ;; per-length placement cursors cur[L] with that index.
+  (def- first-codes ((l i64) (code i64) (off i64) (cur !i64-vec) (lut !i64-vec)) -> !i64-vec
+    (if (fx> l 30)
+      (place-syms (huff-codes) 0 cur lut)
+      (let* ((cnt (i64-vec-ref lut (fx+ 4128 l)))
+             ((l1 !i64-vec) (i64-vec-set lut (fx+ 4096 l) code)))
+        (first-codes (fx+ l 1) (fxshl (fx+ code cnt) 1) (fx+ off cnt) (i64-vec-set cur l off)
+                     (i64-vec-set l1 (fx+ 4160 l) off)))))
+
+  ;; Places every symbol at its canonical position (ascending symbol within each length).
+  (def- place-syms ((tb (vec i64)) (s i64) (cur !i64-vec) (lut !i64-vec)) -> !i64-vec
+    (if (fx> s 256)
+      lut
+      (let* ((l (fxand (at tb s) 31))
+             (pos (i64-vec-ref cur l)))
+        (place-syms tb (fx+ s 1) (i64-vec-set cur l (fx+ pos 1)) (i64-vec-set lut (fx+ 4192 pos) s)))))
+
+  ;; Writes v into lut[i..end).
+  (def- fill ((lut !i64-vec) (i i64) (end i64) (v i64)) -> !i64-vec
+    (if (fx>= i end)
+      lut
+      (fill (i64-vec-set lut i v) (fx+ i 1) end v)))
+
+  ;; Overwrites the sub-ranges of a first-symbol range [base, base + 2^rem) whose remaining rem bits start with a
+  ;; complete second code, so one lookup emits both symbols.
+  (def- fill-pairs ((tb (vec i64)) (s2 i64) (base i64) (rem i64) (e1 i64) (l1 i64) (lut !i64-vec)) -> !i64-vec
+    (if (fx> s2 255)
+      lut
+      (let* ((c (at tb s2))
+             (l2 (fxand c 31)))
+        (if (fx> l2 rem)
+          (fill-pairs tb (fx+ s2 1) base rem e1 l1 lut)
+          (let* ((sh (fx- rem l2))
+                 (b2 (fx+ base (fxshl (fxshr c 5) sh)))
+                 (e (fxor e1 (fxor (fxshl (fx+ l1 l2) 4) (fxshl s2 16)))))
+            (fill-pairs tb (fx+ s2 1) base rem e1 l1 (fill lut b2 (fx+ b2 (fxshl 1 sh)) e)))))))
+
+  ;; Fills the fast entries for every symbol whose code is at most 12 bits long.
+  (def- fill-fast ((tb (vec i64)) (s1 i64) (lut !i64-vec)) -> !i64-vec
+    (if (fx> s1 255)
+      lut
+      (let* ((c (at tb s1))
+             (l1 (fxand c 31)))
+        (if (fx> l1 12)
+          (fill-fast tb (fx+ s1 1) lut)
+          (let* ((rem (fx- 12 l1))
+                 (base (fxshl (fxshr c 5) rem))
+                 (e1 (fxor l1 (fxshl s1 8)))
+                 ((l2 !i64-vec) (fill lut base (fx+ base (fxshl 1 rem)) e1)))
+            (fill-fast tb (fx+ s1 1) (fill-pairs tb 0 base rem e1 l1 l2)))))))
+
+  ;; Builds a fresh decode table (4,449 slots); hpack builds one per decoder and reuses it for every string.
+  (def huff-lut-new () -> i64-vec
+    (let* ((tb (huff-codes))
+           ((l0 !i64-vec) (count-lens tb 0 (i64-vec-make 4449 0))))
+      (fill-fast tb 0 (first-codes 1 0 0 (i64-vec-make 31 0) l0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Decoder: acc holds exactly nb pending input bits (nb <= 43), refilled 32 bits at a time once below 12
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ends a string: the nb leftover bits must be at most 7 bits long and all ones (a prefix of EOS), and the output
+  ;; must fit in lim octets.
+  (def- dec-end ((acc i64) (nb i64) (lim i64) (sb !strbuf)) -> (values str i64)
+    (cond
+      ((fx> nb 7) (values "" 2))
+      ((not (fx= acc (fx- (fxshl 1 nb) 1))) (values "" 3))
+      ((fx> (strbuf-len sb) lim) (values "" 4))
+      (t (values (strbuf-to-str sb) 0))))
+
+  ;; Canonical walk over lengths l..30 for the left-aligned 30-bit window w; returns sym << 5 | length, or -1.
+  (def- long-scan ((lut i64-vec) (w i64) (l i64)) -> i64
+    (if (fx> l 30)
+      -1
+      (let ((k (fx- (fxshr w (fx- 30 l)) (i64-vec-ref lut (fx+ 4096 l)))))
+        (if (and (fx>= k 0) (fx< k (i64-vec-ref lut (fx+ 4128 l))))
+          (fxor (fxshl (i64-vec-ref lut (fx+ 4192 (fx+ (i64-vec-ref lut (fx+ 4160 l)) k))) 5) l)
+          (long-scan lut w (fx+ l 1))))))
+
+  ;; Decodes one code longer than 12 bits (the window's top 12 bits are at least 0xffc) once 30 bits are buffered
+  ;; or the input is exhausted.
+  (def- dec-long ((lut i64-vec) (s str) (i i64) (n i64) (acc i64) (nb i64) (lim i64) (sb !strbuf)) -> (values str i64)
+    (let* ((w (if (fx>= nb 30) (fxshr acc (fx- nb 30)) (fxshl acc (fx- 30 nb))))
+           (hit (long-scan lut w 13))
+           (l (fxand hit 31)))
+      (cond
+        ((or (fx< hit 0) (fx> l nb)) (dec-end acc nb lim sb))
+        ((fx= (fxshr hit 5) 256) (values "" 1))
+        (t (let ((r (fx- nb l)))
+             (dec lut s i n (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxshr hit 5))))))))
+
+  ;; Last bits of the input (nb < 12, nothing left to read): table lookups on the zero-filled window, accepting only
+  ;; codes that fit in the real bits, then the padding check.
+  (def- dec-tail ((lut i64-vec) (s str) (n i64) (acc i64) (nb i64) (lim i64) (sb !strbuf)) -> (values str i64)
+    (if (fx= nb 0)
+      (if (fx> (strbuf-len sb) lim) (values "" 4) (values (strbuf-to-str sb) 0))
+      (let* ((e (i64-vec-ref lut (fxshl acc (fx- 12 nb))))
+             (l1 (fxand e 15))
+             (l2 (fxand (fxshr e 4) 15)))
+        (cond
+          ((or (fx= l1 0) (fx> l1 nb)) (dec-end acc nb lim sb))
+          ((and (fx> l2 0) (fx<= l2 nb))
+           (let ((r (fx- nb l2)))
+             (dec-tail lut s n (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-u16! sb (fxshr e 8)))))
+          (t (let ((r (fx- nb l1)))
+               (dec-tail lut s n (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxand (fxshr e 8) 255)))))))))
+
+  ;; Main loop. With at least 12 bits buffered every short code (and every table pair) lies in real bits, so a step
+  ;; is one lookup and one append (two symbols at once through strbuf-push-u16!); below 12 bits it refills 32 bits
+  ;; (checking the output cap), one octet near the end, or finishes in dec-tail.
+  (def- dec ((lut i64-vec) (s str) (i i64) (n i64) (acc i64) (nb i64) (lim i64) (sb !strbuf)) -> (values str i64)
+    (cond
+      ((fx>= nb 12)
+       (let* ((e (i64-vec-ref lut (fxshr acc (fx- nb 12))))
+              (l1 (fxand e 15)))
+         (cond
+           ((fx= l1 0)
+            (if (and (fx< nb 30) (fx< i n))
+              (dec lut s (fx+ i 1) n (fxor (fxshl acc 8) (byte s i)) (fx+ nb 8) lim sb)
+              (dec-long lut s i n acc nb lim sb)))
+           (t (let ((l2 (fxand (fxshr e 4) 15)))
+                (if (fx> l2 0)
+                  (let ((r (fx- nb l2)))
+                    (dec lut s i n (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-u16! sb (fxshr e 8))))
+                  (let ((r (fx- nb l1)))
+                    (dec lut s i n (fxand acc (fx- (fxshl 1 r) 1)) r lim (strbuf-push-byte! sb (fxand (fxshr e 8) 255))))))))))
+      ((fx<= (fx+ i 4) n)
+       (if (fx> (strbuf-len sb) lim)
+         (values "" 4)
+         (dec lut s (fx+ i 4) n (fxor (fxshl acc 32) (bytes-u32be-at s i)) (fx+ nb 32) lim sb)))
+      ((fx< i n) (dec lut s (fx+ i 1) n (fxor (fxshl acc 8) (byte s i)) (fx+ nb 8) lim sb))
+      (t (dec-tail lut s n acc nb lim sb))))
+
+  ;; Decodes Huffman octets s[i..n) with table lut into at most lim octets; returns (values text err) with err 0 on
+  ;; success, 1 for an EOS symbol, 2 for padding over 7 bits, 3 for padding that is not all ones, 4 above lim. Input
+  ;; that must decode to more than lim octets (every code is at most 30 bits) fails before any buffer is allocated,
+  ;; and the buffer starts at no more than lim + 16 octets.
+  (def huff-decode-limit ((lut i64-vec) (s str) (i i64) (n i64) (lim i64)) -> (values str i64)
+    (let* ((m (fx- n i))
+           (cap (if (fx> lim 1099511627776) 1099511627776 lim))
+           (want (fx+ (fx+ m (fxshr m 1)) 8)))
+      (cond
+        ((or (fx< i 0) (fx> n (len s)) (fx< m 0)) (values "" 3))
+        ((or (fx< lim 0) (fx> m (fxshr (fx+ (fx* cap 30) 7) 3))) (values "" 4))
+        (t (dec lut s i n 0 0 lim (strbuf-new (if (fx< want (fx+ cap 16)) want (fx+ cap 16))))))))
+
+  ;; Decodes Huffman octets s[i..n) with no output cap beyond the 8/5 expansion bound of the code.
+  (def huff-decode ((lut i64-vec) (s str) (i i64) (n i64)) -> (values str i64)
+    (huff-decode-limit lut s i n (fx+ (fx* (fx- n i) 2) 8)))
+
+  ;; Message text for a huff-decode error code.
+  (def huff-err-text ((e i64)) -> str
+    (case e
+      ((1) "Huffman string contains the EOS symbol")
+      ((2) "Huffman padding longer than 7 bits")
+      ((3) "Huffman padding is not a prefix of EOS")
+      ((4) "Huffman string exceeds the decoded size limit")
+      (else "Huffman decoding failed"))))

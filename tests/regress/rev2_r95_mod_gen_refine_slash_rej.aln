@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R95, R94 H2 through the inline-refinement shape: `(struct foo (a junk (bar/pub i64)))` looks like the typed field
+;; `a` refined by `(bar/pub i64)`, but `junk` is no type, so the reader takes the old syntax and `(bar/pub i64)` is a
+;; field whose accessor `foo-bar/pub` is module foo-bar's exported `pub`. The guard reads the spec the same way.
+(module mk
+  (export defs)
+  (defmacro defs () '(struct foo (a junk (bar/pub i64)))))
+(module foo-bar
+  (export pub b-get)
+  (def pub (x) 1)
+  (def b-get () (pub 0)))
+(module ma
+  (export a-get)
+  (import mk)
+  (defs)
+  (def a-get () 0))
+
+(import ma)
+(import foo-bar)
+(def main () (list (a-get) (b-get)))

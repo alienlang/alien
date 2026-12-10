@@ -1,0 +1,550 @@
+;;; examples/alienpic/mvc/alienpic_store.aln -- Shared AlienDB (db.store) repository, migrations,
+;;; single checked mutation path (auth + idempotency + Changeset + FK + uniqueness + row-ver CAS),
+;;; authoritative set-state SyncDelta emission/apply, and compact versioned JSON snapshot/hydrate.
+;;; Shared verbatim across Web SSR/API, AlienTouch/Wasm, Native Desktop (DiskDb), and AlienOS (FileCap VFS).
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+
+(module alienpic_store
+  (export
+    AP-SEED-PHOTO-COUNT
+    ApMutOut make-apmutout apmutout-p apmutout-tx apmutout-delta
+    apmutout-pk apmutout-row-ver apmutout-replayed apmutout-receipt-json
+    ap-create-tables ap-seed-catalog ap-init-snap
+    ap-list-photos ap-get-photo ap-list-comments ap-is-liked ap-is-following
+    ap-can-mutate-p ap-mutate-like ap-mutate-comment ap-mutate-follow
+    ap-apply-sync-delta ap-export-snapshot-json ap-import-snapshot-json)
+
+  (import result :as res)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import mvc.core :as core)
+  (import mvc.changeset :as chg)
+  (import mvc.sync :as sy)
+  (import alienpic_schema :as aps)
+
+  (def AP-SEED-PHOTO-COUNT () -> i64 24)
+
+  ;; Result of one checked atomic mutation inside st/DbTxn.
+  (struct ApMutOut
+    (tx st/DbTxn)
+    (delta (? sy/SyncDelta))
+    (pk i64)
+    (row-ver i64)
+    (replayed bool)
+    (receipt-json str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Schema Migration & Deterministic 24-Photo Alien Catalog Seeding
+  ;; ---------------------------------------------------------------------------
+
+  (def ap-create-tables ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match (st/db-txn-create-table tx (aps/photo-schema))
+      ((res/Err e) (res/Err e))
+      ((res/Ok t1)
+       (match (st/db-txn-create-table t1 (aps/comment-schema))
+         ((res/Err e) (res/Err e))
+         ((res/Ok t2)
+          (match (st/db-txn-create-table t2 (aps/like-schema))
+            ((res/Err e) (res/Err e))
+            ((res/Ok t3)
+             (match (st/db-txn-create-table t3 (aps/follow-schema))
+               ((res/Err e) (res/Err e))
+               ((res/Ok t4) (st/db-txn-create-table t4 (aps/idem-schema)))))))))))
+
+  (def- seed-title ((idx i64)) -> str
+    (cat (aps/ap-world-name (fxmod idx 6)) " Horizon #" (str (fx+ idx 1))))
+
+  (def- seed-caption ((idx i64)) -> str
+    (cat "Captured on " (aps/ap-world-name (fxmod idx 6)) " by " (aps/ap-creator-name (fxmod idx 12))))
+
+  (def- seed-photos-loop ((tx st/DbTxn) (i i64) (n i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (fx>= i n)
+      (res/Ok tx)
+      (let* ((pid (fx+ i 1))
+             (ph (aps/make-photo pid (fxmod i 6) (fxmod i 12) i
+                   (seed-title i) (seed-caption i) (fx+ 10 (fx* (fxmod i 7) 3)) 1 (fx+ 1700000000 (fx* i 60)))))
+        (match (st/db-txn-put tx (aps/AP-TBL-PHOTOS) (aps/photo->dbrow ph))
+          ((res/Err e) (res/Err e))
+          ((res/Ok tx1) (seed-photos-loop tx1 (fx+ i 1) n))))))
+
+  (def ap-seed-catalog ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+    (seed-photos-loop tx 0 (AP-SEED-PHOTO-COUNT)))
+
+  ;; Build a fresh pure MVCC DbSnap initialized with AlienPic tables 10..14 and 24 photos.
+  (def ap-init-snap ((db-uuid str)) -> (res/Result st/DbSnap dbt/DbErr)
+    (let ((eng0 (st/db-empty-engine db-uuid 100000)))
+      (match (st/db-exec-txn eng0
+               (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                 (match (ap-create-tables tx)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok t1)
+                    (match (ap-seed-catalog t1)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok t2) (res/Ok (cons t2 t))))))))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tup) (res/Ok (st/dbengine-snap (at tup 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure MVCC Queries Over Any DbSnap (Web, AlienTouch, Desktop, AlienOS)
+  ;; ---------------------------------------------------------------------------
+
+  (def- decode-photos-loop ((rows (list dbt/DbRow)) (acc (list aps/Photo))) -> (list aps/Photo)
+    (if (null rows)
+      (reverse acc)
+      (match (aps/dbrow->photo (car rows))
+        ((res/Ok ph) (decode-photos-loop (cdr rows) (cons ph acc)))
+        ((res/Err _) (decode-photos-loop (cdr rows) acc)))))
+
+  (def ap-list-photos ((snap st/DbSnap) (after-pk i64) (limit i64)) -> (list aps/Photo)
+    (let ((lim
+            (cond
+              ((fx> limit 200) 200)
+              ((fx< limit 1) 1)
+              (t limit))))
+      (decode-photos-loop (st/db-pk-range snap (aps/AP-TBL-PHOTOS) (fx+ after-pk 1) 4503599627370495 lim) nil)))
+
+  (def ap-get-photo ((snap st/DbSnap) (photo-id i64)) -> (? aps/Photo)
+    (match (st/db-snap-get snap (aps/AP-TBL-PHOTOS) photo-id)
+      ((res/Err _) nil)
+      ((res/Ok row)
+       (if (null row) nil
+         (match (aps/dbrow->photo row) ((res/Ok p) p) ((res/Err _) nil))))))
+
+  (def- decode-comments-loop ((rows (list dbt/DbRow)) (acc (list aps/Comment))) -> (list aps/Comment)
+    (if (null rows)
+      (reverse acc)
+      (match (aps/dbrow->comment (car rows))
+        ((res/Ok c) (decode-comments-loop (cdr rows) (cons c acc)))
+        ((res/Err _) (decode-comments-loop (cdr rows) acc)))))
+
+  ;; Bounded ordered-index scan of comments for photo-id (O(log N + limit)).
+  (def ap-list-comments ((snap st/DbSnap) (photo-id i64) (limit i64)) -> (list aps/Comment)
+    (let ((lim
+            (cond
+              ((fx> limit 200) 200)
+              ((fx< limit 1) 1)
+              (t limit))))
+      (decode-comments-loop (st/db-index-range snap (aps/AP-TBL-COMMENTS) "idx_comments_photo"
+                              (dbt/DbInt photo-id) (dbt/DbInt photo-id) lim)
+        nil)))
+
+  (def ap-is-liked ((snap st/DbSnap) (photo-id i64) (user-id i64)) -> bool
+    (match (st/db-snap-get snap (aps/AP-TBL-LIKES) (aps/ap-like-pk photo-id user-id))
+      ((res/Err _) nil)
+      ((res/Ok row)
+       (if (null row) nil
+         (match (aps/dbrow->like row) ((res/Ok lr) (aps/likerecord-active lr)) ((res/Err _) nil))))))
+
+  (def ap-is-following ((snap st/DbSnap) (creator-id i64) (follower-id i64)) -> bool
+    (match (st/db-snap-get snap (aps/AP-TBL-FOLLOWS) (aps/ap-follow-pk creator-id follower-id))
+      ((res/Err _) nil)
+      ((res/Ok row)
+       (if (null row) nil
+         (match (aps/dbrow->follow row) ((res/Ok fr) (aps/followrecord-active fr)) ((res/Err _) nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Single Checked Atomic Mutation Path (Auth + Idem + Changeset + FK + CAS)
+  ;; ---------------------------------------------------------------------------
+
+  ;; In-transaction authorization check: authenticated active principal required for all writes.
+  (def ap-can-mutate-p ((actor-id i64) (actor-role sym) (model str)) -> bool
+    (and (fx> actor-id 0) (fx<= actor-id (sy/SYNC-MAX-SEQ))
+         (or (eq actor-role 'member) (eq actor-role 'admin))
+         (or (equal model "like") (equal model "comment") (equal model "follow"))))
+
+  ;; Check idempotency ledger inside the write transaction:
+  ;; Ok (tx1 . nil) = fresh key; Ok (tx1 . receipt-json) = replay cached receipt; Err = body-hash conflict.
+  (def- check-idem-tx ((tx st/DbTxn) (actor-id i64) (idem-key str) (body-hash str))
+      -> (res/Result (pair st/DbTxn (? str)) dbt/DbErr)
+    (if (equal idem-key "")
+      (res/Ok (cons tx nil))
+      (let ((ipk (aps/ap-idem-pk actor-id idem-key)))
+        (match (st/db-txn-get tx (aps/AP-TBL-IDEM) ipk)
+          ((res/Err (dbt/DbErrNotFound _)) (res/Ok (cons tx nil)))
+          ((res/Err e) (res/Err e))
+          ((res/Ok gr)
+           (let ((tx1 (car gr)) (row (cdr gr)))
+             (if (null row)
+               (res/Ok (cons tx1 nil))
+               (match (aps/dbrow->idem row)
+                 ((res/Err m) (res/Err (dbt/DbErrConstraint m)))
+                 ((res/Ok ent)
+                  (cond
+                    ((or (not (fx= (aps/idementry-actor-id ent) actor-id))
+                         (not (equal (aps/idementry-idem-key ent) idem-key)))
+                     (res/Ok (cons tx1 nil)))
+                    ((equal (aps/idementry-body-hash ent) body-hash)
+                     (res/Ok (cons tx1 (aps/idementry-receipt-json ent))))
+                    (t (res/Err (dbt/DbErrConflict "idempotency_conflict: body-hash mismatch")))))))))))))
+
+  (def- record-idem-tx ((tx st/DbTxn) (actor-id i64) (idem-key str) (body-hash str)
+                        (receipt str) (now-unix i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (equal idem-key "")
+      (res/Ok tx)
+      (let ((ent (aps/make-idementry (aps/ap-idem-pk actor-id idem-key) actor-id idem-key body-hash receipt now-unix)))
+        (st/db-txn-put tx (aps/AP-TBL-IDEM) (aps/idem->dbrow ent)))))
+
+  ;; Checked authoritative Like set-state inside one atomic st/DbTxn (auth -> idem -> FK -> CAS -> delta).
+  ;; expected-ver == 0 disables CAS check for UI click convenience; > 0 enforces exact photo row-ver CAS.
+  (def ap-mutate-like ((tx st/DbTxn) (actor-id i64) (actor-role sym) (photo-id i64) (active bool)
+                       (expected-ver i64) (idem-key str) (sync-seq i64) (db-gen i64) (now-unix i64))
+      -> (res/Result ApMutOut dbt/DbErr)
+    (if (not (ap-can-mutate-p actor-id actor-role "like"))
+      (res/Err (dbt/DbErrConstraint "forbidden: unauthorized like mutation"))
+      (let ((bhash (sha256 (cat "like|" (str photo-id) "|" (if active "1" "0") "|" (str expected-ver)))))
+        (match (check-idem-tx tx actor-id idem-key bhash)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ic)
+           (let ((tx0 (car ic)) (cached (cdr ic)))
+             (if (not (null cached))
+               (res/Ok (make-apmutout tx0 nil photo-id expected-ver t cached))
+               (match (st/db-txn-get tx0 (aps/AP-TBL-PHOTOS) photo-id)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pr)
+                  (let ((txp (car pr)) (prow (cdr pr)))
+                    (if (null prow)
+                      (res/Err (dbt/DbErrNotFound "photo not found"))
+                      (match (aps/dbrow->photo prow)
+                        ((res/Err m) (res/Err (dbt/DbErrConstraint m)))
+                        ((res/Ok ph)
+                         (if (and (fx> expected-ver 0) (not (fx= (aps/photo-row-ver ph) expected-ver)))
+                           (res/Err (dbt/DbErrConflict "row-ver CAS conflict on photo"))
+                           (let* ((lpk (aps/ap-like-pk photo-id actor-id))
+                                  (was-liked (ap-is-liked (st/dbtxn-staging-snap txp) photo-id actor-id))
+                                  (cnt0 (aps/photo-likes-count ph))
+                                  (cnt1 (cond
+                                          ((and active (not was-liked)) (fx+ cnt0 1))
+                                          ((and (not active) was-liked (fx> cnt0 0)) (fx- cnt0 1))
+                                          (t cnt0)))
+                                  (ver1 (fx+ (aps/photo-row-ver ph) 1))
+                                  (ph1 (aps/make-photo (aps/photo-id ph) (aps/photo-world-id ph) (aps/photo-creator-id ph)
+                                         (aps/photo-asset-idx ph) (aps/photo-title ph) (aps/photo-caption ph)
+                                         cnt1 ver1 (aps/photo-created-at ph)))
+                                  (lr1 (aps/make-likerecord lpk photo-id actor-id active ver1 now-unix)))
+                             (match (st/db-txn-put txp (aps/AP-TBL-PHOTOS) (aps/photo->dbrow ph1))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok t1)
+                                (match (st/db-txn-put t1 (aps/AP-TBL-LIKES) (aps/like->dbrow lr1))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok t2)
+                                   (let ((rcpt (cat "{\"status\":\"ok\",\"pk\":" (str photo-id)
+                                                    ",\"row_ver\":" (str ver1) ",\"likes\":" (str cnt1)
+                                                    ",\"db_gen\":" (str db-gen) ",\"seq\":" (str sync-seq) "}")))
+                                     (match (record-idem-tx t2 actor-id idem-key bhash rcpt now-unix)
+                                       ((res/Err e) (res/Err e))
+                                       ((res/Ok t3)
+                                        (match (aps/ap-delta-like sync-seq db-gen photo-id actor-id active cnt1 ver1)
+                                          ((res/Err de) (res/Err (dbt/DbErrConstraint de)))
+                                          ((res/Ok d)
+                                           (res/Ok (make-apmutout t3 d photo-id ver1 nil rcpt))))))))))))))))))))))))))
+
+  ;; Checked Comment create inside one atomic st/DbTxn (auth -> idem -> strong params -> Changeset -> FK -> delta).
+  (def ap-mutate-comment ((tx st/DbTxn) (actor-id i64) (actor-role sym) (photo-id i64)
+                          (comment-id i64) (raw-params core/RawParams) (idem-key str)
+                          (sync-seq i64) (db-gen i64) (now-unix i64)) -> (res/Result ApMutOut dbt/DbErr)
+    (if (not (ap-can-mutate-p actor-id actor-role "comment"))
+      (res/Err (dbt/DbErrConstraint "forbidden: unauthorized comment mutation"))
+      (match (aps/ap-permit-comment raw-params)
+        ((res/Err pe) (res/Err (dbt/DbErrConstraint (core/param-err-msg pe))))
+        ((res/Ok perm)
+         (let* ((handle (aps/ap-creator-handle (fxmod (fx- actor-id 1) 12)))
+                (cs (aps/ap-changeset-comment comment-id photo-id actor-id handle perm now-unix)))
+           (if (not (chg/cs-valid-p cs))
+             (res/Err (dbt/DbErrConstraint (chg/cs-errors->json cs)))
+             (let* ((cm (chg/cs-data cs))
+                    (bhash (sha256 (cat "comment|" (str photo-id) "|" (aps/comment-body cm)))))
+               (match (check-idem-tx tx actor-id idem-key bhash)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok ic)
+                  (let ((tx0 (car ic)) (cached (cdr ic)))
+                    (if (not (null cached))
+                      (res/Ok (make-apmutout tx0 nil comment-id 1 t cached))
+                      (match (st/db-txn-get tx0 (aps/AP-TBL-PHOTOS) photo-id)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok pr)
+                         (let ((txp (car pr)) (prow (cdr pr)))
+                           (if (null prow)
+                             (res/Err (dbt/DbErrNotFound "photo not found for comment"))
+                             (match (st/db-txn-put txp (aps/AP-TBL-COMMENTS) (aps/comment->dbrow cm))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok t1)
+                                (let ((rcpt (cat "{\"status\":\"ok\",\"pk\":" (str comment-id)
+                                                 ",\"row_ver\":1,\"db_gen\":" (str db-gen)
+                                                 ",\"seq\":" (str sync-seq) "}")))
+                                  (match (record-idem-tx t1 actor-id idem-key bhash rcpt now-unix)
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok t2)
+                                     (match (aps/ap-delta-comment sync-seq db-gen cm)
+                                       ((res/Err de) (res/Err (dbt/DbErrConstraint de)))
+                                       ((res/Ok d)
+                                        (res/Ok (make-apmutout t2 d comment-id 1 nil rcpt))))))))))))))))))))))))
+
+  ;; Checked authoritative Follow set-state inside one atomic st/DbTxn.
+  (def ap-mutate-follow ((tx st/DbTxn) (actor-id i64) (actor-role sym) (creator-id i64) (active bool)
+                         (idem-key str) (sync-seq i64) (db-gen i64) (now-unix i64))
+      -> (res/Result ApMutOut dbt/DbErr)
+    (cond
+      ((not (ap-can-mutate-p actor-id actor-role "follow"))
+       (res/Err (dbt/DbErrConstraint "forbidden: unauthorized follow mutation")))
+      ((or (fx< creator-id 0) (fx>= creator-id 12))
+       (res/Err (dbt/DbErrNotFound "creator not found")))
+      (t
+       (let ((bhash (sha256 (cat "follow|" (str creator-id) "|" (if active "1" "0")))))
+         (match (check-idem-tx tx actor-id idem-key bhash)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ic)
+            (let ((tx0 (car ic)) (cached (cdr ic)))
+              (if (not (null cached))
+                (res/Ok (make-apmutout tx0 nil creator-id 1 t cached))
+                (let* ((fpk (aps/ap-follow-pk creator-id actor-id))
+                       (fr (aps/make-followrecord fpk creator-id actor-id active 1 now-unix)))
+                  (match (st/db-txn-put tx0 (aps/AP-TBL-FOLLOWS) (aps/follow->dbrow fr))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok t1)
+                     (let ((rcpt (cat "{\"status\":\"ok\",\"pk\":" (str creator-id)
+                                      ",\"row_ver\":1,\"db_gen\":" (str db-gen)
+                                      ",\"seq\":" (str sync-seq) "}")))
+                       (match (record-idem-tx t1 actor-id idem-key bhash rcpt now-unix)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok t2)
+                          (match (aps/ap-delta-follow sync-seq db-gen creator-id actor-id active 1)
+                            ((res/Err de) (res/Err (dbt/DbErrConstraint de)))
+                            ((res/Ok d) (res/Ok (make-apmutout t2 d creator-id 1 nil rcpt))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Idempotent Authoritative SyncDelta Apply (AlienTouch / Desktop / AlienOS)
+  ;; ---------------------------------------------------------------------------
+
+  (def- (jm-i64 v) ((m (map str v)) (k str) (lo i64) (hi i64)) -> (? i64)
+    (if (not (has m k)) nil
+      (let ((val (get m k)))
+        (if (not (fixnump val)) nil
+          (let ((n (core/parse-i64-strict (str val))))
+            (if (and (not (null n)) (fx>= n lo) (fx<= n hi)) n nil))))))
+
+  (def- (jm-str v) ((m (map str v)) (k str)) -> (? str)
+    (if (not (has m k)) nil
+      (let ((val (get m k)))
+        (if (stringp val) (str val) nil))))
+
+  (def- (jm-bool v) ((m (map str v)) (k str)) -> (res/Option bool)
+    (if (not (has m k)) (res/None)
+      (let ((val (get m k)))
+        (cond
+          ((json/json-true-p val) (res/Some t))
+          ((json/json-false-p val) (res/Some nil))
+          (t (res/None))))))
+
+  ;; Apply one verified authoritative SyncDelta idempotently inside st/DbTxn.
+  (def ap-apply-sync-delta ((tx st/DbTxn) (d sy/SyncDelta)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let ((pr (json/parse-unique (sy/syncdelta-payload-json d)))
+          (mdl (sy/syncdelta-model d)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (res/Err (dbt/DbErrConstraint "sync-apply: malformed delta payload"))
+        (let ((obj (cdr pr)))
+          (cond
+            ((equal mdl "like")
+             (let ((pid (jm-i64 obj "photo_id" 1 (sy/SYNC-MAX-SEQ)))
+                   (uid (jm-i64 obj "user_id" 1 (sy/SYNC-MAX-SEQ)))
+                   (cnt (jm-i64 obj "likes_count" 0 (sy/SYNC-MAX-SEQ)))
+                   (ver (jm-i64 obj "row_ver" 1 (sy/SYNC-MAX-SEQ)))
+                   (act (jm-bool obj "active")))
+               (if (or (null pid) (null uid) (null cnt) (null ver) (match act ((res/None) t) (_ nil)))
+                 (res/Err (dbt/DbErrConstraint "sync-apply: invalid like delta"))
+                 (match (st/db-txn-get tx (aps/AP-TBL-PHOTOS) pid)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok gr)
+                    (let ((tx0 (car gr)) (prow (cdr gr)))
+                      (if (null prow)
+                        (res/Err (dbt/DbErrNotFound "sync-apply: photo missing"))
+                        (match (aps/dbrow->photo prow)
+                          ((res/Err m) (res/Err (dbt/DbErrConstraint m)))
+                          ((res/Ok ph)
+                           (let* ((ph1 (aps/make-photo (aps/photo-id ph) (aps/photo-world-id ph) (aps/photo-creator-id ph)
+                                         (aps/photo-asset-idx ph) (aps/photo-title ph) (aps/photo-caption ph)
+                                         cnt ver (aps/photo-created-at ph)))
+                                  (lr1 (aps/make-likerecord (aps/ap-like-pk pid uid) pid uid (match act ((res/Some b) b) (_ nil)) ver 0)))
+                             (match (st/db-txn-put tx0 (aps/AP-TBL-PHOTOS) (aps/photo->dbrow ph1))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok t1) (st/db-txn-put t1 (aps/AP-TBL-LIKES) (aps/like->dbrow lr1))))))))))))))
+            ((equal mdl "comment")
+             (let ((cid (jm-i64 obj "id" 1 (sy/SYNC-MAX-SEQ)))
+                   (pid (jm-i64 obj "photo_id" 1 (sy/SYNC-MAX-SEQ)))
+                   (aid (jm-i64 obj "author_id" 1 (sy/SYNC-MAX-SEQ)))
+                   (ah (jm-str obj "author_handle"))
+                   (bd (jm-str obj "body"))
+                   (ca (jm-i64 obj "created_at" 0 (sy/SYNC-MAX-SEQ))))
+               (if (or (null cid) (null pid) (null aid) (null ah) (null bd) (null ca))
+                 (res/Err (dbt/DbErrConstraint "sync-apply: invalid comment delta"))
+                 (let ((cs (aps/ap-changeset-comment cid pid aid ah
+                             (core/make-permittedparams (put (map) "body" bd) (map)) ca)))
+                   (if (not (chg/cs-valid-p cs))
+                     (res/Err (dbt/DbErrConstraint "sync-apply: comment failed Changeset validation"))
+                     (st/db-txn-put tx (aps/AP-TBL-COMMENTS) (aps/comment->dbrow (chg/cs-data cs))))))))
+            ((equal mdl "follow")
+             (let ((crid (jm-i64 obj "creator_id" 0 11))
+                   (fid (jm-i64 obj "follower_id" 1 (sy/SYNC-MAX-SEQ)))
+                   (ver (jm-i64 obj "row_ver" 1 (sy/SYNC-MAX-SEQ)))
+                   (act (jm-bool obj "active")))
+               (if (or (null crid) (null fid) (null ver) (match act ((res/None) t) (_ nil)))
+                 (res/Err (dbt/DbErrConstraint "sync-apply: invalid follow delta"))
+                 (let ((fr (aps/make-followrecord (aps/ap-follow-pk crid fid) crid fid (match act ((res/Some b) b) (_ nil)) ver 0)))
+                   (st/db-txn-put tx (aps/AP-TBL-FOLLOWS) (aps/follow->dbrow fr))))))
+            (t (res/Err (dbt/DbErrConstraint (cat "sync-apply: unknown model " mdl)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Compact Versioned JSON Snapshot / Hydrate (schema_ver = 1, <= 65,536 B)
+  ;; ---------------------------------------------------------------------------
+
+  (def- enc-photo-snap ((p aps/Photo)) -> str
+    (cat "[" (str (aps/photo-id p)) "," (str (aps/photo-likes-count p)) "," (str (aps/photo-row-ver p)) "]"))
+
+  (def- enc-comment-snap ((c aps/Comment)) -> str
+    (cat "[" (str (aps/comment-id c)) "," (str (aps/comment-photo-id c)) ","
+         (str (aps/comment-author-id c)) "," (json/quote-str (aps/comment-author-handle c)) ","
+         (json/quote-str (aps/comment-body c)) "," (str (aps/comment-created-at c)) "]"))
+
+  (def- enc-like-snap ((l aps/LikeRecord)) -> str
+    (cat "[" (str (aps/likerecord-photo-id l)) "," (str (aps/likerecord-user-id l)) ","
+         (if (aps/likerecord-active l) "1" "0") "," (str (aps/likerecord-row-ver l)) "]"))
+
+  (def- join-list-json ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44))))
+        (join-list-json (cdr xs) nil (strbuf-push-str! s1 (car xs))))))
+
+  (def- map-photo-snaps ((ps (list aps/Photo)) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc) (map-photo-snaps (cdr ps) (cons (enc-photo-snap (car ps)) acc))))
+
+  (def- all-comments-loop ((rows (list dbt/DbRow)) (acc (list str))) -> (list str)
+    (if (null rows)
+      (reverse acc)
+      (match (aps/dbrow->comment (car rows))
+        ((res/Ok c) (all-comments-loop (cdr rows) (cons (enc-comment-snap c) acc)))
+        ((res/Err _) (all-comments-loop (cdr rows) acc)))))
+
+  (def- all-likes-loop ((rows (list dbt/DbRow)) (acc (list str))) -> (list str)
+    (if (null rows)
+      (reverse acc)
+      (match (aps/dbrow->like (car rows))
+        ((res/Ok l) (all-likes-loop (cdr rows) (cons (enc-like-snap l) acc)))
+        ((res/Err _) (all-likes-loop (cdr rows) acc)))))
+
+  ;; Export compact versioned snapshot JSON (~2-8 KiB for 24 photos + comments + likes).
+  (def ap-export-snapshot-json ((snap st/DbSnap) (db-gen i64) (snap-seq i64)) -> str
+    (let* ((ps (ap-list-photos snap 0 64))
+           (crows (st/db-pk-range snap (aps/AP-TBL-COMMENTS) 1 4503599627370495 100))
+           (lrows (st/db-pk-range snap (aps/AP-TBL-LIKES) 1 4503599627370495 200))
+           (pj (join-list-json (map-photo-snaps ps nil) t (strbuf-push-byte! (strbuf-new 256) 91)))
+           (cj (join-list-json (all-comments-loop crows nil) t (strbuf-push-byte! (strbuf-new 128) 91)))
+           (lj (join-list-json (all-likes-loop lrows nil) t (strbuf-push-byte! (strbuf-new 128) 91))))
+      (cat "{\"schema_ver\":1,\"channel\":" (json/quote-str (aps/AP-SYNC-CHANNEL))
+           ",\"db_gen\":" (str db-gen) ",\"snap_seq\":" (str snap-seq)
+           ",\"photos\":" pj ",\"comments\":" cj ",\"likes\":" lj "}")))
+
+  (def- (jv-i64 v) ((xs (vec v)) (idx i64) (lo i64) (hi i64)) -> (? i64)
+    (if (or (fx< idx 0) (fx>= idx (len xs))) nil
+      (let ((val (at xs idx)))
+        (if (not (fixnump val)) nil
+          (let ((n (core/parse-i64-strict (str val))))
+            (if (and (not (null n)) (fx>= n lo) (fx<= n hi)) n nil))))))
+
+  (def- (jv-str v) ((xs (vec v)) (idx i64)) -> (? str)
+    (if (or (fx< idx 0) (fx>= idx (len xs))) nil
+      (let ((val (at xs idx))) (if (stringp val) (str val) nil))))
+
+  (def- (hydrate-photos-loop v) ((tx st/DbTxn) (xs (vec (vec v))) (i i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (fx>= i (len xs))
+      (res/Ok tx)
+      (let ((el (at xs i)))
+        (if (or (not (vecp el)) (not (fx= (len el) 3)))
+          (res/Err (dbt/DbErrConstraint "snapshot: invalid photo entry"))
+          (let ((pid (jv-i64 el 0 1 64)) (cnt (jv-i64 el 1 0 (sy/SYNC-MAX-SEQ))) (ver (jv-i64 el 2 1 (sy/SYNC-MAX-SEQ))))
+            (if (or (null pid) (null cnt) (null ver))
+              (res/Err (dbt/DbErrConstraint "snapshot: photo field out of bounds"))
+              (match (st/db-txn-get tx (aps/AP-TBL-PHOTOS) pid)
+                ((res/Err e) (res/Err e))
+                ((res/Ok gr)
+                 (let ((tx0 (car gr)) (prow (cdr gr)))
+                   (if (null prow)
+                     (hydrate-photos-loop tx0 xs (fx+ i 1))
+                     (match (aps/dbrow->photo prow)
+                       ((res/Err m) (res/Err (dbt/DbErrConstraint m)))
+                       ((res/Ok ph)
+                        (let ((ph1 (aps/make-photo (aps/photo-id ph) (aps/photo-world-id ph) (aps/photo-creator-id ph)
+                                     (aps/photo-asset-idx ph) (aps/photo-title ph) (aps/photo-caption ph)
+                                     cnt ver (aps/photo-created-at ph))))
+                          (match (st/db-txn-put tx0 (aps/AP-TBL-PHOTOS) (aps/photo->dbrow ph1))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok t1) (hydrate-photos-loop t1 xs (fx+ i 1)))))))))))))))))
+
+  (def- (hydrate-comments-loop v) ((tx st/DbTxn) (xs (vec (vec v))) (i i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (fx>= i (len xs))
+      (res/Ok tx)
+      (let ((el (at xs i)))
+        (if (or (not (vecp el)) (not (fx= (len el) 6)))
+          (res/Err (dbt/DbErrConstraint "snapshot: invalid comment entry"))
+          (let ((cid (jv-i64 el 0 1 (sy/SYNC-MAX-SEQ))) (pid (jv-i64 el 1 1 (sy/SYNC-MAX-SEQ)))
+                (aid (jv-i64 el 2 1 (sy/SYNC-MAX-SEQ))) (ah (jv-str el 3))
+                (bd (jv-str el 4)) (ca (jv-i64 el 5 0 (sy/SYNC-MAX-SEQ))))
+            (if (or (null cid) (null pid) (null aid) (null ah) (null bd) (null ca))
+              (res/Err (dbt/DbErrConstraint "snapshot: malformed comment entry"))
+              (let ((cs (aps/ap-changeset-comment cid pid aid ah
+                          (core/make-permittedparams (put (map) "body" bd) (map)) ca)))
+                (if (not (chg/cs-valid-p cs))
+                  (res/Err (dbt/DbErrConstraint "snapshot: comment failed validation"))
+                  (match (st/db-txn-put tx (aps/AP-TBL-COMMENTS) (aps/comment->dbrow (chg/cs-data cs)))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok t1) (hydrate-comments-loop t1 xs (fx+ i 1))))))))))))
+
+  (def- (hydrate-likes-loop v) ((tx st/DbTxn) (xs (vec (vec v))) (i i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (fx>= i (len xs))
+      (res/Ok tx)
+      (let ((el (at xs i)))
+        (if (or (not (vecp el)) (not (fx= (len el) 4)))
+          (res/Err (dbt/DbErrConstraint "snapshot: invalid like entry"))
+          (let ((pid (jv-i64 el 0 1 (sy/SYNC-MAX-SEQ))) (uid (jv-i64 el 1 1 (sy/SYNC-MAX-SEQ)))
+                (act (jv-i64 el 2 0 1)) (ver (jv-i64 el 3 1 (sy/SYNC-MAX-SEQ))))
+            (if (or (null pid) (null uid) (null act) (null ver))
+              (res/Err (dbt/DbErrConstraint "snapshot: malformed like entry"))
+              (let ((lr (aps/make-likerecord (aps/ap-like-pk pid uid) pid uid (fx= act 1) ver 0)))
+                (match (st/db-txn-put tx (aps/AP-TBL-LIKES) (aps/like->dbrow lr))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok t1) (hydrate-likes-loop t1 xs (fx+ i 1)))))))))))
+
+  ;; Hydrate a fresh seeded AlienDB snapshot from versioned JSON (full partition replacement).
+  (def ap-import-snapshot-json ((db-uuid str) (raw str)) -> (res/Result (tuple st/DbSnap i64 i64) str)
+    (if (or (fx> (len raw) 65536) (not (sy/sync-no-escaped-nul-p raw))
+            (not (sy/sync-json-depth-ok-p raw 16)))
+      (res/Err "snapshot: oversized or invalid JSON")
+      (let ((pr (json/parse-unique raw)))
+        (if (or (not (car pr)) (not (mapp (cdr pr))))
+          (res/Err "snapshot: malformed JSON object")
+          (let* ((obj (cdr pr))
+                 (sver (jm-i64 obj "schema_ver" 1 1))
+                 (dg (jm-i64 obj "db_gen" 1 (sy/SYNC-MAX-SEQ)))
+                 (sq (jm-i64 obj "snap_seq" 0 (sy/SYNC-MAX-SEQ)))
+                 (ps (if (has obj "photos") (get obj "photos") nil))
+                 (cs (if (has obj "comments") (get obj "comments") nil))
+                 (ls (if (has obj "likes") (get obj "likes") nil)))
+            (if (or (null sver) (null dg) (null sq) (not (vecp ps)) (not (vecp cs)) (not (vecp ls)))
+              (res/Err "snapshot: missing required fields")
+              (match (ap-init-snap db-uuid)
+                ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                ((res/Ok base-snap)
+                 (let ((eng (st/make-dbengine base-snap nil 0 (map) 1 nil 100000)))
+                   (match (st/db-exec-txn eng
+                            (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                              (match (hydrate-photos-loop tx ps 0)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok t1)
+                                 (match (hydrate-comments-loop t1 cs 0)
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok t2)
+                                    (match (hydrate-likes-loop t2 ls 0)
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok t3) (res/Ok (cons t3 t))))))))))
+                     ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                     ((res/Ok tup) (res/Ok (vec (st/dbengine-snap (at tup 0)) dg sq))))))))))))))

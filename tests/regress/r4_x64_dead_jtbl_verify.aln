@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for x86-64 static `jcc` folding vs jump-table verifier (`xav-amir-check-unreached-jtbls`):
+;; static `jcc` folding must be gated off in functions with jump tables so `.data` `xjtbl_*` entries stay reachable.
+
+;; Dense 8-arm integer `case` nested under a contradictory branch `flag == 0 && flag == 1`.
+(def test-dead-jtbl ((flag i64) (x i64)) -> i64
+  (if (fx= flag 0)
+    (if (fx= flag 1)
+      (case x
+        (0 100) (1 101) (2 102) (3 103) (4 104) (5 105) (6 106) (7 107)
+        (else 999))
+      42)
+    99))
+
+;; Return results across both branches to verify `-O1 == -O2 == eval` parity alongside `alien-ir-verify --file`.
+(def main ()
+  (list (test-dead-jtbl 0 3) (test-dead-jtbl 1 3) (test-dead-jtbl 2 7)))

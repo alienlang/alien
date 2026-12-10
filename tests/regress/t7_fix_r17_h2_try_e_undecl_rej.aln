@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R17 H-2: (xa-try f) on an effect-variable callback param still requires !e declared on the enclosing function.
+
+;; Calls xa-try on an !e callback parameter without declaring !e in its own effect set.
+(def (try-bad !e) ((f (fn () i64 !e))) -> any !try (xa-try f))
+
+;; Impure !io thunk passed to try-bad.
+(def io0 () -> i64 !io (progn (print "BOOM") 42))
+
+;; Entry point invoking try-bad.
+(def main () (!io !try) (try-bad io0))

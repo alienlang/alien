@@ -1,0 +1,747 @@
+;;; tsdb_gorilla -- Gorilla time-series chunk codec after Pelkonen et al., "Gorilla: A Fast, Scalable,
+;;; In-Memory Time Series Database" (VLDB 2015): delta-of-delta timestamps and XOR-compressed IEEE-754 values,
+;;; plus a Frame-of-Reference / delta + ZigZag varint integer codec and the TsdbLimits resource ceilings.
+;;; Pure (--caps none --strict-types). Every decoder checks TsdbLimits before it allocates and returns
+;;; (Err "tsdb: ...") for malformed, truncated or oversized input; none raises.
+;;;
+;;; Chunk layout ("TSG1"): the magic, the u32 LE sample count n, then for n >= 1 the first timestamp (i64 LE) and
+;;; the raw bits of the first value (u64 LE), then one bitstream with a timestamp code and a value code for each
+;;; later sample. Bits are packed least significant bit first (bit 0 of byte 0 comes first) and a w-bit field
+;;; stores its least significant bit first, so the writer emits whole 56-bit words (strbuf-push-u56!) and the
+;;; reader peeks 49 or more bits with one bytes-u56-at load. Codes in stream order:
+;;;   timestamp, D = delta-of-delta mod 2^64 read as signed (the first delta is taken against 0):
+;;;     0                         D = 0
+;;;     10 + 7 bits               -63 <= D <= 64
+;;;     110 + 9 bits              -255 <= D <= 256
+;;;     1110 + 12 bits            -2047 <= D <= 2048
+;;;     1111 + 32 bits            -(2^31 - 1) <= D <= 2^31 (the field is never 0)
+;;;     1111 + 32 zero bits + 64 bits   any other D (two's complement)
+;;;     A w-bit field f stands for f - 2^w when f > 2^(w - 1).
+;;;   value, X = bits(v) XOR bits(previous v):
+;;;     0                         X = 0
+;;;     10 + m bits               X fits the current window of L leading and T trailing zero bits:
+;;;                               m = 64 - L - T and the field is X >> T
+;;;     11 + 5 bits L + 6 bits S + S bits   a new window: L leading zeros (capped at 31), S meaningful bits
+;;;                               (64 is stored as 0), T = 64 - L - S and the field is X >> T. The first XOR
+;;;                               always opens a window.
+;;; Integer chunk layout ("TSI1"): the magic, a mode byte (0 frame of reference, 1 delta), the varint count n,
+;;; then for mode 0 the ZigZag varint minimum followed by n unsigned varint offsets from it, and for mode 1 the
+;;; ZigZag varint first value followed by n - 1 ZigZag varint deltas (mod 2^64). The encoder keeps the smaller.
+(module tsdb_gorilla
+  (import result :as r)
+  (export TsdbLimits make-tsdblimits tsdblimits-p tsdblimits-max-samples tsdblimits-max-total
+          tsdblimits-max-chunks tsdblimits-max-series tsdblimits-max-labels tsdblimits-max-label-bytes
+          tsdblimits-max-bytes default-limits vec-cap byte-cap
+          Samples make-samples samples-p samples-ts samples-vals BitSamples make-bitsamples bitsamples-ts
+          bitsamples-bits
+          f64->bits bits->f64 f64-split f64-join f64-vec-bits pow-table wrap64 lead64 trail64
+          gorilla-encode gorilla-encode-bits gorilla-decode gorilla-decode-bits gorilla-count gorilla-magic-p
+          zigzag-encode zigzag-decode varint-push varint-read int-encode int-decode)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Limits and result records
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hard resource ceilings, checked before any allocation: samples in one chunk, samples in one decode call
+  ;; (a snapshot), chunks, series, labels per series, bytes per label name or value, and encoded bytes.
+  (struct TsdbLimits (max-samples i64) (max-total i64) (max-chunks i64) (max-series i64) (max-labels i64)
+    (max-label-bytes i64) (max-bytes i64))
+
+  ;; Generous defaults: 16M samples per chunk, 64M per call, 1M chunks and series, 64 labels of 4 KiB, 256 MiB.
+  (def default-limits () -> TsdbLimits
+    (make-tsdblimits 16777216 67108864 1048576 1048576 64 4096 268435392))
+
+  ;; The packed-vector element ceiling of i64-vec-make and f64-vec-make; larger counts are always refused.
+  (def vec-cap () -> i64 33554432)
+
+  ;; The string-builder ceiling (256 MiB) less room for the decoder's zero padding.
+  (def byte-cap () -> i64 268435392)
+
+  ;; Decoded samples: timestamps (exact int64) and values (bit-exact f64, NaN payloads included).
+  (struct Samples (ts i64-vec) (vals f64-vec))
+
+  ;; Decoded samples with the values as raw little-endian IEEE-754 bytes (8 per sample).
+  (struct BitSamples (ts i64-vec) (bits str))
+
+  ;; Effective per-chunk sample ceiling: the caller's limit clamped to the packed-vector ceiling.
+  (def- sample-cap ((lim TsdbLimits)) -> i64
+    (let ((m (tsdblimits-max-samples lim))) (if (fx< m (vec-cap)) m (vec-cap))))
+
+  ;; Effective byte ceiling: the caller's limit clamped to the string-builder ceiling.
+  (def- bytes-cap ((lim TsdbLimits)) -> i64
+    (let ((m (tsdblimits-max-bytes lim))) (if (fx< m (byte-cap)) m (byte-cap))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact IEEE-754 bits without a bit-cast primitive
+  ;; ---------------------------------------------------------------------------
+
+  ;; The f64 table as little-endian bytes, built at macro expansion: entries 0..2097 are 2^(k - 1074), 2098 is
+  ;; +inf, 2099 and 2100 are 1.0 and -1.0, and 2101 + k is the negation of entry k (k <= 2098).
+  (defmacro pow-bytes ()
+    (let* ((p52 4503599627370496)
+           (bits (lambda (k) (cond ((< k 52) (let ((go (lambda (self j acc) (if (= j 0) acc (self self (- j 1) (* acc 2))))))
+                                                (go go k 1)))
+                                   (t (* (- k 51) p52)))))
+           (row (lambda (self k acc)
+                  (if (= k 2099) acc
+                    (self self (+ k 1) (cons (bytes-u64 (bits k)) acc)))))
+           (neg (lambda (self k acc)
+                  (if (= k 2099) acc
+                    (self self (+ k 1) (cons (bytes-u64 (+ (bits k) 9223372036854775808)) acc))))))
+      (bytes-concat (append (reverse (row row 0 nil))
+                            (list (bytes-u64 4607182418800017408) (bytes-u64 13830554455654793216))
+                            (reverse (neg neg 0 nil))))))
+
+  ;; The shared power-of-two table (one read-only literal); pass it to the codec helpers below.
+  (def pow-table () -> str (pow-bytes))
+
+  ;; Table entry k as an f64 (an inline unaligned load).
+  (defmacro tab-f (tab k) `(bytes-f64-at ,tab (fxshl ,k 3)))
+
+  ;; Largest k in [lo, hi) with entry k <= a (binary search; a is positive or +inf).
+  (def- exp-search ((tab str) (a f64) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx- hi lo) 1) lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (f64< a (tab-f tab mid)) (exp-search tab a lo mid) (exp-search tab a mid hi)))))
+
+  ;; floor(log2 a) + 1074 for positive a (2098 for +inf), trying the previous value's index h first.
+  (def- exp-index ((tab str) (a f64) (h i64)) -> i64
+    (if (and (fx>= h 0) (fx< h 2098) (not (f64< a (tab-f tab h))) (f64< a (tab-f tab (fx+ h 1))))
+      h
+      (exp-search tab a 0 2099)))
+
+  ;; Packs sign word sb, exponent index k (>= 52) and the 53-bit significand m as (values hi lo k).
+  (def- pack-normal ((sb i64) (k i64) (m i64)) -> (values i64 i64 i64)
+    (let ((frac (fx- m 4503599627370496)))
+      (values (fxor sb (fxor (fxshl (fx- k 51) 20) (fxshr frac 32))) (fxand frac 4294967295) k)))
+
+  ;; The exact integer value of an f64 that holds an integer below 2^53.
+  (def- f64-int ((x f64)) -> i64
+    (let ((m (f64->int x))) (if (fixnump m) m 0)))
+
+  ;; Bits of a nonzero, non-NaN x as (values hi32 lo32 k), k being its exponent index (the next hint).
+  ;; Every scaling below multiplies by a power of two and stays normal, so each step is exact.
+  (def- split-nonzero ((tab str) (x f64) (hint i64)) -> (values i64 i64 i64)
+    (let* ((neg (f64< x 0.0))
+           (a (f64* x (tab-f tab (if neg 2100 2099))))
+           (k (exp-index tab a hint))
+           (sb (if neg 2147483648 0)))
+      (cond
+        ((fx= k 2098) (values (fxor sb 2146435072) 0 hint))
+        ((fx>= k 103) (pack-normal sb k (f64-int (f64* a (tab-f tab (fx- 2200 k))))))
+        ((fx>= k 52) (pack-normal sb k (f64-int (f64* (f64* a (tab-f tab 2074)) (tab-f tab (fx- 1200 k))))))
+        (t (let ((m (f64-int (f64* (f64* a (tab-f tab 2074)) (tab-f tab 1148)))))
+             (values (fxor sb (fxshr m 32)) (fxand m 4294967295) k))))))
+
+  ;; IEEE-754 bits of x as (values hi32 lo32 next-hint): exact for every non-NaN value, signed zeros,
+  ;; subnormals and infinities included; any NaN gives the canonical quiet NaN 0x7ff8000000000000 (Alien has
+  ;; no f64 bit-cast, so a NaN payload is only kept on the raw-bits paths). hint speeds up runs of similar values.
+  (def- fsplit ((tab str) (x f64) (hint i64)) -> (values i64 i64 i64)
+    (cond
+      ((not (f64= x x)) (values 2146959360 0 hint))
+      ((f64= x 0.0) (values (if (f64< (f64/ 1.0 x) 0.0) 2147483648 0) 0 hint))
+      (t (split-nonzero tab x hint))))
+
+  ;; The f64 with IEEE-754 bits (hi32, lo32), bit-exact: one integer conversion and one multiply by a power of
+  ;; two (overflowing to +-inf for exponent 2047); a NaN goes through bytes-f64-at to keep its payload.
+  (def- fjoin ((tab str) (hi i64) (lo i64)) -> f64
+    (let ((e (fxand (fxshr hi 20) 2047))
+          (m (fxor (fxshl (fxand hi 1048575) 32) lo)))
+      (if (and (fx= e 2047) (not (fx= m 0)))
+        (bytes-f64-at (cat (bytes-u32 lo) (bytes-u32 hi)) 0)
+        (let ((k (fx+ (if (fx= e 0) 0 (fx- e 1)) (if (fx>= hi 2147483648) 2101 0))))
+          (f64* (f64 (if (fx= e 0) m (fx+ m 4503599627370496))) (tab-f tab k))))))
+
+  ;; The NaN with IEEE-754 bits (hi32, lo32), payload included.
+  (def- nan-of ((hi i64) (lo i64)) -> f64
+    (bytes-f64-at (cat (bytes-u32 lo) (bytes-u32 hi)) 0))
+
+  ;; Stores the f64 with bits (hi, lo) at lane i of the affine vector v: inline fjoin for the decode loops.
+  ;; The power-of-two product is exact for every non-NaN; a NaN lane is overwritten from its exact bits, so no
+  ;; f64 value flows through a join. Arguments must be variables.
+  (defmacro fjoin-set (v i tab hi lo)
+    `(let* ((e# (fxand (fxshr ,hi 20) 2047)) (m# (fxor (fxshl (fxand ,hi 1048575) 32) ,lo))
+            (k# (fx+ (if (fx= e# 0) 0 (fx- e# 1)) (if (fx>= ,hi 2147483648) 2101 0)))
+            ((v2# !f64-vec) (f64-vec-set ,v ,i (f64* (f64 (if (fx= e# 0) m# (fx+ m# 4503599627370496))) (tab-f ,tab k#)))))
+       (if (and (fx= e# 2047) (not (fx= m# 0))) (f64-vec-set v2# ,i (nan-of ,hi ,lo)) v2#)))
+
+  ;; Exported form of fsplit (the internal form keeps the unboxed f64 calling convention).
+  (def f64-split ((tab str) (x f64) (hint i64)) -> (values i64 i64 i64)
+    (fsplit tab x hint))
+
+  ;; The raw IEEE-754 bits of every lane of v, 8 little-endian bytes per lane (any NaN as the canonical quiet
+  ;; NaN): the exact decomposition in one internal loop whose consecutive lanes share the exponent hint.
+  (def f64-vec-bits ((v f64-vec)) -> str
+    (vbits-loop (pow-table) v 0 (f64-vec-len v) 1074 (strbuf-new (fx* 8 (f64-vec-len v)))))
+
+  ;; Appends the bits of lanes i.. of v.
+  (def- vbits-loop ((tab str) (v f64-vec) (i i64) (n i64) (k i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (bind ((hi i64) (lo i64) (k2 i64)) (fsplit tab (f64-vec-ref v i) k)
+        (vbits-loop tab v (fx+ i 1) n k2 (strbuf-push-u32! (strbuf-push-u32! sb lo) hi)))))
+
+  ;; Exported form of fjoin.
+  (def f64-join ((tab str) (hi i64) (lo i64)) -> f64
+    (fjoin tab hi lo))
+
+  ;; The IEEE-754 bit pattern of x as an unsigned exact integer in [0, 2^64) (NaN: 0x7ff8000000000000).
+  (def f64->bits ((x f64)) -> int
+    (bind ((hi i64) (lo i64) (k i64)) (fsplit (pow-table) x 1074)
+      (+ (* hi 4294967296) lo)))
+
+  ;; The f64 whose IEEE-754 bit pattern is the low 64 bits of b (two's complement), NaN payloads included.
+  (def bits->f64 ((b int)) -> f64
+    (bytes-f64-at (bytes-u64 b) 0))
+
+  ;; Inline wrap64: a fixnum is already in range, anything else takes w64-slow.
+  (defmacro w64 (x) `(let ((x# ,x)) (if (fixnump x#) x# (w64-slow x#))))
+
+  ;; x reduced to the signed 64-bit range by adding or subtracting 2^64 (arguments within one wrap of it).
+  (def wrap64 ((x int)) -> int
+    (w64 x))
+
+  ;; The BigInt half of wrap64.
+  (def- w64-slow ((x int)) -> int
+    (cond
+      ((>= x 9223372036854775808) (- x 18446744073709551616))
+      ((< x -9223372036854775808) (+ x 18446744073709551616))
+      (t x)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bit counting (de Bruijn tables generated at macro expansion)
+  ;; ---------------------------------------------------------------------------
+
+  ;; 32-byte table mapping ((b * 0x077CB531) >> 27) & 31 back to k for b = 2^k.
+  (defmacro ctz-bytes ()
+    (let ((go (lambda (self k acc)
+                (if (= k 32) acc
+                  (let ((idx (fxand (fxshr (* (fxshl 1 k) 125613361) 27) 31)))
+                    (self self (+ k 1) (cons (cons idx k) acc))))))
+          (fill (lambda (self i pairs acc)
+                  (if (= i 32) (bytes-concat (reverse acc))
+                    (self self (+ i 1) pairs (cons (bytes-byte (cdr (assoc i pairs))) acc))))))
+      (fill fill 0 (go go 0 nil) nil)))
+
+  ;; 32-byte table mapping ((s * 0x07C4ACDD) >> 27) & 31 back to k for the smeared s = 2^(k + 1) - 1.
+  (defmacro msb-bytes ()
+    (let ((go (lambda (self k acc)
+                (if (= k 32) acc
+                  (let ((idx (fxand (fxshr (* (- (fxshl 1 (+ k 1)) 1) 130329821) 27) 31)))
+                    (self self (+ k 1) (cons (cons idx k) acc))))))
+          (fill (lambda (self i pairs acc)
+                  (if (= i 32) (bytes-concat (reverse acc))
+                    (self self (+ i 1) pairs (cons (bytes-byte (cdr (assoc i pairs))) acc))))))
+      (fill fill 0 (go go 0 nil) nil)))
+
+  ;; Trailing zero bits of a nonzero 32-bit x.
+  (def- ctz32 ((x i64)) -> i64
+    (byte (ctz-bytes) (fxand (fxshr (fx* (fxand x (fx- 0 x)) 125613361) 27) 31)))
+
+  ;; Leading zero bits of a nonzero 32-bit x.
+  (def- clz32 ((x i64)) -> i64
+    (let* ((a (fxor x (fxshr x 1))) (b (fxor a (fxshr a 2))) (c (fxor b (fxshr b 4)))
+           (d (fxor c (fxshr c 8))) (s (fxor d (fxshr d 16))))
+      (fx- 31 (byte (msb-bytes) (fxand (fxshr (fx* s 130329821) 27) 31)))))
+
+  ;; Leading zero bits of the nonzero 64-bit word (hi, lo).
+  (def- lz64 ((hi i64) (lo i64)) -> i64
+    (if (fx= hi 0) (fx+ 32 (clz32 lo)) (clz32 hi)))
+
+  ;; Trailing zero bits of the nonzero 64-bit word (hi, lo).
+  (def- tz64 ((hi i64) (lo i64)) -> i64
+    (if (fx= lo 0) (fx+ 32 (ctz32 hi)) (ctz32 lo)))
+
+  ;; Leading zero bits of the 64-bit word (hi, lo) (64 for zero).
+  (def lead64 ((hi i64) (lo i64)) -> i64
+    (if (and (fx= hi 0) (fx= lo 0)) 64 (lz64 hi lo)))
+
+  ;; Trailing zero bits of the 64-bit word (hi, lo) (64 for zero).
+  (def trail64 ((hi i64) (lo i64)) -> i64
+    (if (and (fx= hi 0) (fx= lo 0)) 64 (tz64 hi lo)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bit writer and reader (LSB-first, 56-bit words)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Appends the low width (0..56) bits of bits to the writer (sb, bb, bc), bc <= 55 pending bits, binding the
+  ;; new writer as (sb2, bb2, bc2) around body. A full 56-bit word goes out in one strbuf-push-u56!; the shift may
+  ;; wrap above bit 60 only then, which cannot change the 56 low bits being written.
+  (defmacro bw-put (sb bb bc bits width sb2 bb2 bc2 body)
+    `(let* ((v# ,bits) (w# ,width)
+            (b# (fxor ,bb (fxshl v# ,bc)))
+            (c# (fx+ ,bc w#))
+            (f# (fx>= c# 56))
+            ((,sb2 !strbuf) (if f# (strbuf-push-u56! ,sb b#) ,sb))
+            (,bb2 (if f# (fxshr v# (fx- 56 ,bc)) b#))
+            (,bc2 (if f# (fx- c# 56) c#)))
+       ,body))
+
+  ;; Flushes the pending bits (whole bytes, the last one zero padded) and returns the builder's string.
+  (def- bw-finish ((sb !strbuf) (bb i64) (bc i64)) -> str
+    (if (fx<= bc 0) (strbuf-to-str sb)
+      (bw-finish (strbuf-push-byte! sb (fxand bb 255)) (fxshr bb 8) (fx- bc 8))))
+
+  ;; The 49 or more bits at bit position p of the zero-padded stream s, least significant first.
+  (defmacro br-peek (s p) `(fxshr (bytes-u56-at ,s (fxshr ,p 3)) (fxand ,p 7)))
+
+  ;; The w (<= 49) bits at bit position p of s.
+  (defmacro br-get (s p w) `(fxand (br-peek ,s ,p) (fx- (fxshl 1 ,w) 1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Encoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; The low bits of the nonnegative exact integer u below modulus m (a power of two below 2^60) as a fixnum.
+  (def- int-low ((u int) (m i64)) -> i64
+    (let ((x (mod u m))) (if (fixnump x) x 0)))
+
+  ;; Timestamp tokens of a delta-of-delta wider than a fixnum: the 64-bit escape (100 bits over two tokens).
+  (def- dod-wide ((d int)) -> (values i64 i64 i64 i64)
+    (let ((u (mod d 18446744073709551616)))
+      (values (fxor 15 (fxshl (int-low u 1048576) 36)) 56 (int-low (/ u 1048576) 17592186044416) 44)))
+
+  ;; Timestamp code of the delta-of-delta d as two writer tokens (values bits1 width1 bits2 width2), each at most
+  ;; 56 bits wide; the 64-bit escape spreads its 100 bits over both. Expands inline.
+  (defmacro dod-code (d)
+    `(let ((d# ,d))
+       (if (fixnump d#)
+         (cond
+           ((fx= d# 0) (values 0 1 0 0))
+           ((and (fx>= d# -63) (fx<= d# 64)) (values (fxor 1 (fxshl (fxand d# 127) 2)) 9 0 0))
+           ((and (fx>= d# -255) (fx<= d# 256)) (values (fxor 3 (fxshl (fxand d# 511) 3)) 12 0 0))
+           ((and (fx>= d# -2047) (fx<= d# 2048)) (values (fxor 7 (fxshl (fxand d# 4095) 4)) 16 0 0))
+           ((and (fx>= d# -2147483647) (fx<= d# 2147483648)) (values (fxor 15 (fxshl (fxand d# 4294967295) 4)) 36 0 0))
+           (t (values (fxor 15 (fxshl (fxand d# 1048575) 36)) 56 (fxand (fxshr d# 20) 17592186044415) 44)))
+         (dod-wide d#))))
+
+  ;; Value code tokens for the meaningful bits of X = (xh, xl) under a window of l leading and tz trailing zeros
+  ;; after the header token hb of width hw: (values bits1 width1 bits2 width2 l tz). Arguments must be variables.
+  (defmacro window-code (hb hw xh xl l tz)
+    `(if (fx>= ,tz 32)
+       (values (fxor ,hb (fxshl (fxshr ,xh (fx- ,tz 32)) ,hw)) (fx+ ,hw (fx- 64 (fx+ ,l ,tz))) 0 0 ,l ,tz)
+       (values (fxor ,hb (fxshl (fxshr ,xl ,tz) ,hw)) (fx+ ,hw (fx- 32 ,tz)) ,xh (fx- 32 ,l) ,l ,tz)))
+
+  ;; True when X = (xh, xl) has at least pl leading and pt trailing zero bits (pl <= 31). Arguments must be variables.
+  (defmacro fits-window (xh xl pl pt)
+    `(and (fx< ,xh (fxshl 1 (fx- 32 ,pl)))
+          (if (fx< ,pt 32)
+            (fx= (fxand ,xl (fx- (fxshl 1 ,pt) 1)) 0)
+            (and (fx= ,xl 0) (fx= (fxand ,xh (fx- (fxshl 1 (fx- ,pt 32)) 1)) 0)))))
+
+  ;; Value tokens of a nonzero X = (xh, xl) that opens a new window.
+  (def- xor-new ((xh i64) (xl i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (let* ((ld (lz64 xh xl)) (l (if (fx> ld 31) 31 ld)) (tz (tz64 xh xl)) (s (fx- 64 (fx+ l tz)))
+           (hb (fxor 3 (fxor (fxshl l 2) (fxshl (fxand s 63) 7)))))
+      (window-code hb 13 xh xl l tz)))
+
+  ;; Value code of X = (xh, xl) against the window (pl, pt) (pl < 0: none yet) as
+  ;; (values bits1 width1 bits2 width2 pl2 pt2); the second token may be empty (width 0). Expands inline.
+  (defmacro xor-code (xh xl pl pt)
+    `(let ((xh# ,xh) (xl# ,xl) (pl# ,pl) (pt# ,pt))
+       (cond
+         ((and (fx= xh# 0) (fx= xl# 0)) (values 0 1 0 0 pl# pt#))
+         ((and (fx>= pl# 0) (fits-window xh# xl# pl# pt#)) (window-code 1 2 xh# xl# pl# pt#))
+         (t (xor-new xh# xl#)))))
+
+  ;; Exact delta of two int64 timestamps, wrapped mod 2^64 (the general encode loops).
+  (defmacro gen-sub (a b) `(w64 (- ,a ,b)))
+
+  ;; Fixnum delta, exact when every timestamp lies within +-2^58 (ts-small-p holds; the fast encode loops).
+  (defmacro fx-sub (a b) `(fx- ,a ,b))
+
+  ;; Element i of an i64-vec known to hold fixnums.
+  (defmacro fx-at (v i) `(let ((x# (i64-vec-ref ,v ,i))) (if (fixnump x#) x# 0)))
+
+  ;; Writes one sample's timestamp tokens and value tokens and continues the encode loop: the shared body of
+  ;; the encode loops. tv is the timestamp, (h, l) the value bits; pt, pd, vh, vl, pl, ptz the previous state;
+  ;; sub computes deltas and extra lists the loop's trailing arguments. When the timestamp code and the first
+  ;; value token fit one 56-bit token together (the usual case) they go out in one write.
+  (defmacro enc-step (loop sub ts vs i n sb bb bc tv pt pd h l vh vl pl ptz extra)
+    `(let* ((d# (,sub ,tv ,pt)) (dd# (,sub d# ,pd)))
+       (bind ((tb1 i64) (tw1 i64) (tb2 i64) (tw2 i64)) (dod-code dd#)
+         (bind ((vb1 i64) (vw1 i64) (vb2 i64) (vw2 i64) (pl2 i64) (pt2 i64)) (xor-code (fxxor ,h ,vh) (fxxor ,l ,vl) ,pl ,ptz)
+           (if (and (fx= tw2 0) (fx<= (fx+ tw1 vw1) 56))
+             (let ((mb (fxor tb1 (fxshl vb1 tw1))) (mw (fx+ tw1 vw1)))
+               (bw-put ,sb ,bb ,bc mb mw s1 b1 c1
+                 (bw-put s1 b1 c1 vb2 vw2 s2 b2 c2
+                   (,loop ,ts ,vs (fx+ ,i 1) ,n s2 b2 c2 ,tv d# ,h ,l pl2 pt2 ,@extra))))
+             (bw-put ,sb ,bb ,bc tb1 tw1 s1 b1 c1
+               (bw-put s1 b1 c1 tb2 tw2 s2 b2 c2
+                 (bw-put s2 b2 c2 vb1 vw1 s3 b3 c3
+                   (bw-put s3 b3 c3 vb2 vw2 s4 b4 c4
+                     (,loop ,ts ,vs (fx+ ,i 1) ,n s4 b4 c4 ,tv d# ,h ,l pl2 pt2 ,@extra))))))))))
+
+  ;; The value step of the f64-vec encode loops: an unchanged nonzero value reuses the previous bits, any other
+  ;; value is split (fsplit) with the previous exponent as the hint.
+  (defmacro enc-vec-step (loop sub tv)
+    `(let ((x# (f64-vec-ref vs i)))
+       (if (and (f64= x# (f64-vec-ref vs (fx- i 1))) (not (f64= x# 0.0)))
+         (enc-step ,loop ,sub ts vs i n sb bb bc ,tv pt pd vh vl vh vl pl ptz (tab hint))
+         (bind ((h i64) (l i64) (k i64)) (fsplit tab x# hint)
+           (enc-step ,loop ,sub ts vs i n sb bb bc ,tv pt pd h l vh vl pl ptz (tab k))))))
+
+  ;; Encode loop over samples i..n-1 with values from the f64-vec vs and any int64 timestamps.
+  (def- enc-vec ((ts i64-vec) (vs f64-vec) (i i64) (n i64) (sb !strbuf) (bb i64) (bc i64) (pt int) (pd int)
+                 (vh i64) (vl i64) (pl i64) (ptz i64) (tab str) (hint i64)) -> str
+    (if (fx>= i n) (bw-finish sb bb bc) (enc-vec-step enc-vec gen-sub (i64-vec-ref ts i))))
+
+  ;; enc-vec for timestamps within +-2^58: fixnum delta arithmetic.
+  (def- enc-vec-fx ((ts i64-vec) (vs f64-vec) (i i64) (n i64) (sb !strbuf) (bb i64) (bc i64) (pt i64) (pd i64)
+                    (vh i64) (vl i64) (pl i64) (ptz i64) (tab str) (hint i64)) -> str
+    (if (fx>= i n) (bw-finish sb bb bc) (enc-vec-step enc-vec-fx fx-sub (fx-at ts i))))
+
+  ;; Encode loop over samples i..n-1 with the value bits read from the raw little-endian bytes.
+  (def- enc-raw ((ts i64-vec) (raw str) (i i64) (n i64) (sb !strbuf) (bb i64) (bc i64) (pt int) (pd int)
+                 (vh i64) (vl i64) (pl i64) (ptz i64)) -> str
+    (if (fx>= i n) (bw-finish sb bb bc)
+      (let ((o (fxshl i 3)))
+        (enc-step enc-raw gen-sub ts raw i n sb bb bc (i64-vec-ref ts i) pt pd (bytes-u32-at raw (fx+ o 4)) (bytes-u32-at raw o)
+                  vh vl pl ptz ()))))
+
+  ;; enc-raw for timestamps within +-2^58: fixnum delta arithmetic.
+  (def- enc-raw-fx ((ts i64-vec) (raw str) (i i64) (n i64) (sb !strbuf) (bb i64) (bc i64) (pt i64) (pd i64)
+                    (vh i64) (vl i64) (pl i64) (ptz i64)) -> str
+    (if (fx>= i n) (bw-finish sb bb bc)
+      (let ((o (fxshl i 3)))
+        (enc-step enc-raw-fx fx-sub ts raw i n sb bb bc (fx-at ts i) pt pd (bytes-u32-at raw (fx+ o 4)) (bytes-u32-at raw o)
+                  vh vl pl ptz ()))))
+
+  ;; True when ts[i..n) are all fixnums within +-2^58, so every delta and delta-of-delta stays a fixnum.
+  (def- ts-small-p ((ts i64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((x (i64-vec-ref ts i)))
+        (if (and (fixnump x) (fx< x 288230376151711744) (fx> x -288230376151711744)) (ts-small-p ts (fx+ i 1) n) nil))))
+
+  ;; The chunk header: magic, count, and for n >= 1 the first timestamp and the first value's bits.
+  (def- chunk-header ((n i64) (t0 int) (hi i64) (lo i64)) -> !strbuf
+    (let (((sb !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ 32 (fx* n 2))) "TSG1") n)))
+      (if (fx= n 0) sb
+        (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! sb t0) lo) hi))))
+
+  ;; Shared argument checks of the encoders: Ok n, or Err when the lengths differ or a limit is exceeded
+  ;; (the worst case is 23 bytes per sample after the 24-byte header).
+  (def- enc-check ((n i64) (m i64) (lim TsdbLimits)) -> (r/Result i64 str)
+    (cond
+      ((not (fx= n m)) (r/Err "tsdb: timestamp and value counts differ"))
+      ((fx> n (sample-cap lim)) (r/Err "tsdb: sample count exceeds limit"))
+      ((fx> (fx+ 24 (fx* n 23)) (bytes-cap lim)) (r/Err "tsdb: encoded size exceeds limit"))
+      (t (r/Ok n))))
+
+  ;; Gorilla chunk of timestamps ts and values vals (bit-exact except that NaNs become the canonical NaN; use
+  ;; gorilla-encode-bits to keep NaN payloads). Any int64 timestamps are accepted, in any order.
+  (def gorilla-encode ((ts i64-vec) (vals f64-vec) (lim TsdbLimits)) -> (r/Result str str)
+    (match (enc-check (i64-vec-len ts) (f64-vec-len vals) lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok n)
+       (if (fx= n 0) (r/Ok (strbuf-to-str (chunk-header 0 0 0 0)))
+         (let ((tab (pow-table)) (t0 (i64-vec-ref ts 0)))
+           (bind ((h i64) (l i64) (k i64)) (fsplit tab (f64-vec-ref vals 0) 1074)
+             (r/Ok (if (ts-small-p ts 0 n)
+                     (enc-vec-fx ts vals 1 n (chunk-header n t0 h l) 0 0 (fx-at ts 0) 0 h l -1 0 tab k)
+                     (enc-vec ts vals 1 n (chunk-header n t0 h l) 0 0 t0 0 h l -1 0 tab k)))))))))
+
+  ;; Gorilla chunk of timestamps ts and raw value bits (8 little-endian bytes per sample), fully bit-exact.
+  (def gorilla-encode-bits ((ts i64-vec) (bits str) (lim TsdbLimits)) -> (r/Result str str)
+    (if (not (fx= (fxand (len bits) 7) 0)) (r/Err "tsdb: value bytes are not a multiple of 8")
+      (match (enc-check (i64-vec-len ts) (fxshr (len bits) 3) lim)
+        ((r/Err e) (r/Err e))
+        ((r/Ok n)
+         (if (fx= n 0) (r/Ok (strbuf-to-str (chunk-header 0 0 0 0)))
+           (let ((t0 (i64-vec-ref ts 0)) (h (bytes-u32-at bits 4)) (l (bytes-u32-at bits 0)))
+             (r/Ok (if (ts-small-p ts 0 n)
+                     (enc-raw-fx ts bits 1 n (chunk-header n t0 h l) 0 0 (fx-at ts 0) 0 h l -1 0)
+                     (enc-raw ts bits 1 n (chunk-header n t0 h l) 0 0 t0 0 h l -1 0)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; A w-bit field f read as f - 2^w when f > 2^(w - 1). Expands inline; arguments must be variables or constants.
+  (defmacro field-signed (f w)
+    `(if (fx> ,f ,(fxshl 1 (- w 1))) (fx- ,f ,(fxshl 1 w)) ,f))
+
+  ;; The 64-bit escape of a '1111' timestamp code at bit p whose 32-bit field f is nonzero or zero.
+  (def- dod-wide-read ((s str) (p i64) (w i64)) -> (values int i64)
+    (let ((f (fxand (fxshr w 4) 4294967295)))
+      (if (fx= f 0)
+        (let* ((q (fx+ p 36)) (lo (br-get s q 32)) (hi (br-get s (fx+ q 32) 32)))
+          (values (w64 (+ (* hi 4294967296) lo)) 100))
+        (values (field-signed f 32) 36))))
+
+  ;; Timestamp code at bit p as (values d bits-used); d is exact (a BigInt only for a wide escape). Expands
+  ;; inline; the '1111' codes take dod-wide-read.
+  (defmacro dod-read (s p)
+    `(let ((w# (br-peek ,s ,p)))
+       (cond
+         ((fx= (fxand w# 1) 0) (values 0 1))
+         ((fx= (fxand w# 2) 0) (let ((f# (fxand (fxshr w# 2) 127))) (values (field-signed f# 7) 9)))
+         ((fx= (fxand w# 4) 0) (let ((f# (fxand (fxshr w# 3) 511))) (values (field-signed f# 9) 12)))
+         ((fx= (fxand w# 8) 0) (let ((f# (fxand (fxshr w# 4) 4095))) (values (field-signed f# 12) 16)))
+         (t (dod-wide-read ,s ,p w#)))))
+
+  ;; Meaningful bits of a value code at bit q for the window (l, tz) as (values xh xl bits-used). Expands inline;
+  ;; arguments must be variables.
+  (defmacro payload-read (s q l tz)
+    `(if (fx>= ,tz 32)
+       (let ((m# (fx- 64 (fx+ ,l ,tz))))
+         (values (fxshl (br-get ,s ,q m#) (fx- ,tz 32)) 0 m#))
+       (let* ((wl# (fx- 32 ,tz)) (lo# (br-get ,s ,q wl#)) (wh# (fx- 32 ,l)) (q2# (fx+ ,q wl#)) (hi# (br-get ,s q2# wh#)))
+         (values hi# (fxshl lo# ,tz) (fx+ wl# wh#)))))
+
+  ;; A '11' value code at bit p (peeked word w): opens the window (l, tz) and reads its bits as
+  ;; (values xh xl l tz bits-used), bits-used -1 when the window is wider than 64 bits.
+  (def- xor-open ((s str) (p i64) (w i64) (pl i64) (pt i64)) -> (values i64 i64 i64 i64 i64)
+    (let* ((l (fxand (fxshr w 2) 31)) (s6 (fxand (fxshr w 7) 63)) (sig (if (fx= s6 0) 64 s6))
+           (tz (fx- 64 (fx+ l sig))) (q (fx+ p 13)))
+      (if (fx< tz 0) (values 0 0 pl pt -1)
+        (bind ((xh i64) (xl i64) (u i64)) (payload-read s q l tz) (values xh xl l tz (fx+ 13 u))))))
+
+  ;; Value code at bit p against the window (pl, pt) as (values xh xl pl2 pt2 bits-used), bits-used -1 for a
+  ;; window reuse before any window or a window wider than 64 bits. Expands inline; arguments must be variables.
+  (defmacro xor-read (s p pl pt)
+    `(let ((w# (br-peek ,s ,p)))
+       (cond
+         ((fx= (fxand w# 1) 0) (values 0 0 ,pl ,pt 1))
+         ((fx= (fxand w# 2) 0)
+          (if (fx< ,pl 0) (values 0 0 ,pl ,pt -1)
+            (let ((q# (fx+ ,p 2)))
+              (bind ((xh# i64) (xl# i64) (u# i64)) (payload-read ,s q# ,pl ,pt) (values xh# xl# ,pl ,pt (fx+ 2 u#))))))
+         (t (xor-open ,s ,p w# ,pl ,pt)))))
+
+  ;; Decoder state shared by both output forms: the padded stream, its bit budget and the sample count.
+  (struct Dec (s str) (lim i64) (n i64) (tab str))
+
+  ;; Reads sample i's codes from bit p, binding t2 d2 h2 l2 pl2 pt2 p2 (Err on a bad code or overrun).
+  (defmacro dec-step (dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2 body)
+    `(let ((s# (dec-s ,dc)))
+       (bind ((dd# int) (u1# i64)) (dod-read s# ,p)
+        (let ((p1# (fx+ ,p u1#)))
+         (bind ((xh# i64) (xl# i64) (,pl2 i64) (,pt2 i64) (u2# i64)) (xor-read s# p1# ,pl ,pt)
+         (if (fx< u2# 0) (r/Err "tsdb: corrupt value code")
+           (let* ((,p2 (fx+ (fx+ ,p u1#) u2#)))
+             (if (fx> ,p2 (dec-lim ,dc)) (r/Err "tsdb: truncated chunk")
+               (let* ((,d2 (w64 (+ ,d dd#))) (,t2 (w64 (+ ,tv ,d2))) (,h2 (fxxor ,vh xh#)) (,l2 (fxxor ,vl xl#)))
+                 ,body)))))))))
+
+  ;; True when bit p ends the stream exactly: no whole byte after it and zero padding bits.
+  (def- dec-end-ok ((dc Dec) (p i64)) -> bool
+    (let ((nbytes (fxshr (dec-lim dc) 3)) (used (fxshr (fx+ p 7) 3)))
+      (and (fx= used nbytes) (or (fx= (fxand p 7) 0) (fx= (fxshr (byte (dec-s dc) (fxshr p 3)) (fxand p 7)) 0)))))
+
+  ;; Reversed list of v[i..n), consed onto acc: the switch from vector to list accumulation.
+  (def- vec-rev ((v i64-vec) (i i64) (n i64) (acc (list int))) -> (list int)
+    (if (fx>= i n) acc (vec-rev v (fx+ i 1) n (cons (i64-vec-ref v i) acc))))
+
+  ;; Decode loop writing f64 values while every timestamp is a fixnum (the first wider one moves to dec-vec-big).
+  (def- dec-vec ((dc Dec) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
+                 (tso !i64-vec) (vso !f64-vec)) -> (r/Result Samples str)
+    (if (fx>= i (dec-n dc))
+      (if (dec-end-ok dc p) (r/Ok (make-samples tso vso)) (r/Err "tsdb: trailing chunk data"))
+      (dec-step dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2
+        (let* ((tab# (dec-tab dc)) ((vs2 !f64-vec) (fjoin-set vso i tab# h2 l2)))
+          (if (fixnump t2)
+            (dec-vec dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (i64-vec-set tso i t2) vs2)
+            (dec-vec-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (cons t2 (vec-rev tso 0 i nil)) vs2))))))
+
+  ;; Decode loop writing f64 values with the timestamps (some beyond the fixnum range) in a reversed list.
+  (def- dec-vec-big ((dc Dec) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
+                     (tsl (list int)) (vso !f64-vec)) -> (r/Result Samples str)
+    (if (fx>= i (dec-n dc))
+      (if (dec-end-ok dc p) (r/Ok (make-samples (i64-vec-from-list (reverse tsl)) vso)) (r/Err "tsdb: trailing chunk data"))
+      (dec-step dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2
+        (dec-vec-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (cons t2 tsl) (f64-vec-set vso i (fjoin (dec-tab dc) h2 l2))))))
+
+  ;; Decode loop writing raw value bits while every timestamp is a fixnum.
+  (def- dec-raw ((dc Dec) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
+                 (tso !i64-vec) (out !strbuf)) -> (r/Result BitSamples str)
+    (if (fx>= i (dec-n dc))
+      (if (dec-end-ok dc p) (r/Ok (make-bitsamples tso (strbuf-to-str out))) (r/Err "tsdb: trailing chunk data"))
+      (dec-step dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2
+        (let (((o2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! out l2) h2)))
+          (if (fixnump t2)
+            (dec-raw dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (i64-vec-set tso i t2) o2)
+            (dec-raw-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (cons t2 (vec-rev tso 0 i nil)) o2))))))
+
+  ;; Decode loop writing raw value bits with the timestamps in a reversed list.
+  (def- dec-raw-big ((dc Dec) (i i64) (p i64) (tv int) (d int) (vh i64) (vl i64) (pl i64) (pt i64)
+                     (tsl (list int)) (out !strbuf)) -> (r/Result BitSamples str)
+    (if (fx>= i (dec-n dc))
+      (if (dec-end-ok dc p) (r/Ok (make-bitsamples (i64-vec-from-list (reverse tsl)) (strbuf-to-str out)))
+        (r/Err "tsdb: trailing chunk data"))
+      (dec-step dc p tv d vh vl pl pt t2 d2 h2 l2 pl2 pt2 p2
+        (dec-raw-big dc (fx+ i 1) p2 t2 d2 h2 l2 pl2 pt2 (cons t2 tsl) (strbuf-push-u32! (strbuf-push-u32! out l2) h2)))))
+
+  ;; True when chunk starts with the Gorilla magic and carries a full count.
+  (def gorilla-magic-p ((chunk str)) -> bool
+    (and (fx>= (len chunk) 8) (string-eq-at chunk 0 "TSG1")))
+
+  ;; Sample count from a chunk header, or -1 when the header is malformed.
+  (def gorilla-count ((chunk str)) -> i64
+    (if (gorilla-magic-p chunk) (bytes-u32-at chunk 4) -1))
+
+  ;; Validates a chunk header against lim: Ok n (and the stream budget), or Err before any allocation. Each
+  ;; sample after the first needs at least two bits.
+  (def- dec-check ((chunk str) (lim TsdbLimits)) -> (r/Result i64 str)
+    (let ((n (gorilla-count chunk)) (sz (len chunk)))
+      (cond
+        ((fx> sz (bytes-cap lim)) (r/Err "tsdb: chunk exceeds byte limit"))
+        ((fx< n 0) (r/Err "tsdb: bad chunk magic"))
+        ((fx> n (sample-cap lim)) (r/Err "tsdb: sample count exceeds limit"))
+        ((fx= n 0) (if (fx= sz 8) (r/Ok 0) (r/Err "tsdb: trailing chunk data")))
+        ((fx< sz 24) (r/Err "tsdb: truncated chunk header"))
+        ((fx> (fx* (fx- n 1) 2) (fx* (fx- sz 24) 8)) (r/Err "tsdb: truncated chunk"))
+        (t (r/Ok n)))))
+
+  ;; Appends k zero words to sb.
+  (def- zero-words ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (zero-words (strbuf-push-u64! sb 0) (fx- k 1))))
+
+  ;; Decoder state for a checked chunk with n >= 1 samples: the stream padded by 64 zero bytes, built in one
+  ;; string builder (chunks up to byte-cap, past the 64 MiB ceiling of cat).
+  (def- dec-state ((chunk str) (n i64)) -> Dec
+    (let ((sz (len chunk)))
+      (make-dec (strbuf-to-str (zero-words (strbuf-push-slice! (strbuf-new (fx+ (fx- sz 24) 64)) chunk 24 sz) 8))
+                (fx* (fx- sz 24) 8) n (pow-table))))
+
+  ;; Decodes a Gorilla chunk into exact timestamps and bit-exact f64 values (NaN payloads included).
+  (def gorilla-decode ((chunk str) (lim TsdbLimits)) -> (r/Result Samples str)
+    (match (dec-check chunk lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok n)
+       (if (fx= n 0) (r/Ok (make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
+         (let* ((dc (dec-state chunk n)) (t0 (bytes-i64-at chunk 8)) (lo (bytes-u32-at chunk 16)) (hi (bytes-u32-at chunk 20))
+                ((vso !f64-vec) (f64-vec-set (f64-vec-make n 0.0) 0 (fjoin (dec-tab dc) hi lo))))
+           (if (fixnump t0)
+             (dec-vec dc 1 0 t0 0 hi lo -1 0 (i64-vec-set (i64-vec-make n 0) 0 t0) vso)
+             (dec-vec-big dc 1 0 t0 0 hi lo -1 0 (list t0) vso)))))))
+
+  ;; Decodes a Gorilla chunk into exact timestamps and the raw value bits (8 little-endian bytes per sample).
+  (def gorilla-decode-bits ((chunk str) (lim TsdbLimits)) -> (r/Result BitSamples str)
+    (match (dec-check chunk lim)
+      ((r/Err e) (r/Err e))
+      ((r/Ok n)
+       (if (fx= n 0) (r/Ok (make-bitsamples (i64-vec-make 0 0) ""))
+         (let* ((dc (dec-state chunk n)) (t0 (bytes-i64-at chunk 8)) (lo (bytes-u32-at chunk 16)) (hi (bytes-u32-at chunk 20))
+                ((out !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx* n 8)) lo) hi)))
+           (if (fixnump t0)
+             (dec-raw dc 1 0 t0 0 hi lo -1 0 (i64-vec-set (i64-vec-make n 0) 0 t0) out)
+             (dec-raw-big dc 1 0 t0 0 hi lo -1 0 (list t0) out)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; ZigZag varints and the integer series codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; ZigZag map of a signed int64 onto [0, 2^64): 0, -1, 1, -2 ... become 0, 1, 2, 3 ...
+  (def zigzag-encode ((x int)) -> int
+    (if (>= x 0) (* x 2) (- (* x -2) 1)))
+
+  ;; Inverse of zigzag-encode.
+  (def zigzag-decode ((u int)) -> int
+    (if (= (mod u 2) 0) (/ u 2) (- 0 (/ (+ u 1) 2))))
+
+  ;; Appends the LEB128 varint of the nonnegative exact integer u (below 2^64: at most 10 bytes).
+  (def varint-push ((sb !strbuf) (u int)) -> !strbuf
+    (cond
+      ((and (fixnump u) (fx< u 128)) (strbuf-push-byte! sb u))
+      ((fixnump u) (varint-push (strbuf-push-byte! sb (fxor 128 (fxand u 127))) (fxshr u 7)))
+      (t (varint-push (strbuf-push-byte! sb (+ 128 (mod u 128))) (/ u 128)))))
+
+  ;; The varint at byte p of s as (values u next-p); next-p is -1 when it is truncated, longer than 10 bytes,
+  ;; not minimal or at least 2^64.
+  (def varint-read ((s str) (p i64)) -> (values int i64)
+    (varint-loop s p 0 0 1))
+
+  ;; Accumulates varint bytes from p: acc so far, k bytes read, scale = 128^k.
+  (def- varint-loop ((s str) (p i64) (acc int) (k i64) (scale int)) -> (values int i64)
+    (cond
+      ((or (fx>= p (len s)) (fx>= k 10)) (values 0 -1))
+      (t (let* ((b (byte s p)) (v (+ acc (* (fxand b 127) scale))))
+           (cond
+             ((fx>= b 128) (varint-loop s (fx+ p 1) v (fx+ k 1) (* scale 128)))
+             ((and (fx= b 0) (fx> k 0)) (values 0 -1))
+             ((>= v 18446744073709551616) (values 0 -1))
+             (t (values v (fx+ p 1))))))))
+
+  ;; Smallest and largest elements of vs from index i.
+  (def- int-range ((vs i64-vec) (i i64) (mn int) (mx int)) -> (values int int)
+    (if (fx>= i (i64-vec-len vs)) (values mn mx)
+      (let ((x (i64-vec-ref vs i)))
+        (int-range vs (fx+ i 1) (if (< x mn) x mn) (if (> x mx) x mx)))))
+
+  ;; Appends the unsigned offsets vs[i] - base.
+  (def- for-push ((sb !strbuf) (vs i64-vec) (i i64) (base int)) -> !strbuf
+    (if (fx>= i (i64-vec-len vs)) sb
+      (for-push (varint-push sb (- (i64-vec-ref vs i) base)) vs (fx+ i 1) base)))
+
+  ;; Appends the ZigZag deltas vs[i] - vs[i - 1] (mod 2^64).
+  (def- delta-push ((sb !strbuf) (vs i64-vec) (i i64)) -> !strbuf
+    (if (fx>= i (i64-vec-len vs)) sb
+      (delta-push (varint-push sb (zigzag-encode (wrap64 (- (i64-vec-ref vs i) (i64-vec-ref vs (fx- i 1)))))) vs (fx+ i 1))))
+
+  ;; Integer chunk of the int64 series vs: frame of reference or delta, whichever is smaller (delta on ties).
+  (def int-encode ((vs i64-vec) (lim TsdbLimits)) -> (r/Result str str)
+    (let ((n (i64-vec-len vs)))
+      (cond
+        ((fx> n (sample-cap lim)) (r/Err "tsdb: sample count exceeds limit"))
+        ((fx> (fx+ 15 (fx* n 10)) (bytes-cap lim)) (r/Err "tsdb: encoded size exceeds limit"))
+        ((fx= n 0) (r/Ok (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 6) "TSI1") 1) 0))))
+        (t (let* ((x0 (i64-vec-ref vs 0))
+                  (dl (strbuf-to-str (delta-push (varint-push (int-head 1 n) (zigzag-encode x0)) vs 1))))
+             (bind ((mn int) (mx int)) (int-range vs 1 x0 x0)
+               (let ((fr (strbuf-to-str (for-push (varint-push (int-head 0 n) (zigzag-encode mn)) vs 0 mn))))
+                 (r/Ok (if (fx< (len fr) (len dl)) fr dl)))))))))
+
+  ;; Integer chunk header: magic, mode byte and the varint count.
+  (def- int-head ((mode i64) (n i64)) -> !strbuf
+    (varint-push (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ 16 (fx* n 2))) "TSI1") mode) n))
+
+  ;; True when x lies in the signed 64-bit range.
+  (def- int64-p ((x int)) -> bool
+    (and (>= x -9223372036854775808) (<= x 9223372036854775807)))
+
+  ;; The next integer of an integer chunk at byte p: (values x next-p), next-p -1 on a bad varint or a value
+  ;; outside int64. mode 0 adds the offset to base; mode 1 adds the ZigZag delta to the previous value (base).
+  (def- int-next ((s str) (p i64) (mode i64) (base int)) -> (values int i64)
+    (bind ((u int) (q i64)) (varint-read s p)
+      (let ((x (if (fx= mode 0) (+ base u) (wrap64 (+ base (zigzag-decode u))))))
+        (if (or (fx< q 0) (not (int64-p x))) (values 0 -1) (values x q)))))
+
+  ;; Reads values i..n-1 into out while they are fixnums (mode and base as in int-next; base is the reference
+  ;; for mode 0 and the previous value for mode 1).
+  (def- int-read ((s str) (p i64) (i i64) (n i64) (mode i64) (base int) (out !i64-vec)) -> (r/Result i64-vec str)
+    (if (fx>= i n) (if (fx= p (len s)) (r/Ok out) (r/Err "tsdb: trailing integer data"))
+      (bind ((x int) (q i64)) (int-next s p mode base)
+        (cond
+          ((fx< q 0) (r/Err "tsdb: bad integer value"))
+          ((fixnump x) (int-read s q (fx+ i 1) n mode (if (fx= mode 0) base x) (i64-vec-set out i x)))
+          (t (int-read-big s q (fx+ i 1) n mode (if (fx= mode 0) base x) (cons x (vec-rev out 0 i nil))))))))
+
+  ;; Reads values i..n-1 into a reversed list once one is wider than a fixnum.
+  (def- int-read-big ((s str) (p i64) (i i64) (n i64) (mode i64) (base int) (acc (list int))) -> (r/Result i64-vec str)
+    (if (fx>= i n) (if (fx= p (len s)) (r/Ok (i64-vec-from-list (reverse acc))) (r/Err "tsdb: trailing integer data"))
+      (bind ((x int) (q i64)) (int-next s p mode base)
+        (if (fx< q 0) (r/Err "tsdb: bad integer value")
+          (int-read-big s q (fx+ i 1) n mode (if (fx= mode 0) base x) (cons x acc))))))
+
+  ;; Decodes an integer chunk into its int64 series, refusing counts above lim before allocating.
+  (def int-decode ((s str) (lim TsdbLimits)) -> (r/Result i64-vec str)
+    (if (or (fx< (len s) 6) (not (string-eq-at s 0 "TSI1")) (fx> (len s) (bytes-cap lim))) (r/Err "tsdb: bad integer chunk")
+      (let ((mode (byte s 4)))
+        (bind ((cnt int) (p i64) ) (varint-read s 5)
+          (cond
+            ((or (fx< p 0) (fx> mode 1)) (r/Err "tsdb: bad integer chunk header"))
+            ((or (not (fixnump cnt)) (> cnt (sample-cap lim))) (r/Err "tsdb: sample count exceeds limit"))
+            ((> cnt (fx- (len s) p)) (r/Err "tsdb: truncated integer chunk"))
+            ((= cnt 0) (if (fx= p (len s)) (r/Ok (i64-vec-make 0 0)) (r/Err "tsdb: trailing integer data")))
+            (t (int-body s p mode cnt)))))))
+
+  ;; Decodes the body of a checked integer chunk with n >= 1 values.
+  (def- int-body ((s str) (p i64) (mode i64) (n int)) -> (r/Result i64-vec str)
+    (bind ((z int) (q i64)) (varint-read s p)
+      (let ((x (zigzag-decode z)) (cnt (if (fixnump n) n 0)))
+        (cond
+          ((fx< q 0) (r/Err "tsdb: bad varint"))
+          ((not (int64-p x)) (r/Err "tsdb: integer out of range"))
+          ((fx= mode 0) (int-read s q 0 cnt 0 x (i64-vec-make cnt 0)))
+          ((fixnump x) (int-read s q 1 cnt 1 x (i64-vec-set (i64-vec-make cnt 0) 0 x)))
+          (t (int-read-big s q 1 cnt 1 x (list x))))))))

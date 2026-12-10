@@ -1,0 +1,70 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test for M1: empty symbol `||` in locals, params, -O2 fx-tree ALU, register reservations, lambdas, mv-let, and self-TCO.
+
+;; Non-inlined helper producing a fixnum for fx-tree register-pressure testing.
+(def- h-big ((a i64)) -> i64
+  (if (fx< a 0) (fx- a 1) (fx+ a 1000)))
+
+;; Non-inlined helper producing a small offset for parallel-let reservation testing.
+(def- k-off ((a i64)) -> i64
+  (if (fx< a 0) (fx- a 1) (fx+ a 100)))
+
+;; Exercise `||` bound in `let` and referenced inside an -O2 fx-tree ALU right operand.
+(def- f-let-fxtree ((x i64) (y i64) (z i64)) -> i64
+  (let ((|| (h-big z)))
+    (fx+ (h-big x) (fx+ y ||))))
+
+;; Exercise `||` as a typed parameter referenced inside an -O2 fx-tree ALU right operand.
+(def- f-param-fxtree ((|| i64) (y i64)) -> i64
+  (fx- (h-big y) (fxxor y ||)))
+
+;; Helper exercising a 5-binding parallel `let` reserving callee-saved and scratch registers via `xa-ctx-reserve-reg` while `||` is live.
+(def- f-let-reserve-body ((|| i64)) -> i64
+  (let ((a (k-off 1))
+        (b (k-off 2))
+        (c (k-off 3))
+        (d (k-off 4))
+        (e (fx+ || 0)))
+    (fx+ a (fx+ b (fx+ c (fx+ d e))))))
+
+;; Exercise `||` across a parallel `let` reserving callee-saved and scratch registers via `xa-ctx-reserve-reg`.
+(def- f-let-reserve ((z i64)) -> i64
+  (f-let-reserve-body (k-off z)))
+
+;; Exercise tail-position `let` dead-register reclamation and `let*` shadowing with `||`.
+(def- f-tail-reclaim ((|| i64) (a i64) (b i64)) -> i64
+  (let* ((u (fx+ a b))
+         (v (fx+ u 10)))
+    (if (fx>= v 0)
+      (let ((w (fx+ v ||))
+            (q (fx* || 2)))
+        (fx+ w q))
+      0)))
+
+;; Exercise closure capture of `||` (legacy `xa-lexenv-to-set` and AIR `xa-air-l-free-vars-loop`).
+(def- f-lam-cap ((|| i64)) -> i64
+  (let ((fn (lambda (d) (fx+ || d))))
+    (funcall fn 17)))
+
+;; Exercise self-TCO parameter update and alias tracking (`xa-env-vars-at-loc`) on parameter `||`.
+(def- f-tco ((|| i64) (acc i64)) -> i64
+  (if (fx<= || 0)
+    acc
+    (f-tco (fx- || 1) (fx+ acc ||))))
+
+;; Exercise `mv-let` binding `||` alongside type-predicate narrowing on `||`.
+(def- f-mv-and-pred (v) -> i64
+  (mv-let (|| extra) (values v 7)
+    (fx+ extra (if (stringp ||) (len ||) -1))))
+
+;; Run all empty-symbol `||` regression checks across every compilation and evaluation mode.
+(def main ()
+  (list
+    (f-let-fxtree 1 2 3)
+    (f-param-fxtree 5 2)
+    (f-let-reserve 300000)
+    (f-tail-reclaim 10 3 4)
+    (f-lam-cap 25)
+    (f-tco 10 0)
+    (f-mv-and-pred "hello")
+    (f-mv-and-pred 42)))

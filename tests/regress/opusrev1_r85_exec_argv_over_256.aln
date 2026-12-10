@@ -1,0 +1,41 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; sys-exec and proc-spawn with more than 256 argv entries (Opus-Rev1 R85). The runtime copied argv into a fixed
+;; 257-slot stack array and raised "Index out of bounds" from the 257th entry on, so a program (and sh exec-cmd or
+;; exec-env, whose env pairs become /usr/bin/env arguments) could pass at most 255 arguments. Any argv of up to 1048576
+;; entries now reaches execve (a kernel E2BIG still exits 127 with the usual stderr text), more raise a clean error,
+;; and NUL, non-string and improper-tail errors past entry 256 match the short-list ones.
+(def mk-words (n acc) (if (= n 0) acc (mk-words (- n 1) (cons (cat "w" (str n)) acc))))
+(def mk-x (n acc) (if (= n 0) acc (mk-x (- n 1) (cons "x" acc))))
+(def put-at (xs i v acc) (if (null xs) (reverse acc) (put-at (cdr xs) (- i 1) v (cons (if (= i 0) v (car xs)) acc))))
+(def improper-loop (rev tl) (if (null rev) tl (improper-loop (cdr rev) (cons (car rev) tl))))
+(def improper (xs) (improper-loop (reverse xs) 5))
+
+;; /bin/echo of n fresh distinct words: (rc every-word-intact-and-in-order stdout-len)
+(def echo-n (n) !exec
+  (let* ((words (mk-words n nil))
+         (r (sys-exec (cons "/bin/echo" words) "")))
+    (list (car r) (equal (cadr r) (cat (string-join words " ") "\n")) (len (cadr r)))))
+
+;; proc-spawn of /bin/echo with n words: (exit-status line-intact)
+(def spawn-n (n) !exec
+  (let* ((words (mk-words n nil))
+         (h (proc-spawn (cons "/bin/echo" words)))
+         (line (proc-read-line h)))
+    (list (proc-wait h) (equal line (string-join words " ")))))
+
+(def try-exec (argv) (!exec !try) (xa-try (lambda () (let ((r (sys-exec argv ""))) (list (car r) (nth 2 r))))))
+(def try-spawn (argv) (!exec !try) (xa-try (lambda () (proc-wait (proc-spawn argv)))))
+(def echo-x (n) (cons "/bin/echo" (mk-x (- n 1) nil)))
+
+(def main () (!exec !try)
+  (let ((a300 (cons "/bin/echo" (mk-words 299 nil))))
+    (list (echo-n 255) (echo-n 256) (echo-n 257) (echo-n 1000) (echo-n 50000)
+          (spawn-n 256) (spawn-n 300)
+          (try-exec (put-at a300 280 (cat "x" (bytes-byte 0) "y") nil))
+          (try-exec (put-at a300 280 42 nil))
+          (try-spawn (put-at a300 280 (cat "x" (bytes-byte 0) "y") nil))
+          (try-spawn (put-at a300 280 42 nil))
+          (try-spawn (improper a300))
+          (try-exec (echo-x 1048576))
+          (try-exec (echo-x 1048577))
+          (try-spawn (echo-x 1048577)))))

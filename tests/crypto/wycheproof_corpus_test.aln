@@ -1,0 +1,1038 @@
+;;; Wycheproof-derived adversarial corpus for the classical primitives (AES-GCM, ChaCha20-Poly1305, X25519,
+;;; Ed25519, ECDSA P-256, RSA PKCS#1 v1.5 / PSS, HMAC, HKDF, PBKDF2). Every expected value and verdict was
+;;; cross-checked during authoring against OpenSSL 3.5.9 (libcrypto and the CLI); classes where Alien is
+;;; deliberately stricter than OpenSSL (non-96-bit GCM IVs, compressed P-256 points) are labeled as policy.
+;;; The test classes follow the upstream Wycheproof taxonomy; the vectors are generated locally, not copied
+;;; from the upstream JSON corpus. Pure (--strict-types --caps none); `main` returns ALL_TESTS_PASSED.
+(import crypto :as c)
+(import crypto_hpke :as hpke)
+(import crypto_aes_ct :as aesct)
+(import x509_crypto :as xc)
+(import acr_tls_crypto :as tc)
+(import result :as r)
+
+;; ---------------------------------------------------------------------------
+;; 0. Tally and byte helpers
+;; ---------------------------------------------------------------------------
+
+;; Running assertion count and the labels of failed assertions (newest first).
+(struct Tally (n i64) (fails (list str)))
+
+;; Record one named assertion; a failure is kept so every class is still exercised.
+(def- ck ((label str) (ok bool) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons label (tally-fails tl)))))
+
+;; Decode a hex fixture, aborting on corrupt test data rather than testing garbage.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s) ((r/Ok b) b) ((r/Err e) (error e))))
+
+;; Append bytes (i * 167 + seed) mod 256 for i in [i, n).
+(def- pat-loop ((sb !strbuf) (i i64) (n i64) (seed i64)) -> !strbuf
+  (if (fx>= i n) sb (pat-loop (strbuf-push-byte! sb (fxand (fx+ (fx* i 167) seed) 255)) (fx+ i 1) n seed)))
+
+;; Deterministic n-byte pattern shared with the authoring oracle (bytes (i * 167 + seed) mod 256).
+(def- pat ((n i64) (seed i64)) -> str
+  (strbuf-to-str (pat-loop (strbuf-new n) 0 n seed)))
+
+;; Append n copies of byte b.
+(def- rep-loop ((sb !strbuf) (n i64) (b i64)) -> !strbuf
+  (if (fx<= n 0) sb (rep-loop (strbuf-push-byte! sb b) (fx- n 1) b)))
+
+;; n copies of byte b.
+(def- rep ((n i64) (b i64)) -> str
+  (strbuf-to-str (rep-loop (strbuf-new n) n b)))
+
+;; n zero bytes.
+(def- z ((n i64)) -> str (rep n 0))
+
+;; n 0xff bytes.
+(def- ff ((n i64)) -> str (rep n 255))
+
+;; Append the consecutive bytes start, start + 1, ... (n of them).
+(def- seq-loop ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (seq-loop (strbuf-push-byte! sb (fxand b 255)) (fx+ b 1) (fx- n 1))))
+
+;; The RFC 5869 style byte ramp start, start + 1, ..., start + n - 1.
+(def- seq-bytes ((start i64) (n i64)) -> str
+  (strbuf-to-str (seq-loop (strbuf-new n) start n)))
+
+;; Flip the bits of mask in byte off, keeping the length.
+(def- flip ((s str) (off i64) (mask i64)) -> str
+  (cat (sub s 0 off) (bytes-byte (fxxor (byte s off) mask)) (sub s (fx+ off 1) (len s))))
+
+;; True iff v is an error result.
+(def- rejected ((v (r/Result str str))) -> bool
+  (match v ((r/Ok _) nil) ((r/Err _) t)))
+
+;; True iff v succeeded with exactly want.
+(def- ok-eq ((v (r/Result str str)) (want str)) -> bool
+  (match v ((r/Ok b) (equal b want)) ((r/Err _) nil)))
+
+;; True iff v succeeded and the SHA-256 of its value is the pinned hex digest.
+(def- ok-sha ((v (r/Result str str)) (want str)) -> bool
+  (match v ((r/Ok b) (equal (c/sha256-hex b) want)) ((r/Err _) nil)))
+
+;; Unwrap a positive control, aborting on an unexpected error.
+(def- need ((v (r/Result str str))) -> str
+  (match v ((r/Ok b) b) ((r/Err e) (error e))))
+
+;; Lift a nil-on-failure open into a Result.
+(def- opt-res ((v (? str))) -> (r/Result str str)
+  (if (null v) (r/Err "rejected") (r/Ok v)))
+;; OpenSSL 3.5.9-pinned AES-128-GCM known answers: SHA-256 of ct || tag for each (key, iv, aad, pt) edge class.
+(def- gcm128-kats () -> (list Kat)
+  (list
+        (kat "zero key, empty pt/aad" (z 16) (z 12) (z 0) (z 0) "f905e07c85a4d71d8a66f136350aa9a9778a03c7045978284606fb4f21d0cb87")
+        (kat "zero key, one zero block" (z 16) (z 12) (z 0) (z 16) "7e780e25f357370f015387ed2e5bbd1407ae80e2f44f84b9aaf4efa6ae53858c")
+        (kat "all-ones key/iv" (ff 16) (ff 12) (pat 16 1) (pat 16 2) "24173d9086c38219d11c292d0cda843a8a25fac926a0a6fbb457f4ff6afc492a")
+        (kat "1-byte pt" (pat 16 3) (pat 12 4) (z 0) (pat 1 5) "9f35785daf1cb2d2c548436f89b2aab16af4ebe695dc1c7a90b6c6ab198e7cb2")
+        (kat "15-byte pt/aad" (pat 16 6) (pat 12 7) (pat 15 8) (pat 15 9) "44d7ee308888abb8c0e377c5f2856a97cf7f2bbdb00a4301a9eeb30dc14960a3")
+        (kat "17-byte pt/aad" (pat 16 10) (pat 12 11) (pat 17 12) (pat 17 13) "6c71633d3b68ff8caeca4f774206d936e648091a100ebc5e846a20eef02a770b")
+        (kat "31-byte pt, 1-byte aad" (pat 16 14) (pat 12 15) (pat 1 16) (pat 31 17) "f2141d9f8ab21098907f1dd1fd7ad4db00a94aa2fb2685fb9082c5aa3e8b33f0")
+        (kat "33-byte pt, empty aad" (pat 16 18) (pat 12 19) (z 0) (pat 33 20) "3e8914bd7e7908f720be8bde2c70e8b285969586430cc8eccc54e660a31fb8da")
+        (kat "64-byte pt/aad" (pat 16 21) (pat 12 22) (pat 64 23) (pat 64 24) "d30d2cc6468503b22b7d0fbe421275e75c8a5a91996514764de6853aff48b673")
+        (kat "GMAC only (empty pt, 20-byte aad)" (pat 16 25) (pat 12 26) (pat 20 27) (z 0) "a46805c1b245e5ab866e7e0f36fe666f82882cc5ac3c8c53ca84e6bfdfae5e7e")
+        (kat "255-byte aad" (pat 16 28) (pat 12 29) (pat 255 30) (pat 16 31) "2e6bdbbb4d0e0890cfc3e3facbb89456c0a0ad182fe69a2ab2ed71c2e23cc742")
+        (kat "256-byte aad" (pat 16 32) (pat 12 33) (pat 256 34) (pat 1 35) "f5906a2a2dda2de9f36e7e85081add081965fedb2b679a6d5ad9084bb769f7a1")
+        (kat "4097-byte aad" (pat 16 36) (pat 12 37) (pat 4097 38) (pat 47 39) "55ba610b4036d4662cd479c58b4ae90de564f2c2548f65098da8ea32243a0f8e")
+        (kat "1000-byte pt" (pat 16 40) (pat 12 41) (pat 13 42) (pat 1000 43) "5c65f0d4ef747aca3aa6e6f7250715882e13983160f8ac086ddfcb4f10df535e")
+        (kat "iv tail ffffffff" (pat 16 44) (cat (pat 8 45) (ff 4)) (z 0) (pat 48 46) "09c25224e92cfc639830e35ab1605715c400b901d6696eeaa4fc38a711231d54")
+        (kat "zero iv, nonzero key" (pat 16 47) (z 12) (pat 5 48) (pat 80 49) "b6ea428111995e90ce2da141ada730604206fbd15674a6fa5e242d292d5fd217")))
+
+;; OpenSSL 3.5.9-pinned AES-256-GCM known answers over the same edge classes with 32-byte keys.
+(def- gcm256-kats () -> (list Kat)
+  (list
+        (kat "zero key, empty pt/aad" (z 32) (z 12) (z 0) (z 0) "c574b42d339d13607673ed13841e13ea06154434eaa3651c1c314f4f714803d6")
+        (kat "zero key, one zero block" (z 32) (z 12) (z 0) (z 16) "1dd5e5ecf009043c6e1f25df18c768979ae8f1662a13bcca2559a296372e7ee0")
+        (kat "all-ones key/iv" (ff 32) (ff 12) (pat 16 1) (pat 16 2) "ec168a9fbbe3364a61e4a52b03e18068a5b423c36ec54669b29b36c570780bf7")
+        (kat "1-byte pt" (pat 32 3) (pat 12 4) (z 0) (pat 1 5) "dc3f2961897abf71dfea5c0d144cb0cf76dc6380a0935f4d2de6727c5d83c859")
+        (kat "15-byte pt/aad" (pat 32 6) (pat 12 7) (pat 15 8) (pat 15 9) "9a6d989b28e229ddbe198f5b3f7f0cd323d58b22a70ce51aecac846c830fee50")
+        (kat "17-byte pt/aad" (pat 32 10) (pat 12 11) (pat 17 12) (pat 17 13) "4f837ea6cf469745fc591437443d9ece7568a48fc9be3c9fdd3b5b49ba611df4")
+        (kat "31-byte pt, 1-byte aad" (pat 32 14) (pat 12 15) (pat 1 16) (pat 31 17) "6011f952291d35c0e1daced239c4a2362cf278dd1c69bbcb604a2f45d1135919")
+        (kat "33-byte pt, empty aad" (pat 32 18) (pat 12 19) (z 0) (pat 33 20) "3a2b8f4789cc4b3c26f069137c09f0538379fb8fc4f47a21a1f8aea7a69bf641")
+        (kat "64-byte pt/aad" (pat 32 21) (pat 12 22) (pat 64 23) (pat 64 24) "f8b2a01a690b84c64c7505ca7f0e2b4a6c069aa2c3ffe2d09349dae50143f9ca")
+        (kat "GMAC only (empty pt, 20-byte aad)" (pat 32 25) (pat 12 26) (pat 20 27) (z 0) "89740db5e8785821d443f321142f3a97cdfd160f74dffb3cf13cc44bcfa1af5d")
+        (kat "255-byte aad" (pat 32 28) (pat 12 29) (pat 255 30) (pat 16 31) "9cbde0629644a1436cc08c2094372dbddf4278c6cd86f4d61a0522a3f73798ae")
+        (kat "256-byte aad" (pat 32 32) (pat 12 33) (pat 256 34) (pat 1 35) "d7165749292b196cd16e323f451dfaf4ae50cf571cb53be21c8a951c94cca8d6")
+        (kat "4097-byte aad" (pat 32 36) (pat 12 37) (pat 4097 38) (pat 47 39) "a9695c5782271722c89d97e7e719ffa06cc0be13235cb9340473047dda7b1795")
+        (kat "1000-byte pt" (pat 32 40) (pat 12 41) (pat 13 42) (pat 1000 43) "2d56e8b384a1f39eff7e457cf2b54c65effb52e9e798166ffc99bfae7a702ffe")
+        (kat "iv tail ffffffff" (pat 32 44) (cat (pat 8 45) (ff 4)) (z 0) (pat 48 46) "5c367022ee19fc5a5d37f129f734fa44268e589964733e2a07e0f634b2a1bceb")
+        (kat "zero iv, nonzero key" (pat 32 47) (z 12) (pat 5 48) (pat 80 49) "2695e932431aa07c7a7dc3d9f154ec5a0320f03ef1c4ef193281521f3cac98c3")))
+
+;; OpenSSL 3.5.9-pinned ChaCha20-Poly1305 known answers, including the 15/16/17-byte AAD and ciphertext padding boundaries.
+(def- chacha-kats () -> (list Kat)
+  (list
+        (kat "zero key/nonce, empty" (z 32) (z 12) (z 0) (z 0) "4a02f53357406cc7c8e06c18ba63ec282ba4bbe24a5e7e3028f110cea04d3b8e")
+        (kat "1-byte pt" (pat 32 50) (pat 12 51) (z 0) (pat 1 52) "ff706439db4374a0163e9baa0f4976e4af98c5c9cf150b69362f27f050a30414")
+        (kat "15-byte pt/aad" (pat 32 53) (pat 12 54) (pat 15 55) (pat 15 56) "b8a7cbec42c7122860a7360574b3ae7d827ee9a063e3ef445fd72cd640b0dc67")
+        (kat "16-byte pt/aad" (pat 32 57) (pat 12 58) (pat 16 59) (pat 16 60) "b70a918c9bd7a6fbef5eaf94ed0946afe3c60c1c6282d330b32d3a05d6987d51")
+        (kat "17-byte pt/aad" (pat 32 61) (pat 12 62) (pat 17 63) (pat 17 64) "eceb4d8a9c257057b2dad55cd184d109b56aca292b95c20adea438d1a60fe51f")
+        (kat "63-byte pt" (pat 32 65) (pat 12 66) (z 0) (pat 63 67) "74a89535cc065160685a31cc9dd6cf015b2ecf9752ea07462ceddcc660f88532")
+        (kat "64-byte pt" (pat 32 68) (pat 12 69) (z 0) (pat 64 70) "30b4e8cb232adecf371d5cb5ccf40c35d6620eab07f4f5f100d1278aadc5e631")
+        (kat "65-byte pt" (pat 32 71) (pat 12 72) (z 0) (pat 65 73) "ca90303798311269a56ba5879df296233f36e9ec4e662f21bccf7fb2c77aa8f9")
+        (kat "1-byte aad, empty pt" (pat 32 74) (pat 12 75) (pat 1 76) (z 0) "16a1a71fc53efb4172b34d646048c925497d2beabe17e6fd324eb793e585d0e9")
+        (kat "all-ones key/nonce" (ff 32) (ff 12) (ff 16) (ff 16) "d9ed031b305d0b6f6863d47ceeeda3bd74a87ff984bbf0c539dba13740b1037c")
+        (kat "1000-byte pt, 31-byte aad" (pat 32 77) (pat 12 78) (pat 31 79) (pat 1000 80) "222f76729a6489d2151828b0b8cbb6c589df5f31cd5b4b6e947b900027d383de")))
+
+;; ---------------------------------------------------------------------------
+;; 1. AES-128/256-GCM and ChaCha20-Poly1305 (Wycheproof aes_gcm_test / chacha20_poly1305_test classes)
+;; ---------------------------------------------------------------------------
+
+;; One AEAD known-answer case: key, nonce, aad, plaintext and the SHA-256 hex of ct || tag.
+(struct Kat (label str) (key str) (iv str) (aad str) (pt str) (want str))
+
+;; Short constructor for the known-answer tables.
+(def- kat ((label str) (key str) (iv str) (aad str) (pt str) (want str)) -> Kat
+  (make-kat label key iv aad pt want))
+
+;; Seal under one of the four AEAD implementations: 'gcm-hw / 'cc-hw are the runtime builtins (AES-NI/PCLMUL,
+;; AESE/PMULL or their portable fallback), 'gcm-sw / 'cc-sw the pure Alien crypto_hpke / crypto code.
+(def- aead-seal ((impl sym) (k str) (iv str) (aad str) (pt str)) -> (r/Result str str)
+  (cond
+    ((eq impl 'gcm-hw)
+     (r/Ok (if (fx= (len k) 16) (bytes-aes128-gcm-seal k iv aad pt) (bytes-aes256-gcm-seal k iv aad pt))))
+    ((eq impl 'gcm-sw) (if (fx= (len k) 16) (hpke/aes128-gcm-seal k iv aad pt) (hpke/aes256-gcm-seal k iv aad pt)))
+    ((eq impl 'cc-hw) (r/Ok (bytes-chacha20-poly1305-seal k iv aad pt)))
+    (t (c/chacha20-poly1305-seal-span k iv aad pt 0 (len pt)))))
+
+;; Open under the selected implementation; every failure is an Err.
+(def- aead-open ((impl sym) (k str) (iv str) (aad str) (ct str)) -> (r/Result str str)
+  (cond
+    ((eq impl 'gcm-hw)
+     (opt-res (if (fx= (len k) 16) (bytes-aes128-gcm-open k iv aad ct) (bytes-aes256-gcm-open k iv aad ct))))
+    ((eq impl 'gcm-sw) (if (fx= (len k) 16) (hpke/aes128-gcm-open k iv aad ct) (hpke/aes256-gcm-open k iv aad ct)))
+    ((eq impl 'cc-hw) (opt-res (bytes-chacha20-poly1305-open k iv aad ct)))
+    (t (c/chacha20-poly1305-open-span k iv aad ct 0 (len ct)))))
+
+;; Each known answer seals to the pinned digest and opens back to the plaintext.
+(def- run-kats ((impl sym) (tag str) (cases (list Kat)) (tl Tally)) -> Tally
+  (if (null cases)
+    tl
+    (let* ((kc (car cases))
+           (lab (cat tag " " (kat-label kc)))
+           (ct (aead-seal impl (kat-key kc) (kat-iv kc) (kat-aad kc) (kat-pt kc))))
+      (run-kats impl tag (cdr cases)
+        (->> tl
+          (ck (cat lab " seal KAT") (ok-sha ct (kat-want kc)))
+          (ck (cat lab " open")
+            (match ct
+              ((r/Ok v) (ok-eq (aead-open impl (kat-key kc) (kat-iv kc) (kat-aad kc) v) (kat-pt kc)))
+              ((r/Err _) nil))))))))
+
+;; One mutated (key, nonce, aad, ct || tag) input that must fail authentication.
+(struct Mut (label str) (key str) (iv str) (aad str) (ct str))
+
+;; The Wycheproof modified-tag / modified-ciphertext / modified-AAD classes for a sealed 33-byte message.
+(def- muts ((k str) (iv str) (aad str) (ct str)) -> (list Mut)
+  (let* ((n (len ct)) (body (fx- n 16)) (tagless (sub ct 0 body)) (tag (sub ct body n)))
+    (list (make-mut "tag byte 0 bit 0" k iv aad (flip ct body 1))
+          (make-mut "tag byte 7 bit 4" k iv aad (flip ct (fx+ body 7) 16))
+          (make-mut "tag byte 15 bit 7" k iv aad (flip ct (fx- n 1) 128))
+          (make-mut "all-zero tag" k iv aad (cat tagless (z 16)))
+          (make-mut "all-ones tag" k iv aad (cat tagless (ff 16)))
+          (make-mut "tag truncated to 12 bytes" k iv aad (sub ct 0 (fx- n 4)))
+          (make-mut "tag truncated to 8 bytes" k iv aad (sub ct 0 (fx- n 8)))
+          (make-mut "tag truncated to 4 bytes" k iv aad (sub ct 0 (fx- n 12)))
+          (make-mut "tag removed" k iv aad tagless)
+          (make-mut "ciphertext byte 0" k iv aad (flip ct 0 1))
+          (make-mut "ciphertext last byte" k iv aad (flip ct (fx- body 1) 128))
+          (make-mut "ciphertext truncated by one" k iv aad (cat (sub ct 0 (fx- body 1)) tag))
+          (make-mut "ciphertext extended by one" k iv aad (cat tagless "x" tag))
+          (make-mut "trailing zero byte" k iv aad (cat ct (z 1)))
+          (make-mut "swapped 16-byte blocks" k iv aad (cat (sub ct 16 32) (sub ct 0 16) (sub ct 32 n)))
+          (make-mut "aad bit flip" k iv (flip aad 0 1) ct)
+          (make-mut "aad extended with zero" k iv (cat aad (z 1)) ct)
+          (make-mut "aad truncated" k iv (sub aad 0 (fx- (len aad) 1)) ct)
+          (make-mut "aad removed" k iv "" ct)
+          (make-mut "aad/ciphertext boundary shift" k iv (cat aad (sub ct 0 1)) (sub ct 1 n))
+          (make-mut "nonce bit flip" k (flip iv 11 1) aad ct)
+          (make-mut "key bit flip" (flip k 0 1) iv aad ct)
+          (make-mut "empty input" k iv aad ""))))
+
+;; Every mutation must be rejected by the given implementation.
+(def- run-muts ((impl sym) (tag str) (ms (list Mut)) (tl Tally)) -> Tally
+  (if (null ms)
+    tl
+    (let ((m (car ms)))
+      (run-muts impl tag (cdr ms)
+        (ck (cat tag " rejects " (mut-label m))
+          (rejected (aead-open impl (mut-key m) (mut-iv m) (mut-aad m) (mut-ct m))) tl)))))
+
+;; Seal one 33-byte message with 20 bytes of AAD and check its mutations (plus the valid control).
+(def- tamper-suite ((impl sym) (tag str) (k str) (tl Tally)) -> Tally
+  (let* ((iv (pat 12 8)) (aad (pat 20 9)) (pt (pat 33 10)) (ct (need (aead-seal impl k iv aad pt))))
+    (run-muts impl tag (muts k iv aad ct) (ck (cat tag " tamper control opens") (ok-eq (aead-open impl k iv aad ct) pt) tl))))
+
+;; Every Poly1305 tag byte is authenticated: flip bit (i mod 8) of tag byte i for i in [i, 16).
+(def- tag-bytes ((impl sym) (tag str) (k str) (iv str) (ct str) (i i64) (tl Tally)) -> Tally
+  (if (fx>= i 16)
+    tl
+    (tag-bytes impl tag k iv ct (fx+ i 1)
+      (ck (cat tag " rejects Poly1305 tag byte " (str i) " flip")
+        (rejected (aead-open impl k iv "" (flip ct (fx+ (fx- (len ct) 16) i) (fxshl 1 (fxand i 7))))) tl))))
+
+;; Nonce lengths other than 96 bits. Wycheproof lists 8..1024-bit GCM IVs as valid (OpenSSL accepts them via
+;; GHASH(IV)); the Alien AEAD APIs accept only 96-bit nonces and must fail closed (policy). 0-byte IVs are invalid.
+(def- iv-lengths ((impl sym) (tag str) (k str) (ls (list i64)) (ct str) (tl Tally)) -> Tally
+  (if (null ls)
+    tl
+    (let ((iv (pat (car ls) 50)))
+      (iv-lengths impl tag k (cdr ls) ct
+        (->> tl
+          (ck (cat tag " seal rejects " (str (car ls)) "-byte nonce") (rejected (aead-seal impl k iv "a" "p")))
+          (ck (cat tag " open rejects " (str (car ls)) "-byte nonce") (rejected (aead-open impl k iv "a" ct))))))))
+
+;; Key lengths that are not the cipher's key size (AES-192 is not offered) fail closed.
+(def- key-lengths ((tl Tally)) -> Tally
+  (->> tl
+    (ck "AES-128-GCM rejects 24-byte (AES-192) key" (rejected (hpke/aes128-gcm-seal (z 24) (z 12) "" "")))
+    (ck "AES-128-GCM rejects 15-byte key" (rejected (hpke/aes128-gcm-seal (z 15) (z 12) "" "")))
+    (ck "AES-256-GCM rejects 24-byte (AES-192) key" (rejected (hpke/aes256-gcm-seal (z 24) (z 12) "" "")))
+    (ck "AES-256-GCM rejects 33-byte key" (rejected (hpke/aes256-gcm-open (z 33) (z 12) "" (z 16))))
+    (ck "ChaCha20-Poly1305 rejects 31-byte key" (rejected (c/chacha20-poly1305-seal (z 31) (z 12) "" "")))
+    (ck "ChaCha20-Poly1305 rejects 33-byte key" (rejected (c/chacha20-poly1305-open (z 33) (z 12) "" (z 16))))))
+
+;; GCM inc32 counter wrap: GCTR from counter 2^32 - 1 must wrap the low word to 0 without carrying into the nonce
+;; (OpenSSL AES-ECB-derived keystreams). The hardware ECB block agrees with the bitsliced one.
+(def- ctr-wrap ((tl Tally)) -> Tally
+  (let* ((k1 (pat 16 60)) (k2 (pat 32 61)) (nonce (pat 12 62)) (data (pat 64 63))
+         (ks1 (aesct/aes-ct-key-schedule k1)) (ks2 (aesct/aes-ct-key-schedule k2))
+         (wrap-blk (cat nonce (z 4))))
+    (->> tl
+      (ck "AES-128 GCTR wrap 2^32-1 -> 0 (KAT)"
+        (equal (c/sha256-hex (aesct/aes-ct-gcm-ctr ks1 nonce 4294967295 data 0 64))
+               "b24593b2541faec8e84b37886ed2bd6e1b035e22825e524835ee9bf717a3e795"))
+      (ck "AES-128 GCTR wrap 2^32-2 -> 1 (KAT)"
+        (equal (c/sha256-hex (aesct/aes-ct-gcm-ctr ks1 nonce 4294967294 data 0 64))
+               "af384f9b0f1df52ac82e571f2ff45b282dfaa653ffb037d39473e2c7e2653e84"))
+      (ck "AES-256 GCTR wrap 2^32-1 -> 0 (KAT)"
+        (equal (c/sha256-hex (aesct/aes-ct-gcm-ctr ks2 nonce 4294967295 data 0 64))
+               "1b78d7ec821406dd718ecacfa844893a0ba4e27fcd222f687552a0ae7dc00ef7"))
+      (ck "AES-256 GCTR wrap 2^32-2 -> 1 (KAT)"
+        (equal (c/sha256-hex (aesct/aes-ct-gcm-ctr ks2 nonce 4294967294 data 0 64))
+               "7b0347e98850caccf7aaa6e1773ab220387d3eb3e991dfc07491466aebf7e683"))
+      (ck "AES-128 wrapped block equals E(K, nonce || 0)"
+        (equal (sub (aesct/aes-ct-gcm-ctr ks1 nonce 4294967295 (z 32) 0 32) 16 32) (bytes-aes128-ecb-block k1 wrap-blk))))))
+
+;; All AEAD classes across the four implementations and both AES key sizes.
+(def- aead-tests ((tl Tally)) -> Tally
+  (let* ((cc-key (pat 32 64)) (cc-iv (pat 12 65)) (cc-ct (need (c/chacha20-poly1305-seal cc-key cc-iv "" (pat 40 66))))
+         (g-ct (need (hpke/aes128-gcm-seal (pat 16 67) (pat 12 68) "a" "p")))
+         (g2-ct (need (hpke/aes256-gcm-seal (pat 32 67) (pat 12 68) "a" "p")))
+         (c-ct (need (c/chacha20-poly1305-seal cc-key (pat 12 68) "a" "p")))
+         (ivs (list 0 1 8 11 13 16 64)))
+    (->> tl
+      (run-kats 'gcm-hw "AES-128-GCM hw" (gcm128-kats)) (run-kats 'gcm-sw "AES-128-GCM pure" (gcm128-kats))
+      (run-kats 'gcm-hw "AES-256-GCM hw" (gcm256-kats)) (run-kats 'gcm-sw "AES-256-GCM pure" (gcm256-kats))
+      (run-kats 'cc-hw "ChaCha20-Poly1305 hw" (chacha-kats)) (run-kats 'cc-sw "ChaCha20-Poly1305 pure" (chacha-kats))
+      (tamper-suite 'gcm-hw "AES-128-GCM hw" (pat 16 7)) (tamper-suite 'gcm-sw "AES-128-GCM pure" (pat 16 7))
+      (tamper-suite 'gcm-hw "AES-256-GCM hw" (pat 32 7)) (tamper-suite 'gcm-sw "AES-256-GCM pure" (pat 32 7))
+      (tamper-suite 'cc-hw "ChaCha20-Poly1305 hw" (pat 32 7)) (tamper-suite 'cc-sw "ChaCha20-Poly1305 pure" (pat 32 7))
+      (tag-bytes 'cc-hw "ChaCha20-Poly1305 hw" cc-key cc-iv cc-ct 0)
+      (tag-bytes 'cc-sw "ChaCha20-Poly1305 pure" cc-key cc-iv cc-ct 0)
+      (iv-lengths 'gcm-sw "AES-128-GCM pure" (pat 16 67) ivs g-ct)
+      (iv-lengths 'gcm-sw "AES-256-GCM pure" (pat 32 67) ivs g2-ct)
+      (iv-lengths 'cc-sw "ChaCha20-Poly1305 pure" cc-key (list 0 8 11 13 24) c-ct)
+      (key-lengths)
+      (ctr-wrap))))
+
+;; ---------------------------------------------------------------------------
+;; 2. X25519 (Wycheproof x25519_test classes, RFC 7748)
+;; ---------------------------------------------------------------------------
+
+;; Little-endian 32-byte u-coordinate for a small integer.
+(def- u32le ((u i64)) -> str
+  (cat (bytes-byte u) (z 31)))
+
+;; The non-canonical encoding of p + d for 0 <= d <= 18 (u >= p with bit 255 clear).
+(def- p-plus ((d i64)) -> str
+  (cat (bytes-byte (fx+ 237 d)) (ff 30) (bytes-byte 127)))
+
+;; Low-order results are all-zero shared secrets; Alien must report the dedicated low-order error.
+(def- x-low ((sk str) (u str)) -> bool
+  (match (c/x25519 sk u) ((r/Ok _) nil) ((r/Err e) (equal e "crypto: low-order point"))))
+
+;; Every low-order encoding (and its bit-255 alias) is rejected under the given scalar.
+(def- x-low-list ((tag str) (sk str) (us (list str)) (tl Tally)) -> Tally
+  (if (null us)
+    tl
+    (let ((u (car us)))
+      (x-low-list tag sk (cdr us)
+        (->> tl
+          (ck (cat "X25519 " tag " rejects low-order u=" (c/hex-encode u)) (x-low sk u))
+          (ck (cat "X25519 " tag " rejects low-order u+2^255=" (c/hex-encode u)) (x-low sk (flip u 31 128))))))))
+
+;; The 7 low-order u-coordinates of Curve25519 and its twist: 0, 1, the two order-8 points, p - 1, p and p + 1.
+(def- low-order-us () -> (list str)
+  (list (z 32) (u32le 1)
+        (hx "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
+        (hx "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157")
+        (hx "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f")
+        (p-plus 0) (p-plus 1)))
+
+;; One X25519 (u, expected shared secret) pair under the RFC 7748 scalar; twist points must not be rejected.
+(struct XKat (label str) (u i64) (want str))
+
+;; OpenSSL- and RFC 7748 ladder-pinned results for small twist and curve points.
+(def- x-kats () -> (list XKat)
+  (list (make-xkat "u=2 twist" 2 "71cacba0b65daf53ddf9c21fb434bc58ee5cfa3954d1b642fc5155048f03466f")
+        (make-xkat "u=3 twist" 3 "16a3c4a479dc135e51a38c7b3232caa0635fef9e7ad969d60a6e08b28b1bb61d")
+        (make-xkat "u=5 twist" 5 "50e87fe55e186ff59bcfb758e02f341b4f62573826bb2d28ec182949a4e9cf1f")
+        (make-xkat "u=12 twist" 12 "38d35f6ff84b14c5c14f42b4dafb7d84f334a756522e94dc79fb0791ecb4cc50")
+        (make-xkat "u=14 twist" 14 "7349d81c1c67ff991d230255c8d5d239127b0a7c547dea5ac0127a8e4e09073a")
+        (make-xkat "u=20 twist" 20 "7b11fd25d1a2d6ac4da04e4ce98740519a441a97c25ec3e506bd476567b8834f")
+        (make-xkat "u=21 twist" 21 "2373c91e4be098ffc95a71712d22adcb156ba2b1cc08441a78103c6c545e675f")
+        (make-xkat "u=22 twist" 22 "769fe3091a057c7b3bdd0280d642806902a071e9711104feaab71cdbb1600423")
+        (make-xkat "u=4 curve" 4 "2837399b99b705c1722b62e0e8931a37a0df4217132178adcfe9edd50943a533")
+        (make-xkat "u=6 curve" 6 "2691006de0049c28ae4b4f5e6a5f9c32b7b8d2e44000752a68dbf564297f8303")
+        (make-xkat "u=7 curve" 7 "30cae2620c2011c5451e5921679bb5f6e2dd5e4c5dbd22c9ad9978bc0ea1c667")
+        (make-xkat "u=8 curve" 8 "62f1f67dff16746e44e37947394a03e1a96af146c2910ae90656d710b14b2518")))
+
+;; Run the pinned small-point table.
+(def- run-x-kats ((sk str) (ks (list XKat)) (tl Tally)) -> Tally
+  (if (null ks)
+    tl
+    (let ((kx (car ks)))
+      (run-x-kats sk (cdr ks)
+        (ck (cat "X25519 " (xkat-label kx)) (ok-eq (c/x25519 sk (u32le (xkat-u kx))) (hx (xkat-want kx))) tl)))))
+
+;; Non-canonical u = p + d (2 <= d <= 18) must be reduced, not rejected: the result equals that of u = d.
+(def- x-noncanon ((sk str) (d i64) (tl Tally)) -> Tally
+  (if (fx> d 18)
+    tl
+    (x-noncanon sk (fx+ d 1)
+      (ck (cat "X25519 non-canonical u=p+" (str d) " reduces mod p")
+        (let ((a (c/x25519 sk (p-plus d))))
+          (and (not (rejected a)) (ok-eq (c/x25519 sk (u32le d)) (need a)))) tl))))
+
+;; Advance the RFC 7748 iterated test as (new k, old k).
+(def- x-iter ((sk str) (u str) (n i64)) -> str
+  (if (fx= n 0) sk (x-iter (need (c/x25519 sk u)) sk (fx- n 1))))
+
+;; RFC 7748 Sections 5.2 and 6.1 vectors, scalar clamping edges, bit-255 masking and malformed lengths.
+(def- x-rfc ((sk str) (tl Tally)) -> Tally
+  (let* ((a (hx "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
+         (b (hx "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"))
+         (pa (hx "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+         (pb (hx "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"))
+         (ss (hx "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"))
+         (base (u32le 9)) (pu (pat 32 90)))
+    (->> tl
+      (ck "RFC 7748 5.2 vector 1"
+        (ok-eq (c/x25519 sk (hx "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))
+               (hx "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")))
+      (ck "RFC 7748 5.2 vector 2"
+        (ok-eq (c/x25519 (hx "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")
+                         (hx "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493"))
+               (hx "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957")))
+      (ck "RFC 7748 5.2 one iteration"
+        (equal (x-iter base base 1) (hx "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079")))
+      (ck "RFC 7748 5.2 1000 iterations"
+        (equal (x-iter base base 1000) (hx "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51")))
+      (ck "RFC 7748 6.1 Alice public key" (ok-eq (c/x25519-base a) pa))
+      (ck "RFC 7748 6.1 Bob public key" (ok-eq (c/x25519-base b) pb))
+      (ck "RFC 7748 6.1 Alice shared secret" (ok-eq (c/x25519 a pb) ss))
+      (ck "RFC 7748 6.1 Bob shared secret" (ok-eq (c/x25519 b pa) ss))
+      (ck "X25519 base equals scalar * 9" (equal (need (c/x25519-base sk)) (need (c/x25519 sk base))))
+      (ck "X25519 all-zero scalar clamps to 2^254"
+        (ok-eq (c/x25519 (z 32) base) (hx "2fe57da347cd62431528daac5fbb290730fff684afc4cfc2ed90995f58cb3b74")))
+      (ck "X25519 all-ones scalar clamps"
+        (ok-eq (c/x25519 (ff 32) base) (hx "847c0d2c375234f365e660955187a3735a0f7613d1609d3a6a4d8c53aeaa5a22")))
+      (ck "X25519 clamped-away scalar bits are ignored"
+        (ok-eq (c/x25519 (cat (bytes-byte 7) (z 30) (bytes-byte 128)) base) (need (c/x25519 (z 32) base))))
+      (ck "X25519 scalar bits 0..2 and 255 do not matter"
+        (ok-eq (c/x25519 (flip (flip sk 0 7) 31 128) pu) (need (c/x25519 sk pu))))
+      (ck "X25519 patterned u (high bit set) KAT"
+        (ok-eq (c/x25519 sk pu) (hx "37c8d249fa638818bce976eee54b7fc2ec8db86d2960b0569018752661b80f60")))
+      (ck "X25519 masks bit 255 of u" (ok-eq (c/x25519 sk (flip pu 31 128)) (need (c/x25519 sk pu))))
+      (ck "X25519 rejects 31-byte u" (rejected (c/x25519 sk (z 31))))
+      (ck "X25519 rejects 33-byte u" (rejected (c/x25519 sk (cat base (z 1)))))
+      (ck "X25519 rejects 31-byte scalar" (rejected (c/x25519 (sub sk 0 31) base)))
+      (ck "X25519 base rejects 33-byte scalar" (rejected (c/x25519-base (cat sk (z 1))))))))
+
+;; All X25519 classes.
+(def- x25519-tests ((tl Tally)) -> Tally
+  (let ((sk (hx "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")))
+    (->> tl
+      (x-low-list "RFC scalar" sk (low-order-us))
+      (x-low-list "patterned scalar" (pat 32 91) (low-order-us))
+      (run-x-kats sk (x-kats))
+      (x-noncanon sk 2)
+      (x-rfc sk))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Ed25519 (Wycheproof ed25519_test / eddsa classes, RFC 8032)
+;; ---------------------------------------------------------------------------
+
+;; RFC 8032 Section 7.1 tests 1-3: public key and deterministic signature from each seed.
+(def- ed-rfc ((tl Tally)) -> Tally
+  (let* ((s1 (hx "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+         (s2 (hx "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))
+         (s3 (hx "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"))
+         (p1 (hx "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+         (p2 (hx "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"))
+         (p3 (hx "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"))
+         (g1 (hx (cat "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555"
+                      "fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")))
+         (g2 (hx (cat "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da0"
+                      "85ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")))
+         (g3 (hx (cat "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac1"
+                      "8ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"))))
+    (->> tl
+      (ck "RFC 8032 test 1 public key" (ok-eq (c/ed25519-public-key s1) p1))
+      (ck "RFC 8032 test 2 public key" (ok-eq (c/ed25519-public-key s2) p2))
+      (ck "RFC 8032 test 3 public key" (ok-eq (c/ed25519-public-key s3) p3))
+      (ck "RFC 8032 test 1 signature" (ok-eq (c/ed25519-sign s1 "") g1))
+      (ck "RFC 8032 test 2 signature" (ok-eq (c/ed25519-sign s2 (hx "72")) g2))
+      (ck "RFC 8032 test 3 signature" (ok-eq (c/ed25519-sign s3 (hx "af82")) g3))
+      (ck "RFC 8032 test 1 verifies" (c/ed25519-verify p1 "" g1))
+      (ck "RFC 8032 test 2 verifies" (c/ed25519-verify p2 (hx "72") g2))
+      (ck "RFC 8032 test 3 verifies" (c/ed25519-verify p3 (hx "af82") g3))
+      (ck "Ed25519 rejects 31-byte seed" (rejected (c/ed25519-sign (sub s1 0 31) "")))
+      (ck "Ed25519 rejects 33-byte seed" (rejected (c/ed25519-public-key (cat s1 (z 1))))))))
+
+;; Boundary message lengths (0, 1, 63, 64, 127, 128, 1023, 4096): OpenSSL-pinned signature digests, verification,
+;; and rejection of a one-bit (or one-byte) message change.
+(def- ed-msgs ((seed str) (pk str) (lens (list i64)) (wants (list str)) (tl Tally)) -> Tally
+  (if (null lens)
+    tl
+    (let* ((n (car lens)) (msg (pat n 101)) (sig (need (c/ed25519-sign seed msg)))
+           (bad (if (fx= n 0) "x" (flip msg (fx- n 1) 1))))
+      (ed-msgs seed pk (cdr lens) (cdr wants)
+        (->> tl
+          (ck (cat "Ed25519 " (str n) "-byte message signature KAT") (equal (c/sha256-hex sig) (car wants)))
+          (ck (cat "Ed25519 " (str n) "-byte message verifies") (c/ed25519-verify pk msg sig))
+          (ck (cat "Ed25519 " (str n) "-byte message modified") (not (c/ed25519-verify pk bad sig))))))))
+
+;; Replace S (bytes 32..64) with the 32-byte little-endian encoding hexed as sx.
+(def- with-s ((sig str) (sx str)) -> str
+  (cat (sub sig 0 32) (hx sx)))
+
+;; Signature malleability, truncation and encoding classes over one valid signature.
+(def- ed-mutations ((pk str) (msg str) (sig str) (tl Tally)) -> Tally
+  (->> tl
+    (ck "Ed25519 mutation control verifies" (c/ed25519-verify pk msg sig))
+    (ck "Ed25519 rejects S + L" (not (c/ed25519-verify pk msg (with-s sig "c0b56b33c1ee47ee5097c011761e08ee32296686899809570d345986a68db915"))))
+    (ck "Ed25519 rejects S + 2L" (not (c/ed25519-verify pk msg (with-s sig "ad896190db515a462734b8b45418e70233296686899809570d345986a68db925"))))
+    (ck "Ed25519 rejects S = L" (not (c/ed25519-verify pk msg (with-s sig "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))))
+    (ck "Ed25519 rejects S = L + 1" (not (c/ed25519-verify pk msg (with-s sig "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))))
+    (ck "Ed25519 rejects S = 2^255 - 1" (not (c/ed25519-verify pk msg (with-s sig "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))))
+    (ck "Ed25519 rejects S with bit 255 set" (not (c/ed25519-verify pk msg (flip sig 63 128))))
+    (ck "Ed25519 rejects S = 0" (not (c/ed25519-verify pk msg (cat (sub sig 0 32) (z 32)))))
+    (ck "Ed25519 rejects R byte 0 flip" (not (c/ed25519-verify pk msg (flip sig 0 1))))
+    (ck "Ed25519 rejects R sign-bit flip" (not (c/ed25519-verify pk msg (flip sig 31 128))))
+    (ck "Ed25519 rejects S byte 0 flip" (not (c/ed25519-verify pk msg (flip sig 32 1))))
+    (ck "Ed25519 rejects S byte 31 bit 3" (not (c/ed25519-verify pk msg (flip sig 63 8))))
+    (ck "Ed25519 rejects R = 0" (not (c/ed25519-verify pk msg (cat (z 32) (sub sig 32 64)))))
+    (ck "Ed25519 rejects swapped R and S" (not (c/ed25519-verify pk msg (cat (sub sig 32 64) (sub sig 0 32)))))
+    (ck "Ed25519 rejects 63-byte signature" (not (c/ed25519-verify pk msg (sub sig 0 63))))
+    (ck "Ed25519 rejects 65-byte signature" (not (c/ed25519-verify pk msg (cat sig (z 1)))))
+    (ck "Ed25519 rejects empty signature" (not (c/ed25519-verify pk msg "")))
+    (ck "Ed25519 rejects 31-byte public key" (not (c/ed25519-verify (sub pk 0 31) msg sig)))
+    (ck "Ed25519 rejects 33-byte public key" (not (c/ed25519-verify (cat pk (z 1)) msg sig)))
+    (ck "Ed25519 rejects public key bit flip" (not (c/ed25519-verify (flip pk 0 1) msg sig)))
+    (ck "Ed25519 rejects public key sign-bit flip" (not (c/ed25519-verify (flip pk 31 128) msg sig)))
+    (ck "Ed25519 rejects truncated message" (not (c/ed25519-verify pk (sub msg 0 63) sig)))
+    (ck "Ed25519 rejects extended message" (not (c/ed25519-verify pk (cat msg (z 1)) sig)))))
+
+;; Each encoding has the expected point status and fails both as A and as R of an otherwise valid signature.
+(def- ed-points ((tag str) (points (list str)) (status sym) (pk str) (sig str) (i i64) (tl Tally)) -> Tally
+  (if (null points)
+    tl
+    (let ((p (car points)))
+      (ed-points tag (cdr points) status pk sig (fx+ i 1)
+        (->> tl
+          (ck (cat "Ed25519 " tag " #" (str i) " point status") (eq (c/ed25519-point-status p) status))
+          (ck (cat "Ed25519 " tag " #" (str i) " rejected as A") (not (c/ed25519-verify p "" sig)))
+          (ck (cat "Ed25519 " tag " #" (str i) " rejected as R") (not (c/ed25519-verify pk "" (cat p (sub sig 32 64))))))))))
+
+;; Non-canonical y = p + d for d in [d, 18] (y >= p with the sign bit clear and set).
+(def- y-noncanon ((d i64) (acc (list str))) -> (list str)
+  (if (fx> d 18) acc (let ((e (p-plus d))) (y-noncanon (fx+ d 1) (cons e (cons (flip e 31 128) acc))))))
+
+;; Small-order (torsion) points, non-canonical encodings and the identity policy.
+(def- ed-torsion ((tl Tally)) -> Tally
+  (let* ((zz (z 32)) (one (u32le 1))
+         (mone (hx "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (t8 (hx "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"))
+         (t8n (hx "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"))
+         (pk (hx "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+         (sig (hx (cat "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555"
+                       "fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")))
+         (base (hx "5866666666666666666666666666666666666666666666666666666666666666"))
+         (s-id (hx "897b9046b63f48f0cb0536b61af64d242288800ebd1c512ba606c9b97e532d0a")))
+    (->> tl
+      (ed-points "small-order" (list one mone zz (flip zz 31 128) t8 (flip t8 31 128) t8n (flip t8n 31 128))
+        'small-order pk sig 1)
+      (ed-points "x=0 with sign bit" (list (flip one 31 128) (flip mone 31 128)) 'invalid pk sig 1)
+      (ed-points "non-canonical y" (y-noncanon 0 nil) 'invalid pk sig 1)
+      (ck "Ed25519 base point is valid" (eq (c/ed25519-point-status base) 'valid))
+      (ck "Ed25519 rejects identity A and R with S = 0" (not (c/ed25519-verify one "torsion regression" (cat one zz))))
+      (ck "Ed25519 rejects identity A alone (R = B, S = 1)" (not (c/ed25519-verify one "torsion regression" (cat base one))))
+      (ck "Ed25519 rejects identity R alone (A = B)" (not (c/ed25519-verify base "torsion regression" (cat one s-id)))))))
+
+;; All Ed25519 classes.
+(def- ed25519-tests ((tl Tally)) -> Tally
+  (let* ((seed (pat 32 100)) (pk (hx "7c10bd118323abc98b2aade41f2304afdd48a9bf8a98489a87e675cbeedbba9a"))
+         (msg (pat 64 101)))
+    (->> tl
+      (ed-rfc)
+      (ck "Ed25519 patterned seed public key" (ok-eq (c/ed25519-public-key seed) pk))
+      (ed-msgs seed pk (list 0 1 63 64 127 128 1023 4096)
+        (list "546325ec36ae91b380528257a470deb83ddeac121c34107b9318814ec43eb9e0"
+              "9d0732781585a0e0c1035e012c6ac7e3ee35b753be74f28958f61d326bc86d25"
+              "1c79fd8b49bd9a57d826f5636c8ba8cac81246ae2e4690efd05837ddf9d87823"
+              "d7c98bc0817e1e718ba4f9171fbfc87278b27b6ba0d73e2dddfea7bbdfade13b"
+              "fa9553e0d228b8b62f0e93c273cda007867bdb7f2fec124312bced91c04ac7f2"
+              "f16d907f83635fb2629d090c411f850eeee8d0d857776acf5b526a591d3972f0"
+              "fe9b08585fc7f8e2c13ce0ddeef401d6c549f9f912ae982f5f4af72c19ae2a1e"
+              "2338a5706d3dc74fd989806f4097d1b5ec6136257b8d669b9293355fb73a7033"))
+      (ed-mutations pk msg (need (c/ed25519-sign seed msg)))
+      (ed-torsion))))
+
+;; ---------------------------------------------------------------------------
+;; 4. ECDSA P-256 / SHA-256 (Wycheproof ecdsa_secp256r1_sha256_test classes, RFC 6979 A.2.5)
+;; ---------------------------------------------------------------------------
+
+;; One malformed or out-of-range DER signature over "sample" under the RFC 6979 key.
+(struct DCase (label str) (der str))
+
+;; Range, DER-canonicality and structure classes; every entry is rejected by OpenSSL 3.5.9.
+(def- der-cases () -> (list DCase)
+  (list
+        (make-dcase "r=0" "3026020100022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "s=0" "3026022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716020100")
+        (make-dcase "r=n" "3046022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "s=n" "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+        (make-dcase "r=n+r" "3046022101efd48b29acb6a8fe1140dd9cd45e81d65a138228fdc29816b706d96b4b125c67022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "s=n+s" "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022101f7cb1c932d657c42d436c7a1b6e29f65b0cffb8960c7928b417e75f2809df2f9")
+        (make-dcase "r=p" "3046022100ffffffff00000001000000000000000000000000ffffffffffffffffffffffff022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "r=1,s=1" "3006020101020101")
+        (make-dcase "r=n-1,s=n-1" "3046022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550022100ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550")
+        (make-dcase "r=-r" "30450220efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "s negative" "3045022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf371602208034e36ad29a83bf2bc9385e491d6099c8fdf9d1ed67aa7ea5f51f93782857a9")
+        (make-dcase "long-form seq len" "308146022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "seq len 0-padded" "30820046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "indefinite seq" "3080022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda80000")
+        (make-dcase "seq len +1" "3047022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "seq len -1" "3045022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "trailing byte" "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda800")
+        (make-dcase "trailing int" "3049022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8020100")
+        (make-dcase "r leading zero" "304702220000efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "long-form int len" "304702812100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "SET tag" "3146022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "BIT STRING r" "3046032100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "empty seq" "3000")
+        (make-dcase "only r" "3023022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
+        (make-dcase "empty int r" "30250200022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "swapped r,s" "3046022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
+        (make-dcase "raw r||s" "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+        (make-dcase "empty sig" "")))
+
+;; The TLS (acr_tls_crypto) and X.509 (x509_crypto) verifiers must agree on rejection; the latter rejects either
+;; while decoding DER or in the scalar range / group equation check.
+(def- xc-verify-der ((pk str) (msg str) (sig str)) -> bool
+  (match (xc/ecdsa-sig-decode-der sig)
+    ((r/Err _) nil)
+    ((r/Ok rs) (match (xc/p256-verify pk 'sha256 msg (car rs) (cdr rs)) ((r/Ok v) v) ((r/Err _) nil)))))
+
+;; Run each malformed signature through both verifiers.
+(def- run-der ((pk str) (cs (list DCase)) (tl Tally)) -> Tally
+  (if (null cs)
+    tl
+    (let* ((d (car cs)) (sig (hx (dcase-der d))))
+      (run-der pk (cdr cs)
+        (->> tl
+          (ck (cat "ECDSA TLS verifier rejects " (dcase-label d)) (not (tc/ecdsa-p256-verify-impl pk "sample" sig)))
+          (ck (cat "ECDSA X.509 verifier rejects " (dcase-label d)) (not (xc-verify-der pk "sample" sig))))))))
+
+;; Invalid public keys: off-curve, x = p, the negated (wrong) key, infinity, a bad prefix and wrong lengths.
+(def- run-pubs ((sig str) (pks (list (pair str str))) (tl Tally)) -> Tally
+  (if (null pks)
+    tl
+    (let* ((e (car pks)) (pk (hx (cdr e))))
+      (run-pubs sig (cdr pks)
+        (->> tl
+          (ck (cat "ECDSA TLS verifier rejects public key " (car e)) (not (tc/ecdsa-p256-verify-impl pk "sample" sig)))
+          (ck (cat "ECDSA X.509 verifier rejects public key " (car e)) (not (xc-verify-der pk "sample" sig))))))))
+
+;; The pinned invalid public-key encodings.
+(def- bad-pubs () -> (list (pair str str))
+  (let ((x "60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6")
+        (y "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"))
+    (list (cons "y + 1 (off curve)" (cat "04" x "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d446229a"))
+          (cons "x = p" (cat "04ffffffff00000001000000000000000000000000ffffffffffffffffffffffff" y))
+          (cons "y = p - y (valid point, wrong key)" (cat "04" x "86fc01eef74743675be51616a9d7439b0d0e4df4d28160ae885c3d6b2bb9dd66"))
+          (cons "infinity encoding" "00")
+          (cons "prefix 0x05" (cat "05" x y))
+          (cons "64-byte truncation" (sub (cat "04" x y) 0 128))
+          (cons "trailing zero byte" (cat "04" x y "00")))))
+
+;; RFC 6979 A.2.5 key, deterministic signatures, high-s / low-s acceptance and message binding.
+(def- ecdsa-rfc ((pk str) (tl Tally)) -> Tally
+  (let* ((d (hx "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
+         (rs (hx "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"))
+         (ss (hx "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"))
+         (rt (hx "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367"))
+         (st (hx "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083"))
+         (n (xc/bytes->uint (hx "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")))
+         (sample (need (xc/ecdsa-sig-encode-der rs ss)))
+         (test (need (xc/ecdsa-sig-encode-der rt st)))
+         (low-s (need (xc/ecdsa-sig-encode-der rs (need (xc/uint->bytes-be (- n (xc/bytes->uint ss)) 32)))))
+         (high-t (need (xc/ecdsa-sig-encode-der rt (need (xc/uint->bytes-be (- n (xc/bytes->uint st)) 32))))))
+    (->> tl
+      (ck "RFC 6979 public key (TLS)" (equal (tc/ecdsa-p256-public-key-impl d) pk))
+      (ck "RFC 6979 public key (X.509)" (ok-eq (xc/p256-public-key d) pk))
+      (ck "RFC 6979 'sample' signature (TLS)" (equal (tc/ecdsa-p256-sign-impl d "sample") sample))
+      (ck "RFC 6979 'test' signature (TLS)" (equal (tc/ecdsa-p256-sign-impl d "test") test))
+      (ck "RFC 6979 'sample' signature (X.509)"
+        (match (xc/p256-sign d "sample") ((r/Ok v) (and (equal (car v) rs) (equal (cdr v) ss))) ((r/Err _) nil)))
+      (ck "RFC 6979 'test' signature (X.509)"
+        (match (xc/p256-sign d "test") ((r/Ok v) (and (equal (car v) rt) (equal (cdr v) st))) ((r/Err _) nil)))
+      (ck "ECDSA 'sample' verifies (TLS)" (tc/ecdsa-p256-verify-impl pk "sample" sample))
+      (ck "ECDSA 'sample' verifies (X.509)" (xc-verify-der pk "sample" sample))
+      (ck "ECDSA 'test' verifies (TLS)" (tc/ecdsa-p256-verify-impl pk "test" test))
+      (ck "ECDSA 'test' verifies (X.509)" (xc-verify-der pk "test" test))
+      (ck "ECDSA low-s (n - s) of high-s 'sample' accepted (TLS)" (tc/ecdsa-p256-verify-impl pk "sample" low-s))
+      (ck "ECDSA low-s (n - s) of high-s 'sample' accepted (X.509)" (xc-verify-der pk "sample" low-s))
+      (ck "ECDSA high-s (n - s) of 'test' accepted (TLS)" (tc/ecdsa-p256-verify-impl pk "test" high-t))
+      (ck "ECDSA high-s (n - s) of 'test' accepted (X.509)" (xc-verify-der pk "test" high-t))
+      (ck "ECDSA rejects modified message (TLS)" (not (tc/ecdsa-p256-verify-impl pk "samplf" sample)))
+      (ck "ECDSA rejects modified message (X.509)" (not (xc-verify-der pk "samplf" sample)))
+      (ck "ECDSA rejects signature of other message (TLS)" (not (tc/ecdsa-p256-verify-impl pk "sample" test)))
+      (ck "ECDSA rejects signature of other message (X.509)" (not (xc-verify-der pk "test" sample))))))
+
+;; Extreme private scalars: d = 1 and d = n - 1 give +G and -G, d = 2 and n - 2 give +2G and -2G; out-of-range
+;; scalars are refused by both key derivations and both signers. Signatures under +-G round-trip.
+(def- ecdsa-scalars ((tl Tally)) -> Tally
+  (let* ((gx "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
+         (g2x "7cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978")
+         (n "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+         (d1 (cat (z 31) (bytes-byte 1))) (d2 (cat (z 31) (bytes-byte 2)))
+         (dn1 (hx "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632550"))
+         (dn2 (hx "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"))
+         (g (hx (cat "04" gx "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5")))
+         (mg (hx (cat "04" gx "b01cbd1c01e58065711814b583f061e9d431cca994cea1313449bf97c840ae0a")))
+         (g2 (hx (cat "04" g2x "07775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1")))
+         (mg2 (hx (cat "04" g2x "f888aaee24712fc0d6c26539608bcf244582521ac3167dd661fb4862dd878c2e")))
+         (s1 (tc/ecdsa-p256-sign-impl d1 "extreme")) (sn1 (tc/ecdsa-p256-sign-impl dn1 "extreme")))
+    (->> tl
+      (ck "P-256 d = 1 gives G (TLS)" (equal (tc/ecdsa-p256-public-key-impl d1) g))
+      (ck "P-256 d = 1 gives G (X.509)" (ok-eq (xc/p256-public-key d1) g))
+      (ck "P-256 d = n - 1 gives -G (TLS)" (equal (tc/ecdsa-p256-public-key-impl dn1) mg))
+      (ck "P-256 d = n - 1 gives -G (X.509)" (ok-eq (xc/p256-public-key dn1) mg))
+      (ck "P-256 d = 2 gives 2G" (ok-eq (xc/p256-public-key d2) g2))
+      (ck "P-256 d = n - 2 gives -2G" (ok-eq (xc/p256-public-key dn2) mg2))
+      (ck "P-256 d = 0 refused (TLS)" (null (tc/ecdsa-p256-public-key-impl (z 32))))
+      (ck "P-256 d = 0 refused (X.509)" (rejected (xc/p256-public-key (z 32))))
+      (ck "P-256 d = n refused (TLS)" (null (tc/ecdsa-p256-public-key-impl (hx n))))
+      (ck "P-256 d = n refused (X.509)" (rejected (xc/p256-public-key (hx n))))
+      (ck "P-256 d = 2^256 - 1 refused" (rejected (xc/p256-public-key (ff 32))))
+      (ck "P-256 31-byte d refused" (rejected (xc/p256-public-key (z 31))))
+      (ck "ECDSA signing with d = 0 refused" (null (tc/ecdsa-p256-sign-impl (z 32) "extreme")))
+      (ck "ECDSA signing with d = n refused" (match (xc/p256-sign (hx n) "extreme") ((r/Ok _) nil) ((r/Err _) t)))
+      (ck "ECDSA d = 1 signature verifies (TLS)" (and (not (null s1)) (tc/ecdsa-p256-verify-impl g "extreme" s1)))
+      (ck "ECDSA d = 1 signature verifies (X.509)" (and (not (null s1)) (xc-verify-der g "extreme" s1)))
+      (ck "ECDSA d = n - 1 signature verifies (TLS)" (and (not (null sn1)) (tc/ecdsa-p256-verify-impl mg "extreme" sn1)))
+      (ck "ECDSA d = n - 1 signature verifies (X.509)" (and (not (null sn1)) (xc-verify-der mg "extreme" sn1)))
+      (ck "ECDSA d = 1 signature rejected under -G" (and (not (null s1)) (not (tc/ecdsa-p256-verify-impl mg "extreme" s1)))))))
+
+;; All ECDSA P-256 classes.
+(def- ecdsa-tests ((tl Tally)) -> Tally
+  (let* ((pk (hx (cat "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"
+                     "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")))
+         (sample (hx (cat "3046022100efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"
+                         "022100f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"))))
+    (->> tl
+      (ecdsa-rfc pk)
+      (run-der pk (der-cases))
+      (run-pubs sample (bad-pubs))
+      ;; OpenSSL and the X.509 verifier accept the SEC1 compressed form; TLS 1.3 key shares and certificates
+      ;; verified by the TLS stack must be uncompressed (RFC 8446 Section 4.2.8.2), so it rejects it (policy).
+      (ck "ECDSA X.509 verifier accepts compressed public key (as OpenSSL)"
+        (xc-verify-der (cat (bytes-byte 3) (sub pk 1 33)) "sample" sample))
+      (ck "ECDSA TLS verifier rejects compressed public key (policy)"
+        (not (tc/ecdsa-p256-verify-impl (cat (bytes-byte 3) (sub pk 1 33)) "sample" sample)))
+      (ecdsa-scalars))))
+
+;; ---------------------------------------------------------------------------
+;; 5. RSA PKCS#1 v1.5 and RSA-PSS / SHA-256 (Wycheproof rsa_signature / rsa_pss classes, RFC 8017)
+;; ---------------------------------------------------------------------------
+
+;; Disposable RSA-2048 test-only key (e = 65537) generated by OpenSSL for this corpus; never use it elsewhere.
+(def- rsa-n-bytes () -> str
+  (hx (cat
+    "adc3cd5e99fb6e68914c3f2f4bed7a9472456c1fa6596ab26e77afd56ab9e4a3"
+    "d9422d6060d02b64251ffb784a7c1196a9006b9b7c1bd5283a81176d4b375629"
+    "b17bd3b71ac3eb948915f4dc462e1fda3f56ca6d65e0f3d8c747cbda9044c880"
+    "c720e64e2d5799e1cf5d93d8ed4729c0c7d2feb84ab5f0109187d83f054a7f66"
+    "6d48cf1b617c6ba382aff875f6d427c0a26abb0d92eb6642173aedbbcede39da"
+    "8ddd4adb0db30579b2e0db293d519430af47d9db6653e4c2d7ccd3fb1f660a2b"
+    "3aab1622271661fd354c635a39176c1709ef4161eaf2f16cf0aecd448b80ec5b"
+    "b407560b2f66442a1dfbf41b550f99a8d73fc2da0174dcc5f41220f8bfaf5fb1")))
+
+;; Private exponent of the disposable test key, used to sign each crafted encoded message.
+(def- rsa-d () -> int
+  (xc/bytes->uint (hx (cat
+    "0495e9ba08e33f3f2832746a699d0b42969f69628e6fc6a68dcebfc7a888de55"
+    "4a9af9fa94a379b9ab57243a40f0f43fdf16e14019aedc59b2ed8c3238ad6dab"
+    "2d01610d7079e22229d9f7fbc6285a73d67f12597fba47851d81320a830b25a5"
+    "6c5bdc680cbf4692d4779a3abbcc48784b6db0862986929ec55069ef03d33af8"
+    "6c61196ddba825d341bef74e6367471504bda73e4ed6ee7977b44a6adb61f283"
+    "9790974b323f8cc679078f7e39a15fe91f5b91e7291f4289e643c1d526bcb621"
+    "9d16dddbea31546a71e0ca39f45d9ad2c1ed35120b1710eaf3e1c0c0a9a7ca72"
+    "c00f1855571e81fa89c80c5e9a487669ec6818004618899d87935ab872de5417"))))
+
+;; Raw RSA signature of a 256-byte encoded message: em^d mod n, big-endian, 256 bytes.
+(def- rsa-raw ((em str)) -> str
+  (need (xc/uint->bytes-be (xc/mod-pow (xc/bytes->uint em) (rsa-d) (xc/bytes->uint (rsa-n-bytes))) 256)))
+
+;; EMSA-PKCS1-v1_5 frame lead || bt || 0xff padding || sep || body, sized to the 256-byte modulus.
+(def- pk1 ((body str) (lead i64) (bt i64) (sep i64)) -> str
+  (cat (bytes-byte lead) (bytes-byte bt) (ff (fx- 253 (len body))) (bytes-byte sep) body))
+
+;; DER DigestInfo prefix for SHA-256.
+(def- di256 () -> str (hx "3031300d060960864801650304020105000420"))
+
+;; One crafted PKCS#1 v1.5 encoded message and whether OpenSSL 3.5.9 accepts its signature.
+(struct RCase (label str) (em str) (valid bool))
+
+;; PKCS#1 v1.5 classes over SHA-256("wycheproof rsa"): DigestInfo confusion, padding and framing errors.
+(def- pkcs1-cases ((h str)) -> (list RCase)
+  (let* ((v (pk1 (cat (di256) h) 0 1 0)))
+    (list (make-rcase "valid" v t)
+          (make-rcase "DigestInfo missing NULL" (pk1 (cat (hx "302f300b06096086480165030402010420") h) 0 1 0) nil)
+          (make-rcase "SHA-384 OID with SHA-256 digest" (pk1 (cat (hx "3031300d060960864801650304020205000420") h) 0 1 0) nil)
+          (make-rcase "SHA-512 OID with SHA-256 digest" (pk1 (cat (hx "3031300d060960864801650304020305000420") h) 0 1 0) nil)
+          (make-rcase "long-form DigestInfo length" (pk1 (cat (hx "308131300d060960864801650304020105000420") h) 0 1 0) nil)
+          (make-rcase "MD5-sized DigestInfo" (pk1 (cat (hx "3020300c06082a864886f70d020505000410") (sub h 0 16)) 0 1 0) nil)
+          (make-rcase "trailing garbage byte" (pk1 (cat (di256) h (z 1)) 0 1 0) nil)
+          (make-rcase "PS byte 0xfe" (flip v 100 1) nil)
+          (make-rcase "PS byte 0x00" (flip v 100 255) nil)
+          (make-rcase "block type 02" (pk1 (cat (di256) h) 0 2 0) nil)
+          (make-rcase "leading byte 01" (pk1 (cat (di256) h) 1 1 0) nil)
+          (make-rcase "missing 0x00 separator" (pk1 (cat (di256) h) 0 1 255) nil)
+          (make-rcase "digest bit flip" (flip v 255 1) nil)
+          (make-rcase "short PS (7 bytes) with garbage"
+            (cat (hx "0001") (ff 7) (z 1) (rep (fx- 246 (len (cat (di256) h))) 90) (di256) h) nil))))
+
+;; Both verifiers return OpenSSL's verdict for every crafted message.
+(def- run-pkcs1 ((n int) (msg str) (cs (list RCase)) (tl Tally)) -> Tally
+  (if (null cs)
+    tl
+    (let* ((rc (car cs)) (sig (rsa-raw (rcase-em rc))) (want (rcase-valid rc)))
+      (run-pkcs1 n msg (cdr cs)
+        (->> tl
+          (ck (cat "RSA PKCS#1 v1.5 TLS verifier: " (rcase-label rc))
+            (equal (tc/rsa-pkcs1-sha256-verify-impl (rsa-n-bytes) 65537 msg sig) want))
+          (ck (cat "RSA PKCS#1 v1.5 X.509 verifier: " (rcase-label rc))
+            (equal (match (xc/rsa-verify-pkcs1v15 n 65537 'sha256 msg sig 2048) ((r/Ok b) b) ((r/Err _) nil)) want)))))))
+
+;; Signature-representative range and length classes, and invalid public exponents (e = 1, even e).
+(def- rsa-ranges ((n int) (msg str) (em str) (sig str) (tl Tally)) -> Tally
+  (let ((nb (rsa-n-bytes)))
+    (->> (list (cons "sig = 0" (z 256)) (cons "sig = 1" (cat (z 255) (bytes-byte 1)))
+               (cons "sig = n - 1" (need (xc/uint->bytes-be (- n 1) 256))) (cons "sig = n" nb)
+               (cons "sig = n + 1" (need (xc/uint->bytes-be (+ n 1) 256))) (cons "sig = 2^2048 - 1" (ff 256))
+               (cons "sig + n (same residue)" (need (xc/uint->bytes-be (+ (xc/bytes->uint sig) n) 257)))
+               (cons "255-byte signature" (sub sig 1 256)) (cons "257-byte signature" (cat (z 1) sig)))
+      (rsa-range-loop n msg tl)
+      (ck "RSA rejects e = 1 with sig = EM (TLS)" (not (tc/rsa-pkcs1-sha256-verify-impl nb 1 msg em)))
+      (ck "RSA rejects e = 1 with sig = EM (X.509)" (rejected-bool (xc/rsa-verify-pkcs1v15 n 1 'sha256 msg em 2048)))
+      (ck "RSA rejects even e = 65536 (TLS)" (not (tc/rsa-pkcs1-sha256-verify-impl nb 65536 msg sig)))
+      (ck "RSA rejects even e = 65536 (X.509)" (rejected-bool (xc/rsa-verify-pkcs1v15 n 65536 'sha256 msg sig 2048)))
+      (ck "RSA rejects e = 3 for an e = 65537 signature (TLS)" (not (tc/rsa-pkcs1-sha256-verify-impl nb 3 msg sig)))
+      (ck "RSA rejects e = 3 for an e = 65537 signature (X.509)" (rejected-bool (xc/rsa-verify-pkcs1v15 n 3 'sha256 msg sig 2048)))
+      (ck "RSA X.509 verifier enforces a 4096-bit modulus minimum"
+        (rejected-bool (xc/rsa-verify-pkcs1v15 n 65537 'sha256 msg sig 4096))))))
+
+;; True iff the verifier returned Ok nil or an error (anything except an accepted signature).
+(def- rejected-bool ((v (r/Result bool str))) -> bool
+  (match v ((r/Ok b) (not b)) ((r/Err _) t)))
+
+;; Each out-of-range or wrong-length representative is rejected by both verifiers.
+(def- rsa-range-loop ((n int) (msg str) (tl Tally) (cs (list (pair str str)))) -> Tally
+  (if (null cs)
+    tl
+    (let ((sig (cdr (car cs))))
+      (rsa-range-loop n msg
+        (->> tl
+          (ck (cat "RSA TLS verifier rejects " (car (car cs))) (not (tc/rsa-pkcs1-sha256-verify-impl (rsa-n-bytes) 65537 msg sig)))
+          (ck (cat "RSA X.509 verifier rejects " (car (car cs))) (rejected-bool (xc/rsa-verify-pkcs1v15 n 65537 'sha256 msg sig 2048))))
+        (cdr cs)))))
+
+;; MGF1-SHA256 mask of exactly n bytes.
+(def- mgf1 ((seed str) (n i64) (ctr i64) (acc str)) -> str
+  (if (fx>= (len acc) n) (sub acc 0 n) (mgf1 seed n (fx+ ctr 1) (cat acc (c/sha256 (cat seed (bytes-u32-be-of ctr)))))))
+
+;; Big-endian 4-byte counter.
+(def- bytes-u32-be-of ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; XOR equal-length strings.
+(def- xor-str ((a str) (b str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len a)) (strbuf-to-str sb) (xor-str a b (fx+ i 1) (strbuf-push-byte! sb (fxxor (byte a i) (byte b i))))))
+
+;; EMSA-PSS-ENCODE (emBits = 2047) with knobs for the Wycheproof malformations: trailer byte, forced top bit,
+;; a nonzero PS byte, the 0x01 separator value and a corrupted H.
+(def- pss-em ((h str) (salt str) (trailer i64) (top i64) (ps-byte i64) (one i64) (bad-h bool)) -> str
+  (let* ((hh0 (c/sha256 (cat (z 8) h salt)))
+         (hh (if bad-h (flip hh0 0 1) hh0))
+         (ps (z (fx- 222 (len salt))))
+         (db (cat (if (fx= ps-byte 0) ps (cat (sub ps 0 5) (bytes-byte ps-byte) (sub ps 6 (len ps)))) (bytes-byte one) salt))
+         (mdb (xor-str db (mgf1 hh 223 0 "") 0 (strbuf-new 223)))
+         (b0 (fxor (fxand (byte mdb 0) 127) top)))
+    (cat (bytes-byte b0) (sub mdb 1 223) hh (bytes-byte trailer))))
+
+;; RSA-PSS classes; tc requires the TLS 32-byte salt, xc checks an exact or minimum salt length.
+(def- pss-tests ((n int) (msg str) (h str) (tl Tally)) -> Tally
+  (let* ((s32 (pat 32 120)) (s20 (pat 20 121))
+         (v (rsa-raw (pss-em h s32 188 0 0 1 nil)))
+         (v20 (rsa-raw (pss-em h s20 188 0 0 1 nil)))
+         (v0 (rsa-raw (pss-em h "" 188 0 0 1 nil)))
+         (bad (list (cons "trailer 0xbb" (rsa-raw (pss-em h s32 187 0 0 1 nil)))
+                    (cons "top bit set" (rsa-raw (pss-em h s32 188 128 0 1 nil)))
+                    (cons "nonzero PS byte" (rsa-raw (pss-em h s32 188 0 2 1 nil)))
+                    (cons "separator 0x02" (rsa-raw (pss-em h s32 188 0 0 2 nil)))
+                    (cons "H bit flip" (rsa-raw (pss-em h s32 188 0 0 1 t)))
+                    (cons "sig = n" (rsa-n-bytes)))))
+    (->> tl
+      (ck "RSA-PSS salt 32 valid (TLS)" (tc/rsa-pss-sha256-verify-impl (rsa-n-bytes) 65537 msg v))
+      (ck "RSA-PSS salt 32 valid (X.509 exact 32)" (ok-true (xc/rsa-verify-pss n 65537 'sha256 'sha256 32 msg v 2048)))
+      (ck "RSA-PSS salt 20 rejected by TLS (needs 32)" (not (tc/rsa-pss-sha256-verify-impl (rsa-n-bytes) 65537 msg v20)))
+      (ck "RSA-PSS salt 20 rejected by X.509 exact 32" (rejected-bool (xc/rsa-verify-pss n 65537 'sha256 'sha256 32 msg v20 2048)))
+      (ck "RSA-PSS salt 20 accepted by X.509 exact 20" (ok-true (xc/rsa-verify-pss n 65537 'sha256 'sha256 20 msg v20 2048)))
+      (ck "RSA-PSS salt 20 accepted by X.509 min 16" (ok-true (xc/rsa-verify-pss-min n 65537 'sha256 'sha256 16 msg v20 2048)))
+      (ck "RSA-PSS salt 0 rejected by TLS" (not (tc/rsa-pss-sha256-verify-impl (rsa-n-bytes) 65537 msg v0)))
+      (ck "RSA-PSS salt 0 accepted by X.509 exact 0" (ok-true (xc/rsa-verify-pss n 65537 'sha256 'sha256 0 msg v0 2048)))
+      (ck "RSA-PSS salt 0 rejected by X.509 min 16" (rejected-bool (xc/rsa-verify-pss-min n 65537 'sha256 'sha256 16 msg v0 2048)))
+      (ck "RSA-PSS rejects MGF1-SHA1 mismatch" (rejected-bool (xc/rsa-verify-pss n 65537 'sha256 'sha1 32 msg v 2048)))
+      (ck "RSA-PSS rejects e = 1 (X.509)" (rejected-bool (xc/rsa-verify-pss n 1 'sha256 'sha256 32 msg v 2048)))
+      (ck "RSA-PSS rejects e = 1 (TLS)" (not (tc/rsa-pss-sha256-verify-impl (rsa-n-bytes) 1 msg v)))
+      (ck "RSA-PSS rejects valid signature over other message (TLS)"
+        (not (tc/rsa-pss-sha256-verify-impl (rsa-n-bytes) 65537 (cat msg "!") v)))
+      (ck "RSA-PSS rejects valid signature over other message (X.509)"
+        (rejected-bool (xc/rsa-verify-pss n 65537 'sha256 'sha256 32 (cat msg "!") v 2048)))
+      (pss-bad n msg bad))))
+
+;; True iff the verifier accepted.
+(def- ok-true ((v (r/Result bool str))) -> bool
+  (match v ((r/Ok b) b) ((r/Err _) nil)))
+
+;; Each malformed PSS signature is rejected by both verifiers.
+(def- pss-bad ((n int) (msg str) (cs (list (pair str str))) (tl Tally)) -> Tally
+  (if (null cs)
+    tl
+    (let ((sig (cdr (car cs))))
+      (pss-bad n msg (cdr cs)
+        (->> tl
+          (ck (cat "RSA-PSS TLS verifier rejects " (car (car cs))) (not (tc/rsa-pss-sha256-verify-impl (rsa-n-bytes) 65537 msg sig)))
+          (ck (cat "RSA-PSS X.509 verifier rejects " (car (car cs)))
+            (rejected-bool (xc/rsa-verify-pss n 65537 'sha256 'sha256 32 msg sig 2048))))))))
+
+;; All RSA classes, anchored by the OpenSSL-pinned digest of the valid PKCS#1 v1.5 signature.
+(def- rsa-tests ((tl Tally)) -> Tally
+  (let* ((n (xc/bytes->uint (rsa-n-bytes))) (msg "wycheproof rsa") (h (c/sha256 msg))
+         (em (pk1 (cat (di256) h) 0 1 0)) (sig (rsa-raw em)))
+    (->> tl
+      (ck "RSA PKCS#1 v1.5 valid signature KAT"
+        (equal (c/sha256-hex sig) "dc37b56a37d37ab5289a3a1cfec7fd1e77290a1d9bb5a6c8a71b9ce2c60b8df5"))
+      (run-pkcs1 n msg (pkcs1-cases h))
+      (rsa-ranges n msg em sig)
+      (pss-tests n msg h))))
+
+;; ---------------------------------------------------------------------------
+;; 6. HMAC-SHA256/512, HKDF-SHA256/512 and PBKDF2-HMAC-SHA256 (Wycheproof hmac / hkdf / pbkdf classes)
+;; ---------------------------------------------------------------------------
+
+;; One HMAC case: key, message, and the Python hmac (OpenSSL-backed) SHA-256 and SHA-512 MACs.
+(struct HCase (label str) (key str) (msg str) (w256 str) (w512 str))
+
+;; RFC 4231 cases plus empty inputs and keys around the 64- and 128-byte block sizes.
+(def- hmac-cases () -> (list HCase)
+  (list
+        (make-hcase "RFC 4231 #1" (rep 20 11) "Hi There" "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7" "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854")
+        (make-hcase "RFC 4231 #2" "Jefe" "what do ya want for nothing?" "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737")
+        (make-hcase "RFC 4231 #3" (rep 20 170) (rep 50 221) "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe" "fa73b0089d56a284efb0f0756c890be9b1b5dbdd8ee81a3655f83e33b2279d39bf3e848279a722c806b485a47e67c807b946a337bee8942674278859e13292fb")
+        (make-hcase "RFC 4231 #6 key > block" (rep 131 170) "Test Using Larger Than Block-Size Key - Hash Key First" "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54" "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598")
+        (make-hcase "empty key" (z 0) (pat 10 130) "73ba0241517cc354c3caf913dec06c866ddaa7685fc01bfa79ede82f7fb3373e" "95afba3d15318be0c4fff1e24e97f9496b440021c9ac589531006520a35563b8cb06dbb8f89fe08e0cf0f1102252d81c47e0ec75caf3a61e83ed6dc1efdbf079")
+        (make-hcase "empty msg" (pat 10 131) (z 0) "1c463949a56fa5a9711c152308d7fcff7fa7bfa84bc18a0eb8c003da89cb50e6" "78154a0a494b8a8a3e1dbe12333a26fbad77b717c574fc6de474a10970615bac16176ce998b5438663bd5310b2c788b6fb4059a990e15f37f8ddfb6a934c83e0")
+        (make-hcase "empty key and msg" (z 0) (z 0) "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad" "b936cee86c9f87aa5d3c6f2e84cb5a4239a5fe50480a6ec66b70ab5b1f4ac6730c6c515421b327ec1d69402e53dfb49ad7381eb067b338fd7b0cb22247225d47")
+        (make-hcase "key 63 B" (pat 63 63) (pat 33 132) "c03dbebbc0051ca2aeb64d37f6ca8f279a289d7ff2d60facd3fdd9222bbda209" "141d9fa4ff5bde100fbd07f59fb81da742f5bfb8acb77952e36374c5a1cb648b865914903f2efba9057766709823cceeff039bc4219124ed03783590a9c56ba7")
+        (make-hcase "key 64 B" (pat 64 64) (pat 33 132) "931a6fc849c6d0395a66542e6ba63d8a6d90d5e24d5fbfc2af51a4aff8eed08f" "665420e9fb86b3f3987b782b85813596a98eaffc210804dd6d776d5d103a62245e500873c5a7a517f9def6f19c60c03cb41230fcdde6cc9cc21b55e1cc2c93ef")
+        (make-hcase "key 65 B" (pat 65 65) (pat 33 132) "8c82ca167eff0fbf3a1f5d61ff5826afcc409bb4689763f9bda9136bae345b7c" "d333ff478e94f751917f2457d8458317adcfa4d6032147f69a1bd3e81e38f94a105b933a993f2341e4d4a990858c9fb94dd6f075a350c3db9a2196f011ca4d6a")
+        (make-hcase "key 127 B" (pat 127 127) (pat 33 132) "cc8d0fd98d1b82d433daaa2d2c1dd61034ef083f2305d13402f9c72aede6385f" "e4368989556ce86dcc0398119bfbf7aed242bd0328793b25a50a6438d29806ffd5e2d2f4e76b673a2c9c8a6c1818a0dcffb7b7e8af92307f72f29d59b402e338")
+        (make-hcase "key 128 B" (pat 128 128) (pat 33 132) "becd17225150fedc552463bc23ac181cd62fe01156c85132f47c3c12c930ac79" "d6722c3f6dc54328587fcd53b28216ad994eeb181874745938f83297cc1a59d9cbeba8813a3da2e3e544dea86f17342a2801c3520232a1c6a5beb2babb205f11")
+        (make-hcase "key 129 B" (pat 129 129) (pat 33 132) "f1d88b5b509c7835a60d80dc1e8c98b6cd359a473c63634a8cda05ceb654fc70" "2004ca3113103e212de10f96f82186d850de1c46392d186f0199b180ba1b44c9ad7dd8b7f1066bfd2e7fc190d9520aa86f08cb2dbc3cdc3a0a94cd44722383f4")
+        (make-hcase "key 200 B" (pat 200 200) (pat 33 132) "17db319371af3f3a7505dc86a7920a732cb0be0bf4d10d33647ab37f31ff44c9" "6f0ccdb404277991d83135ec490b620a8289cd3ae12c93dd8121ae3be9c6b26d41a51d07e48dc111e6aef60d3ab87a71a4f1571e5d057465878169dc754a16fe")))
+
+;; Each HMAC case under both hashes.
+(def- run-hmac ((cs (list HCase)) (tl Tally)) -> Tally
+  (if (null cs)
+    tl
+    (let ((hc (car cs)))
+      (run-hmac (cdr cs)
+        (->> tl
+          (ck (cat "HMAC-SHA256 " (hcase-label hc)) (equal (c/hmac-sha256-hex (hcase-key hc) (hcase-msg hc)) (hcase-w256 hc)))
+          (ck (cat "HMAC-SHA512 " (hcase-label hc)) (equal (c/hmac-sha512-hex (hcase-key hc) (hcase-msg hc)) (hcase-w512 hc))))))))
+
+;; One HKDF case: ikm, salt, info, L and the SHA-256 hex of the expected OKM; the label names the hash.
+(struct KCase (label str) (ikm str) (salt str) (info str) (n i64) (want str))
+
+;; RFC 5869 cases 1-3 and the L = 1 / HashLen / HashLen + 1 block boundaries for both hashes.
+(def- hkdf-cases () -> (list KCase)
+  (list
+        (make-kcase "RFC 5869 #1 sha256" (rep 22 11) (seq-bytes 0 13) (seq-bytes 240 10) 42 "b421bf493199866037dfe54b7dc67467326bad6055cdb78e48525eb1db5841a8")
+        (make-kcase "RFC 5869 #1 sha512" (rep 22 11) (seq-bytes 0 13) (seq-bytes 240 10) 42 "05409c6ee8be1885e7c5983c75b94d05781bb490b1c036ffd6ddf369a76fb4d8")
+        (make-kcase "RFC 5869 #2 long inputs sha256" (seq-bytes 0 80) (seq-bytes 96 80) (seq-bytes 176 80) 82 "c6feb19782c9686b4e792969efbd3ead98abd7db6a80ccf9f0aab6153d1bd817")
+        (make-kcase "RFC 5869 #2 long inputs sha512" (seq-bytes 0 80) (seq-bytes 96 80) (seq-bytes 176 80) 82 "75eed332d6c07479ac96f2f7bd2ddf0db6a371eb31ed752bfd326009a73f2b1e")
+        (make-kcase "RFC 5869 #3 empty salt/info sha256" (rep 22 11) (z 0) (z 0) 42 "7e14ecaea4564ea9da0b26ee5531e1c248a7b6a4e90a9ba6719b11ab87c06f5f")
+        (make-kcase "RFC 5869 #3 empty salt/info sha512" (rep 22 11) (z 0) (z 0) 42 "36e014ac46a7085ac4ffcc36ca11bb880341e6bdee4a95a1c2cf69ed4121bdcc")
+        (make-kcase "L=1 sha256" (pat 32 140) (pat 16 141) (pat 8 142) 1 "35af2d15ebde4d67b29569ec19749e813c76f02286afc5a2a9871c2bfbdaab32")
+        (make-kcase "L=1 sha512" (pat 32 140) (pat 16 141) (pat 8 142) 1 "021fb596db81e6d02bf3d2586ee3981fe519f275c0ac9ca76bbcf2ebb4097d96")
+        (make-kcase "L=HashLen sha256" (pat 32 143) (pat 16 144) (z 0) 32 "bb3239f916c58d103d4c165206ed477e2812d9088f51900f99d0f6b0c8bda337")
+        (make-kcase "L=HashLen sha512" (pat 32 143) (pat 16 144) (z 0) 64 "afe68419a40636395adc9639445a3634a931146e8ed052dcd6e910df7290e836")
+        (make-kcase "L=HashLen+1 sha256" (pat 32 145) (z 0) (pat 3 146) 33 "9ad027dbc90058ab0606c464d0f2a27a9c34bc98c4400e475d39b358397ffeee")
+        (make-kcase "L=HashLen+1 sha512" (pat 32 145) (z 0) (pat 3 146) 65 "c0d5e104d9459a20f62db2a2d0b4bef916a8ffef9531f216aaf3576317269052")))
+
+;; Dispatch on the hash named in the label (SHA-512 cases end in "sha512").
+(def- run-hkdf ((cs (list KCase)) (tl Tally)) -> Tally
+  (if (null cs)
+    tl
+    (let* ((kc (car cs)) (lab (kcase-label kc)) (big (fx> (string-find lab "sha512" 0) 0))
+           (okm (if big (c/hkdf-sha512 (kcase-salt kc) (kcase-ikm kc) (kcase-info kc) (kcase-n kc))
+                  (c/hkdf-sha256 (kcase-salt kc) (kcase-ikm kc) (kcase-info kc) (kcase-n kc)))))
+      (run-hkdf (cdr cs)
+        (->> tl
+          (ck (cat "HKDF " lab) (ok-sha okm (kcase-want kc)))
+          (ck (cat "HKDF " lab " length") (match okm ((r/Ok b) (fx= (len b) (kcase-n kc))) ((r/Err _) nil))))))))
+
+;; One PBKDF2-HMAC-SHA256 case (RFC 7914 Section 11 and hashlib-pinned edges).
+(struct PCase (label str) (pw str) (salt str) (iters i64) (n i64) (want str))
+
+;; PBKDF2 cases: iteration counts 1..4096, empty password / salt and multi-block / 1-byte outputs.
+(def- pbkdf2-cases () -> (list PCase)
+  (list
+        (make-pcase "RFC 7914 c=1" "passwd" "salt" 1 64 "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783")
+        (make-pcase "c=2 'password'" "password" "salt" 2 32 "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
+        (make-pcase "c=4096 'password'" "password" "salt" 4096 32 "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a")
+        (make-pcase "empty password" (z 0) "salt" 3 32 "5ddf839afa2d5fb4be56e1a0f48917617559bef61ec122bfca1c7f75ac8f401d")
+        (make-pcase "empty salt" "password" (z 0) 3 32 "02048ce01cff51053aa4002a47f6ce3d1e123a76a6b178a8790d8b7c09063606")
+        (make-pcase "dklen 33" "password" "salt" 2 33 "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c4383")
+        (make-pcase "dklen 1" "pw" "s" 7 1 "7d")
+        (make-pcase "long password" (pat 100 160) (pat 16 161) 5 40 "b8e947839e630e604123da07548e53f6bfe7aab3d830f1b2e93e706b3f262d7803da1ab2022c6dd7")))
+
+;; Each PBKDF2 case.
+(def- run-pbkdf2 ((cs (list PCase)) (tl Tally)) -> Tally
+  (if (null cs)
+    tl
+    (let ((pc (car cs)))
+      (run-pbkdf2 (cdr cs)
+        (ck (cat "PBKDF2-HMAC-SHA256 " (pcase-label pc))
+          (ok-eq (c/pbkdf2-hmac-sha256 (pcase-pw pc) (pcase-salt pc) (pcase-iters pc) (pcase-n pc)) (hx (pcase-want pc))) tl)))))
+
+;; Output-length limits (255 * HashLen accepted, one more byte rejected), empty outputs and invalid parameters.
+(def- kdf-limits ((tl Tally)) -> Tally
+  (let ((salt (pat 16 150)) (ikm (pat 32 151)) (info (pat 7 152)))
+    (->> tl
+      (ck "HKDF-SHA256 L = 255 * 32 accepted (KAT)"
+        (ok-sha (c/hkdf-sha256 salt ikm info 8160) "63e88f203770ea24d755e75cbca3eb311c5dd1c94f97523cb8b14cb4519b8f03"))
+      (ck "HKDF-SHA512 L = 255 * 64 accepted (KAT)"
+        (ok-sha (c/hkdf-sha512 salt ikm info 16320) "741ee8eeae7d0249223729493c67931bcb259d39c9c55e783dbe45e7648a37eb"))
+      (ck "HKDF-SHA256 L = 255 * 32 + 1 rejected" (rejected (c/hkdf-sha256 salt ikm info 8161)))
+      (ck "HKDF-SHA512 L = 255 * 64 + 1 rejected" (rejected (c/hkdf-sha512 salt ikm info 16321)))
+      (ck "HKDF-SHA256 expand L = 8161 rejected" (rejected (c/hkdf-expand (c/hkdf-extract salt ikm) info 8161)))
+      (ck "HKDF-SHA512 expand L = 16321 rejected" (rejected (c/hkdf-sha512-expand (c/hkdf-sha512-extract salt ikm) info 16321)))
+      (ck "HKDF-SHA256 L = -1 rejected" (rejected (c/hkdf-sha256 salt ikm info -1)))
+      (ck "HKDF-SHA512 L = -1 rejected" (rejected (c/hkdf-sha512 salt ikm info -1)))
+      (ck "HKDF-SHA256 L = 0 is empty" (ok-eq (c/hkdf-sha256 salt ikm info 0) ""))
+      (ck "HKDF-SHA512 L = 0 is empty" (ok-eq (c/hkdf-sha512 salt ikm info 0) ""))
+      (ck "HKDF-SHA256 empty salt equals HashLen zero bytes"
+        (equal (c/hkdf-extract "" ikm) (c/hkdf-extract (z 32) ikm)))
+      (ck "HKDF-SHA512 empty salt equals HashLen zero bytes"
+        (equal (c/hkdf-sha512-extract "" ikm) (c/hkdf-sha512-extract (z 64) ikm)))
+      (ck "HKDF-SHA256 prefix property (L = 33 extends L = 32)"
+        (equal (sub (need (c/hkdf-sha256 salt ikm info 33)) 0 32) (need (c/hkdf-sha256 salt ikm info 32))))
+      (ck "PBKDF2 iterations = 0 rejected" (rejected (c/pbkdf2-hmac-sha256 "password" "salt" 0 32)))
+      (ck "PBKDF2 iterations = -1 rejected" (rejected (c/pbkdf2-hmac-sha256 "password" "salt" -1 32)))
+      (ck "PBKDF2 dklen = 0 rejected" (rejected (c/pbkdf2-hmac-sha256 "password" "salt" 1 0)))
+      (ck "PBKDF2 dklen = -1 rejected" (rejected (c/pbkdf2-hmac-sha256 "password" "salt" 1 -1))))))
+
+;; All MAC and KDF classes.
+(def- kdf-tests ((tl Tally)) -> Tally
+  (->> tl (run-hmac (hmac-cases)) (run-hkdf (hkdf-cases)) (run-pbkdf2 (pbkdf2-cases)) (kdf-limits)))
+
+;; Join failure labels with "; ".
+(def- join-fails ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc "; " (car xs))))))
+
+;; Run every class; report ALL_TESTS_PASSED with the assertion count only when all of at least 250 Wycheproof-derived
+;; assertions passed, otherwise FAIL with the failed labels.
+(def main () -> str
+  (let ((tl (->> (make-tally 0 nil) (aead-tests) (x25519-tests) (ed25519-tests) (ecdsa-tests) (rsa-tests) (kdf-tests))))
+    (cond
+      ((not (null (tally-fails tl)))
+       (cat "FAIL " (str (len (tally-fails tl))) " of " (str (tally-n tl)) ": " (join-fails (reverse (tally-fails tl)) "")))
+      ((fx< (tally-n tl) 250) (cat "FAIL only " (str (tally-n tl)) " assertions ran"))
+      (t (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")))))

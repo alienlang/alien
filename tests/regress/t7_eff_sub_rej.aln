@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+(def run-io ((f (fn (i64) i64 !io)) (x i64)) -> i64 !io (f x))
+(def iofs ((x i64)) -> i64 (!io !fs)
+  (progn (if nil (progn (print x) (read-file "/dev/null")) nil) (+ x 1)))
+(def main () -> i64 (!io !fs) (run-io iofs 1))

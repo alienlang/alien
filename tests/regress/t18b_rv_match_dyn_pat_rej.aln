@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B with T18A typed match: a (: x (dyn T)) type pattern is refused (a dyn value's effects are erased at
+;; run time); dispatch through a trait method instead.
+
+(trait (Source s !e) (read-v ((x s)) -> i64 !e))
+(struct Mem (v i64))
+(impl (Source Mem) (def read-v ((x Mem)) -> i64 (Mem-v x)))
+(def classify ((x (or (dyn Source) i64))) -> i64
+  (match x
+    ((: d (dyn Source)) (read-v d))
+    ((: n i64) n)))
+(def main () -> i64 (+ (classify (pack-dyn Source (make-Mem 40))) (classify 2)))

@@ -1,0 +1,76 @@
+;;; Independent regressions for rank, chain de-embedding, transmission-line poles and Touchstone options.
+(import result :as r)
+(import stats_num :as num)
+(import ml.math_pure :as math)
+(import rf_network :as net)
+(import rf_tline :as line)
+
+;; Surfaces unexpected library failures on oracle inputs.
+(def- (ok a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err why) (error why))))
+
+;; Compares nonzero values without an absolute tolerance swallowing the smaller diagonal entry.
+(def- near-ratio? ((a f64) (b f64)) -> bool
+  (f64< (num/abs (f64- (f64/ a b) 1.0)) 2e-15))
+
+;; Both placements of a unilateral fixture must fail; a weak but nonzero reverse wave must survive.
+(def check-deembed () -> str
+  (let* ((thru (f64-vec-from-list '(0.0 0.0 1.0 0.0 1.0 0.0 0.0 0.0)))
+         (one-way (f64-vec-from-list '(0.12 0.04 0.0 0.0 0.53 -0.29 -0.08 0.05)))
+         (weak (f64-vec-from-list '(0.0 0.0 1e-12 -2e-13 0.53 -0.29 0.0 0.0)))
+         (both (ok (net/rf-cascade weak weak))) (dut (ok (net/rf-deembed both weak thru)))
+         (reflective (f64-vec-from-list '(0.25 0.0 1e-12 0.0 0.5 0.0 0.125 0.0)))
+         (inv (ok (net/rf-deembed thru reflective thru))) (den (f64- 5e-13 0.03125)))
+    (if (and (r/err-p (net/rf-deembed thru one-way thru)) (r/err-p (net/rf-deembed thru thru one-way))
+             (near-ratio? (f64-vec-ref inv 2) (f64/ 0.5 den)) (near-ratio? (f64-vec-ref inv 4) (f64/ 1e-12 den))
+             (near-ratio? (f64-vec-ref dut 2) 1e-12) (near-ratio? (f64-vec-ref dut 3) -2e-13)
+             (near-ratio? (f64-vec-ref dut 4) 0.53) (near-ratio? (f64-vec-ref dut 5) -0.29))
+      "RF_DEEMBED_REVIEW_OK" (error "unilateral fixture accepted or weak reverse transmission lost"))))
+
+;; A passive lossless short remains purely reactive near either side of an impedance pole.
+(def check-line () -> str
+  (let* ((b0 1.5707963167948966) (b1 1.5707963367948966)
+         (p (ok (line/rf-line-zin 0.0 0.0 50.0 0.0 0.0 b0 1.0)))
+         (q (ok (line/rf-line-zin 0.0 0.0 50.0 0.0 0.0 b1 1.0)))
+         (a 1e-17) (lossy (ok (line/rf-line-zin 0.0 0.0 50.0 0.0 a b0 1.0)))
+         (c (math/cos b0))
+         ;; The exact real term is Z0*sinh(2*a)/(2*sinh(a)^2+2*cos(b0)^2).
+         ;; At this a, sinh(a)=a to binary64 precision.
+         (expected-r (f64* 50.0 (f64/ a (f64+ (num/square a) (num/square c)))))
+         (x (f64* 50.0 (f64/ (math/sin b0) c)))
+         (y (f64* 50.0 (f64/ (math/sin b1) (math/cos b1)))))
+    (if (and (f64= (f64-vec-ref p 0) 0.0) (f64= (f64-vec-ref q 0) 0.0)
+             (near-ratio? (f64-vec-ref p 1) x) (near-ratio? (f64-vec-ref q 1) y)
+             (f64< (num/abs (f64- (f64-vec-ref lossy 0) expected-r)) 1e-11))
+      "RF_LINE_REVIEW_OK" (error "shorted-line impedance diverged near its pole"))))
+
+;; Exact dependent columns can leave cancellation noise; independent columns need no shared absolute scale.
+(def check-rank () -> str
+  (let* ((lim (net/rf-default-limits)) (refs (f64-vec-make 2 50.0))
+         (z (f64-vec-from-list '(49.0 0.0 49.0 0.0 1.0 0.0 1.0 0.0)))
+         (s (f64-vec-from-list '(0.234375 0.0 0.765625 0.0 0.015625 0.0 0.984375 0.0)))
+         (diag (f64-vec-from-list '(1e-100 0.0 0.0 0.0 0.0 0.0 1e100 0.0)))
+         (i (ok (net/rf-z-to-y diag 2 lim))))
+    (if (and (r/err-p (net/rf-z-to-y z 2 lim)) (r/err-p (net/rf-s-to-z s 2 refs lim))
+             (near-ratio? (f64-vec-ref i 0) 1e100) (near-ratio? (f64-vec-ref i 6) 1e-100))
+      "RF_RANK_REVIEW_OK" (error "rank-deficient matrix accepted or mixed-scale diagonal rejected"))))
+
+;; Accepts spec option permutations, but does not accept conflicting option categories or dangling R.
+(def check-options () -> str
+  (let* ((lim (net/rf-default-limits))
+         (a (ok (net/rf-touchstone-parse "# S MA GHZ R 50 ! comment\n1 0.25 0" 1 lim)))
+         (b (ok (net/rf-touchstone-parse "# R 75 MHz S RI\n1 0.25 -0.5" 1 lim))))
+    (if (and (f64= (at a 0) 50.0) (f64= (f64-vec-ref (at a 1) 0) 1e9) (f64= (f64-vec-ref (at a 2) 0) 0.25)
+             (f64= (at b 0) 75.0) (f64= (f64-vec-ref (at b 1) 0) 1e6) (f64= (f64-vec-ref (at b 2) 1) -0.5)
+             (r/err-p (net/rf-touchstone-parse "# MHz GHz S RI\n1 0 0" 1 lim))
+             (r/err-p (net/rf-touchstone-parse "# RI S DB\n1 0 0" 1 lim))
+             (r/err-p (net/rf-touchstone-parse "# S RI S\n1 0 0" 1 lim))
+             (r/err-p (net/rf-touchstone-parse "# R 50 RI R 50\n1 0 0" 1 lim))
+             (r/err-p (net/rf-touchstone-parse "# S RI junk\n1 0 0" 1 lim))
+             (r/err-p (net/rf-touchstone-parse "# S RI R\n1 0 0" 1 lim))
+             (r/err-p (net/rf-touchstone-parse "# R -1 RI\n1 0 0" 1 lim)))
+      "RF_OPTIONS_REVIEW_OK" (error "Touchstone option value or validation mismatch"))))
+
+;; All four independent probes also run as one transcript in the library package gate.
+(def main () -> str
+  (cat (check-deembed) " " (check-line) " " (check-rank) " " (check-options) " ALL_TESTS_PASSED"))

@@ -1,0 +1,104 @@
+#!/usr/bin/env alien-run
+;;; Build, verify and run the six-arm Multi-User Board MVC benchmark from the repository root.
+(import sh :as sh)
+(import str :as text)
+
+;; Print compiler or tool output even on failure so conformance diagnostics stay visible.
+(def- checked ((args (list str))) -> i64 (!io !exec)
+  (let ((out (sh/exec-cmd args "")))
+    (if (fx> (len (at out 1)) 0) (print (at out 1)) nil)
+    (if (fx> (len (at out 2)) 0) (print (at out 2)) nil)
+    (at out 0)))
+
+;; Run a compile command via monotonic sys-time-ns and return (exit-code . elapsed-ms).
+(def- timed-checked ((args (list str))) -> (pair i64 i64) (!io !exec)
+  (let ((out (sh/exec-timed args "")))
+    (if (fx> (len (at out 1)) 0) (print (at out 1)) nil)
+    (if (fx> (len (at out 2)) 0) (print (at out 2)) nil)
+    (cons (at out 0) (at out 3))))
+
+;; Fail closed if any required binary is missing rather than publishing a partial suite.
+(def- preflight ((files (list str))) -> bool (!io !fs-ro)
+  (cond
+    ((null files) t)
+    ((sh/exec-p (car files)) (preflight (cdr files)))
+    (t (progn (print (cat "[SKIP] AlienMVC suite: " (car files) " not found")) nil))))
+
+;; Resolve an executable from an env override, optional fallback path, or safe PATH lookup.
+(def- find-bin ((env-key str) (name str) (fallback-path str)) -> str (!io !fs-ro !exec)
+  (let ((ov (sh/getenv-or env-key "")))
+    (cond
+      ((not (equal ov "")) ov)
+      ((and (not (equal fallback-path "")) (sh/exec-p fallback-path))
+       fallback-path)
+      (t
+       (let ((p (sh/which name)))
+         (if (not (null p)) p name))))))
+
+;; Resolve the real native Node binary via process.execPath (never a wrapper shim).
+(def- node-binary ((node-cmd str)) -> str !exec
+  (let* ((out (sh/exec-cmd (list node-cmd "-p" "process.execPath") ""))
+         (path (text/trim (at out 1))))
+    (if (and (fx= (at out 0) 0) (text/starts-with path "/")) path "")))
+
+;; Compile native arms (recording cold compile ms), build loadgen, then run conformance + timed sweep.
+(def- suite ((work str) (out str) (go-bin str) (node str) (bun str) (py-bin str) (runs str)) -> i64 (!io !exec)
+  (let* ((dir "bench/web/mvc/")
+         (driver (cat work "/mvc_loadgen"))
+         (r-alien (timed-checked (list "./build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                       "--file" (cat dir "mvc_alien.aln") "--out-elf" (cat work "/mvc_alien"))))
+         (r-raw (if (fx= (car r-alien) 0)
+                  (timed-checked (list "./build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                       "--file" (cat dir "mvc_raw_alienweb.aln") "--out-elf" (cat work "/mvc_raw_alienweb")))
+                  (cons 1 0)))
+         (r-ex (if (fx= (car r-raw) 0)
+                 (timed-checked (list "./build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                      "--file" "examples/mvc/alienmvc_board.aln" "--out-elf" (cat work "/alienmvc_board")))
+                 (cons 1 0)))
+         (r-micro (if (fx= (car r-ex) 0)
+                    (checked (list "./build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
+                                   "--file" (cat dir "mvc_html_micro.aln") "--out-elf" (cat work "/mvc_html_micro")))
+                    1))
+         (r-go (if (fx= r-micro 0)
+                 (timed-checked (list go-bin "build" "-o" (cat work "/mvc_go") (cat dir "mvc_go.go")))
+                 (cons 1 0))))
+    (cond
+      ((not (fx= (car r-alien) 0)) 1)
+      ((not (fx= (car r-raw) 0)) 1)
+      ((not (fx= (car r-ex) 0)) 1)
+      ((not (fx= r-micro 0)) 1)
+      ((not (fx= (car r-go) 0)) 1)
+      ((not (fx= (checked (list go-bin "build" "-o" driver (cat dir "mvc_loadgen.go"))) 0)) 1)
+      (t (checked (list driver "suite" out work go-bin node bun py-bin runs
+                        (str (cdr r-alien)) (str (cdr r-raw)) (str (cdr r-go)) (str (cdr r-ex))))))))
+
+;; Build the preflight executable list, requiring taskset only when CPU pinning is requested.
+(def- preflight-list ((node-cmd str) (bun str) (go-bin str) (py-bin str)) -> (list str) (!io !fs-ro !exec)
+  (let* ((base (list "./build/alien" node-cmd bun go-bin py-bin))
+         (need-pin (or (not (equal (sh/getenv-or "SERVER_CPUS" "") ""))
+                       (not (equal (sh/getenv-or "CLIENT_CPUS" "") "")))))
+    (if need-pin
+      (cons (find-bin "TASKSET_BIN" "taskset" "/usr/bin/taskset") base)
+      base)))
+
+;; Entry point: run from the repository root; optional first arg overrides results.json path.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((args (cli-args))
+         (out (if (null args) "bench/web/mvc/results.json" (car args)))
+         (go-bin (find-bin "GO_BIN" "go" ""))
+         (py-bin (find-bin "PYTHON_BIN" "python3" "/usr/bin/python3"))
+         (node-cmd (find-bin "NODE_BIN" "node" ""))
+         (bun-found (find-bin "BUN_BIN" "bun" ""))
+         (bun (if (text/starts-with bun-found "/")
+                bun-found
+                (cat (sh/getenv-or "HOME" "") "/.bun/bin/bun")))
+         (runs (sh/getenv-or "RUNS" "5")))
+    (if (preflight (preflight-list node-cmd bun go-bin py-bin))
+      (let ((node (node-binary node-cmd)))
+        (cond
+          ((equal node "") (progn (print "Cannot resolve a native Node executable") 1))
+          ((preflight (list node))
+           (sh/with-temp-dir "alien-mvc-bench"
+             (lambda ((work str)) (suite work out go-bin node bun py-bin runs))))
+          (t 1)))
+      1)))

@@ -1,0 +1,91 @@
+;;; In-memory reactive i64 tables for native --lib hosts. No persistence or SQL.
+;;; Each opaque handle owns a zeroed PAL buffer, not an Alien heap object. A caller
+;;; must serialize all operations on a given live handle, including close. Separate
+;;; handles are independent. NULL is checked; foreign, stale and double-closed
+;;; pointers are outside the contract. Close every handle before unloading the library.
+;;;
+;;; Table IDs: 0..31. Each table holds at most 256 rows. A handle supports up to 64
+;;; active subscriptions at a time, with 1-based IDs; unsubscribed slots are reused
+;;; by subsequent react-subscribe-table calls (callers must not retain stale IDs).
+;;; Keys, values and query args are full signed C int64_t. Query kinds and (result_i64, result_aux) pairs:
+;;;   1: lookup key arg1 (arg2 ignored)    -> (value, 1) or (0, 0) if missing
+;;;   2: count values in [arg1, arg2]     -> (count, 0)
+;;;   3: sum values in [arg1, arg2]       -> (low, high) of an exact signed 128-bit sum
+;;; For sum, interpret low as uint64_t bits and high as a signed int64_t.
+;;;
+;;; Subscribe captures the initial result. Poll publishes a new snapshot and returns
+;;; 1 iff it differs from the previous snapshot, not merely because a row changed.
+;;; Getters read the published snapshot. Version is live and starts at zero; it
+;;; increments once per commit that changes that subscription's result. Revision
+;;; increments once per actual row change, even with no subscribers. Dirty-mask bit
+;;; N means some subscription on table N has an unpolled version, even if its result
+;;; changed and then reverted. Poll acknowledges only the specified subscription.
+;;;
+;;; Writes return 1 for a commit, 0 for no-op, -1 for bad arguments, -2 for capacity,
+;;; or -3 for revision exhaustion. Subscribe returns an ID, -1 or -2. Poll returns
+;;; 0, 1 or -1. Version/revision/dirty-mask return -1 for invalid arguments; result
+;;; getters return 0 for invalid arguments. Open returns NULL on allocation failure
+;;; and close(NULL) is a no-op. C callers should check alien_last_error() immediately
+;;; after a call: an ABI or runtime fault can return the same zero value as a
+;;; successful no-op, and the next export can reset the error.
+;;;
+;;; This module is the C-ABI facade: the implementation lives in db.embed_reactive_core,
+;;; which static --out-elf and --acr programs (where export-c is unavailable) import directly.
+
+(module db.embed_reactive
+  (export react-open react-close react-subscribe-table react-unsubscribe react-put-i64 react-del
+          react-poll-dirty react-result-i64 react-result-aux react-version
+          react-revision react-dirty-mask)
+
+  (import db.embed_reactive_core :as core)
+
+  ;; Opens an independent database using zero-filled, nonmoving native storage.
+  (def react-open () -> int !ffi (core/react-open))
+
+  ;; Releases the whole handle, including all subscriptions, in one operation.
+  (def react-close ((h int)) -> i64 !ffi (core/react-close h))
+
+  ;; Registers one table query in the lowest free slot without changing revision or dirtiness.
+  (def react-subscribe-table ((h int) (tid i64) (kind i64) (a int) (b int)) -> i64 !ffi
+    (core/react-subscribe-table h tid kind a b))
+
+  ;; Removes an active subscription and frees its slot for reuse.
+  (def react-unsubscribe ((h int) (id i64)) -> i64 !ffi (core/react-unsubscribe h id))
+
+  ;; Upserts a signed 64-bit value, leaving identical writes entirely untouched.
+  (def react-put-i64 ((h int) (tid i64) (pk int) (value int)) -> i64 !ffi (core/react-put-i64 h tid pk value))
+
+  ;; Deletes a key if present, keeping the remaining dense row array gap-free.
+  (def react-del ((h int) (tid i64) (pk int)) -> i64 !ffi (core/react-del h tid pk))
+
+  ;; Returns 1 only for a net result change since subscribe or the last poll.
+  (def react-poll-dirty ((h int) (id i64)) -> i64 !ffi (core/react-poll-dirty h id))
+
+  ;; Returns the primary word from the last published query snapshot.
+  (def react-result-i64 ((h int) (id i64)) -> int !ffi (core/react-result-i64 h id))
+
+  ;; Returns lookup presence or the high sum word from the published snapshot.
+  (def react-result-aux ((h int) (id i64)) -> i64 !ffi (core/react-result-aux h id))
+
+  ;; Reports the live result version, independent of polling.
+  (def react-version ((h int) (id i64)) -> i64 !ffi (core/react-version h id))
+
+  ;; Reports the number of successful, non-no-op row mutations on this handle.
+  (def react-revision ((h int)) -> i64 !ffi (core/react-revision h))
+
+  ;; Reports tables with pending subscription versions without consuming them.
+  (def react-dirty-mask ((h int)) -> i64 !ffi (core/react-dirty-mask h))
+
+  (export-c "alndb_react_open" react-open () -> c-ptr)
+  (export-c "alndb_react_close" react-close ((handle c-ptr)) -> void)
+  (export-c "alndb_react_subscribe_table" react-subscribe-table
+    ((handle c-ptr) (table_id i32) (query_kind i32) (arg1 int) (arg2 int)) -> i32)
+  (export-c "alndb_react_unsubscribe" react-unsubscribe ((handle c-ptr) (sub_id i32)) -> i32)
+  (export-c "alndb_react_put_i64" react-put-i64 ((handle c-ptr) (table_id i32) (pk int) (val int)) -> i32)
+  (export-c "alndb_react_del" react-del ((handle c-ptr) (table_id i32) (pk int)) -> i32)
+  (export-c "alndb_react_poll_dirty" react-poll-dirty ((handle c-ptr) (sub_id i32)) -> i32)
+  (export-c "alndb_react_result_i64" react-result-i64 ((handle c-ptr) (sub_id i32)) -> int)
+  (export-c "alndb_react_result_aux" react-result-aux ((handle c-ptr) (sub_id i32)) -> i64)
+  (export-c "alndb_react_version" react-version ((handle c-ptr) (sub_id i32)) -> i64)
+  (export-c "alndb_react_revision" react-revision ((handle c-ptr)) -> i64)
+  (export-c "alndb_react_dirty_mask" react-dirty-mask ((handle c-ptr)) -> i64))

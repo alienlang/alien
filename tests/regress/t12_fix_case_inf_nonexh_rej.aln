@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 fix (Opus-2 R55) boundary: WITHOUT a catch-all, a `case` over an inferred closed union still needs full
+;; coverage. In expression position the generic pass owns the check and names the missing member.
+(def f ((c bool)) -> i64
+  (let ((m (if c 'get 'post)))
+    (+ 1 (case m ((get) 1)))))
+(def main () -> (list i64) (list (f t) (f nil)))

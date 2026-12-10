@@ -1,0 +1,680 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_modularity_test.aln -- AlienNet profile closures, strictness & modularity gate.
+;;;
+;;; Implements docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.3, 2.4, and 13.1 item 5 for tracks
+;;; anet-1..anet-3 (structured with append-only profile and module tables so anet-4, anet-5, and
+;;; anet-6 can append their profile root fixtures):
+;;;   1. Recursive import closure generator & byte-for-byte fixture comparator (T2 host), plus
+;;;      forbidden-module absence assertions (Section 2.4).
+;;;   2. Pure component strictness (--caps none --strict-types --check-only) & zero-os_sys check
+;;;      across all 14 pure AlienNet modules (Section 2.3).
+;;;   3. Exact direct (import ...) verification for every lib/os_net_*.aln module (Section 2.3).
+;;;   4. Negative forbidden-import fixtures (os_net_l2l3, os_net_mock, os_net_flow_exec in T2 host)
+;;;      and --caps none purity rejection fixtures (!exec sys-exec, !net node-connect).
+;;;   5. CRYPTO_HITS = 0 audit (git diff/status + no crypto primitive definitions in lib/os_net_*)
+;;;      and live examples/alien_os/net/net_t2_host.aln typecheck + ACR build/run.
+;;;   6. os_net_client application boundary check (recursive closure = {os_net_abi, os_net_client, result}).
+;;; Usage: tests/run_os_net_modularity_test.aln [--update-fixtures]
+
+(import str :as s)
+(import sh :as sh)
+
+;; ---------------------------------------------------------------------------
+;; 1. Normative Profile & Module Tables (Sections 2.3, 2.4; append-only)
+;; ---------------------------------------------------------------------------
+
+;; Profile closure specifications: (name root-path fixture-path (forbidden-patterns ...)).
+;; Tracks anet-4, anet-5, and anet-6 append their profile roots here.
+(def- net-profile-specs () -> (list any)
+  '(("T2-host"
+     "examples/alien_os/net/net_t2_host.aln"
+     "tests/fixtures/os_net_closures/t2_host.txt"
+     ("os_net_l2l3" "os_net_core_t1" "os_net_tcp*" "os_net_ipv6" "os_net_virtio"
+      "os_net_native_core" "os_net_native_loop" "os_net_entropy_hal" "os_net_wasm"
+      "os_net_wasm_port" "os_net_mock" "os_net_flow_exec"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "web.*" "web/*" "browser.*" "browser/*" "touch*" "raster*"))
+    ("T1"
+     "examples/alien_os/embedded/embedded_net_udp.aln"
+     "tests/fixtures/os_net_closures/t1.txt"
+     ("os_net_tcp*" "os_net_dns" "dns" "os_net_http1*" "http*" "os_net_flow" "os_net_tls_host"
+      "os_net_host_*" "os_net_entropy_*" "acr_*" "web.*" "web/*" "browser.*" "browser/*"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "crypto*"))
+    ("T2-native"
+     "examples/alien_os/net/net_t2_native.aln"
+     "tests/fixtures/os_net_closures/t2_native.txt"
+     ("os_net_http1*" "http*" "os_net_flow" "os_net_tls_host" "os_net_host_*"
+      "os_net_entropy_host" "crypto_secret" "acr_*" "web.*" "web/*" "os_net_wasm"
+      "os_net_wasm_port" "os_net_mock" "browser.*" "browser/*" "touch*" "raster*"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"))
+    ("T3-Wasm-prod"
+     "examples/alien_os/net_wasm.aln"
+     "tests/fixtures/os_net_closures/t3_wasm_prod.txt"
+     ("os_net_mock" "os_net_dns" "dns" "os_net_flow" "os_net_http1" "http*"
+      "os_net_l2l3" "os_net_core_t1" "os_net_virtio" "os_net_tls_host"
+      "os_net_entropy_*" "acr_*" "web.*"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "os_fs_store" "os_fs_core" "os_fs_log" "os_fs_wire"))
+    ("T3-Wasm-mock"
+     "examples/alien_os/net_wasm_mock.aln"
+     "tests/fixtures/os_net_closures/t3_wasm_mock.txt"
+     ("os_net_wasm" "os_net_dns" "dns" "os_net_l2l3" "os_net_core_t1" "os_net_virtio"
+      "os_net_tls_host" "os_net_entropy_*" "acr_*" "web.*"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "os_fs_store" "os_fs_core" "os_fs_log" "os_fs_wire"))
+    ("AlienBrowser-chrome"
+     "examples/alien_os/net/alien_browser_chrome.aln"
+     "tests/fixtures/os_net_closures/browser_chrome.txt"
+     ("os_sys" "acr_*" "crypto*" "os_net_core*" "os_net_access" "os_net_profiles"
+      "os_net_cert" "os_net_dns" "os_net_l2l3" "os_net_flow*" "os_net_http1"
+      "os_net_tls_host" "os_net_host_loop" "os_net_wasm*" "os_net_mock" "os_net_entropy_*"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"))
+    ("T1-HAL"
+     "examples/alien_os/embedded/embedded_net_hal_udp.aln"
+     "tests/fixtures/os_net_closures/t1_hal.txt"
+     ("os_net_virtio" "os_net_native_loop" "os_net_tcp*" "os_net_ipv6" "os_net_dns" "dns"
+      "os_net_http1*" "http*" "os_net_flow*" "os_net_ws*" "os_net_alnr*" "os_net_h3"
+      "os_net_quic_host" "os_net_host_*" "acr_*" "crypto*" "web.*" "web/*" "browser.*" "browser/*"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"))
+    ("T2-host-v2"
+     "examples/alien_os/net/net_t2_host.aln"
+     "tests/fixtures/os_net_closures/t2_host_v2.txt"
+     ("os_net_l2l3" "os_net_core_t1" "os_net_tcp*" "os_net_ipv6" "os_net_virtio"
+      "os_net_hal_link" "os_net_native_core" "os_net_native_loop" "os_net_entropy_hal"
+      "os_net_tls_native" "os_net_wasm" "os_net_wasm_port" "os_net_mock" "os_net_flow_exec"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "web.*" "web/*" "browser.*" "browser/*" "touch*" "raster*"))
+    ("T1-TLS"
+     "examples/alien_os/embedded/embedded_net_t1_tls.aln"
+     "tests/fixtures/os_net_closures/t1_tls.txt"
+     ("os_net_virtio" "os_net_native_loop" "os_net_dns" "dns" "os_net_flow*"
+      "os_net_timed" "os_time" "os_net_ws*" "os_net_alnr*" "os_net_h3"
+      "os_net_quic_host" "os_net_host_*" "acr_*" "os_net_wasm*" "os_net_mock"
+      "os_net_tls_native_stub"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "crypto*" "web.*" "web/*" "browser.*" "browser/*"))
+    ("T2-host-flow"
+     "examples/alien_os/net/net_t2_host_flow.aln"
+     "tests/fixtures/os_net_closures/t2_host_flow.txt"
+     ("os_net_l2l3" "os_net_core_t1" "os_net_tcp*" "os_net_ipv6" "os_net_virtio"
+      "os_net_native_core" "os_net_native_loop" "os_net_entropy_hal" "os_net_wasm"
+      "os_net_wasm_port" "os_net_mock" "web.*" "web/*" "browser.*" "browser/*"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "touch*" "raster*"))
+    ("AlienBrowser-net-svc"
+     "examples/alien_os/net/alien_browser_net_svc.aln"
+     "tests/fixtures/os_net_closures/alien_browser_net_svc.txt"
+     ("os_net_core*" "acr_*" "crypto_secret" "os_net_tls_host" "os_net_host_*"
+      "os_net_virtio" "os_net_native_*" "os_net_hal_link" "os_net_wasm*" "os_net_mock"
+      "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"))))
+
+;; All pure AlienNet modules that must compile with --caps none --strict-types and never reach os_sys.
+(def- net-pure-modules () -> (list str)
+  (list "os_net_access" "os_net_tcp_access" "os_net_tcp" "os_net_tls_native" "os_net_tls_native_stub" "os_net_timed" "os_net_url"
+        "os_net_abi" "os_net_profiles" "os_net_dns" "os_net_ipv6"
+        "os_net_wl_access" "os_net_wl_abi" "os_net_wl_profiles"
+        "os_net_ws_codec" "os_net_alnr_codec" "os_net_h3"
+        "os_net_l2l3" "os_net_client" "os_net_core_state" "os_net_core" "os_net_core_route"
+        "os_net_core_v2" "os_net_core_ifc" "os_net_core_t1" "os_net_core_pipe" "os_net_flow"
+        "os_net_http1_codec" "os_net_http1" "browser/net_tab"))
+
+;; Exact direct (import ...) specifications for every lib/os_net_*.aln module (v1 Section 2.3 + v2 Section 1.1).
+(def- net-direct-import-specs () -> (list any)
+  '(("os_net_access" ())
+    ("os_net_wl_access" ())
+    ("os_net_wl_abi" ("os_net_abi" "result"))
+    ("os_net_wl_profiles" ("os_net_wl_abi" "os_net_wl_access" "os_net_abi" "os_net_profiles" "os_dev_profiles" "crypto" "result"))
+    ("os_net_tcp_access" ())
+    ("os_net_tcp" ("os_net_abi" "os_net_access" "os_net_tcp_access" "os_net_l2l3" "result"))
+    ("os_net_tls_native" ("os_net_abi" "os_net_access" "os_net_tcp" "os_dev_access" "result"))
+    ("os_net_tls_native_stub" ("os_net_tls_native" "result"))
+    ("os_net_t1_tls_loop" ("os_net_abi" "os_net_profiles" "os_net_url" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_pipe" "os_net_core_route" "os_net_tcp" "os_net_tls_native" "os_net_http1_codec" "os_net_hal_link" "os_net_entropy_hal" "result"))
+    ("os_net_freestanding" ())
+    ("os_net_timed" ("os_net_abi" "crypto" "result"))
+    ("os_net_hal_link" ("os_sys" "os_net_abi" "os_access" "os_hal_types" "os_hal_core" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_ifc" "os_net_core_t1" "os_net_native_core" "os_fs_store" "os_fs_core" "result"))
+    ("os_net_url" ("result"))
+    ("os_net_profiles" ("os_net_access" "os_net_url" "result"))
+    ("os_net_cert" ("os_net_profiles" "os_net_access" "crypto_hash" "result"))
+    ("os_net_abi" ())
+    ("os_net_core_state" ("os_net_abi" "os_net_access" "os_net_url" "os_net_profiles" "result"))
+    ("os_net_core" ("os_net_abi" "os_access" "os_net_access" "os_net_url" "os_net_profiles" "os_net_core_state" "result"))
+    ("os_net_core_route" ("os_net_abi" "os_net_access" "os_net_core_state" "os_net_core_ifc" "result"))
+    ("os_net_core_v2" ("os_net_abi" "os_net_access" "os_net_core_state" "os_net_core" "os_net_core_route" "result"))
+    ("os_net_core_ifc" ("os_net_abi" "os_access" "os_net_access" "os_net_profiles" "os_net_core_state" "os_net_core" "result"))
+    ("os_net_core_t1" ("os_net_abi" "os_net_access" "os_net_url" "os_net_profiles" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_ifc" "result"))
+    ("os_net_core_pipe" ("os_net_abi" "os_net_access" "os_net_url" "os_net_profiles" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_route" "result"))
+    ("os_net_dns" ("os_net_abi" "dns" "os_net_access" "os_net_core_state" "os_net_core_route" "result"))
+    ("os_net_ipv6" ("os_net_abi" "os_net_access" "os_net_l2l3" "result"))
+    ("os_net_ws_codec" ("os_net_abi" "os_net_access" "os_net_url" "result"))
+    ("os_net_ws" ("os_net_abi" "os_net_access" "os_net_core_state" "os_net_core" "os_net_tls_host" "os_net_ws_codec" "os_net_entropy_host" "acr_tls" "crypto_hash" "crypto" "result"))
+    ("os_net_alnr_codec" ("os_net_abi" "os_net_access" "result"))
+    ("os_net_alnr" ("os_net_abi" "os_net_access" "os_net_core_state" "os_net_core" "os_net_tls_host" "os_net_alnr_codec" "os_net_entropy_host" "acr_tls" "result"))
+    ("os_net_h3" ("os_net_abi" "os_net_access" "os_net_url" "result"))
+    ("os_net_quic_host" ("os_net_abi" "os_net_access" "os_net_core_state" "os_net_core" "os_net_core_pipe" "os_net_h3" "acr_quic" "result"))
+    ("os_net_l2l3" ("os_net_abi" "os_net_access" "result"))
+    ("os_net_client" ("os_net_abi" "result"))
+    ("os_net_flow" ("os_net_abi" "os_net_access" "os_net_core_state" "os_net_core" "os_net_url" "crypto_hash" "result"))
+    ("os_net_http1_codec" ("os_net_abi" "os_net_url" "http1" "result"))
+    ("os_net_http1" ("os_net_abi" "http1" "os_net_http1_codec" "os_net_core_state" "os_net_core" "os_net_core_pipe" "os_net_url" "os_net_access" "result"))
+    ("os_net_entropy_host" ("crypto_secret" "result"))
+    ("os_net_tls_host" ("os_net_abi" "acr_tls" "acr_tls_asn1" "acr_net" "crypto_hash" "pem" "os_net_entropy_host" "result"))
+    ("os_net_host_state" ("os_access" "os_net_abi" "os_net_profiles" "os_net_core_state" "os_net_core_pipe" "os_net_http1" "os_net_flow" "os_net_tls_host" "os_fs_store" "os_fs_core" "result"))
+    ("os_net_host_resolve" ("os_net_host_state" "os_net_profiles" "os_net_core_state" "os_net_core" "os_net_http1" "os_net_entropy_host" "os_net_dns" "os_net_core_route" "os_net_core_pipe" "os_net_tls_host" "os_net_url" "os_net_abi" "result"))
+    ("os_net_host_http" ("os_net_host_state" "os_net_host_resolve" "os_net_profiles" "os_net_core_state" "os_net_core" "os_net_url" "os_net_entropy_host" "os_net_tls_host" "os_net_http1" "os_net_core_pipe" "os_net_core_v2" "os_net_abi" "result"))
+    ("os_net_host_duplex" ("os_net_abi" "os_net_access" "os_net_core_state" "os_net_core" "os_net_core_pipe" "os_net_ws" "os_net_alnr" "os_net_quic_host" "result"))
+    ("os_net_host_loop" ("os_sys" "os_net_abi" "os_access" "os_net_profiles" "os_net_url" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_ifc" "os_net_core_pipe" "os_net_http1" "os_net_flow" "os_net_tls_host" "os_net_entropy_host" "os_net_host_state" "os_net_host_resolve" "os_net_host_http" "os_net_host_duplex" "os_fs_wire" "os_fs_store" "os_fs_core" "result"))
+    ("os_net_entropy_hal" ("os_sys" "result"))
+    ("os_net_virtio" ("os_sys" "os_net_abi" "os_access" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_t1" "os_fs_store" "os_fs_core" "result"))
+    ("os_net_native_core" ("os_sys" "os_net_abi" "os_net_access" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_ifc" "os_net_core_t1" "os_net_entropy_hal" "os_fs_store" "os_fs_core" "result"))
+    ("os_net_native_loop" ("os_sys" "os_net_abi" "os_net_profiles" "os_net_url" "os_net_l2l3" "os_net_ipv6" "os_net_virtio" "os_net_native_core" "os_net_dns" "os_net_entropy_hal" "os_net_core_state" "os_net_core" "os_net_core_ifc" "os_net_core_pipe" "os_fs_store" "result"))
+    ("os_net_wasm_port" ("os_sys" "os_access" "os_net_abi" "os_net_core_state" "os_net_core" "os_net_access" "os_net_url" "result"))
+    ("os_net_wasm" ("os_net_abi" "os_access" "os_net_wasm_port" "os_net_core_state" "os_net_core" "os_net_access" "os_net_url" "result"))
+    ("os_net_mock" ("os_net_abi" "os_access" "os_net_wasm_port" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_ifc" "os_net_core_pipe" "os_net_access" "os_net_url" "os_net_http1" "os_net_flow" "os_net_profiles" "result"))
+    ("os_net_flow_exec" ("os_net_abi" "os_fs_wire" "os_fs_store" "os_fs_core" "os_access" "os_net_flow" "os_net_host_loop" "result"))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Utilities & Comment-Aware Recursive Import Walker
+;; ---------------------------------------------------------------------------
+
+;; Build a named boolean check record.
+(def- ck ((name str) (okp bool)) -> (pair str bool)
+  (cons name okp))
+
+;; Count failures in cs, printing each failing check to stderr.
+(def- tally ((sect str) (cs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond
+    ((null cs) fails)
+    ((cdr (car cs)) (tally sect (cdr cs) fails))
+    (t (progn
+         (print-err (cat "[FAIL] " sect ": " (car (car cs))))
+         (tally sect (cdr cs) (fx+ fails 1))))))
+
+;; Report one check section and return (vec total-checks failed-checks).
+(def- section ((name str) (cs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name cs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (length cs)) " checks, " (str f) " failed"))
+    (vec (length cs) f)))
+
+;; Sum element idx across all vectors in rs.
+(def- sum-at ((rs (list (vec i64))) (idx i64) (acc i64)) -> i64
+  (if (null rs) acc (sum-at (cdr rs) idx (fx+ acc (at (car rs) idx)))))
+
+;; Return element i of list xs.
+(def- at-l ((xs (list any)) (i i64)) -> any
+  (if (fx= i 0) (car xs) (at-l (cdr xs) (fx- i 1))))
+
+;; True iff string x is a member of xs.
+(def- mem-str ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (mem-str x (cdr xs)))))
+
+;; Append elements of ys not already in xs.
+(def- union-str ((xs (list str)) (ys (list str))) -> (list str)
+  (cond
+    ((null ys) xs)
+    ((mem-str (car ys) xs) (union-str xs (cdr ys)))
+    (t (union-str (append xs (list (car ys))) (cdr ys)))))
+
+;; True iff module name m matches pattern p (exact match, or prefix match when p ends with "*").
+(def- pat-match ((p str) (m str)) -> bool
+  (if (s/ends-with p "*")
+    (s/starts-with m (sub p 0 (fx- (len p) 1)))
+    (equal p m)))
+
+;; Return the first pattern in ps that matches m, or "" if none match.
+(def- denied-by ((ps (list any)) (m str)) -> str
+  (cond
+    ((null ps) "")
+    ((pat-match (car ps) m) (car ps))
+    (t (denied-by (cdr ps) m))))
+
+;; Find all modules in closure matching any pattern in deny-pats.
+(def- find-forbidden ((closure (list str)) (deny-pats (list any)) (acc (list str))) -> (list str)
+  (if (null closure)
+    (reverse acc)
+    (let* ((m (car closure))
+           (hit (denied-by deny-pats m)))
+      (find-forbidden (cdr closure) deny-pats (if (equal hit "") acc (cons (cat m " (" hit ")") acc))))))
+
+;; Strip an optional leading #! shebang line from source text before Lisp parsing.
+(def- strip-shebang ((text str)) -> str
+  (if (not (s/starts-with text "#!"))
+    text
+    (let ((nl (string-find text "\n" 0)))
+      (if (fx< nl 0) "" (sub text (fx+ nl 1) (len text))))))
+
+;; Collect direct (import <mod> ...) names from parsed S-expression forms.
+(def- imports-from-forms ((fs (list any)) (acc (list str))) -> (list str)
+  (cond
+    ((null fs) acc)
+    ((not (pairp (car fs))) (imports-from-forms (cdr fs) acc))
+    ((and (eq (car (car fs)) 'import) (pairp (cdr (car fs))))
+     (imports-from-forms (cdr fs) (union-str acc (list (str (car (cdr (car fs))))))))
+    ((eq (car (car fs)) 'module)
+     (imports-from-forms (cdr fs) (imports-from-forms (cdr (car fs)) acc)))
+    (t (imports-from-forms (cdr fs) acc))))
+
+;; Parse source text via try-parse-lisp (comment-aware) and return its direct imported module names.
+(def- imports-of-text ((text str)) -> (list str)
+  (let ((r (try-parse-lisp (strip-shebang text))))
+    (if (not (equal (str (at r 0)) "ok"))
+      (list "<parse-error>")
+      (imports-from-forms (at r 1) nil))))
+
+;; Resolve module name m under root/lib (supporting dotted a.b -> lib/a/b.aln and direct lib/m.aln).
+(def- resolve-mod-path ((root str) (m str)) -> (? str) !fs-ro
+  (let* ((dotted (s/replace-all m "." "/"))
+         (p1 (sh/path-join root (cat "lib/" dotted ".aln")))
+         (p2 (sh/path-join root (cat "lib/" m ".aln"))))
+    (cond
+      ((sh/file-p p1) p1)
+      ((sh/file-p p2) p2)
+      (t nil))))
+
+;; Recursive BFS import walk over lib/*.aln starting from queue; returns sorted ASCII ascending list.
+(def- walk-closure-loop ((root str) (queue (list str)) (visited (list str))) -> (list str) !fs-ro
+  (if (null queue)
+    (s/sort-strings visited)
+    (let ((m (car queue)))
+      (cond
+        ((mem-str m visited) (walk-closure-loop root (cdr queue) visited))
+        ((s/starts-with m "<") (walk-closure-loop root (cdr queue) (cons m visited)))
+        (t
+         (let ((p (resolve-mod-path root m)))
+           (if (null p)
+             (walk-closure-loop root (cdr queue) (cons (cat "<missing:" m ">") (cons m visited)))
+             (let ((ims (imports-of-text (read-file p))))
+               (walk-closure-loop root (append (cdr queue) ims) (cons m visited))))))))))
+
+;; Compute the sorted recursive import closure of a root .aln file.
+(def- file-import-closure ((root str) (file-path str)) -> (list str) !fs-ro
+  (if (not (sh/file-p file-path))
+    (list (cat "<missing-file:" file-path ">"))
+    (walk-closure-loop root (imports-of-text (read-file file-path)) nil)))
+
+;; Format a sorted module list as a newline-terminated manifest string.
+(def- format-manifest ((mods (list str))) -> str
+  (if (null mods) "" (cat (s/join-nonempty mods "\n") "\n")))
+
+;; True iff closure contains any synthetic <parse-error> or <missing:...> marker.
+(def- closure-has-errors-p ((mods (list str))) -> bool
+  (cond
+    ((null mods) nil)
+    ((s/starts-with (car mods) "<") t)
+    (t (closure-has-errors-p (cdr mods)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Check 1 -- Recursive Import Closure Generator & Fixture Comparator
+;; ---------------------------------------------------------------------------
+
+;; Check one profile root against its checked-in closure fixture and forbidden module list.
+(def- check-one-profile ((root str) (spec any) (update-p bool)) -> (list (pair str bool)) (!io !fs !fs-ro)
+  (let* ((pname (at-l spec 0))
+         (root-rel (at-l spec 1))
+         (fix-rel (at-l spec 2))
+         (forbid (at-l spec 3))
+         (root-abs (sh/path-join root root-rel))
+         (fix-abs (sh/path-join root fix-rel))
+         (closure (file-import-closure root root-abs))
+         (manifest (format-manifest closure))
+         (has-err (closure-has-errors-p closure))
+         (hits (find-forbidden closure forbid nil)))
+    (if (and update-p (not has-err))
+      (write-file fix-abs manifest)
+      nil)
+    (let* ((fix-exists (sh/file-p fix-abs))
+           (fix-bytes (if fix-exists (read-file fix-abs) ""))
+           (exact-match (and fix-exists (equal manifest fix-bytes))))
+      (if (not exact-match)
+        (print-err (cat "[DIFF] " pname " closure differs from " fix-rel
+                        " (live=" (str (length closure)) " modules)"))
+        nil)
+      (list
+        (ck (cat pname ": zero parse/missing-module errors") (not has-err))
+        (ck (cat pname ": fixture exists (" fix-rel ")") fix-exists)
+        (ck (cat pname ": live closure matches fixture byte-for-byte") exact-match)
+        (ck (cat pname ": zero forbidden modules"
+                 (if (null hits) "" (cat " [found: " (s/join-nonempty hits ", ") "]")))
+            (null hits))))))
+
+;; Run Check 1 across all registered profile closure specs.
+(def- run-check1-closures ((root str) (specs (list any)) (update-p bool) (acc (list (pair str bool)))) -> (list (pair str bool)) (!io !fs !fs-ro)
+  (if (null specs)
+    acc
+    (run-check1-closures root (cdr specs) update-p
+      (append acc (check-one-profile root (car specs) update-p)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Check 2 -- Pure Component Strictness & Zero-os_sys
+;; ---------------------------------------------------------------------------
+
+;; Check one pure AlienNet module for zero transitive os_sys and --caps none --strict-types --check-only.
+(def- check-one-pure ((root str) (alien-bin str) (m str)) -> (list (pair str bool)) (!io !fs-ro !exec)
+  (let* ((f-rel (cat "lib/" m ".aln"))
+         (f-abs (sh/path-join root f-rel))
+         (closure (file-import-closure root f-abs))
+         (no-sys (not (mem-str "os_sys" closure)))
+         (res (sh/exec-cmd
+                (list alien-bin "--no-macro-cache" "--caps" "none" "--strict-types" "--check-only"
+                      "--lib-dir" (sh/path-join root "lib") "--file" f-abs)
+                ""))
+         (rc (at res 0))
+         (ok-strict (fx= rc 0)))
+    (if (not ok-strict)
+      (print-err (cat "[ERR] strict check failed for " f-rel ": " (s/trim (at res 2))))
+      nil)
+    (list
+      (ck (cat m ": zero transitive os_sys") no-sys)
+      (ck (cat m ": --caps none --strict-types --check-only") ok-strict))))
+
+;; Run Check 2 across all pure AlienNet modules.
+(def- run-check2-pure ((root str) (alien-bin str) (mods (list str)) (acc (list (pair str bool)))) -> (list (pair str bool)) (!io !fs-ro !exec)
+  (if (null mods)
+    acc
+    (run-check2-pure root alien-bin (cdr mods)
+      (append acc (check-one-pure root alien-bin (car mods))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Check 3 -- Exact Direct Imports per lib/os_net_*.aln (Section 2.3)
+;; ---------------------------------------------------------------------------
+
+;; Filter directory entries to sorted lib/os_net_*.aln module stems.
+(def- collect-os-net-stems ((entries (list str)) (acc (list str))) -> (list str)
+  (if (null entries)
+    (s/sort-strings acc)
+    (let ((e (car entries)))
+      (if (and (s/starts-with e "os_net_") (s/ends-with e ".aln"))
+        (collect-os-net-stems (cdr entries) (cons (sub e 0 (fx- (len e) 4)) acc))
+        (collect-os-net-stems (cdr entries) acc)))))
+
+;; Return list of spec module names from net-direct-import-specs.
+(def- spec-mod-names ((specs (list any)) (acc (list str))) -> (list str)
+  (if (null specs)
+    (s/sort-strings acc)
+    (spec-mod-names (cdr specs) (cons (at-l (car specs) 0) acc))))
+
+;; Convert a list of any strings to a sorted (list str).
+(def- any-to-sorted-strs ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (s/sort-strings acc)
+    (any-to-sorted-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Check exact direct (import ...) set for each module in specs.
+(def- check-direct-specs ((root str) (specs (list any)) (acc (list (pair str bool)))) -> (list (pair str bool)) (!io !fs-ro)
+  (if (null specs)
+    (reverse acc)
+    (let* ((sp (car specs))
+           (m (str (at-l sp 0)))
+           (want (any-to-sorted-strs (at-l sp 1) nil))
+           (p (sh/path-join root (cat "lib/" m ".aln")))
+           (exists (sh/file-p p))
+           (actual (if exists (s/sort-strings (imports-of-text (read-file p))) (list "<missing>")))
+           (ok (and exists (equal actual want))))
+      (if (not ok)
+        (print-err (cat "[DIFF] " m " direct imports: got (" (s/join-nonempty actual " ")
+                        ") want (" (s/join-nonempty want " ") ")"))
+        nil)
+      (check-direct-specs root (cdr specs)
+        (cons (ck (cat m ": exact Section 2.3 direct imports") ok) acc)))))
+
+;; Run Check 3: verify every lib/os_net_*.aln file is cataloged and matches its exact direct imports.
+(def- run-check3-direct ((root str)) -> (list (pair str bool)) (!io !fs-ro)
+  (let* ((specs (net-direct-import-specs))
+         (on-disk (collect-os-net-stems (sys-readdir (sh/path-join root "lib")) nil))
+         (catalog (spec-mod-names specs nil))
+         (same-set (equal on-disk catalog)))
+    (if (not same-set)
+      (print-err (cat "[DIFF] os_net_* inventory: disk=(" (s/join-nonempty on-disk " ")
+                      ") catalog=(" (s/join-nonempty catalog " ") ")"))
+      nil)
+    (cons (ck "all lib/os_net_*.aln files match Section 2.3 catalog" same-set)
+          (check-direct-specs root specs nil))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Check 4 -- Negative Forbidden-Import & Purity Fixtures
+;; ---------------------------------------------------------------------------
+
+;; Insert an extra (import <mod>) line directly after the first (import result ...) line of src.
+(def- inject-import ((src str) (extra-mod str)) -> str
+  (cat "(import " extra-mod " :as neg_probe)\n" (strip-shebang src)))
+
+;; Test that adding extra-mod to a T2-host root copy is rejected by the forbidden-module gate.
+(def- neg-forbidden-probe ((root str) (tmp-dir str) (base-src str) (forbid (list any)) (extra-mod str)) -> (pair str bool) (!fs !fs-ro)
+  (let* ((p (sh/path-join tmp-dir (cat "neg_" extra-mod ".aln")))
+         (_ (write-file p (inject-import base-src extra-mod)))
+         (cl (file-import-closure root p))
+         (hits (find-forbidden cl forbid nil)))
+    (ck (cat "negative fixture: T2-host + " extra-mod " rejected by closure gate") (not (null hits)))))
+
+;; Test that a --caps none application calling a forbidden effectful builtin is rejected by the compiler.
+(def- neg-caps-probe ((root str) (alien-bin str) (tmp-dir str) (tag str) (body-src str)) -> (pair str bool) (!fs !fs-ro !exec)
+  (let* ((p (sh/path-join tmp-dir (cat "neg_caps_" tag ".aln")))
+         (_ (write-file p body-src))
+         (res (sh/exec-cmd
+                (list alien-bin "--no-macro-cache" "--caps" "none" "--check-only"
+                      "--lib-dir" (sh/path-join root "lib") "--file" p)
+                ""))
+         (rejected (not (fx= (at res 0) 0))))
+    (ck (cat "negative fixture: --caps none rejects " tag) rejected)))
+
+;; Run Check 4: negative forbidden-import fixtures and --caps none purity rejection fixtures.
+(def- run-check4-negative ((root str) (alien-bin str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
+  (let ((tmp-dir (sh/mktemp-dir "alien-os-net-mod")))
+    (if (null tmp-dir)
+      (list (ck "negative fixtures: create temp dir" nil))
+      (let* ((t2-spec (car (net-profile-specs)))
+             (t2-src (read-file (sh/path-join root (at-l t2-spec 1))))
+             (forbid (at-l t2-spec 3))
+             (c1 (neg-forbidden-probe root tmp-dir t2-src forbid "os_net_l2l3"))
+             (c2 (neg-forbidden-probe root tmp-dir t2-src forbid "os_net_mock"))
+             (c3 (neg-forbidden-probe root tmp-dir t2-src forbid "os_net_flow_exec"))
+             (c4 (neg-caps-probe root alien-bin tmp-dir "sys-exec"
+                   "(import os_net_client :as cli)\n(def main () -> i64 (progn (sys-exec (list \"/bin/true\") \"\") 0))\n"))
+             (c5 (neg-caps-probe root alien-bin tmp-dir "node-connect"
+                   "(import os_net_client :as cli)\n(def main () -> i64 (progn (node-connect \"127.0.0.1\" 80) 0))\n")))
+        (sh/rm-rf tmp-dir)
+        (list c1 c2 c3 c4 c5)))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Check 5 -- CRYPTO_HITS = 0 & Live net_t2_host.aln Typecheck / ACR Build
+;; ---------------------------------------------------------------------------
+
+;; True iff repository-relative path p is crypto-owned (Section 2.4 & Wireless Section 1.2: CRYPTO_HITS = 0).
+(def- crypto-owned-path-p ((p str)) -> bool
+  (or (s/starts-with p "lib/crypto")
+      (s/starts-with p "lib/acr_tls")
+      (s/starts-with p "lib/acr_quic")
+      (equal p "lib/x509_pqc.aln")
+      (equal p "lib/asn1.aln")
+      (equal p "lib/webauth.aln")
+      (s/starts-with p "tools/ir_verify/xa_irv_ct")
+      (s/starts-with p "bench/verify/crypto/")))
+
+;; Filter path list ps down to crypto-owned paths.
+(def- filter-crypto-hits ((ps (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ps) (reverse acc))
+    ((crypto-owned-path-p (car ps)) (filter-crypto-hits (cdr ps) (cons (car ps) acc)))
+    (t (filter-crypto-hits (cdr ps) acc))))
+
+;; Split NUL-delimited git output into a list of non-empty strings.
+(def- split-nul-loop ((s0 str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len s0))
+    (reverse acc)
+    (let ((j (bytes-find-byte s0 i 0)))
+      (if (fx< j 0)
+        (reverse (if (fx< i (len s0)) (cons (sub s0 i (len s0)) acc) acc))
+        (split-nul-loop s0 (fx+ j 1) (if (fx> j i) (cons (sub s0 i j) acc) acc))))))
+
+;; Extract file paths from `git status --porcelain -z` entries, keeping both endpoints of renames.
+(def- git-status-paths ((fs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null fs) (reverse acc))
+    ((fx< (len (car fs)) 4) (git-status-paths (cdr fs) acc))
+    ((and (or (s/starts-with (car fs) "R") (s/starts-with (car fs) "C")) (not (null (cdr fs))))
+     (git-status-paths (cdr (cdr fs)) (cons (car (cdr fs)) (cons (sub (car fs) 3 (len (car fs))) acc))))
+    (t (git-status-paths (cdr fs) (cons (sub (car fs) 3 (len (car fs))) acc)))))
+
+;; Collect all paths changed since merge-base with origin/main (committed + working tree).
+(def- git-changed-paths ((git str) (root str)) -> (vec any) !exec
+  (let ((base (sh/exec-cmd (list git "-C" root "merge-base" "origin/main" "HEAD") "")))
+    (if (not (fx= (at base 0) 0))
+      (vec nil nil)
+      (let ((d1 (sh/exec-cmd (list git "-C" root "diff" "--name-only" "--no-renames" "-z" (s/trim (at base 1)) "HEAD") ""))
+            (d2 (sh/exec-cmd (list git "-C" root "status" "--porcelain" "-z" "--no-renames" "--untracked-files=all") "")))
+        (vec (and (fx= (at d1 0) 0) (fx= (at d2 0) 0))
+             (append (split-nul-loop (at d1 1) 0 nil) (git-status-paths (split-nul-loop (at d2 1) 0 nil) nil)))))))
+
+;; True iff function name looks like a locally implemented cryptographic primitive.
+(def- crypto-prim-name-p ((nm str)) -> bool
+  (let ((lo (string-downcase nm)))
+    (or (s/contains lo "sha256-compress")
+        (s/contains lo "sha256-block")
+        (s/contains lo "chacha20")
+        (s/contains lo "poly1305")
+        (s/contains lo "aes-gcm")
+        (s/contains lo "x25519")
+        (s/contains lo "ed25519")
+        (s/contains lo "mlkem")
+        (s/contains lo "mldsa")
+        (s/contains lo "hkdf-expand")
+        (s/contains lo "hmac-sha256")
+        (s/contains lo "p256-")
+        (s/contains lo "sae-h2e")
+        (s/contains lo "sswu")
+        (s/contains lo "aes128-cmac")
+        (s/contains lo "aes-cmac")
+        (s/contains lo "aes128-ccm")
+        (s/contains lo "aes-ccm")
+        (s/contains lo "aes128-kw")
+        (s/contains lo "aes-kw")
+        (s/contains lo "key-wrap")
+        (s/contains lo "kdf-sha256"))))
+
+;; Collect any crypto-primitive def/def- names from parsed forms.
+(def- scan-crypto-defs-forms ((fs (list any)) (acc (list str))) -> (list str)
+  (cond
+    ((null fs) acc)
+    ((not (pairp (car fs))) (scan-crypto-defs-forms (cdr fs) acc))
+    ((eq (car (car fs)) 'module)
+     (scan-crypto-defs-forms (cdr fs) (scan-crypto-defs-forms (cdr (car fs)) acc)))
+    ((and (or (eq (car (car fs)) 'def) (eq (car (car fs)) 'def-) (eq (car (car fs)) 'defun))
+          (pairp (cdr (car fs))))
+     (let ((nm (str (car (cdr (car fs))))))
+       (scan-crypto-defs-forms (cdr fs) (if (crypto-prim-name-p nm) (cons nm acc) acc))))
+    (t (scan-crypto-defs-forms (cdr fs) acc))))
+
+;; Scan all lib/os_net_*.aln files to confirm zero crypto primitive definitions.
+(def- scan-os-net-no-crypto-defs ((root str) (stems (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null stems)
+    (reverse acc)
+    (let* ((m (car stems))
+           (r (try-parse-lisp (strip-shebang (read-file (sh/path-join root (cat "lib/" m ".aln"))))))
+           (hits (if (equal (str (at r 0)) "ok") (scan-crypto-defs-forms (at r 1) nil) (list (cat m ":<parse-error>")))))
+      (scan-os-net-no-crypto-defs root (cdr stems) (append hits acc)))))
+
+;; Run Check 5: CRYPTO_HITS = 0 audit and live examples/alien_os/net/net_t2_host.aln check + ACR run.
+(def- run-check5-crypto-and-t2 ((root str) (alien-bin str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
+  (let* ((g0 (sh/which "git"))
+         (git-res (if (null g0) (vec nil nil) (git-changed-paths g0 root)))
+         (git-c
+          (if (not (at git-res 0))
+            (progn (print "[SKIP] CRYPTO_HITS git audit: git or origin/main not found") nil)
+            (let ((hits (filter-crypto-hits (at git-res 1) nil)))
+              (print (cat "CRYPTO_HITS=" (str (length hits))))
+              (list (ck (cat "CRYPTO_HITS = 0" (if (null hits) "" (cat ": " (s/join-nonempty hits " ")))) (null hits))))))
+         (stems (collect-os-net-stems (sys-readdir (sh/path-join root "lib")) nil))
+         (prim-hits (scan-os-net-no-crypto-defs root stems nil))
+         (t2-file (sh/path-join root "examples/alien_os/net/net_t2_host.aln"))
+         (chk-r (sh/exec-cmd
+                  (list alien-bin "--no-macro-cache" "--check-only"
+                        "--lib-dir" (sh/path-join root "lib") "--file" t2-file)
+                  ""))
+         (tmp-dir (sh/mktemp-dir "alien-os-net-t2"))
+         (acr-ok
+          (if (null tmp-dir)
+            nil
+            (let* ((bin-p (sh/path-join tmp-dir "net_t2_host_acr"))
+                   (b-r (sh/exec-cmd
+                          (list alien-bin "--acr" "--no-macro-cache"
+                                "--lib-dir" (sh/path-join root "lib") "--file" t2-file "--bin" bin-p)
+                          ""))
+                   (run-r (if (fx= (at b-r 0) 0) (sh/exec-cmd (list bin-p) "") (vec 1 "" "")))
+                   (ok (and (fx= (at b-r 0) 0) (fx= (at run-r 0) 0) (s/contains (at run-r 1) "[PASS] net_t2_host"))))
+              (sh/rm-rf tmp-dir)
+              ok))))
+    (append git-c
+      (list
+        (ck (cat "zero crypto primitive defs in lib/os_net_*.aln"
+                 (if (null prim-hits) "" (cat ": " (s/join-nonempty prim-hits ", "))))
+            (null prim-hits))
+        (ck "examples/alien_os/net/net_t2_host.aln --check-only passes" (fx= (at chk-r 0) 0))
+        (ck "examples/alien_os/net/net_t2_host.aln --acr build & self-check passes" acr-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Check 6 -- os_net_client Application Boundary Check
+;; ---------------------------------------------------------------------------
+
+;; Verify lib/os_net_client.aln recursive closure is strictly {os_net_abi, os_net_client, result}.
+(def- run-check6-client-boundary ((root str)) -> (list (pair str bool)) (!io !fs-ro)
+  (let* ((client-abs (sh/path-join root "lib/os_net_client.aln"))
+         (deps (file-import-closure root client-abs))
+         (full (s/sort-strings (union-str (list "os_net_client") deps)))
+         (want (list "os_net_abi" "os_net_client" "result"))
+         (exact-p (equal full want))
+         (forbid (list "os_sys" "acr_*" "crypto*" "os_net_core*" "os_net_access" "os_net_profiles"
+                       "os_net_cert" "os_net_dns" "os_net_l2l3" "os_net_flow*" "os_net_http1"
+                       "os_net_tls_host" "os_net_host_loop" "os_net_entropy_*"))
+         (hits (find-forbidden full forbid nil)))
+    (if (not exact-p)
+      (print-err (cat "[DIFF] os_net_client closure: got (" (s/join-nonempty full " ")
+                      ") want (" (s/join-nonempty want " ") ")"))
+      nil)
+    (list
+      (ck "os_net_client recursive closure is exactly {os_net_abi, os_net_client, result}" exact-p)
+      (ck "os_net_client closure has zero kernel/sys/acr/crypto modules" (null hits)))))
+
+;; ---------------------------------------------------------------------------
+;; 9. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; CLI entrypoint for the AlienNet modularity gate.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (update-p (mem-str "--update-fixtures" args))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (alien-bin (sh/path-join root "build/alien"))
+         (rs (list
+               (section "Check 1: profile import closures & fixtures"
+                        (run-check1-closures root (net-profile-specs) update-p nil))
+               (section "Check 2: pure component strictness & zero-os_sys"
+                        (run-check2-pure root alien-bin (net-pure-modules) nil))
+               (section "Check 3: Section 2.3 exact direct imports"
+                        (run-check3-direct root))
+               (section "Check 4: negative forbidden-import & purity fixtures"
+                        (run-check4-negative root alien-bin))
+               (section "Check 5: CRYPTO_HITS = 0 & live net_t2_host"
+                        (run-check5-crypto-and-t2 root alien-bin))
+               (section "Check 6: os_net_client application boundary"
+                        (run-check6-client-boundary root))))
+         (total (sum-at rs 0 0))
+         (fails (sum-at rs 1 0)))
+    (print (cat "OS_NET_MODULARITY_CHECKS=" (str total) " FAILURES=" (str fails)))
+    (if (fx= fails 0)
+      (progn (print (cat "[PASS] run_os_net_modularity_test: " (str total) " checks")) 0)
+      (progn (print-err (cat "[FAIL] run_os_net_modularity_test: " (str fails) " of " (str total) " checks failed")) 1))))

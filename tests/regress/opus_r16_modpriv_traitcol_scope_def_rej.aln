@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Opus 5ecd84c6 MEDIUM): a module's own `def-` named like a top-level trait method captures the method's
+;; calls inside the module, so it is rejected as the same definition would be at the top level (before: 15).
+(trait (Foo a) (bar ((x a)) -> i64))
+(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))
+(module mc (export f) (def- bar ((x i64)) -> i64 (+ x 10)) (def f () -> i64 (bar 5)))
+(import mc)
+(def main () -> (list i64) (list (f) (bar 5)))

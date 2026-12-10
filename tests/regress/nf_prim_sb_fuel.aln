@@ -1,0 +1,154 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; NF #4: i64-vec-from-list, f64-vec-from-list, i64-vec-make, i64-vec-set and f64-vec-set (plus the packed i32/f32/u8 setters)
+;; charge Tier-1 sandbox fuel on the legacy and portable runtimes: tiny fuel traps, enough fuel succeeds with exact values.
+;; Fuel brackets hold on both runtimes (legacy: list walks tick n+1, make/set charge n/64+1; portable: list walks
+;; charge n, make n+1, set n/64+1; both trap only when a charge exceeds the remaining fuel).
+
+;; Build an x86-64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Custom sandbox compiler hook resolving a named runtime entry point into an arch-appropriate trampoline.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+;; Returns the number of currently open file descriptors in /proc/self/fd.
+
+;; Builds a list of n copies of x.
+(def mk-list (n x acc) (if (<= n 0) acc (mk-list (- n 1) x (cons x acc))))
+
+;; Runs runtime entry nm (arity ar) on args inside a Tier-1 sandbox with 8 MiB of memory and the given fuel.
+(def run-sb (nm ar args fuel) !jit (xa-jit-sandbox (list nm ar) "run" args "none" 8388608 fuel))
+
+;; True iff a sandbox result is the fuel-limit error.
+(def fuel-err-p (r) (and (vecp r) (eq (at r 0) 'err) (equal (at r 1) "Sandbox fuel limit exceeded")))
+
+;; True iff a sandbox result is a success.
+(def ok-p (r) (and (vecp r) (eq (at r 0) 'ok)))
+
+;; Summarizes an i64-vec sandbox result as (len first last) or (0), 'fuel for a fuel trap, or the raw result.
+(def sb-i64 (r)
+  (cond
+    ((fuel-err-p r) 'fuel)
+    ((ok-p r) (let* ((v (at r 1)) (n (i64-vec-len v))) (if (= n 0) (list 0) (list n (i64-vec-ref v 0) (i64-vec-ref v (- n 1))))))
+    (t r)))
+
+;; Summarizes an f64-vec sandbox result as (len first last) or (0), 'fuel for a fuel trap, or the raw result.
+(def sb-f64 (r)
+  (cond
+    ((fuel-err-p r) 'fuel)
+    ((ok-p r) (let* ((v (at r 1)) (n (f64-vec-len v))) (if (= n 0) (list 0) (list n (f64-vec-ref v 0) (f64-vec-ref v (- n 1))))))
+    (t r)))
+
+;; Summarizes an i32-vec sandbox result as (len first last) or (0), 'fuel for a fuel trap, or the raw result.
+(def sb-i32 (r)
+  (cond
+    ((fuel-err-p r) 'fuel)
+    ((ok-p r) (let* ((v (at r 1)) (n (i32-vec-len v))) (if (= n 0) (list 0) (list n (i32-vec-ref v 0) (i32-vec-ref v (- n 1))))))
+    (t r)))
+
+;; Summarizes an f32-vec sandbox result as (len first last) or (0), 'fuel for a fuel trap, or the raw result.
+(def sb-f32 (r)
+  (cond
+    ((fuel-err-p r) 'fuel)
+    ((ok-p r) (let* ((v (at r 1)) (n (f32-vec-len v))) (if (= n 0) (list 0) (list n (f32-vec-ref v 0) (f32-vec-ref v (- n 1))))))
+    (t r)))
+
+;; Summarizes a u8-vec sandbox result as (len first last) or (0), 'fuel for a fuel trap, or the raw result.
+(def sb-u8 (r)
+  (cond
+    ((fuel-err-p r) 'fuel)
+    ((ok-p r) (let* ((v (at r 1)) (n (u8-vec-len v))) (if (= n 0) (list 0) (list n (u8-vec-ref v 0) (u8-vec-ref v (- n 1))))))
+    (t r)))
+
+(def main () !jit
+  (let* ((xs (mk-list 5000 7 nil))
+         (bx (cons 1152921504606846976 (mk-list 4999 -3 nil)))
+         (iv (i64-vec-make 5000 3))
+         (fv (f64-vec-from-list (mk-list 5000 1.5 nil)))
+         (i3 (i32-vec-make 5000 3))
+         (f3 (f32-vec-make 5000 1.5))
+         (u3 (u8-vec-make 5000 3)))
+    (list
+      ;; tiny fuel traps before the O(n) walk/fill/copy
+      (sb-i64 (run-sb "rt_b_i64_vec_from_list" 1 (list xs) 20))
+      (sb-f64 (run-sb "rt_b_f64_vec_from_list" 1 (list xs) 20))
+      (sb-i64 (run-sb "rt_b_i64_vec_make" 2 (list 5000 7) 20))
+      (sb-i64 (run-sb "rt_b_i64_vec_set" 3 (list iv 0 9) 20))
+      (sb-f64 (run-sb "rt_b_f64_vec_set" 3 (list fv 0 9.5) 20))
+      (sb-i32 (run-sb "rt_b_i32_vec_set" 3 (list i3 0 9) 20))
+      (sb-f32 (run-sb "rt_b_f32_vec_set" 3 (list f3 0 9.5) 20))
+      (sb-u8 (run-sb "rt_b_u8_vec_set" 3 (list u3 0 9) 20))
+      ;; just under the cost on both runtimes
+      (sb-i64 (run-sb "rt_b_i64_vec_from_list" 1 (list xs) 4999))
+      (sb-f64 (run-sb "rt_b_f64_vec_from_list" 1 (list bx) 4999))
+      (sb-i64 (run-sb "rt_b_i64_vec_make" 2 (list 5000 7) 78))
+      (sb-i64 (run-sb "rt_b_i64_vec_set" 3 (list iv 0 9) 78))
+      (sb-f64 (run-sb "rt_b_f64_vec_set" 3 (list fv 4999 9.5) 78))
+      ;; exactly enough fuel on both runtimes (no over-charging)
+      (sb-i64 (run-sb "rt_b_i64_vec_from_list" 1 (list xs) 5001))
+      (sb-f64 (run-sb "rt_b_f64_vec_from_list" 1 (list bx) 5001))
+      (sb-i64 (run-sb "rt_b_i64_vec_from_list" 1 (list bx) 5001))
+      (sb-i64 (run-sb "rt_b_i64_vec_make" 2 (list 5000 7) 5001))
+      (sb-i64 (run-sb "rt_b_i64_vec_set" 3 (list iv 0 9) 79))
+      (sb-f64 (run-sb "rt_b_f64_vec_set" 3 (list fv 4999 9.5) 79))
+      (sb-i32 (run-sb "rt_b_i32_vec_set" 3 (list i3 4999 9) 79))
+      (sb-f32 (run-sb "rt_b_f32_vec_set" 3 (list f3 0 9.5) 79))
+      (sb-u8 (run-sb "rt_b_u8_vec_set" 3 (list u3 4999 9) 79))
+      ;; small inputs stay cheap
+      (sb-i64 (run-sb "rt_b_i64_vec_from_list" 1 (list (list 1 2 3)) 4))
+      (sb-i64 (run-sb "rt_b_i64_vec_make" 2 (list 0 7) 2))
+      (sb-f64 (run-sb "rt_b_f64_vec_set" 3 (list (f64-vec-from-list (list 1.0)) 0 2) 2))
+      ;; unsandboxed calls are unaffected
+      (i64-vec-len (i64-vec-from-list xs))
+      (f64-vec-ref (f64-vec-from-list bx) 0)
+      (i64-vec-ref (i64-vec-set iv 4999 -1) 4999))))

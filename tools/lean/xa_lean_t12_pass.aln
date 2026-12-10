@@ -1,0 +1,1522 @@
+;;; ============================================================================
+;;; Wave-T12 desugaring pass: features #4, #5 and #6 into implicit contracts.
+;;; ============================================================================
+;;; The pass runs on module-flattened top-level forms, immediately BEFORE the
+;;; existing type-alias expansion, and rewrites declarations so that everything
+;;; downstream (purity audit, kind resolution, typed companion, `_spec` theorem)
+;;; sees only syntax it already models:
+;;;   * a refined alias or inline refinement becomes its BASE type plus implicit
+;;;     `requires` on parameters and implicit `ensures` on returns;
+;;;   * a struct or ADT field invariant becomes implicit `requires` over the
+;;;     accessors of a parameter of that type, implicit `ensures` over the
+;;;     accessors of a returned value, and a constructor-site `ensures`;
+;;;   * a symbolic vector length variable becomes the relational entry
+;;;     precondition and the length-preserving return obligation;
+;;;   * a closed singleton symbol union stays a type (the `(symset ...)` kind)
+;;;     and contributes its membership disjunction as an implicit contract.
+;;; Implicit ASSUMPTIONS (`requires`) are emitted only for pure functions;
+;;; implicit OBLIGATIONS (`ensures`) are always emitted, since proving more is
+;;; never unsound.  Anything the pass cannot model returns an error, so the
+;;; extraction fails closed instead of passing vacuously.
+
+;; Pairs an error message with the failure convention the pass uses throughout.
+(def- xal-t12-err ((msg str)) -> (pair bool any) (cons nil msg))
+
+;; Is this top-level form a function declaration the pass must rewrite?
+(def- xal-t12-defun-form-p ((f any)) -> bool
+  (and (pairp f) (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 4)
+       (or (xaln-tag-p f 'def) (xaln-tag-p f 'def-)
+           (xaln-tag-p f 'defun) (xaln-tag-p f 'defun-local))))
+
+;; Lowercased head name of a top-level form, or the empty string for anything unreadable.
+(def- xal-t12-head-name ((f any)) -> str
+  (if (and (pairp f) (xal-proper-list-p f) (symbolp (car f)) (not (null (car f))) (not (eq (car f) t)))
+    (string-downcase (str (car f)))
+    ""))
+
+;; A declaration is pure when it carries no capability spec or an explicitly pure one; only a pure
+;; function may ASSUME an implicit precondition, matching the existing literal length-index gate.
+(def- xal-t12-pure-p ((hascap bool) (rawcap any)) -> bool
+  (if (null hascap)
+    t
+    (let ((cv (xal-parse-fn-cap-spec rawcap)))
+      (and (not (null cv)) (eq (at cv 0) 'pure)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Alias table
+;;; ---------------------------------------------------------------------------
+
+;; Classifies a 0-arity `(type N target)` target as a Wave-T12 declaration: a closed singleton
+;; symbol union, a refinement, or nil when the target belongs to the existing alias machinery.
+(def- xal-t12-alias-kind ((target any) (tmap any)) -> (? sym)
+  (cond
+    ((not (null (xal-t12-symset-kind target))) 'symset)
+    ((xal-t12-refine-form-p target tmap) 'refine)
+    (t nil)))
+
+;; Collects the Wave-T12 alias declarations, keyed by name, and reports the malformed spellings
+;; (a bad quoted datum, a one-arm union, a duplicate member, a zero-predicate refinement).
+(def- xal-t12-collect-aliases ((forms any) (tmap any) (acc (map any any))) -> (pair bool any)
+  (if (not (pairp forms))
+    (cons t acc)
+    (let ((f (car forms)))
+      (if (not (and (equal (xal-t12-head-name f) "type")
+                    (fx= (xal-proper-list-len f) 3)
+                    (symbolp (cadr f)) (not (null (cadr f)))))
+        (xal-t12-collect-aliases (cdr forms) tmap acc)
+        (let* ((nm (cadr f))
+               (target (nth 2 f))
+               (serr (xal-t12-symtype-error target))
+               (oerr (if (xal-t12-refine-form-p target tmap)
+                       (xal-t12-refine-open-error target)
+                       nil)))
+          (cond
+            ((not (null serr)) (xal-t12-err serr))
+            ((xal-t12-refine-zero-pred-p target tmap)
+             (xal-t12-err (cat "Type error: refinement type alias " (str nm)
+                               " declares a binder but no predicate: " (format-sexp target))))
+            ((not (null oerr)) (xal-t12-err oerr))
+            (t
+             (let ((k (xal-t12-alias-kind target tmap)))
+               (if (null k)
+                 (xal-t12-collect-aliases (cdr forms) tmap acc)
+                 (xal-t12-collect-aliases (cdr forms) tmap (put acc nm (cons k target))))))))))))
+
+;; Forwards a plain `(type M2 M1)` alias onto M1's Wave-T12 meaning, so a value of type M2 carries
+;; the same implicit facts.  Without this a union reached through a second alias would be typed but
+;; carry no entry disjunction, which is exactly the hypothesis the `case` translation relies on.
+(def- xal-t12-forward-aliases ((forms any) (acc (map any any)) (n i64)) -> (map any any)
+  (if (fx<= n 0)
+    acc
+    (let ((next (xal-t12-forward-pass forms acc)))
+      (if (fx= (len next) (len acc))
+        acc
+        (xal-t12-forward-aliases forms next (fx- n 1))))))
+
+;; One forwarding pass over the declaration list.
+(def- xal-t12-forward-pass ((forms any) (acc (map any any))) -> (map any any)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (cond
+        ((and (equal (xal-t12-head-name f) "type") (fx= (xal-proper-list-len f) 3)
+              (symbolp (cadr f)) (not (null (cadr f))) (not (has acc (cadr f)))
+              (symbolp (nth 2 f)) (not (null (nth 2 f))) (has acc (nth 2 f)))
+         (xal-t12-forward-pass (cdr forms) (put acc (cadr f) (get acc (nth 2 f)))))
+        ((and (equal (xal-t12-head-name f) "type") (fx= (xal-proper-list-len f) 3)
+              (symbolp (cadr f)) (not (null (cadr f))) (not (has acc (cadr f)))
+              (pairp (nth 2 f)) (xal-proper-list-p (nth 2 f)) (symbolp (car (nth 2 f)))
+              (xal-t18-compound-ctr-head-p (xal-unbang-type-str (car (nth 2 f))))
+              (xal-t18-has-ref-anywhere-p (nth 2 f) acc nil 16))
+         (xal-t12-forward-pass (cdr forms) (put acc (cadr f) (cons 'ctr (nth 2 f)))))
+        (t (xal-t12-forward-pass (cdr forms) acc))))))
+
+;; Resolves every declared refinement alias eagerly, so a direct or mutual cycle is rejected even
+;; when nothing in the program ever uses the alias.
+(def- xal-t12-validate-aliases ((ks any) (amap (map any any)) (tmap any)) -> (? str)
+  (if (not (pairp ks))
+    nil
+    (let* ((k (car ks))
+           (ent (get amap k))
+           (r (if (eq (car ent) 'refine)
+                (xal-t12-resolve-refine (cdr ent) amap tmap (put (map) k t) 32)
+                (cons t nil))))
+      (if (null (car r))
+        (cdr r)
+        (xal-t12-validate-aliases (cdr ks) amap tmap)))))
+
+;; Expands one refinement alias chain into `(base . predicates)`, substituting each outer binder
+;; into the inherited predicates and rejecting direct or mutual cycles with a clear message.
+(def- xal-t12-resolve-refine ((ty any) (amap (map any any)) (tmap any) (active (map any bool))
+                              (depth i64)) -> (pair bool any)
+  (cond
+    ((fx<= depth 0) (xal-t12-err "Type error: refinement type alias expansion depth exceeded"))
+    ((not (xal-t12-refine-form-p ty tmap))
+     (xal-t12-err (cat "Type error: malformed refinement type " (format-sexp ty))))
+    (t
+     (let* ((base (car ty))
+            (binder (cadr ty))
+            (own (cddr ty)))
+       (cond
+         ((has active base)
+          (xal-t12-err (cat "Type error: cyclic refinement type alias involving " (str base))))
+         ((and (has amap base) (eq (car (get amap base)) 'refine))
+          (let ((inner (xal-t12-resolve-refine (cdr (get amap base)) amap tmap
+                                               (put active base t) (fx- depth 1))))
+            (if (null (car inner))
+              inner
+              (let* ((ib (car (cdr inner)))
+                     (ipreds (cdr (cdr inner)))
+                     (ibinder (cadr (cdr (get amap base))))
+                     (lifted (xal-t12-subst-list ipreds ibinder binder nil)))
+                (cons t (cons ib (xal-append-fast lifted own)))))))
+         ((has amap base)
+          (xal-t12-err (cat "Type error: refinement base " (str base)
+                            " is a singleton symbol type, which carries no refinable value")))
+         (t (cons t (cons base own))))))))
+
+;; Resolves a declared alias name used in a value position into its Wave-T12 meaning:
+;; `(symset . <type>)` keeps a type, `(refine base . preds)` erases to the base plus predicates.
+(def- xal-t12-lookup-alias ((ty any) (amap (map any any)) (tmap any)) -> (? (pair any any))
+  (if (and (symbolp ty) (not (null ty)) (has amap ty))
+    (get amap ty)
+    nil))
+
+;;; ---------------------------------------------------------------------------
+;;; Type rewriting and implicit-fact generation for one subject
+;;; ---------------------------------------------------------------------------
+
+;; Membership disjunction of a closed singleton symbol union over a subject expression; this is
+;; the exact fact `'ok` / `(or 'get 'post)` means, in the form the contract pipeline translates.
+(def- xal-t12-symset-fact ((members (list str)) (subject any) (acc (list any))) -> any
+  (if (null members)
+    (let ((xs (reverse acc)))
+      (cond
+        ((null xs) nil)
+        ((null (cdr xs)) (car xs))
+        (t (cons 'or xs))))
+    (xal-t12-symset-fact (cdr members) subject
+      (cons (list 'eq subject (list 'quote (sym (car members)))) acc))))
+
+;; Rewrites one annotated type and returns `(vec 'ok new-type fact)`, where `fact` is the implicit
+;; contract the annotation contributes over `subject` (nil when it contributes none).
+(def- xal-t12-rw-type ((ty any) (subject any) (amap (map any any)) (tmap any)
+                       (srefs (map any any))) -> (vec any)
+  (let ((serr (xal-t12-symtype-error ty))
+        (al (xal-t12-lookup-alias ty amap tmap)))
+    (cond
+      ((not (null serr)) (vec nil serr))
+      ((and (not (null al)) (eq (car al) 'symset))
+       (xal-t12-sym-subject (cdr al) subject))
+      ((and (not (null al)) (eq (car al) 'ctr))
+       (let ((cr (xal-t18-rw-container (cdr al) subject amap tmap)))
+         (if (eq (at cr 0) 'none) (vec 'ok ty nil) cr)))
+      ((not (null al))
+       (let ((r (xal-t12-resolve-refine (cdr al) amap tmap (put (map) ty t) 32)))
+         (if (null (car r))
+           (vec nil (cdr r))
+           (vec 'ok (car (cdr r))
+                (xal-t12-conj (xal-t12-subst-list (cdr (cdr r)) (cadr (cdr al)) subject nil))))))
+      ((and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 2)
+            (symbolp (car ty)) (equal (string-downcase (str (car ty))) "?")
+            (not (null (xal-t12-lookup-alias (cadr ty) amap tmap)))
+            (eq (car (xal-t12-lookup-alias (cadr ty) amap tmap)) 'refine))
+       (let* ((inner (cadr ty))
+              (ial (xal-t12-lookup-alias inner amap tmap))
+              (r (xal-t12-resolve-refine (cdr ial) amap tmap (put (map) inner t) 32)))
+         (if (null (car r))
+           (vec nil (cdr r))
+           (vec 'ok (list '? (car (cdr r)))
+                (list 'if (list 'null subject) t
+                      (xal-t12-conj (xal-t12-subst-list (cdr (cdr r)) (cadr (cdr ial)) subject nil)))))))
+      ((not (null (xal-t12-symset-kind ty))) (xal-t12-sym-subject ty subject))
+      ;; `alien-verify` rejects an INLINE refinement in parameter or return position; a refinement
+      ;; reaches a value position only through a named `(type ...)` alias, so both tools agree.
+      ((xal-t12-refine-form-p ty tmap)
+       (vec nil (cat "Type error: inline refinement type " (format-sexp ty)
+                     " is not allowed in parameter or return position; declare a (type ...) alias")))
+      ((xal-t12-refine-zero-pred-p ty tmap)
+       (vec nil (cat "Type error: refinement type declares a binder but no predicate: "
+                     (format-sexp ty))))
+      ((not (null (xal-t12-struct-invariant ty subject srefs)))
+       (vec 'ok ty (xal-t12-struct-invariant ty subject srefs)))
+      ;; Wave-T24: a nullable struct or refined newtype `(? Port)` carries its field invariant when present.
+      ((and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 2)
+            (symbolp (car ty)) (equal (string-downcase (str (car ty))) "?")
+            (not (null (xal-t12-struct-invariant (cadr ty) subject srefs))))
+       (vec 'ok ty (list 'if (list 'null subject) t (xal-t12-struct-invariant (cadr ty) subject srefs))))
+      (t
+       (let ((cr (xal-t18-rw-container ty subject amap tmap)))
+         (if (eq (at cr 0) 'none) (vec 'ok ty nil) cr))))))
+
+;; Keeps a closed singleton symbol union as a type and pairs it with its membership disjunction.
+(def- xal-t12-sym-subject ((ty any) (subject any)) -> (vec any)
+  (let ((k (xal-t12-symset-kind ty)))
+    (if (null k)
+      (vec nil (cat "Type error: not a closed singleton symbol union: " (format-sexp ty)))
+      (vec 'ok ty (xal-t12-symset-fact (xal-t12-symset-members k) subject nil)))))
+
+;; Conjoins every refined-field invariant of a declared struct or ADT, instantiated at the
+;; accessors of one subject value, so the invariant travels with the value through contracts.
+(def xal-t12-struct-invariant ((ty any) (subject any) (srefs (map any any))) -> any
+  (if (not (and (symbolp ty) (not (null ty)) (has srefs ty)))
+    nil
+    (xal-t12-conj (xal-t12-field-facts (get srefs ty) subject nil))))
+
+;; Instantiates each `(accessor . predicates)` entry of a type's invariant list at `subject`.
+(def xal-t12-field-facts ((entries any) (subject any) (acc (list any))) -> (list any)
+  (if (not (pairp entries))
+    (reverse acc)
+    (let* ((e (car entries))
+           (acc-sym (car e))
+           (binder (cadr e))
+           (preds (cddr e))
+           (term (list acc-sym subject)))
+      (xal-t12-field-facts (cdr entries) subject
+        (xal-rev-append (reverse (xal-t12-subst-list preds binder term nil)) acc)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Struct and ADT field invariants
+;;; ---------------------------------------------------------------------------
+
+;; Fresh binder for a field invariant derived from a symbol-union field type, which has no
+;; user-written binder of its own.
+(def- xal-t12-field-binder () -> sym '__xal_t12_fv)
+
+;; Rewrites one field type and yields `(vec 'ok new-type binder preds)`; `binder` is nil when the
+;; field carries no Wave-T12 invariant.
+(def- xal-t12-rw-field-type ((ty any) (amap (map any any)) (tmap any)) -> (vec any)
+  (let* ((b (xal-t12-field-binder))
+         (nt-hit (if (xal-t21a-ntbase-p ty) nil (xal-t21a-field-ntref ty amap b)))
+         (serr (xal-t12-symtype-error ty))
+         (al (xal-t12-lookup-alias ty amap tmap)))
+    (cond
+      ((xal-t21a-ntbase-p ty) (xal-t21a-rw-ntbase ty amap tmap))
+      ((not (null nt-hit)) nt-hit)
+      ((not (null serr)) (vec nil serr))
+      ;; A named symbol-union alias is EXPANDED into the field, because the pass removes nothing a
+      ;; field could still be pointing at and the kind resolver reads the union directly.
+      ((and (not (null al)) (eq (car al) 'symset))
+       (vec 'ok (cdr al) b (list (xal-t12-symset-fact
+                                   (xal-t12-symset-members (xal-t12-symset-kind (cdr al))) b nil))))
+      ((and (not (null al)) (eq (car al) 'ctr))
+       (vec nil (cat "Lean verify error: refined container " (str ty)
+                     " is only modelled at function parameter and return boundaries")))
+      ((not (null al))
+       (let ((r (xal-t12-resolve-refine (cdr al) amap tmap (put (map) ty t) 32)))
+         (if (null (car r))
+           (vec nil (cdr r))
+           (vec 'ok (car (cdr r)) (cadr (cdr al)) (cdr (cdr r))))))
+      ((and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 2)
+            (symbolp (car ty)) (equal (string-downcase (str (car ty))) "?")
+            (not (null (xal-t12-lookup-alias (cadr ty) amap tmap)))
+            (eq (car (xal-t12-lookup-alias (cadr ty) amap tmap)) 'refine))
+       (let* ((inner (cadr ty))
+              (ial (xal-t12-lookup-alias inner amap tmap))
+              (r (xal-t12-resolve-refine (cdr ial) amap tmap (put (map) inner t) 32)))
+         (if (null (car r))
+           (vec nil (cdr r))
+           (vec 'ok (list '? (car (cdr r))) (cadr (cdr ial))
+                (list (list 'if (list 'null (cadr (cdr ial))) t (xal-t12-conj (cdr (cdr r)))))))))
+      ((not (null (xal-t12-symset-kind ty)))
+       (vec 'ok ty b (list (xal-t12-symset-fact
+                             (xal-t12-symset-members (xal-t12-symset-kind ty)) b nil))))
+      ;; Only another REFINEMENT alias is refused as an inline field base; an ordinary unrefined
+      ;; alias such as `(type MyI i64)` is a perfectly good base and is accepted.
+      ((and (xal-t12-refine-form-p ty tmap)
+            (not (null (xal-t12-lookup-alias (car ty) amap tmap)))
+            (eq (car (xal-t12-lookup-alias (car ty) amap tmap)) 'refine))
+       (vec nil (cat "Type error: inline refined field may not refine the refinement alias "
+                     (str (car ty)) "; declare a named (type ...) chain instead")))
+      ((and (xal-t12-refine-form-p ty tmap)
+            (not (null (xal-t12-refine-open-error ty))))
+       (vec nil (xal-t12-refine-open-error ty)))
+      ((xal-t12-refine-form-p ty tmap)
+       (let ((r (xal-t12-resolve-refine ty amap tmap (map) 32)))
+         (if (null (car r))
+           (vec nil (cdr r))
+           (vec 'ok (car (cdr r)) (cadr ty) (cdr (cdr r))))))
+      ((xal-t12-refine-zero-pred-p ty tmap)
+       (vec nil (cat "Type error: refined field declares a binder but no predicate: "
+                     (format-sexp ty))))
+      ((not (null (xal-t18-check-field-ctr ty amap tmap)))
+       (vec nil (xal-t18-check-field-ctr ty amap tmap)))
+      (t (vec 'ok ty nil nil)))))
+
+;; Rewrites fields for constructor checks, retaining their proofs only in the ADT model.
+(def- xal-t12-rw-fields ((fs any) (idx i64) (accfn (fn (any) any)) (amap (map any any)) (tmap any)
+                         (adt bool) (facc (list any)) (iacc (list any)) (cacc (list any))) -> (pair bool any)
+  (if (not (pairp fs))
+    (cons t (vec (reverse facc) (reverse iacc) (reverse cacc)))
+    (let ((fld (car fs)))
+      (if (not (and (pairp fld) (xal-proper-list-p fld) (fx= (xal-proper-list-len fld) 2)
+                    (symbolp (car fld)) (not (null (car fld)))))
+        (xal-t12-rw-fields (cdr fs) (fx+ idx 1) accfn amap tmap adt (cons fld facc) iacc cacc)
+        (let ((r (xal-t12-rw-field-type (cadr fld) amap tmap)))
+          (cond
+            ((null (at r 0)) (xal-t12-err (at r 1)))
+            ((null (at r 2))
+             (xal-t12-rw-fields (cdr fs) (fx+ idx 1) accfn amap tmap adt (cons fld facc) iacc cacc))
+            (t
+             (let* ((base (at r 1))
+                    (binder (at r 2))
+                    (preds (at r 3))
+                    (ty (if adt (xal-t14-ref-type base binder preds) base))
+                    (nf (list (car fld) ty))
+                    (ent (cons (funcall accfn (car fld)) (cons binder preds)))
+                    (cent (cons idx (cons binder preds))))
+               (xal-t12-rw-fields (cdr fs) (fx+ idx 1) accfn amap tmap adt
+                 (cons nf facc) (cons ent iacc) (cons cent cacc))))))))))
+
+;; Rewrites a `struct` declaration, recording its accessor invariants (for parameter and return
+;; positions) and its constructor and `-with-` obligations.
+(def- xal-t12-rw-struct ((f any) (amap (map any any)) (tmap any) (srefs (map any any))
+                         (crefs (map any any))) -> (pair bool any)
+  (let ((hdr (if (pairp (cdr f)) (xal-parse-type-header (cadr f)) nil)))
+    (if (null hdr)
+      (cons t (vec f srefs crefs))
+      (let* ((sn (at hdr 0))
+             (fields (xal-defstruct-raw-fields-with (cddr f) tmap (at hdr 2)))
+             (r (xal-t12-rw-fields fields 0 (lambda (fn) (xal-struct-op-sym-get sn fn))
+                                   (xal-t12-amap-minus-tparams amap (at hdr 1)) tmap nil nil nil nil)))
+        (if (null (car r))
+          r
+          (let* ((info (cdr r))
+                 (nfs (at info 0))
+                 (ents (at info 1))
+                 (cents (at info 2))
+                 (nf (if (and (pairp nfs) (null (cdr nfs)) (pairp (car nfs))
+                              (pairp (car (car nfs))))
+                       (list (car f) (cadr f) nfs)
+                       (cons (car f) (cons (cadr f) nfs)))))
+            ;; Keep the ORIGINAL form byte for byte when no field carried a Wave-T12 annotation, so
+            ;; the pass can never perturb the existing field-list disambiguation.
+            (if (null ents)
+              (cons t (vec f srefs crefs))
+              (cons t (vec nf (put srefs sn ents)
+                           (xal-t12-add-setter-refs sn cents
+                             (put crefs (xal-struct-op-sym-make sn) cents) nfs))))))))))
+
+;; A declaration's own type parameters shadow same-named aliases inside its fields, as in the compiler: `a` in
+;; `(data (G a) (Mk (v a)))` is the parameter even when `(type a ...)` declares a refinement.
+(def- xal-t12-amap-minus-tparams ((amap (map any any)) (tps any)) -> (map any any)
+  (cond
+    ((not (pairp tps)) amap)
+    ((and (symbolp (car tps)) (has amap (car tps))) (xal-t12-amap-minus-tparams (del amap (car tps)) (cdr tps)))
+    (t (xal-t12-amap-minus-tparams amap (cdr tps)))))
+
+;; Registers the `-with-<field>` obligation of every refined field: the setter takes the record
+;; first, so the checked argument sits at index 1.
+(def- xal-t12-add-setter-refs ((sn any) (cents any) (crefs (map any any)) (nfs any)) -> (map any any)
+  (if (not (pairp cents))
+    crefs
+    (let* ((e (car cents))
+           (fidx (car e))
+           (fld (nth fidx nfs))
+           (setter (xal-struct-op-sym-set sn (car fld))))
+      (xal-t12-add-setter-refs sn (cdr cents)
+        (put crefs setter (list (cons 1 (cdr e)))) nfs))))
+
+;; Rewrites one `data` variant, registering its constructor obligations under the variant name.
+(def- xal-t12-rw-variant ((v any) (amap (map any any)) (tmap any) (crefs (map any any))
+                          (acc (list any))) -> (pair bool any)
+  (if (not (and (pairp v) (xal-proper-list-p v) (symbolp (car v)) (not (null (car v)))))
+    (cons t (cons (cons v acc) crefs))
+    (let* ((vn (car v))
+           (r (xal-t12-rw-fields (cdr v) 0 (lambda (fn) (xal-sym-perm (cat (str vn) "-" (str fn))))
+                                 amap tmap t nil nil nil)))
+      (if (null (car r))
+        r
+        (let* ((info (cdr r))
+               (cents (at info 2))
+               (nv (if (null cents) v (cons vn (at info 0)))))
+          (cons t (cons (cons nv acc)
+                        (if (null cents) crefs (put crefs vn cents)))))))))
+
+;; Rewrites every variant of a `data` declaration in order.
+(def- xal-t12-rw-variants ((vs any) (amap (map any any)) (tmap any) (crefs (map any any))
+                           (acc (list any))) -> (pair bool any)
+  (if (not (pairp vs))
+    (cons t (cons (reverse acc) crefs))
+    (let ((r (xal-t12-rw-variant (car vs) amap tmap crefs acc)))
+      (if (null (car r))
+        r
+        (xal-t12-rw-variants (cdr vs) amap tmap (cdr (cdr r)) (car (cdr r)))))))
+
+;; Rewrites a `data` declaration's refined variant fields and collects the constructor obligations.
+;; The original form is kept untouched when no variant field carried a Wave-T12 annotation.
+(def- xal-t12-rw-data ((f any) (amap (map any any)) (tmap any) (crefs (map any any))) -> (pair bool any)
+  (let* ((hdr (if (pairp (cdr f)) (xal-parse-type-header (cadr f)) nil))
+         (r (xal-t12-rw-variants (cddr f) (xal-t12-amap-minus-tparams amap (if (null hdr) nil (at hdr 1)))
+              tmap crefs nil)))
+    (cond
+      ((null (car r)) r)
+      ((equal (cdr (cdr r)) crefs) (cons t (cons f crefs)))
+      (t
+       (cons t (cons (cons (car f) (cons (cadr f) (car (cdr r)))) (cdr (cdr r))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Parameter and return rewriting
+;;; ---------------------------------------------------------------------------
+
+;; Rewrites a raw parameter list element by element, preserving the `(x T)` / `(x T pred)` /
+;; bare-symbol / `&rest` spellings and accumulating one implicit fact per Wave-T12 annotation.
+(def- xal-t12-rw-params ((ps any) (amap (map any any)) (tmap any) (srefs (map any any))
+                         (pacc (list any)) (facts (list any))) -> (pair bool any)
+  (cond
+    ((null ps) (cons t (cons (reverse pacc) (reverse facts))))
+    ((not (pairp ps)) (cons t (cons (xal-append-fast (reverse pacc) ps) (reverse facts))))
+    ((xal-rest-sym-p (car ps))
+     (if (xal-t12-rest-has-t12-p (cdr ps) amap tmap)
+       (xal-t12-err "Type error: a Wave-T12 refinement or singleton symbol type is not allowed on a &rest parameter")
+       (cons t (cons (xal-append-fast (reverse pacc) ps) (reverse facts)))))
+    (t
+     (let ((p (car ps)))
+       (if (not (and (pairp p) (xal-proper-list-p p)
+                     (or (fx= (xal-proper-list-len p) 2) (fx= (xal-proper-list-len p) 3))
+                     (symbolp (car p)) (not (null (car p)))))
+         (xal-t12-rw-params (cdr ps) amap tmap srefs (cons p pacc) facts)
+         (let ((r (xal-t12-rw-type (cadr p) (car p) amap tmap srefs)))
+           (if (null (at r 0))
+             (xal-t12-err (at r 1))
+             (let ((np (if (fx= (xal-proper-list-len p) 2)
+                         (list (car p) (at r 1))
+                         (list (car p) (at r 1) (nth 2 p)))))
+               (xal-t12-rw-params (cdr ps) amap tmap srefs (cons np pacc)
+                 (if (null (at r 2)) facts (cons (at r 2) facts)))))))))))
+
+;; Does a `&rest` tail carry a Wave-T12 annotation the pass cannot model? Such a parameter is
+;; rejected rather than silently losing its refinement.
+(def- xal-t12-rest-has-t12-p ((rest any) (amap (map any any)) (tmap any)) -> bool
+  (cond
+    ((not (pairp rest)) nil)
+    ((and (pairp (car rest)) (xal-proper-list-p (car rest))
+          (fx= (xal-proper-list-len (car rest)) 2))
+     (let ((ty (cadr (car rest))))
+       (or (not (null (xal-t12-lookup-alias ty amap tmap)))
+           (not (null (xal-t12-symset-kind ty)))
+           (xal-t12-refine-form-p ty tmap))))
+    (t nil)))
+
+;; Rewrites a declared return type into its base plus the implicit `ensures` obligation on `result`.
+(def- xal-t12-rw-ret ((rawret any) (amap (map any any)) (tmap any) (srefs (map any any))) -> (vec any)
+  (if (null rawret)
+    (vec 'ok rawret nil)
+    (xal-t12-rw-type rawret 'result amap tmap srefs)))
+
+;;; ---------------------------------------------------------------------------
+;;; Feature #5: length-variable analysis for one signature
+;;; ---------------------------------------------------------------------------
+
+;; Reports a length index that is not at the TOP LEVEL of a parameter or return type; nested
+;; occurrences stay rejected exactly as they are for a literal index.
+(def- xal-t12-nested-lenvar-p ((ty any) (top-p bool) (tparams any)) -> bool
+  (cond
+    ((not (pairp ty)) nil)
+    ((not (xal-proper-list-p ty)) nil)
+    ((and (not top-p)
+          (or (not (null (xal-t12-type-lenvar ty tparams)))
+              (let ((p (xal-t12-vec-type-parts ty)))
+                (and (not (null p)) (xal-t21c-lin-shape-p (cdr p))))))
+     t)
+    (t (xal-t12-nested-lenvar-list (cdr ty) tparams))))
+
+;; Walks the type-argument list looking for a nested length index.
+(def- xal-t12-nested-lenvar-list ((xs any) (tparams any)) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xal-t12-nested-lenvar-p (car xs) nil tparams) t)
+    (t (xal-t12-nested-lenvar-list (cdr xs) tparams))))
+
+;; Collects the parameters whose top-level type carries length variable `lv` on a MODELLED base,
+;; in declaration order; float lanes contribute nothing, so they never become an anchor.
+(def- xal-t12-lenvar-params ((names any) (types any) (lv any) (tparams any)
+                             (acc (list any))) -> (list any)
+  (if (or (not (pairp names)) (not (pairp types)))
+    (reverse acc)
+    (let ((ty (car types)))
+      (xal-t12-lenvar-params (cdr names) (cdr types) lv tparams
+        (if (and (eq (xal-t12-type-lenvar ty tparams) lv)
+                 (not (null (xal-t12-len-term ty (car names)))))
+          (cons (cons (car names) ty) acc)
+          acc)))))
+
+;; Emits one relational entry precondition per non-anchor parameter sharing a length variable.
+;; Only the EQUALITY is assumed, never an absolute length, which mirrors the compiled entry guard.
+(def- xal-t12-lenvar-reqs ((ps (list any)) (anchor any) (acc (list any))) -> (list any)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let* ((p (car ps))
+           (lt (xal-t12-len-term (cdr p) (car p)))
+           (at0 (xal-t12-len-term (cdr anchor) (car anchor))))
+      (xal-t12-lenvar-reqs (cdr ps) anchor (cons (list '= lt at0) acc)))))
+
+;; Builds the implicit length facts of one length variable: the entry preconditions for its
+;; parameters and, when the return type carries it, the length-preserving proof obligation.
+(def- xal-t12-lenvar-facts ((lv any) (names any) (types any) (rawret any) (tparams any)) -> (vec any)
+  (let* ((ps (xal-t12-lenvar-params names types lv tparams nil))
+         (ret-has (eq (xal-t12-type-lenvar rawret tparams) lv))
+         (ret-modelled (and ret-has (not (null (xal-t12-len-term rawret 'result))))))
+    (cond
+      ;; A length variable in the RETURN type must be discharged.  It cannot be when its own lane is
+      ;; unmodelled, nor when no modelled anchor parameter carries it, so both fail closed.
+      ((and ret-has (null ret-modelled))
+       (vec nil (cat "Type error: length variable " (str lv)
+                     " appears in an unmodelled float-lane return type, which carries no provable "
+                     "length obligation")))
+      ((and ret-has (null ps))
+       (vec nil (cat "Type error: length variable " (str lv)
+                     " appears in the return type with no modelled anchor parameter to discharge it")))
+      ((null ps) (vec 'ok nil nil))
+      (t
+       (let* ((anchor (car ps))
+              (reqs (xal-t12-lenvar-reqs (cdr ps) anchor nil))
+              (ens (if ret-modelled
+                     (list (list '= (xal-t12-len-term rawret 'result)
+                                 (xal-t12-len-term (cdr anchor) (car anchor))))
+                     nil)))
+         (vec 'ok reqs ens))))))
+
+;; Rejects a header parameter used as a length variable and an element type variable at once, in
+;; ANY position: a bare `(b N)` parameter, a nested `(vec (list N) N)` element, or a `-> N` return.
+(def- xal-t12-lenvar-elem-clash ((types any) (lv any) (rawret any)) -> bool
+  (cond
+    ((not (pairp types)) (xal-t12-ty-nonlen-mentions-p rawret lv))
+    ((xal-t12-ty-nonlen-mentions-p (car types) lv) t)
+    (t (xal-t12-lenvar-elem-clash (cdr types) lv rawret))))
+
+;; Walks every header type parameter, validating it and accumulating its implicit length facts.
+(def- xal-t12-lenvar-loop ((tps any) (names any) (types any) (rawret any) (tparams any)
+                           (racc (list any)) (eacc (list any))) -> (pair bool any)
+  (if (not (pairp tps))
+    (cons t (cons (reverse racc) (reverse eacc)))
+    (let ((lv (car tps)))
+      (cond
+        ((and (null (xal-t12-lenvar-params names types lv tparams nil))
+              (not (eq (xal-t12-type-lenvar rawret tparams) lv))
+              (null (xal-t12-lenvar-any-p types lv tparams)))
+         (xal-t12-lenvar-loop (cdr tps) names types rawret tparams racc eacc))
+        ((xal-t12-lenvar-elem-clash types lv rawret)
+         (xal-t12-err (cat "Type error: header parameter " (str lv)
+                           " is used as both a length variable and an element type variable")))
+        (t
+         (let ((r (xal-t12-lenvar-facts lv names types rawret tparams)))
+           (if (null (at r 0))
+             (xal-t12-err (at r 1))
+             (xal-t12-lenvar-loop (cdr tps) names types rawret tparams
+               (xal-rev-append (reverse (at r 1)) racc)
+               (xal-rev-append (reverse (at r 2)) eacc)))))))))
+
+;; Does any parameter type mention `lv` in its top-level length slot, modelled lane or not?
+(def- xal-t12-lenvar-any-p ((types any) (lv any) (tparams any)) -> bool
+  (cond
+    ((not (pairp types)) nil)
+    ((eq (xal-t12-type-lenvar (car types) tparams) lv) t)
+    (t (xal-t12-lenvar-any-p (cdr types) lv tparams))))
+
+;; Rejects a free (header-unbound) length symbol and a nested length index anywhere in a signature.
+(def- xal-t12-check-len-shapes ((types any) (rawret any) (tparams any)) -> (? str)
+  (cond
+    ((pairp types)
+     (let ((fv (xal-t12-free-lenvar (car types) tparams)))
+       (cond
+         ((not (null fv))
+          (cat "Type error: free length variable " (str fv)
+               " is not bound by the enclosing generic header"))
+         ((xal-t12-nested-lenvar-p (car types) t tparams)
+          "Type error: a length index is only allowed at the top level of a parameter or return type")
+         (t (xal-t12-check-len-shapes (cdr types) rawret tparams)))))
+    (t
+     (let ((fv (xal-t12-free-lenvar rawret tparams)))
+       (cond
+         ((not (null fv))
+          (cat "Type error: free length variable " (str fv)
+               " is not bound by the enclosing generic header"))
+         ((xal-t12-nested-lenvar-p rawret t tparams)
+          "Type error: a length index is only allowed at the top level of a parameter or return type")
+         (t nil))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Body traversal
+;;; ---------------------------------------------------------------------------
+
+;; Is this expression a `case` form? Its key lists are DATUM lists, never calls, so the walker
+;; must not descend into them.
+(def- xal-t12-case-form-p ((e any)) -> bool
+  (and (pairp e) (xal-proper-list-p e) (fx>= (xal-proper-list-len e) 2) (eq (car e) 'case)))
+
+;; Pushes the scrutinee and every clause BODY of a `case` onto the walk stack, skipping the keys.
+(def- xal-t12-push-case ((cls any) (stk (list any))) -> (list any)
+  (if (not (pairp cls))
+    stk
+    (let ((cl (car cls)))
+      (xal-t12-push-case (cdr cls)
+        (if (and (pairp cl) (pairp (cdr cl))) (xal-rev-append (cdr cl) stk) stk)))))
+
+;; Is this expression a `match` form?  Its PATTERNS are binder syntax, not calls: `(Wrap m)` names a
+;; constructor pattern, so descending into it would read a constructor application that is not there.
+(def- xal-t12-match-form-p ((e any)) -> bool
+  (and (pairp e) (xal-proper-list-p e) (fx>= (xal-proper-list-len e) 2)
+       (or (eq (car e) 'match) (eq (car e) 'recv-match))))
+
+;; Pushes only the guard and body of every `match` clause, never its pattern.
+(def- xal-t12-push-match ((cls any) (stk (list any))) -> (list any)
+  (if (not (pairp cls))
+    stk
+    (let ((sr (xal-split-match-clause (car cls))))
+      (xal-t12-push-match (cdr cls)
+        (if (null (at sr 0))
+          stk
+          (xal-rev-append (at sr 4) (if (at sr 2) (cons (at sr 3) stk) stk)))))))
+
+;; Collects every compound subexpression of a body, treating `case` key lists and `match` patterns
+;; as opaque data so a key or pattern named like an operator can never be mistaken for a call.
+(def- xal-t12-walk ((stk (list any)) (acc (list any))) -> (list any)
+  (if (null stk)
+    acc
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((xal-t12-case-form-p e)
+         (xal-t12-walk (cons (cadr e) (xal-t12-push-case (cddr e) rem)) (cons e acc)))
+        ((xal-t12-match-form-p e)
+         (xal-t12-walk (cons (cadr e) (xal-t12-push-match (cddr e) rem)) acc))
+        ((and (pairp e) (xal-proper-list-p e) (symbolp (car e)) (not (null (car e))))
+         (xal-t12-walk (xal-rev-append (cdr e) rem) (cons e acc)))
+        ((pairp e) (xal-t12-walk (cons (car e) (cons (cdr e) rem)) acc))
+        (t (xal-t12-walk rem acc))))))
+
+;; Every compound node of a function body, in an unspecified but stable order.
+(def- xal-t12-body-nodes ((body any)) -> (list any)
+  (xal-t12-walk (list body) nil))
+
+;; Is every symbol occurring in an argument position of this expression a function parameter?
+;; Only such an expression can be lifted into a contract, where no local binding is in scope.
+(def- xal-t12-params-only-p ((e any) (pset (map any bool))) -> bool
+  (cond
+    ((xal-t12-quote-form-p e) t)
+    ((and (symbolp e) (not (null e)) (not (eq e t))) (has pset e))
+    ((not (pairp e)) t)
+    ((not (xal-proper-list-p e)) nil)
+    ((symbolp (car e)) (xal-t12-params-only-list (cdr e) pset))
+    (t nil)))
+
+;; Applies the parameter-scope test across an argument list.
+(def- xal-t12-params-only-list ((xs any) (pset (map any bool))) -> bool
+  (cond
+    ((not (pairp xs)) t)
+    ((xal-t12-params-only-p (car xs) pset) (xal-t12-params-only-list (cdr xs) pset))
+    (t nil)))
+
+;;; ---------------------------------------------------------------------------
+;;; Feature #6: constructor and setter obligations, raw positional write guard
+;;; ---------------------------------------------------------------------------
+
+;; Turns one constructor entry into the obligation its argument must satisfy, or reports that the
+;; argument is not expressible as a contract term in parameter scope.
+(def- xal-t12-ctor-obls ((ents any) (args any) (pset (map any bool)) (what str)
+                         (acc (list any))) -> (pair bool any)
+  (if (not (pairp ents))
+    (cons t (reverse acc))
+    (let* ((e (car ents))
+           (idx (car e))
+           (binder (cadr e))
+           (preds (cddr e)))
+      (if (fx>= idx (xal-proper-list-len args))
+        (cons t (reverse acc))
+        (let ((a (nth idx args)))
+          (if (not (xal-t12-params-only-p a pset))
+            (xal-t12-err (cat "Lean verify error: cannot discharge the field invariant of " what
+                              " because argument " (format-sexp a)
+                              " is not expressible over the function parameters"))
+            (xal-t12-ctor-obls (cdr ents) args pset what
+              (xal-rev-append (reverse (xal-t12-subst-list preds binder a nil)) acc))))))))
+
+;; Collects the field-invariant obligations of every constructor and `-with-` call in a body, so a
+;; value that would violate its declared invariant is refuted by the kernel instead of accepted.
+(def- xal-t12-collect-ctor-ens ((nodes (list any)) (crefs (map any any)) (pset (map any bool))
+                                (acc (list any))) -> (pair bool any)
+  (if (null nodes)
+    (cons t (reverse acc))
+    (let ((e (car nodes)))
+      (if (not (and (pairp e) (xal-proper-list-p e) (symbolp (car e)) (has crefs (car e))))
+        (xal-t12-collect-ctor-ens (cdr nodes) crefs pset acc)
+        (let ((r (xal-t12-ctor-obls (get crefs (car e)) (cdr e) pset (str (car e)) nil)))
+          (if (null (car r))
+            r
+            (xal-t12-collect-ctor-ens (cdr nodes) crefs pset
+              (xal-rev-append (reverse (cdr r)) acc))))))))
+
+;; A raw positional vector write could install a field value violating a declared invariant, so it
+;; is rejected on any value whose static type is a declared `struct` or `data` type.
+(def- xal-t12-check-vec-set ((nodes (list any)) (tyof (map any any)) (decls (map any bool))) -> (? str)
+  (if (null nodes)
+    nil
+    (let ((e (car nodes)))
+      (if (not (and (pairp e) (xal-proper-list-p e) (fx>= (xal-proper-list-len e) 2)
+                    (symbolp (car e))
+                    (or (eq (car e) 'vec-set) (eq (car e) 'vec-set!) (eq (car e) 'pvec-set)
+                        (eq (car e) 'put))
+                    (symbolp (cadr e)) (has tyof (cadr e))
+                    (has decls (get tyof (cadr e)))))
+        (xal-t12-check-vec-set (cdr nodes) tyof decls)
+        (cat "Lean verify error: " (str (car e)) " on a value of declared type "
+             (str (get tyof (cadr e)))
+             " is rejected: a raw positional write could violate a field invariant")))))
+
+;;; ---------------------------------------------------------------------------
+;;; Feature #4: exhaustive, reachable, duplicate-free `case` over a symbol scrutinee
+;;; ---------------------------------------------------------------------------
+
+;; Validates one `case` arm key against a symbol-kinded scrutinee, returning the key's name or an
+;; error.  A quoted key is the two-element datum `(quote s)`, which `h.equal` never matches
+;; against a symbol, so it is rejected rather than silently translated.
+(def- xal-t12-case-key ((k any) (members any) (closed bool)) -> (pair bool any)
+  (cond
+    ((xal-t12-quote-form-p k)
+     (xal-t12-err (cat "Lean verify error: quoted-symbol case key " (format-sexp k)
+                       " can never match a symbol scrutinee; write the bare key ("
+                       (format-sexp (cadr k)) ")")))
+    ((not (xal-t12-sym-ok-p k))
+     (if closed
+       (xal-t12-err (cat "Lean verify error: unreachable case key " (format-sexp k)
+                         " against a closed singleton symbol union"))
+       (cons t nil)))
+    ((and closed (null (xal-t12-member-p (str k) members)))
+     (xal-t12-err (cat "Lean verify error: unreachable case key " (str k)
+                       " is not a member of the closed singleton symbol union")))
+    (t (cons t (str k)))))
+
+;; Walks one arm's key list, rejecting duplicates within the arm and across arms.
+(def- xal-t12-case-keys ((ks any) (members any) (closed bool) (seen (map str bool))) -> (pair bool any)
+  (if (not (pairp ks))
+    (cons t seen)
+    (let ((r (xal-t12-case-key (car ks) members closed)))
+      (cond
+        ((null (car r)) r)
+        ((null (cdr r)) (xal-t12-case-keys (cdr ks) members closed seen))
+        ((has seen (cdr r))
+         (xal-t12-err (cat "Lean verify error: duplicate case key " (cdr r)
+                           " in a case over a symbol scrutinee")))
+        (t (xal-t12-case-keys (cdr ks) members closed (put seen (cdr r) t)))))))
+
+;; Validates every arm of one `case`, returning the set of covered members and whether a `t`/`else`
+;; catch-all arm is present.  A catch-all always satisfies coverage and is never redundant.
+(def- xal-t12-case-arms ((cls any) (members any) (closed bool) (seen (map str bool))
+                         (catch-all bool)) -> (pair bool any)
+  (if (not (pairp cls))
+    (cons t (cons seen catch-all))
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (pairp (cdr cl))))
+        (xal-t12-case-arms (cdr cls) members closed seen catch-all)
+        (let ((keys (car cl)))
+          (if (or (eq keys t) (eq keys 'else))
+            (xal-t12-case-arms (cdr cls) members closed seen t)
+            (let ((r (xal-t12-case-keys (if (and (pairp keys) (xal-proper-list-p keys))
+                                          keys
+                                          (list keys))
+                                        members closed seen)))
+              (if (null (car r))
+                r
+                (xal-t12-case-arms (cdr cls) members closed (cdr r) catch-all)))))))))
+
+;; Names the first union member no arm covers, so the diagnostic points at the missing arm.
+(def- xal-t12-first-uncovered ((members any) (seen (map str bool))) -> (? str)
+  (cond
+    ((not (pairp members)) nil)
+    ((has seen (car members)) (xal-t12-first-uncovered (cdr members) seen))
+    (t (car members))))
+
+;; Checks one `case` whose scrutinee is a symbol-kinded local: a closed union must be covered by its arms
+;; or by a catch-all, and a plain `sym` scrutinee always needs a catch-all. A narrowed closed union (`inf` = t)
+;; stays open under a catch-all while enforcing exact coverage without one.
+(def- xal-t12-check-one-case ((e any) (members any) (closed bool) (inf bool)) -> (? str)
+  (let* ((hasdef (xal-t12-case-has-default-p (cddr e)))
+         (strict-keys (and closed (not (and hasdef inf))))
+         (r (xal-t12-case-arms (cddr e) members strict-keys (map) nil)))
+    (cond
+      ((null (car r)) (cdr r))
+      ((cdr (cdr r)) nil)
+      ((not closed)
+       (cat "Lean verify error: case on the plain sym scrutinee " (format-sexp (cadr e))
+            " needs a t/else arm; a bare sym is not a closed union"))
+      (t
+       (let ((miss (xal-t12-first-uncovered members (car (cdr r)))))
+         (if (null miss)
+           nil
+           (cat "Lean verify error: case over a closed singleton symbol union does not cover member "
+                miss " and has no t/else arm")))))))
+
+;; True when any clause of a `case` form is a `t`/`else` catch-all.
+(def- xal-t12-case-has-default-p ((cls any)) -> bool
+  (cond
+    ((not (pairp cls)) nil)
+    ((and (pairp (car cls)) (or (eq (car (car cls)) t) (eq (car (car cls)) 'else))) t)
+    (t (xal-t12-case-has-default-p (cdr cls)))))
+
+;; Narrows `symof` (mapping local -> `(vec closed-p members inf-p)`) under a branch condition and polarity.
+(def- xal-t12-narrow-symof ((cond-e any) (pol bool) (symof (map any any))) -> (map any any)
+  (if (not (and (pairp cond-e) (xal-proper-list-p cond-e) (symbolp (car cond-e))))
+    symof
+    (let ((hd (car cond-e))
+          (args (cdr cond-e))
+          (n (xal-proper-list-len (cdr cond-e))))
+      (cond
+        ((and (eq hd 'not) (fx= n 1))
+         (xal-t12-narrow-symof (car args) (not pol) symof))
+        ((and (eq hd 'and) pol) (xal-t12-narrow-symof-list args t symof))
+        ((and (eq hd 'or) (not pol)) (xal-t12-narrow-symof-list args nil symof))
+        ((and (or (eq hd 'eq) (eq hd 'equal)) (fx= n 2))
+         (let* ((a (nth 0 args))
+                (b (nth 1 args))
+                (an (xal-t12-symlit-name a))
+                (bn (xal-t12-symlit-name b))
+                (v (cond ((and (symbolp a) (not (null bn))) a)
+                         ((and (symbolp b) (not (null an))) b)
+                         (t nil)))
+                (nm (if (null an) bn an)))
+           (if (or (null v) (null nm) (not (has symof v)))
+             symof
+             (let ((ent (get symof v)))
+               (if (null (at ent 0))
+                 (if pol (put symof v (vec t (list nm) t)) symof)
+                 (let ((ms (at ent 1)))
+                   (if pol
+                     (if (xal-t12-member-p nm ms) (put symof v (vec t (list nm) t)) symof)
+                     (let ((rest (xal-t12-drop-member nm ms nil)))
+                       (if (null rest) symof (put symof v (vec t rest t)))))))))))
+        (t symof)))))
+
+;; Folds `xal-t12-narrow-symof` across a list of conjuncts or negated disjuncts.
+(def- xal-t12-narrow-symof-list ((cs any) (pol bool) (symof (map any any))) -> (map any any)
+  (if (not (pairp cs))
+    symof
+    (xal-t12-narrow-symof-list (cdr cs) pol (xal-t12-narrow-symof (car cs) pol symof))))
+
+;; Walks an expression list validating every `case` with flow-sensitive `symof` narrowing.
+(def- xal-t12-check-cases-list ((es any) (symof (map any any))) -> (? str)
+  (if (not (pairp es))
+    nil
+    (let ((m (xal-t12-check-cases-expr (car es) symof)))
+      (if (null m) (xal-t12-check-cases-list (cdr es) symof) m))))
+
+;; Walks `cond` clauses sequentially, propagating negated test narrowings to subsequent clauses.
+(def- xal-t12-check-cases-cond ((cls any) (symof (map any any))) -> (? str)
+  (if (not (pairp cls))
+    nil
+    (let ((cl (car cls)))
+      (if (not (pairp cl))
+        (xal-t12-check-cases-cond (cdr cls) symof)
+        (let* ((test (car cl))
+               (m1 (xal-t12-check-cases-expr test symof)))
+          (if (not (null m1))
+            m1
+            (let ((m2 (xal-t12-check-cases-list (cdr cl) (xal-t12-narrow-symof test t symof))))
+              (if (not (null m2))
+                m2
+                (xal-t12-check-cases-cond (cdr cls) (xal-t12-narrow-symof test nil symof))))))))))
+
+;; Walks `case` clause bodies without descending into datum key lists.
+(def- xal-t12-check-cases-cls ((cls any) (symof (map any any))) -> (? str)
+  (if (not (pairp cls))
+    nil
+    (let ((cl (car cls)))
+      (if (and (pairp cl) (pairp (cdr cl)))
+        (let ((m (xal-t12-check-cases-list (cdr cl) symof)))
+          (if (null m) (xal-t12-check-cases-cls (cdr cls) symof) m))
+        (xal-t12-check-cases-cls (cdr cls) symof)))))
+
+;; Walks `match` clause guards and bodies, skipping patterns.
+(def- xal-t12-check-cases-match ((cls any) (symof (map any any))) -> (? str)
+  (if (not (pairp cls))
+    nil
+    (let ((sr (xal-split-match-clause (car cls))))
+      (if (null (at sr 0))
+        (xal-t12-check-cases-match (cdr cls) symof)
+        (let ((m1 (if (at sr 2) (xal-t12-check-cases-expr (at sr 3) symof) nil)))
+          (if (not (null m1))
+            m1
+            (let ((m2 (xal-t12-check-cases-list (at sr 4) symof)))
+              (if (null m2) (xal-t12-check-cases-match (cdr cls) symof) m2))))))))
+
+;; Flow-sensitive `case` audit over one expression, narrowing `symof` across `if`, `cond`, `and` and `or`.
+(def- xal-t12-check-cases-expr ((e any) (symof (map any any))) -> (? str)
+  (if (not (and (pairp e) (xal-proper-list-p e)))
+    nil
+    (let ((hd (car e))
+          (args (cdr e)))
+      (cond
+        ((not (symbolp hd)) (xal-t12-check-cases-list e symof))
+        ((eq hd 'quote) nil)
+        ((and (eq hd 'if) (fx>= (xal-proper-list-len args) 2))
+         (let* ((c (nth 0 args))
+                (m1 (xal-t12-check-cases-expr c symof)))
+           (if (not (null m1))
+             m1
+             (let ((m2 (xal-t12-check-cases-expr (nth 1 args) (xal-t12-narrow-symof c t symof))))
+               (cond
+                 ((not (null m2)) m2)
+                 ((fx>= (xal-proper-list-len args) 3)
+                  (xal-t12-check-cases-expr (nth 2 args) (xal-t12-narrow-symof c nil symof)))
+                 (t nil))))))
+        ((eq hd 'cond) (xal-t12-check-cases-cond args symof))
+        ((xal-t12-case-form-p e)
+         (let ((m1 (xal-t12-check-cases-expr (cadr e) symof)))
+           (if (not (null m1))
+             m1
+             (let ((m2 (if (and (symbolp (cadr e)) (has symof (cadr e)))
+                         (let ((ent (get symof (cadr e))))
+                           (xal-t12-check-one-case e (at ent 1) (at ent 0) (at ent 2)))
+                         nil)))
+               (if (not (null m2)) m2 (xal-t12-check-cases-cls (cddr e) symof))))))
+        ((xal-t12-match-form-p e)
+         (let ((m1 (xal-t12-check-cases-expr (cadr e) symof)))
+           (if (null m1) (xal-t12-check-cases-match (cddr e) symof) m1)))
+        (t (xal-t12-check-cases-list args symof))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Feature #5: static call-site length agreement
+;;; ---------------------------------------------------------------------------
+
+;; Statically known length descriptor of one argument: `(lit . k)` when the caller's declared type
+;; carries a literal length, `(var . M)` for a rigid caller length variable, nil when unknown.
+(def- xal-t12-arg-len-desc ((a any) (tyof (map any any)) (tparams any)) -> any
+  (if (not (and (symbolp a) (has tyof a)))
+    nil
+    (let* ((ty (get tyof a))
+           (parts (xal-t12-vec-type-parts ty)))
+      (cond
+        ((null parts) nil)
+        ((not (null (xal-vec-len-lit-p (cdr parts)))) (cons 'lit (cdr parts)))
+        ((not (null (xal-t12-type-lenvar ty tparams))) (cons 'var (cdr parts)))
+        (t nil)))))
+
+;; Prints a length descriptor for the rejection message.
+(def- xal-t12-desc-str ((d any)) -> str
+  (if (eq (car d) 'lit) (str (cdr d)) (cat "rigid " (str (cdr d)))))
+
+;; Compares the caller-side descriptors bound to ONE callee length variable, rejecting a call that
+;; would instantiate it two different ways.
+(def- xal-t12-check-one-lv ((descs any) (args any) (lv any) (callee any) (tyof (map any any))
+                            (tparams any) (known any) (modelled bool) (unknown bool)) -> (? str)
+  (if (not (pairp descs))
+    ;; A length variable carried only by UNMODELLED lanes generates no proof obligation, so an
+    ;; argument whose length is not statically known there would never be checked at all: reject.
+    (if (and unknown (null modelled))
+      (cat "Type error: call to " (str callee) " cannot pin length variable " (str lv)
+           " on an unmodelled float lane; no proof obligation would check it")
+      nil)
+    (let* ((d (car descs))
+           (a (if (pairp args) (car args) nil))
+           (hit (and (pairp d) (eq (car d) lv)))
+           (cur (if hit (xal-t12-arg-len-desc a tyof tparams) nil))
+           (rest (if (pairp args) (cdr args) nil))
+           (mod2 (or modelled (and hit (cdr d))))
+           (unk2 (or unknown (and hit (null cur)))))
+      (cond
+        ((null cur)
+         (xal-t12-check-one-lv (cdr descs) rest lv callee tyof tparams known mod2 unk2))
+        ((null known)
+         (xal-t12-check-one-lv (cdr descs) rest lv callee tyof tparams cur mod2 unk2))
+        ((equal known cur)
+         (xal-t12-check-one-lv (cdr descs) rest lv callee tyof tparams known mod2 unk2))
+        (t
+         (cat "Type error: call to " (str callee) " instantiates length variable " (str lv)
+              " as both " (xal-t12-desc-str known) " and " (xal-t12-desc-str cur)))))))
+
+;; Checks every length variable a callee binds, at one call site.
+(def- xal-t12-check-call-lvs ((lvs any) (descs any) (args any) (callee any) (tyof (map any any))
+                              (tparams any)) -> (? str)
+  (if (not (pairp lvs))
+    nil
+    (let ((msg (xal-t12-check-one-lv descs args (car lvs) callee tyof tparams nil nil nil)))
+      (if (null msg)
+        (xal-t12-check-call-lvs (cdr lvs) descs args callee tyof tparams)
+        msg))))
+
+;; Validates length agreement at every call to a length-indexed callee inside one body.
+(def- xal-t12-check-calls ((nodes (list any)) (lvsigs (map any any)) (tyof (map any any))
+                           (tparams any)) -> (? str)
+  (if (null nodes)
+    nil
+    (let ((e (car nodes)))
+      (if (not (and (pairp e) (xal-proper-list-p e) (symbolp (car e)) (has lvsigs (car e))))
+        (xal-t12-check-calls (cdr nodes) lvsigs tyof tparams)
+        (let* ((sig (get lvsigs (car e)))
+               (msg (xal-t12-check-call-lvs (car sig) (cdr sig) (cdr e) (car e) tyof tparams)))
+          (if (null msg)
+            (xal-t12-check-calls (cdr nodes) lvsigs tyof tparams)
+            msg))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Rewriting one function declaration
+;;; ---------------------------------------------------------------------------
+
+;; Builds `name -> declared type` for the fixed parameters, used by the length-descriptor and
+;; raw-positional-write checks.
+(def- xal-t12-type-env ((names any) (types any) (acc (map any any))) -> (map any any)
+  (if (or (not (pairp names)) (not (pairp types)))
+    acc
+    (xal-t12-type-env (cdr names) (cdr types)
+      (if (null (car types)) acc (put acc (car names) (car types))))))
+
+;; Resolves one parameter's symbol-kind entry: `(vec t members nil)` for a closed singleton symbol
+;; union, `(vec nil nil nil)` for a plain `sym`, nil when the parameter is not symbol-kinded.
+(def- xal-t12-sym-entry ((ty any) (amap (map any any)) (tmap any)) -> any
+  (let* ((al (xal-t12-lookup-alias ty amap tmap))
+         (eff (if (and (not (null al)) (eq (car al) 'symset)) (cdr al) ty))
+         (k (xal-t12-symset-kind eff)))
+    (cond
+      ((not (null k)) (vec t (xal-t12-symset-members k) nil))
+      ((and (symbolp ty) (not (null ty))
+            (let ((s (xal-unbang-type-str ty))) (or (equal s "sym") (equal s "symbol"))))
+       (vec nil nil nil))
+      (t nil))))
+
+;; Builds the symbol-scrutinee environment the `case` audit consults.
+(def- xal-t12-sym-env ((names any) (types any) (amap (map any any)) (tmap any)
+                       (acc (map any any))) -> (map any any)
+  (if (or (not (pairp names)) (not (pairp types)))
+    acc
+    (let ((e (xal-t12-sym-entry (car types) amap tmap)))
+      (xal-t12-sym-env (cdr names) (cdr types) amap tmap
+        (if (null e) acc (put acc (car names) e))))))
+
+;; Maps a parameter name to its declared type SYMBOL, for the declared-struct/ADT write guard.
+(def- xal-t12-decl-env ((names any) (types any) (acc (map any any))) -> (map any any)
+  (if (or (not (pairp names)) (not (pairp types)))
+    acc
+    (xal-t12-decl-env (cdr names) (cdr types)
+      (if (and (symbolp (car types)) (not (null (car types))))
+        (put acc (car names) (car types))
+        acc))))
+
+;; Wraps a list of contract expressions as `(requires ...)` or `(ensures ...)` forms.
+(def- xal-t12-contract-forms ((kw sym) (xs any) (acc (list any))) -> (list any)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xal-t12-contract-forms kw (cdr xs) (cons (list kw (car xs)) acc))))
+
+;; Runs the three body audits of one function: flow-sensitive `case` well-formedness over symbol scrutinees,
+;; the raw positional write guard, and static call-site length agreement.
+(def- xal-t12-body-audits ((bforms any) (nodes (list any)) (symof (map any any)) (tyof (map any any))
+                           (decls (map any bool)) (lvsigs (map any any)) (tparams any)
+                           (denv (map any any))) -> (? str)
+  (let ((m1 (xal-t12-check-cases-list bforms symof)))
+    (if (not (null m1))
+      m1
+      (let ((m2 (xal-t12-check-vec-set nodes denv decls)))
+        (if (not (null m2))
+          m2
+          (xal-t12-check-calls nodes lvsigs tyof tparams))))))
+
+;; Rewrites one `def`/`def-`/`defun`/`defun-local`: erases Wave-T12 annotations to their base
+;; types and prepends the implicit `requires` (pure functions only) and `ensures` they denote.
+(def- xal-t12-rw-defun ((f any) (amap (map any any)) (tmap any) (srefs (map any any))
+                        (crefs (map any any)) (decls (map any bool))
+                        (lvsigs (map any any))) -> (pair bool any)
+  (let ((hres (xal-parse-defun-header-checked (cadr f)))
+        (praw (nth 2 f)))
+    (if (or (null (car hres)) (not (xal-proper-list-p praw)))
+      (cons t f)
+      (let* ((hr (cdr hres))
+             (tparams (at hr 1))
+             (sig (xal-mod-split-defun-sig (cdr (cddr f))))
+             (hasret (at sig 0))
+             (rawret (at sig 1))
+             (hascap (at sig 2))
+             (rawcap (at sig 3))
+             (bforms (at sig 4))
+             (pinfo (xal-parse-param-list-with praw t)))
+        (if (null (car pinfo))
+          (cons t f)
+          (let* ((info (cdr pinfo))
+                 (names (at info 0))
+                 (types (at info 1))
+                 (has-cmp (xal-t21c-sig-has-compound-p types (if hasret rawret nil)))
+                 (shape-msg (if has-cmp nil (xal-t12-check-len-shapes types (if hasret rawret nil) tparams))))
+            (if (not (null shape-msg))
+              (xal-t12-err shape-msg)
+              (xal-t12-rw-defun-in f hr praw tparams hasret rawret hascap rawcap bforms
+                                   names types amap tmap srefs crefs decls lvsigs))))))))
+
+;; Second half of the function rewrite: fact generation, body audits and reassembly.
+(def- xal-t12-rw-defun-in ((f any) (hr any) (praw any) (tparams any) (hasret bool) (rawret any)
+                           (hascap bool) (rawcap any) (bforms any) (names any) (types any)
+                           (amap (map any any)) (tmap any) (srefs (map any any))
+                           (crefs (map any any)) (decls (map any bool))
+                           (lvsigs (map any any))) -> (pair bool any)
+  (let ((lvr (if (xal-t21c-sig-has-compound-p types (if hasret rawret nil))
+               (xal-t21c-vlen-sig-facts names types (if hasret rawret nil) tparams (str (at hr 0)))
+               (xal-t12-lenvar-loop tparams names types (if hasret rawret nil) tparams nil nil)))
+        (pr (xal-t12-rw-params praw amap tmap srefs nil nil))
+        (rr (xal-t12-rw-ret (if hasret rawret nil) amap tmap srefs)))
+    (cond
+      ((null (car lvr)) lvr)
+      ((null (car pr)) pr)
+      ((null (at rr 0)) (xal-t12-err (at rr 1)))
+      (t
+       (let* ((scope (xal-t12-scope-info bforms))
+              (counts (car scope))
+              (als (cdr scope))
+              (pset (xal-t12-drop-shadowed (map-keys counts)
+                      (xal-t12-syms-loop (list names) (map)) counts))
+              (nodes (xal-t12-body-nodes bforms))
+              (tyof (xal-t12-scope-env (xal-t12-type-env names types (map)) counts als 4))
+              (denv (xal-t12-scope-env (xal-t12-decl-env names types (map)) counts als 4))
+              (symof (xal-t12-scope-env (xal-t12-sym-env names types amap tmap (map)) counts als 4))
+              (audit (xal-t12-body-audits bforms nodes symof tyof decls lvsigs tparams denv))
+              (ctor (if (null audit)
+                      (xal-t12-collect-ctor-ens nodes crefs pset nil)
+                      (cons t nil))))
+         (cond
+           ((not (null audit)) (xal-t12-err audit))
+           ((null (car ctor)) ctor)
+           (t
+            (let* ((pure-p (xal-t12-pure-p hascap rawcap))
+                   (reqs (if pure-p
+                           (xal-append-fast (cdr (cdr pr)) (car (cdr lvr)))
+                           nil))
+                   (ens (xal-append-fast (if (null (at rr 2)) nil (list (at rr 2)))
+                          (xal-append-fast (cdr (cdr lvr)) (cdr ctor))))
+                   (cforms (xal-append-fast (xal-t12-contract-forms 'requires reqs nil)
+                             (xal-t12-contract-forms 'ensures ens nil)))
+                   (tail (xal-append-fast cforms bforms))
+                   (withcap (if hascap (cons rawcap tail) tail))
+                   (nrest (if hasret (cons '-> (cons (at rr 1) withcap)) withcap)))
+              (cons t (cons (car f) (cons (cadr f) (cons (car (cdr pr)) nrest))))))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Driver
+;;; ---------------------------------------------------------------------------
+
+;; `xal-collect-type-names-loop` pre-scans only `struct` and `data`, so the pass adds the 0-arity
+;; `(type ...)` alias names itself: a refinement may chain on another refined alias, and a binder
+;; may not shadow a declared type name.
+(def- xal-t12-add-alias-names ((forms any) (tmap any)) -> any
+  (if (not (pairp forms))
+    tmap
+    (let ((f (car forms)))
+      (if (and (equal (xal-t12-head-name f) "type") (fx>= (xal-proper-list-len f) 3)
+               (symbolp (cadr f)) (not (null (cadr f))) (not (eq (cadr f) t)))
+        (xal-t12-add-alias-names (cdr forms) (put tmap (cadr f) 0))
+        (xal-t12-add-alias-names (cdr forms) tmap)))))
+
+;; Collects the names of every declared `struct` and `data` type, whose values may only be built
+;; through their generated constructors.
+(def- xal-t12-collect-decls ((forms any) (acc (map any bool))) -> (map any bool)
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (hn (xal-t12-head-name f)))
+      (if (and (or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
+               (fx>= (xal-proper-list-len f) 2))
+        (let ((hdr (xal-parse-type-header (cadr f))))
+          (xal-t12-collect-decls (cdr forms)
+            (if (null hdr) acc (put acc (at hdr 0) t))))
+        (xal-t12-collect-decls (cdr forms) acc)))))
+
+;; Per-parameter length-variable descriptor list of one signature (nil where a parameter carries
+;; no length variable), paired with the distinct length variables the signature binds.
+(def- xal-t12-sig-descs ((types any) (tparams any) (acc (list any)) (lvs (list any))) -> (pair any any)
+  (if (not (pairp types))
+    (cons (reverse lvs) (reverse acc))
+    (let ((lv (xal-t12-type-lenvar (car types) tparams)))
+      (xal-t12-sig-descs (cdr types) tparams
+        (cons (if (null lv)
+                nil
+                (cons lv (not (null (xal-t12-len-term (car types) 'x)))))
+              acc)
+        (if (or (null lv) (not (null (member lv lvs)))) lvs (cons lv lvs))))))
+
+;; Builds the table of length-indexed callee signatures the call-site agreement check consults.
+(def- xal-t12-collect-lvsigs ((forms any) (acc (map any any))) -> (map any any)
+  (if (not (pairp forms))
+    acc
+    (let ((f (car forms)))
+      (if (not (xal-t12-defun-form-p f))
+        (xal-t12-collect-lvsigs (cdr forms) acc)
+        (let ((hres (xal-parse-defun-header-checked (cadr f)))
+              (pinfo (if (xal-proper-list-p (nth 2 f))
+                       (xal-parse-param-list-with (nth 2 f) t)
+                       (cons nil nil))))
+          (if (or (null (car hres)) (null (car pinfo)) (null (at (cdr hres) 1)))
+            (xal-t12-collect-lvsigs (cdr forms) acc)
+            (let* ((hr (cdr hres))
+                   (sd (xal-t12-sig-descs (at (cdr pinfo) 1) (at hr 1) nil nil)))
+              (xal-t12-collect-lvsigs (cdr forms)
+                (if (null (car sd)) acc (put acc (at hr 0) sd))))))))))
+
+;; First rewriting pass: `struct` and `data` declarations, which must be known before any function
+;; can reference their field invariants.
+(def- xal-t12-pass-decls ((forms any) (amap (map any any)) (tmap any) (acc (list any))
+                          (srefs (map any any)) (crefs (map any any))) -> (pair bool any)
+  (if (not (pairp forms))
+    (cons t (vec (reverse acc) srefs crefs))
+    (let* ((f (car forms))
+           (hn (xal-t12-head-name f)))
+      (cond
+        ((and (or (equal hn "struct") (equal hn "defstruct")) (fx>= (xal-proper-list-len f) 2))
+         (let ((r (xal-t12-rw-struct f amap tmap srefs crefs)))
+           (if (null (car r))
+             r
+             (xal-t12-pass-decls (cdr forms) amap tmap (cons (at (cdr r) 0) acc)
+               (at (cdr r) 1) (at (cdr r) 2)))))
+        ((and (equal hn "data") (fx>= (xal-proper-list-len f) 2))
+         (let ((r (xal-t12-rw-data f amap tmap crefs)))
+           (if (null (car r))
+             r
+             (xal-t12-pass-decls (cdr forms) amap tmap (cons (car (cdr r)) acc)
+               srefs (cdr (cdr r))))))
+        (t (xal-t12-pass-decls (cdr forms) amap tmap (cons f acc) srefs crefs))))))
+
+;; Second rewriting pass: every function declaration, plus removal of the consumed Wave-T12
+;; `(type ...)` alias forms, which have no meaning left once their targets are inlined.
+(def- xal-t12-pass-defuns ((forms any) (amap (map any any)) (tmap any) (srefs (map any any))
+                           (crefs (map any any)) (decls (map any bool)) (lvsigs (map any any))
+                           (acc (list any))) -> (pair bool any)
+  (if (not (pairp forms))
+    (cons t (reverse acc))
+    (let ((f (car forms)))
+      (cond
+        ;; A REFINEMENT alias target is not a type expression, so its form is consumed here.  A
+        ;; symbol-union alias is left in place: `(or 'get 'post)` is a valid type expression, so the
+        ;; existing alias machinery can still expand an alias-to-alias such as `(type M2 M)`.
+        ((and (equal (xal-t12-head-name f) "type") (fx= (xal-proper-list-len f) 3)
+              (symbolp (cadr f)) (has amap (cadr f))
+              (eq (car (get amap (cadr f))) 'refine))
+          (let ((r (xal-t12-rw-field-type (cadr f) amap tmap)))
+            (if (null (at r 0))
+              (xal-t12-err (at r 1))
+              (xal-t12-pass-defuns (cdr forms) amap tmap srefs crefs decls lvsigs
+                (cons (list 'type (cadr f) (xal-t14-ref-type (at r 1) (at r 2) (at r 3))) acc)))))
+        ((and (equal (xal-t12-head-name f) "type") (fx= (xal-proper-list-len f) 3)
+              (symbolp (cadr f)) (has amap (cadr f))
+              (eq (car (get amap (cadr f))) 'ctr))
+         (let ((cr (xal-t18-rw-container (cdr (get amap (cadr f))) '__xal_a amap tmap)))
+           (if (eq (at cr 0) 'ok)
+             (xal-t12-pass-defuns (cdr forms) amap tmap srefs crefs decls lvsigs
+               (cons (list 'type (cadr f) (at cr 1)) acc))
+             (xal-t12-err (at cr 1)))))
+        ((xal-t12-defun-form-p f)
+         (let ((r (xal-t12-rw-defun f amap tmap srefs crefs decls lvsigs)))
+           (if (null (car r))
+             r
+             (xal-t12-pass-defuns (cdr forms) amap tmap srefs crefs decls lvsigs
+               (cons (cdr r) acc)))))
+        (t (xal-t12-pass-defuns (cdr forms) amap tmap srefs crefs decls lvsigs (cons f acc)))))))
+
+;; Rejects a singleton symbol literal left in a container, map, option or any other nested type
+;; position, where nothing can discharge its membership fact.
+(def- xal-t12-check-nested ((forms any)) -> (? str)
+  (if (not (pairp forms))
+    nil
+    (let ((f (car forms)))
+      (if (and (equal (xal-t12-head-name f) "type") (fx= (xal-proper-list-len f) 3)
+               (xal-t12-nested-symlit-p (nth 2 f) t))
+        (cat "Type error: singleton symbol type is only valid in parameter, return, field and "
+             "alias positions, not nested in " (format-sexp (nth 2 f)))
+        (xal-t12-check-nested (cdr forms))))))
+
+;; Entry point: desugars Wave-T12 features #4, #5 and #6 into the existing implicit-contract
+;; pipeline, leaving every other form untouched.  Runs before type-alias expansion, so the rest of
+;; the extractor only ever sees syntax it already models.
+(def xal-t12-desugar-forms ((forms any)) -> (pair bool any)
+  (let ((tmap (xal-t12-add-alias-names forms (xal-collect-type-names-loop forms (map)))))
+    (xal-let-ok ((amap0 (xal-t12-collect-aliases forms tmap (map))))
+      (let* ((amap (xal-t12-forward-aliases forms amap0 8))
+             (nested (xal-t12-check-nested forms))
+             (cyc (xal-t12-validate-aliases (map-keys amap) amap tmap))
+             (hyg (if (null nested)
+                    (xal-t12-check-binders forms tmap (xal-t12-collect-blocked forms (map)))
+                    nil))
+             (pre (cond ((not (null nested)) nested) ((not (null cyc)) cyc) (t hyg))))
+        (if (not (null pre))
+          (xal-t12-err pre)
+          (xal-let-ok ((d1 (xal-t12-pass-decls forms (xal-t21a-with-ntrefs forms amap tmap) tmap nil (map) (map))))
+            (let ((forms1 (at d1 0))
+                  (srefs (at d1 1))
+                  (crefs (at d1 2)))
+              (xal-t12-pass-defuns forms1 amap tmap srefs crefs
+                (xal-t12-collect-decls forms1 (map))
+                (xal-t12-collect-lvsigs forms1 (map)) nil))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Lexical scope: shadowing and let-aliasing
+;;; ---------------------------------------------------------------------------
+
+;; Binder names introduced by one `let`-style binding list, paired with the bare symbol each is
+;; bound to when there is one, which is what makes an alias resolvable.
+(def- xal-t12-let-binders ((binds any) (counts (map any i64)) (als (map any any))) -> (pair any any)
+  (if (not (pairp binds))
+    (cons counts als)
+    (let* ((b (car binds))
+           (lp (if (and (pairp b) (fx= (xal-proper-list-len b) 2)) (xal-let-lhs-parts (car b)) nil)))
+      (if (null lp)
+        (xal-t12-let-binders (cdr binds) (xal-t12-bump counts (xal-let-lhs-sym (car b))) als)
+        (let ((v (at lp 0))
+              (rhs (cadr b)))
+          (xal-t12-let-binders (cdr binds) (xal-t12-bump counts v)
+            (if (and (symbolp rhs) (not (null rhs)) (not (eq rhs t))) (put als v rhs) als)))))))
+
+;; Counts one more lexical binding of a name; a name bound more than once never yields an alias.
+(def- xal-t12-bump ((counts (map any i64)) (v any)) -> (map any i64)
+  (if (not (and (symbolp v) (not (null v)) (not (eq v t))))
+    counts
+    (put counts v (fx+ 1 (get-or counts v 0)))))
+
+;; Counts every symbol appearing in a binder region (a `bind` variable list, a lambda parameter
+;; list or a `match` pattern), deliberately over-collecting so shadowing is never missed.
+(def- xal-t12-bump-all ((e any) (counts (map any i64))) -> (map any i64)
+  (xal-t12-bump-keys (map-keys (xal-t12-syms-loop (list e) (map))) counts))
+
+;; Folds a collected symbol set into the shadowing counts.
+(def- xal-t12-bump-keys ((ks any) (counts (map any i64))) -> (map any i64)
+  (if (not (pairp ks))
+    counts
+    (xal-t12-bump-keys (cdr ks) (xal-t12-bump counts (car ks)))))
+
+;; Walks a body recording every lexically bound name and every single-binding `let` alias of a
+;; bare symbol.  The constructor, `case` and call-site audits all read this, so a parameter whose
+;; name is shadowed anywhere loses its meaning and an alias of a parameter gains it.
+(def- xal-t12-scope-loop ((stk (list any)) (counts (map any i64)) (als (map any any))) -> (pair any any)
+  (if (null stk)
+    (cons counts als)
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((not (pairp e)) (xal-t12-scope-loop rem counts als))
+        ((not (xal-proper-list-p e))
+         (xal-t12-scope-loop (cons (car e) (cons (cdr e) rem)) counts als))
+        ((and (symbolp (car e)) (fx>= (xal-proper-list-len e) 2)
+              (or (eq (car e) 'let) (eq (car e) 'let*) (eq (car e) 'par-let))
+              (xal-proper-list-p (cadr e)))
+         (let ((r (xal-t12-let-binders (cadr e) counts als)))
+           (xal-t12-scope-loop (xal-rev-append (cdr e) rem) (car r) (cdr r))))
+        ((and (symbolp (car e)) (fx>= (xal-proper-list-len e) 2)
+              (or (eq (car e) 'bind) (eq (car e) 'mv-let) (eq (car e) 'lambda)))
+         (xal-t12-scope-loop (xal-rev-append (cddr e) rem) (xal-t12-bump-all (cadr e) counts) als))
+        ((xal-t12-match-form-p e)
+         (xal-t12-scope-loop (xal-rev-append (cddr e) (cons (cadr e) rem))
+           (xal-t12-bump-all (xal-t12-match-pats (cddr e) nil) counts) als))
+        ;; `e` may be a LIST OF FORMS rather than a call, so its head is pushed too whenever it is
+        ;; itself a form; dropping it would hide every binder inside the first body expression.
+        (t
+         (xal-t12-scope-loop
+           (if (pairp (car e))
+             (cons (car e) (xal-rev-append (cdr e) rem))
+             (xal-rev-append (cdr e) rem))
+           counts als))))))
+
+;; Collects every `match` clause pattern of one form, for the shadowing count.
+(def- xal-t12-match-pats ((cls any) (acc (list any))) -> (list any)
+  (if (not (pairp cls))
+    (reverse acc)
+    (let ((sr (xal-split-match-clause (car cls))))
+      (xal-t12-match-pats (cdr cls) (if (at sr 0) (cons (at sr 1) acc) acc)))))
+
+;; Scope summary of one function body.
+(def- xal-t12-scope-info ((body any)) -> (pair any any)
+  (xal-t12-scope-loop (list body) (map) (map)))
+
+;; Drops every shadowed name from an environment: inside the body that name no longer denotes the
+;; parameter, so no fact about the parameter may be attached to it.
+(def- xal-t12-drop-shadowed ((ks any) (env (map any any)) (counts (map any i64))) -> (map any any)
+  (if (not (pairp ks))
+    env
+    (xal-t12-drop-shadowed (cdr ks)
+      (if (has counts (car ks)) (del env (car ks)) env) counts)))
+
+;; Extends an environment with the `let` aliases that resolve to an entry already in it, so a
+;; `(let ((x m)) ...)` alias of a parameter is audited exactly as the parameter is.
+(def- xal-t12-add-aliases ((ks any) (env (map any any)) (als (map any any))
+                           (counts (map any i64))) -> (map any any)
+  (if (not (pairp ks))
+    env
+    (let* ((k (car ks))
+           (src (get als k)))
+      (xal-t12-add-aliases (cdr ks)
+        (if (and (fx= (get-or counts k 0) 1) (has env src)) (put env k (get env src)) env)
+        als counts))))
+
+;; Applies shadowing and aliasing to one environment, repeated so a chain of aliases resolves.
+(def- xal-t12-scope-env ((env (map any any)) (counts (map any i64)) (als (map any any))
+                         (n i64)) -> (map any any)
+  (let ((e0 (xal-t12-drop-shadowed (map-keys counts) env counts)))
+    (xal-t12-scope-env-loop e0 als counts n)))
+
+;; Iterates alias resolution to a fixed depth so `(let ((x m) (y x)) ...)` resolves `y` too.
+(def- xal-t12-scope-env-loop ((env (map any any)) (als (map any any)) (counts (map any i64))
+                              (n i64)) -> (map any any)
+  (if (fx<= n 0)
+    env
+    (xal-t12-scope-env-loop (xal-t12-add-aliases (map-keys als) env als counts) als counts
+      (fx- n 1))))
+
+;;; ---------------------------------------------------------------------------
+;;; Binder hygiene and the shared cross-tool caps
+;;; ---------------------------------------------------------------------------
+
+;; Names a refinement binder may not shadow: declared nominal `struct`/`data` names plus every
+;; `data` variant name. Type aliases are per-declaration and do not block binders in sibling aliases.
+(def- xal-t12-collect-blocked ((forms any) (acc (map any bool))) -> (map any bool)
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (hn (xal-t12-head-name f)))
+      (if (not (and (fx>= (xal-proper-list-len f) 2)
+                    (or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))))
+        (xal-t12-collect-blocked (cdr forms) acc)
+        (let* ((hdr (xal-parse-type-header (cadr f)))
+               (a1 (if (null hdr) acc (put acc (at hdr 0) t))))
+          (xal-t12-collect-blocked (cdr forms)
+            (if (equal hn "data") (xal-t12-add-variant-names (cddr f) a1) a1)))))))
+
+;; Adds every `data` variant name to the blocked-binder set.
+(def- xal-t12-add-variant-names ((vs any) (acc (map any bool))) -> (map any bool)
+  (if (not (pairp vs))
+    acc
+    (let ((v (car vs)))
+      (xal-t12-add-variant-names (cdr vs)
+        (cond
+          ((and (symbolp v) (not (null v)) (not (eq v t))) (put acc v t))
+          ((and (pairp v) (symbolp (car v)) (not (null (car v)))) (put acc (car v) t))
+          (t acc))))))
+
+;; Walks one declaration for refinement shapes, checking binder hygiene and the predicate cap.
+;; `self` is the enclosing alias name, the one name a binder is allowed to shadow.
+(def- xal-t12-binder-scan ((stk (list any)) (tmap any) (blocked (map any bool))
+                           (self any)) -> (? str)
+  (if (null stk)
+    nil
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((not (pairp e)) (xal-t12-binder-scan rem tmap blocked self))
+        ((not (xal-proper-list-p e))
+         (xal-t12-binder-scan (cons (car e) (cons (cdr e) rem)) tmap blocked self))
+        ((xal-t12-refine-form-p e tmap)
+         (let ((msg (xal-t12-binder-scan-one e tmap blocked self)))
+           (if (null msg)
+             (xal-t12-binder-scan rem tmap blocked self)
+             msg)))
+        (t (xal-t12-binder-scan (xal-rev-append e rem) tmap blocked self))))))
+
+;; Hygiene and cap verdict for one refinement shape.
+(def- xal-t12-binder-scan-one ((e any) (tmap any) (blocked (map any bool)) (self any)) -> (? str)
+  (let ((hyg (xal-t12-binder-hygiene-error (cadr e) blocked self))
+        (cap (xal-t12-pred-cap-error e)))
+    (if (null hyg) cap hyg)))
+
+;; Checks every alias target and every struct or ADT field of the program for binder hygiene and
+;; the shared predicate cap, before any rewriting happens.
+(def- xal-t12-check-binders ((forms any) (tmap any) (blocked (map any bool))) -> (? str)
+  (if (not (pairp forms))
+    nil
+    (let* ((f (car forms))
+           (hn (xal-t12-head-name f))
+           (self (if (and (equal hn "type") (fx>= (xal-proper-list-len f) 3) (symbolp (cadr f)))
+                   (cadr f)
+                   nil))
+           (msg (if (or (not (null self)) (equal hn "struct") (equal hn "defstruct")
+                        (equal hn "data"))
+                  (xal-t12-binder-scan (list (cddr f)) tmap blocked self)
+                  nil)))
+      (if (null msg)
+        (xal-t12-check-binders (cdr forms) tmap blocked)
+        msg))))
+
+;; Constructor, struct maker and `-with-` updater names whose arguments carry a Wave-T12 field obligation, keyed for
+;; the Wave-T14-1 fail-closed scan of code the Lean model never extracts. Malformed declarations yield an empty set;
+;; the main pass reports them.
+(def xal-t12-ctor-ref-names ((forms any)) -> (map any bool)
+  (let* ((tmap (xal-t12-add-alias-names forms (xal-collect-type-names-loop forms (map))))
+         (ar (xal-t12-collect-aliases forms tmap (map))))
+    (if (null (car ar))
+      (map)
+      (let ((d1 (xal-t12-pass-decls forms (xal-t21a-with-ntrefs forms (xal-t12-forward-aliases forms (cdr ar) 8) tmap) tmap nil (map) (map))))
+        (if (null (car d1)) (map) (xal-t12-keys-set (map-keys (at (cdr d1) 2)) (map)))))))
+
+;; Folds a key list into a name set.
+(def- xal-t12-keys-set ((ks (list any)) (acc (map any bool))) -> (map any bool)
+  (if (null ks) acc (xal-t12-keys-set (cdr ks) (put acc (car ks) t))))

@@ -1,0 +1,161 @@
+;;; Persistent in-process branches. LSNs and timestamps are branch-local and
+;;; supplied by the caller. Fork shares both the history and all snapshot roots.
+(module db.branch
+  (export Branch branch-name branch-head branch-create branch-fork branch-commit
+    Revision revision-snap revision-timestamp branch-as-of branch-revision-as-of
+    RowChange Inserted Updated Deleted branch-diff
+    MergeOutcome Merged Conflicted MergeConflict mergeconflict-table mergeconflict-key
+    mergeconflict-base mergeconflict-ours mergeconflict-theirs branch-merge branch-row-equal)
+  (import db.store :as st)
+  (import db.types :as dbt)
+  (import db.btree :as bt)
+  (import result :as res)
+
+  ;; A history entry pins its immutable snapshot without retaining a write log.
+  (struct Revision (snap st/DbSnap) (timestamp i64))
+
+  ;; Cache the head so reading or forking it does not even traverse the vector.
+  (struct Branch (name str) (head st/DbSnap) (history (pvec Revision)) (timestamp i64))
+
+  ;; Bootstrap a branch at the supplied root and time, without walking its tables.
+  (def branch-create ((name str) (snap st/DbSnap) (timestamp i64)) -> Branch
+    (make-branch name snap (pvec-push (pvec-empty) (make-revision snap timestamp)) timestamp))
+
+  ;; Share the entire persistent root and history, with no traversal or copying.
+  (def branch-fork ((parent Branch) (name str)) -> Branch
+    (make-branch name (branch-head parent) (branch-history parent) (branch-timestamp parent)))
+
+  ;; Append a monotonically numbered revision; the previous branch stays valid.
+  (def branch-commit ((b Branch) (snap st/DbSnap) (lsn i64) (timestamp i64)) -> (res/Result Branch dbt/DbErr)
+    (let ((head (branch-head b)))
+      (if (or (not (equal (st/dbsnap-db-uuid head) (st/dbsnap-db-uuid snap)))
+              (fx<= lsn (st/dbsnap-lsn head)) (fx< timestamp (branch-timestamp b))
+              (fx= (st/dbsnap-tx-id head) (dbt/DB-I61-MAX)))
+        (res/Err (dbt/DbErrConflict "invalid branch identity, revision or timestamp"))
+        (let ((next (st/make-dbsnap (st/dbsnap-db-uuid snap) (fx+ (st/dbsnap-tx-id head) 1) lsn
+                      (st/dbsnap-tables snap) (st/dbsnap-name-to-id snap))))
+          (res/Ok (make-branch (branch-name b) next
+                    (pvec-push (branch-history b) (make-revision next timestamp)) timestamp))))))
+
+  ;; Find the first revision newer than the requested LSN.
+  (def- upper ((history (pvec Revision)) (lsn i64) (lo i64) (hi i64)) -> i64
+    (if (fx= lo hi) lo
+      (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2))) (r (pvec-ref history mid)))
+        (if (fx<= (st/dbsnap-lsn (revision-snap r)) lsn)
+          (upper history lsn (fx+ mid 1) hi) (upper history lsn lo mid)))))
+
+  ;; Return the most recent entry at or before the LSN (nil before branch history).
+  (def branch-revision-as-of ((b Branch) (lsn i64)) -> (? Revision)
+    (let* ((h (branch-history b)) (i (upper h lsn 0 (pvec-len h))))
+      (if (fx= i 0) nil (pvec-ref h (fx- i 1)))))
+
+  ;; Expose just the historical root for ordinary read-only AQL queries.
+  (def branch-as-of ((b Branch) (lsn i64)) -> (? st/DbSnap)
+    (let ((r (branch-revision-as-of b lsn))) (if (null r) nil (revision-snap r))))
+
+  ;; A minimal row delta, with original values retained for retractions and merge.
+  (data RowChange (Inserted (tid i64) (row dbt/DbRow))
+    (Updated (tid i64) (old dbt/DbRow) (row dbt/DbRow)) (Deleted (tid i64) (row dbt/DbRow)))
+
+  ;; Compare storage values, including exact f64 bits, so diff preserves signed zero and NaN payloads.
+  (def- val-same ((a dbt/DbVal) (b dbt/DbVal)) -> bool
+    (match a ((dbt/DbReal x) (match b ((dbt/DbReal y) (= (f64->bits x) (f64->bits y))) (_ nil)))
+      (_ (equal a b))))
+
+  ;; Walk equally sized value vectors without allocating a row encoding.
+  (def- vals-same ((a (vec dbt/DbVal)) (b (vec dbt/DbVal)) (i i64)) -> bool
+    (or (fx= i (len a)) (and (val-same (at a i) (at b i)) (vals-same a b (fx+ i 1)))))
+
+  ;; Compare optional row states, using shared identity as the fast path.
+  (def branch-row-equal ((a (? dbt/DbRow)) (b (? dbt/DbRow))) -> bool
+    (or (eq a b) (and (not (null a)) (not (null b)) (fx= (dbt/dbrow-pk a) (dbt/dbrow-pk b))
+      (let ((av (dbt/dbrow-vals a)) (bv (dbt/dbrow-vals b)))
+        (and (fx= (len av) (len bv)) (vals-same av bv 0))))))
+
+  ;; Merge ordered PK streams, emitting only changed rows.
+  (def- diff-rows ((a (list dbt/DbRow)) (b (list dbt/DbRow)) (tid i64) (acc (list RowChange))) -> (list RowChange)
+    (cond
+      ((and (null a) (null b)) acc)
+      ((or (null b) (and (not (null a)) (fx< (dbt/dbrow-pk (car a)) (dbt/dbrow-pk (car b)))))
+       (diff-rows (cdr a) b tid (cons (Deleted tid (car a)) acc)))
+      ((or (null a) (fx> (dbt/dbrow-pk (car a)) (dbt/dbrow-pk (car b))))
+       (diff-rows a (cdr b) tid (cons (Inserted tid (car b)) acc)))
+      (t (diff-rows (cdr a) (cdr b) tid
+           (if (branch-row-equal (car a) (car b)) acc (cons (Updated tid (car a) (car b)) acc))))))
+
+  ;; Use a sorted union so diffs and conflicting writes have stable order.
+  (def- table-ids ((a (map i64 st/TableData)) (b (map i64 st/TableData))) -> (list i64)
+    (bt/ord-range (id-tree (append (map-keys a) (extra-ids a (map-keys b) nil)) (bt/ord-empty))
+      (dbt/DbInt (dbt/DB-I61-MIN)) (dbt/DbInt (dbt/DB-I61-MAX)) -1))
+
+  ;; Reuse the storage tree's numeric sort order.
+  (def- id-tree ((ids (list i64)) (tree bt/OrdTree)) -> bt/OrdTree
+    (if (null ids) tree (id-tree (cdr ids) (bt/ord-insert tree (dbt/DbInt (car ids)) (car ids)))))
+
+  ;; Add only ids not already enumerated in the first map.
+  (def- extra-ids ((a (map i64 st/TableData)) (ids (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ids) acc (extra-ids a (cdr ids) (if (has a (car ids)) acc (cons (car ids) acc)))))
+
+  ;; Skip shared tables completely; inspect only tables whose persistent roots differ.
+  (def- diff-tables ((a st/DbSnap) (b st/DbSnap) (ids (list i64)) (acc (list RowChange))) -> (list RowChange)
+    (if (null ids) (reverse acc)
+      (let* ((id (car ids)) (x (get (st/dbsnap-tables a) id)) (y (get (st/dbsnap-tables b) id)))
+        (diff-tables a b (cdr ids)
+          (if (or (eq x y) (and (not (null x)) (not (null y)) (eq (st/tabledata-rows x) (st/tabledata-rows y))))
+            acc (diff-rows (st/db-snap-all-rows a id) (st/db-snap-all-rows b id) id acc))))))
+
+  ;; Compute an exact row-only diff in table-id then PK order; DDL is not a row change.
+  (def branch-diff ((a st/DbSnap) (b st/DbSnap)) -> (list RowChange)
+    (let ((x (st/dbsnap-tables a)) (y (st/dbsnap-tables b)))
+      (if (eq x y) nil (diff-tables a b (table-ids x y) nil))))
+
+  ;; Describe a conflicting row with enough information for explicit resolution.
+  (struct MergeConflict (table i64) (key i64) (base (? dbt/DbRow)) (ours (? dbt/DbRow)) (theirs (? dbt/DbRow)))
+
+  ;; No partially merged root is exposed when there are write-write conflicts.
+  (data MergeOutcome (Merged (snap st/DbSnap)) (Conflicted (conflicts (list MergeConflict))))
+
+  ;; Lookup in a persistent root, treating an absent row as a deletion.
+  (def- row ((snap st/DbSnap) (tid i64) (pk i64)) -> (? dbt/DbRow)
+    (match (st/db-snap-get snap tid pk) ((res/Ok r) r) ((res/Err _) nil)))
+
+  ;; Merge intentionally requires identical schemas on all three roots.
+  (def- same-schema ((a (map i64 st/TableData)) (b (map i64 st/TableData)) (ids (list i64))) -> bool
+    (or (null ids)
+      (let ((x (get a (car ids))) (y (get b (car ids))))
+        (and (not (null x)) (not (null y)) (equal (st/tabledata-schema x) (st/tabledata-schema y))
+          (same-schema a b (cdr ids))))))
+
+  ;; Detect conflicts before attempting writes, deduplicating identical convergent changes.
+  (def- check-change ((base st/DbSnap) (ours st/DbSnap) (tid i64) (pk i64) (next (? dbt/DbRow))) -> (? MergeConflict)
+    (let ((b (row base tid pk)) (o (row ours tid pk)))
+      (if (or (branch-row-equal b o) (branch-row-equal o next)) nil (make-mergeconflict tid pk b o next))))
+
+  ;; Enumerate all write-write conflicts in deterministic diff order.
+  (def- conflicts ((base st/DbSnap) (ours st/DbSnap) (changes (list RowChange)) (acc (list MergeConflict))) -> (list MergeConflict)
+    (if (null changes) (reverse acc)
+      (let ((c (match (car changes)
+                 ((Inserted tid r) (check-change base ours tid (dbt/dbrow-pk r) r))
+                 ((Updated tid _ r) (check-change base ours tid (dbt/dbrow-pk r) r))
+                 ((Deleted tid r) (check-change base ours tid (dbt/dbrow-pk r) nil)))))
+        (conflicts base ours (cdr changes) (if (null c) acc (cons c acc))))))
+
+  ;; Replay through storage APIs to rebuild indexes rather than transplanting stale index roots.
+  (def- apply-changes ((snap st/DbSnap) (changes (list RowChange))) -> (res/Result MergeOutcome dbt/DbErr)
+    (if (null changes) (res/Ok (Merged snap))
+      (let ((next (match (car changes)
+                    ((Inserted tid r) (st/db-snap-put snap tid r))
+                    ((Updated tid _ r) (st/db-snap-put snap tid r))
+                    ((Deleted tid r) (let ((pk (dbt/dbrow-pk r)))
+                      (if (null (row snap tid pk)) (res/Ok snap) (st/db-snap-del snap tid pk)))))))
+        (match next ((res/Ok s) (apply-changes s (cdr changes))) ((res/Err e) (res/Err e))))))
+
+  ;; 3-way merge with an explicit common ancestor. Commit the merged root separately.
+  (def branch-merge ((base st/DbSnap) (ours st/DbSnap) (theirs st/DbSnap)) -> (res/Result MergeOutcome dbt/DbErr)
+    (let ((a (st/dbsnap-tables base)) (b (st/dbsnap-tables ours)) (c (st/dbsnap-tables theirs))
+          (uuid (st/dbsnap-db-uuid base)))
+      (if (or (not (equal uuid (st/dbsnap-db-uuid ours))) (not (equal uuid (st/dbsnap-db-uuid theirs)))
+              (not (same-schema a b (table-ids a b))) (not (same-schema a c (table-ids a c))))
+        (res/Err (dbt/DbErrConflict "merge requires the same database identity and schemas"))
+        (let* ((changes (branch-diff base theirs)) (clashes (conflicts base ours changes nil)))
+          (if (null clashes) (apply-changes ours changes) (res/Ok (Conflicted clashes))))))))

@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; format-sexp / str / print of compound values must escape symbols that would not read back as themselves
+;; (|...| syntax, only when needed) so parse-lisp(format-sexp x) == x; (str 'sym) stays the raw name.
+(def- dyn (x) x)
+(def pf-rt (x) !try
+  (let ((r (xa-try (lambda () (car (parse-lisp (format-sexp x)))))))
+    (if (equal (at r 0) 'ok) (equal (at r 1) x) nil)))
+(def pf-names ()
+  (list "a b" "nil" "" "x)y" "(x" "12" "-3" "0" "1.5" "-" "." ".." "'q" "a;b" "\"s" "a`b" "a,b" "a|b" "|" "\\" "x\\y"
+        "#(1)" "#" "#t" "t" "tab\there" "nl\nx" "plain" "foo-bar" "+5" "9a" "a.b" "é日"))
+(def pf-chk (ns acc bad) !try
+  (if (null ns) (cons (reverse acc) bad)
+    (let ((s (sym (car ns))))
+      (pf-chk (cdr ns) (cons (format-sexp (list s)) acc)
+              (if (and (pf-rt s) (and (pf-rt (list s s)) (and (pf-rt (vec s 1)) (pf-rt (cons s 2))))) bad (+ bad 1))))))
+(def main () (!io !try)
+  (let ((r (pf-chk (pf-names) nil 0)))
+    (print (list 'sym-roundtrip (cdr r) (car r)
+                 (str (sym (dyn "a b"))) (symbol-to-string (sym (dyn "nil"))) (str (list (sym (dyn "a b")) 'x))
+                 (equal (car (parse-lisp "|A b| ")) (sym "a b")) (parse-lisp "(a|b |x y| |\\||)")))))

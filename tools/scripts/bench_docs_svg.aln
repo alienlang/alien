@@ -1,0 +1,2757 @@
+;;; tools/scripts/bench_docs_svg.aln -- SVG chart builders for update-bench-docs
+
+(module bench_docs_svg
+  (export build-svg-compile-time build-svg-steady-state build-svg-verification build-svg-tokens
+          build-svg-code-and-binary build-svg-concurrency build-svg-ml build-svg-ml-inference
+          svg-card-head svg-divider svg-finish emit-legend-loop emit-panel-frame
+          emit-two-panel-badge emit-ml-panel-badge emit-track-bar emit-verbal-track-row
+          exact-bar-width vis-select-window vis-in-window-p vis-partition-rows
+          vis-verbal-note vis-panel-subtitle vis-short-label vis-pick-fitting
+          conc-legend-label emit-ml-paired-panel build-ml-p1-badge
+          emit-verif-panel1 emit-verif-panel2 emit-haz-rows
+          collect-token-metrics metric-row-le emit-token-panel-rows
+          bin-arm-label native-bin-subtitle
+          conc-collect-rows conc-wl-lower-badge conc-http-badge emit-conc-panel
+          emit-ml-panel3-decode emit-ml-panel4-inf)
+  (import str :as s)
+  (import sjson :as j)
+  (import bench_docs_common)
+
+  ;; ===========================================================================
+  ;; Shared SVG Element Macros & Card/Axis/Legend Primitives
+  ;; ===========================================================================
+
+  ;; Expands a self-closing SVG element with compile-time attribute pairs into a single flat cat expression.
+  (defmacro svg-empty (tag &rest attrs)
+    (let ((go (lambda (self xs acc)
+                (if (null xs)
+                  (reverse (cons "/>" acc))
+                  (let ((p (car xs)))
+                    (funcall self self (cdr xs)
+                      (cons "\"" (cons (cadr p) (cons (cat " " (car p) "=\"") acc)))))))))
+      `(cat ,(cat "  <" tag) ,@(funcall go go attrs nil))))
+
+  ;; Expands an SVG element with compile-time attribute pairs and body expressions into a flat cat expression.
+  (defmacro svg-elem (tag attrs &rest body)
+    (let ((go (lambda (self xs acc)
+                (if (null xs)
+                  (reverse (cons ">" acc))
+                  (let ((p (car xs)))
+                    (funcall self self (cdr xs)
+                      (cons "\"" (cons (cadr p) (cons (cat " " (car p) "=\"") acc)))))))))
+      `(cat ,(cat "  <" tag) ,@(funcall go go attrs nil) ,@body ,(cat "</" tag ">"))))
+
+  ;; Binds multiple non-negative integer fields from JSON map m via (valid-nonneg-int (jget-raw m key)).
+  (defmacro let-jints (m specs &rest body)
+    (let ((go (lambda (self mv xs acc)
+                (if (null xs)
+                  (reverse acc)
+                  (let ((sp (car xs)))
+                    (funcall self self mv (cdr xs)
+                      (cons `(,(car sp) (valid-nonneg-int (jget-raw ,mv ,(cadr sp)))) acc)))))))
+      `(let ((m# ,m))
+         (let ,(funcall go go `m# specs nil)
+           ,@body))))
+
+  ;; Binds Alien and PyTorch float metrics from ml.training: ((al-var pt-var wkey fkey) ...).
+  (defmacro let-ml-train (ml specs &rest body)
+    (let ((go (lambda (self mv xs acc)
+                (if (null xs)
+                  (reverse acc)
+                  (let ((sp (car xs)))
+                    (funcall self self mv (cdr xs)
+                      (cons `(,(cadr sp) (get-ml-train-f64 ,mv "pytorch" ,(nth 2 sp) ,(nth 3 sp)))
+                            (cons `(,(car sp) (get-ml-train-f64 ,mv "alien" ,(nth 2 sp) ,(nth 3 sp))) acc))))))))
+      `(let ((ml# ,ml))
+         (let ,(funcall go go `ml# specs nil)
+           ,@body))))
+
+  ;; Builds the standard SVG card header lines in reversed accumulator order.
+  (def- svg-header-rev (width height title desc)
+    (push-lines
+      (list
+        (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 "
+             (str width) " " (str height)
+             "\" width=\"" (str width) "\" height=\"" (str height)
+             "\" role=\"img\" aria-label=\"" (xesc title) "\">")
+        (svg-elem "title" () (xesc title))
+        (svg-elem "desc" () (xesc desc))
+        "  <style>"
+        (cat "    text { font-family: " (font-sans) "; }")
+        "  </style>"
+        (svg-empty "rect" ("x" "0.5") ("y" "0.5") ("width" (str (- width 1)))
+                   ("height" (str (- height 1))) ("rx" "10") ("fill" (card-bg))
+                   ("stroke" (border-color)) ("stroke-width" "1")))
+      nil))
+
+  ;; Builds an SVG card header plus standard title and subtitle text elements (already XML-safe).
+  (def svg-card-head (w h aria-title desc title-xml title-fs sub-xml sub-fs)
+    (push-lines
+      (list
+        (svg-elem "text" (("x" "22") ("y" "29") ("font-size" title-fs) ("font-weight" "700")
+                          ("fill" (text-primary))) title-xml)
+        (svg-elem "text" (("x" "22") ("y" "46") ("font-size" sub-fs) ("fill" (text-secondary)))
+          sub-xml))
+      (svg-header-rev w h aria-title desc)))
+
+  ;; Emits a horizontal grid divider spanning the standard 22px card margins at y-str.
+  (def svg-divider (w y-str acc)
+    (cons (svg-empty "line" ("x1" "22") ("y1" y-str) ("x2" (str (- w 22))) ("y2" y-str)
+                     ("stroke" (grid-color)) ("stroke-width" "1"))
+          acc))
+
+  ;; Finalizes a reversed SVG line accumulator into a newline-terminated SVG document string.
+  (def svg-finish (acc)
+    (cat (string-join (reverse (cons "</svg>" acc)) "\n") "\n"))
+
+  ;; Emits an inline callout pill (rect + centered text) if it fits within w-lim, else returns acc unchanged.
+  (def- emit-inline-pill (bx by pill-w pill-h ty font-sz badge w-lim acc)
+    (if (f64-le (f64+ bx pill-w) w-lim)
+      (push-lines
+        (list
+          (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 by)) ("width" (fmt1 pill-w))
+                     ("height" (fmt1 pill-h)) ("rx" "4") ("fill" (badge-bg))
+                     ("stroke" (badge-border)) ("stroke-width" "0.8"))
+          (svg-elem "text" (("x" (fmt1 (f64+ bx (f64/ pill-w 2.0)))) ("y" (fmt1 ty))
+                            ("text-anchor" "middle") ("font-size" font-sz) ("font-weight" "700")
+                            ("fill" (badge-text))) (xesc badge)))
+        acc)
+      acc))
+
+  ;; Emits a full-width bottom callout pill inside a panel card.
+  (def- emit-panel-badge (px py panel-w panel-h bot-off bh rx sw ty-off font-sz bg stroke fg text acc)
+    (let* ((bx (f64+ px 14.0))
+           (bw (f64- panel-w 28.0))
+           (by (f64- (f64+ py panel-h) bot-off)))
+      (push-lines
+        (list
+          (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 by)) ("width" (fmt1 bw))
+                     ("height" bh) ("rx" rx) ("fill" bg) ("stroke" stroke) ("stroke-width" sw))
+          (svg-elem "text" (("x" (fmt1 (f64+ bx (f64/ bw 2.0)))) ("y" (fmt1 (f64+ by ty-off)))
+                            ("text-anchor" "middle") ("font-size" font-sz) ("font-weight" "700")
+                            ("fill" fg)) (xesc text)))
+        acc)))
+
+  ;; Emits a labeled horizontal track bar (label, right-aligned value, gray track, optional colored fill or zero tick).
+  (def emit-track-bar (px panel-w y label val-str fill-w color lfs lfw lcol vfs vfw vcol ty-off th rx acc)
+    (let* ((bx (f64+ px 14.0))
+           (bw-max (f64- panel-w 28.0))
+           (ty (f64+ y ty-off))
+           (acc1 (push-lines
+                   (list
+                     (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 y)) ("font-size" lfs)
+                                       ("font-weight" lfw) ("fill" lcol)) (xesc label))
+                     (svg-elem "text" (("x" (fmt1 (f64+ bx bw-max))) ("y" (fmt1 y))
+                                       ("text-anchor" "end") ("font-size" vfs)
+                                       ("font-weight" vfw) ("fill" vcol)) (xesc val-str))
+                     (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty)) ("width" (fmt1 bw-max))
+                                ("height" (fmt1 th)) ("rx" rx) ("fill" (grid-color))))
+                   acc)))
+      (cond
+        ((null fill-w) acc1)
+        ((f64= fill-w 0.0)
+         (cons (svg-empty "line" ("x1" (fmt1 (f64+ bx 0.5))) ("y1" (fmt1 ty))
+                          ("x2" (fmt1 (f64+ bx 0.5))) ("y2" (fmt1 (f64+ ty th)))
+                          ("stroke" color) ("stroke-width" "1"))
+               acc1))
+        (t
+         (cons (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty)) ("width" (fmt1 fill-w))
+                          ("height" (fmt1 th)) ("rx" rx) ("fill" color))
+               acc1)))))
+
+  ;; Clamps a finite positive bar width to max-w, returning 0.0 for non-finite or non-positive inputs.
+  (def exact-bar-width (raw max-w)
+    (if (or (not (f64-finite-p raw)) (not (f64> raw 0.0))
+            (not (f64-finite-p max-w)) (not (f64> max-w 0.0)))
+      0.0
+      (f64-min max-w raw)))
+
+  ;; Minimum visible bar width in pixels; smaller positive bars switch to verbal text instead of hairlines.
+  (def- vis-min-px () 4.0)
+
+  ;; Comparator sorting positive visibility items #(val is-alien) ascending by value.
+  (def- vis-item-le (a b)
+    (f64-le (at a 0) (at b 0)))
+
+  ;; Counts Alien-flagged items in sorted vector arr[i..j] inclusive.
+  (def- vis-win-alien-count (arr i j acc)
+    (if (fx> i j)
+      acc
+      (vis-win-alien-count arr (fx+ i 1) j (if (at (at arr i) 1) (fx+ acc 1) acc))))
+
+  ;; Returns the effective scale maximum for a candidate window upper bound vmax, or nil if nice-axis-max overflows.
+  (def- vis-scale-max (vmax use-nice-axis)
+    (cond
+      ((not (pos-f64-p vmax)) nil)
+      (use-nice-axis
+       (let ((ax (nice-axis-max-opt vmax 5)))
+         (if (null ax) nil (car ax))))
+      (t vmax)))
+
+  ;; Scans right endpoints j >= i in sorted arr to find the widest window with min_bar >= 4 px and >= req-aliens.
+  (def- vis-scan-j (arr i j n track-w use-nice-axis req-aliens best)
+    (if (fx>= j n)
+      best
+      (let* ((vmin (at (at arr i) 0))
+             (vmax (at (at arr j) 0))
+             (smax (vis-scale-max vmax use-nice-axis)))
+        (if (or (null smax) (not (pos-f64-p smax))
+                (f64< (f64* (f64/ vmin smax) track-w) (vis-min-px)))
+          best
+          (let* ((al-cnt (vis-win-alien-count arr i j 0))
+                 (cnt (fx+ (fx- j i) 1))
+                 (best2 (if (and (>= al-cnt req-aliens)
+                                 (or (null best) (fx> cnt (at best 0))))
+                          (vec cnt vmin vmax)
+                          best)))
+            (vis-scan-j arr i (fx+ j 1) n track-w use-nice-axis req-aliens best2))))))
+
+  ;; Scans left endpoints i in sorted arr (ascending, so ties keep the window containing the smallest value).
+  (def- vis-scan-i (arr i n track-w use-nice-axis req-aliens best)
+    (if (fx>= i n)
+      best
+      (let ((b2 (vis-scan-j arr i i n track-w use-nice-axis req-aliens best)))
+        (vis-scan-i arr (fx+ i 1) n track-w use-nice-axis req-aliens b2))))
+
+  ;; Selects the largest linear visibility window (lo . hi) with >= 1 Alien arm when present, breaking ties by smallest value.
+  (def vis-select-window (items track-w use-nice-axis)
+    (if (null items)
+      nil
+      (let* ((sorted (sort-by items vis-item-le))
+             (arr (apply vec sorted))
+             (n (len arr))
+             (tot-al (vis-win-alien-count arr 0 (fx- n 1) 0))
+             (req-al (if (fx> tot-al 0) 1 0))
+             (best (vis-scan-i arr 0 n track-w use-nice-axis req-al nil)))
+        (if (null best) nil (cons (at best 1) (at best 2))))))
+
+  ;; Tests whether positive value val falls within visibility window (lo . hi).
+  (def vis-in-window-p (val win)
+    (and (pos-f64-p val) (not (null win)) (f64-ge val (car win)) (f64-le val (cdr win))))
+
+  ;; Tests whether every present positive value in paired (av, pv) draws at least 4 px on scale vmax and fits <= vmax.
+  (def- vis-pair-fits-p (av pv vmax track-w)
+    (and (pos-f64-p vmax)
+         (or (not (pos-f64-p av))
+             (and (f64-le av vmax) (f64-ge (f64* (f64/ av vmax) track-w) (vis-min-px))))
+         (or (not (pos-f64-p pv))
+             (and (f64-le pv vmax) (f64-ge (f64* (f64/ pv vmax) track-w) (vis-min-px))))))
+
+  ;; Tests whether text fits within width max-w at font-size fs using a conservative 0.58 em width factor.
+  (def- vis-note-fits-p (txt fs max-w)
+    (f64-le (f64* (f64 (utf8-char-len txt)) (f64* fs 0.58)) max-w))
+
+  ;; Returns the first candidate string in cands that fits within max-w at font-size fs, or the last candidate.
+  (def vis-pick-fitting (cands fs max-w)
+    (cond
+      ((null cands) "")
+      ((null (cdr cands)) (car cands))
+      ((vis-note-fits-p (car cands) fs max-w) (car cands))
+      (t (vis-pick-fitting (cdr cands) fs max-w))))
+
+  ;; Strips any trailing parenthetical suffix from a row label for concise subtitle and comparison text.
+  (def vis-short-label (lbl)
+    (let ((p (string-find lbl " (" 0)))
+      (if (fx> p 0) (sub lbl 0 p) lbl)))
+
+  ;; Shortens verbose suffixes (such as trailing " Weights") on labels embedded inside verbal notes.
+  (def- vis-note-label (lbl)
+    (if (s/ends-with lbl " Weights")
+      (sub lbl 0 (fx- (len lbl) 8))
+      lbl))
+
+  ;; Tests whether string list xs contains any duplicate entry.
+  (def- vis-has-dup-p (xs)
+    (cond
+      ((null xs) nil)
+      ((not (null (member (car xs) (cdr xs)))) t)
+      (t (vis-has-dup-p (cdr xs)))))
+
+  ;; Joins short row labels with "and" / Oxford comma for verbal-row panel subtitles.
+  (def- vis-join-names (xs)
+    (cond
+      ((null xs) "")
+      ((null (cdr xs)) (car xs))
+      ((null (cddr xs)) (cat (car xs) " and " (cadr xs)))
+      (t (cat (string-join (list-init xs) ", ") ", and " (list-last xs)))))
+
+  ;; Selects the drawn reference #(val label is-alien) with smallest value (pick-min=t) or largest value (pick-min=nil).
+  (def- vis-extreme-ref (cands pick-min best)
+    (if (null cands)
+      best
+      (let ((c (car cands)))
+        (if (or (null best)
+                (if pick-min (f64< (at c 0) (at best 0)) (f64> (at c 0) (at best 0))))
+          (vis-extreme-ref (cdr cands) pick-min c)
+          (vis-extreme-ref (cdr cands) pick-min best)))))
+
+  ;; Tests whether val vs rv alone exceeds the linear visibility ratio track-w / 4 (or overflows f64).
+  (def- vis-ratio-exceeds-p (val rv above max-ratio)
+    (let ((r (if above (f64/ val rv) (f64/ rv val))))
+      (or (not (f64-finite-p r)) (f64> r max-ratio))))
+
+  ;; Picks the reference for an excluded row: the nearest drawn Alien arm when one is drawn (README charts compare
+  ;; against Alien), else the opposite window end, whose ratio always explains the exclusion.
+  (def- vis-pick-ref (val above track-w drawn-refs)
+    (let ((aliens (lfilter-map (lambda (r) (if (at r 2) r nil)) drawn-refs)))
+      (if (not (null aliens))
+        (vis-extreme-ref aliens (not above) nil)
+        (vis-extreme-ref drawn-refs above nil))))
+
+  ;; Builds a width-checked verbal note for an out-of-window positive value (or overflowing BigInt when val is nil).
+  ;; Compact (narrow-panel) notes omit the ratio, since the row already prints the value.
+  (def vis-verbal-note (val win drawn-refs above-verb below-verb compact bw-max note-fs)
+    (cond
+      ((or (null val) (null win) (null drawn-refs))
+       (vis-pick-fitting
+         (list "too large to show on a linear chart" "too large for a linear chart" "too large")
+         note-fs bw-max))
+      (t
+       (let* ((above (f64> val (cdr win)))
+              (ref (vis-pick-ref val above bw-max drawn-refs)))
+         (cond
+           ((and compact above)
+            (vis-pick-fitting (list "too large to show on a linear chart" "too large for linear" "too large")
+              note-fs bw-max))
+           (compact
+            (vis-pick-fitting (list "too small to show on a linear chart" "too small for linear" "too small")
+              note-fs bw-max))
+           ((null ref)
+            (vis-pick-fitting
+              (list "gap too large to show on a linear chart" "gap too large for a linear chart" "gap too large")
+              note-fs bw-max))
+           (t
+            (let* ((rv (at ref 0))
+                   (rlbl (vis-note-label (at ref 1)))
+                   (ratio (if above (f64/ val rv) (f64/ rv val)))
+                   (mult (if (and (f64-finite-p ratio) (f64-ge ratio 1.0051)) (ml-fmt-x2 ratio) nil))
+                   (verb (if above above-verb below-verb))
+                   (head (cat mult " " verb " " rlbl " " (u-mdot) " "))
+                   (gap-p (vis-ratio-exceeds-p val rv above (f64/ bw-max (vis-min-px))))
+                   (why (cond
+                          (gap-p (list "gap too large for a linear chart" "gap too large for linear" "gap too large"))
+                          (above (list "too large to show on this linear chart" "too large for this chart" "too large"))
+                          (t (list "too small to show on this linear chart" "too small for this chart" "too small")))))
+              (cond
+                ((and (not (null mult)) (not (equal mult "n/a")))
+                 (vis-pick-fitting
+                   (append (lmap (lambda (w) (cat head w)) why) (list (car why) (list-last why)))
+                   note-fs bw-max))
+                (above
+                 (vis-pick-fitting
+                   (list "gap too large to show on a linear chart" "gap too large for a linear chart" "gap too large")
+                   note-fs bw-max))
+                (t
+                 (vis-pick-fitting
+                   (list "too small to show on a linear chart" "too small for a linear chart" "too small")
+                   note-fs bw-max))))))))))
+
+  ;; Picks the first string in cands whose UTF-8 char length is <= lim, or the last candidate.
+  (def- vis-pick-char-limit (cands lim)
+    (cond
+      ((null cands) "")
+      ((null (cdr cands)) (car cands))
+      ((fx<= (utf8-char-len (car cands)) lim) (car cands))
+      (t (vis-pick-char-limit (cdr cands) lim))))
+
+  ;; Builds a panel subtitle noting verbal rows within panel width bounds (<= 59 chars normal, <= 37 compact).
+  (def vis-panel-subtitle (base-sub verbal-names dir-label compact compact-reason mdot-sep)
+    (if (null verbal-names)
+      base-sub
+      (let* ((has-dup (vis-has-dup-p verbal-names))
+             (names (vis-join-names verbal-names))
+             (cnt (length verbal-names))
+             (cnt-lbl (cat (str cnt) (if (= cnt 1) " row" " rows")))
+             (lim (if compact 37 59))
+             (cands
+               (cond
+                 (compact
+                  (keep-some
+                    (list (if has-dup nil (cat "Linear" mdot-sep names " as text (" compact-reason ")"))
+                          (cat "Linear" mdot-sep cnt-lbl " as text (" compact-reason ")")
+                          (cat "Linear" mdot-sep cnt-lbl " as text"))))
+                 ((fx> (len dir-label) 0)
+                  (keep-some
+                    (list (if has-dup nil (cat "Linear" mdot-sep dir-label mdot-sep names " as text (gap too large)"))
+                          (if has-dup nil (cat "Linear" mdot-sep dir-label mdot-sep names " as text (off-scale)"))
+                          (if has-dup nil (cat "Linear" mdot-sep names " as text (gap too large)"))
+                          (cat "Linear" mdot-sep dir-label mdot-sep cnt-lbl " as text (gap too large)")
+                          (cat "Linear" mdot-sep cnt-lbl " as text (gap too large)"))))
+                 (t
+                  (keep-some
+                    (list (if has-dup nil (cat "Linear scale" mdot-sep names " as text (gap too large)"))
+                          (if has-dup nil (cat "Linear" mdot-sep names " as text (gap too large)"))
+                          (cat "Linear scale" mdot-sep cnt-lbl " as text (gap too large)")
+                          (cat "Linear" mdot-sep cnt-lbl " as text")))))))
+        (vis-pick-char-limit cands lim))))
+
+  ;; Formats a millisecond value for axis charts, using scientific notation for extreme values >= 1e9.
+  (def- fmt-axis-ms (v)
+    (if (f64-ge v 1.0e9) (conc-fmt-sci v "ms") (cat (fmt1c v) " ms")))
+
+  ;; Partitions positive #(val short-lbl is-alien) rows into (drawn-refs . verbal-names) against visibility window win.
+  (def vis-partition-rows (items win drawn-rev verb-rev)
+    (if (null items)
+      (cons (reverse drawn-rev) (reverse verb-rev))
+      (let* ((it (car items))
+             (v (at it 0))
+             (lbl (at it 1))
+             (al (at it 2)))
+        (if (vis-in-window-p v win)
+          (vis-partition-rows (cdr items) win (cons (vec v lbl al) drawn-rev) verb-rev)
+          (vis-partition-rows (cdr items) win drawn-rev (cons lbl verb-rev))))))
+
+  ;; Emits a verbal track-panel row (label, right-aligned value, italic comparison note, zero bar rects).
+  (def emit-verbal-track-row (px panel-w y label val-str note lfs lfw lcol vfs vfw vcol note-off note-fs acc)
+    (let* ((bx (f64+ px 14.0))
+           (bw-max (f64- panel-w 28.0)))
+      (push-lines
+        (list
+          (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 y)) ("font-size" lfs)
+                            ("font-weight" lfw) ("fill" lcol)) (xesc label))
+          (svg-elem "text" (("x" (fmt1 (f64+ bx bw-max))) ("y" (fmt1 y))
+                            ("text-anchor" "end") ("font-size" vfs)
+                            ("font-weight" vfw) ("fill" vcol)) (xesc val-str))
+          (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 (f64+ y note-off)))
+                            ("font-size" note-fs) ("font-style" "italic")
+                            ("fill" (text-muted))) (xesc note)))
+        acc)))
+
+  ;; Emits vertical gridlines and x-axis tick labels across ticks onto the reversed SVG accumulator.
+  (def- emit-axis-ticks (ticks axis-max left-x plot-w plot-top plot-bottom axis-y acc)
+    (if (null ticks)
+      acc
+      (let* ((tick (car ticks))
+             (is-last (null (cdr ticks)))
+             (tx (f64+ left-x (f64* (f64/ tick axis-max) plot-w)))
+             (stroke (if (f64= tick 0.0) (border-color) (grid-color)))
+             (tlabel (if is-last (cat (fmt-tick tick) " ms") (fmt-tick tick)))
+             (l1 (svg-empty "line" ("x1" (fmt1 tx)) ("y1" (fmt1 (f64- plot-top 4.0)))
+                            ("x2" (fmt1 tx)) ("y2" (fmt1 (f64+ plot-bottom 4.0)))
+                            ("stroke" stroke) ("stroke-width" "1")))
+             (l2 (svg-elem "text" (("x" (fmt1 tx)) ("y" (fmt1 axis-y)) ("text-anchor" "middle")
+                                   ("font-size" "10.5") ("fill" (text-secondary))) (xesc tlabel))))
+        (emit-axis-ticks (cdr ticks) axis-max left-x plot-w plot-top plot-bottom axis-y
+          (cons l2 (cons l1 acc))))))
+
+  ;; Emits horizontal legend swatches and labels across arm-defs and widths onto acc.
+  (def emit-legend-loop (arm-defs widths lx ly font-sz acc)
+    (if (or (null arm-defs) (null widths))
+      acc
+      (let* ((ad (car arm-defs))
+             (ak (at ad 0))
+             (albl (at ad 1))
+             (lw (f64 (car widths)))
+             (is-alien (s/starts-with ak "alien_"))
+             (l1 (svg-empty "rect" ("x" (fmt1 lx)) ("y" (fmt1 (f64- ly 8.5)))
+                            ("width" "10") ("height" "10") ("rx" "2") ("fill" (arm-color ak))))
+             (l2 (svg-elem "text" (("x" (fmt1 (f64+ lx 14.0))) ("y" (fmt1 ly)) ("font-size" font-sz)
+                                   ("font-weight" (if is-alien "700" "500"))
+                                   ("fill" (if is-alien (text-primary) (text-secondary))))
+                   (xesc albl))))
+        (emit-legend-loop (cdr arm-defs) (cdr widths) (f64+ lx lw) ly font-sz
+          (cons l2 (cons l1 acc))))))
+
+  ;; ===========================================================================
+  ;; Chart 1: Compile Time (All 7 Languages)
+  ;; ===========================================================================
+
+  ;; Collects compile-time chart rows #(ak label sub val) and valid positive f64 values (Node.js/Python have no AOT compile step).
+  (def- collect-compile-rows (arms results rows-rev vals-rev)
+    (if (null arms)
+      (cons (reverse rows-rev) (reverse vals-rev))
+      (let* ((a (car arms))
+             (ak (at a 0))
+             (lbl (at a 1))
+             (sublbl (at a 2))
+             (v0 (if (or (equal ak "python") (equal ak "node")) nil (get-compile-ms results ak)))
+             (v (if (and (not (null v0)) (f64> v0 0.0)) v0 nil))
+             (row (vec ak lbl sublbl v))
+             (v2 (if (null v) vals-rev (cons v vals-rev))))
+        (collect-compile-rows (cdr arms) results (cons row rows-rev) v2))))
+
+  ;; Emits all compile-time rows (labels, linear bars or verbal out-of-window notes, values, and Alien badges) for Chart 1.
+  (def- emit-compile-rows (rows idx left-x plot-w plot-top bar-h bar-pitch axis-max win drawn-refs w-lim c-c2 c-ro acc)
+    (if (null rows)
+      acc
+      (let* ((row (car rows))
+             (ak (at row 0))
+             (lbl (at row 1))
+             (sublbl (at row 2))
+             (val (at row 3))
+             (by (f64+ plot-top (f64* (f64 idx) bar-pitch)))
+             (cy (f64+ (f64+ by (f64/ bar-h 2.0)) 3.8))
+             (is-alien (s/starts-with ak "alien_"))
+             (acc1 (push-lines
+                     (list
+                       (svg-elem "text" (("x" (fmt1 (f64- left-x 12.0))) ("y" (fmt1 (f64+ by 9.5)))
+                                         ("text-anchor" "end") ("font-size" "11.5")
+                                         ("font-weight" (if is-alien "700" "600"))
+                                         ("fill" (if is-alien (text-primary) (text-secondary))))
+                         (xesc lbl))
+                       (svg-elem "text" (("x" (fmt1 (f64- left-x 12.0))) ("y" (fmt1 (f64+ by 20.5)))
+                                         ("text-anchor" "end") ("font-size" "9.2")
+                                         ("fill" (text-muted)))
+                         (xesc sublbl)))
+                     acc)))
+        (cond
+          ((null val)
+           (let ((na-txt (if (or (equal ak "python") (equal ak "node")) "interpreted (no compile step)" "n/a")))
+             (emit-compile-rows (cdr rows) (fx+ idx 1) left-x plot-w plot-top bar-h bar-pitch
+               axis-max win drawn-refs w-lim c-c2 c-ro
+               (cons (svg-elem "text" (("x" (fmt1 (f64+ left-x 6.0))) ("y" (fmt1 cy))
+                                       ("font-size" "10") ("font-style" "italic") ("fill" (text-muted)))
+                       (xesc na-txt))
+                     acc1))))
+          ((not (vis-in-window-p val win))
+           (let* ((vnote (cat (fmt-axis-ms val) " " (u-mdot) " "
+                              (vis-verbal-note val win drawn-refs "slower than" "faster than" nil
+                                (f64- plot-w 90.0) 9.8))))
+             (emit-compile-rows (cdr rows) (fx+ idx 1) left-x plot-w plot-top bar-h bar-pitch
+               axis-max win drawn-refs w-lim c-c2 c-ro
+               (cons (svg-elem "text" (("x" (fmt1 (f64+ left-x 6.0))) ("y" (fmt1 cy))
+                                       ("font-size" "9.8") ("font-style" "italic") ("fill" (text-muted)))
+                       (xesc vnote))
+                     acc1))))
+          (t
+           (let* ((bw (exact-bar-width (f64* (f64/ val axis-max) plot-w) plot-w))
+                  (vtxt (cat (fmt1c val) " ms"))
+                  (vx (f64+ (f64+ left-x bw) 7.0))
+                  (acc2 (push-lines
+                          (list
+                            (svg-empty "rect" ("x" (fmt1 left-x)) ("y" (fmt1 by)) ("width" (fmt1 bw))
+                                       ("height" (fmt1 bar-h)) ("rx" "3") ("fill" (arm-color ak)))
+                            (svg-elem "text" (("x" (fmt1 vx)) ("y" (fmt1 cy)) ("font-size" "10.5")
+                                              ("font-weight" (if is-alien "700" "500"))
+                                              ("fill" (if is-alien (arm-color "alien_pure") (text-secondary))))
+                              (xesc vtxt)))
+                          acc1))
+                  (badge (if (and is-alien (f64> val 0.0))
+                           (fmt-pct-vs-list val "faster" (list (cons c-c2 "C -O2") (cons c-ro "Rust -O")))
+                           nil))
+                  (acc3 (if (null badge)
+                          acc2
+                          (emit-inline-pill
+                            (f64+ (f64+ vx (f64* (f64 (utf8-char-len vtxt)) 6.5)) 10.0)
+                            (f64+ by 1.5)
+                            (f64+ (f64* (f64 (utf8-char-len badge)) 5.7) 16.0)
+                            (f64- bar-h 3.0) (f64- cy 0.3) "9.5" badge w-lim acc2))))
+             (emit-compile-rows (cdr rows) (fx+ idx 1) left-x plot-w plot-top bar-h bar-pitch
+               axis-max win drawn-refs w-lim c-c2 c-ro acc3)))))))
+
+  ;; Builds Chart 1: Compile Time across all 7 languages.
+  (def build-svg-compile-time (results)
+    (let* ((w 820)
+           (go-ver (get-go-version-short results "go build"))
+           (erl-ver (get-erlang-label results "BEAM OTP"))
+           (node-lbl (get-node-label results))
+           (node-ver (get-node-version results ""))
+           (node-sub (if (fx> (len node-ver) 0) (cat "V8 " node-ver) "V8 runtime"))
+           (py-short (get-py-short results))
+           (arms (list
+                   (vec "alien_pure" "Alien -O1" "static, 0 libc")
+                   (vec "alien_o2" "Alien -O2" "static, 0 libc")
+                   (vec "go" "Go" go-ver)
+                   (vec "c_o0" "C -O0" "gcc -O0")
+                   (vec "rust_o0" "Rust -O0" "rustc -O0")
+                   (vec "c_o2" "C -O2" "gcc -O2")
+                   (vec "erlang" "Erlang (erlc)" erl-ver)
+                   (vec "rust_o" "Rust -O" "rustc -O")
+                   (vec "node" node-lbl node-sub)
+                   (vec "python" "Python" py-short)))
+           (rv (collect-compile-rows arms results nil nil))
+           (rows (car rv))
+           (plot-w 544.0)
+           (vis-items (lfilter-map
+                        (lambda (r)
+                          (let ((v (at r 3)))
+                            (if (pos-f64-p v) (vec v (s/starts-with (at r 0) "alien_")) nil)))
+                        rows))
+           (win (vis-select-window vis-items plot-w t))
+           (drawn-refs (lfilter-map
+                         (lambda (r)
+                           (let ((v (at r 3)))
+                             (if (vis-in-window-p v win)
+                               (vec v (vis-short-label (at r 1)) (s/starts-with (at r 0) "alien_"))
+                               nil)))
+                         rows))
+           (verbal-names (lfilter-map
+                           (lambda (r)
+                             (let ((v (at r 3)))
+                               (if (and (pos-f64-p v) (not (vis-in-window-p v win)))
+                                 (vis-short-label (at r 1))
+                                 nil)))
+                           rows))
+           (ax0 (if (null win) nil (nice-axis-max-opt (cdr win) 5)))
+           (ax (if (null ax0) (nice-axis-max 4000.0 5) ax0))
+           (axis-max (car ax))
+           (ticks (cdr ax))
+           (code (j/jget-map results "code" (map)))
+           (vlocs (lfilter-map
+                    (lambda (k)
+                      (let ((e (jget-raw code k)))
+                        (if (mapp e) (valid-nonneg-int (jget-raw e "loc")) nil)))
+                    (list "alien" "c" "rust" "go" "node" "erlang" "python")))
+           (loc-range (if (>= (length vlocs) 2)
+                        (cat (fmt-int-compact (s/min-i64 vlocs)) (u-ndash)
+                             (fmt-int-compact (s/max-i64 vlocs)) " LOC")
+                        "Mini-Alien core"))
+           (py-ldd (get-compile-ldd results "python" "CPython"))
+           (node-foot (if (fx> (len node-ver) 0) (cat "Node.js (" node-ver ")") "Node.js"))
+           (c-c2 (get-compile-ms results "c_o2"))
+           (c-ro (get-compile-ms results "rust_o"))
+           (left-x 164.0)
+           (bar-h 20.0)
+           (bar-pitch 30.0)
+           (plot-top 72.0)
+           (plot-bottom (f64- (f64+ plot-top (f64* (f64 (length rows)) bar-pitch))
+                              (f64- bar-pitch bar-h)))
+           (axis-y (f64+ plot-bottom 18.0))
+           (footer-y (f64+ axis-y 20.0))
+           (h (f64->int (f64-ceil (f64+ footer-y 14.0))))
+           (title "Compile Time (ms)")
+           (desc "Horizontal bar chart of compilation time across all 7 languages (lower is better).")
+           (base-sub (cat "Lower is better " (u-mdot) " Mini-Alien core (" loc-range
+                          ") " (u-mdot) " All 7 languages " (u-mdot) " Alien emits static 0-libc ELF64"))
+           (sub-txt (if (null verbal-names)
+                      base-sub
+                      (let ((vnames (vis-join-names verbal-names))
+                            (vcnt (length verbal-names)))
+                        (vis-pick-fitting
+                          (list (cat "Lower is better " (u-mdot) " Mini-Alien core (" loc-range ") " (u-mdot) " "
+                                     vnames " as text (gap too large)")
+                                (cat "Lower is better " (u-mdot) " " vnames " as text (gap too large)")
+                                (cat "Lower is better " (u-mdot) " " (str vcnt)
+                                     (if (= vcnt 1) " row" " rows") " as text (gap too large)"))
+                          11.5 776.0))))
+           (sub-xml (xesc sub-txt))
+           (acc1 (svg-divider w "60" (svg-card-head w h title desc title "16" sub-xml "11.5")))
+           (acc2 (emit-axis-ticks ticks axis-max left-x plot-w plot-top plot-bottom axis-y acc1))
+           (acc3 (emit-compile-rows rows 0 left-x plot-w plot-top bar-h bar-pitch
+                   axis-max win drawn-refs (f64 (- w 16)) c-c2 c-ro acc2))
+           (foot (svg-elem "text" (("x" "22") ("y" (fmt1 footer-y)) ("font-size" "10") ("fill" (text-muted)))
+                   "Source: bench/results.json " (u-mdot) " " (xesc node-foot)
+                   " &amp; Python (" (xesc py-ldd) ") are interpreted (no AOT compile step)")))
+      (svg-finish (cons foot acc3))))
+
+  ;; ===========================================================================
+  ;; Chart 2: Runtime Comparison (All 7 Languages)
+  ;; ===========================================================================
+
+  ;; Collects #(arm-key label med-ms) rows for one runtime workload group.
+  (def- collect-arm-workload-rows (arms results wkey rows-rev)
+    (if (null arms)
+      (reverse rows-rev)
+      (let* ((a (car arms))
+             (ak (at a 0))
+             (lbl (at a 1))
+             (v (get-workload-ms results wkey ak)))
+        (collect-arm-workload-rows (cdr arms) results wkey (cons (vec ak lbl v) rows-rev)))))
+
+  ;; Collects runtime chart groups with per-group linear visibility windows, axes, and callout badges.
+  (def- collect-steady-groups (wdefs arms results plot-w groups-rev)
+    (if (null wdefs)
+      (reverse groups-rev)
+      (let* ((wd (car wdefs))
+             (wkey (at wd 0))
+             (wlabel (at wd 1))
+             (wsub (at wd 2))
+             (cmp-arm (at wd 3))
+             (cmp-label (at wd 4))
+             (rows (collect-arm-workload-rows arms results wkey nil))
+             (vis-items (lfilter-map
+                          (lambda (r)
+                            (let ((v (at r 2)))
+                              (if (pos-f64-p v) (vec v (s/starts-with (at r 0) "alien_")) nil)))
+                          rows))
+             (win (vis-select-window vis-items plot-w t))
+             (drawn-refs (lfilter-map
+                           (lambda (r)
+                             (let ((v (at r 2)))
+                               (if (vis-in-window-p v win)
+                                 (vec v (vis-short-label (at r 1)) (s/starts-with (at r 0) "alien_"))
+                                 nil)))
+                           rows))
+             (verbal-names (lfilter-map
+                             (lambda (r)
+                               (let ((v (at r 2)))
+                                 (if (and (pos-f64-p v) (not (vis-in-window-p v win)))
+                                   (vis-short-label (at r 1))
+                                   nil)))
+                             rows))
+             (ax0 (if (null win) nil (nice-axis-max-opt (cdr win) 5)))
+             (ax (if (null ax0) (nice-axis-max 600.0 5) ax0))
+             (axis-max (car ax))
+             (ticks (cdr ax))
+             (a2 (get-workload-ms results wkey "alien_o2"))
+             (cmp-v (get-workload-ms results wkey cmp-arm))
+             (pct (fmt-pct-better a2 cmp-v))
+             (badge (if (not (null pct))
+                      (cat pct " faster vs " cmp-label)
+                      nil))
+             (grp (vec wlabel wsub rows badge axis-max ticks win drawn-refs verbal-names)))
+        (collect-steady-groups (cdr wdefs) arms results plot-w (cons grp groups-rev)))))
+
+  ;; Emits all bar or verbal rows inside one runtime workload group.
+  (def- emit-steady-bars (rows bi gy left-x plot-w bar-h bar-pitch axis-max win drawn-refs w-lim badge acc)
+    (if (null rows)
+      acc
+      (let* ((ent (car rows))
+             (ak (at ent 0))
+             (val (at ent 2))
+             (by (f64+ gy (f64* (f64 bi) bar-pitch)))
+             (cy (f64+ (f64+ by (f64/ bar-h 2.0)) 3.2))
+             (is-alien (s/starts-with ak "alien_")))
+        (cond
+          ((null val)
+           (emit-steady-bars (cdr rows) (fx+ bi 1) gy left-x plot-w bar-h bar-pitch
+             axis-max win drawn-refs w-lim badge
+             (cons (svg-elem "text" (("x" (fmt1 (f64+ left-x 6.0))) ("y" (fmt1 cy))
+                                     ("font-size" "9.8") ("font-style" "italic") ("fill" (text-muted)))
+                     "n/a")
+                   acc)))
+          ((and (f64> val 0.0) (not (vis-in-window-p val win)))
+           (let ((vnote (cat (fmt-axis-ms val) " " (u-mdot) " "
+                             (vis-verbal-note val win drawn-refs "slower than" "faster than" nil
+                               (f64- plot-w 90.0) 9.4))))
+             (emit-steady-bars (cdr rows) (fx+ bi 1) gy left-x plot-w bar-h bar-pitch
+               axis-max win drawn-refs w-lim badge
+               (cons (svg-elem "text" (("x" (fmt1 (f64+ left-x 6.0))) ("y" (fmt1 cy))
+                                       ("font-size" "9.4") ("font-style" "italic") ("fill" (text-muted)))
+                       (xesc vnote))
+                     acc))))
+          (t
+           (let* ((is-zero (f64= val 0.0))
+                  (bw (if is-zero
+                        0.0
+                        (exact-bar-width (f64* (f64/ val axis-max) plot-w) plot-w)))
+                  (vtxt (cat (fmt1c val) " ms"))
+                  (vx (f64+ (f64+ left-x bw) 6.0))
+                  (bar-el (if is-zero
+                            (svg-empty "line" ("x1" (fmt1 (f64+ left-x 0.5))) ("y1" (fmt1 by))
+                                       ("x2" (fmt1 (f64+ left-x 0.5))) ("y2" (fmt1 (f64+ by bar-h)))
+                                       ("stroke" (arm-color ak)) ("stroke-width" "1"))
+                            (svg-empty "rect" ("x" (fmt1 left-x)) ("y" (fmt1 by)) ("width" (fmt1 bw))
+                                       ("height" (fmt1 bar-h)) ("rx" "2.5") ("fill" (arm-color ak)))))
+                  (acc1 (push-lines
+                          (list
+                            bar-el
+                            (svg-elem "text" (("x" (fmt1 vx)) ("y" (fmt1 cy)) ("font-size" "9.8")
+                                              ("font-weight" (if is-alien "700" "500"))
+                                              ("fill" (if is-alien (arm-color "alien_pure") (text-secondary))))
+                              (xesc vtxt)))
+                          acc))
+                  (acc2 (if (and (equal ak "alien_o2") (not (null badge)))
+                          (emit-inline-pill
+                            (f64+ vx (f64+ (f64* (f64 (utf8-char-len vtxt)) 6.0) 9.0))
+                            (f64- by 1.0)
+                            (f64+ (f64* (f64 (utf8-char-len badge)) 5.5) 14.0)
+                            (f64+ bar-h 2.0) (f64- cy 0.2) "9.0" badge w-lim acc1)
+                          acc1)))
+             (emit-steady-bars (cdr rows) (fx+ bi 1) gy left-x plot-w bar-h bar-pitch
+               axis-max win drawn-refs w-lim badge acc2)))))))
+
+  ;; Emits all runtime workload groups with per-group linear axes, dividers, and labels onto acc.
+  (def- emit-steady-groups (groups gi w left-x plot-w plot-top bar-h bar-pitch group-h group-gap acc)
+    (if (null groups)
+      acc
+      (let* ((grp (car groups))
+             (glabel (at grp 0))
+             (gsub (at grp 1))
+             (rows (at grp 2))
+             (badge (at grp 3))
+             (axis-max (at grp 4))
+             (ticks (at grp 5))
+             (win (at grp 6))
+             (drawn-refs (at grp 7))
+             (gy (f64+ plot-top (f64* (f64 gi) (f64+ group-h group-gap))))
+             (gbot (f64+ gy group-h))
+             (acc1 (if (fx> gi 0) (svg-divider w (fmt1 (f64- gy 8.0)) acc) acc))
+             (acc2 (emit-axis-ticks ticks axis-max left-x plot-w gy gbot (f64+ gbot 13.0) acc1))
+             (mid-y (f64+ gy (f64/ group-h 2.0))))
+        (->>
+          (push-lines
+            (list
+              (svg-elem "text" (("x" (fmt1 (f64- left-x 12.0))) ("y" (fmt1 (f64- mid-y 4.0)))
+                                ("text-anchor" "end") ("font-size" "12") ("font-weight" "700")
+                                ("fill" (text-primary))) (xesc glabel))
+              (svg-elem "text" (("x" (fmt1 (f64- left-x 12.0))) ("y" (fmt1 (f64+ mid-y 11.0)))
+                                ("text-anchor" "end") ("font-size" "10") ("fill" (text-secondary)))
+                (xesc gsub)))
+            acc2)
+          (emit-steady-bars rows
+            0
+            gy
+            left-x
+            plot-w
+            bar-h
+            bar-pitch
+            axis-max
+            win
+            drawn-refs
+            (f64 (- w 16))
+            badge)
+          (emit-steady-groups (cdr groups)
+            (fx+ gi 1)
+            w
+            left-x
+            plot-w
+            plot-top
+            bar-h
+            bar-pitch
+            group-h
+            group-gap)))))
+
+  ;; Builds Chart 2: Runtime Comparison across all 7 languages (8 bars per workload, per-workload linear scale).
+  (def build-svg-steady-state (results)
+    (let* ((w 820)
+           (go-ver (get-go-version-short results "go"))
+           (erl-ver (get-erlang-label results "BEAM OTP"))
+           (node-lbl (get-node-label results))
+           (node-ver (get-node-version results ""))
+           (py-short (get-py-short results))
+           (arms (list
+                   (vec "alien_pure" "Alien -O1")
+                   (vec "alien_o2" "Alien -O2")
+                   (vec "c_o2" "C -O2")
+                   (vec "go" (conc-legend-label "Go" go-ver 9))
+                   (vec "rust_o" "Rust -O")
+                   (vec "node" node-lbl)
+                   (vec "erlang" "Erlang")
+                   (vec "python" "Python")))
+           (pa-kv (parse-out-kv (get-workload-out results "parse_audit")))
+           (pb-kv (parse-out-kv (get-workload-out results "parallel_batch")))
+           (pa-nodes (j/jget-int pa-kv "nodes" 0))
+           (pa-sub (if (> pa-nodes 0) (cat (fmt-count-short pa-nodes) " nodes") "Mini-Alien corpus"))
+           (pb-files (j/jget-int pb-kv "files" 56))
+           (pb-sub (cat (str pb-files) " files " (u-mdot) " 4 cores"))
+           (wdefs (list
+                    (vec "parse_audit" "parse-audit" pa-sub "rust_o" "Rust -O")
+                    (vec "eval_symbolic" "eval-symbolic" "50k TCO + HAMT" "go" "Go")
+                    (vec "parallel_batch" "parallel-batch" pb-sub "rust_o" "Rust -O")))
+           (left-x 160.0)
+           (plot-w 544.0)
+           (groups (collect-steady-groups wdefs arms results plot-w nil))
+           (bar-h 10.5)
+           (bar-pitch 13.5)
+           (group-h (f64- (f64* (f64 (length arms)) bar-pitch) (f64- bar-pitch bar-h)))
+           (group-gap 30.0)
+           (plot-top 86.0)
+           (ng (length groups))
+           (plot-bottom (f64+ plot-top
+                              (f64+ (f64* (f64 ng) group-h)
+                                    (f64* (f64 (- ng 1)) group-gap))))
+           (footer-y (f64+ plot-bottom 32.0))
+           (h (f64->int (f64-ceil (f64+ footer-y 14.0))))
+           (title "Runtime Comparison (ms)")
+           (desc "Grouped horizontal bar chart of runtime in milliseconds across all 7 languages (lower is better).")
+           (has-verbal (not (null (lfilter-map (lambda (g) (if (null (at g 8)) nil t)) groups))))
+           (sub-xml (if has-verbal
+                      (cat "Lower is better " (u-mdot) " Median of 5 runs " (u-mdot)
+                           " Per-workload linear scale (off-scale rows as text) " (u-mdot) " Bit-for-bit identical stdout")
+                      (cat "Lower is better " (u-mdot) " Median of 5 runs " (u-mdot)
+                           " All 7 languages (per-workload linear scale) " (u-mdot) " Bit-for-bit identical stdout")))
+           (acc1 (svg-card-head w h title desc title "16" sub-xml "11.5"))
+           (acc2 (emit-legend-loop arms (list 86 86 64 116 74 110 70 68) 22.0 65.0 "10.2" acc1))
+           (acc3 (svg-divider w "76" acc2))
+           (acc4 (emit-steady-groups groups 0 w left-x plot-w plot-top
+                   bar-h bar-pitch group-h group-gap acc3))
+           (node-f (if (fx> (len node-ver) 0) (cat "Node.js (" node-ver ")") "Node.js"))
+           (foot (svg-elem "text" (("x" "22") ("y" (fmt1 footer-y)) ("font-size" "9.6") ("fill" (text-muted)))
+                   "Source: bench/results.json " (u-mdot) " " (xesc node-f) " " (u-mdot) " Erlang ("
+                   (xesc erl-ver) ", +S 4:4) " (u-mdot) " Python (" (xesc py-short) ") " (u-mdot)
+                   " live-codegen in table below")))
+      (svg-finish (cons foot acc4))))
+
+  ;; ===========================================================================
+  ;; Chart 3: Formal Verifiability with Lean 4 (3-Panel)
+  ;; ===========================================================================
+
+  ;; Emits a rounded panel card with title and subtitle onto acc.
+  (def emit-panel-frame (px panel-y panel-w panel-h title subtitle acc)
+    (push-lines
+      (list
+        (svg-empty "rect" ("x" (fmt1 px)) ("y" (fmt1 panel-y)) ("width" (fmt1 panel-w))
+                   ("height" (fmt1 panel-h)) ("rx" "8") ("fill" (panel-bg))
+                   ("stroke" (border-color)) ("stroke-width" "1"))
+        (svg-elem "text" (("x" (fmt1 (f64+ px 14.0))) ("y" (fmt1 (f64+ panel-y 22.0)))
+                          ("font-size" "12.5") ("font-weight" "700") ("fill" (text-primary)))
+          (xesc title))
+        (svg-elem "text" (("x" (fmt1 (f64+ px 14.0))) ("y" (fmt1 (f64+ panel-y 37.0)))
+                          ("font-size" "10") ("fill" (text-secondary)))
+          (xesc subtitle)))
+      acc))
+
+  ;; Emits one verification-panel track bar (with honest 1px zero tick and optional note) onto acc.
+  (def- emit-verif-track-bar (px panel-w y label val-str val vmax color bold note compact acc)
+    (let* ((bw-max (f64- panel-w 28.0))
+           (fs (if compact "10.5" "11"))
+           (ty-off (if compact 5.0 6.0))
+           (th (if compact 9.0 11.0))
+           (fill-w (if (and (not (null val)) (f64> vmax 0.0))
+                     (cond
+                       ((f64= val 0.0) 0.0)
+                       ((f64> val 0.0) (exact-bar-width (f64* (f64/ val vmax) bw-max) bw-max))
+                       (t nil))
+                     nil))
+           (acc2 (emit-track-bar px panel-w y label val-str fill-w color fs
+                   (if bold "700" "600") (if bold (text-primary) (text-secondary))
+                   fs "700" (if bold (arm-color "alien_pure") (text-primary))
+                   ty-off th "3" acc)))
+      (if (and (stringp note) (fx> (len note) 0))
+        (cons (svg-elem "text" (("x" (fmt1 (f64+ px 14.0))) ("y" (fmt1 (f64+ (f64+ (f64+ y ty-off) th) 13.0)))
+                                ("font-size" "9.5") ("fill" (text-secondary)))
+                (xesc note))
+              acc2)
+        acc2)))
+
+  ;; Emits a full-width callout pill at the bottom of a verification panel.
+  (def- emit-verif-panel-badge (px panel-y panel-w panel-h text acc)
+    (emit-panel-badge px panel-y panel-w panel-h 34.0 "22" "5" "0.9" 14.5 "10.2"
+      (badge-bg) (badge-border) (badge-text) text acc))
+
+  ;; Emits all 7 language static-hazard rows (zero tick for 0, bars inside win, verbal note outside win) into Panel 3.
+  (def emit-haz-rows (rows idx p3 panel-y panel-w win drawn-refs acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (lbl (at r 0))
+             (hv (at r 1))
+             (col (at r 2))
+             (bold (at r 3))
+             (ry (f64+ (f64+ panel-y 56.0) (f64* (f64 idx) 28.5)))
+             (bw-max (f64- panel-w 28.0))
+             (fv (if (null hv) nil (int->finite-f64-opt hv)))
+             (vstr (if (null hv) "n/a" (fmt-int-compact hv)))
+             (acc1 (if (and (pos-int-p hv) (not (vis-in-window-p fv win)))
+                     (emit-verbal-track-row p3 panel-w ry lbl vstr
+                       (vis-verbal-note fv win drawn-refs "more than" "below" t bw-max 8.4)
+                       "10.5" (if bold "700" "600") (if bold (text-primary) (text-secondary))
+                       "10.5" "700" (if bold (arm-color "alien_pure") (text-primary))
+                       12.5 "8.4" acc)
+                     (emit-verif-track-bar p3 panel-w ry lbl vstr
+                       fv
+                       (if (null win) 1.0 (cdr win))
+                       col bold nil t acc))))
+        (emit-haz-rows (cdr rows) (fx+ idx 1) p3 panel-y panel-w win drawn-refs acc1))))
+
+  ;; Tests whether a 2-row verification pair (Alien vs C11) fits linearly with both positive bars >= 4 px.
+  (def- verif-pair-fits-p (a-val c-val bw-max)
+    (let* ((af (if (pos-int-p a-val) (int->finite-f64-opt a-val) nil))
+           (cf (if (pos-int-p c-val) (int->finite-f64-opt c-val) nil)))
+      (cond
+        ((or (and (pos-int-p a-val) (null af)) (and (pos-int-p c-val) (null cf))) nil)
+        ((and (pos-f64-p af) (pos-f64-p cf)) (vis-pair-fits-p af cf (f64-max af cf) bw-max))
+        (t t))))
+
+  ;; Emits a 2-row verification comparison (Alien vs C11) as linear track bars when both fit >= 4 px, else as verbal rows.
+  (def- emit-verif-pair-body (px panel-y panel-w a-val c-val a-str c-str a-note c-note cmp-word acc)
+    (let* ((bw-max (f64- panel-w 28.0))
+           (af (if (pos-int-p a-val) (int->finite-f64-opt a-val) nil))
+           (cf (if (pos-int-p c-val) (int->finite-f64-opt c-val) nil))
+           (fits (verif-pair-fits-p a-val c-val bw-max)))
+      (if fits
+        (let* ((pmax (f64-max (if (null af) 1.0 af) (if (null cf) 1.0 cf)))
+               (a-fv (if (null a-val) nil (int->finite-f64-opt a-val)))
+               (c-fv (if (null c-val) nil (int->finite-f64-opt c-val)))
+               (acc1 (emit-verif-track-bar px panel-w (f64+ panel-y 72.0) "Alien" a-str
+                       a-fv pmax (arm-color "alien_pure") t a-note nil acc)))
+          (emit-verif-track-bar px panel-w (f64+ panel-y 142.0) "C11 Machine Model" c-str
+            c-fv pmax (arm-color "c_o2") nil c-note nil acc1))
+        (let* ((ratio (cond
+                        ((and (pos-f64-p af) (pos-f64-p cf) (f64< af cf)) (f64/ cf af))
+                        ((and (pos-f64-p af) (pos-f64-p cf) (f64< cf af)) (f64/ af cf))
+                        (t nil)))
+               (who (if (and (pos-f64-p af) (pos-f64-p cf) (f64< cf af)) "C11" "Alien"))
+               (mult (if (and (not (null ratio)) (f64-finite-p ratio) (f64-ge ratio 1.0051))
+                       (ml-fmt-x2 ratio)
+                       nil))
+               (vnote (if (and (not (null mult)) (not (equal mult "n/a")))
+                        (vis-pick-fitting
+                          (list (cat who " " mult " " cmp-word " " (u-mdot) " gap too large for linear")
+                                (cat who " " mult " " cmp-word " " (u-mdot) " gap too large")
+                                "gap too large to show on a linear chart"
+                                "gap too large")
+                          8.6 bw-max)
+                        (vis-pick-fitting
+                          (list "gap too large to show on a linear chart" "gap too large for linear" "gap too large")
+                          8.6 bw-max)))
+               (acc1 (emit-verbal-track-row px panel-w (f64+ panel-y 72.0) "Alien" a-str a-note
+                       "11" "700" (text-primary) "11" "700" (arm-color "alien_pure") 16.0 "9.2" acc))
+               (acc2 (emit-verbal-track-row px panel-w (f64+ panel-y 132.0) "C11 Machine Model" c-str c-note
+                       "11" "600" (text-secondary) "11" "700" (text-primary) 16.0 "9.2" acc1)))
+          (cons (svg-elem "text" (("x" (fmt1 (f64+ px 14.0))) ("y" (fmt1 (f64+ panel-y 182.0)))
+                                  ("font-size" "8.6") ("font-style" "italic") ("fill" (text-muted)))
+                  (xesc vnote))
+                acc2)))))
+
+  ;; Emits Chart 3 Panel 1 (Handwritten Lean 4 Proof LOC) and its comparison badge.
+  (def emit-verif-panel1 (p1 panel-y panel-w panel-h al-total alien-l alien-proof-loc alien-ext-loc alien-ext-ms c-proof-loc acc)
+    (let* ((fits (verif-pair-fits-p alien-proof-loc c-proof-loc (f64- panel-w 28.0)))
+           (p1-sub (cond
+                     ((not fits) (cat "Gap too large " (u-mdot) " shown as text"))
+                     ((not (null al-total)) (cat (str al-total) " universal theorems in Lean 4"))
+                     (t "Universal theorems in Lean 4")))
+           (acc1 (emit-panel-frame p1 panel-y panel-w panel-h "Handwritten Lean 4 Proof LOC" p1-sub acc))
+           (ext-note (cond
+                       ((and (not (null alien-ext-ms)) (not (null alien-ext-loc)))
+                        (cat (fmt1 alien-ext-ms) " ms AST extraction ("
+                             (fmt-int-compact alien-ext-loc) " LOC)"))
+                       ((not (null alien-ext-ms))
+                        (cat (fmt1 alien-ext-ms) " ms mechanical AST extraction"))
+                       ((eq (jget-bool-tri alien-l "mechanical_extraction") 'true)
+                        "Mechanical AST extraction")
+                       (t "n/a")))
+           (acc3 (emit-verif-pair-body p1 panel-y panel-w alien-proof-loc c-proof-loc
+                   (if (null alien-proof-loc) "n/a" (cat (fmt-int-compact alien-proof-loc) " LOC"))
+                   (if (null c-proof-loc) "n/a" (cat (fmt-int-compact c-proof-loc) " LOC"))
+                   ext-note
+                   (if (null c-proof-loc) "n/a" "Manual heap + int64 UB model")
+                   "less" acc1)))
+      (if (and (pos-int-p alien-proof-loc) (not (null c-proof-loc)))
+        (emit-verif-panel-badge p1 panel-y panel-w panel-h
+          (let ((pct (fmt-pct-better alien-proof-loc c-proof-loc)))
+            (cond
+              ((not (null pct)) (cat pct " less handwritten Lean"))
+              ((= c-proof-loc alien-proof-loc)
+               (cat "Equal handwritten Lean (" (fmt-int-compact alien-proof-loc) " LOC)"))
+              (t (cat "Handwritten Lean: " (fmt-int-compact alien-proof-loc) " vs "
+                      (fmt-int-compact c-proof-loc) " LOC"))))
+          acc3)
+        acc3)))
+
+  ;; Emits Chart 3 Panel 2 (Manual Proof Hypotheses) and its comparison badge.
+  (def emit-verif-panel2 (p2 panel-y panel-w panel-h al-total alien-hyps c-hyps acc)
+    (let* ((fits (verif-pair-fits-p alien-hyps c-hyps (f64- panel-w 28.0)))
+           (p2-sub (cond
+                     ((not fits) (cat "Gap too large " (u-mdot) " shown as text"))
+                     ((not (null al-total)) (cat "Preconditions across " (str al-total) " universal thms"))
+                     (t "Explicit proof preconditions")))
+           (acc1 (emit-panel-frame p2 panel-y panel-w panel-h "Manual Proof Hypotheses" p2-sub acc))
+           (al-hyp-note (cond
+                          ((and (not (null alien-hyps)) (= alien-hyps 1))
+                           (cat "k1 " (u-neq) " k2 only (no ptr/alias/UB)"))
+                          ((and (not (null alien-hyps)) (= alien-hyps 0))
+                           "Zero explicit preconditions")
+                          ((not (null alien-hyps)) "Explicit theorem preconditions")
+                          (t "n/a")))
+           (acc3 (emit-verif-pair-body p2 panel-y panel-w alien-hyps c-hyps
+                   (if (null alien-hyps) "n/a" (fmt-int-compact alien-hyps))
+                   (if (null c-hyps) "n/a" (fmt-int-compact c-hyps))
+                   al-hyp-note
+                   (if (null c-hyps) "n/a" "validPtr, nonAliasing, MemFrame, UB")
+                   "fewer" acc1)))
+      (if (and (not (null alien-hyps)) (not (null c-hyps)))
+        (emit-verif-panel-badge p2 panel-y panel-w panel-h
+          (let ((pct (fmt-pct-better alien-hyps c-hyps)))
+            (cond
+              ((and (= alien-hyps 0) (> c-hyps 0))
+               (cat "100% fewer proof preconditions (0 vs " (fmt-int-compact c-hyps) ")"))
+              ((not (null pct)) (cat pct " fewer proof preconditions"))
+              ((= c-hyps alien-hyps)
+               (cat "Equal preconditions (" (fmt-int-compact alien-hyps) " vs "
+                    (fmt-int-compact c-hyps) ")"))
+              (t (cat "Preconditions: " (fmt-int-compact alien-hyps) " vs "
+                      (fmt-int-compact c-hyps)))))
+          acc3)
+        acc3)))
+
+  ;; Emits Chart 3 Panel 3 (7-language static verification hazards), bottom summary strip, and footer.
+  (def- emit-verif-panel3-and-strip (w h p3 panel-y panel-w panel-h surface c-ptrs c-ub total-suite-thms acc)
+    (let* ((haz-rows (lmap
+                       (lambda (sp)
+                         (vec (at sp 1) (compute-static-hazards (jget-raw surface (at sp 0)))
+                              (arm-color (at sp 2)) (at sp 3)))
+                       (list (vec "alien" "Alien" "alien_pure" t)
+                             (vec "erlang" "Erlang (OTP)" "erlang" nil)
+                             (vec "python" "Python" "python" nil)
+                             (vec "rust" "Rust" "rust_o" nil)
+                             (vec "go" "Go" "go" nil)
+                             (vec "node" "Node.js" "node" nil)
+                             (vec "c" "C11" "c_o2" nil))))
+           (bw-max (f64- panel-w 28.0))
+           (vis-items (lfilter-map
+                        (lambda (r)
+                          (let* ((hv (at r 1))
+                                 (fv (if (pos-int-p hv) (int->finite-f64-opt hv) nil)))
+                            (if (not (null fv)) (vec fv (at r 3)) nil)))
+                        haz-rows))
+           (win (vis-select-window vis-items bw-max nil))
+           (drawn-refs (lfilter-map
+                         (lambda (r)
+                           (let* ((hv (at r 1))
+                                  (fv (if (pos-int-p hv) (int->finite-f64-opt hv) nil)))
+                             (if (and (not (null fv)) (vis-in-window-p fv win))
+                               (vec fv (vis-short-label (at r 0)) (at r 3))
+                               nil)))
+                         haz-rows))
+           (verbal-names (lfilter-map
+                           (lambda (r)
+                             (let* ((hv (at r 1))
+                                    (fv (if (pos-int-p hv) (int->finite-f64-opt hv) nil)))
+                               (if (and (pos-int-p hv) (not (vis-in-window-p fv win)))
+                                 (vis-short-label (at r 0))
+                                 nil)))
+                           haz-rows))
+           (has-above (not (null (lfilter-map
+                                   (lambda (r)
+                                     (let* ((hv (at r 1))
+                                            (fv (if (pos-int-p hv) (int->finite-f64-opt hv) nil)))
+                                       (if (and (pos-int-p hv)
+                                                (or (null fv)
+                                                    (and (not (null win)) (f64> fv (cdr win)))))
+                                         t nil)))
+                                   haz-rows))))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (p3-sub (vis-panel-subtitle "7 langs: mut, ptr, alloc, unsafe, FFI, UB"
+                     verbal-names "" t (if has-above "gap too large" "too small") mdot-sep))
+           (acc1 (emit-panel-frame p3 panel-y panel-w panel-h
+                   "Static Verification Hazards" p3-sub acc))
+           (acc2 (emit-haz-rows haz-rows 0 p3 panel-y panel-w win drawn-refs acc1))
+           (strip-y (f64+ (f64+ panel-y panel-h) 12.0))
+           (strip-h 52.0)
+           (c-detail (if (and (not (null c-ptrs)) (not (null c-ub)))
+                       (cat "Manual memory + " (fmt-int-compact c-ptrs) " ptrs + "
+                            (fmt-int-compact c-ub) " UB")
+                       "Manual memory + raw ptrs + UB"))
+           (suite-note (if (pos-int-p total-suite-thms)
+                         (cat " " (u-mdot) " +" (fmt-int-compact total-suite-thms)
+                              " formal security/compiler theorems (0 sorry, 0 sorryAx)")
+                         "")))
+      (push-lines
+        (list
+          (svg-empty "rect" ("x" "22") ("y" (fmt1 strip-y)) ("width" (str (- w 44)))
+                     ("height" (fmt1 strip-h)) ("rx" "6") ("fill" (panel-bg))
+                     ("stroke" (border-color)) ("stroke-width" "1"))
+          (svg-elem "text" (("x" "34") ("y" (fmt1 (f64+ strip-y 20.0)))
+                            ("font-size" "10.2") ("fill" (text-secondary)))
+            "<tspan font-weight=\"700\" fill=\"" (arm-color "alien_pure")
+            "\">Alien: Immutable + Pure-by-default + GC + Lean 4</tspan>  "
+            (u-mdot) "  Erlang: Immutable + GC, no static purity/Lean")
+          (svg-elem "text" (("x" "34") ("y" (fmt1 (f64+ strip-y 39.0)))
+                            ("font-size" "10") ("fill" (text-secondary)))
+            "Go / Node.js / Python: GC, mutable  " (u-mdot)
+            "  Rust: Manual ownership + unsafe/FFI  " (u-mdot) "  C11: " (xesc c-detail))
+          (svg-elem "text" (("x" "22") ("y" (str (- h 12))) ("font-size" "10") ("fill" (text-muted)))
+            "Source: bench/verify/verif_results.json" (xesc suite-note)))
+        acc2)))
+
+  ;; Builds Chart 3: 3-panel Lean 4 Formal Verifiability & Static Verification Hazards comparison.
+  (def build-svg-verification (verif)
+    (let* ((w 820)
+           (h 422)
+           (lean (j/jget-map verif "lean4_formal_verification" (map)))
+           (alien-l (j/jget-map lean "alien" (map)))
+           (c11-l (j/jget-map lean "c11_model" (map)))
+           (surface (j/jget-map verif "static_verification_surface" (map)))
+           (suites (j/jget-map verif "formal_security_suites" (map)))
+           (alien-ext-ms (valid-nonneg-float (jget-raw alien-l "extraction_ms")))
+           (c-surf (j/jget-map surface "c" (map)))
+           (total-suite-thms (valid-nonneg-int (jget-raw suites "total_theorems_verified")))
+           (lean-ver-short (extract-lean-ver-short lean)))
+      (let-jints alien-l
+        ((alien-proof-loc "proofs_lean_loc")
+         (alien-ext-loc "extracted_lean_loc")
+         (alien-hyps "total_hypotheses_7_theorems")
+         (al-proved "core_theorems_proved")
+         (al-total "core_theorems_total")
+         (al-sorry "sorry_count")
+         (al-sorry-ax "sorry_axiom_count"))
+        (let-jints c11-l
+          ((c-proof-loc "model_and_proofs_lean_loc")
+           (c-hyps "total_hypotheses_7_theorems"))
+          (let-jints c-surf
+            ((c-ptrs "raw_ptr_derefs")
+             (c-ub "int64_overflow_ub_sites"))
+            (let* ((subtitle-txt
+                     (cond
+                       ((and (not (null al-proved)) (pos-int-p al-total)
+                             (not (null al-sorry)) (= al-sorry 0)
+                             (or (null al-sorry-ax) (= al-sorry-ax 0)))
+                        (cat "Lower is better " (u-mdot) " " (str al-proved) "/" (str al-total)
+                             " universal theorems kernel-checked (0 sorry, 0 sorryAx) + 7-language static hazard audit"))
+                       ((and (not (null al-proved)) (pos-int-p al-total))
+                        (cat "Lower is better " (u-mdot) " " (str al-proved) "/" (str al-total)
+                             " universal theorems checked + 7-language static hazard audit"))
+                       (t (cat "Lower is better " (u-mdot) " Verification data unavailable (run make verify to populate)"))))
+                   (acc1 (svg-card-head w h
+                           "Formal Verifiability with Lean 4: Why Purity, Immutability & GC Matter"
+                           "Three-panel comparison of handwritten Lean 4 proof LOC, manual proof hypotheses, and static verification hazards across all 7 languages (lower is better)."
+                           (cat "Formal Verifiability with " (xesc lean-ver-short) ": Why Purity, Immutability &amp; GC Matter")
+                           "15.5" (xesc subtitle-txt) "11.5"))
+                   (panel-w 248.0)
+                   (panel-h 266.0)
+                   (panel-y 60.0)
+                   (acc2 (emit-verif-panel1 22.0 panel-y panel-w panel-h al-total alien-l
+                           alien-proof-loc alien-ext-loc alien-ext-ms c-proof-loc acc1))
+                   (acc3 (emit-verif-panel2 286.0 panel-y panel-w panel-h al-total alien-hyps c-hyps acc2))
+                   (acc4 (emit-verif-panel3-and-strip w h 550.0 panel-y panel-w panel-h surface
+                           c-ptrs c-ub total-suite-thms acc3)))
+              (svg-finish acc4)))))))
+
+  ;; ===========================================================================
+  ;; Chart 5: Agent Token Efficiency & Code Compactness
+  ;; ===========================================================================
+
+  ;; Emits a 2-panel horizontal linear track bar row shared by Chart 5 and Chart 6 (exact zero keeps a 1px tick).
+  (def- emit-two-panel-bar (px panel-w y label val-str val vmax color bold font-sz acc)
+    (let* ((bw-max (f64- panel-w 28.0))
+           (fill-w (if (and (not (null val)) (f64-finite-p val))
+                     (cond
+                       ((f64= val 0.0) 0.0)
+                       ((and (f64> val 0.0) (f64> vmax 0.0))
+                        (exact-bar-width (f64* (f64/ val vmax) bw-max) bw-max))
+                       (t nil))
+                     nil)))
+      (emit-track-bar px panel-w y label val-str fill-w color font-sz
+        (if bold "700" "600") (if bold (text-primary) (text-secondary))
+        font-sz "700" (if bold (arm-color "alien_pure") (text-primary))
+        5.5 9.5 "3" acc)))
+
+  ;; Emits a 2-panel bottom highlight badge shared by Chart 5 and Chart 6.
+  (def emit-two-panel-badge (px panel-y panel-w panel-h font-sz text acc)
+    (emit-panel-badge px panel-y panel-w panel-h 30.0 "21" "4" "0.8" 14.0 font-sz
+      (badge-bg) (badge-border) (badge-text) text acc))
+
+  ;; Collects token rows, LOC rows, gzip notes, and lex notes across the 7 languages.
+  (def collect-token-metrics (specs results tok-rev loc-rev gz-rev lex-rev)
+    (if (null specs)
+      (vec (reverse tok-rev) (reverse loc-rev) (reverse gz-rev) (reverse lex-rev))
+      (let* ((sp (car specs))
+             (lkey (at sp 0))
+             (llabel (at sp 1))
+             (col (at sp 2))
+             (bold (at sp 3))
+             (tok (get-code-int results lkey "code_est_llm_tokens" "est_llm_tokens"))
+             (cloc (get-code-int results lkey "code_loc" "loc"))
+             (gz (get-code-int results lkey "code_gzip_bytes" nil))
+             (lex (get-code-int results lkey "code_lex_tokens" "lex_tokens"))
+             (gz2 (if (null gz)
+                    gz-rev
+                    (cons (cons gz (cat llabel " " (fmt1 (f64/ (f64 gz) 1000.0)) " KB")) gz-rev)))
+             (lex2 (if (null lex)
+                     lex-rev
+                     (cons (cons lex (cat llabel " " (fmt-k-exact lex))) lex-rev))))
+        (collect-token-metrics (cdr specs) results
+          (cons (vec lkey llabel tok col bold) tok-rev)
+          (cons (vec lkey llabel cloc col bold) loc-rev)
+          gz2 lex2))))
+
+  ;; Comparator sorting metric rows #(lkey label val col bold) ascending, nil last, Alien first on tie.
+  (def metric-row-le (a b)
+    (let ((va (at a 2))
+          (vb (at b 2)))
+      (cond
+        ((and (null va) (null vb))
+         (<= (if (equal (at a 0) "alien") 0 1) (if (equal (at b 0) "alien") 0 1)))
+        ((null va) nil)
+        ((null vb) t)
+        ((< va vb) t)
+        ((> va vb) nil)
+        (t (<= (if (equal (at a 0) "alien") 0 1) (if (equal (at b 0) "alien") 0 1))))))
+
+  ;; Comparator sorting (int-val . label) pairs ascending by integer key.
+  (def- int-pair-le (a b)
+    (<= (car a) (car b)))
+
+  ;; Emits all 7 metric rows (bars inside win, verbal note outside win, 1px zero tick for 0) into one Chart 4 panel.
+  (def emit-token-panel-rows (rows idx px panel-y panel-w win drawn-refs unit acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (lbl (at r 1))
+             (v (at r 2))
+             (bold (at r 4))
+             (ry (f64+ (f64+ panel-y 56.0) (f64* (f64 idx) 28.0)))
+             (bw-max (f64- panel-w 28.0))
+             (fv (if (null v) nil (int->finite-f64-opt v)))
+             (vstr (if (null v) "n/a" (cat (fmt-int-compact v) " " unit)))
+             (acc1 (if (and (pos-int-p v) (not (vis-in-window-p fv win)))
+                     (emit-verbal-track-row px panel-w ry lbl vstr
+                       (vis-verbal-note fv win drawn-refs "more than" "fewer than" nil bw-max 8.8)
+                       "10.6" (if bold "700" "600") (if bold (text-primary) (text-secondary))
+                       "10.6" "700" (if bold (arm-color "alien_pure") (text-primary))
+                       13.0 "8.8" acc)
+                     (emit-two-panel-bar px panel-w ry lbl vstr
+                       fv
+                       (if (null win) 1.0 (cdr win))
+                       (at r 3) bold "10.6" acc))))
+        (emit-token-panel-rows (cdr rows) (fx+ idx 1) px panel-y panel-w win drawn-refs unit acc1))))
+
+  ;; Builds Chart 4: Agent Token Efficiency & Code Compactness across all 7 languages.
+  (def build-svg-tokens (results)
+    (let* ((w 820)
+           (h 400)
+           (lang-specs (list
+                         (vec "alien" "Alien" (arm-color "alien_pure") t)
+                         (vec "python" "Python" (arm-color "python") nil)
+                         (vec "erlang" "Erlang" (arm-color "erlang") nil)
+                         (vec "node" "Node.js" (arm-color "node") nil)
+                         (vec "go" "Go" (arm-color "go") nil)
+                         (vec "rust" "Rust" (arm-color "rust_o") nil)
+                         (vec "c" "C11" (arm-color "c_o2") nil)))
+           (cm (collect-token-metrics lang-specs results nil nil nil nil))
+           (tok-rows (sort-by (at cm 0) metric-row-le))
+           (loc-rows (sort-by (at cm 1) metric-row-le))
+           (gzip-notes (lmap cdr (sort-by (at cm 2) int-pair-le)))
+           (lex-notes (lmap cdr (sort-by (at cm 3) int-pair-le)))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (acc1 (svg-card-head w h
+                   "Agent Token Efficiency & Code Compactness (mini_alien.*, Comments Stripped)"
+                   "Two-panel comparison of estimated LLM tokens and non-comment code LOC across all 7 languages on mini_alien.* (lower is better)."
+                   "Agent Token Efficiency &amp; Code Compactness (mini_alien.*, Comments Stripped)" "15.5"
+                   (cat "Lower is better" mdot-sep "Same 4-workload Mini-Alien core across all 7 languages"
+                        mdot-sep "Comment-stripped code metrics") "11.5"))
+           (panel-w 380.0)
+           (panel-h 290.0)
+           (panel-y 60.0)
+           (p1 22.0)
+           (p2 418.0)
+           (bw-max (f64- panel-w 28.0))
+           (tok-win (vis-select-window
+                      (lfilter-map
+                        (lambda (r)
+                          (let* ((v (at r 2)) (fv (if (pos-int-p v) (int->finite-f64-opt v) nil)))
+                            (if (not (null fv)) (vec fv (at r 4)) nil)))
+                        tok-rows)
+                      bw-max nil))
+           (tok-refs (lfilter-map
+                       (lambda (r)
+                         (let* ((v (at r 2)) (fv (if (pos-int-p v) (int->finite-f64-opt v) nil)))
+                           (if (and (not (null fv)) (vis-in-window-p fv tok-win))
+                             (vec fv (vis-short-label (at r 1)) (at r 4))
+                             nil)))
+                       tok-rows))
+           (tok-vnames (lfilter-map
+                         (lambda (r)
+                           (let* ((v (at r 2)) (fv (if (pos-int-p v) (int->finite-f64-opt v) nil)))
+                             (if (and (pos-int-p v) (not (vis-in-window-p fv tok-win)))
+                               (vis-short-label (at r 1))
+                               nil)))
+                         tok-rows))
+           (acc2 (emit-panel-frame p1 panel-y panel-w panel-h
+                   "Est. LLM Tokens (code bytes / 4)"
+                   (vis-panel-subtitle "Fewer tokens = smaller agent context & lower latency"
+                     tok-vnames "Lower is better" nil "" mdot-sep)
+                   acc1))
+           (acc3 (emit-token-panel-rows tok-rows 0 p1 panel-y panel-w tok-win tok-refs "tok" acc2))
+           (a-tok (get-code-int results "alien" "code_est_llm_tokens" "est_llm_tokens"))
+           (tok-badge (if (pos-int-p a-tok)
+                        (fmt-pct-vs-list a-tok "fewer"
+                          (list (cons (get-code-int results "go" "code_est_llm_tokens" "est_llm_tokens") "Go")
+                                (cons (get-code-int results "rust" "code_est_llm_tokens" "est_llm_tokens") "Rust")
+                                (cons (get-code-int results "c" "code_est_llm_tokens" "est_llm_tokens") "C")))
+                        nil))
+           (acc4 (if (null tok-badge) acc3 (emit-two-panel-badge p1 panel-y panel-w panel-h "9.8" tok-badge acc3)))
+           (loc-win (vis-select-window
+                      (lfilter-map
+                        (lambda (r)
+                          (let* ((v (at r 2)) (fv (if (pos-int-p v) (int->finite-f64-opt v) nil)))
+                            (if (not (null fv)) (vec fv (at r 4)) nil)))
+                        loc-rows)
+                      bw-max nil))
+           (loc-refs (lfilter-map
+                       (lambda (r)
+                         (let* ((v (at r 2)) (fv (if (pos-int-p v) (int->finite-f64-opt v) nil)))
+                           (if (and (not (null fv)) (vis-in-window-p fv loc-win))
+                             (vec fv (vis-short-label (at r 1)) (at r 4))
+                             nil)))
+                       loc-rows))
+           (loc-vnames (lfilter-map
+                         (lambda (r)
+                           (let* ((v (at r 2)) (fv (if (pos-int-p v) (int->finite-f64-opt v) nil)))
+                             (if (and (pos-int-p v) (not (vis-in-window-p fv loc-win)))
+                               (vis-short-label (at r 1))
+                               nil)))
+                         loc-rows))
+           (acc5 (emit-panel-frame p2 panel-y panel-w panel-h
+                   "Non-Comment Code LOC"
+                   (vis-panel-subtitle "S-expressions + 1-token defaults + GC (no boilerplate)"
+                     loc-vnames "Lower is better" nil "" mdot-sep)
+                   acc4))
+           (acc6 (emit-token-panel-rows loc-rows 0 p2 panel-y panel-w loc-win loc-refs "LOC" acc5))
+           (a-loc (get-code-int results "alien" "code_loc" "loc"))
+           (loc-badge (if (pos-int-p a-loc)
+                        (fmt-pct-vs-list a-loc "less"
+                          (list (cons (get-code-int results "rust" "code_loc" "loc") "Rust")
+                                (cons (get-code-int results "c" "code_loc" "loc") "C")
+                                (cons (get-code-int results "go" "code_loc" "loc") "Go")))
+                        nil))
+           (acc7 (if (null loc-badge) acc6 (emit-two-panel-badge p2 panel-y panel-w panel-h "9.8" loc-badge acc6)))
+           (gz-line (if (null gzip-notes) "Source: bench/results.json"
+                      (cat "Gzip code entropy: " (string-join gzip-notes mdot-sep))))
+           (lex-line (if (null lex-notes) "Source: bench/results.json"
+                       (cat "Lex tokens (parens counted): " (string-join lex-notes mdot-sep))))
+           (acc8 (push-lines
+                   (list
+                     (svg-elem "text" (("x" "22") ("y" (str (- h 28))) ("font-size" "9.2") ("fill" (text-secondary)))
+                       (xesc gz-line))
+                     (svg-elem "text" (("x" "22") ("y" (str (- h 12))) ("font-size" "9.2") ("fill" (text-muted)))
+                       (xesc lex-line)))
+                   acc7)))
+      (svg-finish acc8)))
+
+  ;; ===========================================================================
+  ;; Chart 6: Code & Compiled Binary Footprint
+  ;; ===========================================================================
+
+  ;; Formats a binary-panel row label with optional Go version and formatted ldd tag.
+  (def bin-arm-label (results base arm extra)
+    (let ((tag (fmt-ldd-tag results arm)))
+      (cond
+        ((and (fx> (len extra) 0) (fx> (len tag) 0)) (cat base " (" extra ", " tag ")"))
+        ((fx> (len tag) 0) (cat base " (" tag ")"))
+        (t base))))
+
+  ;; Splits txt into 1 or 2 balanced lines bounded by max-chars (preferring middle-dot then space split).
+  (def- m386-split-space (txt pos best best-diff mid)
+    (let ((hit (string-find txt " " pos)))
+      (if (fx< hit 0)
+        best
+        (let* ((d (if (fx>= hit mid) (fx- hit mid) (fx- mid hit)))
+               (better (or (fx< best 0) (fx< d best-diff))))
+          (m386-split-space txt (fx+ hit 1) (if better hit best) (if better d best-diff) mid)))))
+
+  ;; Wraps txt into 1 or 2 lines of at most max-chars codepoints for mobile-first 386px SVG cards.
+  (def- m386-wrap-lines (txt max-chars)
+    (if (fx<= (utf8-char-len txt) max-chars)
+      (list txt)
+      (let* ((mdot-sep (cat " " (u-mdot) " "))
+             (mhit (string-find txt mdot-sep 0)))
+        (if (fx> mhit 0)
+          (let ((l1 (s/trim (sub txt 0 mhit)))
+                (l2 (s/trim (sub txt (fx+ mhit (len mdot-sep)) (len txt)))))
+            (if (and (fx<= (utf8-char-len l1) max-chars) (fx<= (utf8-char-len l2) max-chars))
+              (list l1 l2)
+              (let ((sp (m386-split-space txt 0 -1 0 (fx/ (len txt) 2))))
+                (if (fx> sp 0)
+                  (list (s/trim (sub txt 0 sp)) (s/trim (sub txt (fx+ sp 1) (len txt))))
+                  (list l1 l2)))))
+          (let ((sp (m386-split-space txt 0 -1 0 (fx/ (len txt) 2))))
+            (if (fx> sp 0)
+              (list (s/trim (sub txt 0 sp)) (s/trim (sub txt (fx+ sp 1) (len txt))))
+              (list txt)))))))
+
+  ;; Emits a 386px mobile-first single-bar row (>= 13px fonts, auto-stacking long label/value pairs).
+  (def- m386-emit-bar-row (y lbl vstr fill-w color bold acc)
+    (let* ((lcol (if bold (text-primary) (text-secondary)))
+           (lfw (if bold "700" "600"))
+           (vcol (if bold (arm-color "alien_pure") (text-primary)))
+           (stacked (fx> (fx+ (utf8-char-len lbl) (utf8-char-len vstr)) 38))
+           (vy (if stacked (f64+ y 18.0) y))
+           (v-el (if stacked
+                   (svg-elem "text" (("x" "16.0") ("y" (fmt1 vy)) ("font-size" "14.0")
+                                     ("font-weight" "700") ("fill" vcol)) (xesc vstr))
+                   (svg-elem "text" (("x" "370.0") ("y" (fmt1 y)) ("text-anchor" "end")
+                                     ("font-size" "14.5") ("font-weight" "700") ("fill" vcol)) (xesc vstr))))
+           (ty (f64+ vy 7.0))
+           (acc1 (push-lines
+                   (list
+                     (svg-elem "text" (("x" "16.0") ("y" (fmt1 y)) ("font-size" "14.5")
+                                       ("font-weight" lfw) ("fill" lcol)) (xesc lbl))
+                     v-el
+                     (svg-empty "rect" ("x" "16.0") ("y" (fmt1 ty)) ("width" "354.0")
+                                ("height" "11.0") ("rx" "4") ("fill" (grid-color))))
+                   acc))
+           (acc2 (if (pos-f64-p fill-w)
+                   (cons (svg-empty "rect" ("x" "16.0") ("y" (fmt1 ty)) ("width" (fmt1 fill-w))
+                                    ("height" "11.0") ("rx" "4") ("fill" color))
+                         acc1)
+                   acc1)))
+      (cons (f64+ ty 30.0) acc2)))
+
+  ;; Emits a 386px mobile-first verbal outlier row (14.5px label/value + 1-or-2-line 13.0px italic note).
+  (def- m386-emit-verbal-row (y lbl vstr note bold acc)
+    (let* ((lcol (if bold (text-primary) (text-secondary)))
+           (lfw (if bold "700" "600"))
+           (vcol (if bold (arm-color "alien_pure") (text-primary)))
+           (stacked (fx> (fx+ (utf8-char-len lbl) (utf8-char-len vstr)) 38))
+           (vy (if stacked (f64+ y 18.0) y))
+           (v-el (if stacked
+                   (svg-elem "text" (("x" "16.0") ("y" (fmt1 vy)) ("font-size" "14.0")
+                                     ("font-weight" "700") ("fill" vcol)) (xesc vstr))
+                   (svg-elem "text" (("x" "370.0") ("y" (fmt1 y)) ("text-anchor" "end")
+                                     ("font-size" "14.5") ("font-weight" "700") ("fill" vcol)) (xesc vstr))))
+           (nlines (m386-wrap-lines note 44))
+           (ny1 (f64+ vy 18.0))
+           (acc1 (push-lines
+                   (list
+                     (svg-elem "text" (("x" "16.0") ("y" (fmt1 y)) ("font-size" "14.5")
+                                       ("font-weight" lfw) ("fill" lcol)) (xesc lbl))
+                     v-el)
+                   acc)))
+      (if (null (cdr nlines))
+        (cons (f64+ ny1 23.0)
+          (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 ny1)) ("font-size" "13.0")
+                                  ("font-style" "italic") ("fill" (text-muted))) (xesc (car nlines)))
+                acc1))
+        (let ((ny2 (f64+ ny1 16.5)))
+          (cons (f64+ ny2 23.0)
+            (push-lines
+              (list
+                (svg-elem "text" (("x" "16.0") ("y" (fmt1 ny1)) ("font-size" "13.0")
+                                  ("font-style" "italic") ("fill" (text-muted))) (xesc (car nlines)))
+                (svg-elem "text" (("x" "16.0") ("y" (fmt1 ny2)) ("font-size" "13.0")
+                                  ("font-style" "italic") ("fill" (text-muted))) (xesc (cadr nlines))))
+              acc1))))))
+
+  ;; Emits a 386px mobile-first 1-or-2-line 13.5px bold callout badge pill, returning (cons next-y acc).
+  (def- m386-emit-badge (txt positive y acc)
+    (if (null txt)
+      (cons y acc)
+      (let* ((bg (if positive (badge-bg) "#f1f5f9"))
+             (bd (if positive (badge-border) "#cbd5e1"))
+             (fg (if positive (badge-text) "#475569"))
+             (lines (m386-wrap-lines txt 40))
+             (by (f64- y 6.0)))
+        (if (null (cdr lines))
+          (cons (f64+ by 42.0)
+            (push-lines
+              (list
+                (svg-empty "rect" ("x" "16.0") ("y" (fmt1 by)) ("width" "354.0")
+                           ("height" "30.0") ("rx" "6") ("fill" bg) ("stroke" bd) ("stroke-width" "0.9"))
+                (svg-elem "text" (("x" "193.0") ("y" (fmt1 (f64+ by 19.5))) ("text-anchor" "middle")
+                                  ("font-size" "13.5") ("font-weight" "700") ("fill" fg)) (xesc (car lines))))
+              acc))
+          (cons (f64+ by 60.0)
+            (push-lines
+              (list
+                (svg-empty "rect" ("x" "16.0") ("y" (fmt1 by)) ("width" "354.0")
+                           ("height" "48.0") ("rx" "6") ("fill" bg) ("stroke" bd) ("stroke-width" "0.9"))
+                (svg-elem "text" (("x" "193.0") ("y" (fmt1 (f64+ by 19.5))) ("text-anchor" "middle")
+                                  ("font-size" "13.5") ("font-weight" "700") ("fill" fg)) (xesc (car lines)))
+                (svg-elem "text" (("x" "193.0") ("y" (fmt1 (f64+ by 37.5))) ("text-anchor" "middle")
+                                  ("font-size" "13.5") ("font-weight" "700") ("fill" fg)) (xesc (cadr lines))))
+              acc))))))
+
+  ;; Emits preformatted 386px mobile-first rows #(lbl vstr fv col bold) using visibility window win.
+  (def- m386-emit-rows (rows y win drawn-refs above-v below-v acc)
+    (if (null rows)
+      (cons y acc)
+      (let* ((r (car rows))
+             (lbl (at r 0))
+             (vstr (at r 1))
+             (fv (at r 2))
+             (col (at r 3))
+             (bold (at r 4))
+             (vmax (if (null win) 0.0 (cdr win)))
+             (step (if (and (pos-f64-p fv) (not (vis-in-window-p fv win)))
+                     (m386-emit-verbal-row y lbl vstr
+                       (vis-verbal-note fv win drawn-refs above-v below-v nil 480.0 13.0) bold acc)
+                     (let ((fw (if (and (pos-f64-p fv) (pos-f64-p vmax))
+                                 (exact-bar-width (f64* (f64/ fv vmax) 354.0) 354.0)
+                                 nil)))
+                       (m386-emit-bar-row y lbl vstr fw col bold acc)))))
+        (m386-emit-rows (cdr rows) (car step) win drawn-refs above-v below-v (cdr step)))))
+
+  ;; Emits compact text-only VM/interpreted runtime rows #(lbl vstr) below native bars, auto-stacking long pairs.
+  (def- m386-emit-vm-rows (rows y acc)
+    (if (null rows)
+      (cons (f64+ y 6.0) acc)
+      (let* ((r (car rows))
+             (lbl (at r 0))
+             (vstr (at r 1))
+             (stacked (fx> (fx+ (utf8-char-len lbl) (utf8-char-len vstr)) 38))
+             (vy (if stacked (f64+ y 17.5) y))
+             (v-el (if stacked
+                     (svg-elem "text" (("x" "16.0") ("y" (fmt1 vy)) ("font-size" "13.5")
+                                       ("font-weight" "600") ("fill" (text-muted))) (xesc vstr))
+                     (svg-elem "text" (("x" "370.0") ("y" (fmt1 y)) ("text-anchor" "end")
+                                       ("font-size" "13.5") ("font-weight" "600") ("fill" (text-muted)))
+                       (xesc vstr))))
+             (acc1 (push-lines
+                     (list
+                       (svg-elem "text" (("x" "16.0") ("y" (fmt1 y)) ("font-size" "14.0")
+                                         ("font-weight" "600") ("fill" (text-secondary))) (xesc lbl))
+                       v-el)
+                     acc)))
+        (m386-emit-vm-rows (cdr rows) (f64+ vy 24.0) acc1))))
+
+  ;; Emits a 386px stacked section heading (16.5px >= 15px mobile floor) plus 1-or-2-line 13.5px subtitle.
+  (def- m386-emit-section-head (y title sub acc)
+    (let* ((slines (m386-wrap-lines sub 44))
+           (acc1 (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 y)) ("font-size" "16.5")
+                                         ("font-weight" "700") ("fill" (text-primary))) (xesc title))
+                       acc)))
+      (if (null (cdr slines))
+        (cons (f64+ y 43.0)
+          (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 (f64+ y 19.0))) ("font-size" "13.5")
+                                  ("fill" (text-secondary))) (xesc (car slines)))
+                acc1))
+        (cons (f64+ y 60.0)
+          (push-lines
+            (list
+              (svg-elem "text" (("x" "16.0") ("y" (fmt1 (f64+ y 19.0))) ("font-size" "13.5")
+                                ("fill" (text-secondary))) (xesc (car slines)))
+              (svg-elem "text" (("x" "16.0") ("y" (fmt1 (f64+ y 36.0))) ("font-size" "13.5")
+                                ("fill" (text-secondary))) (xesc (cadr slines))))
+            acc1)))))
+
+  ;; Computes the dynamic standalone native-binary subtitle from live byte comparisons and off-scale verbal rows.
+  (def native-bin-subtitle (results verbal-names mdot-sep)
+    (let* ((a1 (get-compile-bytes results "alien_pure"))
+           (a2 (get-compile-bytes results "alien_o2"))
+           (al-bs (keep-some (list (if (pos-int-p a1) a1 nil) (if (pos-int-p a2) a2 nil))))
+           (al-min
+             (cond
+               ((null al-bs) nil)
+               ((null (cdr al-bs)) (car al-bs))
+               ((< (car al-bs) (cadr al-bs)) (car al-bs))
+               (t (cadr al-bs))))
+           (al-max (if (null al-bs) nil (s/max-i64 al-bs)))
+           (c-b (get-compile-bytes results "c_o2"))
+           (go-b (get-compile-bytes results "go"))
+           (rs-b (get-compile-bytes results "rust_o"))
+           (beats-go (and (pos-int-p al-max) (pos-int-p go-b) (< al-max go-b)))
+           (beats-rs (and (pos-int-p al-max) (pos-int-p rs-b) (< al-max rs-b)))
+           (base (cond
+                   ((and (pos-int-p al-max) (pos-int-p c-b) (< al-max c-b)
+                         (or (not (pos-int-p go-b)) (< al-max go-b))
+                         (or (not (pos-int-p rs-b)) (< al-max rs-b)))
+                    "Smallest standalone native ELF64")
+                   ((and (pos-int-p al-min) beats-go beats-rs (pos-int-p c-b) (< c-b al-min))
+                    (cat "Compact 0-libc native ELF64" mdot-sep "Smaller than Go & Rust (only C+libc smaller)"))
+                   (t (cat "Static 0-libc native ELF64" mdot-sep "Lower is better")))))
+      (vis-panel-subtitle base verbal-names "Lower is better" nil "" mdot-sep)))
+
+  ;; Builds the dynamic standalone native binary badge comparing Alien static ELF64 against Go, Rust, and C+libc.
+  (def- build-native-bin-badge (results)
+    (let* ((al-bs (keep-some (list (let ((v (get-compile-bytes results "alien_pure"))) (if (pos-int-p v) v nil))
+                                   (let ((v (get-compile-bytes results "alien_o2"))) (if (pos-int-p v) v nil)))))
+           (max-al (if (null al-bs) nil (s/max-i64 al-bs)))
+           (c-b (get-compile-bytes results "c_o2"))
+           (vs (if (null max-al) nil
+                 (fmt-pct-vs-list max-al "smaller"
+                   (list (cons (get-compile-bytes results "go") "Go")
+                         (cons (get-compile-bytes results "rust_o") "Rust")))))
+           (c-note (if (and (pos-int-p max-al) (pos-int-p c-b) (< c-b max-al))
+                     " (only C+libc is smaller)"
+                     "")))
+      (if (null vs) nil (cat "Alien static ELF64: " vs c-note))))
+
+  ;; Builds Chart 5: Mobile-first 386px stacked comparison of Source Size and Standalone Native Binary Size.
+  (def build-svg-code-and-binary (results)
+    (let* ((code (j/jget-map results "code" (map)))
+           (go-ver (get-go-version-short results "go"))
+           (node-lbl (get-node-label results))
+           (py-short (get-py-short results))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (code-rows (lmap
+                        (lambda (sp)
+                          (let* ((e (j/jget-map code (at sp 0) (map)))
+                                 (loc (valid-nonneg-int (jget-raw e "loc")))
+                                 (tok (valid-nonneg-int (jget-raw e "est_llm_tokens")))
+                                 (fv (if (pos-int-p loc) (int->finite-f64-opt loc) nil))
+                                 (vstr (cond
+                                         ((and (pos-int-p loc) (pos-int-p tok))
+                                          (cat (fmt-int-compact loc) " LOC" mdot-sep (fmt-int-compact tok) " tok"))
+                                         ((pos-int-p loc) (cat (fmt-int-compact loc) " LOC"))
+                                         (t "n/a"))))
+                            (vec (at sp 1) vstr fv (arm-color (at sp 2)) (at sp 3))))
+                        (list (vec "alien" "Alien" "alien_pure" t)
+                              (vec "erlang" "Erlang" "erlang" nil)
+                              (vec "python" "Python" "python" nil)
+                              (vec "node" "Node.js" "node" nil)
+                              (vec "rust" "Rust" "rust_o" nil)
+                              (vec "c" "C11" "c_o2" nil)
+                              (vec "go" "Go" "go" nil))))
+           (bin-rows (lmap
+                       (lambda (sp)
+                         (let* ((b (at sp 1))
+                                (fv (if (pos-int-p b) (int->finite-f64-opt b) nil))
+                                (vstr (if (pos-int-p b) (safe-fmt-bytes-si b nil) "n/a")))
+                           (vec (at sp 0) vstr fv (at sp 2) (at sp 3))))
+                       (list
+                         (vec (bin-arm-label results "C -O2" "c_o2" "") (get-compile-bytes results "c_o2") (arm-color "c_o2") nil)
+                         (vec (bin-arm-label results "Alien -O1" "alien_pure" "") (get-compile-bytes results "alien_pure") (arm-color "alien_pure") t)
+                         (vec (bin-arm-label results "Alien -O2" "alien_o2" "") (get-compile-bytes results "alien_o2") (arm-color "alien_o2") t)
+                         (vec (bin-arm-label results "Go" "go" go-ver) (get-compile-bytes results "go") (arm-color "go") nil)
+                         (vec (bin-arm-label results "Rust -O" "rust_o" "") (get-compile-bytes results "rust_o") (arm-color "rust_o") nil))))
+           (erl-b (get-compile-bytes results "erlang"))
+           (erl-vm-str (if (pos-int-p erl-b) (cat (safe-fmt-bytes-si erl-b nil) " + BEAM VM") "needs BEAM VM"))
+           (vm-rows (list (vec "Erlang" erl-vm-str)
+                          (vec node-lbl "needs V8 VM")
+                          (vec (cat "Python (" py-short ")") "needs CPython VM")))
+           (c-vis (lfilter-map (lambda (r) (let ((fv (at r 2))) (if (pos-f64-p fv) (vec fv (vis-short-label (at r 0)) (at r 4)) nil))) code-rows))
+           (c-win (vis-select-window (lmap (lambda (x) (vec (at x 0) (at x 2))) c-vis) 354.0 nil))
+           (c-part (vis-partition-rows c-vis c-win nil nil))
+           (b-vis (lfilter-map (lambda (r) (let ((fv (at r 2))) (if (pos-f64-p fv) (vec fv (vis-short-label (at r 0)) (at r 4)) nil))) bin-rows))
+           (b-win (vis-select-window (lmap (lambda (x) (vec (at x 0) (at x 2))) b-vis) 354.0 nil))
+           (b-part (vis-partition-rows b-vis b-win nil nil))
+           (a-loc (get-code-int results "alien" "loc" nil))
+           (p1-badge (if (pos-int-p a-loc)
+                       (let ((s (fmt-pct-vs-list a-loc "smaller"
+                                  (list (cons (get-code-int results "rust" "loc" nil) "Rust")
+                                        (cons (get-code-int results "c" "loc" nil) "C")
+                                        (cons (get-code-int results "go" "loc" nil) "Go")))))
+                         (if (null s) nil (cat "Alien source: " s)))
+                       nil))
+           (p2-badge (build-native-bin-badge results))
+           (s1-h (m386-emit-section-head 29.0 "Source Size (LOC & Est. Tokens)"
+                   (vis-panel-subtitle "1-token defaults + gradual types" (cdr c-part) "Lower is better" nil "" mdot-sep) nil))
+           (s1-r (m386-emit-rows code-rows (car s1-h) c-win (car c-part) "larger than" "smaller than" (cdr s1-h)))
+           (s1-b (m386-emit-badge p1-badge t (car s1-r) (cdr s1-r)))
+           (div-y (f64+ (car s1-b) 6.0))
+           (s2-acc (cons (svg-empty "line" ("x1" "16.0") ("y1" (fmt1 div-y)) ("x2" "370.0") ("y2" (fmt1 div-y))
+                                    ("stroke" (border-color)) ("stroke-width" "1"))
+                         (cdr s1-b)))
+           (s2-h (m386-emit-section-head (f64+ div-y 26.0) "Standalone Native Binary Size"
+                   (native-bin-subtitle results (cdr b-part) mdot-sep) s2-acc))
+           (s2-r (m386-emit-rows bin-rows (car s2-h) b-win (car b-part) "larger than" "smaller than" (cdr s2-h)))
+           (sy (f64- (car s2-r) 8.0))
+           (sep-acc (push-lines
+                      (list
+                        (svg-empty "line" ("x1" "16.0") ("y1" (fmt1 sy)) ("x2" "370.0") ("y2" (fmt1 sy))
+                                   ("stroke" (border-color)) ("stroke-width" "1") ("stroke-dasharray" "3,2"))
+                        (svg-elem "text" (("x" "16.0") ("y" (fmt1 (f64+ sy 16.0))) ("font-size" "13.0")
+                                          ("font-style" "italic") ("fill" (text-muted)))
+                          "VM / interpreted (not standalone native)"))
+                      (cdr s2-r)))
+           (s2-v (m386-emit-vm-rows vm-rows (f64+ sy 37.0) sep-acc))
+           (s2-b (m386-emit-badge p2-badge t (car s2-v) (cdr s2-v)))
+           (foot-y (f64+ (car s2-b) 10.0))
+           (body-rev (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 foot-y)) ("font-size" "13.0")
+                                             ("fill" (text-muted)))
+                             "bench/results.json" mdot-sep "Decimal SI KB/MB")
+                           (cdr s2-b)))
+           (h (f64->int (f64-ceil (f64+ foot-y 16.0))))
+           (head-rev (svg-header-rev 386 h
+                       "Code & Standalone Native Binary Footprint"
+                       "Stacked mobile-first comparison of source size and standalone native executable size across 7 languages (lower is better).")))
+      (svg-finish (append body-rev head-rev))))
+
+  ;; ===========================================================================
+  ;; Chart 6: 6-Language ACR Concurrency Comparison (2x2 Grid)
+  ;; ===========================================================================
+
+  ;; Appends a parenthesized version tag to a legend label when compact enough to fit safely.
+  (def conc-legend-label (base ver max-len)
+    (if (and (stringp ver) (fx> (len ver) 0) (fx<= (len ver) max-len))
+      (cat base " (" ver ")")
+      base))
+
+  ;; Collects 6-language rows #(lkey label val color bold) for one concurrency benchmark panel.
+  (def conc-collect-rows (conc wkey fkey specs acc)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (lkey (at sp 0))
+             (val (get-conc-float conc wkey lkey fkey)))
+        (conc-collect-rows conc wkey fkey (cdr specs)
+          (cons (vec lkey (at sp 1) val (at sp 2) (at sp 3)) acc)))))
+
+  ;; Extracts all non-nil positive float values from collected concurrency panel rows.
+  (def- conc-pos-vals (rows acc)
+    (if (null rows)
+      acc
+      (let ((v (at (car rows) 2)))
+        (conc-pos-vals (cdr rows) (if (pos-f64-p v) (cons v acc) acc)))))
+
+  ;; Emits all 6 language rows (linear bars inside win, verbal comparison note outside win) for one concurrency panel.
+  (def- emit-conc-panel-rows (rows idx px panel-y panel-w win drawn-refs above-verb below-verb fmt-fn acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (lbl (at r 1))
+             (v (at r 2))
+             (bold (at r 4))
+             (ry (f64+ (f64+ panel-y 56.0) (f64* (f64 idx) 28.0)))
+             (bw-max (f64- panel-w 28.0))
+             (vmax (if (null win) 0.0 (cdr win)))
+             (vstr (funcall fmt-fn v))
+             (acc2 (if (and (pos-f64-p v) (not (vis-in-window-p v win)))
+                     (emit-verbal-track-row px panel-w ry lbl vstr
+                       (vis-verbal-note v win drawn-refs above-verb below-verb nil bw-max 8.8)
+                       "10.8" (if bold "700" "600") (if bold (text-primary) (text-secondary))
+                       "10.8" "700" (if bold (arm-color "alien_pure") (text-primary))
+                       13.0 "8.8" acc)
+                     (let ((fill-w (if (and (pos-f64-p v) (f64> vmax 0.0))
+                                     (exact-bar-width (f64* (f64/ v vmax) bw-max) bw-max)
+                                     nil)))
+                       (emit-track-bar px panel-w ry lbl vstr fill-w (at r 3)
+                         "10.8" (if bold "700" "600") (if bold (text-primary) (text-secondary))
+                         "10.8" "700" (if bold (arm-color "alien_pure") (text-primary))
+                         5.5 9.5 "3" acc)))))
+        (emit-conc-panel-rows (cdr rows) (fx+ idx 1) px panel-y panel-w
+          win drawn-refs above-verb below-verb fmt-fn acc2))))
+
+  ;; Joins percentage-faster comparison pairs using lead-sep after the first item and rest-sep after the rest.
+  (def- format-faster-pairs (pairs lead-sep rest-sep first-p acc)
+    (if (null pairs)
+      (string-join (reverse acc) (cat " " (u-mdot) " "))
+      (let* ((pr (car pairs))
+             (seg (cat (car pr) (if first-p lead-sep rest-sep) (cdr pr))))
+        (format-faster-pairs (cdr pairs) lead-sep rest-sep nil (cons seg acc)))))
+
+  ;; Builds a dynamic percent-faster callout badge for a lower-is-better latency panel across all 6 languages, or nil.
+  (def- conc-lower-badge (al go node erl c rust)
+    (if (not (pos-f64-p al))
+      nil
+      (let* ((cr-pair (cond
+                        ((and (pos-f64-p c) (pos-f64-p rust)) (cons (f64-min c rust) "C/Rust"))
+                        ((pos-f64-p c) (cons c "C"))
+                        ((pos-f64-p rust) (cons rust "Rust"))
+                        (t nil)))
+             (cands (keep-some
+                      (list (cons go "Go") (cons node "Node.js") (cons erl "Erlang") cr-pair)))
+             (pairs (lfilter-map
+                      (lambda (pr)
+                        (let ((pct (if (conc-beats-p (car pr) al) (fmt-pct-better al (car pr)) nil)))
+                          (if (null pct) nil (cons pct (cdr pr)))))
+                      cands)))
+        (cond
+          ((null pairs) nil)
+          ((>= (length pairs) 4) (format-faster-pairs pairs " faster: " " " t nil))
+          (t (format-faster-pairs pairs " faster than " " vs " t nil))))))
+
+  ;; Builds a lower-is-better concurrency badge directly from conc, workload key, and metric field key.
+  (def conc-wl-lower-badge (conc wkey fkey)
+    (let ((rk (if (and (equal wkey "churn")
+                       (equal fkey "us_per_actor")
+                       (pos-f64-p (get-conc-float conc wkey "alien" "elapsed_ns")))
+                "elapsed_ns"
+                fkey)))
+      (conc-lower-badge
+        (get-conc-float conc wkey "alien" rk)
+        (get-conc-float conc wkey "go" rk)
+        (get-conc-float conc wkey "node" rk)
+        (get-conc-float conc wkey "erl" rk)
+        (get-conc-float conc wkey "c" rk)
+        (get-conc-float conc wkey "rust" rk))))
+
+  ;; Builds a dynamic multiplier callout badge for the higher-is-better HTTP keep-alive panel, or nil.
+  (def conc-http-badge (al node go erl)
+    (if (not (pos-f64-p al))
+      nil
+      (let ((parts (lfilter-map
+                     (lambda (pr)
+                       (if (conc-beats-p al (car pr))
+                         (cat (fmt-ratio al (car pr) 2) " " (cdr pr))
+                         nil))
+                     (list (cons node "Node.js") (cons go "Go") (cons erl "Erlang")))))
+        (if (null parts)
+          nil
+          (let ((base (string-join parts (cat " " (u-mdot) " "))))
+            (if (fx<= (utf8-char-len base) 42)
+              (cat base " (actor isolation)")
+              base))))))
+
+  ;; Emits one complete concurrency panel card with visibility window, verbal outliers, and optional bottom badge.
+  (def emit-conc-panel (px py panel-w panel-h title subtitle rows higher-better fmt-fn badge acc)
+    (let* ((bw-max (f64- panel-w 28.0))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (vis-items (lfilter-map
+                        (lambda (r) (let ((v (at r 2))) (if (pos-f64-p v) (vec v (at r 1) (at r 4)) nil)))
+                        rows))
+           (win (vis-select-window (lmap (lambda (x) (vec (at x 0) (at x 2))) vis-items) bw-max nil))
+           (part (vis-partition-rows vis-items win nil nil))
+           (dir-lbl (if higher-better "Higher is better" "Lower is better"))
+           (above-v (if higher-better "faster than" "slower than"))
+           (below-v (if higher-better "slower than" "faster than"))
+           (sub2 (vis-panel-subtitle subtitle (cdr part) dir-lbl nil "" mdot-sep))
+           (acc1 (emit-panel-frame px py panel-w panel-h title sub2 acc))
+           (acc2 (emit-conc-panel-rows rows 0 px py panel-w win (car part) above-v below-v fmt-fn acc1)))
+      (if (null badge)
+        acc2
+        (emit-two-panel-badge px py panel-w panel-h "9.2" badge acc2))))
+
+  ;; Builds Chart 6: 2x2 6-language concurrency comparison (Alien ACR vs Go, Erlang, Node.js, C, and Rust).
+  (def build-svg-concurrency (conc)
+    (let* ((w 820)
+           (h 646)
+           (meta (j/jget-map conc "meta" (map)))
+           (workers-v (valid-nonneg-int (jget-raw meta "workers")))
+           (workers (if (pos-int-p workers-v) workers-v 4))
+           (runs-v (valid-nonneg-int (jget-raw meta "runs_per_cell")))
+           (runs (if (pos-int-p runs-v) runs-v 3))
+           (commit (get-conc-meta-str conc "alien_commit" ""))
+           (chk-ok (conc-checksums-verified-p conc))
+           (go-ver (get-conc-ver conc "go" ""))
+           (erl-ver (get-conc-ver conc "erlang" ""))
+           (node-ver (get-conc-ver conc "node" ""))
+           (lang-specs (list
+                         (vec "alien" "Alien ACR" (arm-color "alien_pure") t)
+                         (vec "go" "Go" (arm-color "go") nil)
+                         (vec "erl" "Erlang" (arm-color "erlang") nil)
+                         (vec "node" "Node.js" (arm-color "node") nil)
+                         (vec "c" "C" (arm-color "c_o2") nil)
+                         (vec "rust" "Rust" (arm-color "rust_o") nil)))
+           (legend-arms (list
+                          (vec "alien_pure" "Alien ACR (--acr -O2)")
+                          (vec "go" (conc-legend-label "Go" go-ver 9))
+                          (vec "erlang" (conc-legend-label "Erlang" erl-ver 7))
+                          (vec "node" (conc-legend-label "Node.js" node-ver 8))
+                          (vec "c_o2" "C (pthreads/epoll)")
+                          (vec "rust_o" "Rust (std)")))
+           (pp-rows (conc-collect-rows conc "pingpong" "ns_per_hop" lang-specs nil))
+           (ht-rows (conc-collect-rows conc "http_ka" "req_per_sec" lang-specs nil))
+           (rg-rows (conc-collect-rows conc "ring" "ns_per_hop" lang-specs nil))
+           (ch-rows (conc-collect-rows conc "churn" "us_per_actor" lang-specs nil))
+           (has-any (or (not (null (conc-pos-vals pp-rows nil)))
+                        (not (null (conc-pos-vals ht-rows nil)))
+                        (not (null (conc-pos-vals rg-rows nil)))
+                        (not (null (conc-pos-vals ch-rows nil)))))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (sub-txt (if has-any
+                      (cat "W=" (str workers) " workers" mdot-sep
+                           "Median of " (str runs) " runs" mdot-sep
+                           "Stdlib-only (0 external packages)"
+                           (if chk-ok (cat mdot-sep "Verified identical checksums") ""))
+                      "Concurrency data unavailable (run ./bench/acr/conc_bench/run_conc_bench.sh to populate)"))
+           (title "Concurrency Comparison (Alien ACR vs. Go, Erlang, Node.js, C & Rust)")
+           (desc "Four-panel comparison of actor ping-pong, HTTP/1.1 keep-alive throughput, 1,000-actor ring, and actor churn across Alien ACR, Go, Erlang, Node.js, C, and Rust.")
+           (acc1 (svg-card-head w h title desc (xesc title) "15.0" (xesc sub-txt) "11.2"))
+           (acc2 (emit-legend-loop legend-arms (list 162 110 122 142 140 80) 22.0 65.0 "10.0" acc1))
+           (acc3 (svg-divider w "76" acc2))
+           (panel-w 382.0)
+           (panel-h 256.0)
+           (p1 22.0)
+           (p2 416.0)
+           (y1 86.0)
+           (y2 356.0)
+           (pp-rounds (get-conc-param-int conc "pingpong" "rounds" 100000))
+           (pp-hops (get-conc-param-int conc "pingpong" "hops" (* pp-rounds 2)))
+           (pp-sub (cat (fmt-count-short pp-rounds) " rounds (" (fmt-count-short pp-hops)
+                        " hops)" mdot-sep "Linear scale" mdot-sep "Lower is better"))
+           (acc4 (emit-conc-panel p1 y1 panel-w panel-h "Actor Ping-Pong (ns/hop)" pp-sub
+                   pp-rows nil conc-fmt-ns (conc-wl-lower-badge conc "pingpong" "ns_per_hop") acc3))
+           (ht-clients (get-conc-param-int conc "http_ka" "clients" 64))
+           (ht-reqs (get-conc-param-int conc "http_ka" "reqs_per_client" 200))
+           (ht-sub (cat (str ht-clients) " clients x " (str ht-reqs) " reqs"
+                        mdot-sep "Linear scale" mdot-sep "Higher is better"))
+           (ht-badge (conc-http-badge
+                       (get-conc-float conc "http_ka" "alien" "req_per_sec")
+                       (get-conc-float conc "http_ka" "node" "req_per_sec")
+                       (get-conc-float conc "http_ka" "go" "req_per_sec")
+                       (get-conc-float conc "http_ka" "erl" "req_per_sec")))
+           (acc5 (emit-conc-panel p2 y1 panel-w panel-h "HTTP/1.1 Keep-Alive (req/s)" ht-sub
+                   ht-rows t conc-fmt-rps ht-badge acc4))
+           (rg-n (get-conc-param-int conc "ring" "n" 1000))
+           (rg-m (get-conc-param-int conc "ring" "m" 100))
+           (rg-hops (get-conc-param-int conc "ring" "hops" (* rg-n rg-m)))
+           (rg-title (cat (s/fmt-commas rg-n) "-Actor Ring (ns/hop)"))
+           (rg-sub (cat "N=" (s/fmt-commas rg-n) ", M=" (s/fmt-commas rg-m)
+                        " (" (fmt-count-short rg-hops) " hops)"
+                        mdot-sep "Linear scale" mdot-sep "Lower is better"))
+           (acc6 (emit-conc-panel p1 y2 panel-w panel-h rg-title rg-sub
+                   rg-rows nil conc-fmt-ns (conc-wl-lower-badge conc "ring" "ns_per_hop") acc5))
+           (ch-n (get-conc-param-int conc "churn" "n" 10000))
+           (ch-sub (cat (s/fmt-commas ch-n) " spawn+reply+exit"
+                        mdot-sep "Linear scale" mdot-sep "Lower is better"))
+           (acc7 (emit-conc-panel p2 y2 panel-w panel-h "Actor Churn (us/actor)" ch-sub
+                   ch-rows nil conc-fmt-us (conc-wl-lower-badge conc "churn" "us_per_actor") acc6))
+           (fan-n (get-conc-param-int conc "fanout" "green_n" 50000))
+           (commit-tag (if (fx> (len commit) 0) (cat " (" commit ")") ""))
+           (foot (svg-elem "text" (("x" "22") ("y" "632.0") ("font-size" "9.8") ("fill" (text-muted)))
+                   "Source: bench/acr/conc_bench/results.json" (xesc commit-tag) mdot-sep
+                   (fmt-count-short fan-n) " live fanout &amp; VmHWM RSS in table below")))
+      (svg-finish (cons foot acc7))))
+
+  ;; ===========================================================================
+  ;; Charts 7 & 8: Alien-ML vs. PyTorch & Alien-ML Quantized Inference
+  ;; ===========================================================================
+
+  ;; Emits a bottom panel badge in teal highlight style when positive, or neutral slate when Alien did not win.
+  (def emit-ml-panel-badge (px py panel-w panel-h font-sz text positive acc)
+    (emit-panel-badge px py panel-w panel-h 30.0 "21" "4" "0.8" 14.0 font-sz
+      (if positive (badge-bg) "#f1f5f9")
+      (if positive (badge-border) "#cbd5e1")
+      (if positive (badge-text) "#475569")
+      text acc))
+
+  ;; Emits a thin dashed divider and small muted caption separating independent linear scale groups inside a panel.
+  (def- emit-scale-group-sep (px panel-w sep-y cap-y caption acc)
+    (let* ((bx (f64+ px 14.0))
+           (bw-max (f64- panel-w 28.0)))
+      (push-lines
+        (list
+          (svg-empty "line" ("x1" (fmt1 bx)) ("y1" (fmt1 sep-y))
+                     ("x2" (fmt1 (f64+ bx bw-max))) ("y2" (fmt1 sep-y))
+                     ("stroke" (border-color)) ("stroke-width" "1") ("stroke-dasharray" "3,2"))
+          (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 cap-y)) ("font-size" "8.5")
+                            ("font-style" "italic") ("fill" (text-muted))) (xesc caption)))
+        acc)))
+
+  ;; Counts positive paired rows in rows that draw cleanly (both present sides >= 4 px and <= smax) at scale smax.
+  (def- ml-pair-count-drawn (rows smax bw-max acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (av (at r 1))
+             (pv (at r 2))
+             (has-v (or (pos-f64-p av) (pos-f64-p pv))))
+        (ml-pair-count-drawn (cdr rows) smax bw-max
+          (if (and has-v (vis-pair-fits-p av pv smax bw-max)) (fx+ acc 1) acc)))))
+
+  ;; Collects candidate scale maxima (row max of each self-drawable paired row) for paired window selection.
+  (def- ml-pair-cand-scales (rows bw-max acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (av (at r 1))
+             (pv (at r 2))
+             (rmax (conc-max-pos (list av pv))))
+        (ml-pair-cand-scales (cdr rows) bw-max
+          (if (and (pos-f64-p rmax) (vis-pair-fits-p av pv rmax bw-max))
+            (cons rmax acc)
+            acc)))))
+
+  ;; Scans sorted candidate scales ascending, picking the scale that draws the most pairs (ties go to smaller S).
+  (def- ml-pair-scan-scales (cands rows bw-max best-cnt best-s)
+    (if (null cands)
+      best-s
+      (let* ((s (car cands))
+             (cnt (ml-pair-count-drawn rows s bw-max 0)))
+        (if (fx> cnt best-cnt)
+          (ml-pair-scan-scales (cdr cands) rows bw-max cnt s)
+          (ml-pair-scan-scales (cdr cands) rows bw-max best-cnt best-s)))))
+
+  ;; Selects the optimal linear scale S for a paired ML group (max drawn pairs; ties favor smaller S), or 0.0 if none fit.
+  (def- ml-pair-select-scale (rows bw-max)
+    (let ((cands (sort-by (ml-pair-cand-scales rows bw-max nil) f64-le)))
+      (if (null cands) 0.0 (ml-pair-scan-scales cands rows bw-max 0 0.0))))
+
+  ;; Formats a width-checked verbal note for a paired Alien-ML vs PyTorch row (missing, own gap too large, or out of scale).
+  (def- ml-paired-verbal-note (av pv bw-max note-fs)
+    (if (not (or (pos-f64-p av) (pos-f64-p pv)))
+      "not measured"
+      (let* ((both (and (pos-f64-p av) (pos-f64-p pv)))
+             (own-too-large (and both (not (vis-pair-fits-p av pv (f64-max av pv) bw-max))))
+             (cmp
+               (if (not both)
+                 nil
+                 (let* ((r-al (f64/ pv av))
+                        (r-pt (f64/ av pv))
+                        (al-wins (or (conc-beats-p pv av)
+                                     (and (f64< av pv) (or (not (f64-finite-p r-al)) (f64-ge r-al 1.0051)))))
+                        (pt-wins (or (conc-beats-p av pv)
+                                     (and (f64< pv av) (or (not (f64-finite-p r-pt)) (f64-ge r-pt 1.0051))))))
+                   (cond
+                     (al-wins
+                      (if (f64-finite-p r-al) (cat "Alien-ML " (ml-fmt-x2 r-al) " faster") "Alien-ML faster"))
+                     (pt-wins
+                      (if (f64-finite-p r-pt) (cat "PyTorch " (ml-fmt-x2 r-pt) " faster") "PyTorch faster"))
+                     (t "Parity"))))))
+        (cond
+          ((and own-too-large (not (null cmp)))
+           (vis-pick-fitting
+             (list (cat cmp " " (u-mdot) " gap too large to show on a linear chart")
+                   (cat cmp " " (u-mdot) " gap too large for a linear chart")
+                   (cat cmp " " (u-mdot) " gap too large for linear")
+                   (cat cmp " " (u-mdot) " gap too large")
+                   "gap too large to show on a linear chart"
+                   "gap too large")
+             note-fs bw-max))
+          (own-too-large
+           (vis-pick-fitting
+             (list "gap too large to show on a linear chart" "gap too large for a linear chart" "gap too large")
+             note-fs bw-max))
+          ((not (null cmp))
+           (vis-pick-fitting
+             (list (cat cmp " " (u-mdot) " out of scale with the other rows (shown as text)")
+                   (cat cmp " " (u-mdot) " out of scale with other rows (as text)")
+                   (cat cmp " " (u-mdot) " out of scale (as text)")
+                   "out of scale with the other rows (shown as text)"
+                   "out of scale (as text)")
+             note-fs bw-max))
+          (t
+           (vis-pick-fitting
+             (list "out of scale with the other rows (shown as text)"
+                   "out of scale with other rows (as text)"
+                   "out of scale (as text)")
+             note-fs bw-max))))))
+
+  ;; Emits the colored "<alien> vs <pytorch>" right-aligned value line for a paired ML row.
+  (def- ml-paired-val-elem (bx bw-max ry fs av pv fmt-fn)
+    (let* ((al-wins (conc-beats-p pv av))
+           (pt-wins (conc-beats-p av pv))
+           (afw (cond (al-wins "700") (pt-wins "500") (t "600")))
+           (pfw (cond (pt-wins "700") (al-wins "500") (t "600"))))
+      (svg-elem "text" (("x" (fmt1 (f64+ bx bw-max))) ("y" (fmt1 ry)) ("text-anchor" "end")
+                        ("font-size" fs) ("font-weight" "500") ("fill" (text-secondary)))
+        "<tspan font-weight=\"" afw "\" fill=\"" (arm-color "alien_pure") "\">"
+        (xesc (funcall fmt-fn av)) "</tspan> vs <tspan font-weight=\"" pfw "\" fill=\""
+        (arm-color "ml_pytorch") "\">" (xesc (funcall fmt-fn pv)) "</tspan>")))
+
+  ;; Tallies drawn vs verbal rows inside one paired ML scale group against its selected linear scale vmax.
+  (def- ml-paired-group-tally (rows vmax bw-max drawn verb vnames-rev all-rows-rev)
+    (if (null rows)
+      (vec drawn verb vnames-rev all-rows-rev)
+      (let* ((r (car rows))
+             (av (at r 1))
+             (pv (at r 2))
+             (has-v (or (pos-f64-p av) (pos-f64-p pv)))
+             (fits (and has-v (vis-pair-fits-p av pv vmax bw-max))))
+        (ml-paired-group-tally (cdr rows) vmax bw-max
+          (if fits (fx+ drawn 1) drawn)
+          (if (and has-v (not fits)) (fx+ verb 1) verb)
+          (if (and has-v (not fits)) (cons (at r 0) vnames-rev) vnames-rev)
+          (cons r all-rows-rev)))))
+
+  ;; Tallies drawn vs verbal rows across all scale groups in a paired ML panel using per-group window scales.
+  (def- ml-paired-panel-tally (groups bw-max drawn verb vnames-rev all-rows-rev)
+    (if (null groups)
+      (vec drawn verb (reverse vnames-rev) (reverse all-rows-rev))
+      (let* ((rows (at (car groups) 1))
+             (vmax (ml-pair-select-scale rows bw-max))
+             (gt (ml-paired-group-tally rows vmax bw-max drawn verb vnames-rev all-rows-rev)))
+        (ml-paired-panel-tally (cdr groups) bw-max
+          (at gt 0) (at gt 1) (at gt 2) (at gt 3)))))
+
+  ;; Emits a clean text-only paired ML panel when every measured row is verbal (zero track rects).
+  (def- emit-ml-paired-text-rows (rows idx px ry0 stride panel-w lfs vfs note-off nfs nfs-f fmt-fn acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (av (at r 1))
+             (pv (at r 2))
+             (ry (f64+ ry0 (f64* (f64 idx) stride)))
+             (bx (f64+ px 14.0))
+             (bw-max (f64- panel-w 28.0))
+             (acc1 (push-lines
+                     (list
+                       (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 ry)) ("font-size" lfs)
+                                         ("font-weight" "600") ("fill" (text-primary))) (xesc (at r 0)))
+                       (ml-paired-val-elem bx bw-max ry vfs av pv fmt-fn)
+                       (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 (f64+ ry note-off)))
+                                         ("font-size" nfs) ("font-style" "italic") ("fill" (text-muted)))
+                         (xesc (ml-paired-verbal-note av pv bw-max nfs-f))))
+                     acc)))
+        (emit-ml-paired-text-rows (cdr rows) (fx+ idx 1) px ry0 stride panel-w
+          lfs vfs note-off nfs nfs-f fmt-fn acc1))))
+
+  ;; Emits paired Alien-ML vs PyTorch rows on one linear scale [0, vmax], switching pairs under 4 px or > vmax to verbal text.
+  (def- emit-ml-paired-rows (rows idx px ry0 row-stride panel-w bar-h vmax fmt-fn acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (av (at r 1))
+             (pv (at r 2))
+             (ry (f64+ ry0 (f64* (f64 idx) row-stride)))
+             (bx (f64+ px 14.0))
+             (bw-max (f64- panel-w 28.0))
+             (has-v (or (pos-f64-p av) (pos-f64-p pv)))
+             (fits (or (not has-v) (vis-pair-fits-p av pv vmax bw-max))))
+        (if (not fits)
+          (let ((acc1 (push-lines
+                        (list
+                          (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 ry)) ("font-size" "9.6")
+                                            ("font-weight" "600") ("fill" (text-primary))) (xesc (at r 0)))
+                          (ml-paired-val-elem bx bw-max ry "9.4" av pv fmt-fn)
+                          (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 (f64+ ry 12.5)))
+                                            ("font-size" "8.6") ("font-style" "italic") ("fill" (text-muted)))
+                            (xesc (ml-paired-verbal-note av pv bw-max 8.6))))
+                        acc)))
+            (emit-ml-paired-rows (cdr rows) (fx+ idx 1) px ry0 row-stride panel-w bar-h vmax fmt-fn acc1))
+          (let* ((ty1 (f64+ ry 4.0))
+                 (ty2 (f64+ (f64+ ty1 bar-h) 1.5))
+                 (acc1 (push-lines
+                         (list
+                           (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 ry)) ("font-size" "9.6")
+                                             ("font-weight" "600") ("fill" (text-primary))) (xesc (at r 0)))
+                           (ml-paired-val-elem bx bw-max ry "9.4" av pv fmt-fn)
+                           (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty1)) ("width" (fmt1 bw-max))
+                                      ("height" (fmt1 bar-h)) ("rx" "2.2") ("fill" (grid-color)))
+                           (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty2)) ("width" (fmt1 bw-max))
+                                      ("height" (fmt1 bar-h)) ("rx" "2.2") ("fill" (grid-color))))
+                         acc))
+                 (acc2 (if (and (pos-f64-p av) (f64> vmax 0.0))
+                         (let ((fw (exact-bar-width (f64* (f64/ av vmax) bw-max) bw-max)))
+                           (cons (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty1)) ("width" (fmt1 fw))
+                                            ("height" (fmt1 bar-h)) ("rx" "2.2") ("fill" (arm-color "alien_pure")))
+                                 acc1))
+                         acc1))
+                 (acc3 (if (and (pos-f64-p pv) (f64> vmax 0.0))
+                         (let ((fw (exact-bar-width (f64* (f64/ pv vmax) bw-max) bw-max)))
+                           (cons (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty2)) ("width" (fmt1 fw))
+                                            ("height" (fmt1 bar-h)) ("rx" "2.2") ("fill" (arm-color "ml_pytorch")))
+                                 acc2))
+                         acc2)))
+            (emit-ml-paired-rows (cdr rows) (fx+ idx 1) px ry0 row-stride panel-w bar-h vmax fmt-fn acc3))))))
+
+  ;; Emits sequential scale groups #(caption rows), picking each group's window scale and adjusting caption when a group has 0 drawn bars.
+  (def- emit-ml-paired-groups (groups px panel-w cur-y row-stride bar-h sep-gap cap-gap row-gap fmt-fn acc)
+    (if (null groups)
+      acc
+      (let* ((grp (car groups))
+             (caption (at grp 0))
+             (rows (at grp 1))
+             (bw-max (f64- panel-w 28.0))
+             (vmax (ml-pair-select-scale rows bw-max))
+             (drawn-cnt (ml-pair-count-drawn rows vmax bw-max 0))
+             (eff-cap (cond
+                        ((null caption) nil)
+                        ((fx> drawn-cnt 0) caption)
+                        (t "Shown as text")))
+             (acc1 (if (null eff-cap)
+                     acc
+                     (emit-scale-group-sep px panel-w cur-y (f64+ cur-y cap-gap) eff-cap acc)))
+             (ry0 (if (null eff-cap) cur-y (f64+ (f64+ cur-y cap-gap) row-gap)))
+             (acc2 (emit-ml-paired-rows rows 0 px ry0 row-stride panel-w bar-h vmax fmt-fn acc1))
+             (nrows (length rows))
+             (last-ry (f64+ ry0 (f64* (f64 (if (fx> nrows 0) (fx- nrows 1) 0)) row-stride)))
+             (last-bot (f64+ (f64+ last-ry 5.5) (f64* bar-h 2.0))))
+        (emit-ml-paired-groups (cdr groups) px panel-w (f64+ last-bot sep-gap)
+          row-stride bar-h sep-gap cap-gap row-gap fmt-fn acc2))))
+
+  ;; Emits one complete paired Alien-ML vs PyTorch panel card (bar groups, mixed, or clean text panel when all rows are verbal).
+  (def emit-ml-paired-panel (px py panel-w panel-h title subtitle groups row-start row-stride bar-h sep-gap cap-gap row-gap fmt-fn badge acc)
+    (let* ((bw-max (f64- panel-w 28.0))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (tally (ml-paired-panel-tally groups bw-max 0 0 nil nil))
+           (drawn-cnt (at tally 0))
+           (verb-cnt (at tally 1))
+           (vnames (at tally 2))
+           (all-rows (at tally 3))
+           (all-verbal (and (fx= drawn-cnt 0) (fx> verb-cnt 0)))
+           (sub2 (cond
+                   (all-verbal (cat "Gaps too large to show on a linear chart" mdot-sep "Lower is better"))
+                   ((fx> verb-cnt 0) (vis-panel-subtitle subtitle vnames "Lower is better" nil "" mdot-sep))
+                   (t subtitle)))
+           (acc1 (emit-panel-frame px py panel-w panel-h title sub2 acc))
+           (acc2 (if all-verbal
+                   (let ((compact-t (> (length all-rows) 3)))
+                     (emit-ml-paired-text-rows all-rows 0 px
+                       (f64+ py (if compact-t 58.0 68.0))
+                       (if compact-t 34.0 62.0)
+                       panel-w
+                       (if compact-t "9.6" "10.2")
+                       (if compact-t "9.4" "9.8")
+                       (if compact-t 13.0 16.0)
+                       (if compact-t "8.6" "9.0")
+                       (if compact-t 8.6 9.0)
+                       fmt-fn acc1))
+                   (emit-ml-paired-groups groups px panel-w (f64+ py row-start) row-stride bar-h
+                     sep-gap cap-gap row-gap fmt-fn acc1))))
+      (if (null badge)
+        acc2
+        (emit-ml-panel-badge px py panel-w panel-h "9.0" (cdr badge) (car badge) acc2))))
+
+  ;; Emits all quantized decode mode rows (bars inside win, verbal note outside win) inside Panel 1 of Chart 8.
+  (def- emit-ml-decode-rows (rows idx px py panel-w win drawn-refs acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (lbl (at r 0))
+             (vstr (at r 1))
+             (val (at r 2))
+             (bold (at r 4))
+             (ry (f64+ (f64+ py 64.0) (f64* (f64 idx) 42.0)))
+             (bw-max (f64- panel-w 28.0))
+             (vmax (if (null win) 0.0 (cdr win)))
+             (col-t (if bold (text-primary) (text-secondary)))
+             (fw (if bold "700" "600"))
+             (acc2 (if (and (pos-f64-p val) (not (vis-in-window-p val win)))
+                     (emit-verbal-track-row px panel-w ry lbl vstr
+                       (vis-verbal-note val win drawn-refs "faster than" "slower than" nil bw-max 8.8)
+                       "10.4" fw col-t "10.0" fw col-t 14.0 "8.8" acc)
+                     (let ((fill-w (if (and (pos-f64-p val) (pos-f64-p vmax))
+                                     (exact-bar-width (f64* (f64/ val vmax) bw-max) bw-max)
+                                     nil)))
+                       (emit-track-bar px panel-w ry lbl vstr fill-w (at r 3)
+                         "10.4" fw col-t "10.0" fw col-t 5.5 10.0 "2.5" acc)))))
+        (emit-ml-decode-rows (cdr rows) (fx+ idx 1) px py panel-w win drawn-refs acc2))))
+
+  ;; Emits single-bar weight rows (bars inside win, verbal note outside win) starting at ry0 inside Panel 2 of Chart 8.
+  (def- emit-ml-inf-rows (rows idx px ry0 panel-w win drawn-refs acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (lbl (at r 0))
+             (vstr (at r 1))
+             (val (at r 2))
+             (bold (at r 4))
+             (ry (f64+ ry0 (f64* (f64 idx) 26.0)))
+             (bw-max (f64- panel-w 28.0))
+             (vmax (if (null win) 0.0 (cdr win)))
+             (fw (if bold "700" "600"))
+             (acc2 (if (and (not (equal vstr "n/a")) (not (vis-in-window-p val win)))
+                     (emit-verbal-track-row px panel-w ry lbl vstr
+                       (vis-verbal-note val win drawn-refs "larger than" "smaller than" nil bw-max 8.6)
+                       "10.0" fw (if bold (text-primary) (text-secondary))
+                       "9.8" fw (if bold (arm-color "alien_pure") (text-primary))
+                       12.5 "8.6" acc)
+                     (let ((fill-w (if (and (pos-f64-p val) (pos-f64-p vmax))
+                                     (exact-bar-width (f64* (f64/ val vmax) bw-max) bw-max)
+                                     nil)))
+                       (emit-track-bar px panel-w ry lbl vstr fill-w (at r 3)
+                         "10.0" fw (if bold (text-primary) (text-secondary))
+                         "9.8" fw (if bold (arm-color "alien_pure") (text-primary))
+                         5.0 8.5 "2.5" acc)))))
+        (emit-ml-inf-rows (cdr rows) (fx+ idx 1) px ry0 panel-w win drawn-refs acc2))))
+
+  ;; Emits paired (baseline, measured) latency rows scaled linearly to max(bv, mv), switching pairs under 4 px to verbal text.
+  (def- emit-ml-inf-paired-rows (rows idx px ry0 panel-w acc)
+    (if (null rows)
+      acc
+      (let* ((r (car rows))
+             (bv (at r 2))
+             (mv (at r 3))
+             (mcol (at r 4))
+             (bold (at r 5))
+             (rmax (conc-max-pos (list bv mv)))
+             (ry (f64+ ry0 (f64* (f64 idx) 30.5)))
+             (bx (f64+ px 14.0))
+             (bw-max (f64- panel-w 28.0))
+             (fw (if bold "700" "600"))
+             (has-v (or (pos-f64-p bv) (pos-f64-p mv)))
+             (fits (or (not has-v) (vis-pair-fits-p bv mv rmax bw-max))))
+        (if (not fits)
+          (let* ((ratio (cond
+                          ((and (pos-f64-p bv) (pos-f64-p mv) (f64< mv bv)) (f64/ bv mv))
+                          ((and (pos-f64-p bv) (pos-f64-p mv) (f64< bv mv)) (f64/ mv bv))
+                          (t nil)))
+                 (verb (if (and (pos-f64-p bv) (pos-f64-p mv) (f64< bv mv)) "slower" "faster"))
+                 (mult (if (and (not (null ratio)) (f64-finite-p ratio) (f64-ge ratio 1.0051))
+                         (ml-fmt-x2 ratio)
+                         nil))
+                 (vnote (if (and (not (null mult)) (not (equal mult "n/a")))
+                          (vis-pick-fitting
+                            (list (cat mult " " verb " " (u-mdot) " gap too large for a linear chart")
+                                  (cat mult " " verb " " (u-mdot) " gap too large for linear")
+                                  (cat mult " " verb " " (u-mdot) " gap too large")
+                                  "gap too large for a linear chart"
+                                  "gap too large")
+                            8.6 bw-max)
+                          (vis-pick-fitting
+                            (list "gap too large to show on a linear chart" "gap too large for a linear chart" "gap too large")
+                            8.6 bw-max)))
+                 (acc1 (emit-verbal-track-row px panel-w ry (at r 0) (at r 1) vnote
+                         "10.0" fw (if bold (text-primary) (text-secondary))
+                         "9.8" fw (if bold (arm-color "alien_pure") (text-primary))
+                         13.0 "8.6" acc)))
+            (emit-ml-inf-paired-rows (cdr rows) (fx+ idx 1) px ry0 panel-w acc1))
+          (let* ((ty1 (f64+ ry 4.0))
+                 (ty2 (f64+ ry 11.0))
+                 (acc1 (push-lines
+                         (list
+                           (svg-elem "text" (("x" (fmt1 bx)) ("y" (fmt1 ry)) ("font-size" "10.0")
+                                             ("font-weight" fw) ("fill" (if bold (text-primary) (text-secondary))))
+                             (xesc (at r 0)))
+                           (svg-elem "text" (("x" (fmt1 (f64+ bx bw-max))) ("y" (fmt1 ry)) ("text-anchor" "end")
+                                             ("font-size" "9.8") ("font-weight" fw)
+                                             ("fill" (if bold (arm-color "alien_pure") (text-primary))))
+                             (xesc (at r 1)))
+                           (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty1)) ("width" (fmt1 bw-max))
+                                      ("height" "5.5") ("rx" "2.2") ("fill" (grid-color)))
+                           (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty2)) ("width" (fmt1 bw-max))
+                                      ("height" "5.5") ("rx" "2.2") ("fill" (grid-color))))
+                         acc))
+                 (acc2 (if (and (pos-f64-p bv) (pos-f64-p rmax))
+                         (let ((bw (exact-bar-width (f64* (f64/ bv rmax) bw-max) bw-max)))
+                           (cons (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty1)) ("width" (fmt1 bw))
+                                            ("height" "5.5") ("rx" "2.2") ("fill" (arm-color "c_o2")))
+                                 acc1))
+                         acc1))
+                 (acc3 (if (and (pos-f64-p mv) (pos-f64-p rmax))
+                         (let ((mw (exact-bar-width (f64* (f64/ mv rmax) bw-max) bw-max)))
+                           (cons (svg-empty "rect" ("x" (fmt1 bx)) ("y" (fmt1 ty2)) ("width" (fmt1 mw))
+                                            ("height" "5.5") ("rx" "2.2") ("fill" mcol))
+                                 acc2))
+                         acc2)))
+            (emit-ml-inf-paired-rows (cdr rows) (fx+ idx 1) px ry0 panel-w acc3))))))
+
+  ;; Builds the factual dynamic badge (positive . text) for Panel 1 showing speedup range without X/Y win-rate phrasing.
+  (def build-ml-p1-badge (pairs)
+    (let* ((res (ml-p2-tally-loop pairs 0 0 0 0 nil))
+           (total (at res 0))
+           (wins (at res 1))
+           (losses (at res 2))
+           (ties (at res 3))
+           (win-pairs (at res 4)))
+      (cond
+        ((fx= total 0) nil)
+        ((and (fx> wins 0) (fx= wins total))
+         (let ((rstr (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
+           (cons t (cat "Alien-ML " rstr " faster (core ops)"))))
+        ((fx> wins 0)
+         (let ((rstr (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
+           (cons t (cat "Alien-ML " rstr " faster on " (str wins) " of " (str total)))))
+        ((fx> ties 0)
+         (cons nil (cat "Parity on " (str ties) " of " (str total))))
+        (t (cons nil (cat "PyTorch faster on " (str losses) " of " (str total)))))))
+
+  ;; Builds the data-derived Panel 3 badge comparing Q4_G32 decode throughput and weight size against FP32 (neutral below 100%).
+  (def- build-ml-p3-badge (tps-q4 tps-fp32 b-q4 b-fp32)
+    (if (and (pos-f64-p tps-q4) (pos-f64-p tps-fp32))
+      (let* ((pct-raw (f64* (f64/ tps-q4 tps-fp32) 100.0))
+             (keep (if (f64-finite-p pct-raw) (round-even-int pct-raw) 0)))
+        (if (<= keep 0)
+          nil
+          (let* ((verb (if (< keep 100) " keeps " " runs at "))
+                 (wt (if (and (pos-int-p b-fp32) (pos-int-p b-q4) (> b-fp32 b-q4))
+                       (cat " at " (ml-fmt-x (f64/ (int->finite-f64 b-fp32) (int->finite-f64 b-q4)))
+                            " smaller weights")
+                       "")))
+            (cons (>= keep 100) (cat "Q4_G32" verb (str keep) "% of FP32 decode speed" wt)))))
+      nil))
+
+  ;; Formats a quantized decode row string "<tok/s>" with optional "(<N>%)" retention vs FP32.
+  (def- ml-decode-val-str (tps fp32-tps show-pct)
+    (if (not (pos-f64-p tps))
+      "n/a"
+      (let ((base (ml-fmt-tps tps)))
+        (if (and show-pct (pos-f64-p fp32-tps))
+          (let* ((pct-raw (f64* (f64/ tps fp32-tps) 100.0))
+                 (pct (if (f64-finite-p pct-raw) (round-even-int pct-raw) 0)))
+            (if (> pct 0) (cat base " (" (str pct) "%)") base))
+          base))))
+
+  ;; Formats a quantized weight row string "<KiB> (<X>x)" from a mode map and FP32 baseline bytes.
+  (def- ml-quant-val-str (mode fp32-b)
+    (let* ((lb (valid-nonneg-int (jget-raw mode "linear_bytes")))
+           (cx0 (valid-pos-float (jget-raw mode "compression_x")))
+           (cx
+             (cond
+               ((not (null cx0)) cx0)
+               ((and (pos-int-p lb) (pos-int-p fp32-b))
+                (f64/ (int->finite-f64 fp32-b) (int->finite-f64 lb)))
+               (t nil))))
+      (if (not (pos-int-p lb))
+        "n/a"
+        (let ((kbs (ml-fmt-kib lb)))
+          (if (and (pos-f64-p cx) (f64< cx 1.0e9))
+            (cat kbs " (" (fmt1 cx) "x)")
+            kbs)))))
+
+  ;; Builds the JSON-grounded subtitle line for ML charts from host, count label, and leak status.
+  (def- build-ml-svg-subtitle (lead cpu threads count-part zero-leaks has-any unavail-msg mdot-sep)
+    (if (not has-any)
+      unavail-msg
+      (let* ((host-part
+               (cond
+                 ((and (fx> (len cpu) 0) (not (null threads))) (cat cpu " (" (str threads) " threads)"))
+                 ((fx> (len cpu) 0) cpu)
+                 ((not (null threads)) (cat (str threads) " threads"))
+                 (t nil)))
+             (parts (keep-some
+                      (list lead host-part count-part (if zero-leaks "0 leaked handles" nil)))))
+        (if (null parts)
+          "Alien-ML CPU benchmarks"
+          (string-join parts mdot-sep)))))
+
+  ;; Formats a paired latency change label "base -> meas ms (Xx)" or partial fallback when one side is missing.
+  (def- ml-inf-pair-str (base meas)
+    (cond
+      ((and (pos-f64-p base) (pos-f64-p meas))
+       (cat (fmt2 base) " -> " (fmt2 meas) " ms (" (ml-fmt-x2 (f64/ base meas)) ")"))
+      ((pos-f64-p base) (cat (fmt2 base) " -> n/a"))
+      ((pos-f64-p meas) (cat "n/a -> " (fmt2 meas) " ms"))
+      (t "n/a")))
+
+  ;; Emits Chart 8 Panel 1 (Quantized Decode by Mode) with visibility window and comparison badge.
+  (def emit-ml-panel3-decode (p1 y1 panel-w panel-h mdot-sep tps-fp32 tps-q8 tps-vnni tps-q4 b-fp32 b-q4 acc)
+    (let* ((bw-max (f64- panel-w 28.0))
+           (tps-max (conc-max-pos (list tps-fp32 tps-q8 tps-vnni tps-q4)))
+           (p3-rows (list
+                      (vec "FP32" (ml-decode-val-str tps-fp32 tps-fp32 nil) tps-fp32
+                           (arm-color "c_o2") (conc-near-p tps-fp32 tps-max))
+                      (vec "Q8_0" (ml-decode-val-str tps-q8 tps-fp32 t) tps-q8
+                           (arm-color "ml_q8") (conc-near-p tps-q8 tps-max))
+                      (vec "Q8_VNNI" (ml-decode-val-str tps-vnni tps-fp32 t) tps-vnni
+                           (arm-color "ml_q8") (conc-near-p tps-vnni tps-max))
+                      (vec "Q4_G32" (ml-decode-val-str tps-q4 tps-fp32 t) tps-q4
+                           (arm-color "ml_q4") (conc-near-p tps-q4 tps-max))))
+           (vis-items (lfilter-map
+                        (lambda (r) (let ((v (at r 2))) (if (pos-f64-p v) (vec v (at r 0) nil) nil)))
+                        p3-rows))
+           (win (vis-select-window (lmap (lambda (x) (vec (at x 0) nil)) vis-items) bw-max nil))
+           (part (vis-partition-rows vis-items win nil nil))
+           (sub2 (vis-panel-subtitle (cat "Decode tok/s by mode" mdot-sep "Linear scale" mdot-sep "Higher is better")
+                   (cdr part) "Higher is better" nil "" mdot-sep))
+           (p3-badge (build-ml-p3-badge tps-q4 tps-fp32 b-q4 b-fp32))
+           (acc1 (emit-ml-decode-rows p3-rows 0 p1 y1 panel-w win (car part)
+                   (emit-panel-frame p1 y1 panel-w panel-h "Quantized Decode by Mode" sub2 acc))))
+      (if (null p3-badge) acc1
+        (emit-ml-panel-badge p1 y1 panel-w panel-h "9.0" (cdr p3-badge) (car p3-badge) acc1))))
+
+  ;; Emits Chart 8 Panel 2 (Quantized Weights, Prefix Cache & CoW Fork) with visibility windows and unclamped scales.
+  (def emit-ml-panel4-inf (p2 y1 panel-w panel-h mdot-sep m-fp32 m-q8 m-vnni m-q4 b-fp32 b-q8 b-vnni b-q4 rc-cold rc-warm fk-indep fk-fork acc)
+    (let* ((bw-max (f64- panel-w 28.0))
+           (fp32-f (if (pos-int-p b-fp32) (int->finite-f64-opt b-fp32) nil))
+           (q8-f (if (pos-int-p b-q8) (int->finite-f64-opt b-q8) nil))
+           (vnni-f (if (pos-int-p b-vnni) (int->finite-f64-opt b-vnni) nil))
+           (q4-f (if (pos-int-p b-q4) (int->finite-f64-opt b-q4) nil))
+           (q4-smaller (and (pos-int-p b-q4) (pos-int-p b-fp32) (< b-q4 b-fp32)))
+           (rc-win (conc-beats-p rc-cold rc-warm))
+           (rc-slow (conc-beats-p rc-warm rc-cold))
+           (fk-win (conc-beats-p fk-indep fk-fork))
+           (fk-slow (conc-beats-p fk-fork fk-indep))
+           (wt-rows (list
+                      (vec "FP32 Weights" (ml-quant-val-str m-fp32 b-fp32) fp32-f (arm-color "c_o2") nil)
+                      (vec "Q8_0 Weights" (ml-quant-val-str m-q8 b-fp32) q8-f (arm-color "ml_q8") nil)
+                      (vec "Q8_VNNI Weights" (ml-quant-val-str m-vnni b-fp32) vnni-f (arm-color "ml_q8") nil)
+                      (vec "Q4_G32 Weights" (ml-quant-val-str m-q4 b-fp32) q4-f (arm-color "ml_q4") q4-smaller)))
+           (wt-vis (lfilter-map
+                     (lambda (r) (let ((v (at r 2))) (if (pos-f64-p v) (vec v (vis-note-label (at r 0)) nil) nil)))
+                     wt-rows))
+           (wt-win (vis-select-window (lmap (lambda (x) (vec (at x 0) nil)) wt-vis) bw-max nil))
+           (wt-part (vis-partition-rows wt-vis wt-win nil nil))
+           (wt-big (lfilter-map
+                     (lambda (r)
+                       (if (and (not (equal (at r 1) "n/a")) (null (at r 2))) (vis-note-label (at r 0)) nil))
+                     wt-rows))
+           (lat-rows (list
+                       (vec "Radix Cache TTFT" (ml-inf-pair-str rc-cold rc-warm) rc-cold rc-warm
+                            (cond (rc-win (arm-color "alien_pure")) (rc-slow (arm-color "ml_pytorch")) (t (arm-color "c_o2")))
+                            rc-win)
+                       (vec "CoW Fork Rollouts" (ml-inf-pair-str fk-indep fk-fork) fk-indep fk-fork
+                            (cond (fk-win (arm-color "alien_pure")) (fk-slow (arm-color "ml_pytorch")) (t (arm-color "c_o2")))
+                            fk-win)))
+           (lat-vnames (lfilter-map
+                         (lambda (r)
+                           (let* ((bv (at r 2))
+                                  (mv (at r 3))
+                                  (rmax (conc-max-pos (list bv mv))))
+                             (if (and (or (pos-f64-p bv) (pos-f64-p mv)) (not (vis-pair-fits-p bv mv rmax bw-max)))
+                               (at r 0)
+                               nil)))
+                         lat-rows))
+           (all-vnames (append (append (cdr wt-part) wt-big) lat-vnames))
+           (p4-sub (vis-panel-subtitle (cat "% of FP32 / uncached baseline" mdot-sep "Linear" mdot-sep "Lower is better")
+                     all-vnames "Lower is better" nil "" mdot-sep))
+           (q4-part (if (and (pos-f64-p fp32-f) (pos-f64-p q4-f) (conc-beats-p fp32-f q4-f))
+                      (let ((pq (fmt-pct-better q4-f fp32-f)))
+                        (if (null pq) nil (cat pq " smaller Q4 weights (" (ml-fmt-x (f64/ fp32-f q4-f)) ")")))
+                      nil))
+           (rc-part (if (and (pos-f64-p rc-cold) (pos-f64-p rc-warm) rc-win)
+                      (let ((pr (fmt-pct-better rc-warm rc-cold)))
+                        (if (null pr) nil (cat pr " faster warm TTFT (" (ml-fmt-x (f64/ rc-cold rc-warm)) ")")))
+                      nil))
+           (fk-part (if (and (null rc-part) (pos-f64-p fk-indep) (pos-f64-p fk-fork) fk-win)
+                      (let ((pf (fmt-pct-better fk-fork fk-indep)))
+                        (if (null pf) nil (cat pf " faster CoW fork (" (ml-fmt-x2 (f64/ fk-indep fk-fork)) ")")))
+                      nil))
+           (p4-parts (keep-some (list q4-part rc-part fk-part)))
+           (p4-badge (if (null p4-parts) nil (string-join p4-parts mdot-sep)))
+           (acc1 (emit-ml-inf-rows wt-rows 0 p2 (f64+ y1 56.0) panel-w wt-win (car wt-part)
+                   (emit-panel-frame p2 y1 panel-w panel-h
+                     "Quantized Weights, Prefix Cache & CoW Fork" p4-sub acc)))
+           (acc2 (emit-scale-group-sep p2 panel-w (f64+ y1 155.5) (f64+ y1 166.0)
+                   "Latency (% of uncached / independent runs)" acc1))
+           (acc3 (emit-ml-inf-paired-rows lat-rows 0 p2 (f64+ y1 180.0) panel-w acc2)))
+      (if (null p4-badge) acc3
+        (emit-two-panel-badge p2 y1 panel-w panel-h "9.0" p4-badge acc3))))
+
+  ;; Emits paired Alien-ML vs PyTorch rows in a 386px mobile-first card (>= 13px fonts, linear scale or verbal note).
+  (def- m386-emit-ml-rows (rows y vmax acc)
+    (if (null rows)
+      (cons y acc)
+      (let* ((r (car rows))
+             (lbl (at r 0))
+             (av (at r 1))
+             (pv (at r 2))
+             (has-v (or (pos-f64-p av) (pos-f64-p pv)))
+             (fits (or (not has-v) (vis-pair-fits-p av pv vmax 354.0)))
+             (a-str (if (pos-f64-p av) (ml-fmt-ms-num av) "n/a"))
+             (p-str (if (pos-f64-p pv) (ml-fmt-ms pv) "n/a"))
+             (v-el (svg-elem "text" (("x" "370.0") ("y" (fmt1 y)) ("text-anchor" "end")
+                                     ("font-size" "13.5") ("font-weight" "500") ("fill" (text-secondary)))
+                     "<tspan font-weight=\"700\" fill=\"" (arm-color "alien_pure") "\">" (xesc a-str)
+                     "</tspan> vs <tspan font-weight=\"600\" fill=\"" (arm-color "ml_pytorch") "\">"
+                     (xesc p-str) "</tspan>"))
+             (acc1 (push-lines
+                     (list
+                       (svg-elem "text" (("x" "16.0") ("y" (fmt1 y)) ("font-size" "14.0")
+                                         ("font-weight" "700") ("fill" (text-primary))) (xesc lbl))
+                       v-el)
+                     acc)))
+        (if (not fits)
+          (let ((ny (f64+ y 18.0)))
+            (m386-emit-ml-rows (cdr rows) (f64+ ny 23.0) vmax
+              (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 ny)) ("font-size" "13.0")
+                                      ("font-style" "italic") ("fill" (text-muted)))
+                      (xesc (ml-paired-verbal-note av pv 354.0 13.0)))
+                    acc1)))
+          (let* ((ty1 (f64+ y 6.5))
+                 (ty2 (f64+ y 16.0))
+                 (acc2 (push-lines
+                         (list
+                           (svg-empty "rect" ("x" "16.0") ("y" (fmt1 ty1)) ("width" "354.0")
+                                      ("height" "7.5") ("rx" "3") ("fill" (grid-color)))
+                           (svg-empty "rect" ("x" "16.0") ("y" (fmt1 ty2)) ("width" "354.0")
+                                      ("height" "7.5") ("rx" "3") ("fill" (grid-color))))
+                         acc1))
+                 (acc3 (if (and (pos-f64-p av) (f64> vmax 0.0))
+                         (let ((fw (exact-bar-width (f64* (f64/ av vmax) 354.0) 354.0)))
+                           (cons (svg-empty "rect" ("x" "16.0") ("y" (fmt1 ty1)) ("width" (fmt1 fw))
+                                            ("height" "7.5") ("rx" "3") ("fill" (arm-color "alien_pure")))
+                                 acc2))
+                         acc2))
+                 (acc4 (if (and (pos-f64-p pv) (f64> vmax 0.0))
+                         (let ((fw (exact-bar-width (f64* (f64/ pv vmax) 354.0) 354.0)))
+                           (cons (svg-empty "rect" ("x" "16.0") ("y" (fmt1 ty2)) ("width" (fmt1 fw))
+                                            ("height" "7.5") ("rx" "3") ("fill" (arm-color "ml_pytorch")))
+                                 acc3))
+                         acc3)))
+            (m386-emit-ml-rows (cdr rows) (f64+ ty2 27.5) vmax acc4))))))
+
+  ;; Emits sequential paired ML scale groups #(caption rows) in a 386px mobile-first card.
+  (def- m386-emit-ml-groups (groups y acc)
+    (if (null groups)
+      (cons y acc)
+      (let* ((grp (car groups))
+             (cap (at grp 0))
+             (rows (at grp 1))
+             (vmax (ml-pair-select-scale rows 354.0))
+             (sep-y (f64- y 10.0))
+             (acc1 (if (null cap) acc
+                     (push-lines
+                       (list
+                         (svg-empty "line" ("x1" "16.0") ("y1" (fmt1 sep-y)) ("x2" "370.0") ("y2" (fmt1 sep-y))
+                                    ("stroke" (border-color)) ("stroke-width" "1") ("stroke-dasharray" "3,2"))
+                         (svg-elem "text" (("x" "16.0") ("y" (fmt1 (f64+ sep-y 16.0))) ("font-size" "13.0")
+                                           ("font-style" "italic") ("fill" (text-muted))) (xesc cap)))
+                       acc)))
+             (ry0 (if (null cap) y (f64+ sep-y 36.0)))
+             (step (m386-emit-ml-rows rows ry0 vmax acc1)))
+        (m386-emit-ml-groups (cdr groups) (car step) (cdr step)))))
+
+  ;; Builds the dynamic combined badge (positive . text) for single-panel bench-ml.svg (core ops + graph compile).
+  (def- build-ml-single-badge (p1-pairs p2-pairs mdot-sep)
+    (let* ((b1 (build-ml-p1-badge p1-pairs))
+           (r1 (ml-p2-tally-loop p1-pairs 0 0 0 0 nil))
+           (rt-tot (at r1 0))
+           (rt-wins (at r1 1))
+           (rt-losses (at r1 2))
+           (r2 (ml-p2-tally-loop p2-pairs 0 0 0 0 nil))
+           (c-tot (at r2 0))
+           (c-wins (at r2 1))
+           (c-losses (at r2 2))
+           (c-ties (at r2 3))
+           (c-ps (at r2 4))
+           (c-seg (cond
+                    ((and (fx> c-wins 0) (not (null c-ps)))
+                     (let ((rstr (ml-fmt-ratio-range (ml-pairs-ratios c-ps))))
+                       (if (fx= c-wins c-tot)
+                         (cat rstr " faster graph compile")
+                         (cat rstr " faster on " (str c-wins) " of " (str c-tot) " compile plans"))))
+                    ((and (null b1) (fx> c-tot 0))
+                     (if (fx> c-ties 0)
+                       (cat "Parity on " (str c-ties) " of " (str c-tot) " compile plans")
+                       (cat "PyTorch faster on " (str c-losses) " of " (str c-tot) " compile plans")))
+                    (t nil)))
+           (tot-wins (fx+ rt-wins c-wins))
+           (tot-losses (fx+ rt-losses c-losses))
+           (positive (and (fx> tot-wins 0)
+                          (fx>= tot-wins tot-losses)
+                          (fx= rt-wins rt-tot)
+                          (if (fx= rt-tot 0) (fx= c-wins c-tot) t))))
+      (cond
+        ((and (not (null b1)) (not (null c-seg)))
+         (cons positive (cat (cdr b1) mdot-sep c-seg)))
+        ((not (null b1)) (cons positive (cdr b1)))
+        ((not (null c-seg)) (cons positive c-seg))
+        (t nil))))
+
+  ;; Builds Chart 7: Single-panel mobile-first 386px Alien-ML vs PyTorch Core Ops & Training chart with graph-compile callout.
+  (def build-svg-ml (ml)
+    (let-ml-train ml
+      ((al-gemm pt-gemm "gemm_f32_256" "median_ms")
+       (al-gemm-b pt-gemm-b "gemm_f32_256" "batch_median_ms")
+       (al-fuse-e pt-fuse-e "fused_rmsnorm_gelu_block" "eager_median_ms")
+       (al-fuse-f pt-fuse-f "fused_rmsnorm_gelu_block" "fused_median_ms")
+       (al-kv pt-kv "gpt2_kv_decode" "kv_ms_per_tok")
+       (al-step pt-step "minigpt_step_small" "median_ms")
+       (al-c1 pt-c1 "cold_compile_plan" "first_cold_ms")
+       (al-cm pt-cm "cold_compile_plan" "median_ms")
+       (al-fc pt-fc "fused_rmsnorm_gelu_block" "compile_ms"))
+      (let* ((threads (get-ml-meta-int-opt ml "threads"))
+             (iters (get-ml-meta-int-opt ml "iters"))
+             (zero-leaks (ml-zero-leaks-p ml))
+             (mdot-sep (cat " " (u-mdot) " "))
+             (p1-groups (list
+                          (vec nil
+                               (list
+                                 (vec "GEMM 256 single" al-gemm pt-gemm)
+                                 (vec "GEMM 256 batch-8" al-gemm-b pt-gemm-b)
+                                 (vec "RMSNorm+GELU eager" al-fuse-e pt-fuse-e)
+                                 (vec "RMSNorm+GELU fused" al-fuse-f pt-fuse-f)
+                                 (vec "GPT-2 KV (ms/tok)" al-kv pt-kv)))
+                          (vec "Own scale (training step)"
+                               (list (vec "MiniGPT train (ms/step)" al-step pt-step)))))
+             (p1-pairs (list (cons al-gemm pt-gemm) (cons al-gemm-b pt-gemm-b)
+                             (cons al-fuse-e pt-fuse-e) (cons al-fuse-f pt-fuse-f)
+                             (cons al-kv pt-kv) (cons al-step pt-step)))
+             (p2-pairs (list (cons al-c1 pt-c1) (cons al-cm pt-cm) (cons al-fc pt-fc)))
+             (sub (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better"))
+             (hstep (m386-emit-section-head 29.0 "Alien-ML vs. PyTorch (CPU)" sub nil))
+             (gstep (m386-emit-ml-groups p1-groups (car hstep) (cdr hstep)))
+             (badge (build-ml-single-badge p1-pairs p2-pairs mdot-sep))
+             (bstep (if (null badge) gstep (m386-emit-badge (cdr badge) (car badge) (car gstep) (cdr gstep))))
+             (foot-parts (keep-some
+                           (list (if (not (null threads)) (cat (str threads) "T") nil)
+                                 (if (not (null iters)) (cat "med/" (str iters)) nil)
+                                 (if zero-leaks "0 leaks" nil))))
+             (foot-txt (if (null foot-parts)
+                         "bench/ml/results.json"
+                         (cat "bench/ml/results.json" mdot-sep (string-join foot-parts mdot-sep))))
+             (foot-y (f64+ (car bstep) 10.0))
+             (body-rev (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 foot-y)) ("font-size" "13.0")
+                                               ("fill" (text-muted))) (xesc foot-txt))
+                             (cdr bstep)))
+             (h (f64->int (f64-ceil (f64+ foot-y 16.0))))
+             (head-rev (svg-header-rev 386 h
+                         "Alien-ML vs. PyTorch (CPU)"
+                         "Single-panel mobile-first linear-scale benchmark comparing Alien-ML against PyTorch on core op and training latency, with graph compile speedup callout.")))
+        (svg-finish (append body-rev head-rev)))))
+
+  ;; Builds Chart 8: Single-row Alien-ML quantized inference settings chart (Alien-only, no PyTorch comparison).
+  (def build-svg-ml-inference (ml)
+    (let* ((w 820)
+           (h 390)
+           (cpu (get-ml-meta-str ml "host_cpu" ""))
+           (threads (get-ml-meta-int-opt ml "threads"))
+           (trials (get-ml-inf-trials ml))
+           (commit (get-ml-meta-str ml "alien_commit" ""))
+           (zero-leaks (ml-zero-leaks-p ml))
+           (exact-parity (ml-exact-parity-p ml))
+           (m-fp32 (get-ml-inf-mode ml "fp32"))
+           (m-q8 (get-ml-inf-mode ml "q8_0"))
+           (m-vnni (get-ml-inf-mode ml "q8_vnni"))
+           (m-q4 (get-ml-inf-mode ml "q4_g32"))
+           (tps-fp32 (valid-pos-float (jget-raw m-fp32 "decode_tok_per_sec")))
+           (tps-q8 (valid-pos-float (jget-raw m-q8 "decode_tok_per_sec")))
+           (tps-vnni (valid-pos-float (jget-raw m-vnni "decode_tok_per_sec")))
+           (tps-q4 (valid-pos-float (jget-raw m-q4 "decode_tok_per_sec")))
+           (b-fp32 (valid-nonneg-int (jget-raw m-fp32 "linear_bytes")))
+           (b-q8 (valid-nonneg-int (jget-raw m-q8 "linear_bytes")))
+           (b-vnni (valid-nonneg-int (jget-raw m-vnni "linear_bytes")))
+           (b-q4 (valid-nonneg-int (jget-raw m-q4 "linear_bytes")))
+           (rc-cold (get-ml-inf-f64 ml "radix_prefix_cache" "cold_ttft_ms"))
+           (rc-warm (get-ml-inf-f64 ml "radix_prefix_cache" "warm_ttft_ms"))
+           (fk-indep (get-ml-inf-f64 ml "fork_rollouts" "indep_ms"))
+           (fk-fork (get-ml-inf-f64 ml "fork_rollouts" "fork_ms"))
+           (has-any (or (not (null (conc-max-pos (list tps-fp32 tps-q8 tps-vnni tps-q4
+                                                       rc-cold rc-warm fk-indep fk-fork))))
+                        (pos-int-p b-fp32) (pos-int-p b-q8) (pos-int-p b-vnni) (pos-int-p b-q4)))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (count-part (if (not (null trials)) (cat "Median of " (str trials) " trials/mode") nil))
+           (sub-txt (build-ml-svg-subtitle "Alien-ML config options" cpu threads count-part zero-leaks has-any
+                      "ML inference data unavailable (run bench/ml with --with-infer to populate)" mdot-sep))
+           (title "Alien-ML Quantized Inference (Alien-Only Settings, No PyTorch)")
+           (desc "Two-panel comparison of Alien-ML quantized decode throughput by mode and weight size, radix prefix cache TTFT, and CoW fork latency relative to FP32 and uncached baselines (Alien-only settings, no PyTorch comparison).")
+           (legend-arms (list
+                          (vec "c_o2" "FP32 / Uncached Baseline")
+                          (vec "ml_q8" "Q8 Quantized")
+                          (vec "ml_q4" "Q4_G32 Quantized")
+                          (vec "alien_pure" "KV Cache / CoW Fork")))
+           (acc1 (svg-card-head w h title desc (xesc title) "15.0" (xesc sub-txt) "10.5"))
+           (acc2 (emit-legend-loop legend-arms (list 166 114 140 160) 22.0 65.0 "10.2" acc1))
+           (acc3 (svg-divider w "76" acc2))
+           (panel-w 382.0)
+           (panel-h 270.0)
+           (p1 22.0)
+           (p2 416.0)
+           (y1 86.0)
+           (acc4 (emit-ml-panel3-decode p1 y1 panel-w panel-h mdot-sep
+                   tps-fp32 tps-q8 tps-vnni tps-q4 b-fp32 b-q4 acc3))
+           (acc5 (emit-ml-panel4-inf p2 y1 panel-w panel-h mdot-sep
+                   m-fp32 m-q8 m-vnni m-q4 b-fp32 b-q8 b-vnni b-q4
+                   rc-cold rc-warm fk-indep fk-fork acc4))
+           (commit-tag (if (fx> (len commit) 0) (cat " (" commit ")") ""))
+           (foot (svg-elem "text" (("x" "22") ("y" "376.0") ("font-size" "9.8") ("fill" (text-muted)))
+                   "Source: bench/ml/results.json" (xesc commit-tag)
+                   (if exact-parity (cat mdot-sep "Exact speculative-decode parity verified") "")
+                   (if zero-leaks (cat mdot-sep "0 leaked handles") ""))))
+      (svg-finish (cons foot acc5)))))

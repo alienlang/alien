@@ -1,0 +1,2831 @@
+;;; xa_comp_types_bipoly.aln -- Polymorphic builtin typing (`xa-gtyp-eval-bi-poly`), fresh unification, lambda-parameter binding, generic call plumbing
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
+;; Polymorphic type inference and checking for built-in length, list, pair, and map primitives (`vec-len`, `len`,
+;; `list`, `cons`, `car`/`cdr`/`cadr`/`cddr`, `nth`/`elt`, `reverse`, `append`, `make-map`/`map-*`); returns `nil` if unhandled.
+(def xa-gtyp-eval-bi-poly (hn argc args_orig arg_vals state dyn)
+  (or (xa-gtyp-eval-bi-poly-vec hn argc arg_vals state dyn)
+      (xa-gtyp-eval-bi-poly-actor hn argc arg_vals state dyn)
+      (xa-gtyp-eval-bi-poly-cons hn argc args_orig arg_vals state dyn)
+      (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-cxr hn argc arg_vals state dyn))
+      (xa-gtyp-read-neg-chk hn (car arg_vals) state (xa-gtyp-eval-bi-poly-caar hn argc arg_vals state dyn))
+      (xa-gtyp-read-neg-chk hn (if (equal hn "nth") (nth 1 arg_vals) (car arg_vals)) state
+        (xa-gtyp-eval-bi-poly-seq hn argc args_orig arg_vals state dyn))
+      (xa-gtyp-eval-bi-poly-map hn argc args_orig arg_vals state dyn)))
+
+;; `eval-bi-poly` answer `res` of a read (`car`/`cdr`/`cadr`/`cddr`, `nth`, `elt`) from the container type `tc`, refused
+;; when it is `any` while `tc` owes a negative effect obligation (`xa-gtyp-vecref-neg-chk`), as a heterogeneous
+;; `(list 1 pure-g)` does; nil when the bucket did not handle the call.
+(def- xa-gtyp-read-neg-chk (hn tc state res)
+  (if (null res) nil (xa-gtyp-vecref-neg-chk hn tc nil state res)))
+
+;; `eval-bi-poly` bucket for `vec-len`/`len`: bare-tagged arguments raise, every other shape resolves to `i64`.
+(def- xa-gtyp-eval-bi-poly-vec (hn argc arg_vals state dyn)
+  (cond
+    ((and (equal hn "vec-len") (equal argc 1))
+     (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+       (cond
+         ((and (pairp t0) (equal (car t0) "?"))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to vec-len expected non-nullable vec, got "
+                  (xa-gtyp-fmt-eval t0 (car dyn) nil))))))
+         ((xa-gtyp-is-pvec-type-p t0)
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to vec-len expected vec, got "
+                  (xa-gtyp-fmt-eval t0 (car dyn) nil))))))
+         ((or (xa-gtyp-no-len-p t0)
+              (and (xa-gtyp-or-p t0) (xa-gtyp-or-non-vec-p (nth 1 t0))))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to vec-len expected vec, got "
+                  (xa-gtyp-fmt-eval t0 (car dyn) nil))))))
+         ((or (xa-gtyp-vec-tp-p t0)
+              (and (stringp (xa-gtyp-tp-ref-kind t0)) (xa-typ-is-struct-p (xa-gtyp-tp-ref-kind t0)))
+              (equal t0 "__err__")
+              (and (pairp t0) (equal (car t0) "g")
+                   (not (xa-str-in (nth 1 t0) "list" "pair" "map" "pvec" "future" "pid"))))
+          (cons "i64" dyn))
+         ((and (pairp t0) (equal (car t0) "tp"))
+          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn arg_vals (list "vec") state dyn)))
+            (cons "i64" dyn1)))
+         ((and (xa-gtyp-nonvec-known-p t0) (xa-gtyp-gen-ctx-p state))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to vec-len expected vec, got "
+                  (xa-gtyp-fmt-eval t0 (car dyn) nil))))))
+         (t (cons "i64" dyn)))))
+    ((and (equal hn "len") (equal argc 1))
+     (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+       (if (or (xa-gtyp-no-len-p t0)
+               (and (xa-gtyp-or-p t0) (xa-gtyp-or-non-len-p (nth 1 t0)))
+               (and (xa-gtyp-nolen-known-p t0) (xa-gtyp-gen-ctx-p state)))
+         (error
+           (cat "Type error in "
+             (cat (vec-ref state 0)
+               (cat ": argument to len expected str, vec, map, slice, or list, got "
+                 (xa-gtyp-fmt-eval t0 (car dyn) nil)))))
+         (cons "i64" dyn))))
+    (t nil)))
+
+;; `eval-bi-poly` bucket for concurrency ops (`force`, `send`, `monitor`): verifies `(future T)` / `(pid M)` shapes
+;; and feeds unknown destinations through unification variables so later calls narrow them.
+(def- xa-gtyp-eval-bi-poly-actor (hn argc arg_vals state dyn)
+  (cond
+    ((and (equal hn "force") (equal argc 1))
+     (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+       (cond
+         ((or (null t0) (equal t0 "__err__") (equal t0 "future")) (cons nil dyn))
+         ((equal (xa-gtyp-tp-ref-kind t0) "future")
+          (xa-gtyp-vecref-neg-chk hn t0 nil state (cons (if (vec-ref state 10) (xa-gtyp-tp-elem t0 "#v") nil) dyn)))
+         ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "future") (equal (xa-list-len (nth 2 t0)) 1))
+          (cons (xa-gtyp-resolve-eval (car (nth 2 t0)) (car dyn) nil) dyn))
+         ((and (pairp t0) (equal (car t0) "uv"))
+          (let* ((gid (cdr dyn))
+                 (uv (list "uv" gid))
+                 (dyn1 (cons (car dyn) (+ gid 1)))
+                 (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list (list "g" "future" (list uv))) state dyn1)))
+            (cons (xa-gtyp-resolve-eval uv (car dyn2) nil) dyn2)))
+         (t
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to force expected future, got "
+                  (xa-gtyp-fmt-eval t0 (car dyn) nil)))))))))
+    ((and (equal hn "send") (equal argc 2))
+     (let ((t0 (xa-gtyp-deref (nth 0 arg_vals) (car dyn))))
+       (cond
+         ((or (null t0) (equal t0 "__err__") (equal t0 "pid")) (cons nil dyn))
+         ((and (pairp t0) (equal (car t0) "uv"))
+          (let* ((gid (cdr dyn))
+                 (uv (list "uv" gid)))
+            (->> (cons (car dyn) (+ gid 1))
+              (xa-gtyp-chk-arg-pairs hn
+                (list (nth 0 arg_vals))
+                (list (list "g" "pid" (list uv)))
+                state)
+              (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list uv) state)
+              (cons nil))))
+         ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "pid") (equal (xa-list-len (nth 2 t0)) 1))
+          (cons nil (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list (car (nth 2 t0))) state dyn)))
+         ((and (xa-gtyp-or-p t0) (xa-gtyp-all-pid-p (nth 1 t0)))
+          (cons nil (xa-gtyp-send-or-msg (nth 1 t0) (nth 1 arg_vals) state dyn)))
+         (t
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to send expected pid, got "
+                  (xa-gtyp-fmt-eval t0 (car dyn) nil)))))))))
+    ((and (equal hn "monitor") (equal argc 1))
+     (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+       (cond
+         ((or (null t0) (equal t0 "__err__") (equal t0 "pid")) (cons nil dyn))
+         ((and (pairp t0) (equal (car t0) "uv")) (cons nil dyn))
+         ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "pid")) (cons nil dyn))
+         ((and (xa-gtyp-or-p t0) (xa-gtyp-all-pid-p (nth 1 t0))) (cons nil dyn))
+         (t
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to monitor expected pid, got "
+                  (xa-gtyp-fmt-eval t0 (car dyn) nil)))))))))
+    (t nil)))
+
+;; `eval-bi-poly` bucket for `list`/`cons`: builds a closed union for a `list`, specializes `cons` into `(list E)`
+;; when the tail is a known list (filling bottom slots), otherwise forms `(pair A B)`.
+(def- xa-gtyp-eval-bi-poly-cons (hn argc args_orig arg_vals state dyn)
+  (cond
+    ((equal hn "list")
+     (if (null arg_vals)
+       (cons "nil" dyn)
+       (let* ((jr (xa-gtyp-join-list arg_vals dyn (vec-ref state 10)))
+              (jt (car jr))
+              (dyn1 (cdr jr)))
+         (cond
+           ((equal jt "__het__") (cons (xa-gtyp-mk-het-list arg_vals (car dyn1)) dyn1))
+           ((equal jt "__err__")
+            (let ((gid (cdr dyn1)))
+              (cons (list "g" "list" (list (list "uv" gid))) (cons (car dyn1) (+ gid 1)))))
+           ((null jt) (cons "list" dyn1))
+           (t (cons (list "g" "list" (list jt)) dyn1))))))
+    ((and (equal hn "cons") (equal argc 2))
+     (xa-gtyp-eval-bi-cons-arm args_orig arg_vals state dyn))
+    (t nil)))
+
+;; `cons` arm helper: keeps the `(list E)` shape when consing onto a known list (filling `E`'s bottoms from the head,
+;; and strict-joining typed pids when compatible), and otherwise synthesizes `(pair A B)`.
+(def- xa-gtyp-eval-bi-cons-arm (args_orig arg_vals state dyn)
+  (let* ((ta0 (xa-gtyp-deref-raw (nth 0 arg_vals) (car dyn)))
+         (ta (xa-gtyp-strip-vec-tp ta0))
+         (tb (xa-gtyp-deref-raw (nth 1 arg_vals) (car dyn))))
+    (cond
+      ((or (xa-gtyp-lit-nil-p (nth 1 args_orig)) (equal tb "nil"))
+       (cond
+         ((or (null ta) (equal ta "__err__")) (cons "pair" dyn))
+         (t (cons (list "g" "pair" (list ta "nil")) dyn))))
+      ((and (pairp tb) (equal (car tb) "g") (equal (nth 1 tb) "list") (equal (xa-list-len (nth 2 tb)) 1))
+       (let* ((eb (xa-gtyp-deref (car (nth 2 tb)) (car dyn)))
+              (sp (vec-ref state 10)))
+         (cond
+           ((xa-gtyp-ja-wash-p ta (car (nth 2 tb)) (car dyn))
+            (cons (list "g" "pair" (list ta tb)) dyn))
+           ((and sp (or (xa-gtyp-type-has-typed-pid-p ta (car dyn))
+                        (xa-gtyp-type-has-typed-pid-p eb (car dyn)))
+                 (car (xa-gtyp-compat-one ta0 (xa-gtyp-bot-exp ta (car (nth 2 tb)) (car dyn)) dyn)))
+            (let ((jr (xa-gtyp-join-list (list ta eb) dyn t)))
+              (if (or (null (car jr)) (equal (car jr) "__het__"))
+                (cons (list "g" "pair" (list ta tb)) dyn)
+                (cons (list "g" "list" (list (car jr))) (cdr jr)))))
+           (t
+            (let ((ur (xa-gtyp-compat-one ta0 (xa-gtyp-bot-exp ta (car (nth 2 tb)) (car dyn)) dyn)))
+              (if (car ur)
+                (let* ((dyn1 (cdr ur))
+                       (rt (xa-gtyp-resolve-eval tb (car dyn1) nil)))
+                  (cons (if (xa-gtyp-lit-bot-p rt) (list "g" "list" (list (xa-gtyp-bot-keep ta (car (nth 2 rt)) (car dyn1)))) rt)
+                    dyn1))
+                (cons (list "g" "pair" (list ta tb)) dyn)))))))
+      (t (cons (list "g" "pair" (list ta tb)) dyn)))))
+
+;; `eval-bi-poly` bucket for `car`/`cdr`/`cadr`/`cddr`: shared pair/list projection semantics with `opt`-aware wrap
+;; and gen-ctx strict-type errors for statically non-pair arguments.
+(def- xa-gtyp-eval-bi-poly-cxr (hn argc arg_vals state dyn)
+  (cond
+    ((and (equal hn "car") (equal argc 1))
+     (let* ((subst (car dyn))
+            (t0 (xa-gtyp-deref (car arg_vals) subst))
+            (uw (xa-gtyp-unwrap-opt-loop t0 subst nil))
+            (base (car uw))
+            (optp (cdr uw)))
+       (cond
+         ((or (equal base "nil") (equal (xa-gtyp-tp-ref-kind base) "nil")) (cons "nil" dyn))
+         ((equal (xa-gtyp-tp-ref-kind base) "pair")
+          (cons (if (vec-ref state 10) (xa-gtyp-opt-res (xa-gtyp-tp-elem base "#0") optp subst) nil) dyn))
+         ((and (pairp base) (equal (car base) "g") (equal (nth 1 base) "pair") (equal (xa-list-len (nth 2 base)) 2))
+          (cons (xa-gtyp-opt-res (nth 0 (nth 2 base)) optp subst) dyn))
+         ((and (pairp base) (equal (car base) "g") (equal (nth 1 base) "list") (equal (xa-list-len (nth 2 base)) 1))
+          (cons (xa-gtyp-opt-res (nth 0 (nth 2 base)) optp subst) dyn))
+         ((and (xa-gtyp-non-pair-p base)
+               (or (not (null (xa-sb-has-p " ?has_gen" (vec-ref state 3))))
+                   (not (null (xa-sb-get-val (vec-ref state 0) (vec-ref state 2))))
+                   (not (null (xa-sb-get-val (cat " ?gfn:" (vec-ref state 0)) (vec-ref state 3))))))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to car expected pair/list, got "
+                  (xa-gtyp-fmt-eval t0 subst nil))))))
+         (t (cons nil dyn)))))
+    ((and (equal hn "cdr") (equal argc 1))
+     (let* ((subst (car dyn))
+            (t0 (xa-gtyp-deref (car arg_vals) subst))
+            (uw (xa-gtyp-unwrap-opt-loop t0 subst nil))
+            (base (car uw))
+            (optp (cdr uw)))
+       (cond
+         ((or (equal base "nil") (equal (xa-gtyp-tp-ref-kind base) "nil")) (cons "nil" dyn))
+         ((equal (xa-gtyp-tp-ref-kind base) "pair")
+          (cons (if (vec-ref state 10) (xa-gtyp-opt-res (xa-gtyp-tp-elem base "#1") optp subst) nil) dyn))
+         ((and (pairp base) (equal (car base) "g") (equal (nth 1 base) "pair") (equal (xa-list-len (nth 2 base)) 2))
+          (cons (xa-gtyp-opt-res (nth 1 (nth 2 base)) optp subst) dyn))
+         ((and (pairp base) (equal (car base) "g") (equal (nth 1 base) "list") (equal (xa-list-len (nth 2 base)) 1))
+          (cons (xa-gtyp-opt-res base optp subst) dyn))
+         ((and (xa-gtyp-non-pair-p base)
+               (or (not (null (xa-sb-has-p " ?has_gen" (vec-ref state 3))))
+                   (not (null (xa-sb-get-val (vec-ref state 0) (vec-ref state 2))))
+                   (not (null (xa-sb-get-val (cat " ?gfn:" (vec-ref state 0)) (vec-ref state 3))))))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to cdr expected pair/list, got "
+                  (xa-gtyp-fmt-eval t0 subst nil))))))
+         (t (cons nil dyn)))))
+    ((and (equal hn "cadr") (equal argc 1))
+     (let* ((subst (car dyn))
+            (t0 (xa-gtyp-deref (car arg_vals) subst))
+            (uw (xa-gtyp-unwrap-opt-loop t0 subst nil))
+            (base (car uw))
+            (optp (cdr uw)))
+       (cond
+         ((or (equal base "nil") (equal (xa-gtyp-tp-ref-kind base) "nil")) (cons "nil" dyn))
+         ((equal (xa-gtyp-tp-ref-kind base) "pair")
+          (cons (if (vec-ref state 10) (xa-gtyp-opt-res (xa-gtyp-tp-elem base "#1#0") optp subst) nil) dyn))
+         ((and (pairp base) (equal (car base) "g") (equal (nth 1 base) "list") (equal (xa-list-len (nth 2 base)) 1))
+          (cons (xa-gtyp-opt-res (nth 0 (nth 2 base)) optp subst) dyn))
+         ((and (pairp base) (equal (car base) "g") (equal (nth 1 base) "pair") (equal (xa-list-len (nth 2 base)) 2))
+          (let* ((bw (xa-gtyp-unwrap-opt-loop (nth 1 (nth 2 base)) subst optp))
+                 (tb (car bw))
+                 (opt2 (cdr bw)))
+            (cond
+              ((or (equal tb "nil") (equal (xa-gtyp-tp-ref-kind tb) "nil")) (cons "nil" dyn))
+              ((equal (xa-gtyp-tp-ref-kind tb) "pair")
+               (cons (if (vec-ref state 10) (xa-gtyp-opt-res (xa-gtyp-tp-elem tb "#0") opt2 subst) nil) dyn))
+              ((and (pairp tb) (equal (car tb) "g") (equal (nth 1 tb) "pair") (equal (xa-list-len (nth 2 tb)) 2))
+               (cons (xa-gtyp-opt-res (nth 0 (nth 2 tb)) opt2 subst) dyn))
+              ((and (pairp tb) (equal (car tb) "g") (equal (nth 1 tb) "list") (equal (xa-list-len (nth 2 tb)) 1))
+               (cons (xa-gtyp-opt-res (nth 0 (nth 2 tb)) opt2 subst) dyn))
+              ((and (xa-gtyp-non-pair-p tb)
+                    (or (not (null (xa-sb-has-p " ?has_gen" (vec-ref state 3))))
+                        (not (null (xa-sb-get-val (vec-ref state 0) (vec-ref state 2))))
+                        (not (null (xa-sb-get-val (cat " ?gfn:" (vec-ref state 0)) (vec-ref state 3))))))
+               (error
+                 (cat "Type error in "
+                   (cat (vec-ref state 0)
+                     (cat ": argument to cadr expected pair/list, got "
+                       (xa-gtyp-fmt-eval t0 subst nil))))))
+              (t (cons nil dyn)))))
+         ((and (xa-gtyp-non-pair-p base)
+               (or (not (null (xa-sb-has-p " ?has_gen" (vec-ref state 3))))
+                   (not (null (xa-sb-get-val (vec-ref state 0) (vec-ref state 2))))
+                   (not (null (xa-sb-get-val (cat " ?gfn:" (vec-ref state 0)) (vec-ref state 3))))))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to cadr expected pair/list, got "
+                  (xa-gtyp-fmt-eval t0 subst nil))))))
+         (t (cons nil dyn)))))
+    ((and (equal hn "cddr") (equal argc 1))
+     (let* ((subst (car dyn))
+            (t0 (xa-gtyp-deref (car arg_vals) subst))
+            (uw (xa-gtyp-unwrap-opt-loop t0 subst nil))
+            (base (car uw))
+            (optp (cdr uw)))
+       (cond
+         ((or (equal base "nil") (equal (xa-gtyp-tp-ref-kind base) "nil")) (cons "nil" dyn))
+         ((equal (xa-gtyp-tp-ref-kind base) "pair")
+          (cons (if (vec-ref state 10) (xa-gtyp-opt-res (xa-gtyp-tp-elem base "#1#1") optp subst) nil) dyn))
+         ((and (pairp base) (equal (car base) "g") (equal (nth 1 base) "list") (equal (xa-list-len (nth 2 base)) 1))
+          (cons (xa-gtyp-opt-res base optp subst) dyn))
+         ((and (pairp base) (equal (car base) "g") (equal (nth 1 base) "pair") (equal (xa-list-len (nth 2 base)) 2))
+          (let* ((bw (xa-gtyp-unwrap-opt-loop (nth 1 (nth 2 base)) subst optp))
+                 (tb (car bw))
+                 (opt2 (cdr bw)))
+            (cond
+              ((or (equal tb "nil") (equal (xa-gtyp-tp-ref-kind tb) "nil")) (cons "nil" dyn))
+              ((equal (xa-gtyp-tp-ref-kind tb) "pair")
+               (cons (if (vec-ref state 10) (xa-gtyp-opt-res (xa-gtyp-tp-elem tb "#1") opt2 subst) nil) dyn))
+              ((and (pairp tb) (equal (car tb) "g") (equal (nth 1 tb) "pair") (equal (xa-list-len (nth 2 tb)) 2))
+               (cons (xa-gtyp-opt-res (nth 1 (nth 2 tb)) opt2 subst) dyn))
+              ((and (pairp tb) (equal (car tb) "g") (equal (nth 1 tb) "list") (equal (xa-list-len (nth 2 tb)) 1))
+               (cons (xa-gtyp-opt-res tb opt2 subst) dyn))
+              ((and (xa-gtyp-non-pair-p tb)
+                    (or (not (null (xa-sb-has-p " ?has_gen" (vec-ref state 3))))
+                        (not (null (xa-sb-get-val (vec-ref state 0) (vec-ref state 2))))
+                        (not (null (xa-sb-get-val (cat " ?gfn:" (vec-ref state 0)) (vec-ref state 3))))))
+               (error
+                 (cat "Type error in "
+                   (cat (vec-ref state 0)
+                     (cat ": argument to cddr expected pair/list, got "
+                       (xa-gtyp-fmt-eval t0 subst nil))))))
+              (t (cons nil dyn)))))
+         ((and (xa-gtyp-non-pair-p base)
+               (or (not (null (xa-sb-has-p " ?has_gen" (vec-ref state 3))))
+                   (not (null (xa-sb-get-val (vec-ref state 0) (vec-ref state 2))))
+                   (not (null (xa-sb-get-val (cat " ?gfn:" (vec-ref state 0)) (vec-ref state 3))))))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to cddr expected pair/list, got "
+                  (xa-gtyp-fmt-eval t0 subst nil))))))
+         (t (cons nil dyn)))))
+    (t nil)))
+
+;; `eval-bi-poly` bucket for `caar`/`cdar` and rigid-tp `assoc`/`member`: preserves opaque derived element types
+;; under `--strict-types` so narrowed rigid pair/list parameters never erase to `any`.
+(def- xa-gtyp-eval-bi-poly-caar (hn argc arg_vals state dyn)
+  (cond
+    ((and (or (equal hn "caar") (equal hn "cdar")) (equal argc 1))
+     (let* ((subst (car dyn))
+            (t0 (xa-gtyp-deref (car arg_vals) subst))
+            (uw (xa-gtyp-unwrap-opt-loop t0 subst nil))
+            (base (car uw))
+            (optp (cdr uw))
+            (is-caar (equal hn "caar")))
+       (cond
+         ((or (equal base "nil") (equal (xa-gtyp-tp-ref-kind base) "nil")) (cons "nil" dyn))
+         ((equal (xa-gtyp-tp-ref-kind base) "pair")
+          (cons (if (vec-ref state 10) (xa-gtyp-opt-res (xa-gtyp-tp-elem base (if is-caar "#0#0" "#0#1")) optp subst) nil) dyn))
+         ((and (pairp base) (equal (car base) "g")
+               (or (and (equal (nth 1 base) "list") (equal (xa-list-len (nth 2 base)) 1))
+                   (and (equal (nth 1 base) "pair") (equal (xa-list-len (nth 2 base)) 2))))
+          (let* ((aw (xa-gtyp-unwrap-opt-loop (nth 0 (nth 2 base)) subst optp))
+                 (ta (car aw))
+                 (opt2 (cdr aw)))
+            (cond
+              ((or (equal ta "nil") (equal (xa-gtyp-tp-ref-kind ta) "nil")) (cons "nil" dyn))
+              ((equal (xa-gtyp-tp-ref-kind ta) "pair")
+               (cons (if (vec-ref state 10) (xa-gtyp-opt-res (xa-gtyp-tp-elem ta (if is-caar "#0" "#1")) opt2 subst) nil) dyn))
+              ((and (pairp ta) (equal (car ta) "g") (equal (nth 1 ta) "pair") (equal (xa-list-len (nth 2 ta)) 2))
+               (cons (xa-gtyp-opt-res (nth (if is-caar 0 1) (nth 2 ta)) opt2 subst) dyn))
+              ((and (pairp ta) (equal (car ta) "g") (equal (nth 1 ta) "list") (equal (xa-list-len (nth 2 ta)) 1))
+               (cons (xa-gtyp-opt-res (if is-caar (nth 0 (nth 2 ta)) ta) opt2 subst) dyn))
+              ((and (xa-gtyp-non-pair-p ta)
+                    (or (not (null (xa-sb-has-p " ?has_gen" (vec-ref state 3))))
+                        (not (null (xa-sb-get-val (vec-ref state 0) (vec-ref state 2))))
+                        (not (null (xa-sb-get-val (cat " ?gfn:" (vec-ref state 0)) (vec-ref state 3))))))
+               (error
+                 (cat "Type error in "
+                   (cat (vec-ref state 0)
+                     (cat ": argument to "
+                       (cat hn
+                         (cat " expected nested pair/list, got "
+                           (xa-gtyp-fmt-eval t0 subst nil))))))))
+              (t (cons nil dyn)))))
+         ((and (xa-gtyp-non-pair-p base)
+               (or (not (null (xa-sb-has-p " ?has_gen" (vec-ref state 3))))
+                   (not (null (xa-sb-get-val (vec-ref state 0) (vec-ref state 2))))
+                   (not (null (xa-sb-get-val (cat " ?gfn:" (vec-ref state 0)) (vec-ref state 3))))))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to "
+                  (cat hn
+                    (cat " expected pair/list, got "
+                      (xa-gtyp-fmt-eval t0 subst nil))))))))
+         (t (cons nil dyn)))))
+    ((and (equal hn "assoc") (equal argc 2)
+          (let ((t1 (xa-gtyp-deref (nth 1 arg_vals) (car dyn))))
+            (and (pairp t1) (equal (car t1) "tp"))))
+     (let ((t1 (xa-gtyp-deref (nth 1 arg_vals) (car dyn))))
+       (cond
+         ((equal (xa-gtyp-tp-ref-kind t1) "nil") (cons "nil" dyn))
+         (t (xa-gtyp-vecref-neg-chk hn t1 nil state
+              (cons (if (vec-ref state 10) (xa-gtyp-mk-opt (xa-gtyp-tp-elem t1 "#0")) nil) dyn))))))
+    ((and (equal hn "member") (equal argc 2)
+          (let ((t1 (xa-gtyp-deref (nth 1 arg_vals) (car dyn))))
+            (and (pairp t1) (equal (car t1) "tp"))))
+     (let ((t1 (xa-gtyp-deref (nth 1 arg_vals) (car dyn))))
+       (cond
+         ((equal (xa-gtyp-tp-ref-kind t1) "nil") (cons "nil" dyn))
+         (t (xa-gtyp-vecref-neg-chk hn t1 nil state
+              (cons (if (vec-ref state 10) (xa-gtyp-mk-opt (xa-gtyp-tp-derived t1 "#m" "pair")) nil) dyn))))))
+    (t nil)))
+
+;; `eval-bi-poly` bucket for sequence ops (`nth`, `elt`, `reverse`, `append`): carries indexed element types, tuples
+;; delegate to `vecref`, and reverse keeps the full list shape.
+(def- xa-gtyp-eval-bi-poly-seq (hn argc args_orig arg_vals state dyn)
+  (cond
+    ((and (equal hn "nth") (equal argc 2))
+     (let ((t1 (xa-gtyp-deref (nth 1 arg_vals) (car dyn))))
+       (cond
+         ((and (pairp t1) (equal (car t1) "g") (equal (nth 1 t1) "list") (equal (xa-list-len (nth 2 t1)) 1))
+          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 0 arg_vals)) (list "i64") state dyn)))
+            (cons (xa-gtyp-resolve-eval (car (nth 2 t1)) (car dyn1) nil) dyn1)))
+         ((and (pairp t1) (equal (car t1) "g") (equal (nth 1 t1) "pair") (equal (xa-list-len (nth 2 t1)) 2))
+          (let* ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 0 arg_vals)) (list "i64") state dyn))
+                 (idx (car args_orig))
+                 (ta (nth 0 (nth 2 t1)))
+                 (tb (xa-gtyp-deref (nth 1 (nth 2 t1)) (car dyn1))))
+            (cond
+              ((equal idx 0) (cons (xa-gtyp-resolve-eval ta (car dyn1) nil) dyn1))
+              ((and (numberp idx) (not (f64p idx)) (> idx 0))
+               (cond
+                 ((and (pairp tb) (equal (car tb) "g") (equal (nth 1 tb) "list") (equal (xa-list-len (nth 2 tb)) 1))
+                  (cons (xa-gtyp-resolve-eval (car (nth 2 tb)) (car dyn1) nil) dyn1))
+                 ((and (equal idx 1) (pairp tb) (equal (car tb) "g") (equal (nth 1 tb) "pair") (equal (xa-list-len (nth 2 tb)) 2))
+                  (cons (xa-gtyp-resolve-eval (nth 0 (nth 2 tb)) (car dyn1) nil) dyn1))
+                 ((equal (xa-gtyp-tp-ref-kind tb) "pair")
+                  (cons (if (vec-ref state 10) (xa-gtyp-tp-elem tb "#e") nil) dyn1))
+                 (t (cons nil dyn1))))
+              (t (cons nil dyn1)))))
+         ((or (equal t1 "nil") (equal (xa-gtyp-tp-ref-kind t1) "nil"))
+          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 0 arg_vals)) (list "i64") state dyn)))
+            (cons "nil" dyn1)))
+         ((and (pairp t1) (equal (car t1) "h") (equal (nth 1 t1) "list"))
+          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 0 arg_vals)) (list "i64") state dyn)))
+            (cons nil dyn1)))
+         (t
+          (let* ((gid (cdr dyn))
+                 (uv (list "uv" gid))
+                 (dyn1 (cons (car dyn) (+ gid 1)))
+                 (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list "i64" (list "g" "list" (list uv))) state dyn1))
+                 (rt (xa-gtyp-resolve-eval uv (car dyn2) nil)))
+            (cons (xa-gtyp-own-uv-or-nil rt gid) dyn2))))))
+    ((and (equal hn "elt") (equal argc 2))
+     (let ((t0 (xa-gtyp-deref (nth 0 arg_vals) (car dyn))))
+       (cond
+         ((and (pairp t0) (equal (car t0) "g") (equal (xa-list-len (nth 2 t0)) 1)
+            (or (equal (nth 1 t0) "list") (equal (nth 1 t0) "vec")))
+          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn)))
+            (cons (xa-gtyp-resolve-eval (car (nth 2 t0)) (car dyn1) nil) dyn1)))
+         ((and (pairp t0) (equal (car t0) "h")
+            (or (equal (nth 1 t0) "list") (equal (nth 1 t0) "vec")))
+          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn))
+                (idx (nth 1 args_orig))
+                (lits (xa-nth-safe 2 t0)))
+            (if (and (equal (nth 1 t0) "vec") (pairp lits) (numberp idx) (not (f64p idx)))
+              (let* ((n (xa-list-len lits))
+                     (ridx (if (< idx 0) (+ n idx) idx)))
+                (if (and (>= ridx 0) (< ridx n))
+                  (cons (xa-gtyp-resolve-eval (nth ridx lits) (car dyn1) nil) dyn1)
+                  (cons nil dyn1)))
+              (cons nil dyn1))))
+         ((or (equal t0 "str") (equal (xa-gtyp-tp-ref-kind t0) "str"))
+          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn)))
+            (cons "str" dyn1)))
+         ((equal (xa-gtyp-tp-ref-kind t0) "nil")
+          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn)))
+            (cons "nil" dyn1)))
+         ((xa-str-in (xa-gtyp-tp-ref-kind t0) "vec" "pair")
+          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn)))
+            (cons (if (vec-ref state 10) (xa-gtyp-tp-elem t0 "#e") nil) dyn1)))
+         ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "tuple"))
+          (xa-gtyp-eval-vecref "at" args_orig arg_vals (cons nil nil) state dyn))
+         ((and (pairp t0) (equal (car t0) "?"))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to elt expected non-nullable sequence, got "
+                  (xa-gtyp-fmt-eval t0 (car dyn) nil))))))
+         ((or (xa-gtyp-is-pvec-type-p t0)
+              (equal t0 "map")
+              (and (xa-gtyp-scalar-str-p t0) (not (equal t0 "str")) (not (equal t0 "nil")))
+              (and (pairp t0) (equal (car t0) "fn"))
+              (and (pairp t0) (equal (car t0) "tp") (not (xa-str-in (xa-gtyp-tp-ref-kind t0) "vec" "str" "pair" "nil")))
+              (and (xa-gtyp-or-p t0) (xa-gtyp-or-non-idx-p (nth 1 t0)))
+              (and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m"))
+                   (or (equal (nth 1 t0) "map") (equal (nth 1 t0) "future"))))
+          (error
+            (cat "Type error in "
+              (cat (vec-ref state 0)
+                (cat ": argument to elt expected sequence, got "
+                  (xa-gtyp-fmt-eval t0 (car dyn) nil))))))
+         (t
+          (let ((dyn1 (xa-gtyp-chk-arg-pairs hn (list (nth 1 arg_vals)) (list "i64") state dyn)))
+            (cons nil dyn1))))))
+    ((and (equal hn "reverse") (equal argc 1))
+     (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+       (cond
+         ((or (equal t0 "nil") (equal (xa-gtyp-tp-ref-kind t0) "nil")) (cons "nil" dyn))
+         ((equal (xa-gtyp-tp-ref-kind t0) "pair")
+          (cons (xa-gtyp-tp-derived t0 "#rev" "pair") dyn))
+         ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "list") (equal (xa-list-len (nth 2 t0)) 1))
+          (cons t0 dyn))
+         ((and (pairp t0) (equal (car t0) "h") (equal (nth 1 t0) "list"))
+          (cons t0 dyn))
+         (t (cons nil dyn)))))
+    ((equal hn "append") (xa-gtyp-eval-append arg_vals dyn (vec-ref state 10)))
+    (t nil)))
+
+;; `eval-bi-poly` bucket for `map` ops (make-map/map, map-put, map-get/get, map-has/has, map-del/del, map-keys,
+;; map-merge, map-from-pairs): generic unification with k/v uvars seeded on unknown destinations.
+(def- xa-gtyp-eval-bi-poly-map (hn argc args_orig arg_vals state dyn)
+  (cond
+    ((and (or (equal hn "make-map") (equal hn "map")) (equal argc 0))
+     (let ((gid (cdr dyn)))
+       (cons (list "m" "map" (list (list "uv" gid) (list "uv" (+ gid 1)))) (cons (car dyn) (+ gid 2)))))
+    ((and (equal hn "map-put") (equal argc 3))
+     (let ((tm (xa-gtyp-deref (nth 0 arg_vals) (car dyn))))
+       (cond
+         ((or (null tm) (equal tm "map")) (xa-gtyp-upd-keep-neg hn (cdr arg_vals) (cons "map" dyn) state))
+         ((equal (xa-gtyp-tp-ref-kind tm) "map")
+          (xa-gtyp-upd-keep-neg hn (cdr arg_vals) (cons (xa-gtyp-tp-derived tm "#p" "map") dyn) state))
+         ((and (pairp tm) (equal (car tm) "m") (equal (nth 1 tm) "map") (equal (xa-list-len (nth 2 tm)) 2))
+          (xa-gtyp-put-inferred-map-chk hn (nth 2 tm) (nth 1 arg_vals) (nth 2 arg_vals) state dyn))
+         (t
+          (let* ((gid (cdr dyn))
+                 (uk (list "uv" gid))
+                 (uv (list "uv" (+ gid 1)))
+                 (mexp (list "g" "map" (list uk uv)))
+                 (dyn1 (cons (car dyn) (+ gid 2)))
+                 (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list mexp uk uv) state dyn1)))
+            (cons (xa-gtyp-resolve-eval mexp (car dyn2) nil) dyn2))))))
+    ((and (or (equal hn "map-get") (equal hn "get")) (equal argc 2))
+     (let ((tm (xa-gtyp-deref (nth 0 arg_vals) (car dyn))))
+       (cond
+         ((equal (xa-gtyp-tp-ref-kind tm) "map")
+          (xa-gtyp-vecref-neg-chk hn tm nil state (cons (if (vec-ref state 10) (xa-gtyp-tp-elem tm "#v") nil) dyn)))
+         ((and (pairp tm) (equal (car tm) "m") (equal (nth 1 tm) "map") (equal (xa-list-len (nth 2 tm)) 2))
+          (let* ((mk0 (xa-gtyp-deref (nth 0 (nth 2 tm)) (car dyn)))
+                 (ek (if (equal mk0 "__het__") nil mk0))
+                 (dyn1 (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) (list ek) state dyn)))
+            (cons (xa-gtyp-get-claim-val (nth 1 (nth 2 tm)) (car dyn1)) dyn1)))
+         (t
+          (let* ((gid (cdr dyn))
+                 (uk (list "uv" gid))
+                 (uv (list "uv" (+ gid 1)))
+                 (mexp (list "g" "map" (list uk uv)))
+                 (dyn1 (xa-gtyp-chk-arg-pairs hn arg_vals (list mexp uk) state (cons (car dyn) (+ gid 2)))))
+            (cons (xa-gtyp-get-claim-val uv (car dyn1)) dyn1))))))
+    ((and (or (equal hn "map-has") (equal hn "has")) (equal argc 2))
+     (let ((tm (xa-gtyp-deref (nth 0 arg_vals) (car dyn))))
+       (cond
+         ((equal (xa-gtyp-tp-ref-kind tm) "map") (cons "bool" dyn))
+         ((and (pairp tm) (equal (car tm) "m") (equal (nth 1 tm) "map") (equal (xa-list-len (nth 2 tm)) 2))
+          (let* ((mk0 (xa-gtyp-deref (nth 0 (nth 2 tm)) (car dyn)))
+                 (ek (if (equal mk0 "__het__") nil mk0)))
+            (cons "bool" (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) (list ek) state dyn))))
+         (t
+          (let* ((gid (cdr dyn))
+                 (uk (list "uv" gid))
+                 (uv (list "uv" (+ gid 1)))
+                 (mexp (list "g" "map" (list uk uv))))
+            (->> (cons (car dyn) (+ gid 2))
+              (xa-gtyp-chk-arg-pairs hn arg_vals (list mexp uk) state)
+              (cons "bool")))))))
+    ((and (or (equal hn "map-del") (equal hn "del")) (equal argc 2))
+     (let ((tm (xa-gtyp-deref (nth 0 arg_vals) (car dyn))))
+       (cond
+         ((or (null tm) (equal tm "map")) (cons "map" dyn))
+         ((equal (xa-gtyp-tp-ref-kind tm) "map")
+          (cons (xa-gtyp-tp-derived tm "#d" "map") dyn))
+         ((and (pairp tm) (equal (car tm) "m") (equal (nth 1 tm) "map") (equal (xa-list-len (nth 2 tm)) 2))
+          (let* ((mk0 (xa-gtyp-deref (nth 0 (nth 2 tm)) (car dyn)))
+                 (ek (if (equal mk0 "__het__") nil mk0))
+                 (dyn1 (xa-gtyp-chk-arg-pairs hn (cdr arg_vals) (list ek) state dyn)))
+            (cons (xa-gtyp-resolve-eval tm (car dyn1) nil) dyn1)))
+         (t
+          (let* ((gid (cdr dyn))
+                 (uk (list "uv" gid))
+                 (uv (list "uv" (+ gid 1)))
+                 (mexp (list "g" "map" (list uk uv)))
+                 (dyn1 (cons (car dyn) (+ gid 2)))
+                 (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list mexp uk) state dyn1)))
+            (cons (xa-gtyp-resolve-eval mexp (car dyn2) nil) dyn2))))))
+    ((and (equal hn "map-keys") (equal argc 1))
+     (let* ((gid (cdr dyn))
+            (uk (list "uv" gid))
+            (uv (list "uv" (+ gid 1)))
+            (mexp (list "g" "map" (list uk uv)))
+            (dyn1 (cons (car dyn) (+ gid 2)))
+            (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list mexp) state dyn1))
+            (rk (xa-gtyp-resolve-eval uk (car dyn2) nil)))
+       (if (or (null (xa-gtyp-own-uv-or-nil rk gid)) (equal rk "__het__"))
+         (let ((_n (xa-gtyp-vecref-neg-chk hn (xa-gtyp-deref (car arg_vals) (car dyn)) nil state (cons nil dyn2))))
+           (cons "list" dyn2))
+         (cons (list "g" "list" (list rk)) dyn2))))
+    ((and (equal hn "map-merge") (equal argc 2))
+     (xa-gtyp-eval-bi-poly-map-merge hn arg_vals state dyn))
+    ((and (equal hn "map-from-pairs") (equal argc 1))
+     (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+       (if (or (null t0) (equal t0 "__err__") (equal t0 "list")
+               (and (pairp t0) (equal (car t0) "h") (equal (nth 1 t0) "list")))
+         (xa-gtyp-upd-keep-neg hn arg_vals (cons "map" dyn) state)
+         (let* ((gid (cdr dyn))
+                (uk (list "uv" gid))
+                (uv (list "uv" (+ gid 1)))
+                (pexp (list "g" "list" (list (list "g" "pair" (list uk uv)))))
+                (dyn1 (cons (car dyn) (+ gid 2)))
+                (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list pexp) state dyn1))
+                (rk (xa-gtyp-resolve-eval uk (car dyn2) nil))
+                (rv (xa-gtyp-resolve-eval uv (car dyn2) nil)))
+           (if (or (null (xa-gtyp-own-uv-or-nil rk gid)) (null (xa-gtyp-own-uv-or-nil rv (+ gid 1))))
+             (xa-gtyp-upd-keep-neg hn arg_vals (cons "map" dyn2) state)
+             (cons (list "g" "map" (list rk rv)) dyn2))))))
+    (t nil)))
+
+;; `map-merge` arm of `xa-gtyp-eval-bi-poly-map`: preserves refined rigid-map provenance and strict-mode typed-pid
+;; protocols across merged maps.
+(def- xa-gtyp-eval-bi-poly-map-merge (hn arg_vals state dyn)
+  (let ((t0 (xa-gtyp-deref (nth 0 arg_vals) (car dyn)))
+        (t1 (xa-gtyp-deref (nth 1 arg_vals) (car dyn))))
+    (cond
+      ((or (equal t0 "__err__") (equal t1 "__err__")) (cons "__err__" dyn))
+      ((or (equal (xa-gtyp-tp-ref-kind t0) "map") (equal (xa-gtyp-tp-ref-kind t1) "map"))
+       (let* ((gid (cdr dyn))
+              (m0 (list "g" "map" (list (list "uv" gid) (list "uv" (+ gid 1)))))
+              (m1 (list "g" "map" (list (list "uv" (+ gid 2)) (list "uv" (+ gid 3)))))
+              (dyn1 (xa-gtyp-chk-arg-pairs hn arg_vals (list m0 m1) state (cons (car dyn) (+ gid 4))))
+              (base (if (equal (xa-gtyp-tp-ref-kind t0) "map") t0 t1)))
+         (xa-gtyp-upd-keep-neg hn (list t0 t1) (cons (xa-gtyp-tp-derived base "#m" "map") dyn1) state)))
+      ((or (null t0) (equal t0 "map") (null t1) (equal t1 "map"))
+       (let* ((gid (cdr dyn))
+              (m0 (list "g" "map" (list (list "uv" gid) (list "uv" (+ gid 1)))))
+              (m1 (list "g" "map" (list (list "uv" (+ gid 2)) (list "uv" (+ gid 3))))))
+         (xa-gtyp-upd-keep-neg hn (list t0 t1)
+           (->> (cons (car dyn) (+ gid 4))
+             (xa-gtyp-chk-arg-pairs hn arg_vals (list m0 m1) state)
+             (cons "map"))
+           state)))
+      ((and (pairp t0) (equal (car t0) "m") (equal (nth 1 t0) "map")
+            (pairp t1) (equal (car t1) "m") (equal (nth 1 t1) "map"))
+       (xa-gtyp-merge-inferred-maps hn (nth 2 t0) (nth 2 t1) state dyn))
+      (t
+       (let* ((gid (cdr dyn))
+              (uk (list "uv" gid))
+              (uv (list "uv" (+ gid 1)))
+              (mexp (list "g" "map" (list uk uv)))
+              (dyn1 (cons (car dyn) (+ gid 2)))
+              (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list mexp mexp) state dyn1))
+              (rm (xa-gtyp-resolve-eval mexp (car dyn2) nil)))
+         (xa-gtyp-strict-pid-merge2 (nth 0 arg_vals) (nth 1 arg_vals) rm dyn2 (vec-ref state 10)))))))
+
+;; Normalizes a list of gradual base types into generic-unifier base terms.
+(def xa-gtyp-norm-list (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-gtyp-norm-list (cdr xs) (cons (xa-gtyp-norm-base (car xs)) acc))))
+
+;; Replaces the slot at index `k` with gradual `(list any)` when the rest parameter carries no annotation.
+(def xa-rest-fix-loop (ts k i acc)
+  (cond
+    ((null ts) (reverse acc))
+    ((and (equal i k) (null (car ts)))
+     (xa-rest-fix-loop (cdr ts) k (+ i 1) (cons (list "g" "list" (list nil)) acc)))
+    (t (xa-rest-fix-loop (cdr ts) k (+ i 1) (cons (car ts) acc)))))
+
+;; Types an unannotated `&rest xs` binder as gradual `(list any)` inside the function body, using the
+;; rest index recorded at scan time (the compiled parameter list no longer carries the `&rest` marker).
+(def xa-rest-fix-ptypes (fname st0 ptypes)
+  (let ((rhit (if (xa-rest-any-p st0) (xa-sb-get (cat " ?rest:" fname) st0) nil)))
+    (if (null rhit) ptypes (xa-rest-fix-loop ptypes (cdr rhit) 0 nil))))
+
+;; Continuation step of `xa-gtyp-fresh-uvs-eval` rebuilding instantiated `"g"`, `"m"`, `"h"`, `"values"`, `"?"`, `"fn"`, and `"u"` terms.
+(def xa-gtyp-fresh-uvs-cont (val tmap uvmap kstk gid)
+  (if (null kstk)
+    (list val uvmap gid)
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (kind (car fr)))
+      (cond
+        ((equal kind 0)
+         (let ((ndone (cons val (nth 3 fr)))
+               (todo (nth 4 fr)))
+           (if (null todo)
+             (xa-gtyp-fresh-uvs-cont (list (nth 1 fr) (nth 2 fr) (reverse ndone)) tmap uvmap rem gid)
+             (xa-gtyp-fresh-uvs-eval (car todo) tmap uvmap (cons (list 0 (nth 1 fr) (nth 2 fr) ndone (cdr todo)) rem) gid))))
+        ((equal kind 1)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-gtyp-fresh-uvs-eval (nth 3 fr) tmap uvmap (cons (list 2 (reverse ndone) (nth 4 fr)) rem) gid)
+             (xa-gtyp-fresh-uvs-eval (car todo) tmap uvmap (cons (list 1 ndone (cdr todo) (nth 3 fr) (nth 4 fr)) rem) gid))))
+        ((equal kind 2)
+         (xa-gtyp-fresh-uvs-cont (xa-gtyp-mk-fn (nth 1 fr) val (nth 2 fr)) tmap uvmap rem gid))
+        ((equal kind 3)
+         (xa-gtyp-fresh-uvs-eval (nth 1 fr) tmap uvmap (cons (list 4 val) rem) gid))
+        ((equal kind 4)
+         (xa-gtyp-fresh-uvs-cont (list "u" (nth 1 fr) val) tmap uvmap rem gid))
+        ((equal kind 5)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr))
+               (expl (nth 3 fr)))
+           (if (null todo)
+             (xa-gtyp-fresh-uvs-cont (if expl (list "values" (reverse ndone) t) (list "values" (reverse ndone))) tmap uvmap rem gid)
+             (xa-gtyp-fresh-uvs-eval (car todo) tmap uvmap (cons (list 5 ndone (cdr todo) expl) rem) gid))))
+        ((equal kind 9)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr))
+               (inf (nth 3 fr)))
+           (if (null todo)
+             (xa-gtyp-fresh-uvs-cont (xa-gtyp-mk-or-k (reverse ndone) inf) tmap uvmap rem gid)
+             (xa-gtyp-fresh-uvs-eval (car todo) tmap uvmap (cons (list 9 ndone (cdr todo) inf) rem) gid))))
+        ((equal kind 10)
+         (xa-gtyp-fresh-uvs-cont
+           (if (null (nth 2 fr))
+             (if (equal (nth 1 fr) "vec") (list "g" "vec" (list val)) (nth 1 fr))
+             (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)))
+           tmap uvmap rem gid))
+        ((equal kind 11)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-gtyp-fresh-uvs-cont (xa-gtyp-mk-ja (reverse ndone)) tmap uvmap rem gid)
+             (xa-gtyp-fresh-uvs-eval (car todo) tmap uvmap (cons (list 11 ndone (cdr todo)) rem) gid))))
+        (t
+         (xa-gtyp-fresh-uvs-cont (xa-gtyp-mk-opt val) tmap uvmap rem gid))))))
+
+;; Refreshes skolem `"tp"` parameters and `"uv"` variables in an inferred generic/function/nullable/values/union type at each call site.
+(def xa-gtyp-fresh-uvs-eval (tp tmap uvmap kstk gid)
+  (cond
+    ((and (pairp tp) (equal (car tp) "tp") (not (null tmap)))
+     (let ((th (if (stringp (nth 1 tp)) (xa-gtyp-lr-get (nth 1 tp) tmap) nil)))
+       (xa-gtyp-fresh-uvs-cont (if (null th) tp (cdr th)) tmap uvmap kstk gid)))
+    ((and (pairp tp) (equal (car tp) "uv"))
+     (let* ((uk (str (nth 1 tp)))
+            (uh (xa-avl-get uk uvmap)))
+       (if (not (null uh))
+         (xa-gtyp-fresh-uvs-cont (cdr uh) tmap uvmap kstk gid)
+         (let ((nv (list "uv" gid)))
+           (xa-gtyp-fresh-uvs-cont nv tmap (xa-avl-put uk nv uvmap) kstk (+ gid 1))))))
+    ((and (pairp tp) (or (equal (car tp) "g") (equal (car tp) "m")) (pairp (nth 2 tp)))
+     (let ((args (nth 2 tp)))
+       (xa-gtyp-fresh-uvs-eval (car args) tmap uvmap (cons (list 0 (car tp) (nth 1 tp) nil (cdr args)) kstk) gid)))
+    ((and (pairp tp) (equal (car tp) "values") (pairp (nth 1 tp)))
+     (let ((ts (nth 1 tp)))
+       (xa-gtyp-fresh-uvs-eval (car ts) tmap uvmap (cons (list 5 nil (cdr ts) (xa-nth-safe 2 tp)) kstk) gid)))
+    ((xa-gtyp-or-p tp)
+     (let ((ms (nth 1 tp)))
+       (xa-gtyp-fresh-uvs-eval (car ms) tmap uvmap (cons (list 9 nil (cdr ms) (xa-nth-safe 2 tp)) kstk) gid)))
+    ((and (xa-gtyp-ja-p tp) (pairp (nth 1 tp)))
+     (let ((ms (nth 1 tp)))
+       (xa-gtyp-fresh-uvs-eval (car ms) tmap uvmap (cons (list 11 nil (cdr ms)) kstk) gid)))
+    ((and (pairp tp) (equal (car tp) "?"))
+     (xa-gtyp-fresh-uvs-eval (nth 1 tp) tmap uvmap (cons (list 6) kstk) gid))
+    ((and (pairp tp) (equal (car tp) "fn"))
+     (let ((fps (nth 1 tp))
+           (fret (nth 2 tp))
+           (feff (xa-gtyp-fn-eff tp)))
+       (if (null fps)
+         (xa-gtyp-fresh-uvs-eval fret tmap uvmap (cons (list 2 nil feff) kstk) gid)
+         (xa-gtyp-fresh-uvs-eval (car fps) tmap uvmap (cons (list 1 nil (cdr fps) fret feff) kstk) gid))))
+    ((and (pairp tp) (equal (car tp) "u"))
+     (xa-gtyp-fresh-uvs-eval (nth 1 tp) tmap uvmap (cons (list 3 (nth 2 tp)) kstk) gid))
+    ((xa-gtyp-vn-p tp)
+     (let ((lr (xa-vecn-fresh-len (nth 3 tp) tmap uvmap gid)))
+       (xa-gtyp-fresh-uvs-eval (nth 2 tp) tmap (nth 1 lr)
+         (cons (list 10 (nth 1 tp) (nth 0 lr) (xa-nth-safe 4 tp)) kstk) (nth 2 lr))))
+    (t (xa-gtyp-fresh-uvs-cont tp tmap uvmap kstk gid))))
+
+;; Continuation step of `xa-gtyp-inst-poly-eval` rebuilding instantiated let-polymorphic terms.
+(def xa-gtyp-inst-poly-cont (val min_gid uvmap kstk gid)
+  (if (null kstk)
+    (list val uvmap gid)
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (kind (car fr)))
+      (cond
+        ((equal kind 0)
+         (let ((ndone (cons val (nth 3 fr)))
+               (todo (nth 4 fr)))
+           (if (null todo)
+             (xa-gtyp-inst-poly-cont (list (nth 1 fr) (nth 2 fr) (reverse ndone)) min_gid uvmap rem gid)
+             (xa-gtyp-inst-poly-eval (car todo) min_gid uvmap (cons (list 0 (nth 1 fr) (nth 2 fr) ndone (cdr todo)) rem) gid))))
+        ((equal kind 1)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-gtyp-inst-poly-eval (nth 3 fr) min_gid uvmap (cons (list 2 (reverse ndone) (nth 4 fr)) rem) gid)
+             (xa-gtyp-inst-poly-eval (car todo) min_gid uvmap (cons (list 1 ndone (cdr todo) (nth 3 fr) (nth 4 fr)) rem) gid))))
+        ((equal kind 2)
+         (xa-gtyp-inst-poly-cont (xa-gtyp-mk-fn (nth 1 fr) val (nth 2 fr)) min_gid uvmap rem gid))
+        ((equal kind 3)
+         (xa-gtyp-inst-poly-eval (nth 1 fr) min_gid uvmap (cons (list 4 val) rem) gid))
+        ((equal kind 4)
+         (xa-gtyp-inst-poly-cont (list "u" (nth 1 fr) val) min_gid uvmap rem gid))
+        ((equal kind 5)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr))
+               (expl (nth 3 fr)))
+           (if (null todo)
+             (xa-gtyp-inst-poly-cont (if expl (list "values" (reverse ndone) t) (list "values" (reverse ndone))) min_gid uvmap rem gid)
+             (xa-gtyp-inst-poly-eval (car todo) min_gid uvmap (cons (list 5 ndone (cdr todo) expl) rem) gid))))
+        ((equal kind 9)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr))
+               (inf (nth 3 fr)))
+           (if (null todo)
+             (xa-gtyp-inst-poly-cont (xa-gtyp-mk-or-k (reverse ndone) inf) min_gid uvmap rem gid)
+             (xa-gtyp-inst-poly-eval (car todo) min_gid uvmap (cons (list 9 ndone (cdr todo) inf) rem) gid))))
+        ((equal kind 10)
+         (xa-gtyp-inst-poly-cont
+           (if (null (nth 2 fr))
+             (if (equal (nth 1 fr) "vec") (list "g" "vec" (list val)) (nth 1 fr))
+             (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)))
+           min_gid uvmap rem gid))
+        ((equal kind 11)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-gtyp-inst-poly-cont (xa-gtyp-mk-ja (reverse ndone)) min_gid uvmap rem gid)
+             (xa-gtyp-inst-poly-eval (car todo) min_gid uvmap (cons (list 11 ndone (cdr todo)) rem) gid))))
+        (t
+         (xa-gtyp-inst-poly-cont (xa-gtyp-mk-opt val) min_gid uvmap rem gid))))))
+
+;; Instantiates only lambda-local unification variables (`uid >= min_gid`) of a let-bound polymorphic function type.
+(def xa-gtyp-inst-poly-eval (tp min_gid uvmap kstk gid)
+  (cond
+    ((and (pairp tp) (equal (car tp) "uv") (>= (nth 1 tp) min_gid))
+     (let* ((uk (str (nth 1 tp)))
+            (uh (xa-avl-get uk uvmap)))
+       (if (not (null uh))
+         (xa-gtyp-inst-poly-cont (cdr uh) min_gid uvmap kstk gid)
+         (let ((nv (list "uv" gid)))
+           (xa-gtyp-inst-poly-cont nv min_gid (xa-avl-put uk nv uvmap) kstk (+ gid 1))))))
+    ((and (pairp tp) (or (equal (car tp) "g") (equal (car tp) "m")) (pairp (nth 2 tp)))
+     (let ((args (nth 2 tp)))
+       (xa-gtyp-inst-poly-eval (car args) min_gid uvmap (cons (list 0 (car tp) (nth 1 tp) nil (cdr args)) kstk) gid)))
+    ((and (pairp tp) (equal (car tp) "values") (pairp (nth 1 tp)))
+     (let ((ts (nth 1 tp)))
+       (xa-gtyp-inst-poly-eval (car ts) min_gid uvmap (cons (list 5 nil (cdr ts) (xa-nth-safe 2 tp)) kstk) gid)))
+    ((xa-gtyp-or-p tp)
+     (let ((ms (nth 1 tp)))
+       (xa-gtyp-inst-poly-eval (car ms) min_gid uvmap (cons (list 9 nil (cdr ms) (xa-nth-safe 2 tp)) kstk) gid)))
+    ((and (xa-gtyp-ja-p tp) (pairp (nth 1 tp)))
+     (let ((ms (nth 1 tp)))
+       (xa-gtyp-inst-poly-eval (car ms) min_gid uvmap (cons (list 11 nil (cdr ms)) kstk) gid)))
+    ((and (pairp tp) (equal (car tp) "?"))
+     (xa-gtyp-inst-poly-eval (nth 1 tp) min_gid uvmap (cons (list 6) kstk) gid))
+    ((and (pairp tp) (equal (car tp) "fn"))
+     (let ((fps (nth 1 tp))
+           (fret (nth 2 tp))
+           (feff (xa-gtyp-fn-eff tp)))
+       (if (null fps)
+         (xa-gtyp-inst-poly-eval fret min_gid uvmap (cons (list 2 nil feff) kstk) gid)
+         (xa-gtyp-inst-poly-eval (car fps) min_gid uvmap (cons (list 1 nil (cdr fps) fret feff) kstk) gid))))
+    ((and (pairp tp) (equal (car tp) "u"))
+     (xa-gtyp-inst-poly-eval (nth 1 tp) min_gid uvmap (cons (list 3 (nth 2 tp)) kstk) gid))
+    ((xa-gtyp-vn-p tp)
+     (let ((lr (xa-vlu-inst-poly-len (nth 3 tp) min_gid uvmap gid)))
+       (xa-gtyp-inst-poly-eval (nth 2 tp) min_gid (nth 1 lr)
+         (cons (list 10 (nth 1 tp) (nth 0 lr) (xa-nth-safe 4 tp)) kstk) (nth 2 lr))))
+    (t (xa-gtyp-inst-poly-cont tp min_gid uvmap kstk gid))))
+
+;; Checks whether any type term in `stk` contains an unbound unification variable with `uid >= min_gid`.
+(def xa-gtyp-has-uv-ge-p (stk min_gid subst)
+  (if (null stk)
+    nil
+    (let* ((t0 (xa-gtyp-deref-raw (car stk) subst))
+           (rem (cdr stk)))
+      (cond
+        ((and (pairp t0) (equal (car t0) "uv"))
+         (if (>= (nth 1 t0) min_gid) t (xa-gtyp-has-uv-ge-p rem min_gid subst)))
+        ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m")))
+         (xa-gtyp-has-uv-ge-p (xa-rev-prepend (nth 2 t0) rem) min_gid subst))
+        ((and (pairp t0) (equal (car t0) "values"))
+         (xa-gtyp-has-uv-ge-p (xa-rev-prepend (nth 1 t0) rem) min_gid subst))
+        ((xa-gtyp-or-p t0)
+         (xa-gtyp-has-uv-ge-p (xa-rev-prepend (nth 1 t0) rem) min_gid subst))
+        ((and (xa-gtyp-ja-p t0) (pairp (nth 1 t0)))
+         (xa-gtyp-has-uv-ge-p (xa-rev-prepend (nth 1 t0) rem) min_gid subst))
+        ((and (pairp t0) (equal (car t0) "?"))
+         (xa-gtyp-has-uv-ge-p (cons (nth 1 t0) rem) min_gid subst))
+        ((and (pairp t0) (equal (car t0) "fn"))
+         (xa-gtyp-has-uv-ge-p (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) min_gid subst))
+        ((and (pairp t0) (equal (car t0) "u"))
+         (xa-gtyp-has-uv-ge-p (cons (nth 1 t0) (cons (nth 2 t0) rem)) min_gid subst))
+        ((xa-gtyp-vn-p t0)
+         (if (xa-vlu-len-has-uv-ge-p (nth 3 t0) min_gid subst) t
+           (xa-gtyp-has-uv-ge-p (cons (nth 2 t0) rem) min_gid subst)))
+        (t (xa-gtyp-has-uv-ge-p rem min_gid subst))))))
+
+;; Tests whether the current function being checked has no declared parameter or return type annotations
+;; and `--strict-types` is not active (gradual untyped legacy mode).
+(def xa-gtyp-curfn-untyped-p (state)
+  (let ((fn (vec-ref state 0)))
+    (and (null (vec-ref state 10))
+      (not (equal fn "<top>"))
+      (xa-gtyp-rawsig-untyped-p (xa-gtyp-raw-signature fn state)))))
+
+;; Widens one inferred (non-explicit) `"nil"`, `("?" T 'inf)`, or single-arg container carrying it.
+(def xa-gtyp-widen-inf-opt-one (t0)
+  (cond
+    ((equal t0 "nil") nil)
+    ((and (pairp t0) (equal (car t0) "?") (not (null (xa-nth-safe 2 t0)))) nil)
+    ((and (pairp t0) (equal (car t0) "g") (or (equal (nth 1 t0) "list") (equal (nth 1 t0) "vec"))
+          (pairp (nth 2 t0)) (let ((e0 (car (nth 2 t0))))
+                               (and (pairp e0) (equal (car e0) "?") (not (null (xa-nth-safe 2 e0))))))
+     (nth 1 t0))
+    (t t0)))
+
+;; Maps `xa-gtyp-widen-inf-opt-one` across every slot of an inferred `("values" ts)` list.
+(def xa-gtyp-widen-inf-opt-list (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-gtyp-widen-inf-opt-list (cdr xs) (cons (xa-gtyp-widen-inf-opt-one (car xs)) acc))))
+
+;; Widens inferred (non-explicit) `"nil"`, `("?" T 'inf)`, single-arg containers carrying it, and
+;; unannotated `("values" ts)` slots for unannotated gradual defs.
+(def xa-gtyp-widen-inf-opt (t0)
+  (if (and (pairp t0) (equal (car t0) "values") (null (xa-nth-safe 2 t0)))
+    (list "values" (xa-gtyp-widen-inf-opt-list (nth 1 t0) nil))
+    (xa-gtyp-widen-inf-opt-one t0)))
+
+;; Generalizes an unmutated `let`/`let*`-bound `("fn" ...)` carrying local UVs (`uid >= bgid`) into `("poly" bgid fn)`,
+;; widening inferred (not explicit) `("?" T 'inf)` bindings only in unannotated `let`s of completely untyped gradual defs.
+(def xa-gtyp-bind-val-type (vn val bgid mset subst state)
+  (if (or (equal val "__err__") (not (null (xa-sb-has-p vn mset))))
+    nil
+    (let ((rval (xa-gtyp-resolve-eval val subst nil)))
+      (cond
+        ((and (pairp rval) (equal (car rval) "fn") (xa-gtyp-has-uv-ge-p (list rval) bgid subst))
+         (let* ((refs (if (null subst) nil (get subst " ?efftp-refs")))
+                (prefs (if (null refs) nil (xa-gtyp-eff-refs-ge refs bgid subst nil))))
+           (if (null prefs) (list "poly" bgid rval) (list "poly" bgid rval prefs))))
+        ((xa-gtyp-curfn-untyped-p state)
+         (xa-gtyp-widen-inf-opt rval))
+        (t rval)))))
+
+;; Instantiates a `("poly" min_gid tp)` local binding on use, or returns a monomorphic binding unchanged.
+(def xa-gtyp-env-lookup-inst (tp dyn)
+  (if (and (pairp tp) (equal (car tp) "poly"))
+    (let* ((ir (xa-gtyp-inst-poly-eval (nth 2 tp) (nth 1 tp) nil nil (cdr dyn)))
+           (prefs (xa-nth-safe 3 tp))
+           (s0 (car dyn))
+           (s1 (if (null prefs)
+                 s0
+                 (xa-avl-put " ?efftp-refs"
+                   (xa-gtyp-eff-remap-refs prefs (nth 1 ir) s0 (if (null s0) nil (get s0 " ?efftp-refs")))
+                   s0))))
+      (cons (nth 0 ir) (cons s1 (nth 2 ir))))
+    (cons tp dyn)))
+
+;; Reports whether any type in `xs` derefs to a concrete/rigid type (neither `nil` nor an unbound `"uv"`).
+(def xa-gtyp-any-concrete-p (xs subst)
+  (if (null xs)
+    nil
+    (let ((d (xa-gtyp-deref (car xs) subst)))
+      (if (and (not (null d)) (not (and (pairp d) (equal (car d) "uv"))))
+        t
+        (xa-gtyp-any-concrete-p (cdr xs) subst)))))
+
+;; Reports whether a function type `("fn" fps fret)` carries at least one concrete/rigid parameter or return type.
+(def xa-gtyp-fn-has-concrete-p (ft subst)
+  (and (pairp ft)
+    (equal (car ft) "fn")
+    (xa-gtyp-any-concrete-p (cons (nth 2 ft) (nth 1 ft)) subst)))
+
+;; Checks whether an `ft2` gradual signature `(ptypes . rtype)` has all-0 (completely unannotated) types.
+(def xa-gtyp-fhit-untyped-p (fhit)
+  (if (null fhit)
+    t
+    (and (equal (cdr fhit) 0) (xa-gtyp-all-zero-p (car fhit)))))
+
+;; Predicate returning `t` when every element in a normalized parameter type list is `0` (`any`).
+(def xa-gtyp-all-zero-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (equal (car xs) 0)) nil)
+    (t (xa-gtyp-all-zero-p (cdr xs)))))
+
+;; Builds a list of `n` `nil` (`any`) parameter slots for unannotated fixed-arity user functions.
+(def xa-gtyp-mk-nils ((n i64) (acc (list any))) -> (list any)
+  (if (<= n 0) acc (xa-gtyp-mk-nils (- n 1) (cons nil acc))))
+
+;; Collects expected normalized parameter types for a fixed-arity builtin used as a first-class value.
+(def xa-gtyp-bi-arg-types (bi arity idx acc)
+  (if (>= idx arity)
+    (reverse acc)
+    (xa-gtyp-bi-arg-types bi arity (+ idx 1) (cons (xa-gtyp-norm-base (xa-typ-builtin-arg-type bi arity idx)) acc))))
+
+;; Extracts the primary (first) value type when a multi-value `("values" ts ...)` appears in a single-value position.
+(def xa-gtyp-primary-type (val subst)
+  (let ((d (xa-gtyp-deref val subst)))
+    (if (and (pairp d) (equal (car d) "values"))
+      (if (pairp (nth 1 d)) (car (nth 1 d)) "nil")
+      val)))
+
+;; Fast predicate testing whether any argument type in `xs` resolves to a multi-value `("values" ...)` tuple.
+(def xa-gtyp-primary-list-need-p (xs subst)
+  (if (null xs)
+    nil
+    (let ((x (car xs)))
+      (if (and (pairp x)
+               (let ((d (xa-gtyp-deref x subst)))
+                 (and (pairp d) (equal (car d) "values"))))
+        t
+        (xa-gtyp-primary-list-need-p (cdr xs) subst)))))
+
+;; Applies `xa-gtyp-primary-type` to every element of a call-argument type list, reusing `xs` when none is `"values"`.
+(def xa-gtyp-primary-list (xs subst acc)
+  (if (and (null acc) (null (xa-gtyp-primary-list-need-p xs subst)))
+    xs
+    (xa-gtyp-primary-list-loop xs subst acc)))
+
+;; Rebuilding loop for `xa-gtyp-primary-list` when at least one element resolves to `"values"`.
+(def xa-gtyp-primary-list-loop (xs subst acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-gtyp-primary-list-loop (cdr xs) subst (cons (xa-gtyp-primary-type (car xs) subst) acc))))
+
+;; Looks up a module or external `.xao2` function's computed capability effect `("eff" mask efdecl)` from ` ?xfglobs` (` ?xf`/` ?xc`) and ` ?fneffdecl:` in `st0`.
+(def xa-gtyp-fn-cap-eff (nm st0)
+  (if (null st0)
+    nil
+    (let* ((globs (xa-sb-get-val " ?xfglobs" st0))
+           (hit (if (null globs) nil (xa-sb-get (cat " ?xf " (string-downcase nm)) globs)))
+           (efdecl (if (xa-sb-has-p " ?has_fneffdecl" st0) (xa-sb-get-val (cat " ?fneffdecl:" nm) st0) nil)))
+      (cond
+        ((not (null hit)) (list "eff" (cdr hit) efdecl))
+        (t
+         (let ((xhit (if (null globs) nil (xa-fncap-ext-lookup nm globs))))
+           (cond
+             ((not (null xhit)) (list "eff" (cdr xhit) efdecl))
+             ((not (null efdecl)) (list "eff" 0 efdecl))
+             (t nil))))))))
+
+;; Replaces rigid effect variable names belonging to `fneff` with named `("euv" ev)` placeholders at a polymorphic call site.
+(def xa-gtyp-inst-eff-vars (evs fneff acc)
+  (if (null evs)
+    (reverse acc)
+    (let ((ev (car evs)))
+      (xa-gtyp-inst-eff-vars (cdr evs) fneff
+        (cons (if (and (stringp ev) (xa-str-in-list-p ev fneff)) (list "euv" ev) ev) acc)))))
+
+;; Checks whether any rigid effect variable name in `evs` belongs to `fneff`.
+(def xa-gtyp-evars-any-in-p (evs fneff)
+  (cond
+    ((null evs) nil)
+    ((and (stringp (car evs)) (xa-str-in-list-p (car evs) fneff)) t)
+    (t (xa-gtyp-evars-any-in-p (cdr evs) fneff))))
+
+;; Substitutes each rigid effect variable in `evs` using `emap`. A variable bound to an UNKNOWN effect stands for
+;; `!dyn` (bit 256): always for `'ndyn` (an argument of unknown type met it where nothing but this checker
+;; accounts for it, such as the nominal `!e` of `(Router !e)`) and, for a nominal effect argument of a TYPE
+;; (`nomty`), for `'dyn` too, so an unknown effect never reads back as a definite one a later `(Router !pure)`
+;; could claim. An unbound variable (no argument mentions it, or the argument was the `nil` literal) and any
+;; other `'dyn` binding (whose callable the capability pass's typed-effect argument checks account for)
+;; contribute nothing; when nothing else remains (`open`) the result is `nil`, the unconstrained effect.
+(def xa-gtyp-subst-eff-vars-loop (evs fneff emap mask outevs nomty open)
+  (if (null evs)
+    (if (and open (equal mask 0) (null outevs)) nil (list "eff" mask outevs))
+    (let ((ev (car evs)))
+      (if (and (stringp ev) (xa-str-in-list-p ev fneff))
+        (let* ((hit (xa-avl-get ev emap))
+               (hv (if (null hit) nil (cdr hit))))
+          (cond
+            ((or (eq hv 'ndyn) (and nomty (eq hv 'dyn)))
+             (xa-gtyp-subst-eff-vars-loop (cdr evs) fneff emap (fxor mask 256) outevs nomty open))
+            ((or (null hv) (eq hv 'dyn))
+             (xa-gtyp-subst-eff-vars-loop (cdr evs) fneff emap mask outevs nomty t))
+            (t
+             (xa-gtyp-subst-eff-vars-loop (cdr evs) fneff emap
+               (fxor mask (nth 1 hv))
+               (xa-fncap-union-caps (nth 2 hv) outevs) nomty open))))
+        (xa-gtyp-subst-eff-vars-loop (cdr evs) fneff emap mask
+          (if (and (stringp ev) (xa-str-in-list-p ev outevs)) outevs (cons ev outevs)) nomty open)))))
+
+;; Drops the effect variables of `fneff` from `evs`, keeping every other entry in order.
+(def xa-gtyp-evars-minus (evs fneff acc)
+  (cond
+    ((null evs) (reverse acc))
+    ((and (stringp (car evs)) (xa-str-in-list-p (car evs) fneff)) (xa-gtyp-evars-minus (cdr evs) fneff acc))
+    (t (xa-gtyp-evars-minus (cdr evs) fneff (cons (car evs) acc)))))
+
+;; Rewrites one `("eff" mask evars)` record under `mode`: `'inst` (call-site placeholders), `'erase` (a
+;; first-class reference, which no call instantiates), `'subst` (a call's charge via `emap`) or `'substt` (an
+;; instantiated TYPE via `emap`). `nomp` marks a nominal effect argument (`!e` of `(Router !e)`) rather than a
+;; function type's effect slot: erasing one, or substituting a `'dyn` binding into one, yields `!dyn` instead of
+;; the unconstrained `nil`, which would let the value pass for `(Router !pure)` and charge nothing.
+(def xa-gtyp-eff-subst-one (ef fneff emap mode nomp)
+  (cond
+    ((or (null ef) (null fneff)) ef)
+    ((eq mode 'inst)
+     (list "eff" (nth 1 ef) (xa-gtyp-inst-eff-vars (nth 2 ef) fneff nil)))
+    ((eq mode 'erase)
+     (cond
+       ((null (xa-gtyp-evars-any-in-p (nth 2 ef) fneff)) ef)
+       (nomp (list "eff" (fxor (nth 1 ef) 256) (xa-gtyp-evars-minus (nth 2 ef) fneff nil)))
+       (t nil)))
+    (t
+     (if (xa-gtyp-evars-any-in-p (nth 2 ef) fneff)
+       (xa-gtyp-subst-eff-vars-loop (nth 2 ef) fneff emap (nth 1 ef) nil (and nomp (eq mode 'substt)) nil)
+       ef))))
+
+;; Explicit-stack type rewriter instantiating, substituting, or erasing `fneff` effect vars anywhere in `ty`.
+(def xa-gtyp-rw-eff-eval (ty fneff emap mode kstk)
+  (if (or (null ty) (null fneff) (null (pairp ty)))
+    (xa-gtyp-rw-eff-cont ty fneff emap mode kstk)
+    (let ((tg (car ty)))
+      (cond
+        ((equal tg "fn")
+         (let ((ps (nth 1 ty))
+               (rt (nth 2 ty))
+               (ef (xa-gtyp-eff-subst-one (xa-gtyp-fn-eff ty) fneff emap mode nil)))
+           (if (null ps)
+             (xa-gtyp-rw-eff-eval rt fneff emap mode (cons (list 1 nil ef) kstk))
+             (xa-gtyp-rw-eff-eval (car ps) fneff emap mode (cons (list 0 nil (cdr ps) rt ef) kstk)))))
+        ((equal tg "?")
+         (xa-gtyp-rw-eff-eval (nth 1 ty) fneff emap mode (cons (list 2 (xa-nth-safe 2 ty)) kstk)))
+        ((equal tg "values")
+         (let ((ts (nth 1 ty))
+               (fl (xa-nth-safe 2 ty)))
+           (if (null ts)
+             (xa-gtyp-rw-eff-cont ty fneff emap mode kstk)
+             (xa-gtyp-rw-eff-eval (car ts) fneff emap mode (cons (list 3 nil (cdr ts) fl) kstk)))))
+        ((or (equal tg "g") (equal tg "m"))
+         (let ((args (nth 2 ty))
+               (lits (xa-nth-safe 3 ty)))
+           (if (null args)
+             (xa-gtyp-rw-eff-cont ty fneff emap mode kstk)
+             (xa-gtyp-rw-eff-eval (car args) fneff emap mode (cons (list 4 tg (nth 1 ty) nil (cdr args) lits) kstk)))))
+        ((equal tg "or")
+         (let ((ms (nth 1 ty)))
+           (if (null (pairp ms))
+             (xa-gtyp-rw-eff-cont ty fneff emap mode kstk)
+             (xa-gtyp-rw-eff-eval (car ms) fneff emap mode (cons (list 5 nil (cdr ms) (xa-nth-safe 2 ty)) kstk)))))
+        ((equal tg "u")
+         (xa-gtyp-rw-eff-eval (nth 1 ty) fneff emap mode (cons (list 6 (nth 2 ty)) kstk)))
+        ((equal tg "eff")
+         (xa-gtyp-rw-eff-cont (xa-gtyp-eff-subst-one ty fneff emap mode t) fneff emap mode kstk))
+        ((equal tg "vn")
+         (xa-gtyp-rw-eff-eval (nth 2 ty) fneff emap mode (cons (list 8 (nth 1 ty) (nth 3 ty) (xa-nth-safe 4 ty)) kstk)))
+        (t (xa-gtyp-rw-eff-cont ty fneff emap mode kstk))))))
+
+;; Continuation step for `xa-gtyp-rw-eff-eval` rebuilding rewritten function, optional, values, unique, union, and container types.
+(def xa-gtyp-rw-eff-cont (val fneff emap mode kstk)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (k (car fr)))
+      (cond
+        ((equal k 0)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (null todo)
+             (xa-gtyp-rw-eff-eval (nth 3 fr) fneff emap mode (cons (list 1 (reverse ndone) (nth 4 fr)) rem))
+             (xa-gtyp-rw-eff-eval (car todo) fneff emap mode (cons (list 0 ndone (cdr todo) (nth 3 fr) (nth 4 fr)) rem)))))
+        ((equal k 1)
+         (xa-gtyp-rw-eff-cont (xa-gtyp-mk-fn (nth 1 fr) val (nth 2 fr)) fneff emap mode rem))
+        ((equal k 2)
+         (let ((inf (nth 1 fr)))
+           (xa-gtyp-rw-eff-cont (if (null inf) (list "?" val) (list "?" val inf)) fneff emap mode rem)))
+        ((equal k 3)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (null todo)
+             (let ((fl (nth 3 fr)))
+               (xa-gtyp-rw-eff-cont (if (null fl) (list "values" (reverse ndone)) (list "values" (reverse ndone) fl)) fneff emap mode rem))
+             (xa-gtyp-rw-eff-eval (car todo) fneff emap mode (cons (list 3 ndone (cdr todo) (nth 3 fr)) rem)))))
+        ((equal k 5)
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr))
+               (inf (nth 3 fr)))
+           (if (null todo)
+             (xa-gtyp-rw-eff-cont (xa-gtyp-mk-or-k (reverse ndone) inf) fneff emap mode rem)
+             (xa-gtyp-rw-eff-eval (car todo) fneff emap mode (cons (list 5 ndone (cdr todo) inf) rem)))))
+        ((equal k 6)
+         (xa-gtyp-rw-eff-eval (nth 1 fr) fneff emap mode (cons (list 7 val) rem)))
+        ((equal k 7)
+         (xa-gtyp-rw-eff-cont (list "u" (nth 1 fr) val) fneff emap mode rem))
+        ((equal k 8)
+         (xa-gtyp-rw-eff-cont (xa-gtyp-mk-vn-k (nth 1 fr) val (nth 2 fr) (nth 3 fr)) fneff emap mode rem))
+        (t
+         (let ((ndone (cons val (nth 3 fr)))
+               (todo (nth 4 fr)))
+           (if (null todo)
+             (let ((lits (nth 5 fr)))
+               (xa-gtyp-rw-eff-cont
+                 (if (null lits)
+                   (list (nth 1 fr) (nth 2 fr) (reverse ndone))
+                   (list (nth 1 fr) (nth 2 fr) (reverse ndone) lits))
+                 fneff emap mode rem))
+             (xa-gtyp-rw-eff-eval (car todo) fneff emap mode
+               (cons (list 4 (nth 1 fr) (nth 2 fr) ndone (cdr todo) (nth 5 fr)) rem)))))))))
+
+;; Applies `xa-gtyp-rw-eff-eval` to every type in `pts`.
+(def xa-gtyp-rw-eff-list (pts fneff emap mode acc)
+  (if (null pts)
+    (reverse acc)
+    (xa-gtyp-rw-eff-list (cdr pts) fneff emap mode
+      (cons (xa-gtyp-rw-eff-eval (car pts) fneff emap mode nil) acc))))
+
+;; Merges an actual effect `aef` (or `'dyn` when `nil`) into `emap` for each effect variable in `pevs` belonging to
+;; `fneff`. A non-nil `invp` marks an INVARIANT occurrence (the effect argument of a nominal type such as `(Sink !e)`),
+;; where a second, different actual effect is a type error rather than a bitwise union: `(Sink !pure)` and `(Sink !io)`
+;; are unrelated types, so one `!e` can never stand for both.
+(def xa-gtyp-bind-eff-evars-k (pevs aef fneff emap invp)
+  (if (null pevs)
+    emap
+    (let ((ev (car pevs)))
+      (if (and (stringp ev) (xa-str-in-list-p ev fneff))
+        (let* ((hit (xa-avl-get ev emap))
+               (_ic (xa-gtyp-chk-eff-invariant ev hit aef invp))
+               (nval (cond
+                       ((and (not (null hit)) (eq (cdr hit) 'ndyn)) 'ndyn)
+                       ((null aef) 'dyn)
+                       ((null hit) aef)
+                       ((eq (cdr hit) 'dyn) 'dyn)
+                       (t (list "eff" (fxor (nth 1 (cdr hit)) (nth 1 aef))
+                            (xa-fncap-union-caps (nth 2 aef) (nth 2 (cdr hit))))))))
+          (xa-gtyp-bind-eff-evars-k (cdr pevs) aef fneff (xa-avl-put ev nval emap) invp))
+        (xa-gtyp-bind-eff-evars-k (cdr pevs) aef fneff emap invp)))))
+
+;; Rejects a second, different effect bound to the same effect variable at an invariant occurrence, comparing
+;; effect sets order-insensitively and rejecting a definite non-!dyn effect paired with an unknown/dynamic one.
+(def xa-gtyp-chk-eff-invariant (ev hit aef invp)
+  (cond
+    ((or (null invp) (null hit) (null aef)) t)
+    ((or (eq (cdr hit) 'dyn) (eq (cdr hit) 'ndyn))
+     (if (xa-gtyp-eff-definite-p aef)
+       (error
+         (cat "Type error: effect argument !"
+           (cat ev (cat " of an invariant type is bound to both !dyn and " (xa-gtyp-fmt-eff aef)))))
+       t))
+    ((null (xa-gtyp-eff-eq-p (cdr hit) aef))
+     (error
+       (cat "Type error: effect argument !"
+         (cat ev
+           (cat " of an invariant type is bound to both "
+             (cat (xa-gtyp-fmt-eff (cdr hit)) (cat " and " (xa-gtyp-fmt-eff aef))))))))
+    (t t)))
+
+;; Marks each effect variable of `fneff` in `evs` as `'ndyn` in invariant map `imap`, rejecting a conflict with an
+;; already-pinned definite non-!dyn invariant effect.
+(def xa-gtyp-bind-eff-inv-unk (evs fneff imap)
+  (if (null evs)
+    imap
+    (let ((ev (car evs)))
+      (if (and (stringp ev) (xa-str-in-list-p ev fneff))
+        (let ((hit (xa-avl-get ev imap)))
+          (if (and (not (null hit)) (pairp (cdr hit)) (xa-gtyp-eff-definite-p (cdr hit)))
+            (error
+              (cat "Type error: effect argument !"
+                (cat ev
+                  (cat " of an invariant type is bound to both "
+                    (cat (xa-gtyp-fmt-eff (cdr hit)) " and !dyn")))))
+            (xa-gtyp-bind-eff-inv-unk (cdr evs) fneff (xa-avl-put ev 'ndyn imap))))
+        (xa-gtyp-bind-eff-inv-unk (cdr evs) fneff imap)))))
+
+;; Covariant binding of effect variables, used where a wider effect still accepts a narrower actual one
+;; (a callback parameter's own `(fn ... !e)` annotation).
+(def xa-gtyp-bind-eff-evars (pevs aef fneff emap)
+  (xa-gtyp-bind-eff-evars-k pevs aef fneff emap nil))
+
+;; Pushes parallel `(param-type . actual-type)` pairs onto a worklist `stk`.
+(def xa-gtyp-push-type-pairs (ps as stk)
+  (if (or (null ps) (null as))
+    stk
+    (xa-gtyp-push-type-pairs (cdr ps) (cdr as) (cons (cons (car ps) (car as)) stk))))
+
+;; Pushes parallel `(list param-type actual-type invp)` items onto the effect-binding worklist `stk`.
+(def xa-gtyp-push-eff-pairs (ps as invp stk)
+  (if (or (null ps) (null as))
+    stk
+    (xa-gtyp-push-eff-pairs (cdr ps) (cdr as) invp (cons (list (car ps) (car as) invp) stk))))
+
+;; Pushes `(list pt at_i invp)` for every actual type in `ats` onto `stk`.
+(def xa-gtyp-push-eff-one-to-all (pt ats invp stk)
+  (if (null ats)
+    stk
+    (xa-gtyp-push-eff-one-to-all pt (cdr ats) invp (cons (list pt (car ats) invp) stk))))
+
+;; Pushes `(list pt_i at invp)` for every parameter type in `pts` onto `stk`.
+(def xa-gtyp-push-eff-all-to-one (pts at invp stk)
+  (if (null pts)
+    stk
+    (xa-gtyp-push-eff-all-to-one (cdr pts) at invp (cons (list (car pts) at invp) stk))))
+
+;; Tests whether a union member has the same head shape as the actual argument type, so only the member
+;; that can really be instantiated at this call site contributes effect bindings.
+(def xa-gtyp-eff-or-shape-p (m at)
+  (and (pairp m) (pairp at) (equal (car m) (car at))))
+
+;; Pushes the shape-matching members of a closed union onto the effect-binding worklist, carrying `invp`
+;; so a union-wrapped callback (`(or (fn (i64) i64 !e) i64)`) still binds `!e` from the actual argument.
+(def xa-gtyp-push-eff-or (ms at invp stk)
+  (cond
+    ((null ms) stk)
+    ((xa-gtyp-eff-or-shape-p (car ms) at)
+     (xa-gtyp-push-eff-or (cdr ms) at invp (cons (list (car ms) at invp) stk)))
+    (t (xa-gtyp-push-eff-or (cdr ms) at invp stk))))
+
+;; Pushes the shape-matching cross product of a union parameter's members and a union ACTUAL's members, so
+;; `(or (Router !e) i64)` still binds `!e` when the argument is itself the union `(or (Router !io) i64)`.
+(def xa-gtyp-push-eff-or-ors (ms ats invp stk)
+  (if (null ats)
+    stk
+    (xa-gtyp-push-eff-or-ors ms (cdr ats) invp (xa-gtyp-push-eff-or ms (car ats) invp stk))))
+
+;; Element terms an actual vector-like type offers to one parameter element position: `(vec T)` and
+;; `(vec T N)` offer their element, a heterogeneous or tuple term offers each slot, so a cross-tag
+;; coercion (`(vec (fn ... !e))` from `(vec (fn ... !io) 2)`) never drops the effect binding.
+(def xa-gtyp-eff-vec-elems (at)
+  (cond
+    ((null (pairp at)) nil)
+    ((equal (car at) "vn") (list (nth 2 at)))
+    ((and (equal (car at) "g") (xa-str-in (nth 1 at) "vec" "tuple" "list" "pvec")) (nth 2 at))
+    ((and (equal (car at) "h") (xa-str-in (nth 1 at) "vec" "list")) (nth 2 at))
+    (t nil)))
+
+;; Tests whether a parameter type tag names a sequence container whose single element position accepts
+;; every slot of a differently tagged actual sequence (`(list T)` from a `(pair A B)`, `(vec T)` from a tuple).
+(def xa-gtyp-eff-seq-tag-p (nm)
+  (xa-str-in nm "vec" "list" "pvec" "tuple"))
+
+;; Marks every effect variable of `fneff` in `evs` as bound to an UNKNOWN effect `val` (`'dyn` or `'ndyn`, see
+;; `xa-gtyp-subst-eff-vars-loop`); `'ndyn` absorbs every other binding and `'dyn` absorbs all but `'ndyn`.
+(def xa-gtyp-bind-eff-mark (evs fneff emap val)
+  (if (null evs)
+    emap
+    (let ((ev (car evs)))
+      (if (and (stringp ev) (xa-str-in-list-p ev fneff))
+        (let ((hit (xa-avl-get ev emap)))
+          (xa-gtyp-bind-eff-mark (cdr evs) fneff
+            (if (and (not (null hit)) (eq (cdr hit) 'ndyn)) emap (xa-avl-put ev val emap))
+            val))
+        (xa-gtyp-bind-eff-mark (cdr evs) fneff emap val)))))
+
+;; Tags every type in `pts` with invariant flag `invp`, prepending `(cons ty invp)` items onto `acc`.
+(def xa-gtyp-tag-inv-list (pts invp acc)
+  (if (null (pairp pts)) acc (xa-gtyp-tag-inv-list (cdr pts) invp (cons (cons (car pts) invp) acc))))
+
+;; Tags each type argument of a `("g"/"m" name args)` term with per-position invariance (`'strict` and `'contra`
+;; force `t`), prepending `(cons arg ninv)` items onto `acc`.
+(def xa-gtyp-tag-inv-g (name mode args invp idx subst acc)
+  (if (null (pairp args))
+    acc
+    (let* ((m (xa-gtyp-inv-mode-at name mode idx subst))
+           (ninv (or invp (eq m 'strict) (eq m 'contra))))
+      (xa-gtyp-tag-inv-g name mode (cdr args) invp (+ idx 1) subst (cons (cons (car args) ninv) acc)))))
+
+;; Pushes paired `("g"/"m" name args)` parameter and actual types onto `xa-gtyp-bind-eff-work`'s worklist using
+;; each argument position's computed variance (`'strict` and `'contra` force `ninv = t`).
+(def xa-gtyp-push-eff-g-pairs (name mode pts ats invp idx subst acc)
+  (if (or (null (pairp pts)) (null (pairp ats)))
+    acc
+    (let* ((m (xa-gtyp-inv-mode-at name mode idx subst))
+           (ninv (cond
+                   ((and (null invp) (xa-gtyp-eff-cov-at-p name idx subst)) 'cov)
+                   ((or invp (eq m 'strict) (eq m 'contra)) t)
+                   (t nil))))
+      (xa-gtyp-push-eff-g-pairs name mode (cdr pts) (cdr ats) invp (+ idx 1) subst
+        (cons (list (car pts) (car ats) ninv) acc)))))
+
+;; Splits the effect variables a worklist of `(type . invp)` items mentions into `(fnevs . nomevs)`:
+;; covariant callback effect slots go to `fnevs`, while nominal effect arguments (`!e` of `(Router !e)`),
+;; function parameter types, and anything nested inside an invariant (`'strict`) or contravariant (`'contra`)
+;; container/nominal position go to `nomevs`.
+(def xa-gtyp-type-evars-split (stk fnevs nomevs subst)
+  (if (null stk)
+    (cons fnevs nomevs)
+    (let* ((it (car stk))
+           (t0 (car it))
+           (invp (cdr it))
+           (rem (cdr stk)))
+      (cond
+        ((null (pairp t0)) (xa-gtyp-type-evars-split rem fnevs nomevs subst))
+        ((equal (car t0) "eff")
+         (xa-gtyp-type-evars-split rem fnevs (xa-fncap-union-caps (nth 2 t0) nomevs) subst))
+        ((equal (car t0) "fn")
+         (let ((ef (xa-gtyp-fn-eff t0))
+               (r1 (cons (cons (nth 2 t0) invp) (xa-gtyp-tag-inv-list (nth 1 t0) t rem))))
+           (if invp
+             (xa-gtyp-type-evars-split r1 fnevs (if (pairp ef) (xa-fncap-union-caps (nth 2 ef) nomevs) nomevs) subst)
+             (xa-gtyp-type-evars-split r1 (if (pairp ef) (xa-fncap-union-caps (nth 2 ef) fnevs) fnevs) nomevs subst))))
+        ((or (equal (car t0) "g") (equal (car t0) "m"))
+         (let ((lits (xa-nth-safe 3 t0))
+               (nm (nth 1 t0)))
+           (xa-gtyp-type-evars-split
+             (xa-gtyp-tag-inv-g nm (xa-gtyp-inv-mode nm) (nth 2 t0) invp 0 subst
+               (if (pairp lits) (xa-gtyp-tag-inv-list lits invp rem) rem))
+             fnevs nomevs subst)))
+        ((equal (car t0) "h")
+         (let ((lits (xa-nth-safe 2 t0)))
+           (xa-gtyp-type-evars-split (if (pairp lits) (xa-gtyp-tag-inv-list lits invp rem) rem) fnevs nomevs subst)))
+        ((or (equal (car t0) "or") (equal (car t0) "values"))
+         (xa-gtyp-type-evars-split (xa-gtyp-tag-inv-list (nth 1 t0) invp rem) fnevs nomevs subst))
+        ((equal (car t0) "?") (xa-gtyp-type-evars-split (cons (cons (nth 1 t0) invp) rem) fnevs nomevs subst))
+        ((equal (car t0) "u")
+         (xa-gtyp-type-evars-split (cons (cons (nth 1 t0) invp) (cons (cons (nth 2 t0) invp) rem)) fnevs nomevs subst))
+        ((equal (car t0) "vn") (xa-gtyp-type-evars-split (cons (cons (nth 2 t0) invp) rem) fnevs nomevs subst))
+        (t (xa-gtyp-type-evars-split rem fnevs nomevs subst))))))
+
+;; Binds every effect variable of `fneff` mentioned in `pts` (under invariant flag `invp` and substitution `subst`)
+;; to an unknown effect, updating `(emap . imap)`: covariant slots mark `'dyn` in `emap`, nominal/invariant/
+;; contravariant slots mark `'ndyn` in `imap`.
+(def xa-gtyp-bind-eff-unknown-pair (pts invp fneff subst emap imap)
+  (let ((sp (xa-gtyp-type-evars-split (xa-gtyp-tag-inv-list pts invp nil) nil nil subst)))
+    (cons (xa-gtyp-bind-eff-mark (car sp) fneff emap 'dyn)
+      (xa-gtyp-bind-eff-inv-unk (cdr sp) fneff imap))))
+
+;; Reconciles invariant (`imap`) and covariant (`emap`) effect bindings for every callee effect parameter:
+;; each invariant binding pins the parameter's exact effect, and any covariant binding must be a sub-effect of it.
+(def xa-gtyp-reconcile-eff-maps (fneff emap imap)
+  (if (null fneff)
+    emap
+    (let* ((ev (car fneff))
+           (ihit (xa-avl-get ev imap))
+           (chit (xa-avl-get ev emap)))
+      (cond
+        ((null ihit) (xa-gtyp-reconcile-eff-maps (cdr fneff) emap imap))
+        ((or (eq (cdr ihit) 'ndyn) (eq (cdr ihit) 'dyn))
+         (let ((nval (if (or (eq (cdr ihit) 'ndyn) (and (not (null chit)) (eq (cdr chit) 'ndyn))) 'ndyn 'dyn)))
+           (xa-gtyp-reconcile-eff-maps (cdr fneff) (xa-avl-put ev nval emap) imap)))
+        ((null chit)
+         (xa-gtyp-reconcile-eff-maps (cdr fneff) (xa-avl-put ev (cdr ihit) emap) imap))
+        ((or (eq (cdr chit) 'dyn) (eq (cdr chit) 'ndyn))
+         (if (xa-gtyp-eff-definite-p (cdr ihit))
+           (error
+             (cat "Type error: effect argument !"
+               (cat ev
+                 (cat " of an invariant type is bound to both "
+                   (cat (xa-gtyp-fmt-eff (cdr ihit)) " and !dyn")))))
+           (xa-gtyp-reconcile-eff-maps (cdr fneff) (xa-avl-put ev (cdr ihit) emap) imap)))
+        ((xa-gtyp-eff-sub-p (cdr chit) (cdr ihit))
+         (xa-gtyp-reconcile-eff-maps (cdr fneff) (xa-avl-put ev (cdr ihit) emap) imap))
+        (t
+         (error
+           (cat "Type error: effect argument !"
+             (cat ev
+               (cat " of an invariant type is bound to both "
+                 (cat (xa-gtyp-fmt-eff (cdr ihit)) (cat " and " (xa-gtyp-fmt-eff (cdr chit)))))))))))))
+
+;; Effect variables of `fneff` that no raw parameter type in `rawps` mentions: only the return type publishes
+;; them, so no argument can bind them.
+(def xa-gtyp-ret-only-evars (rawps fneff)
+  (if (null fneff) nil (xa-gtyp-evars-minus fneff (xa-fncap-rawt-evars rawps nil) nil)))
+
+;; The `("eff" mask nil)` record of `fn`'s own inferred capabilities when it has return-only effect variables
+;; and some capability, else nil. Every callable `fn`'s body builds into its result is charged to `fn`, so those
+;; capabilities bound what a callback typed with such a variable can do; a function with none keeps the variable
+;; polymorphic, as the phantom effect argument of a generated constructor (`make-Phantom`) needs.
+(def xa-gtyp-ret-only-eff (fn rawps fneff st0)
+  (if (null (xa-gtyp-ret-only-evars rawps fneff))
+    nil
+    (let* ((ce (xa-gtyp-fn-cap-eff fn st0))
+           (m (if (pairp ce) (nth 1 ce) 0)))
+      (if (and (numberp m) (not (equal m 0))) (list "eff" m nil) nil))))
+
+;; Binds each effect variable of `evs` the call left unbound in `emap` to `eff`.
+(def xa-gtyp-bind-ro-loop (evs eff emap)
+  (cond
+    ((null evs) emap)
+    ((not (null (xa-avl-get (car evs) emap))) (xa-gtyp-bind-ro-loop (cdr evs) eff emap))
+    (t (xa-gtyp-bind-ro-loop (cdr evs) eff (xa-avl-put (car evs) eff emap)))))
+
+;; Binds the return-only effect variables of a call to `hn` to `hn`'s own capabilities (`xa-gtyp-ret-only-eff`),
+;; so `(specs ls)` of `(def (specs !e) ((ls (list i64))) -> (list (ChildSpec sym sym !e)) (!io !actors !e) ...)`
+;; reads back as `(list (ChildSpec sym sym (!io !actors)))`, never as a polymorphic result passing for `!pure`.
+(def xa-gtyp-bind-ret-only (hn rawps fneff st0 emap)
+  (let ((eff (xa-gtyp-ret-only-eff hn rawps fneff st0)))
+    (if (null eff) emap (xa-gtyp-bind-ro-loop (xa-gtyp-ret-only-evars rawps fneff) eff emap))))
+
+;; Extends the skolem type map of `fn`'s body check so each return-only effect variable reads as `fn`'s own
+;; capabilities (`xa-gtyp-ret-only-eff`), exactly what every call site binds it to.
+(def xa-gtyp-ret-only-tmap (fn rawps st0 tmap)
+  (let* ((fneff (if (null st0) nil (xa-sb-get-val (cat " ?gfneff:" fn) st0)))
+         (eff (xa-gtyp-ret-only-eff fn rawps fneff st0)))
+    (if (null eff) tmap (xa-gtyp-ro-tmap-loop (xa-gtyp-ret-only-evars rawps fneff) eff tmap))))
+
+;; Maps the effect token `!ev` of each `ev` in `evs` to `eff` in `tmap`.
+(def xa-gtyp-ro-tmap-loop (evs eff tmap)
+  (if (null evs) tmap (xa-gtyp-ro-tmap-loop (cdr evs) eff (xa-avl-put (cat "!" (car evs)) eff tmap))))
+
+;; True when actual type `at` says nothing about the effects the structured parameter type `pt` carries: gradual
+;; `any`, an unbound unification variable, the heterogeneous-slot marker, a heterogeneous literal that records no
+;; element types, or a bare container name standing for any instance of `pt`. A `(Router !e)` parameter met by
+;; such an argument cannot bind `!e`; leaving it unbound would charge nothing for the callbacks inside.
+(def xa-gtyp-eff-at-unknown-p (pt at)
+  (cond
+    ((null at) t)
+    ((equal at "__het__") t)
+    ((stringp at)
+     (and (or (equal (car pt) "g") (equal (car pt) "m")) (xa-gtyp-gradual-compat-p pt at)))
+    ((equal (car at) "uv") t)
+    ((equal (car at) "h") (null (xa-gtyp-het-elems at)))
+    (t nil)))
+
+;; Explicit-worklist matcher binding callee effect parameters `fneff` from instantiated param types and actual arg
+;; types. Each worklist entry carries `(list pt at invp)` so nominal effect arguments and types nested inside a
+;; strict invariant container (`(pid M)`) pin exact bindings in `imap`, while covariant callback occurrences collect
+;; lower bounds in `emap` checked as sub-effects by `xa-gtyp-reconcile-eff-maps`.
+(def xa-gtyp-bind-eff-work (stk fneff subst emap imap)
+  (if (null stk)
+    (xa-gtyp-reconcile-eff-maps fneff emap imap)
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (pt (nth 0 it))
+           (at (xa-gtyp-deref (nth 1 it) subst))
+           (invp (nth 2 it)))
+      (if (or (null pt) (null (pairp pt)) (equal at "nil") (equal at "__err__"))
+        (xa-gtyp-bind-eff-work rem fneff subst emap imap)
+        (let ((tg (car pt)))
+          (cond
+            ((and (null (xa-str-in tg "eff" "fn" "?" "or")) (xa-gtyp-eff-at-unknown-p pt at))
+             (let ((res (xa-gtyp-bind-eff-unknown-pair (list pt) invp fneff subst emap imap)))
+               (xa-gtyp-bind-eff-work rem fneff subst (car res) (cdr res))))
+            ;; A union or optional actual may be any one of its alternatives at runtime, so each alternative binds
+            ;; what it meets (an invariant nominal argument or strict pid then rejects alternatives that disagree).
+            ((and (pairp at) (equal (car at) "u"))
+             (xa-gtyp-bind-eff-work (cons (list pt (nth 1 at) invp) (cons (list pt (nth 2 at) invp) rem))
+               fneff subst emap imap))
+            ((and (not (equal tg "or")) (xa-gtyp-or-p at))
+             (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-one-to-all pt (nth 1 at) invp rem) fneff subst emap imap))
+            ((and (not (equal tg "?")) (pairp at) (equal (car at) "?"))
+             (xa-gtyp-bind-eff-work (cons (list pt (nth 1 at) invp) rem) fneff subst emap imap))
+            ((equal tg "fn")
+             (let* ((pef (xa-gtyp-fn-eff pt))
+                    (atfn (and (pairp at) (equal (car at) "fn")))
+                    (aef0 (if atfn (xa-gtyp-fn-eff at) nil))
+                    (aef (if (and (pairp aef0) (xa-gtyp-evars-has-euv-p (nth 2 aef0))) nil aef0))
+                    (hasp (and (not (null pef)) (xa-gtyp-evars-any-in-p (nth 2 pef) fneff)))
+                    (emap1 (if (and (null invp) hasp) (xa-gtyp-bind-eff-evars (nth 2 pef) aef fneff emap) emap))
+                    (imap1 (if (and (not (null invp)) hasp)
+                             (if (not (null aef))
+                               (xa-gtyp-bind-eff-evars-k (nth 2 pef) aef fneff imap t)
+                               (xa-gtyp-bind-eff-inv-unk (nth 2 pef) fneff imap))
+                             imap)))
+               (if atfn
+                 (xa-gtyp-bind-eff-work
+                   (xa-gtyp-push-eff-pairs (nth 1 pt) (nth 1 at) t (cons (list (nth 2 pt) (nth 2 at) invp) rem))
+                   fneff subst emap1 imap1)
+                 (let* ((r1 (xa-gtyp-bind-eff-unknown-pair (list (nth 2 pt)) invp fneff subst emap1 imap1))
+                        (r2 (xa-gtyp-bind-eff-unknown-pair (nth 1 pt) t fneff subst (car r1) (cdr r1))))
+                   (xa-gtyp-bind-eff-work rem fneff subst (car r2) (cdr r2))))))
+            ((equal tg "?")
+             (cond
+               ((and (pairp at) (equal (car at) "?"))
+                (xa-gtyp-bind-eff-work (cons (list (nth 1 pt) (nth 1 at) invp) rem) fneff subst emap imap))
+               ((equal at "nil")
+                (xa-gtyp-bind-eff-work rem fneff subst emap imap))
+               (t
+                (xa-gtyp-bind-eff-work (cons (list (nth 1 pt) at invp) rem) fneff subst emap imap))))
+            ((and (or (equal tg "g") (equal tg "m"))
+                  (pairp at) (or (equal (car at) "g") (equal (car at) "m"))
+                  (equal (nth 1 pt) (nth 1 at)))
+             (xa-gtyp-bind-eff-work
+               (xa-gtyp-push-eff-g-pairs (nth 1 pt) (xa-gtyp-inv-mode (nth 1 pt)) (nth 2 pt) (nth 2 at) invp 0 subst rem)
+               fneff subst emap imap))
+            ((and (equal tg "g") (equal (nth 1 pt) "pair") (equal (xa-list-len (nth 2 pt)) 2)
+                  (pairp at) (or (equal (car at) "g") (equal (car at) "h")) (equal (nth 1 at) "list")
+                  (pairp (nth 2 at)))
+             (xa-gtyp-bind-eff-work
+               (cons (list (nth 0 (nth 2 pt)) (car (nth 2 at)) invp) (cons (list (nth 1 (nth 2 pt)) at invp) rem))
+               fneff subst emap imap))
+            ((and (equal tg "g") (equal (nth 1 pt) "list") (equal (xa-list-len (nth 2 pt)) 1)
+                  (pairp at) (equal (car at) "g") (equal (nth 1 at) "pair") (equal (xa-list-len (nth 2 at)) 2))
+             (xa-gtyp-bind-eff-work
+               (cons (list (car (nth 2 pt)) (nth 0 (nth 2 at)) invp) (cons (list pt (nth 1 (nth 2 at)) invp) rem))
+               fneff subst emap imap))
+            ((and (equal tg "g") (equal (nth 1 pt) "tuple") (pairp (nth 2 pt))
+                  (pairp (xa-gtyp-eff-vec-elems at)))
+             (let ((es (xa-gtyp-eff-vec-elems at)))
+               (xa-gtyp-bind-eff-work
+                 (if (equal (xa-list-len es) (xa-list-len (nth 2 pt)))
+                   (xa-gtyp-push-eff-pairs (nth 2 pt) es invp rem)
+                   (xa-gtyp-push-eff-all-to-one (nth 2 pt) (car es) invp rem))
+                 fneff subst emap imap)))
+            ((and (equal tg "g") (xa-gtyp-eff-seq-tag-p (nth 1 pt)) (equal (xa-list-len (nth 2 pt)) 1)
+                  (pairp (xa-gtyp-eff-vec-elems at)))
+             (xa-gtyp-bind-eff-work
+               (xa-gtyp-push-eff-one-to-all (car (nth 2 pt)) (xa-gtyp-eff-vec-elems at) invp rem)
+               fneff subst emap imap))
+            ((equal tg "or")
+             (let* ((ats (if (and (pairp at) (equal (car at) "or")) (nth 1 at) (list at)))
+                    (sel (xa-gtyp-push-eff-or-ors (nth 1 pt) ats invp nil)))
+               (xa-gtyp-bind-eff-work
+                 (xa-rev-prepend (if (null sel) (xa-gtyp-push-eff-all-to-one (nth 1 pt) at invp nil) sel) rem)
+                 fneff subst emap imap)))
+            ((and (equal tg "values") (pairp at) (equal (car at) "values"))
+             (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-pairs (nth 1 pt) (nth 1 at) invp rem) fneff subst emap imap))
+            ((equal tg "vn")
+             (let ((es (xa-gtyp-eff-vec-elems at)))
+               (xa-gtyp-bind-eff-work
+                 (if (null es) rem (xa-gtyp-push-eff-one-to-all (nth 2 pt) es invp rem))
+                 fneff subst emap imap)))
+            ;; A `nil` effect argument is the unconstrained effect an unbound variable leaves (`(make-Phantom 7)`,
+            ;; `(NoBox 5)`): no callback carries it, so it binds nothing. An effect still holding a call-site
+            ;; placeholder, or anything else, is unknown.
+            ;; Wave-T11: a DEFINITE covariant effect argument collects a lower bound in `emap`, so several
+            ;; occurrences at one call site union (`!pure` with `!io` is `!io`) instead of pinning one exact
+            ;; effect. An actual whose effect the checker cannot pin still goes to `imap` as unknown, exactly
+            ;; as an invariant occurrence does, so an untyped router keeps demanding `!dyn` from its caller.
+            ((and (equal tg "eff") (eq invp 'cov))
+             (let ((defp (and (pairp at) (equal (car at) "eff")
+                           (null (xa-gtyp-evars-has-euv-p (nth 2 at)))))
+                   (inp (xa-gtyp-evars-any-in-p (nth 2 pt) fneff)))
+               (xa-gtyp-bind-eff-work rem fneff subst
+                 (if (and defp inp) (xa-gtyp-bind-eff-evars (nth 2 pt) at fneff emap) emap)
+                 (cond
+                   ((or (null at) (null inp)) imap)
+                   (defp imap)
+                   (t (xa-gtyp-bind-eff-inv-unk (nth 2 pt) fneff imap))))))
+            ((equal tg "eff")
+             (xa-gtyp-bind-eff-work rem fneff subst emap
+               (cond
+                 ((or (null at) (null (xa-gtyp-evars-any-in-p (nth 2 pt) fneff))) imap)
+                 ((and (pairp at) (equal (car at) "eff") (null (xa-gtyp-evars-has-euv-p (nth 2 at))))
+                  (xa-gtyp-bind-eff-evars-k (nth 2 pt) at fneff imap t))
+                 (t (xa-gtyp-bind-eff-inv-unk (nth 2 pt) fneff imap)))))
+            ;; Any other pairing says nothing about the effect variables `pt` carries, so they bind to an unknown
+            ;; effect instead of staying unbound (which would charge nothing).
+            (t
+             (let ((res (xa-gtyp-bind-eff-unknown-pair (list pt) invp fneff subst emap imap)))
+               (xa-gtyp-bind-eff-work rem fneff subst (car res) (cdr res))))))))))
+
+;; Instantiates rigid effect parameters `fneff` inside instantiated callee parameter types `iptypes` at a call site.
+(def xa-gtyp-inst-eff-ptypes (pts fneff acc)
+  (xa-gtyp-rw-eff-list pts fneff nil 'inst acc))
+
+;; Unwraps an optional `("p" min_gid inner)` poly-scheme wrapper when inspecting local function types.
+(def xa-gtyp-unwrap-poly (vt)
+  (if (and (pairp vt) (equal (car vt) "p")) (nth 2 vt) vt))
+
+;; Analyzes a callable argument executed by a higher-order form (`xa-try`, `spawn`, `pmap*`, `pfold`, `__xa_future`,
+;; `__xa_par_run`, `funcall`/`apply`, or an effect-polymorphic callee) inside a lambda body, returning
+;; `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown (an `extern-c` name is never a builtin).
+(def xa-gtyp-lam-eff-ho-arg (targ shad env state subst rem mask evs)
+  (cond
+    ((xa-fncap-is-inline-lam-p targ)
+     (let* ((lh (xa-parse-lambda-hdr (cdr targ)))
+            (nshad (xa-sym-set-add-list (nth 1 lh) shad)))
+       (list (xa-push-exprs-with nshad rem (nth 4 lh)) mask evs)))
+    ((symbolp targ)
+     (let ((tn (str targ)))
+       (cond
+         ((xa-sb-has-p tn shad) nil)
+         ((not (null (xa-avl-get tn (car env))))
+          (let ((vt (xa-gtyp-deref (xa-gtyp-unwrap-poly (cdr (xa-avl-get tn (car env)))) subst)))
+            (if (and (pairp vt) (equal (car vt) "fn") (not (null (xa-gtyp-fn-eff vt))))
+              (let ((ve (xa-gtyp-fn-eff vt)))
+                (if (xa-gtyp-evars-has-euv-p (nth 2 ve))
+                  nil
+                  (list rem (fxor mask (nth 1 ve)) (xa-fncap-union-caps (nth 2 ve) evs))))
+              nil)))
+         ((xa-sb-has-p tn (vec-ref state 1))
+          (if (or (not (null (xa-sb-get-val (cat " ?fneffdecl:" tn) (vec-ref state 3))))
+                  (not (null (xa-fncap-callee-eff-params tn (vec-ref state 3)))))
+            nil
+            (let ((fe (xa-gtyp-fn-cap-eff tn (vec-ref state 3))))
+              (if (null fe) nil (list rem (fxor mask (nth 1 fe)) evs)))))
+         ((and (null (xa-extern-c-p tn (vec-ref state 3)))
+               (not (null (xa-builtin-info (xa-bi-name tn)))))
+          (let* ((bn (xa-bi-name tn))
+                 (thk (xa-fncap-ho-kind bn)))
+            (if (not (null thk))
+              nil
+              (let ((rc (xa-op-required-cap bn)))
+                (list rem (if (null rc) mask (fxor mask (xa-cap-one-mask rc))) evs)))))
+         (t nil))))
+    (t nil)))
+
+;; Explicit-stack predicate testing whether a raw type mentions an effect var in `efdecl`, either on a nested
+;; `(fn ... eff)` annotation or as the effect ARGUMENT of an effect-parameterized nominal type (`(Router !e)`);
+;; missing the second form made every lambda that captures such a value look dynamic-effect.
+(def xa-gtyp-rawt-has-evar-p (stk efdecl)
+  (if (null stk)
+    nil
+    (let ((t0 (car stk))
+          (rem (cdr stk)))
+      (if (and (pairp t0) (xa-proper-list-p t0) (symbolp (car t0)))
+        (let ((hs (string-downcase (str (car t0))))
+              (as (cdr t0)))
+          (cond
+            ((and (equal hs "fn") (equal (xa-list-len as) 3) (xa-proper-list-p (nth 0 as)))
+             (let ((pe (xa-parse-fn-type-eff (nth 2 as) nil nil)))
+               (if (and (not (null pe)) (xa-fncap-any-in-list-p (nth 2 pe) efdecl))
+                 t
+                 (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (xa-rev-prepend (nth 0 as) rem)) efdecl))))
+            ((and (equal hs "fn") (equal (xa-list-len as) 2) (xa-proper-list-p (nth 0 as)))
+             (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (xa-rev-prepend (nth 0 as) rem)) efdecl))
+            ((xa-eff-list-targ-p t0)
+             (xa-gtyp-rawt-has-evar-p (xa-rev-prepend t0 rem) efdecl))
+            (t (xa-gtyp-rawt-has-evar-p (xa-rev-prepend as rem) efdecl))))
+        (let ((ev (xa-eff-token-name t0)))
+          (if (and (stringp ev) (xa-str-in-list-p ev efdecl))
+            t
+            (xa-gtyp-rawt-has-evar-p rem efdecl)))))))
+
+;; Verifies that every declared effect variable in `efdecl` occurs somewhere inside callee raw parameter types `rawps`.
+(def xa-gtyp-rawps-cover-efdecl-p (efdecl rawps)
+  (cond
+    ((null efdecl) t)
+    ((xa-gtyp-rawt-has-evar-p rawps (list (car efdecl)))
+     (xa-gtyp-rawps-cover-efdecl-p (cdr efdecl) rawps))
+    (t nil)))
+
+;; Pushes `(rawp . elem)` pairs for every element of `xs` onto a poly-arg matching worklist `stk`.
+(def xa-gtyp-lam-eff-push-one-to-all (rawp xs stk)
+  (if (null xs)
+    stk
+    (xa-gtyp-lam-eff-push-one-to-all rawp (cdr xs) (cons (cons rawp (car xs)) stk))))
+
+;; Pushes all non-tail expressions of a non-empty `progn` onto `rem`, returning `(last-expr . new-rem)`.
+(def xa-gtyp-lam-eff-push-progn (xs shad rem)
+  (if (null (cdr xs))
+    (cons (car xs) rem)
+    (xa-gtyp-lam-eff-push-progn (cdr xs) shad (cons (cons (car xs) shad) rem))))
+
+;; Explicit-stack folder extracting `(mask . evs)` contributed to `efdecl` from `(raw-param-type . var-type)` pairs for
+;; local variables passed to top-level or nested (`?`, `list`, `vec`, `pair`, `tuple`, etc.) effect-polymorphic params.
+(def xa-gtyp-lam-eff-ty-fold (stk efdecl subst mask evs)
+  (if (null stk)
+    (cons mask evs)
+    (let* ((pr (car stk))
+           (rem (cdr stk))
+           (rawp (car pr))
+           (vt (xa-gtyp-deref (xa-gtyp-unwrap-poly (cdr pr)) subst)))
+      (cond
+        ((not (xa-gtyp-rawt-has-evar-p (list rawp) efdecl))
+         (xa-gtyp-lam-eff-ty-fold rem efdecl subst mask evs))
+        ((and (pairp vt) (equal (car vt) "u"))
+         (xa-gtyp-lam-eff-ty-fold (cons (cons rawp (nth 1 vt)) (cons (cons rawp (nth 2 vt)) rem)) efdecl subst mask evs))
+        ((or (not (null (xa-eff-token-name rawp))) (xa-eff-list-targ-p rawp))
+         (if (and (pairp vt) (equal (car vt) "eff") (null (xa-gtyp-evars-has-euv-p (nth 2 vt))))
+           (xa-gtyp-lam-eff-ty-fold rem efdecl subst (fxor mask (nth 1 vt)) (xa-fncap-union-caps (nth 2 vt) evs))
+           nil))
+        ((not (and (pairp rawp) (xa-proper-list-p rawp) (symbolp (car rawp)))) nil)
+        (t
+         (let* ((hs0 (string-downcase (str (car rawp))))
+                (hs (if (and (> (len hs0) 1) (equal (at hs0 0) 33)) (sub hs0 1 (len hs0)) hs0))
+                (as (cdr rawp)))
+           (cond
+             ((and (equal hs "fn") (equal (xa-list-len as) 3) (xa-proper-list-p (nth 0 as)))
+              (if (not (and (pairp vt) (equal (car vt) "fn")))
+                nil
+                (let* ((pe (xa-parse-fn-type-eff (nth 2 as) nil nil))
+                       (has-out (and (not (null pe)) (xa-fncap-any-in-list-p (nth 2 pe) efdecl)))
+                       (has-in (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (nth 0 as)) efdecl))
+                       (ve (xa-gtyp-fn-eff vt)))
+                  (if (and has-out (or (null ve) (xa-gtyp-evars-has-euv-p (nth 2 ve))))
+                    nil
+                    (let ((m1 (if has-out (fxor mask (nth 1 ve)) mask))
+                          (e1 (if has-out (xa-fncap-union-caps (nth 2 ve) evs) evs)))
+                      (if has-in
+                        (if (not (equal (xa-list-len (nth 0 as)) (xa-list-len (nth 1 vt))))
+                          nil
+                          (xa-gtyp-lam-eff-ty-fold
+                            (cons (cons (nth 1 as) (nth 2 vt)) (xa-gtyp-push-type-pairs (nth 0 as) (nth 1 vt) rem))
+                            efdecl subst m1 e1))
+                        (xa-gtyp-lam-eff-ty-fold rem efdecl subst m1 e1)))))))
+             ((and (equal hs "fn") (equal (xa-list-len as) 2) (xa-proper-list-p (nth 0 as)))
+              (if (and (pairp vt) (equal (car vt) "fn") (equal (xa-list-len (nth 0 as)) (xa-list-len (nth 1 vt))))
+                (xa-gtyp-lam-eff-ty-fold
+                  (cons (cons (nth 1 as) (nth 2 vt)) (xa-gtyp-push-type-pairs (nth 0 as) (nth 1 vt) rem))
+                  efdecl subst mask evs)
+                nil))
+             ((and (equal hs "?") (equal (xa-list-len as) 1))
+              (cond
+                ((equal vt "nil") (xa-gtyp-lam-eff-ty-fold rem efdecl subst mask evs))
+                ((and (pairp vt) (equal (car vt) "?"))
+                 (xa-gtyp-lam-eff-ty-fold (cons (cons (car as) (nth 1 vt)) rem) efdecl subst mask evs))
+                (t (xa-gtyp-lam-eff-ty-fold (cons (cons (car as) vt) rem) efdecl subst mask evs))))
+             ((and (equal hs "list") (equal (xa-list-len as) 1) (equal vt "nil"))
+              (xa-gtyp-lam-eff-ty-fold rem efdecl subst mask evs))
+             ((and (equal hs "list") (equal (xa-list-len as) 1)
+                   (pairp vt) (equal (car vt) "g") (equal (nth 1 vt) "pair") (equal (xa-list-len (nth 2 vt)) 2))
+              (xa-gtyp-lam-eff-ty-fold
+                (cons (cons (car as) (nth 0 (nth 2 vt))) (cons (cons rawp (nth 1 (nth 2 vt))) rem))
+                efdecl subst mask evs))
+             ((and (equal hs "vec") (equal (xa-list-len as) 1)
+                   (pairp vt) (equal (car vt) "g") (equal (nth 1 vt) "tuple"))
+              (xa-gtyp-lam-eff-ty-fold (xa-gtyp-lam-eff-push-one-to-all (car as) (nth 2 vt) rem) efdecl subst mask evs))
+             ((and (equal hs "tuple")
+                   (pairp vt) (equal (car vt) "g") (equal (nth 1 vt) "vec")
+                   (pairp (xa-nth-safe 3 vt)) (equal (xa-list-len (nth 3 vt)) (xa-list-len as)))
+              (xa-gtyp-lam-eff-ty-fold (xa-gtyp-push-type-pairs as (nth 3 vt) rem) efdecl subst mask evs))
+             ((and (pairp vt) (equal (car vt) "h") (pairp (xa-nth-safe 2 vt)))
+              (cond
+                ((and (equal hs (nth 1 vt)) (equal (xa-list-len as) 1))
+                 (xa-gtyp-lam-eff-ty-fold (xa-gtyp-lam-eff-push-one-to-all (car as) (nth 2 vt) rem) efdecl subst mask evs))
+                ((and (equal hs "tuple") (equal (nth 1 vt) "vec") (equal (xa-list-len as) (xa-list-len (nth 2 vt))))
+                 (xa-gtyp-lam-eff-ty-fold (xa-gtyp-push-type-pairs as (nth 2 vt) rem) efdecl subst mask evs))
+                (t nil)))
+             ((and (pairp vt) (or (equal (car vt) "g") (equal (car vt) "m"))
+                   (equal (nth 1 vt) hs) (equal (xa-list-len (nth 2 vt)) (xa-list-len as)))
+              (xa-gtyp-lam-eff-ty-fold (xa-gtyp-push-type-pairs as (nth 2 vt) rem) efdecl subst mask evs))
+             (t nil))))))))
+
+;; Explicit-stack worker matching call arguments against effect-polymorphic raw parameter types (including nested
+;; `(? (fn ... !e))`, `(list (fn ... !e))`, `(vec ...)`, `(pair ...)`, `(tuple ...)`, and typed local vars).
+(def xa-gtyp-lam-eff-poly-work (stk efdecl shad env state subst rem mask evs)
+  (if (null stk)
+    (list rem mask evs)
+    (let* ((pr (car stk))
+           (srem (cdr stk))
+           (rawp (car pr))
+           (arg (cdr pr)))
+      (cond
+        ((not (xa-gtyp-rawt-has-evar-p (list rawp) efdecl))
+         (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst (cons (cons arg shad) rem) mask evs))
+        ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg))
+              (equal (str (car arg)) "if") (equal (xa-list-len (cdr arg)) 3))
+         (xa-gtyp-lam-eff-poly-work
+           (cons (cons rawp (nth 2 arg)) (cons (cons rawp (nth 3 arg)) srem))
+           efdecl shad env state subst (cons (cons (nth 1 arg) shad) rem) mask evs))
+        ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg))
+              (equal (str (car arg)) "progn") (pairp (cdr arg)))
+         (let ((pgr (xa-gtyp-lam-eff-push-progn (cdr arg) shad rem)))
+           (xa-gtyp-lam-eff-poly-work (cons (cons rawp (car pgr)) srem) efdecl shad env state subst (cdr pgr) mask evs)))
+        ((not (and (pairp rawp) (xa-proper-list-p rawp) (symbolp (car rawp)))) nil)
+        (t
+         (let* ((hs0 (string-downcase (str (car rawp))))
+                (hs (if (and (> (len hs0) 1) (equal (at hs0 0) 33)) (sub hs0 1 (len hs0)) hs0))
+                (as (cdr rawp))
+                (lhit (if (and (symbolp arg) (not (null arg)) (null (xa-sb-has-p (str arg) shad)))
+                        (xa-avl-get (str arg) (car env))
+                        nil)))
+           (cond
+             ((and (equal hs "fn") (equal (xa-list-len as) 3) (xa-proper-list-p (nth 0 as)))
+              (if (xa-gtyp-rawt-has-evar-p (cons (nth 1 as) (nth 0 as)) efdecl)
+                (if (null lhit)
+                  nil
+                  (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                    (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                (let ((r (xa-gtyp-lam-eff-ho-arg arg shad env state subst rem mask evs)))
+                  (if (null r) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst (nth 0 r) (nth 1 r) (nth 2 r))))))
+             ((and (equal hs "?") (equal (xa-list-len as) 1))
+              (cond
+                ((or (null arg) (equal arg '(quote nil)))
+                 (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem mask evs))
+                ((not (null lhit))
+                 (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                   (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                (t (xa-gtyp-lam-eff-poly-work (cons (cons (car as) arg) srem) efdecl shad env state subst rem mask evs))))
+             ((and (equal hs "list") (equal (xa-list-len as) 1))
+              (cond
+                ((or (null arg) (equal arg '(quote nil)))
+                 (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem mask evs))
+                ((not (null lhit))
+                 (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                   (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)))
+                 (let* ((ahn (str (car arg)))
+                        (abn (xa-bi-name ahn)))
+                   (cond
+                     ((or (xa-sb-has-p ahn shad) (xa-sb-has-p ahn (vec-ref state 1)) (not (null (xa-avl-get ahn (car env))))
+                          (xa-extern-c-p ahn (vec-ref state 3)))
+                      nil)
+                     ((equal abn "list")
+                      (xa-gtyp-lam-eff-poly-work (xa-gtyp-lam-eff-push-one-to-all (car as) (cdr arg) srem)
+                        efdecl shad env state subst rem mask evs))
+                     ((and (equal abn "cons") (equal (xa-list-len (cdr arg)) 2))
+                      (xa-gtyp-lam-eff-poly-work
+                        (cons (cons (car as) (nth 1 arg)) (cons (cons rawp (nth 2 arg)) srem))
+                        efdecl shad env state subst rem mask evs))
+                     (t nil))))
+                (t nil)))
+             ((and (equal hs "vec") (equal (xa-list-len as) 1))
+              (cond
+                ((not (null lhit))
+                 (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                   (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)))
+                 (let* ((ahn (str (car arg)))
+                        (abn (xa-bi-name ahn)))
+                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (null (xa-avl-get ahn (car env)))
+                            (null (xa-extern-c-p ahn (vec-ref state 3))) (equal abn "vec"))
+                     (xa-gtyp-lam-eff-poly-work (xa-gtyp-lam-eff-push-one-to-all (car as) (cdr arg) srem)
+                       efdecl shad env state subst rem mask evs)
+                     nil)))
+                (t nil)))
+             ((and (equal hs "pair") (equal (xa-list-len as) 2))
+              (cond
+                ((not (null lhit))
+                 (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                   (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)) (equal (xa-list-len (cdr arg)) 2))
+                 (let* ((ahn (str (car arg)))
+                        (abn (xa-bi-name ahn)))
+                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (null (xa-avl-get ahn (car env)))
+                            (null (xa-extern-c-p ahn (vec-ref state 3))) (equal abn "cons"))
+                     (xa-gtyp-lam-eff-poly-work
+                       (cons (cons (nth 0 as) (nth 1 arg)) (cons (cons (nth 1 as) (nth 2 arg)) srem))
+                       efdecl shad env state subst rem mask evs)
+                     nil)))
+                (t nil)))
+             ((equal hs "tuple")
+              (cond
+                ((not (null lhit))
+                 (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                   (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))
+                ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)) (equal (xa-list-len (cdr arg)) (xa-list-len as)))
+                 (let* ((ahn (str (car arg)))
+                        (abn (xa-bi-name ahn)))
+                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (null (xa-avl-get ahn (car env)))
+                            (null (xa-extern-c-p ahn (vec-ref state 3))) (equal abn "vec"))
+                     (xa-gtyp-lam-eff-poly-work (xa-gtyp-push-type-pairs as (cdr arg) srem)
+                       efdecl shad env state subst rem mask evs)
+                     nil)))
+                (t nil)))
+             (t
+              (if (null lhit)
+                nil
+                (let ((tr (xa-gtyp-lam-eff-ty-fold (list (cons rawp (cdr lhit))) efdecl subst mask evs)))
+                  (if (null tr) nil (xa-gtyp-lam-eff-poly-work srem efdecl shad env state subst rem (car tr) (cdr tr)))))))))))))
+
+;; Analyzes positional call arguments to an effect-polymorphic callee inside `xa-gtyp-lam-eff-loop`, folding top-level
+;; and nested (`?`, `list`, `vec`, `pair`, `tuple`, etc.) effect-variable args into `(mask, evs)` or returning `nil`.
+(def xa-gtyp-lam-eff-poly-args (args rawps efdecl shad env state subst rem mask evs)
+  (xa-gtyp-lam-eff-poly-work (xa-gtyp-push-type-pairs rawps args nil) efdecl shad env state subst rem mask evs))
+
+;; Scans every thunk inside `(__xa_par_vec ...)` for `xa-gtyp-lam-eff-loop`, returning `nil` if any thunk is dynamic.
+(def xa-gtyp-lam-eff-par-vec (elems shad env state subst rem mask evs)
+  (if (null elems)
+    (list rem mask evs)
+    (let ((r (xa-gtyp-lam-eff-ho-arg (car elems) shad env state subst rem mask evs)))
+      (if (null r)
+        nil
+        (xa-gtyp-lam-eff-par-vec (cdr elems) shad env state subst (nth 0 r) (nth 1 r) (nth 2 r))))))
+
+;; Explicit-stack fast scanner computing `("eff" mask evars)` of a lambda body under `env` and `state` (`nil` if dynamic/unknown).
+(def xa-gtyp-lam-eff-loop (stk env state subst mask evs)
+  (if (null stk)
+    (list "eff" mask evs)
+    (let* ((it (car stk))
+           (rem (cdr stk))
+           (expr (car it))
+           (shad (cdr it)))
+      (if (null (pairp expr))
+        (xa-gtyp-lam-eff-loop rem env state subst mask evs)
+        (let ((hd (car expr))
+              (args (cdr expr)))
+          (if (null (symbolp hd))
+            nil
+            (let ((hn (str hd)))
+              (cond
+                ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+                 (xa-gtyp-lam-eff-loop rem env state subst mask evs))
+                ((equal hn "let")
+                 (if (or (null (pairp args)) (null (pairp (cdr args))))
+                   (xa-gtyp-lam-eff-loop rem env state subst mask evs)
+                   (let* ((bnds (car args))
+                          (s1 (xa-fncap-push-let-rhss bnds shad rem))
+                          (nshad (xa-sym-set-add-list (xa-o2-let-bnd-names bnds nil) shad)))
+                     (xa-gtyp-lam-eff-loop (xa-push-exprs-with nshad s1 (cdr args)) env state subst mask evs))))
+                ((equal hn "let*")
+                 (if (or (null (pairp args)) (null (pairp (cdr args))))
+                   (xa-gtyp-lam-eff-loop rem env state subst mask evs)
+                   (let ((lr (xa-fncap-push-letstar (car args) shad rem)))
+                     (xa-gtyp-lam-eff-loop (xa-push-exprs-with (car lr) (cdr lr) (cdr args)) env state subst mask evs))))
+                ((or (equal hn "mv-let") (equal hn "bind"))
+                 (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
+                   (xa-gtyp-lam-eff-loop rem env state subst mask evs)
+                   (let* ((nshad (xa-sym-set-add-list (xa-pure-param-names (car args) nil) shad))
+                          (s1 (cons (cons (nth 1 args) shad) (xa-push-exprs-with nshad rem (cdr (cdr args))))))
+                     (xa-gtyp-lam-eff-loop s1 env state subst mask evs))))
+                ((equal hn "lambda")
+                 (xa-gtyp-lam-eff-loop rem env state subst mask evs))
+                ((equal hn "cond")
+                 (xa-gtyp-lam-eff-loop (xa-fncap-push-cond args shad rem) env state subst mask evs))
+                ((equal hn "case")
+                 (if (null (pairp args))
+                   (xa-gtyp-lam-eff-loop rem env state subst mask evs)
+                   (xa-gtyp-lam-eff-loop (cons (cons (car args) shad) (xa-fncap-push-case (cdr args) shad rem)) env state subst mask evs)))
+                ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn") (equal hn "values")
+                     (equal hn "with-arena") (equal hn "catch-return") (equal hn "return-val") (equal hn "__xa_while"))
+                 (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst mask evs))
+                ((or (equal hn "__xa_uniq") (equal hn "__xa_setq"))
+                 (xa-gtyp-lam-eff-loop (if (pairp (cdr args)) (cons (cons (nth 1 args) shad) rem) rem) env state subst mask evs))
+                ((xa-sb-has-p hn shad) nil)
+                ((not (null (xa-avl-get hn (car env))))
+                 (let ((vt (xa-gtyp-deref (xa-gtyp-unwrap-poly (cdr (xa-avl-get hn (car env)))) subst)))
+                   (if (and (pairp vt) (equal (car vt) "fn") (not (null (xa-gtyp-fn-eff vt))))
+                     (let ((ve (xa-gtyp-fn-eff vt)))
+                       (if (xa-gtyp-evars-has-euv-p (nth 2 ve))
+                         nil
+                         (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst (fxor mask (nth 1 ve)) (xa-fncap-union-caps (nth 2 ve) evs))))
+                     nil)))
+                ((xa-sb-has-p hn (vec-ref state 1))
+                 (let* ((st0 (vec-ref state 3))
+                        (fe (xa-gtyp-fn-cap-eff hn st0))
+                        (efdecl (xa-sb-get-val (cat " ?fneffdecl:" hn) st0)))
+                   (cond
+                     ((null fe) nil)
+                     ((null efdecl)
+                      (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst (fxor mask (nth 1 fe)) evs))
+                     (t
+                      (let* ((ghit (xa-gtyp-raw-signature hn state))
+                             (rawps (if (null ghit) nil (car ghit))))
+                        (if (or (null ghit)
+                                (not (fx= (xa-list-len args) (xa-list-len rawps)))
+                                (not (xa-gtyp-rawps-cover-efdecl-p efdecl rawps)))
+                          nil
+                          (let ((pr (xa-gtyp-lam-eff-poly-args args rawps efdecl shad env state subst rem (fxor mask (nth 1 fe)) evs)))
+                            (if (null pr) nil (xa-gtyp-lam-eff-loop (nth 0 pr) env state subst (nth 1 pr) (nth 2 pr))))))))))
+                ;; Lowering resolves an `extern-c` binding before any builtin it shadows (`print`, `xa-try`, `fx+`):
+                ;; its call is a foreign call, `!ffi`, never the builtin's capability or higher-order rule.
+                ((xa-extern-c-p hn (vec-ref state 3))
+                 (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst
+                   (fxor mask (xa-cap-one-mask "ffi")) evs))
+                (t
+                 (let* ((bn (xa-bi-name hn))
+                        (rc (xa-op-call-required-cap bn args))
+                        (hk (xa-fncap-ho-kind bn)))
+                   (cond
+                     ((equal hk 3)
+                      (if (null (pairp args))
+                        nil
+                        (let* ((sr0 (xa-push-exprs-with shad rem (cdr args)))
+                               (r0 (xa-gtyp-lam-eff-ho-arg (car args) shad env state subst sr0 mask evs)))
+                          (if (null r0) nil (xa-gtyp-lam-eff-loop (nth 0 r0) env state subst (nth 1 r0) (nth 2 r0))))))
+                     ((not (null hk))
+                      (let* ((hrc (xa-fncap-ho-req hk))
+                             (m0 (if (null hrc) mask (fxor mask (xa-cap-one-mask hrc)))))
+                        (cond
+                          ((equal hk 7)
+                           (if (and (pairp args) (null (cdr args))
+                                    (pairp (car args)) (symbolp (car (car args)))
+                                    (equal (str (car (car args))) "__xa_par_vec"))
+                             (let ((pr (xa-gtyp-lam-eff-par-vec (cdr (car args)) shad env state subst rem m0 evs)))
+                               (if (null pr) nil (xa-gtyp-lam-eff-loop (nth 0 pr) env state subst (nth 1 pr) (nth 2 pr))))
+                             nil))
+                          ((equal hk 5)
+                           (if (and (pairp args) (pairp (cdr args)))
+                             (let* ((sr0 (xa-push-exprs-with shad rem (cdr (cdr args))))
+                                    (r0 (xa-gtyp-lam-eff-ho-arg (car args) shad env state subst sr0 m0 evs)))
+                               (if (null r0)
+                                 nil
+                                 (let ((r1 (xa-gtyp-lam-eff-ho-arg (nth 1 args) shad env state subst (nth 0 r0) (nth 1 r0) (nth 2 r0))))
+                                   (if (null r1) nil (xa-gtyp-lam-eff-loop (nth 0 r1) env state subst (nth 1 r1) (nth 2 r1))))))
+                             nil))
+                          (t
+                           (if (null (pairp args))
+                             nil
+                             (let* ((sr0 (xa-push-exprs-with shad rem (cdr args)))
+                                    (r0 (xa-gtyp-lam-eff-ho-arg (car args) shad env state subst sr0 m0 evs)))
+                               (if (null r0) nil (xa-gtyp-lam-eff-loop (nth 0 r0) env state subst (nth 1 r0) (nth 2 r0)))))))))
+                     ((not (null rc))
+                      (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst (fxor mask (xa-cap-one-mask rc)) evs))
+                     (t (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst mask evs)))))))))))))
+
+;; Computes the static capability effect `("eff" mask evars)` of a lambda body (or `nil` if it performs dynamic calls).
+(def xa-gtyp-lam-eff-body (body env state subst)
+  (xa-gtyp-lam-eff-loop (xa-push-exprs-with nil nil body) env state subst 0 nil))
+
+;; Validates an inline surface type annotation inside a `lambda`/`bind`/`mv-let` against `st0`, function type params, and effect vars.
+(def xa-gtyp-validate-body-type (rawt state)
+  (let* ((curfn (vec-ref state 0))
+         (st0 (vec-ref state 3))
+         (fntps (xa-sb-get-val (cat " ?gfntp:" curfn) st0))
+         (tpset (if (null fntps) nil (xa-str-list-to-avl fntps nil)))
+         (fneff (xa-sb-get-val (cat " ?gfneff:" curfn) st0))
+         (effset (if (null fneff) nil (xa-str-list-to-avl fneff nil)))
+         (_v1 (xa-norm-type-validate-loop (list (cons rawt nil)) st0 t tpset t)))
+    (xa-validate-fn-type-effs (list rawt) effset)))
+
+;; `xa-gtyp-validate-body-type` for a `lambda` parameter or `bind`/`mv-let` binder, where `(values ...)` is never valid.
+(def xa-gtyp-validate-binder-type (rawt state)
+  (let ((_vchk (xa-chk-not-values-type rawt)))
+    (xa-gtyp-validate-body-type rawt state)))
+
+;; Allocates parameter bindings for a `(lambda rawps ...)`: typed params use their declared types,
+;; while untyped params allocate fresh UVs (or raise under `--strict-types` when `check-strict` is set).
+(def xa-gtyp-alloc-lam-params (rawps env gid acc state check-strict)
+  (if (null rawps)
+    (list env (reverse acc) gid)
+    (let* ((p (car rawps))
+           (st0 (vec-ref state 3))
+           (strict-p (and check-strict (not (null st0)) (not (null (xa-sb-get-val " ?strict_tc" st0))))))
+      (cond
+        ((xa-rest-marker-p p)
+         (let* ((_rok (xa-chk-rest-tail-type (cdr rawps)))
+                (rp (if (pairp (cdr rawps)) (car (cdr rawps)) nil)))
+           (cond
+             ((null rp) (list env (reverse acc) gid))
+             ((pairp rp) (xa-gtyp-alloc-lam-params (cdr rawps) env gid acc state check-strict))
+             (t
+              (let ((lt (list "g" "list" (list nil))))
+                (xa-gtyp-alloc-lam-params (cdr (cdr rawps)) (xa-gtyp-env-put (str rp) lt env)
+                  gid (cons lt acc) state check-strict))))))
+        ((pairp p)
+         (let* ((nm (str (car p)))
+                (rawt (nth 1 p))
+                (_v (xa-gtyp-validate-binder-type rawt state))
+                (pt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil)))
+           (xa-gtyp-alloc-lam-params (cdr rawps) (xa-gtyp-env-put nm pt env) gid (cons pt acc) state check-strict)))
+        (t
+         (let ((nm (str p)))
+           (if strict-p
+             (error (cat "Strict type error in " (cat (vec-ref state 0) (cat ": untyped lambda parameter " nm))))
+             (let ((uv (list "uv" gid)))
+               (xa-gtyp-alloc-lam-params (cdr rawps) (xa-gtyp-env-put nm uv env) (+ gid 1) (cons uv acc) state check-strict)))))))))
+
+;; Binds `lambda` parameters against expected `(fn (fps...) ...)` parameter types, checking explicit annotations
+;; contravariantly (`expected <: declared`) and enforcing `--strict-types` when expected param is `any`.
+(def xa-gtyp-bind-lam-expected (rawps fps env state dyn)
+  (if (or (null rawps) (null fps))
+    (cons env dyn)
+    (let* ((p (car rawps))
+           (fp (car fps))
+           (st0 (vec-ref state 3))
+           (strict-p (and (not (null st0)) (not (null (xa-sb-get-val " ?strict_tc" st0))))))
+      (cond
+        ((xa-rest-marker-p p)
+         (xa-gtyp-bind-lam-expected (cdr rawps) fps env state dyn))
+        ((pairp p)
+         (let* ((nm (str (car p)))
+                (rawt (nth 1 p))
+                (_v (xa-gtyp-validate-binder-type rawt state))
+                (pt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil))
+                (ur (xa-gtyp-unify-one fp pt dyn)))
+           (if (car ur)
+             (xa-gtyp-bind-lam-expected (cdr rawps) (cdr fps) (xa-gtyp-env-put nm pt env) state (cdr ur))
+             (error
+               (cat "Type error in "
+                 (cat (vec-ref state 0)
+                   (cat ": lambda parameter "
+                     (cat nm
+                       (cat " declared "
+                         (cat (xa-gtyp-fmt-eval pt (car dyn) nil)
+                           (cat " incompatible with expected " (xa-gtyp-fmt-eval fp (car dyn) nil))))))))))))
+        (t
+         (let ((nm (str p))
+               (dfp (xa-gtyp-deref fp (car dyn))))
+           (if (and strict-p (null dfp))
+             (error (cat "Strict type error in " (cat (vec-ref state 0) (cat ": untyped lambda parameter " nm))))
+             (xa-gtyp-bind-lam-expected (cdr rawps) (cdr fps) (xa-gtyp-env-put nm fp env) state dyn))))))))
+
+;; Binds `mv-let`/`bind` variables slot-by-slot against `ts` (`nil` pads extra untyped slots), validating explicit
+;; annotations and unifying each annotated slot against its produced type.
+(def xa-gtyp-bind-mvlet-slots (vars ts env state dyn)
+  (if (null vars)
+    (cons env dyn)
+    (let* ((v (car vars))
+           (nm (str (xa-chk-binder-name v)))
+           (st (if (pairp ts) (car ts) "nil"))
+           (rts (if (pairp ts) (cdr ts) nil))
+           (st0 (vec-ref state 3)))
+      (if (pairp v)
+        (let* ((rawt (nth 1 v))
+               (_v (xa-gtyp-validate-binder-type rawt state))
+               (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil)))
+          (if (or (null declt) (equal st "__err__"))
+            (xa-gtyp-bind-mvlet-slots (cdr vars) rts (xa-gtyp-env-put nm declt env) state dyn)
+            (let* ((_bc (xa-gtrec-chk-binder-cast st declt (car dyn) "bind binder"))
+                   (_nt (xa-nt-gchk-refined st declt state dyn))
+                   (ur (xa-gtyp-unify-one st declt dyn)))
+              (if (car ur)
+                (let ((dyn1 (cdr ur)))
+                  (xa-gtyp-bind-mvlet-slots (cdr vars) rts (xa-gtyp-env-put nm (xa-gtyp-resolve-eval declt (car dyn1) nil) env) state dyn1))
+                (error
+                  (cat "Type error in "
+                    (cat (vec-ref state 0)
+                      (cat ": bind variable "
+                        (cat nm
+                          (cat " expected "
+                            (cat (xa-gtyp-fmt-eval declt (car dyn) nil)
+                              (cat ", got " (xa-gtyp-fmt-eval st (car dyn) nil)))))))))))))
+        (xa-gtyp-bind-mvlet-slots (cdr vars) rts
+          (xa-gtyp-env-put nm (if (equal st "__err__") nil (xa-gtyp-resolve-eval st (car dyn) nil)) env)
+          state dyn)))))
+
+;; Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
+;; any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
+;; annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+(def xa-gtyp-bind-mvlet-any (vars prod env state dyn)
+  (if (null vars)
+    (cons env dyn)
+    (let* ((v (car vars))
+           (nm (str (xa-chk-binder-name v)))
+           (st0 (vec-ref state 3)))
+      (if (pairp v)
+        (let* ((rawt (nth 1 v))
+               (_v (xa-gtyp-validate-binder-type rawt state))
+               (declt (xa-gtyp-raw-eval rawt (vec-ref state 7) st0 nil))
+               (_rc (if (equal prod "__err__") t (xa-gtrec-chk-binder-cast nil declt (car dyn) "bind binder")))
+               (_nt (if (equal prod "__err__") t (xa-nt-gchk-refined nil declt state dyn)))
+               (_c (if (and (not (equal prod "__err__")) (xa-gtyp-eff-cast-bad-p declt (car dyn)))
+                     (error
+                       (cat "Type error in "
+                         (cat (vec-ref state 0)
+                           (cat ": bind/mv-let binder "
+                             (cat nm (cat " expected " (cat (xa-gtyp-fmt-eval declt (car dyn) nil) ", got any")))))))
+                     t)))
+          (xa-gtyp-bind-mvlet-any (cdr vars) prod (xa-gtyp-env-put nm declt env) state dyn))
+        (xa-gtyp-bind-mvlet-any (cdr vars) prod (xa-gtyp-env-put nm nil env) state dyn)))))
+
+;; Type-checks `mv-let`/`bind` binders against producer type `pt`, enforcing slot arity on typed `bind`, declared
+;; `-> (values ...)`, and `--strict-types` while keeping legacy untyped nil-padding semantics intact.
+(def xa-gtyp-bind-mvlet (vars pt env state dyn)
+  (let* ((dpt (xa-gtyp-deref pt (car dyn)))
+         (nvars (xa-list-len vars))
+         (has-ann (xa-pure-typed-binder-p vars))
+         (st0 (vec-ref state 3))
+         (strict-p (and (not (null st0)) (not (null (xa-sb-get-val " ?strict_tc" st0))))))
+    (cond
+      ((and (pairp dpt) (equal (car dpt) "values"))
+       (let* ((ts (nth 1 dpt))
+              (nts (xa-list-len ts))
+              (expl (not (null (xa-nth-safe 2 dpt)))))
+         (if (and (not (equal nvars nts)) (or has-ann strict-p expl))
+           (error
+             (cat "Type error in "
+               (cat (vec-ref state 0)
+                 (cat ": bind/mv-let expected "
+                   (cat (str nvars) (cat " values, got " (str nts)))))))
+           (xa-gtyp-bind-mvlet-slots vars ts env state dyn))))
+      ((or (null dpt) (equal dpt "__err__") (and (pairp dpt) (equal (car dpt) "uv")))
+       (if (and (equal nvars 1) (pairp dpt) (equal (car dpt) "uv") (pairp (car vars)))
+         (xa-gtyp-bind-mvlet-slots vars (list dpt) env state dyn)
+         (xa-gtyp-bind-mvlet-any vars dpt env state dyn)))
+      ((equal nvars 1)
+       (xa-gtyp-bind-mvlet-slots vars (list dpt) env state dyn))
+      ((or has-ann strict-p)
+       (error
+         (cat "Type error in "
+           (cat (vec-ref state 0)
+             (cat ": bind/mv-let expected "
+               (cat (str nvars)
+                 (cat " values, got single value " (xa-gtyp-fmt-eval dpt (car dyn) nil))))))))
+      (t
+       (xa-gtyp-bind-mvlet-slots vars (list dpt) env state dyn)))))
+
+;; Looks up a raw signature without constructing a prefixed string at each call or function reference.
+(def xa-gtyp-raw-signature (nm state)
+  (xa-sb-get-val nm (vec-ref state 9)))
+
+;; Infers a first-class function type `("fn" params ret [eff])` for a top-level function or builtin reference.
+(def xa-gtyp-fn-ref-type (nm state dyn)
+  (let* ((funs (vec-ref state 1))
+         (ft2 (vec-ref state 2))
+         (st0 (vec-ref state 3))
+         (grtbl (vec-ref state 5))
+         (frec (xa-sb-get-val nm funs))
+         (ghit (xa-gtyp-raw-signature nm state))
+         (fhit (xa-sb-get-val nm ft2))
+         (grhit0 (xa-sb-get-val nm grtbl))
+         (grw (xa-gtyp-widened-p grhit0))
+         (grhit (if grw nil grhit0))
+         (feff (xa-gtyp-fn-cap-eff nm st0)))
+    (cond
+      ((and (not (null ghit)) (not (xa-gtyp-rawsig-untyped-p ghit)))
+       (let* ((rawps (car ghit))
+              (rawret (cdr ghit))
+              (fntps (xa-sb-get-val (cat " ?gfntp:" nm) st0))
+              (fneff (xa-sb-get-val (cat " ?gfneff:" nm) st0))
+              (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
+              (alltp (xa-sb-get-val " ?all_tparams" st0))
+              (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
+              (tmap1 (car fr))
+              (gid1 (cdr fr))
+              (subst1 (xa-vlu-note-tmap-names tmap1
+                        (car (xa-gtyp-eff-tp-note-ref nm (xa-gtyp-tmap-names tmap1) tmap1 state dyn))))
+              (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
+              (iptypes (if (null fneff) iptypes0 (xa-gtyp-inst-eff-ptypes iptypes0 fneff nil)))
+              (feff1 (if (null fneff) feff (xa-gtyp-eff-subst-one feff fneff nil 'erase nil))))
+         (cond
+           ((not (null rawret))
+            (let* ((iret0 (xa-gtyp-raw-eval rawret tmap1 st0 nil))
+                   (iret (if (null fneff) iret0 (xa-gtyp-rw-eff-eval iret0 fneff nil 'erase nil))))
+              (cons (xa-gtyp-mk-fn iptypes iret feff1) (cons subst1 gid1))))
+           ((not (null grhit))
+            (let* ((ufr (xa-gtyp-fresh-uvs-eval grhit tmap1 nil nil gid1))
+                   (iret (if (null fneff) (nth 0 ufr) (xa-gtyp-rw-eff-eval (nth 0 ufr) fneff nil 'erase nil))))
+              (cons (xa-gtyp-mk-fn iptypes iret feff1) (cons subst1 (nth 2 ufr)))))
+           (grw (cons (xa-gtyp-mk-fn iptypes nil feff1) (cons subst1 gid1)))
+           (t
+            (let* ((rbase (if (null fhit) nil (xa-gtyp-norm-base (cdr fhit))))
+                   (iret (if (xa-typ-stypes-generic-p rbase st0) nil rbase)))
+              (cons (xa-gtyp-mk-fn iptypes iret feff1) (cons subst1 gid1)))))))
+      ((and (not (null fhit)) (not (xa-gtyp-fhit-untyped-p fhit)))
+       (let ((ptypes (xa-gtyp-norm-list (car fhit) nil)))
+         (cond
+           ((not (null grhit))
+            (let ((ufr (xa-gtyp-fresh-uvs-eval grhit nil nil nil (cdr dyn))))
+              (cons (xa-gtyp-mk-fn ptypes (nth 0 ufr) feff) (cons (car dyn) (nth 2 ufr)))))
+           (grw (cons (xa-gtyp-mk-fn ptypes nil feff) dyn))
+           (t
+            (let* ((rbase (xa-gtyp-norm-base (cdr fhit)))
+                   (iret (if (xa-typ-stypes-generic-p rbase st0) nil rbase)))
+              (cons (xa-gtyp-mk-fn ptypes iret feff) dyn))))))
+      ((not (null frec))
+       (if (and (not (null grhit)) (not (equal grhit "fn")))
+         (let* ((ptypes (xa-gtyp-mk-nils (nth 1 frec) nil))
+                (ufr (xa-gtyp-fresh-uvs-eval grhit nil nil nil (cdr dyn))))
+           (cons (xa-gtyp-mk-fn ptypes (nth 0 ufr) feff) (cons (car dyn) (nth 2 ufr))))
+         (cons (xa-gtyp-mk-fn (xa-gtyp-mk-nils (nth 1 frec) nil) nil feff) dyn)))
+      (t
+       (let* ((bi (xa-bi-name nm))
+              (binfo (xa-builtin-info bi)))
+         (cond
+           ((null binfo) (cons nil dyn))
+           ((and (vec-ref state 10) (null (vec-ref state 6))
+                 (or (equal bi "funcall") (equal bi "apply") (equal bi "spawn")))
+            (error
+              (cat "Type error in "
+                (cat (vec-ref state 0)
+                  (cat ": cannot use higher-order builtin "
+                    (cat bi " as a first-class value under --strict-types"))))))
+           ((< (car binfo) 0) (cons "fn" dyn))
+           (t
+            (let* ((ar (car binfo))
+                   (ps (xa-gtyp-bi-arg-types bi ar 0 nil))
+                   (rt (xa-gtyp-norm-base (xa-typ-builtin-ret bi ar)))
+                   (rc (xa-op-required-cap bi))
+                   (beff (if (not (null (xa-fncap-ho-kind bi)))
+                           nil
+                           (list "eff" (if (null rc) 0 (xa-cap-one-mask rc)) nil))))
+              (cons (xa-gtyp-mk-fn ps rt beff) dyn)))))))))
+
+;; Verifies that calling a function value with declared effect `feff` is permitted by the enclosing function's declared caps and effect vars.
+(def xa-gtyp-chk-call-eff-allowed (callee feff state)
+  (let* ((curfn (vec-ref state 0))
+         (st0 (vec-ref state 3)))
+    (if (or (null feff) (null st0) (equal curfn "<top>") (vec-ref state 6))
+      t
+      (let* ((globs (xa-sb-get-val " ?xfglobs" st0))
+             (dhit (if (null globs) nil (xa-sb-get (cat " ?xd " (string-downcase curfn)) globs))))
+        (if (null dhit)
+          t
+          (let ((dmask (cdr dhit)))
+            (if (not (equal (fxand dmask 256) 0))
+              t
+              (let* ((efdecl (xa-sb-get-val (cat " ?fneffdecl:" curfn) st0))
+                     (allowed (list "eff" dmask efdecl)))
+                (if (xa-gtyp-eff-sub-p feff allowed)
+                  t
+                  (error (cat "Capability error in " (cat curfn (cat ": calling " (cat callee (cat " requires effect " (cat (xa-gtyp-fmt-eff feff) (cat " not declared on " curfn)))))))))))))))))
+
+;; Effect parameters of the function being checked. They are rigid inside its body, so a call through a callback
+;; typed with one is charged that very variable instead of instantiating it from the call's own arguments (which
+;; would let `(funcall (R2-h x) pure-router)` read `x`'s `!e` as `!pure`).
+(def xa-gtyp-scope-evars (state)
+  (let ((st0 (vec-ref state 3)))
+    (if (null st0) nil (xa-sb-get-val (cat " ?gfneff:" (vec-ref state 0)) st0))))
+
+;; Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
+;; arity for every `("fn" ...)` term, argument types (fitting list/vector literals as direct calls do via
+;; `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments. An unknown or bare `fn`
+;; callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`), and a
+;; `functionp`-refined type parameter whose instance owes one is not called at all (`xa-gtyp-tp-fn-neg-chk`).
+(def xa-gtyp-call-fn-type (callee ftype arg_vals args_orig env state dyn)
+  (let ((ft (xa-gtyp-deref ftype (car dyn))))
+    (cond
+      ((or (null ft) (equal ft "fn") (equal ft "__err__"))
+       (if (and (vec-ref state 10) (not (equal ft "__err__")) (xa-gtyp-any-typed-pid-p arg_vals (car dyn)))
+         (error
+           (cat "Type error in "
+             (cat (vec-ref state 0)
+               (cat ": cannot pass typed (pid ...) argument to untyped callable "
+                 (cat callee " under --strict-types")))))
+         (let ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))
+           (cons nil (if (equal ft "__err__") dyn (xa-gtyp-chk-any-args callee arg_vals state dyn))))))
+      ((equal (xa-gtyp-tp-ref-kind ft) "fn")
+       (if (and (vec-ref state 10) (pairp arg_vals))
+         (error
+           (cat "Type error in "
+             (cat (vec-ref state 0)
+               (cat ": cannot call functionp-refined type parameter "
+                 (cat callee
+                   (cat " of type "
+                     (cat (xa-gtyp-fmt-eval ft (car dyn) nil) " with arguments under --strict-types")))))))
+         (let ((_ng (xa-gtyp-tp-fn-neg-chk callee ft state (car dyn)))
+               (_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn)))
+           (cons (if (vec-ref state 10) (xa-gtyp-tp-elem ft "#r") nil)
+             (xa-gtyp-chk-any-args callee arg_vals state dyn)))))
+      ((and (pairp ft) (equal (car ft) "fn"))
+       (let* ((fps (nth 1 ft))
+              (fret (nth 2 ft))
+              (feff (xa-gtyp-fn-eff ft))
+              (want (xa-list-len fps))
+              (got (xa-list-len arg_vals)))
+         (if (not (equal want got))
+           (error
+             (cat "Type error in "
+               (cat (vec-ref state 0)
+                 (cat ": call to "
+                   (cat callee
+                     (cat " expects "
+                       (cat (str want)
+                         (cat (if (equal want 1) " argument, got " " arguments, got ") (str got)))))))))
+           (let* ((evs (xa-gtyp-evars-minus (if (null feff) nil (nth 2 feff)) (xa-gtyp-scope-evars state) nil))
+                  (has-ev (pairp evs))
+                  (fps1 (if has-ev (xa-gtyp-inst-eff-ptypes fps evs nil) fps))
+                  (la (xa-gtyp-lit-args args_orig arg_vals fps1 env state dyn nil))
+                  (dyn1 (xa-gtyp-chk-arg-pairs callee (car la) fps1 state (cdr la)))
+                  (_bs (xa-gtyp-chk-bot-sinks callee (car la) fps1 state dyn1))
+                  (_pe (xa-gtyp-strict-pid-chk-erasure callee (car la) fps1 state dyn1))
+                  (_sl (xa-gtyp-chk-strict-lam-args args_orig fps1 state dyn1))
+                  (dyn2 (xa-gtyp-refine-lambda-args callee args_orig arg_vals fps1 env state dyn1))
+                  (emap (if has-ev (xa-gtyp-bind-eff-work (xa-gtyp-push-eff-pairs fps arg_vals nil nil) evs (car dyn2) nil nil) nil))
+                  (feff2 (if (null emap) feff (xa-gtyp-eff-subst-one feff evs emap 'subst nil)))
+                  (_efok (xa-gtyp-chk-call-eff-allowed callee feff2 state))
+                  (fret2 (if (null emap) fret (xa-gtyp-rw-eff-eval fret evs emap 'substt nil))))
+             (cons (xa-vlu-widen-call-ret (xa-gtyp-resolve-eval fret2 (car dyn2) nil) (cons fret2 fps1)) dyn2)))))
+      ((and (pairp ft) (equal (car ft) "uv"))
+       (let* ((_sl (xa-gtyp-chk-strict-lam-args args_orig nil state dyn))
+              (gid (cdr dyn))
+              (ruv (list "uv" gid))
+              (dyn1 (cons (car dyn) (+ gid 1)))
+              (ur (xa-gtyp-unify-one ft (list "fn" arg_vals ruv) dyn1)))
+         (if (car ur)
+           (cons (xa-gtyp-resolve-eval ruv (car (cdr ur)) nil) (cdr ur))
+           (cons nil dyn1))))
+      (t
+       (error
+         (cat "Type error in "
+           (cat (vec-ref state 0)
+             (cat ": cannot call non-function "
+               (cat callee
+                 (cat " of type " (xa-gtyp-fmt-eval ft (car dyn) nil)))))))))))
+
+;; Counts occurrences of an unbound unification variable `uid` across a worklist of type terms.
+(def xa-gtyp-count-uv (uid stk subst cnt)
+  (if (null stk)
+    cnt
+    (let* ((t0 (xa-gtyp-deref (car stk) subst))
+           (rem (cdr stk)))
+      (cond
+        ((and (pairp t0) (equal (car t0) "uv"))
+         (xa-gtyp-count-uv uid rem subst (if (equal (nth 1 t0) uid) (+ cnt 1) cnt)))
+        ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m")))
+         (let* ((s1 (xa-rev-prepend (nth 2 t0) rem))
+                (lits (xa-nth-safe 3 t0))
+                (s2 (if (pairp lits) (xa-rev-prepend lits s1) s1)))
+           (xa-gtyp-count-uv uid s2 subst cnt)))
+        ((and (pairp t0) (equal (car t0) "h"))
+         (let ((lits (xa-nth-safe 2 t0)))
+           (xa-gtyp-count-uv uid (if (pairp lits) (xa-rev-prepend lits rem) rem) subst cnt)))
+        ((and (pairp t0) (equal (car t0) "values"))
+         (xa-gtyp-count-uv uid (xa-rev-prepend (nth 1 t0) rem) subst cnt))
+        ((xa-gtyp-or-p t0)
+         (xa-gtyp-count-uv uid (xa-rev-prepend (nth 1 t0) rem) subst cnt))
+        ((and (pairp t0) (equal (car t0) "?"))
+         (xa-gtyp-count-uv uid (cons (nth 1 t0) rem) subst cnt))
+        ((and (pairp t0) (equal (car t0) "u"))
+         (xa-gtyp-count-uv uid (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst cnt))
+        ((and (pairp t0) (equal (car t0) "fn"))
+         (xa-gtyp-count-uv uid (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) subst cnt))
+        ((xa-gtyp-vn-p t0)
+         (xa-gtyp-count-uv uid (cons (nth 2 t0) (cons (nth 3 t0) rem)) subst cnt))
+        ((xa-vlin-p t0)
+         (xa-gtyp-count-uv uid (xa-vlu-push-vars (nth 2 t0) rem) subst cnt))
+        (t (xa-gtyp-count-uv uid rem subst cnt))))))
+
+;; Widens unconstrained, disconnected lambda-parameter UVs (count == 1) to `nil` (`any`) for gradual interop.
+(def xa-gtyp-clean-orphan-uvs (puvs rparams allterms subst acc)
+  (if (or (null puvs) (null rparams))
+    (reverse acc)
+    (let ((ou (car puvs))
+          (rp (car rparams)))
+      (if (and (pairp ou) (equal (car ou) "uv")
+               (pairp rp) (equal (car rp) "uv")
+               (equal (nth 1 ou) (nth 1 rp))
+               (equal (xa-gtyp-count-uv (nth 1 ou) allterms subst 0) 1))
+        (xa-gtyp-clean-orphan-uvs (cdr puvs) (cdr rparams) allterms subst (cons nil acc))
+        (xa-gtyp-clean-orphan-uvs (cdr puvs) (cdr rparams) allterms subst (cons rp acc))))))
+
+;; Checks whether a `(lambda ...)` expression has any unannotated parameter, returning the first such name or `nil`.
+(def xa-gtyp-first-untyped-param (rawps)
+  (cond
+    ((null rawps) nil)
+    ((xa-rest-marker-p (car rawps)) (xa-gtyp-first-untyped-param (cdr rawps)))
+    ((symbolp (car rawps)) (str (car rawps)))
+    (t (xa-gtyp-first-untyped-param (cdr rawps)))))
+
+;; Finds the first unannotated parameter in `rawps` whose corresponding expected type in `fps` is `any` or an unbound UV.
+(def xa-gtyp-first-unconcrete-param (rawps fps subst)
+  (cond
+    ((null rawps) nil)
+    ((symbolp (car rawps))
+     (let ((ft (if (pairp fps) (xa-gtyp-deref (car fps) subst) nil)))
+       (if (or (null ft) (and (pairp ft) (equal (car ft) "uv")))
+         (str (car rawps))
+         (xa-gtyp-first-unconcrete-param (cdr rawps) (if (pairp fps) (cdr fps) nil) subst))))
+    (t (xa-gtyp-first-unconcrete-param (cdr rawps) (if (pairp fps) (cdr fps) nil) subst))))
+
+;; Dereferences `t0` and strips one or more enclosing `("?" ...)` optional wrappers for bidirectional checking.
+(def xa-gtyp-unwrap-opt (t0 subst)
+  (let ((d (xa-gtyp-deref t0 subst)))
+    (if (and (pairp d) (equal (car d) "?"))
+      (xa-gtyp-unwrap-opt (nth 1 d) subst)
+      d)))
+
+;; Enforces under `--strict-types` that any inline `(lambda ...)` call argument without concrete `(fn (E ...) R)`
+;; expected parameter types cannot omit explicit parameter type annotations.
+(def xa-gtyp-chk-strict-lam-args (args_orig exps state dyn)
+  (if (or (null (vec-ref state 10)) (null args_orig))
+    t
+    (let* ((ao (car args_orig))
+           (et (if (pairp exps) (xa-gtyp-unwrap-opt (car exps) (car dyn)) nil))
+           (rexp (if (pairp exps) (cdr exps) nil)))
+      (if (and (pairp ao) (symbolp (car ao)) (equal (str (car ao)) "lambda") (pairp (cdr ao)))
+        (let* ((rawps (nth 1 ao))
+               (bad (if (and (pairp et) (equal (car et) "fn") (equal (xa-list-len rawps) (xa-list-len (nth 1 et))))
+                      (xa-gtyp-first-unconcrete-param rawps (nth 1 et) (car dyn))
+                      (xa-gtyp-first-untyped-param rawps))))
+          (if (not (null bad))
+            (error (cat "Strict type error in " (cat (vec-ref state 0) (cat ": untyped lambda parameter " bad))))
+            (xa-gtyp-chk-strict-lam-args (cdr args_orig) rexp state dyn)))
+        (xa-gtyp-chk-strict-lam-args (cdr args_orig) rexp state dyn)))))
+
+;; Unconditionally re-checks literal `(lambda ...)` call arguments against resolved expected parameter and return types
+;; (supporting optional typed lambda params and `-> RetType`); also re-checks branch expressions with tail lambdas.
+(def xa-gtyp-refine-lambda-args (hn args_orig arg_vals exps env state dyn)
+  (if (or (null args_orig) (null arg_vals) (null exps))
+    dyn
+    (let* ((ao (car args_orig))
+           (et (if (pairp ao) (xa-gtyp-unwrap-opt (car exps) (car dyn)) nil)))
+      (cond
+        ((and (pairp et) (equal (car et) "fn") (pairp ao)
+              (symbolp (car ao)) (equal (str (car ao)) "lambda")
+              (pairp (cdr ao)) (pairp (cdr (cdr ao)))
+              (equal (xa-list-len (nth 1 ao)) (xa-list-len (nth 1 et))))
+         (let* ((lh (xa-parse-lambda-hdr (cdr ao)))
+                (rawps (nth 0 lh))
+                (hasret (nth 2 lh))
+                (rawret (nth 3 lh))
+                (lbody (nth 4 lh))
+                (fps (xa-gtyp-resolve-list (nth 1 et) (car dyn) nil))
+                (fret (xa-gtyp-deref (nth 2 et) (car dyn)))
+                (br (xa-gtyp-bind-lam-expected rawps fps env state dyn))
+                (nenv (car br))
+                (dyn0 (cdr br)))
+           (cond
+             (hasret
+              (let* ((_rv (xa-gtyp-validate-body-type rawret state))
+                     (declret (xa-gtyp-raw-eval rawret (vec-ref state 7) (vec-ref state 3) nil))
+                     (dyn1 (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq lbody nenv declret nil) state dyn0)))
+                (if (null fret)
+                  (xa-gtyp-refine-lambda-args hn (cdr args_orig) (cdr arg_vals) (cdr exps) env state dyn1)
+                  (let* ((dyn1b (if (and (vec-ref state 10)
+                                         (xa-gtyp-type-has-bare-pid-p fret (car dyn1))
+                                         (xa-gtyp-type-has-typed-pid-p declret (car dyn1)))
+                                  (let ((rb (xa-gtyp-strict-pid-rebind-loop (list (cons declret (nth 2 et))) dyn1 0 nil)))
+                                    (if (car rb) (cdr rb) dyn1))
+                                  dyn1))
+                         (fretb (xa-gtyp-deref (nth 2 et) (car dyn1b)))
+                         (ur (xa-gtyp-compat-one declret fretb dyn1b)))
+                    (if (and (car ur)
+                             (or (null (vec-ref state 10))
+                                 (null (xa-gtyp-strict-pid-bare-erasure-loop (list (cons declret fretb)) (cdr ur) 0))))
+                      (xa-gtyp-refine-lambda-args hn (cdr args_orig) (cdr arg_vals) (cdr exps) env state (cdr ur))
+                      (error
+                        (cat "Type error in "
+                          (cat (vec-ref state 0)
+                            (cat ": argument to "
+                              (cat hn
+                                (cat " expected return "
+                                  (cat (xa-gtyp-fmt-eval fretb (car dyn1b) nil)
+                                    (cat ", got " (xa-gtyp-fmt-eval declret (car dyn1b) nil))))))))))))))
+             ((and (not (null fret)) (not (and (pairp fret) (equal (car fret) "uv"))))
+              (if (and (vec-ref state 10) (xa-gtyp-type-has-bare-pid-p fret (car dyn0)))
+                (let* ((er (xa-gtyp-eval (xa-mac-mk-progn lbody) nenv nil state dyn0))
+                       (tr (car er))
+                       (dyn1 (cdr er)))
+                  (if (and (not (null tr)) (not (equal tr "__err__"))
+                           (xa-gtyp-type-has-typed-pid-p tr (car dyn1)))
+                    (let ((rb (xa-gtyp-strict-pid-rebind-loop (list (cons tr (nth 2 et))) dyn1 0 nil)))
+                      (cond
+                        ((car rb)
+                         (let* ((dyn2 (cdr rb))
+                                (nfret (xa-gtyp-deref (nth 2 et) (car dyn2)))
+                                (dyn3 (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq lbody nenv nfret nil) state dyn2)))
+                           (xa-gtyp-refine-lambda-args hn (cdr args_orig) (cdr arg_vals) (cdr exps) env state dyn3)))
+                        ((xa-gtyp-strict-pid-bare-erasure-loop (list (cons tr fret)) dyn1 0)
+                         (error
+                           (cat "Type error in "
+                             (cat (vec-ref state 0)
+                               (cat ": argument to "
+                                 (cat hn
+                                   (cat " expected return "
+                                     (cat (xa-gtyp-fmt-eval fret (car dyn1) nil)
+                                       (cat ", got " (xa-gtyp-fmt-eval tr (car dyn1) nil))))))))))
+                        (t
+                         (let ((dyn2 (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq lbody nenv fret nil) state dyn1)))
+                           (xa-gtyp-refine-lambda-args hn (cdr args_orig) (cdr arg_vals) (cdr exps) env state dyn2)))))
+                    (let ((dyn2 (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq lbody nenv fret nil) state dyn1)))
+                      (xa-gtyp-refine-lambda-args hn (cdr args_orig) (cdr arg_vals) (cdr exps) env state dyn2))))
+                (let ((dyn1 (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq lbody nenv fret nil) state dyn0)))
+                  (xa-gtyp-refine-lambda-args hn (cdr args_orig) (cdr arg_vals) (cdr exps) env state dyn1))))
+             (t
+              (let* ((er (xa-gtyp-eval (xa-mac-mk-progn lbody) nenv nil state dyn0))
+                     (tr (car er))
+                     (dyn1 (cdr er)))
+                (if (or (null tr) (equal tr "__err__") (null fret))
+                  ;; A body of unknown type leaves no open result variable a later unification could claim for it.
+                  (xa-gtyp-refine-lambda-args hn (cdr args_orig) (cdr arg_vals) (cdr exps) env state
+                    (if (and (null tr) (not (null fret))) (cons (xa-gtyp-absorb-unk-deep fret (car dyn1)) (cdr dyn1)) dyn1))
+                  (let ((ur (xa-gtyp-compat-one tr fret dyn1)))
+                    (if (car ur)
+                      (xa-gtyp-refine-lambda-args hn (cdr args_orig) (cdr arg_vals) (cdr exps) env state (cdr ur))
+                      (error
+                        (cat "Type error in "
+                          (cat (vec-ref state 0)
+                            (cat ": argument to "
+                              (cat hn
+                                (cat " expected return "
+                                  (cat (xa-gtyp-fmt-eval fret (car dyn1) nil)
+                                    (cat ", got " (xa-gtyp-fmt-eval tr (car dyn1) nil)))))))))))))))))
+        ((and (pairp et) (equal (car et) "fn") (pairp ao) (xa-gtyp-tail-lambda-p (list ao))
+              (xa-gtyp-fn-has-concrete-p et (car dyn)))
+         (let ((dyn1 (xa-gtyp-chk-loop (list (list ao env (xa-gtyp-resolve-eval et (car dyn) nil))) state dyn)))
+           (xa-gtyp-refine-lambda-args hn (cdr args_orig) (cdr arg_vals) (cdr exps) env state dyn1)))
+        (t (xa-gtyp-refine-lambda-args hn (cdr args_orig) (cdr arg_vals) (cdr exps) env state dyn))))))
+
+;; Rejects a parallel worker (a `pmap`/`pmap-vec`/`pfold` callable, a `par-let` thunk or a `future` body) whose type
+;; `wt` carries a definite effect other than `!pure`. Workers run on other threads with no capability at all, so an
+;; effect a worker body performs, such as the instantiated `!io` of `(dispatch r x)` on an `(Router !io)`, is an
+;; error rather than a charge on the enclosing function. An unknown effect is left to the capability pass.
+(def xa-gtyp-chk-worker-pure (hn wt state dyn)
+  (let ((ft (xa-gtyp-deref wt (car dyn))))
+    (xa-gtyp-chk-worker-eff hn (if (and (pairp ft) (equal (car ft) "fn")) (xa-gtyp-fn-eff ft) nil) state)))
+
+;; `xa-gtyp-chk-worker-pure` for a worker whose static effect `ef` is already known (`nil` when unknown).
+(def xa-gtyp-chk-worker-eff (hn ef state)
+  (if (and (pairp ef) (equal (car ef) "eff") (or (not (equal (nth 1 ef) 0)) (not (null (nth 2 ef)))))
+    (error
+      (cat "Capability error in "
+        (cat (vec-ref state 0)
+          (cat ": parallel worker of " (cat hn (cat " must be pure, got effect " (xa-gtyp-fmt-eff ef)))))))
+    t))
+
+;; Applies `xa-gtyp-chk-worker-pure` to every worker type in `wts`.
+(def xa-gtyp-chk-workers-pure (hn wts state dyn)
+  (if (null wts)
+    t
+    (let ((_w (xa-gtyp-chk-worker-pure hn (car wts) state dyn)))
+      (xa-gtyp-chk-workers-pure hn (cdr wts) state dyn))))
+
+;; `(list T)` when `(apply vec lst)` spreads a list `lst` of element type `T` into the unshadowed `vec` builtin, else
+;; nil. The vector holds exactly the list's elements, so it is typed `(vec T)` rather than `any`, which a binding
+;; such as `((entries (vec (Route v w !e))) (apply vec routes))` could not accept for its definite effect claim.
+(def xa-gtyp-apply-vec-elem (args_orig arg_vals env state subst)
+  (if (and (pairp args_orig) (symbolp (car args_orig)) (equal (xa-bi-name (str (car args_orig))) "vec")
+           (xa-gtyp-builtin-head-p (str (car args_orig)) env state))
+    (let ((lt (xa-gtyp-deref (nth 1 arg_vals) subst)))
+      (if (and (pairp lt) (equal (car lt) "g") (equal (nth 1 lt) "list") (equal (xa-list-len (nth 2 lt)) 1))
+        (list (xa-gtyp-resolve-eval (car (nth 2 lt)) subst nil))
+        nil))
+    nil))
+
+;; Result type of `(get m k)`: `any`, as for every map lookup, except that a value type `vt` making a definite effect
+;; claim (`xa-gtyp-eff-claim-p`) or owing one (`xa-gtyp-eff-claim-neg-p`) is kept. A missing key yields `nil`, through
+;; which no callback can run, so a lookup in a typed `(map str (Router !pure))` stays usable although no value of
+;; unknown type may pass for that type, and one in a `(map str (fn ((fn (i64) i64 !pure)) i64))` keeps its contract.
+(def xa-gtyp-get-claim-val (vt subst)
+  (let ((r (xa-gtyp-resolve-eval vt subst nil)))
+    (if (and (not (null r)) (or (xa-gtyp-eff-claim-p (list r) subst 0) (xa-gtyp-eff-claim-neg-p r subst))) r nil)))
+
+;; At a direct call of `hn`, a verified pure higher-order function (`" ?xsafe <hn>"` from the capability pass: its
+;; dynamic calls of the parameters at those indices need no `!dyn`), refuses an argument there whose function type
+;; trusts a parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), such as `(r (Router !pure))` or an
+;; unannotated lambda parameter inferred as one: `hn` calls it with values of unchecked type, so an `!io` router
+;; could run inside that "pure" function uncharged.
+(def xa-gtyp-chk-pure-ho-args (hn arg_vals state dyn)
+  (let* ((st0 (vec-ref state 3))
+         (globs (if (null st0) nil (xa-sb-get-val " ?xfglobs" st0)))
+         (pidxs (if (null globs) nil (xa-sb-get-val (cat " ?xsafe " (string-downcase hn)) globs))))
+    (if (null pidxs) t (xa-gtyp-chk-pure-ho-idxs hn pidxs arg_vals state dyn))))
+
+;; Worker of `xa-gtyp-chk-pure-ho-args` over the dynamically called parameter indices `pidxs`.
+(def xa-gtyp-chk-pure-ho-idxs (hn pidxs arg_vals state dyn)
+  (if (null pidxs)
+    t
+    (let ((at (xa-gtyp-deref (xa-nth-safe (car pidxs) arg_vals) (car dyn))))
+      (if (and (pairp at) (equal (car at) "fn") (xa-gtyp-eff-claim-p (nth 1 at) (car dyn) 0))
+        (error
+          (cat "Capability error in "
+            (cat hn
+              (cat ": dynamic closure call requires !dyn when module has escaping effectful closures (argument "
+                (cat (str (+ (car pidxs) 1))
+                  (cat " passed in "
+                    (cat (vec-ref state 0)
+                      (cat " has type "
+                        (cat (xa-gtyp-fmt-eval at (car dyn) nil)
+                          ", whose parameter types make effect claims the dynamic call cannot check)")))))))))
+        (xa-gtyp-chk-pure-ho-idxs hn (cdr pidxs) arg_vals state dyn)))))
+
+;; Checks the arguments `avs` (source forms `aos`) of `(apply f a1 ... an xs)`, or of `(spawn f xs)`, against `f`'s
+;; parameter types `ps` as a direct call would (`xa-gtyp-chk-apply-each-claim`): builtin `hn` hands them over
+;; unchecked (`apply` types its result from `ps` themselves), so a positional argument meets the parameter it fills, and
+;; every element the spread list `xs` may hold meets each parameter it may fill (`xa-gtyp-chk-apply-rest-claims`).
+;; Returns the updated `dyn`.
+(def xa-gtyp-chk-apply-claims (hn avs aos ps env state dyn)
+  (cond
+    ((or (null avs) (null ps)) dyn)
+    ((null (cdr avs))
+     (xa-gtyp-chk-apply-rest-claims hn (xa-gtyp-deref (car avs) (car dyn)) (if (pairp aos) (car aos) nil) ps env state dyn))
+    (t (xa-gtyp-chk-apply-claims hn (cdr avs) (if (pairp aos) (cdr aos) nil) (cdr ps) env state
+         (xa-gtyp-chk-claim-arg hn (car avs) (car ps) state dyn)))))
+
+;; Checks one argument type `ta` (nil when unknown) that builtin `hn` passes to the parameter type `tk` it fills
+;; (`xa-gtyp-chk-apply-each-claim`).
+(def xa-gtyp-chk-claim-arg (hn ta tk state dyn)
+  (xa-gtyp-chk-apply-each-claim hn (list ta) tk state dyn))
+
+;; `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
+;; fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
+;; `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
+;; recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
+;; them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
+;; unknown type (a refined type parameter owing an obligation is refused there, `xa-gtyp-vecref-neg-chk`).
+(def xa-gtyp-chk-apply-rest-claims (hn lt lo ps env state dyn)
+  (cond
+    ((or (null ps) (equal lt "nil") (equal (xa-gtyp-tp-ref-kind lt) "nil")) dyn)
+    ((xa-gtyp-or-p lt) (xa-gtyp-chk-apply-rest-or hn (nth 1 lt) ps env state dyn))
+    ((and (pairp lt) (equal (car lt) "?"))
+     (xa-gtyp-chk-apply-rest-claims hn (xa-gtyp-deref (nth 1 lt) (car dyn)) nil ps env state dyn))
+    ((and (pairp lo) (symbolp (car lo)) (equal (xa-bi-name (str (car lo))) "list")
+          (xa-gtyp-builtin-head-p (str (car lo)) env state) (xa-proper-list-p lo))
+     (xa-gtyp-chk-apply-lit-claims hn (cdr lo) ps env state dyn))
+    ((and (pairp lt) (equal (car lt) "tp"))
+     (let ((_n (if (vec-ref state 10) t (xa-gtyp-vecref-neg-chk hn lt nil state (cons nil dyn)))))
+       (xa-gtyp-chk-apply-same-claims hn (list (if (vec-ref state 10) (xa-gtyp-tp-elem lt "#e") nil)) ps state dyn)))
+    ((and (pairp lt) (equal (car lt) "g") (equal (nth 1 lt) "pair") (equal (xa-list-len (nth 2 lt)) 2))
+     (let ((dyn1 (xa-gtyp-chk-claim-arg hn (nth 0 (nth 2 lt)) (car ps) state dyn)))
+       (xa-gtyp-chk-apply-rest-claims hn (xa-gtyp-deref (nth 1 (nth 2 lt)) (car dyn1)) nil (cdr ps) env state dyn1)))
+    ((and (pairp lt) (equal (car lt) "g") (equal (nth 1 lt) "list") (equal (xa-list-len (nth 2 lt)) 1))
+     (xa-gtyp-chk-apply-same-claims hn (list (car (nth 2 lt))) ps state dyn))
+    ((and (pairp lt) (equal (car lt) "h") (equal (nth 1 lt) "list") (pairp (xa-nth-safe 2 lt)))
+     (xa-gtyp-chk-apply-same-claims hn (nth 2 lt) ps state dyn))
+    ((and (pairp lt) (equal (car lt) "h") (pairp (xa-gtyp-het-obl lt)))
+     (xa-gtyp-chk-apply-same-claims hn (cons nil (xa-gtyp-het-obl lt)) ps state dyn))
+    (t (xa-gtyp-chk-apply-same-claims hn (list nil) ps state dyn))))
+
+;; `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `hn` may spread.
+(def xa-gtyp-chk-apply-rest-or (hn ms ps env state dyn)
+  (if (null ms)
+    dyn
+    (xa-gtyp-chk-apply-rest-or hn (cdr ms) ps env state
+      (xa-gtyp-chk-apply-rest-claims hn (xa-gtyp-deref (car ms) (car dyn)) nil ps env state dyn))))
+
+;; Types each element form of a literal spread list in `env` and checks it against the parameter it fills.
+(def xa-gtyp-chk-apply-lit-claims (hn es ps env state dyn)
+  (if (or (null es) (null ps))
+    dyn
+    (let ((er (xa-gtyp-eval (car es) env nil state dyn)))
+      (xa-gtyp-chk-apply-lit-claims hn (cdr es) (cdr ps) env state
+        (xa-gtyp-chk-claim-arg hn (car er) (car ps) state (cdr er))))))
+
+;; Checks every possible spread-list element type in `ets` (nil when unknown) against every parameter in `ps`.
+(def xa-gtyp-chk-apply-same-claims (hn ets ps state dyn)
+  (if (null ps)
+    dyn
+    (xa-gtyp-chk-apply-same-claims hn ets (cdr ps) state (xa-gtyp-chk-apply-each-claim hn ets (car ps) state dyn))))
+
+;; Checks the possible types `ets` (nil when unknown) of the value builtin `hn` passes to a parameter of type `tk`, as
+;; a direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), or under
+;; `--strict-types` carrying a typed `(pid M)` protocol (`xa-gtyp-type-has-typed-pid-p`, including through generic
+;; struct/ADT fields) or a `fn` type (`xa-gtyp-type-has-fn-p`), is unified with each of them and raises the direct
+;; call's type error on a mismatch, and so is every one of them that owes a negative effect obligation
+;; (`xa-gtyp-eff-claim-neg-p`). Any other value is unified with the parameter in turn (`xa-gtyp-apply-soft-loop`),
+;; so its open variables, such as the `A` of `(def (id A) ((x A)) -> A x)`, are bound to the types they receive:
+;; `(apply id (list r))` then types as `r` does, never as an open variable a later use could claim as `(Router !pure)`.
+(def xa-gtyp-chk-apply-each-claim (hn ets tk state dyn)
+  (let ((_bs (xa-gtyp-chk-apply-sinks hn ets tk state dyn))
+        (sp (vec-ref state 10)))
+    (if (or (xa-gtyp-eff-claim-p (list tk) (car dyn) 0)
+            (and sp (or (xa-gtyp-type-has-typed-pid-p tk (car dyn))
+                        (xa-gtyp-type-has-fn-p tk (car dyn)))))
+      (xa-gtyp-chk-apply-hard-loop hn ets tk state dyn)
+      (let* ((neg (xa-gtyp-apply-neg-ets ets (car dyn) t nil))
+             (dyn1 (if (null neg) dyn (xa-gtyp-chk-apply-hard-loop hn neg tk state dyn)))
+             (rest (if (null neg) ets (xa-gtyp-apply-neg-ets ets (car dyn) nil nil))))
+        (xa-gtyp-apply-soft-loop rest tk dyn1 dyn1 sp)))))
+
+;; The members of `ets` that owe a negative effect obligation (`want` t) or that owe none (`want` nil), in order.
+(def xa-gtyp-apply-neg-ets (ets subst want acc)
+  (if (null ets)
+    (reverse acc)
+    (xa-gtyp-apply-neg-ets (cdr ets) subst want
+      (if (eq (not (xa-gtyp-eff-claim-neg-p (car ets) subst)) (not want)) (cons (car ets) acc) acc))))
+
+;; Rejects a value of `ets` that builtin `hn` would pass into a bottom slot of the parameter type `tk`
+;; (`xa-gtyp-chk-bot-sinks`); returns nil when none does.
+(def xa-gtyp-chk-apply-sinks (hn ets tk state dyn)
+  (if (null ets)
+    nil
+    (let ((_bs (xa-gtyp-chk-bot-sinks hn (list (car ets)) (list tk) state dyn)))
+      (xa-gtyp-chk-apply-sinks hn (cdr ets) tk state dyn))))
+
+;; Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
+(def xa-gtyp-chk-apply-hard-loop (hn ets tk state dyn)
+  (if (null ets)
+    dyn
+    (let ((ta (car ets)))
+      (if (and (null ta) (vec-ref state 10)
+               (or (xa-gtyp-type-has-typed-pid-p tk (car dyn))
+                   (xa-gtyp-type-has-fn-p tk (car dyn))))
+        (error
+          (cat "Type error in "
+            (cat (vec-ref state 0)
+              (cat ": argument to "
+                (cat hn (cat " expected " (cat (xa-gtyp-fmt-eval tk (car dyn) nil) ", got any")))))))
+        (xa-gtyp-chk-apply-hard-loop hn (cdr ets) tk state
+          (xa-gtyp-chk-arg-pairs hn (list ta) (list tk) state dyn))))))
+
+;; Worker of `xa-gtyp-chk-apply-each-claim` for a non-claiming parameter type `tk`: unifies it with each of `ets` in
+;; turn. Under `--strict-types`, an unknown (`nil`) or mismatching argument drops bindings made since `dyn0` and binds
+;; open variables of `tk` to fresh unforgeable opaque rigid types (`xa-gtyp-absorb-opaque-deep`) so `apply` never erases
+;; a generic or heterogeneous argument's protocol to `any`; in gradual mode, open variables absorb gradual `any`.
+(def xa-gtyp-apply-soft-loop (ets tk dyn0 dyn strict-p)
+  (cond
+    ((null ets) dyn)
+    ((and strict-p (null (car ets)))
+     (xa-gtyp-absorb-opaque-deep tk (cons (car dyn0) (cdr dyn))))
+    (t
+     (let ((ur (xa-gtyp-compat-one (car ets) tk dyn)))
+       (cond
+         ((car ur)
+          (xa-gtyp-apply-soft-loop (cdr ets) tk dyn0 (cdr ur) strict-p))
+         (strict-p
+          (xa-gtyp-absorb-opaque-deep tk (cons (car dyn0) (cdr dyn))))
+         (t (cons (xa-gtyp-absorb-unk-deep tk (car dyn0)) (cdr dyn))))))))
+

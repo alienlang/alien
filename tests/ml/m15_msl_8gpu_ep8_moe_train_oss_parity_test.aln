@@ -1,0 +1,352 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_msl_8gpu_ep8_moe_train_oss_parity_test.aln
+;;; MSL-8: Full-Node 8x A100-40GB EP=8 Differentiable Sparse MoE Training Parity & Provenance Gate.
+;;;
+;;; Gates:
+;;;   1. Load-balancing proof: Switch-Transformer aux_loss & DeepSeek Aux-Free dynamic bias
+;;;      both strictly reduce expert load imbalance (max/mean ratio).
+;;;   2. Live 8-GPU EP=8 vs 1-GPU Dense 3-step training parity:
+;;;      - Exact loss parity (max |loss_ep8 - loss_ep1| <= 1e-4, NaN-guarded) across all 3 steps
+;;;      - Downloaded LoRA (attn qb, all 16 sharded expert gb/db across 8 ranks) & router parity <= 2e-4
+;;;      - Non-zero LoRA & router weight update verification (proves real gradient flow
+;;;        through variable-length NCCL All-to-All dispatch & combine in fwd+bwd)
+;;;   3. Fail-closed JSON schema (ep_world=8, gpu_count=8, NVIDIA A100-40GB), 3-trial medians,
+;;;      alien_active_handles==0, and 3/3 script_sha256 check.
+;;;   4. active_handles == 0 across every rank; fast CPU [SKIP] exit 0 without /dev/nvidiactl.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.qwen3_serve :as q3)
+(import ml.recsys_sharded_4gpu :as rs4)
+(import ml.ep8_moe_train :as ep8)
+
+;; Unwraps (ok . v) or aborts with labelled context.
+(def- must ((label str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "MSL8-TEST [" label "]: " (str (cdr r))))))
+
+;; Asserts cond-v is true and logs PASS, raising on failure.
+(def- check! ((label str) (cond-v bool)) -> bool !io
+  (if cond-v (progn (print-err (cat "  [PASS] " label)) t) (error (cat "ASSERT FAIL: " label))))
+
+;; Reads --flag value from argv with default.
+(def- opt-str ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (cadr args))
+        (t (opt-str (cdr args) flag dflt))))
+
+;; Reads integer --flag from argv with default.
+(def- opt-int ((args (list str)) (flag str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict (opt-str args flag (str dflt)))))
+    (if (null v) dflt v)))
+
+;; Absolute value of f64.
+(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Median of 3 f64 values.
+(def- med3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64< b a)) (not (f64< c b))) b)
+        ((and (not (f64< c a)) (not (f64< b c))) c)
+        ((and (not (f64< a b)) (not (f64< c a))) a)
+        ((and (not (f64< c b)) (not (f64< a c))) c)
+        ((and (not (f64< a c)) (not (f64< b a))) a)
+        (t b)))
+
+;; Resolves the runtime daemon binary path from CLI/env or local build.
+(def- resolve-rt ((args (list str))) -> str (!io !fs !fs-ro !exec !try)
+  (let ((c0 (opt-str args "--rt" ""))
+        (e1 (sh/getenv "ALIEN_ML_RT_BIN"))
+        (e2 (sh/getenv "ALIEN_ML_RT")))
+    (cond ((fx> (len c0) 0) c0)
+          ((and (stringp e1) (fx> (len e1) 0)) e1)
+          ((and (stringp e2) (fx> (len e2) 0)) e2)
+          (t (must "rt-build" (rt/rt-build-daemon "." nil))))))
+
+;; Counts comma-separated items in s (for CUDA_VISIBLE_DEVICES).
+(def- count-csv ((st str) (i i64) (n i64) (has-ch bool) (acc i64)) -> i64
+  (if (fx>= i n)
+    (if has-ch (fx+ acc 1) acc)
+    (let ((b (byte st i)))
+      (cond ((fx= b 44) (count-csv st (fx+ i 1) n nil (if has-ch (fx+ acc 1) acc)))
+            ((or (fx= b 32) (fx= b 9)) (count-csv st (fx+ i 1) n has-ch acc))
+            (t (count-csv st (fx+ i 1) n t acc))))))
+
+;; Counts non-empty trimmed lines in ls.
+(def- count-nonempty ((ls (list str)) (n i64)) -> i64
+  (if (null ls) n
+    (count-nonempty (cdr ls) (if (fx> (len (s/trim (car ls))) 0) (fx+ n 1) n))))
+
+;; Detects visible CUDA GPU count respecting CUDA_VISIBLE_DEVICES.
+(def- detect-gpus! () -> i64 (!io !exec !try)
+  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (if (and (stringp cvd) (fx> (len (s/trim cvd)) 0))
+      (let ((tcvd (s/trim cvd)))
+        (if (or (equal tcvd "-1") (equal tcvd "NoDevFiles")) 0
+          (count-csv tcvd 0 (len tcvd) nil 0)))
+      (let ((r (sh/exec-in-dir "." nil (list "nvidia-smi" "--query-gpu=index" "--format=csv,noheader") "")))
+        (if (not (fx= (at r 0) 0)) 0 (count-nonempty (s/split-lines (at r 1)) 0))))))
+
+;; Builds deterministic synthetic token IDs in [1, v-1].
+(def- synth-ids ((i i64) (end i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i end) (reverse acc)
+    (synth-ids (fx+ i 1) end v seed (cons (fx+ 1 (fxmod (fx+ (fx* i 73) seed) (fx- v 1))) acc))))
+
+;; Drops first k elements of xs.
+(def- drop-k ((xs (list i64)) (k i64)) -> (list i64)
+  (if (or (null xs) (fx<= k 0)) xs (drop-k (cdr xs) (fx- k 1))))
+
+;; Takes first k elements of xs.
+(def- take-k ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (take-k (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Slices [off, off+n) from xs.
+(def- slice-i64 ((xs (list i64)) (off i64) (n i64)) -> (list i64)
+  (take-k (drop-k xs off) n nil))
+
+;; Max absolute diff between slice [off, off+n) of a and b (NaN-guarded: returns 1e308 on NaN).
+(def- slice-max-diff ((a f32-vec) (off i64) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((d (f64abs (f64- (f32-vec-ref a (fx+ off i)) (f32-vec-ref b i))))
+           (nm (cond ((f64> d mx) d) ((f64= d d) mx) (t 1e308))))
+      (slice-max-diff a off b (fx+ i 1) n nm))))
+
+;; Max absolute element in an f32-vec (checks non-zero finite updates).
+(def- vec-max-abs ((v f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((d (f64abs (f32-vec-ref v i)))
+           (nm (cond ((f64> d mx) d) ((f64= d d) mx) (t 1e308))))
+      (vec-max-abs v (fx+ i 1) n nm))))
+
+;; Parity Qwen3-MoE config: 16 experts top-2 (2 local experts/GPU at EP=8), D=256, I=128, L=1.
+(def- parity-cfg () -> q3/Q3Config
+  (q3/make-q3config 1 256 4 2 64 512 128 16 2 t 256 1000000.0 0.000001 nil))
+
+;; Parity training config: rank-16 LoRA + Switch aux_loss + router + experts trainable.
+(def- parity-tcfg () -> ep8/Ep8TrainCfg
+  (ep8/make-ep8traincfg 16 2.0 0.0002 0.9 0.999 0.00000001 0.01 1.0 32 0.01 0.0 0.5 t t))
+
+;; Runs n load-balancing steps, returning (imb0 imbl aux0 auxl).
+(def- run-lb-loop! ((sess rt/RtSession) (tr ep8/Ep8Trainer) (i i64) (n i64) (lr f64)
+                    (imb0 f64) (aux0 f64) (imbl f64) (auxl f64)) -> (list f64) (!io !fs !fs-ro !net !try)
+  (if (fx>= i n)
+    (list imb0 imbl aux0 auxl)
+    (let* ((st (must (cat "lb " (str i)) (ep8/ep8-step! sess tr i lr)))
+           (aux (nth 2 st)) (imb (nth 4 st)))
+      (run-lb-loop! sess tr (fx+ i 1) n lr (if (fx= i 0) imb imb0) (if (fx= i 0) aux aux0) imb aux))))
+
+;; Gate 1: Verifies DeepSeek Aux-Free dynamic bias AND Switch aux_loss reduce imbalance.
+(def- gate-load-balance! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c (q3/make-q3config 1 128 2 2 64 256 128 16 2 t 128 1000000.0 0.000001 nil))
+         (toks (synth-ids 0 128 128 77 nil)) (tgts (synth-ids 1 129 128 77 nil))
+         (cfg-af (ep8/make-ep8traincfg 8 2.0 0.001 0.9 0.999 0.00000001 0.0 1.0 128 0.0 0.002 0.25 t t))
+         (m-af (must "init af" (ep8/ep8-init-synthetic! sess c cfg-af (ep8/ep8-dist-local) 4242)))
+         (tr-af (ep8/ep8-set-batch! sess (must "tr af" (ep8/ep8-trainer-new! sess m-af 4 32)) toks tgts))
+         (r-af (run-lb-loop! sess tr-af 0 20 0.001 0.0 0.0 0.0 0.0))
+         (_f1 (ep8/ep8-trainer-free! sess tr-af)) (_f2 (ep8/ep8-model-free! sess m-af))
+         (cfg-sw (ep8/make-ep8traincfg 8 2.0 0.02 0.9 0.999 0.00000001 0.0 1.0 128 0.5 0.0 0.5 t t))
+         (m-sw (must "init sw" (ep8/ep8-init-synthetic! sess c cfg-sw (ep8/ep8-dist-local) 4242)))
+         (tr-sw (ep8/ep8-set-batch! sess (must "tr sw" (ep8/ep8-trainer-new! sess m-sw 4 32)) toks tgts))
+         (r-sw (run-lb-loop! sess tr-sw 0 20 0.02 0.0 0.0 0.0 0.0))
+         (_f3 (ep8/ep8-trainer-free! sess tr-sw)) (_f4 (ep8/ep8-model-free! sess m-sw)))
+    (ep8/ep8-check-clean! sess)
+    (check! (cat "Aux-Free dynamic bias reduces load ratio (" (str (nth 0 r-af)) " -> " (str (nth 1 r-af)) ")")
+            (f64< (nth 1 r-af) (nth 0 r-af)))
+    (check! (cat "Switch aux_loss reduces aux (" (str (nth 2 r-sw)) " -> " (str (nth 3 r-sw)) ")")
+            (and (f64< (nth 3 r-sw) (nth 2 r-sw)) (not (f64> (nth 1 r-sw) (nth 0 r-sw)))))))
+
+;; Runs n training steps and collects total-loss strings.
+(def- run-steps-collect! ((sess rt/RtSession) (tr ep8/Ep8Trainer) (i i64) (n i64) (lr f64) (acc (list str)))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (if (fx>= i n) (reverse acc)
+    (let ((st (must (cat "step " (str i)) (ep8/ep8-step! sess tr i lr))))
+      (run-steps-collect! sess tr (fx+ i 1) n lr (cons (str (nth 0 st)) acc)))))
+
+;; Worker executing EP=1 or EP=8 3-step training and dumping initial + updated params.
+(def- parity-worker! ((args (list str))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (resolve-rt args)) (dir (opt-str args "--dir" "/tmp/m15_msl8_parity"))
+         (rank (opt-int args "--rank" 0)) (world (opt-int args "--world" 1))
+         (port (opt-int args "--port" 26980))
+         (sess (must "start rt" (rt/rt-start-device rt-bin "cuda" rank)))
+         (pg (if (fx> world 1)
+               (must "dist init" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port
+                                                  (cat "msl8-par-w" (str world)) 120000))
+               -1))
+         (dist (ep8/make-ep8dist pg rank world))
+         (c (parity-cfg)) (tcfg (parity-tcfg))
+         (b-glob 8) (s-len 32) (b-loc (fx/ b-glob world))
+         (tok-all (synth-ids 0 (fx* b-glob s-len) 256 12345 nil))
+         (tgt-all (synth-ids 1 (fx+ 1 (fx* b-glob s-len)) 256 12345 nil))
+         (nloc (fx* b-loc s-len)) (off (fx* rank nloc))
+         (m (must "init synth" (ep8/ep8-init-synthetic! sess c tcfg dist 1337)))
+         (init-d (ep8/ep8-dump-params! sess m))
+         (tr (ep8/ep8-set-batch! sess (must "tr new" (ep8/ep8-trainer-new! sess m b-loc s-len))
+                                 (slice-i64 tok-all off nloc) (slice-i64 tgt-all off nloc)))
+         (losses (run-steps-collect! sess tr 0 3 (ep8/ep8traincfg-lr tcfg) nil))
+         (post-d (ep8/ep8-dump-params! sess m))
+         (pfx (cat dir "/w" (str world) "_r" (str rank))))
+    (write-file (cat pfx "_losses.txt") (string-join losses "\n"))
+    (rs4/write-f32-vec-file! (cat pfx "_rtr0.f32") (nth 1 init-d))
+    (rs4/write-f32-vec-file! (cat pfx "_qb.f32") (nth 0 post-d))
+    (rs4/write-f32-vec-file! (cat pfx "_rtr.f32") (nth 1 post-d))
+    (rs4/write-f32-vec-file! (cat pfx "_gb.f32") (nth 2 post-d))
+    (rs4/write-f32-vec-file! (cat pfx "_db.f32") (nth 3 post-d))
+    (ep8/ep8-trainer-free! sess tr)
+    (ep8/ep8-model-free! sess m)
+    (if (fx> world 1) (must "dist destroy" (rt/rt-dist-destroy sess pg)) nil)
+    (ep8/ep8-check-clean! sess)
+    (must "stop rt" (rt/rt-stop sess))
+    0))
+
+;; Spawns W parity workers forwarding --rt, --dir, --port, --world, --rank.
+(def- spawn-parity! ((self str) (rt-bin str) (dir str) (port i64) (w i64) (r i64) (acc (list any)))
+  -> (list any) (!io !exec !try)
+  (if (fx>= r w) (reverse acc)
+    (spawn-parity! self rt-bin dir port w (fx+ r 1)
+                   (cons (proc-spawn (list self "--role" "worker" "--rt" rt-bin "--dir" dir
+                                           "--port" (str port) "--world" (str w) "--rank" (str r)))
+                         acc))))
+
+;; Waits for all spawned workers and asserts exit code 0.
+(def- wait-all! ((ps (list any)) (label str) (r i64)) -> bool (!io !exec !try)
+  (if (null ps) t
+    (let ((rc (proc-wait (car ps))))
+      (if (fx= rc 0) (wait-all! (cdr ps) label (fx+ r 1))
+        (error (cat label " rank " (str r) " exited " (str rc)))))))
+
+;; Parses one loss per non-empty line.
+(def- parse-losses ((ls (list str)) (acc (list f64))) -> (list f64)
+  (if (null ls) (reverse acc)
+    (let ((tl (s/trim (car ls))))
+      (if (fx= (len tl) 0) (parse-losses (cdr ls) acc) (parse-losses (cdr ls) (cons (f64 tl) acc))))))
+
+;; Maximum absolute diff between two f64 lists (NaN-guarded: returns 1e308 on NaN or length mismatch).
+(def- max-ldiff ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (cond ((and (null a) (null b)) mx)
+        ((or (null a) (null b)) 1e308)
+        (t
+         (let* ((d (f64abs (f64- (car a) (car b))))
+                (nm (cond ((f64> d mx) d) ((f64= d d) mx) (t 1e308))))
+           (max-ldiff (cdr a) (cdr b) nm)))))
+
+;; Audits all 8 EP=8 ranks against 1-GPU reference (losses, attn LoRA, router, all 16 sharded experts).
+(def- audit-ep8-ranks! ((dir str) (r i64) (ref-l (list f64)) (ref-qb f32-vec) (ref-rtr f32-vec)
+                        (ref-gb f32-vec) (ref-db f32-vec) (gb-per i64) (db-per i64)
+                        (ml f64) (mq f64) (mr f64) (mg f64) (md f64)) -> (list f64) (!io !fs-ro)
+  (if (fx>= r 8)
+    (list ml mq mr mg md)
+    (let* ((pfx (cat dir "/w8_r" (str r)))
+           (rl (parse-losses (s/split-lines (read-file (cat pfx "_losses.txt"))) nil))
+           (rqb (rs4/read-f32-vec-file! (cat pfx "_qb.f32")))
+           (rrtr (rs4/read-f32-vec-file! (cat pfx "_rtr.f32")))
+           (rgb (rs4/read-f32-vec-file! (cat pfx "_gb.f32")))
+           (rdb (rs4/read-f32-vec-file! (cat pfx "_db.f32")))
+           (dl (max-ldiff ref-l rl 0.0))
+           (dq (slice-max-diff ref-qb 0 rqb 0 (f32-vec-len rqb) 0.0))
+           (dr (slice-max-diff ref-rtr 0 rrtr 0 (f32-vec-len rrtr) 0.0))
+           (dg (slice-max-diff ref-gb (fx* (fx* r 2) gb-per) rgb 0 (f32-vec-len rgb) 0.0))
+           (dd (slice-max-diff ref-db (fx* (fx* r 2) db-per) rdb 0 (f32-vec-len rdb) 0.0)))
+      (audit-ep8-ranks! dir (fx+ r 1) ref-l ref-qb ref-rtr ref-gb ref-db gb-per db-per
+                        (if (f64> dl ml) dl ml) (if (f64> dq mq) dq mq) (if (f64> dr mr) dr mr)
+                        (if (f64> dg mg) dg mg) (if (f64> dd md) dd md)))))
+
+;; Gate 2: Runs 1-GPU vs 8-GPU EP=8 training parity and verifies LoRA & router weight updates.
+(def- gate-ep8-parity! ((self str) (rt-bin str) (dir str) (port i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/mkdir-p dir)
+  (wait-all! (spawn-parity! self rt-bin dir port 1 0 nil) "EP=1 parity" 0)
+  (wait-all! (spawn-parity! self rt-bin dir (fx+ port 1) 8 0 nil) "EP=8 parity" 0)
+  (let* ((ref-l (parse-losses (s/split-lines (read-file (cat dir "/w1_r0_losses.txt"))) nil))
+         (ref-rtr0 (rs4/read-f32-vec-file! (cat dir "/w1_r0_rtr0.f32")))
+         (ref-qb (rs4/read-f32-vec-file! (cat dir "/w1_r0_qb.f32")))
+         (ref-rtr (rs4/read-f32-vec-file! (cat dir "/w1_r0_rtr.f32")))
+         (ref-gb (rs4/read-f32-vec-file! (cat dir "/w1_r0_gb.f32")))
+         (ref-db (rs4/read-f32-vec-file! (cat dir "/w1_r0_db.f32")))
+         (qb-upd (vec-max-abs ref-qb 0 (f32-vec-len ref-qb) 0.0))
+         (gb-upd (vec-max-abs ref-gb 0 (f32-vec-len ref-gb) 0.0))
+         (rtr-upd (slice-max-diff ref-rtr0 0 ref-rtr 0 (f32-vec-len ref-rtr) 0.0))
+         (res (audit-ep8-ranks! dir 0 ref-l ref-qb ref-rtr ref-gb ref-db
+                                (fx/ (f32-vec-len ref-gb) 16) (fx/ (f32-vec-len ref-db) 16)
+                                0.0 0.0 0.0 0.0 0.0)))
+    (check! (cat "LoRA & router weights updated (qb=" (str qb-upd) " exp_gb=" (str gb-upd) " rtr=" (str rtr-upd) ")")
+            (and (f64> qb-upd 0.0) (f64< qb-upd 1e100) (f64> gb-upd 0.0) (f64< gb-upd 1e100)
+                 (f64> rtr-upd 0.0) (f64< rtr-upd 1e100)))
+    (check! (cat "1-GPU == EP=8 3-step loss parity <= 1e-4 (diff=" (str (nth 0 res)) ")")
+            (f64< (nth 0 res) 0.0001))
+    (check! (cat "1-GPU == EP=8 attn LoRA & router parity <= 2e-4 (qb=" (str (nth 1 res)) " rtr=" (str (nth 2 res)) ")")
+            (and (f64< (nth 1 res) 0.0002) (f64< (nth 2 res) 0.0002)))
+    (check! (cat "1-GPU == EP=8 ALL 16 sharded expert LoRA parity <= 2e-4 (gb=" (str (nth 3 res)) " db=" (str (nth 4 res)) ")")
+            (and (f64< (nth 3 res) 0.0002) (f64< (nth 4 res) 0.0002)))))
+
+;; Verifies one script's SHA-256 against the checked-in results JSON (fail-closed).
+(def- verify-sha! ((sha-map any) (rel str)) -> bool (!io !fs-ro !exec !try)
+  (let ((expected (get-or sha-map rel nil)))
+    (check! (cat "script_sha256 present for " rel) (not (null expected)))
+    (let* ((res (sh/exec-cmd (list "sha256sum" rel) nil))
+           (actual (s/trim (car (s/split-char (at res 1) 32)))))
+      (check! (cat "script_sha256 exact match for " rel) (equal actual expected)))))
+
+;; Validates every cell's 3-trial reps_ms medians, ep_world==8, throughput, and VRAM in results JSON.
+(def- verify-cells! ((cells any) (i i64) (n i64)) -> bool (!io)
+  (if (fx>= i n) t
+    (let* ((c (at cells i)) (cname (sj/jget-str c "cell" "?"))
+           (ar (sj/jget-vec c "alien_reps_ms" (vec)))
+           (pr (sj/jget-vec c "pt_reps_ms" (vec)))
+           (am (sj/jget-f64 c "alien_ms" -1.0)) (pm (sj/jget-f64 c "pt_ms" -1.0)))
+      (check! (cat cname " has ep_world==8 & 3 reps each")
+              (and (fx= (sj/jget-int c "ep_world" 0) 8) (fx= (len ar) 3) (fx= (len pr) 3)))
+      (check! (cat cname " alien_ms == median(reps)")
+              (f64< (f64abs (f64- am (med3 (f64 (at ar 0)) (f64 (at ar 1)) (f64 (at ar 2))))) 0.002))
+      (check! (cat cname " pt_ms == median(reps)")
+              (f64< (f64abs (f64- pm (med3 (f64 (at pr 0)) (f64 (at pr 1)) (f64 (at pr 2))))) 0.002))
+      (check! (cat cname " positive tok_per_s & vram < 40 GiB")
+              (and (f64> (sj/jget-f64 c "alien_tok_per_s" 0.0) 0.0)
+                   (f64> (sj/jget-f64 c "pt_tok_per_s" 0.0) 0.0)
+                   (f64< (sj/jget-f64 c "alien_vram_peak_gib" 99.0) 40.0)
+                   (f64< (sj/jget-f64 c "pt_vram_peak_gib" 99.0) 40.0)))
+      (verify-cells! cells (fx+ i 1) n))))
+
+;; Gate 3: Fail-closed JSON schema, 3-trial medians, active_handles==0, and 3/3 SHA-256.
+(def- gate-json! () -> bool (!io !fs-ro !exec !try)
+  (let ((path "bench/ml/results_msl_8gpu_ep8_moe_train_oss.json"))
+    (check! "results JSON exists" (sh/file-p path))
+    (let* ((dec (must "json-decode" (sj/decode (sh/read-file-or path ""))))
+           (meta (sj/jget-map dec "meta" (map)))
+           (shas (sj/jget-map meta "script_sha256" (map)))
+           (cells (sj/jget-vec dec "cells" (vec))))
+      (verify-sha! shas "bench/ml/bench_msl_8gpu_ep8_moe_train_oss.aln")
+      (verify-sha! shas "bench/ml/bench_msl_8gpu_ep8_moe_train_oss.py")
+      (verify-sha! shas "tests/ml/m15_msl_8gpu_ep8_moe_train_oss_parity_test.aln")
+      (check! "results meta gpu==NVIDIA A100-40GB, gpu_count==8, ep_world==8"
+              (and (equal (sj/jget-str meta "gpu" "") "NVIDIA A100-40GB")
+                   (fx= (sj/jget-int meta "gpu_count" 0) 8)
+                   (fx= (sj/jget-int meta "ep_world" 0) 8)))
+      (check! "at least 5 EP=8 MoE training cells" (fx>= (len cells) 5))
+      (check! "results meta alien_active_handles == 0" (fx= (sj/jget-int meta "alien_active_handles" -1) 0))
+      (verify-cells! cells 0 (len cells)))))
+
+;; Main entrypoint: fast CPU [SKIP] exit 0, or full live 8-GPU EP=8 parity + JSON/SHA gate.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (self (car argv))
+         (args (cdr argv))
+         (role (opt-str args "--role" "coord")))
+    (cond
+      ((equal role "worker") (parity-worker! args))
+      ((not (sh/exists-p "/dev/nvidiactl"))
+       (progn (print-err "[SKIP] m15_msl_8gpu_ep8_moe_train_oss_parity_test: no /dev/nvidiactl") 0))
+      (t
+       (let ((ngpu (detect-gpus!)))
+         (if (fx< ngpu 8)
+           (progn (print-err (cat "[SKIP] m15_msl_8gpu_ep8_moe_train_oss_parity_test: need 8 GPUs, found " (str ngpu))) 0)
+           (let* ((rt-bin (resolve-rt args))
+                  (dir (opt-str args "--dir" "/tmp/m15_msl8_parity_run"))
+                  (port (opt-int args "--port" 26980))
+                  (sess (must "start single" (rt/rt-start-device rt-bin "cuda" 0))))
+             (print-err "=== M15 MSL-8 8x A100-40GB EP=8 Differentiable MoE Training Parity ===")
+             (gate-load-balance! sess)
+             (must "stop single" (rt/rt-stop sess))
+             (gate-ep8-parity! self rt-bin dir port)
+             (gate-json!)
+             (print-err "M15_MSL_8GPU_EP8_MOE_TRAIN_OSS_PARITY_PASSED")
+             0)))))))

@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; ,@ of a non-list must be an error, not silently dropped
+(defmacro m (x) `(list 1 ,@x))
+(def main () (m 5))

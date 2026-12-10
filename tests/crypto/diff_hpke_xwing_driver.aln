@@ -1,0 +1,134 @@
+;;; Pure RPC driver for tests/crypto/diff_hpke_xwing.py: exposes crypto_hpke (RFC 9180 Base / PSK / Auth /
+;;; AuthPSK over DHKEM(X25519) and X-Wing 0x647A, AES-128-GCM / AES-256-GCM / ChaCha20-Poly1305, Export) to the
+;;; independent Python + OpenSSL oracle. Built once with --strict-types --caps none and called as
+;;; `<bin> --call rpc --arg "<op> <hex fields...>"`; "-" stands for an empty field and "," separates list items.
+(import crypto :as c)
+(import crypto_hpke :as h)
+(import result :as r)
+
+;; Collect space-separated words of s from position i (newest first).
+(def- words-loop ((s str) (sep str) (i i64) (acc (list str))) -> (list str)
+  (let ((j (string-find s sep i)))
+    (if (fx< j 0)
+      (cons (sub s i (len s)) acc)
+      (words-loop s sep (fx+ j 1) (cons (sub s i j) acc)))))
+
+;; Split s on the one-character separator sep.
+(def- split ((s str) (sep str)) -> (list str)
+  (reverse (words-loop s sep 0 nil)))
+
+;; Decode one hex field ("-" is empty); malformed hex aborts the request.
+(def- hx ((s str)) -> str
+  (if (equal s "-") "" (match (c/hex-decode s) ((r/Ok b) b) ((r/Err e) (error e)))))
+
+;; Decode each hex field of xs, in order.
+(def- hx-each ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (hx-each (cdr xs) (cons (hx (car xs)) acc))))
+
+;; Decode a comma-separated hex list ("-" alone is the empty list).
+(def- hx-list ((s str)) -> (list str)
+  (if (equal s "-") nil (hx-each (split s ",") nil)))
+
+;; Parse a non-negative decimal integer (0 on anything else).
+(def- dec ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((d (fx- (byte s i) 48)))
+      (if (and (fx>= d 0) (fx<= d 9)) (dec s (fx+ i 1) (fx+ (fx* acc 10) d)) 0))))
+
+;; Field i of ws (empty when absent).
+(def- fld ((ws (list str)) (i i64)) -> str
+  (if (fx>= i (len ws)) "" (nth i ws)))
+
+;; Hex-encode a list joined with ",".
+(def- he-list ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (he-list (cdr xs) (if (fx= (len acc) 0) (c/hex-encode (car xs)) (cat acc "," (c/hex-encode (car xs)))))))
+
+;; Render a derived key pair as "sk:pk".
+(def- kp-out ((v (r/Result h/HpkeKeyPair str))) -> str
+  (match v ((r/Ok kp) (cat (c/hex-encode (h/hpkekp-sk kp)) ":" (c/hex-encode (h/hpkekp-pk kp)))) ((r/Err e) (cat "ERR:" e))))
+
+;; Key schedule outputs of a context as "key:base_nonce:exporter_secret".
+(def- ctx-out ((ctx h/HpkeContext)) -> str
+  (cat (c/hex-encode (h/hpkectx-key ctx)) ":" (c/hex-encode (h/hpkectx-base-nonce ctx)) ":"
+       (c/hex-encode (h/hpkectx-exporter-secret ctx))))
+
+;; Export every exporter context at length n ("ERR" for a refused export).
+(def- exports ((ctx h/HpkeContext) (ecs (list str)) (n i64) (acc (list str))) -> str
+  (if (null ecs)
+    (he-list (reverse acc) "")
+    (match (h/hpke-ctx-export ctx (car ecs) n)
+      ((r/Ok v) (exports ctx (cdr ecs) n (cons v acc)))
+      ((r/Err _) (exports ctx (cdr ecs) n (cons "ERR" acc))))))
+
+;; Seal each (aad, pt) pair in sequence, threading the sender context.
+(def- seal-all ((ctx h/HpkeContext) (aads (list str)) (pts (list str)) (acc (list str))) -> (pair h/HpkeContext (list str))
+  (if (or (null aads) (null pts))
+    (cons ctx (reverse acc))
+    (match (h/hpke-ctx-seal ctx (car aads) (car pts))
+      ((r/Ok nc) (seal-all (car nc) (cdr aads) (cdr pts) (cons (c/hex-encode (cdr nc)) acc)))
+      ((r/Err _) (seal-all ctx (cdr aads) (cdr pts) (cons "ERR" acc))))))
+
+;; Open each (aad, ct) pair in sequence; a failed open does not advance the receiver context.
+(def- open-all ((ctx h/HpkeContext) (aads (list str)) (cts (list str)) (acc (list str))) -> (pair h/HpkeContext (list str))
+  (if (or (null aads) (null cts))
+    (cons ctx (reverse acc))
+    (match (h/hpke-ctx-open ctx (car aads) (car cts))
+      ((r/Ok nc) (open-all (car nc) (cdr aads) (cdr cts) (cons (c/hex-encode (cdr nc)) acc)))
+      ((r/Err _) (open-all ctx (cdr aads) (cdr cts) (cons "ERR" acc))))))
+
+;; Join already-encoded tokens with ",".
+(def- join ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc "," (car xs))))))
+
+;; Sender setup for the requested mode: ws = op mode kem aead pkR info psk psk_id skS ikmE ...
+(def- setup-s ((ws (list str))) -> (r/Result h/HpkeSenderSetup str)
+  (let ((mode (dec (fld ws 1) 0 0))
+        (s (h/hpke-suite (dec (fld ws 2) 0 0) 1 (dec (fld ws 3) 0 0)))
+        (pk (hx (fld ws 4))) (info (hx (fld ws 5))) (psk (hx (fld ws 6))) (pid (hx (fld ws 7)))
+        (sks (hx (fld ws 8))) (ikm (hx (fld ws 9))))
+    (cond
+      ((fx= mode 0) (h/hpke-setup-base-s s pk info ikm))
+      ((fx= mode 1) (h/hpke-setup-psk-s s pk info psk pid ikm))
+      ((fx= mode 2) (h/hpke-setup-auth-s s pk info sks ikm))
+      (t (h/hpke-setup-auth-psk-s s pk info psk pid sks ikm)))))
+
+;; Receiver setup for the requested mode: ws = op mode kem aead enc skR info psk psk_id pkS ...
+(def- setup-r ((ws (list str))) -> (r/Result h/HpkeContext str)
+  (let ((mode (dec (fld ws 1) 0 0))
+        (s (h/hpke-suite (dec (fld ws 2) 0 0) 1 (dec (fld ws 3) 0 0)))
+        (enc (hx (fld ws 4))) (sk (hx (fld ws 5))) (info (hx (fld ws 6))) (psk (hx (fld ws 7)))
+        (pid (hx (fld ws 8))) (pks (hx (fld ws 9))))
+    (cond
+      ((fx= mode 0) (h/hpke-setup-base-r s enc sk info))
+      ((fx= mode 1) (h/hpke-setup-psk-r s enc sk info psk pid))
+      ((fx= mode 2) (h/hpke-setup-auth-r s enc sk info pks))
+      (t (h/hpke-setup-auth-psk-r s enc sk info psk pid pks)))))
+
+;; seal: "enc:key:nonce:exporter_secret:ct,...:export,..." (fields 10-13: aads pts export-ctxs export-len).
+(def- rpc-seal ((ws (list str))) -> str
+  (match (setup-s ws)
+    ((r/Err e) (cat "ERR:" e))
+    ((r/Ok st)
+     (let* ((ctx (h/hpkesetup-ctx st))
+            (res (seal-all ctx (hx-list (fld ws 10)) (hx-list (fld ws 11)) nil)))
+       (cat (c/hex-encode (h/hpkesetup-enc st)) ":" (ctx-out ctx) ":" (join (cdr res) "") ":"
+            (exports ctx (hx-list (fld ws 12)) (dec (fld ws 13) 0 0) nil))))))
+
+;; open: "key:nonce:exporter_secret:pt-or-ERR,...:export,..." (fields 10-13: aads cts export-ctxs export-len).
+(def- rpc-open ((ws (list str))) -> str
+  (match (setup-r ws)
+    ((r/Err e) (cat "ERR:" e))
+    ((r/Ok ctx)
+     (let ((res (open-all ctx (hx-list (fld ws 10)) (hx-list (fld ws 11)) nil)))
+       (cat (ctx-out ctx) ":" (join (cdr res) "") ":" (exports ctx (hx-list (fld ws 12)) (dec (fld ws 13) 0 0) nil))))))
+
+;; Entry point: kp KEM IKM | xwkg SEED | seal ... | open ...
+(def rpc ((req str)) -> str
+  (let* ((ws (split req " ")) (op (fld ws 0)))
+    (cond
+      ((equal op "kp") (kp-out (h/hpke-derive-keypair (dec (fld ws 1) 0 0) (hx (fld ws 2)))))
+      ((equal op "xwkg") (kp-out (h/hpke-xwing-keygen-derand (hx (fld ws 1)))))
+      ((equal op "seal") (rpc-seal ws))
+      ((equal op "open") (rpc-open ws))
+      (t (cat "ERR:unknown op " op)))))

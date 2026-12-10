@@ -1,0 +1,3521 @@
+// [Alien pure view (rust) | 131 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+
+/// Key of AIR position `(bid, idx)`.
+// local
+fn xav_a64_csp_pk(bid: i64, idx: i64) -> i64 {
+    al_wrap((al_wrap((al_wrap((bid + 1)) * 65536)) + al_wrap((idx + 1))))
+}
+
+/// True when `call.clo` instruction `pi` (val-ty `vt`) takes the two-path lowering of xa-be-a64-emit-call-clo-ex: at
+/// most 8 arguments after the closure, at most one destination and only GPR arguments.
+// local
+fn xav_a64_csp_clo_two_p(pi: Vec<Val>, vt: HashMap<Val, Val>) -> bool {
+    let args = (if pairp(nth(2, pi)) { tail(nth(2, pi)) } else { None });
+    if (xav_list_len(args) <= 8) {
+        if (xav_list_len(nth(0, pi)) <= 1) {
+            xav_list_fold(
+                (|ok: bool, a| -> bool {
+                    if al_truthy(&(ok)) {
+                        {
+                            let ty = (if symbolp(a) { al_map_get_or(vt, a.to_string(), "val") } else { "val" });
+                            (!(al_truthy(&(member(ty, vec!["f64", "f32", "vec"])))))
+                        }
+                    } else {
+                        None
+                    }
+                }),
+                true,
+                args
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Expected hot path of AIR instruction `pi`: "fast" for a two-path `call.clo`, else "main".
+// local
+fn xav_a64_csp_hot_path(pi: Val, vt: HashMap<Val, Val>) -> String {
+    if (pairp(pi) && (nth(1, pi) == "call.clo") && al_truthy(&(xav_a64_csp_clo_two_p(pi, vt)))) {
+        "fast"
+    } else {
+        "main"
+    }
+}
+
+/// Total number of AIR positions (instructions and terminators) of `af`.
+// local
+fn xav_a64_csp_npos(af: Vec<Val>) -> i64 {
+    xav_list_fold(
+        (|acc: i64, b| -> i64 {
+            al_wrap((acc + al_wrap(((al_at(b, 6)).len() + 1))))
+        }),
+        0,
+        al_at(af, 1)
+    )
+}
+
+/// Walk of A-CSP-0 over the imap entries `es` in order: `(values err S0 hot-map cold-map)`. The ranges are contiguous from
+/// the first start to `n` (hot, cold and duplicate ranges may interleave: a pass can place out-of-line code between hot
+/// blocks or copy a block's code elsewhere); each AIR position has one hot range on its lowering's hot path, each
+/// block's hot ranges come in instruction order from 0 to its terminator as one group among the hot ranges, each cold
+/// range has an owner with a hot range (or the prologue, `(-1 -1)`), at most one per owner, on `slow` exactly for a
+/// two-path `call.clo`, and any number of duplicate ranges may name a hot position (xav-a64-csp-dup-ent-err; `dg` maps
+/// `(bid . K)` to the next position of copy `K`). `cur` is
+/// `(bid . next-idx)` of the open hot block, `seen` the finished blocks; the duplicate ranges are kept in the cold map
+/// under xav-a64-csp-dup-key.
+// local
+fn xav_a64_csp_imap_walk(es: Vec<Val>, af: Vec<Val>, n: i64, cur: Val, seen: HashMap<Val, Val>, s0: i64, pe: i64, hm: HashMap<Val, Val>, cm: HashMap<Val, Val>, k: i64, dg: HashMap<Val, Val>) -> (Option<String>, i64, HashMap<Val, Val>, HashMap<Val, Val>) {
+    if es.is_none() {
+        if (!(pe == n)) {
+            ("imap ranges do not reach the end of the function", s0, hm, cm)
+        } else if (!(k == xav_a64_csp_npos(af))) {
+            ("imap does not hold one hot range per AIR instruction", s0, hm, cm)
+        } else if (pairp(cur) &&
+            (!(tail(cur) == al_wrap(((al_at(al_at(al_at(af, 10), head(cur)), 6)).len() + 1))))) {
+            (concat("imap block ", head(cur).to_string(), " ends before its terminator"), s0, hm, cm)
+        } else {
+            xav_a64_csp_cold_owners_err(af, hm, cm, s0)
+        }
+    } else {
+        let e = head(es);
+        let path = xav_a64_csp_path(nth(2, e));
+        let cold = ((path == "slow") || (path == "rt-cold"));
+        let dup = (path == "dup");
+        let pro = (path == "pro");
+        let err = (if (!((nth(3, e) <= nth(4, e)) && (nth(4, e) <= n))) { concat("imap range out of order: ", e.to_string()) } else { (if ((pe >= 0) && (!(nth(3, e) == pe))) { concat("imap ranges leave a gap or overlap at ", e.to_string()) } else { (if al_truthy(&(cold)) { xav_a64_csp_cold_ent_err(af, e, cm) } else { (if al_truthy(&(dup)) { xav_a64_csp_dup_ent_err(af, e, dg) } else { (if al_truthy(&(pro)) { if ((nth(0, e) == -1) && (nth(1, e) == -1) && (nth(3, e) < nth(4, e))) {
+            None
+        } else {
+            concat("malformed imap prologue range: ", e.to_string())
+        } } else { xav_a64_csp_hot_ent_err(af, e, cur, seen) }) }) }) }) });
+        if (!err.is_none()) {
+            (err, s0, hm, cm)
+        } else if al_truthy(&(pro)) {
+            xav_a64_csp_imap_walk(tail(es), af, n, cur, seen, (if (s0 < 0) { nth(3, e) } else { s0 }), nth(4, e), hm, map_put(cm, al_wrap((-1099511627776 - nth(3, e))), vec![nth(3, e), nth(4, e)]), k, dg)
+        } else if al_truthy(&(cold)) {
+            xav_a64_csp_imap_walk(tail(es), af, n, cur, seen, (if (s0 < 0) { nth(3, e) } else { s0 }), nth(4, e), hm, {
+                let ck = if ((nth(0, e) == -1) && (nth(1, e) == -1)) {
+                    al_wrap((-2199023255552 - nth(3, e)))
+                } else {
+                    xav_a64_csp_pk(nth(0, e), nth(1, e))
+                };
+                map_put(cm, ck, vec![nth(3, e), nth(4, e), nth(2, e)])
+            }, k, dg)
+        } else if al_truthy(&(dup)) {
+            xav_a64_csp_imap_walk(tail(es), af, n, cur, seen, (if (s0 < 0) { nth(3, e) } else { s0 }), nth(4, e), hm, {
+                let dk = xav_a64_csp_dup_key(nth(0, e), nth(1, e));
+                map_put(cm, dk, cons(vec![nth(3, e), nth(4, e), nth(1, nth(2, e))], al_map_get_or(cm, dk, None)))
+            }, k, map_put(dg, cons(nth(0, e), nth(1, nth(2, e))), al_wrap((nth(1, e) + 1))))
+        } else {
+            let newb = (cur.is_none() || (!(head(cur) == nth(0, e))));
+            xav_a64_csp_imap_walk(tail(es), af, n, cons(nth(0, e), al_wrap((nth(1, e) + 1))), (if (al_truthy(&(newb)) && pairp(cur)) { map_put(seen, head(cur), true) } else { seen }), (if (s0 < 0) { nth(3, e) } else { s0 }), nth(4, e), map_put(hm, xav_a64_csp_pk(nth(0, e), nth(1, e)), vec![nth(3, e), nth(4, e), nth(2, e)]), cm, al_wrap((k + 1)), dg)
+        }
+    }
+}
+
+/// Cold-map key of the duplicate ranges `((s e K) ...)` of AIR position `(bid, idx)` (negative: no cold range key).
+// local
+fn xav_a64_csp_dup_key(bid: i64, idx: i64) -> i64 {
+    al_wrap((-1 - xav_a64_csp_pk(bid, idx)))
+}
+
+/// Diagnostic for the duplicate imap entry `e` = `(bid idx (dup K) s e)`, or nil: an AIR position on the lowering's
+/// `main` hot path (no two-path `call.clo`). A duplicate carries no call (xav-a64-csp-dup-call-err) and no def anchor
+/// (its owner path `dup` matches none), so its code only moves and computes words; the edges leaving it rename like its
+/// position's (xav-a64-csp-edge-ren).
+// local
+fn xav_a64_csp_dup_ent_err(af: Vec<Val>, e: Vec<Val>, dg: HashMap<Val, Val>) -> Option<String> {
+    let pi = xav_a64_csp_air_ins(af, nth(0, e), nth(1, e));
+    if pi.is_none() {
+        concat("imap names no AIR instruction: ", e.to_string())
+    } else if (!(xav_a64_csp_hot_path(pi, al_at(af, 3)) == "main")) {
+        concat("imap duplicate of a two-path instruction: ", e.to_string())
+    } else {
+        None
+    }
+}
+
+/// Diagnostic for the hot imap entry `e` under the open block `cur` and the finished blocks `seen`, or nil.
+// local
+fn xav_a64_csp_hot_ent_err(af: Vec<Val>, e: Vec<Val>, cur: Val, seen: HashMap<Val, Val>) -> Option<String> {
+    let bid = nth(0, e);
+    let idx = nth(1, e);
+    let pi = xav_a64_csp_air_ins(af, bid, idx);
+    let newb = (cur.is_none() || (!(head(cur) == bid)));
+    if pi.is_none() {
+        concat("imap names no AIR instruction: ", e.to_string())
+    } else if (!(xav_a64_csp_path(nth(2, e)) == xav_a64_csp_hot_path(pi, al_at(af, 3)))) {
+        concat("imap hot path of ", e.to_string(), " is not the lowering path of ", nth(1, pi))
+    } else if (al_truthy(&(newb)) &&
+        pairp(cur) &&
+        (!(tail(cur) == al_wrap(((al_at(al_at(al_at(af, 10), head(cur)), 6)).len() + 1))))) {
+        concat("imap block ", head(cur).to_string(), " ends before its terminator")
+    } else if (al_truthy(&(newb)) && seen.contains_key(bid)) {
+        concat("imap block ", bid.to_string(), " is not contiguous")
+    } else if (!(idx == (if al_truthy(&(newb)) { 0 } else { tail(cur) }))) {
+        concat("imap ranges of block ", bid.to_string(), " are not in AIR order at ", e.to_string())
+    } else {
+        None
+    }
+}
+
+/// Diagnostic for the cold imap entry `e` (cold ranges so far `cm`), or nil: a non-empty range, at most one per owner, on
+/// the `slow` path exactly for a two-path `call.clo`.
+// local
+fn xav_a64_csp_cold_ent_err(af: Vec<Val>, e: Vec<Val>, cm: HashMap<Val, Val>) -> Option<String> {
+    let pi = xav_a64_csp_air_ins(af, nth(0, e), nth(1, e));
+    let two = if pairp(pi) {
+        (if (nth(1, pi) == "call.clo") { xav_a64_csp_clo_two_p(pi, al_at(af, 3)) } else { None })
+    } else {
+        None
+    };
+    if (!(nth(3, e) < nth(4, e))) {
+        concat("imap cold range is empty: ", e.to_string())
+    } else if ((!((nth(0, e) == -1) && (nth(1, e) == -1))) &&
+        cm.contains_key(xav_a64_csp_pk(nth(0, e), nth(1, e)))) {
+        concat("imap owner has two cold ranges: ", e.to_string())
+    } else if (!(al_eq((xav_a64_csp_path(nth(2, e)) == "slow"), two))) {
+        concat("imap cold path of ", e.to_string(), " does not match its lowering")
+    } else {
+        None
+    }
+}
+
+/// Final A-CSP-0 walk result: every cold range's owner has a hot range (or is the prologue).
+// local
+fn xav_a64_csp_cold_owners_err(af: Vec<Val>, hm: HashMap<Val, Val>, cm: HashMap<Val, Val>, s0: i64) -> (Option<String>, i64, HashMap<Val, Val>, HashMap<Val, Val>) {
+    let bad = al_map_fold((|acc: Val, key: i64, r| -> Val {
+        if ((!acc.is_none()) || (key < 0) || hm.contains_key(key) || (key == xav_a64_csp_pk(-1, -1))) {
+            acc
+        } else {
+            concat("imap cold range has no owner: ", r.to_string())
+        }
+    }), None, cm);
+    (bad, s0, hm, cm)
+}
+
+/// Map `label -> defining index` of `v`.
+// local
+fn xav_a64_csp_lbl_map(v: Vec<Val>, i: i64, n: i64, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (i >= n) {
+        m
+    } else if al_eq(head(al_at(v, i)), sym("lbl")) {
+        xav_a64_csp_lbl_map(v, al_wrap((i + 1)), n, map_put(m, xav_i1(al_at(v, i)), i))
+    } else {
+        xav_a64_csp_lbl_map(v, al_wrap((i + 1)), n, m)
+    }
+}
+
+/// Diagnostic for a cold range `(s e)` of owner hot range `(hs he)`: its first instruction is a label targeted from the
+/// owner's hot range and from nowhere outside the two ranges, and it ends in `b` back into the owner's hot range (or a
+/// direct AIR successor block of its owner when jump-threading folded a trivial jump), or in a noreturn trap (`brk #0`),
+/// or (`falls-p`) falls through into a duplicate of code after its owner.
+/// True when v[j, e) contains only straight-line non-branching non-label ops (and calls only to noreturn traps).
+// local
+fn xav_a64_csp_pure_trap_p(v: Vec<Val>, j: i64, e: i64) -> bool {
+    if (j >= e) {
+        true
+    } else {
+        let ins = al_at(v, j);
+        if (al_eq(head(ins), sym("lbl")) ||
+            al_eq(head(ins), sym("ret")) ||
+            al_eq(head(ins), sym("br")) ||
+            al_eq(head(ins), sym("blr")) ||
+            al_truthy(&(xav_a64_csp_br_p(ins)))) {
+            None
+        } else if (al_eq(head(ins), sym("bl")) && (!al_truthy(&(xav_a64_trap_lbl_p(xav_i1(ins)))))) {
+            None
+        } else {
+            xav_a64_csp_pure_trap_p(v, al_wrap((j + 1)), e)
+        }
+    }
+}
+
+// local
+fn xav_a64_csp_cold_shape_err(af: Vec<Val>, v: Vec<Val>, s: i64, e: i64, hs: i64, he: i64, lm: HashMap<Val, Val>, falls_p: bool, ok: i64, hm: HashMap<Val, Val>) -> Option<String> {
+    let l0 = al_at(v, s);
+    let lbl = (if al_eq(head(l0), sym("lbl")) { xav_i1(l0) } else { None });
+    let last = al_at(v, al_wrap((e - 1)));
+    let tgt = xav_a64_csp_br_tgt(last);
+    let ti = (if tgt.is_none() { -1 } else { al_map_get_or(lm, tgt, -1) });
+    let refs = xav_a64_csp_lbl_refs(v, 0, v.len(), lbl, None);
+    if lbl.is_none() {
+        concat("@", s.to_string(), ": cold range does not begin with a label")
+    } else if (!(al_truthy(&(xav_list_fold(
+        (|acc: bool, j| -> bool {
+            (if al_truthy(&(acc)) { acc } else { ((j >= hs) && (j < he)) })
+        }),
+        None,
+        refs
+    ))))) {
+        concat("@", s.to_string(), ": cold range is not entered from its owner's hot range")
+    } else if ((!(al_eq(head(last), sym("brk")) &&
+            (al_wrap((e - s)) <= 7) &&
+            al_truthy(&(xav_a64_csp_pure_trap_p(v, al_wrap((s + 1)), al_wrap((e - 1))))))) &&
+        (!(al_truthy(&(xav_list_fold(
+            (|ok2: bool, j| -> bool {
+                (if al_truthy(&(ok2)) { (((j >= hs) && (j < he)) || ((j >= s) && (j < e))) } else { None })
+            }),
+            true,
+            refs
+        )))))) {
+        concat("@", s.to_string(), ": cold range is entered from outside its owner")
+    } else if al_eq(head(last), sym("brk")) {
+        None
+    } else if (al_truthy(&(member(head(last), vec![sym("b"), sym("b-far")]))) && (ti >= hs) && (ti < he)) {
+        None
+    } else if (al_truthy(&(member(head(last), vec![sym("b"), sym("b-far")]))) &&
+        (ti >= 0) &&
+        al_truthy(&(xav_a64_csp_cold_rejoin_succ_p(af, v, hm, ti, ok)))) {
+        None
+    } else if (al_truthy(&(falls_p)) && (!al_truthy(&(xav_a64_csp_br_p(last))))) {
+        None
+    } else {
+        concat("@", (al_wrap((e - 1))).to_string(), ": cold range neither rejoins its owner's hot range nor ends in a noreturn trap")
+    }
+}
+
+/// True when branch target index `ti` is at the start (ignoring leading labels) of a direct AIR successor block of the
+/// owner block encoded in `ok`.
+// local
+fn xav_a64_csp_cold_rejoin_succ_p(af: Vec<Val>, v: Vec<Val>, hm: HashMap<Val, Val>, ti: i64, ok: i64) -> bool {
+    let ob = al_wrap(((ok >> 16) - 1));
+    if ((ob < 0) || (ob >= al_at(af, 6))) {
+        None
+    } else {
+        xav_list_fold(
+            (|hit: bool, e| -> bool {
+                if al_truthy(&(hit)) {
+                    true
+                } else {
+                    let h = al_map_get_or(hm, xav_a64_csp_pk(head(e), 0), None);
+                    if pairp(h) {
+                        if (ti >= nth(0, h)) {
+                            (if (ti <= nth(1, h)) { xav_a64_csp_nocode_p(v, nth(0, h), ti) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }),
+            None,
+            al_at(al_at(af, 7), ob)
+        )
+    }
+}
+
+/// Diagnostic for a prologue-owned cold range v[s, e) (stack-guard, fuel and shrink-wrap stub code), or nil: it holds
+/// no call other than a noreturn trap.
+// local
+fn xav_a64_csp_stub_err(v: Vec<Val>, s: i64, e: i64) -> Option<String> {
+    if (s >= e) {
+        None
+    } else if (al_truthy(&(member(head(al_at(v, s)), vec![sym("bl"), sym("blr")]))) &&
+        (!(al_truthy(&(xav_a64_csp_noreturn_p(xav_i1(al_at(v, s))))) &&
+            (al_wrap((s + 1)) < e) &&
+            al_eq(head(al_at(v, al_wrap((s + 1)))), sym("brk"))))) {
+        concat("@", s.to_string(), ": call in a prologue-owned cold range")
+    } else {
+        xav_a64_csp_stub_err(v, al_wrap((s + 1)), e)
+    }
+}
+
+/// Indices of the branches of v[i, n) targeting `lbl`, on `acc`.
+// local
+fn xav_a64_csp_lbl_refs(v: Vec<Val>, i: i64, n: i64, lbl: Val, acc: Vec<Val>) -> Vec<Val> {
+    if ((i >= n) || lbl.is_none()) {
+        acc
+    } else if (xav_a64_csp_br_tgt(al_at(v, i)) == lbl) {
+        xav_a64_csp_lbl_refs(v, al_wrap((i + 1)), n, lbl, cons(i, acc))
+    } else {
+        xav_a64_csp_lbl_refs(v, al_wrap((i + 1)), n, lbl, acc)
+    }
+}
+
+/// Owner vector of `n` instructions: `(vec bid idx path cold-p)` for every index of a hot, cold or duplicate range, nil in
+/// the prologue region and a `(pro)` range.
+// local
+fn xav_a64_csp_owners(es: Vec<Val>, n: i64) -> Vec<Val> {
+    xav_a64_csp_range_vec(reverse(
+        xav_list_fold(
+            (|a: Vec<Val>, e| -> Vec<Val> {
+                cons(
+                    vec![
+                        nth(3, e),
+                        nth(4, e),
+                        if (xav_a64_csp_path(nth(2, e)) == "pro") {
+                            None
+                        } else {
+                            vec![
+                                nth(0, e),
+                                nth(1, e),
+                                xav_a64_csp_path(nth(2, e)),
+                                member(xav_a64_csp_path(nth(2, e)), vec!["slow", "rt-cold"])
+                            ]
+                        }
+                    ],
+                    a
+                )
+            }),
+            None,
+            es
+        )
+    ), n)
+}
+
+/// `k` nils on `acc`.
+// local
+fn xav_a64_csp_nils(k: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (k <= 0) {
+        acc
+    } else {
+        xav_a64_csp_nils(al_wrap((k - 1)), cons(None, acc))
+    }
+}
+
+/// Vector of `n` entries holding `o` at every index of each `(s e o)` of the ascending disjoint ranges `rs`, nil
+/// elsewhere (built as one list, linear in `n`).
+// local
+fn xav_a64_csp_range_vec(rs: Vec<Val>, n: i64) -> Vec<Val> {
+    apply(vec, xav_a64_csp_range_list(reverse(rs), n, None))
+}
+
+/// Entries [0, p) of xav-a64-csp-range-vec for the descending ranges `rs`, onto `acc`.
+// local
+fn xav_a64_csp_range_list(rs: Vec<Val>, p: i64, acc: Vec<Val>) -> Vec<Val> {
+    if rs.is_none() {
+        xav_a64_csp_reps(al_wrap((p - 0)), None, acc)
+    } else {
+        let r = head(rs);
+        let s = nth(0, r);
+        let e = (if (nth(1, r) < p) { nth(1, r) } else { p });
+        xav_a64_csp_range_list(tail(rs), (if (s < p) { s } else { p }), xav_a64_csp_reps(al_wrap((e - (if (s < e) { s } else { e }))), nth(2, r), xav_a64_csp_reps(al_wrap((p - e)), None, acc)))
+    }
+}
+
+/// `k` copies of `x` on `acc`.
+// local
+fn xav_a64_csp_reps(k: i64, x: Val, acc: Vec<Val>) -> Vec<Val> {
+    if (k <= 0) {
+        acc
+    } else {
+        xav_a64_csp_reps(al_wrap((k - 1)), x, cons(x, acc))
+    }
+}
+
+/// A-CSP-0 imap check of entry ranges `es` against `af`: `(values err bind)` with
+/// `bind = (vec owners hot-map cold-map S0 H)` (S0 the body start, H the hot end).
+// local
+fn xav_a64_csp_imap_check(es: Vec<Val>, af: Vec<Val>, v: Vec<Val>) -> (Option<String>, Val) {
+    let n = v.len();
+    let (e1, s0, hm, cm0) = xav_a64_csp_imap_walk(es, af, n, None, HashMap::new(), -1, -1, HashMap::new(), HashMap::new(), 0, HashMap::new());
+    if (!e1.is_none()) {
+        (e1, None)
+    } else {
+        let cm = al_map_fold((|m: HashMap<Val, Val>, k: i64, r| -> HashMap<Val, Val> {
+            if ((k < 0) && (k > -2199023255552)) {
+                m
+            } else {
+                map_put(m, k, r)
+            }
+        }), HashMap::new(), cm0);
+        let dm = al_map_fold((|m: HashMap<Val, Val>, k: i64, r| -> HashMap<Val, Val> {
+            if ((k < 0) && (k > -1099511627776)) {
+                map_put(m, al_wrap((-1 - k)), r)
+            } else {
+                m
+            }
+        }), HashMap::new(), cm0);
+        let pm = xav_a64_csp_pro_map(v, 0, n, None, -1, -1);
+        let e5 = al_map_fold((|acc: Val, k: i64, r| -> Val {
+            if ((!acc.is_none()) || (k > -1099511627776) || (k <= -2199023255552)) {
+                acc
+            } else {
+                xav_a64_csp_pro_rng_err(v, pm, nth(0, r), nth(1, r))
+            }
+        }), None, cm0);
+        let ds = al_map_fold((|m: HashMap<Val, Val>, k: i64, rs| -> HashMap<Val, Val> {
+            xav_list_fold(
+                (|m2: HashMap<Val, Val>, r| -> HashMap<Val, Val> {
+                    map_put(m2, nth(0, r), k)
+                }),
+                m,
+                rs
+            )
+        }), HashMap::new(), dm);
+        let lm = xav_a64_csp_lbl_map(v, 0, n, HashMap::new());
+        let e3 = al_map_fold((|acc: Val, k: i64, r| -> Val {
+            if (!acc.is_none()) {
+                acc
+            } else if ((k <= -2199023255552) || (k == xav_a64_csp_pk(-1, -1))) {
+                xav_a64_csp_stub_err(v, nth(0, r), nth(1, r))
+            } else {
+                let hr = al_map_get_or(hm, k, vec![0, s0, "main"]);
+                xav_a64_csp_cold_shape_err(af, v, nth(0, r), nth(1, r), nth(0, hr), nth(1, hr), lm, xav_a64_csp_dup_falls_p(af, ds, nth(1, r), k), k, hm)
+            }
+        }), None, cm);
+        let e4 = al_map_fold((|acc: Val, k: i64, rs| -> Val {
+            if acc.is_none() {
+                xav_list_fold(
+                    (|a: Val, r| -> Val {
+                        if (!a.is_none()) {
+                            a
+                        } else if al_truthy(&(xav_a64_csp_dup_call_err(v, nth(0, r), nth(1, r)))) {
+                            xav_a64_csp_dup_call_err(v, nth(0, r), nth(1, r))
+                        } else {
+                            xav_a64_csp_dup_shape_err(v, nth(0, r), nth(1, r), al_map_get_or(hm, k, None))
+                        }
+                    }),
+                    None,
+                    rs
+                )
+            } else {
+                acc
+            }
+        }), None, dm);
+        if (!e5.is_none()) {
+            (e5, None)
+        } else if (!e3.is_none()) {
+            (e3, None)
+        } else if (!e4.is_none()) {
+            (e4, None)
+        } else if al_truthy(&(al_map_fold((|acc: bool, k: i64, r| -> bool {
+            if al_truthy(&(acc)) {
+                acc
+            } else {
+                ((xav_a64_csp_path(nth(2, r)) == "fast") && (!cm.contains_key(k)))
+            }
+        }), None, hm))) {
+            ("imap: a two-path call.clo has no slow cold range", None)
+        } else {
+            (None, vec![xav_a64_csp_owners(es, n), hm, cm, s0, n, dm])
+        }
+    }
+}
+
+/// Diagnostic for a `(pro)` range v[s, e), or nil: code of no AIR owner (the frame push of a shrink-wrapped path into
+/// the body, glue a pass placed in a shrink-wrapped prefix) holding no call. It binds no def anchor and renames on no
+/// edge (its values are fresh words), while every token rule (stores, clobbers, frame words) still checks it.
+// local
+fn xav_a64_csp_pro_rng_err(v: Vec<Val>, pm: Vec<Val>, s: i64, e: i64) -> Option<String> {
+    if al_truthy(&(xav_a64_csp_pro_rng_ok_p(v, s, e))) {
+        None
+    } else {
+        concat("@", s.to_string(), ": imap prologue range holds a call")
+    }
+}
+
+/// True when v[j, e) holds no call.
+// local
+fn xav_a64_csp_pro_rng_ok_p(v: Vec<Val>, j: i64, e: i64) -> bool {
+    if (j >= e) {
+        true
+    } else if al_truthy(&(member(head(al_at(v, j)), vec![sym("bl"), sym("blr")]))) {
+        None
+    } else {
+        xav_a64_csp_pro_rng_ok_p(v, al_wrap((j + 1)), e)
+    }
+}
+
+/// True when index `e` (the end of a cold range of owner key `ok`) starts a duplicate range (`ds`: start -> position key)
+/// of a later position of the owner's block or of a direct AIR successor block of the owner's block.
+// local
+fn xav_a64_csp_dup_falls_p(af: Vec<Val>, ds: HashMap<Val, Val>, e: i64, ok: i64) -> bool {
+    let dk = al_map_get_or(ds, e, -1);
+    if (dk < 0) {
+        None
+    } else {
+        let ob = al_wrap(((ok >> 16) - 1));
+        let db = al_wrap(((dk >> 16) - 1));
+        (
+            ((db == ob) && ((dk & 65535) > (ok & 65535))) ||
+            ((ob >= 0) && ((ob < al_at(af, 6)) && pairp(xav_a64_csp_alist(db, al_at(al_at(af, 7), ob)))))
+        )
+    }
+}
+
+/// Diagnostic for the duplicate range v[s, e) of a position with hot range `h` = `(hs he path)`, or nil: its
+/// instructions but labels, branches and register moves have, in order, the opcodes of the first ones of the hot range
+/// (a copy of the start of the position's code: registers may be renamed and moved, branches retargeted, inverted or
+/// added), and a duplicate holding a branch copies some computation (its edges are its position's).
+// local
+fn xav_a64_csp_dup_shape_err(v: Vec<Val>, s: i64, e: i64, h: Val) -> Option<String> {
+    let d = reverse(xav_a64_csp_ops_of(v, s, e, None));
+    let m = (if pairp(h) { reverse(xav_a64_csp_ops_of(v, nth(0, h), nth(1, h), None)) } else { None });
+    if (pairp(h) &&
+        al_truthy(&(xav_a64_csp_prefix_p(d, m))) &&
+        (pairp(d) || (!(al_truthy(&(xav_a64_csp_has_br_p(v, s, e))))))) {
+        None
+    } else {
+        concat("@", s.to_string(), ": duplicate range is no copy of its instruction's hot range")
+    }
+}
+
+/// True when list `a` is a prefix of list `b` (`equal` elements).
+// local
+fn xav_a64_csp_prefix_p(a: Vec<Val>, b: Vec<Val>) -> bool {
+    if a.is_none() {
+        true
+    } else if b.is_none() {
+        None
+    } else if (head(a) == head(b)) {
+        xav_a64_csp_prefix_p(tail(a), tail(b))
+    } else {
+        None
+    }
+}
+
+/// True when v[s, e) holds a branch.
+// local
+fn xav_a64_csp_has_br_p(v: Vec<Val>, s: i64, e: i64) -> bool {
+    if (s >= e) {
+        None
+    } else if al_truthy(&(xav_a64_csp_br_p(al_at(v, s)))) {
+        true
+    } else {
+        xav_a64_csp_has_br_p(v, al_wrap((s + 1)), e)
+    }
+}
+
+/// Opcodes of v[s, e) but labels, branches and register moves, in order (reversed on `acc`).
+// local
+fn xav_a64_csp_ops_of(v: Vec<Val>, s: i64, e: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (s >= e) {
+        acc
+    } else if (al_truthy(&(member(head(al_at(v, s)), vec![sym("lbl"), sym("mov-rr"), sym("fmov-dd")]))) ||
+        al_truthy(&(xav_a64_csp_br_p(al_at(v, s))))) {
+        xav_a64_csp_ops_of(v, al_wrap((s + 1)), e, acc)
+    } else {
+        xav_a64_csp_ops_of(v, al_wrap((s + 1)), e, cons(head(al_at(v, s)), acc))
+    }
+}
+
+/// Diagnostic for a call in the duplicate range v[s, e), or nil (a copy of a call would break the call bijection).
+// local
+fn xav_a64_csp_dup_call_err(v: Vec<Val>, s: i64, e: i64) -> Option<String> {
+    if (s >= e) {
+        None
+    } else if al_truthy(&(member(head(al_at(v, s)), vec![sym("bl"), sym("blr")]))) {
+        concat("@", s.to_string(), ": call in a duplicate range")
+    } else {
+        xav_a64_csp_dup_call_err(v, al_wrap((s + 1)), e)
+    }
+}
+
+/// Index after the stage-slot scrub that follows `bl rt_b_error` at `k - 1`: `movz x16, #7`, X stores of x16 to frame
+/// words (single, pair, or the far-offset `sub x17, x29, #k` address and its store).
+// local
+fn xav_a64_csp_scrub_end(v: Vec<Val>, k: i64, n: i64) -> i64 {
+    if (k >= n) {
+        k
+    } else {
+        let ins = al_at(v, k);
+        if (ins == vec![sym("movz"), 16, 7, 0]) {
+            xav_a64_csp_scrub_end(v, al_wrap((k + 1)), n)
+        } else if (al_truthy(&(member(head(ins), vec![sym("stur-x"), sym("str-x")]))) &&
+            (xav_i1(ins) == 16) &&
+            (xav_i2(ins) == 29)) {
+            xav_a64_csp_scrub_end(v, al_wrap((k + 1)), n)
+        } else if (al_eq(head(ins), sym("stp-off")) &&
+            (xav_i1(ins) == 16) &&
+            (xav_i2(ins) == 16) &&
+            (xav_i3(ins) == 29)) {
+            xav_a64_csp_scrub_end(v, al_wrap((k + 1)), n)
+        } else if (al_truthy(&(member(head(ins), vec![sym("sub-i"), sym("sub-i12")]))) &&
+            (xav_i1(ins) == 17) &&
+            (xav_i2(ins) == 29) &&
+            (al_wrap((k + 1)) < n) &&
+            al_truthy(&({
+                let nx = al_at(v, al_wrap((k + 1)));
+                if al_truthy(&(member(head(nx), vec![sym("stur-x"), sym("str-x")]))) {
+                    ((xav_i1(nx) == 16) && (xav_i2(nx) == 17))
+                } else {
+                    None
+                }
+            }))) {
+            xav_a64_csp_scrub_end(v, al_wrap((k + 2)), n)
+        } else {
+            k
+        }
+    }
+}
+
+/// True when the instructions after a `bl rt_b_error` at `k - 1` are the stage scrub and the exact forwarding epilogue
+/// of xa-be-a64-emit-mv-fwd-epilogue: `ldr x16, [x28, #224]`, `cmp x16, x29`, `b.ne L`, the marker forward
+/// `ldr x16, [x29]` / `str x16, [x28, #224]`, `L:` and straight-line code to `ret` (no call, trap, branch or label).
+// local
+fn xav_a64_csp_fwd_p(v: Vec<Val>, k: i64, n: i64) -> bool {
+    let j = xav_a64_csp_scrub_end(v, k, n);
+    if (al_wrap((j + 5)) < n) {
+        if (al_at(v, j) == vec![sym("ldr-x"), 16, 28, 224]) {
+            if (al_at(v, al_wrap((j + 1))) == vec![sym("cmp-r"), 16, 29]) {
+                if al_eq(head(al_at(v, al_wrap((j + 2)))), sym("bcond")) {
+                    if (xav_i1(al_at(v, al_wrap((j + 2)))) == "ne") {
+                        if (al_at(v, al_wrap((j + 3))) == vec![sym("ldr-x"), 16, 29, 0]) {
+                            if (al_at(v, al_wrap((j + 4))) == vec![sym("str-x"), 16, 28, 224]) {
+                                if (al_at(v, al_wrap((j + 5))) == vec![sym("lbl"), xav_i2(al_at(v, al_wrap((j + 2))))]) {
+                                    xav_a64_csp_ret_ahead_p(v, al_wrap((j + 6)), n)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when v[i, ...) reaches `ret` through straight-line code with no call, trap, branch or label.
+// local
+fn xav_a64_csp_ret_ahead_p(v: Vec<Val>, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if al_eq(head(al_at(v, i)), sym("ret")) {
+        true
+    } else if al_truthy(&(xav_a64_csp_cut_p(al_at(v, i)))) {
+        None
+    } else {
+        xav_a64_csp_ret_ahead_p(v, al_wrap((i + 1)), n)
+    }
+}
+
+/// Expected `(origin-text . sp)` of the call at `k`, re-derived from its machine shape.
+pub fn xav_a64_csp_origin(v: Vec<Val>, k: i64, n: i64) -> Val {
+    let ins = al_at(v, k);
+    let tgt = xav_i1(ins);
+    if al_eq(head(ins), sym("blr")) {
+        cons("(icall)", 1)
+    } else if (al_truthy(&(xav_a64_csp_noreturn_p(tgt))) &&
+        (al_wrap((k + 1)) < n) &&
+        al_eq(head(al_at(v, al_wrap((k + 1)))), sym("brk"))) {
+        cons("(rt trap)", 0)
+    } else if ((tgt == "rt_b_error") && al_truthy(&(xav_a64_csp_fwd_p(v, al_wrap((k + 1)), n)))) {
+        cons("(rt trap-user)", 0)
+    } else if (tgt == "rt_alloc") {
+        cons("(rt alloc)", 1)
+    } else if stringp(tgt) {
+        cons(concat("(call \"", tgt, "\")"), 1)
+    } else {
+        cons("(icall)", 1)
+    }
+}
+
+/// Canonical text of a parsed origin form.
+// local
+fn xav_a64_csp_origin_text(o: Val) -> String {
+    let h = xav_a64_csp_head(o);
+    if ((h == "call") && (xav_list_len(o) == 2) && stringp(nth(1, o))) {
+        concat("(call \"", nth(1, o), "\")")
+    } else if ((h == "rt") && (xav_list_len(o) == 2)) {
+        concat("(rt ", xav_a64_csp_atom(nth(1, o)), ")")
+    } else if ((h == "icall") && (xav_list_len(o) == 1)) {
+        "(icall)"
+    } else {
+        concat("?", o.to_string())
+    }
+}
+
+/// Map `idx -> record` of call records, or a diagnostic for a duplicate index.
+// local
+fn xav_a64_csp_calls_map(recs: Val, m: HashMap<Val, Val>) -> Val {
+    if recs.is_none() {
+        m
+    } else if m.contains_key(nth(0, head(recs))) {
+        concat("duplicate call record at ", (nth(0, head(recs))).to_string())
+    } else {
+        xav_a64_csp_calls_map(tail(recs), map_put(m, nth(0, head(recs)), head(recs)))
+    }
+}
+
+/// Diagnostic for the machine call `m` at `j` claimed as path `path` of AIR call `pi`, or nil: `call` / `call.u` is a
+/// `bl` to the callee's entry label, `call.rt` a `bl` to its runtime routine, `call.clo` `bl rt_call_clo` on its slow
+/// path and a `blr` or `bl rt_call_clo` on its hot path, `call.ext*` any `bl` / `blr`.
+// local
+fn xav_a64_csp_air_tgt_err(prep: Vec<Val>, pi: Vec<Val>, m: Vec<Val>, path: String, j: i64) -> Option<String> {
+    let op = nth(1, pi);
+    let c = xav_a64_csp_callee(nth(2, pi));
+    let lbl = al_map_get_or(al_at(prep, 5), c, None);
+    let ok = (if al_truthy(&(member(op, vec!["call", "call.u"]))) { (
+        al_eq(head(m), sym("bl")) &&
+        (
+            stringp(xav_i1(m)) &&
+            (
+                (lbl.is_none() || (xav_i1(m) == lbl)) &&
+                (!(al_truthy(&(xav_str_starts_with_p(xav_i1(m), "rt_")))))
+            )
+        )
+    ) } else { (if (op == "call.rt") { (al_eq(head(m), sym("bl")) && (xav_i1(m) == c)) } else { (if (op == "call.clo") { if (path == "slow") {
+        (al_eq(head(m), sym("bl")) && (xav_i1(m) == "rt_call_clo"))
+    } else {
+        (al_eq(head(m), sym("blr")) || (al_eq(head(m), sym("bl")) && (xav_i1(m) == "rt_call_clo")))
+    } } else { (if al_truthy(&(member(op, vec!["call.ext", "call.ext.raw"]))) { true } else { None }) }) }) });
+    if al_truthy(&(ok)) {
+        None
+    } else {
+        concat("@", j.to_string(), ": ", head(m).to_string(), " ", xav_i1(m).to_string(), " is not the ", path, " call of AIR ", op, " ", c)
+    }
+}
+
+/// Diagnostic for an `(air BLK IDX PATH)` record `rec` of the call at `j` (owner vector `ov`), or nil.
+// local
+fn xav_a64_csp_air_rec_err(prep: Vec<Val>, af: Val, v: Vec<Val>, j: i64, rec: Vec<Val>, ov: Vec<Val>) -> Option<String> {
+    let o = nth(1, rec);
+    let ok_shape = if (xav_list_len(o) == 4) {
+        if al_truthy(&(fixnump(nth(1, o)))) {
+            (if al_truthy(&(fixnump(nth(2, o)))) { (!(xav_a64_csp_path(nth(3, o)) == "")) } else { None })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let path = (if al_truthy(&(ok_shape)) { xav_a64_csp_path(nth(3, o)) } else { "" });
+    let pi = if (al_truthy(&(ok_shape)) && vecp(af)) {
+        xav_a64_csp_air_ins(af, nth(1, o), nth(2, o))
+    } else {
+        None
+    };
+    let ow = al_at(ov, j);
+    if (!vecp(af)) {
+        concat("@", j.to_string(), ": (air ...) call origin in a dump without AIR-L")
+    } else if (!al_truthy(&(ok_shape))) {
+        concat("@", j.to_string(), ": malformed (air BLK IDX PATH) origin")
+    } else if pi.is_none() {
+        concat("@", j.to_string(), ": call origin names no AIR instruction")
+    } else if (!(al_truthy(&(xav_a64_csp_call_op_p(nth(1, pi)))))) {
+        concat("@", j.to_string(), ": call origin names AIR ", nth(1, pi), ", which is no call")
+    } else if ((!(al_eq(ow, sym("any")))) &&
+        (!(vecp(ow) &&
+            (al_at(ow, 0) == nth(1, o)) &&
+            (al_at(ow, 1) == nth(2, o)) &&
+            (al_at(ow, 2) == path)))) {
+        concat("@", j.to_string(), ": call lies outside the ", path, " range of its AIR call")
+    } else if (!(xav_a64_csp_air_tgt_err(prep, pi, al_at(v, j), path, j)).is_none()) {
+        xav_a64_csp_air_tgt_err(prep, pi, al_at(v, j), path, j)
+    } else if (!(nth(2, rec) == xav_a64_csp_air_sp(prep, pi))) {
+        concat("@", j.to_string(), ": recorded safepoint bit ", (nth(2, rec)).to_string(), " differs from the recomputed ", (xav_a64_csp_air_sp(prep, pi)).to_string())
+    } else {
+        None
+    }
+}
+
+/// True when `v[j+1, min(j+8, n))` holds `(bl "rt_tail_guard_chk")` (the slow path of a guarded `tailcall.clo`).
+// local
+fn xav_a64_csp_tail_guard_chk_p(v: Vec<Val>, j: i64, n: i64, k: i64) -> bool {
+    if ((j >= n) || (k <= 0)) {
+        None
+    } else if (al_eq(head(al_at(v, j)), sym("bl")) && (xav_i1(al_at(v, j)) == "rt_tail_guard_chk")) {
+        true
+    } else {
+        xav_a64_csp_tail_guard_chk_p(v, al_wrap((j + 1)), n, al_wrap((k - 1)))
+    }
+}
+
+/// Diagnostic for a backend-origin record `rec` of the call at `j`, or nil: its origin and safepoint bit are the ones
+/// its machine shape re-derives; with AIR-L, `(rt trap-user)` belongs to the hot range of a `trap user` terminator and
+/// the machine call of an AIR call may not carry a backend origin.
+// local
+fn xav_a64_csp_rt_rec_err(prep: Vec<Val>, af: Val, v: Vec<Val>, j: i64, n: i64, rec: Vec<Val>, ov: Vec<Val>) -> Option<String> {
+    let exp = xav_a64_csp_origin(v, j, n);
+    let txt = xav_a64_csp_origin_text(nth(1, rec));
+    let ow = (if vecp(af) { al_at(ov, j) } else { None });
+    let pi = (if vecp(ow) { xav_a64_csp_air_ins(af, al_at(ow, 0), al_at(ow, 1)) } else { None });
+    let op = (if pairp(pi) { nth(1, pi) } else { "" });
+    if (!(txt == head(exp))) {
+        concat("@", j.to_string(), ": call origin ", txt, " does not match its machine shape ", head(exp))
+    } else if (!(nth(2, rec) == tail(exp))) {
+        concat("@", j.to_string(), ": recorded safepoint bit ", (nth(2, rec)).to_string(), " differs from the recomputed ", tail(exp).to_string())
+    } else if (!vecp(af)) {
+        None
+    } else if ((txt == "(rt trap-user)") &&
+        vecp(ow) &&
+        (!((op == "trap") &&
+            (xav_a64_csp_callee(nth(2, pi)) == "user") &&
+            (!(al_truthy(&(al_at(ow, 3)))))))) {
+        concat("@", j.to_string(), ": (rt trap-user) call outside the hot range of a trap user terminator")
+    } else if (pairp(pi) &&
+        al_truthy(&(xav_a64_csp_call_op_p(op))) &&
+        (xav_a64_csp_air_tgt_err(prep, pi, al_at(v, j), al_at(ow, 2), j)).is_none() &&
+        (!((txt == "(call \"rt_call_clo\")") &&
+            al_truthy(&(xav_a64_csp_tail_guard_chk_p(v, al_wrap((j + 1)), n, 8)))))) {
+        concat("@", j.to_string(), ": the machine call of AIR ", op, " carries the backend origin ", txt)
+    } else if (al_truthy(&(xav_str_starts_with_p(txt, "(call "))) &&
+        (!(al_truthy(&(xav_str_starts_with_p(txt, "(call \"rt_"))))) &&
+        vecp(ow)) {
+        concat("@", j.to_string(), ": direct call ", txt, " has no AIR origin")
+    } else {
+        None
+    }
+}
+
+/// A-CSP-1 over v[i, n): every `bl`/`blr` has its record (AIR or backend origin checked) and no record names any other
+/// instruction; returns `(values err bound)` with `bound` mapping an AIR position key to its `(j . path)` calls.
+// local
+fn xav_a64_csp_calls_loop(prep: Vec<Val>, af: Val, v: Vec<Val>, i: i64, n: i64, cm: HashMap<Val, Val>, ov: Vec<Val>, k: i64, bound: HashMap<Val, Val>) -> (Option<String>, HashMap<Val, Val>) {
+    if (i >= n) {
+        ((if (k == cm.len()) { None } else { "call record names an instruction that is no bl or blr" }), bound)
+    } else {
+        let op = head(al_at(v, i));
+        if (!(al_eq(op, sym("bl")) || al_eq(op, sym("blr")))) {
+            xav_a64_csp_calls_loop(prep, af, v, al_wrap((i + 1)), n, cm, ov, k, bound)
+        } else {
+            let rec = al_map_get_or(cm, i, None);
+            let air_p = (pairp(rec) && (xav_a64_csp_head(nth(1, rec)) == "air"));
+            let err = (if rec.is_none() { concat("@", i.to_string(), ": ", op.to_string(), " has no call record (expected ", head(xav_a64_csp_origin(v, i, n)), ")") } else { (if al_truthy(&(air_p)) { xav_a64_csp_air_rec_err(prep, af, v, i, rec, ov) } else { xav_a64_csp_rt_rec_err(prep, af, v, i, n, rec, ov) }) });
+            let key = (if al_truthy(&(air_p)) { xav_a64_csp_pk(nth(1, nth(1, rec)), nth(2, nth(1, rec))) } else { 0 });
+            let path = (if al_truthy(&(air_p)) { xav_a64_csp_path(nth(3, nth(1, rec))) } else { "" });
+            let prev = al_map_get_or(bound, key, None);
+            if (!err.is_none()) {
+                (err, bound)
+            } else if (al_truthy(&(air_p)) && pairp(xav_a64_csp_alist_v(path, prev))) {
+                (concat("@", i.to_string(), ": second ", path, " call record of one AIR call"), bound)
+            } else {
+                xav_a64_csp_calls_loop(prep, af, v, al_wrap((i + 1)), n, cm, ov, al_wrap((k + 1)), (if al_truthy(&(air_p)) { map_put(bound, key, cons(cons(i, path), prev)) } else { bound }))
+            }
+        }
+    }
+}
+
+/// Entry of `(j . path)` list `xs` whose path is `p`, or nil.
+// local
+fn xav_a64_csp_alist_v(p: String, xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (tail(head(xs)) == p) {
+        head(xs)
+    } else {
+        xav_a64_csp_alist_v(p, tail(xs))
+    }
+}
+
+/// End of block `bi`'s terminator hot range (its last position `ni`), or `dflt`.
+// local
+fn xav_a64_csp_blk_end(hm: HashMap<Val, Val>, bi: i64, ni: i64, dflt: i64) -> i64 {
+    let h = al_map_get_or(hm, xav_a64_csp_pk(bi, ni), None);
+    if pairp(h) {
+        nth(1, h)
+    } else {
+        dflt
+    }
+}
+
+/// True when the hot range `(s e)` holds a sibling tail call (`b` / `b-far` to a function label).
+// local
+fn xav_a64_csp_tail_in_p(v: Vec<Val>, s: i64, e: i64) -> bool {
+    if (s >= e) {
+        None
+    } else if (al_truthy(&(member(head(al_at(v, s)), vec![sym("b"), sym("b-far")]))) &&
+        stringp(xav_i1(al_at(v, s))) &&
+        (!(al_truthy(&(xav_str_starts_with_p(xav_i1(al_at(v, s)), ".L")))))) {
+        true
+    } else {
+        xav_a64_csp_tail_in_p(v, al_wrap((s + 1)), e)
+    }
+}
+
+/// Bijection rest of A-CSP-1: every eligible AIR call with a non-empty hot range has its machine call on every path its
+/// lowering requires (a sibling tail call excused), from block `bi`.
+// local
+fn xav_a64_csp_missing_calls(prep: Vec<Val>, af: Vec<Val>, v: Vec<Val>, hm: HashMap<Val, Val>, cm_cold: HashMap<Val, Val>, bound: HashMap<Val, Val>, bi: i64) -> Option<String> {
+    if (bi >= al_at(af, 6)) {
+        None
+    } else {
+        let b = al_at(al_at(af, 10), bi);
+        let err = xav_a64_csp_missing_blk(prep, af, v, hm, cm_cold, bound, bi, al_at(b, 6), 0);
+        if (!err.is_none()) {
+            err
+        } else {
+            xav_a64_csp_missing_calls(prep, af, v, hm, cm_cold, bound, al_wrap((bi + 1)))
+        }
+    }
+}
+
+/// xav-a64-csp-missing-calls over the instructions iv[i, ...) of block `bi`.
+// local
+fn xav_a64_csp_missing_blk(prep: Vec<Val>, af: Vec<Val>, v: Vec<Val>, hm: HashMap<Val, Val>, cm_cold: HashMap<Val, Val>, bound: HashMap<Val, Val>, bi: i64, iv: Vec<Val>, i: i64) -> Option<String> {
+    if (i >= iv.len()) {
+        None
+    } else {
+        let pi = al_at(iv, i);
+        let key = xav_a64_csp_pk(bi, i);
+        let hr = al_map_get_or(hm, key, None);
+        let bs = al_map_get_or(bound, key, None);
+        let hp = xav_a64_csp_hot_path(pi, al_at(af, 3));
+        let miss = (if (!(al_truthy(&(xav_a64_csp_eligible_p(prep, af, bi, i))))) { None } else { (if (hr.is_none() || (nth(0, hr) >= nth(1, hr))) { None } else { (if ((xav_a64_csp_alist_v(hp, bs)).is_none() &&
+            (!(al_truthy(&(xav_a64_csp_tail_in_p(v, nth(0, hr), xav_a64_csp_blk_end(hm, bi, iv.len(), nth(1, hr)))))))) { hp } else { (if ((hp == "fast") && (xav_a64_csp_alist_v("slow", bs)).is_none()) { "slow" } else { None }) }) }) });
+        if miss.is_none() {
+            xav_a64_csp_missing_blk(prep, af, v, hm, cm_cold, bound, bi, iv, al_wrap((i + 1)))
+        } else {
+            concat("AIR ", nth(1, pi), " at (", bi.to_string(), " ", i.to_string(), ") has no ", miss, " call record")
+        }
+    }
+}
+
+/// True when `x` is a proven tag-000 word (`tag0`, `(f0 . ns)`, fixnum constant with low 3 bits clear, `csel` of two
+/// tag-000 words, or a value token whose names all map to `tag0` in `gcs`).
+// local
+fn xav_a64_csp_tag0_p(x: Val, gcs: HashMap<Val, Val>) -> bool {
+    if al_eq(x, sym("tag0")) {
+        true
+    } else if (!pairp(x)) {
+        None
+    } else if al_eq(head(x), sym("f0")) {
+        true
+    } else if al_eq(head(x), sym("k")) {
+        ((tail(x) & 7) == 0)
+    } else if al_eq(head(x), sym("csel")) {
+        if al_truthy(&(xav_a64_csp_tag0_p(nth(1, x), gcs))) {
+            xav_a64_csp_tag0_p(nth(2, x), gcs)
+        } else {
+            None
+        }
+    } else if al_truthy(&(member(head(x), vec![sym("v"), sym("w")]))) {
+        if pairp(xav_a64_csp_tnames(x)) {
+            xav_list_fold(
+                (|acc: bool, nm| -> bool {
+                    (if al_truthy(&(acc)) { al_eq(al_map_get_or(gcs, nm, None), sym("tag0")) } else { None })
+                }),
+                true,
+                xav_a64_csp_tnames(x)
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Step pure tag-000-preserving bitwise/multiply-add ops (`orr-r`, `eor-r`, `and-r`, `madd`, `msub`, `neg-r`, `lslv`)
+/// into `tag0` when operands mathematically guarantee low 3 bits == 000 and none holds a pointer-bearing token, else nil.
+// local
+fn xav_a64_csp_step_tag0(st: Vec<Val>, ins: Vec<Val>, d: Val, vt: Val, gcs: HashMap<Val, Val>) -> Val {
+    let op = head(ins);
+    let a = xav_a64_csp_gtok(st, xav_i2(ins), None);
+    let b = if al_eq(op, sym("neg-r")) {
+        cons(sym("k"), 0)
+    } else {
+        xav_a64_csp_gtok(st, xav_i3(ins), None)
+    };
+    if (al_truthy(&(xav_a64_csp_frame_tok_p(a))) ||
+        al_truthy(&(xav_a64_csp_frame_tok_p(b))) ||
+        al_truthy(&(xav_a64_csp_tc_tok_p(a))) ||
+        al_truthy(&(xav_a64_csp_tc_tok_p(b))) ||
+        al_truthy(&(xav_a64_csp_ptr_src_p(a, vt, gcs))) ||
+        al_truthy(&(xav_a64_csp_ptr_src_p(b, vt, gcs)))) {
+        None
+    } else if al_truthy(&(member(op, vec![sym("orr-r"), sym("eor-r")]))) {
+        if (al_truthy(&(xav_a64_csp_tag0_p(a, gcs))) && al_truthy(&(xav_a64_csp_tag0_p(b, gcs)))) {
+            xav_a64_csp_gset(st, d, sym("tag0"))
+        } else {
+            None
+        }
+    } else if al_eq(op, sym("and-r")) {
+        if (al_truthy(&(xav_a64_csp_tag0_p(a, gcs))) || al_truthy(&(xav_a64_csp_tag0_p(b, gcs)))) {
+            xav_a64_csp_gset(st, d, sym("tag0"))
+        } else {
+            None
+        }
+    } else if al_truthy(&(member(op, vec![sym("neg-r"), sym("lslv")]))) {
+        if al_truthy(&(xav_a64_csp_tag0_p(a, gcs))) {
+            xav_a64_csp_gset(st, d, sym("tag0"))
+        } else {
+            None
+        }
+    } else if al_truthy(&(member(op, vec![sym("madd"), sym("msub")]))) {
+        let c = xav_a64_csp_gtok(st, xav_i4(ins), None);
+        if ((!al_truthy(&(xav_a64_csp_frame_tok_p(c)))) &&
+            (!al_truthy(&(xav_a64_csp_tc_tok_p(c)))) &&
+            (!(al_truthy(&(xav_a64_csp_ptr_src_p(c, vt, gcs))))) &&
+            al_truthy(&(xav_a64_csp_tag0_p(c, gcs))) &&
+            (al_truthy(&(xav_a64_csp_tag0_p(a, gcs))) || al_truthy(&(xav_a64_csp_tag0_p(b, gcs))))) {
+            xav_a64_csp_gset(st, d, sym("tag0"))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Propagate edge-renamed SSA names from `dst` back to `src` when predecessor block `p` ends with `(mov-rr dst src)`
+/// (right before fallthrough or branch): both registers hold the exact same machine word on exit from `p`.
+// local
+fn xav_a64_csp_edge_mov_sync(st: Vec<Val>, v: Vec<Val>, cfg: Vec<Val>, p: i64) -> Vec<Val> {
+    let ps = al_at(al_at(cfg, 0), p);
+    let pe = al_at(al_at(cfg, 1), p);
+    let k = if ((pe > ps) && al_truthy(&(xav_a64_csp_br_p(al_at(v, al_wrap((pe - 1))))))) {
+        al_wrap((pe - 2))
+    } else {
+        al_wrap((pe - 1))
+    };
+    let ins = (if (k >= ps) { al_at(v, k) } else { None });
+    if (pairp(ins) &&
+        al_eq(head(ins), sym("mov-rr")) &&
+        al_truthy(&(fixnump(xav_i1(ins)))) &&
+        al_truthy(&(fixnump(xav_i2(ins))))) {
+        let dst = xav_i1(ins);
+        let src = xav_i2(ins);
+        if ((dst >= 0) && (dst < 31) && (src >= 0) && (src < 31) && (!(dst == src))) {
+            let dt = al_at(st, dst);
+            let srct = al_at(st, src);
+            if (pairp(xav_a64_csp_tnames(dt)) &&
+                (!(al_truthy(&(xav_a64_csp_frame_tok_p(srct))) ||
+                    al_eq(srct, sym("clob")) ||
+                    al_eq(srct, sym("stale"))))) {
+                map_put(st, src, xav_list_fold(
+                    (|t1, nm| -> Val {
+                        xav_a64_csp_tok_add(t1, nm)
+                    }),
+                    srct,
+                    xav_a64_csp_tnames(dt)
+                ))
+            } else {
+                st
+            }
+        } else {
+            st
+        }
+    } else {
+        st
+    }
+}
+
+/// Refine GPR `r` in `st` to a proven tag-000 word: named tokens upgrade losslessly to `(f0 . ns)` across every GPR
+/// holding the exact same token, unnamed non-frame non-clob/stale tokens become `tag0`.
+// local
+fn xav_a64_csp_refine_tag0(st: Vec<Val>, r: i64, gcs: HashMap<Val, Val>) -> Vec<Val> {
+    if ((r < 0) || (r >= 31)) {
+        st
+    } else {
+        let cur = al_at(st, r);
+        if (al_truthy(&(xav_a64_csp_frame_tok_p(cur))) ||
+            al_eq(cur, sym("clob")) ||
+            al_eq(cur, sym("stale"))) {
+            st
+        } else if pairp(xav_a64_csp_tnames(cur)) {
+            let nw = cons(sym("f0"), tail(cur));
+            xav_a64_csp_st_map_regs(
+                st,
+                0,
+                (|x| -> Val {
+                    if (x == cur) {
+                        nw
+                    } else {
+                        x
+                    }
+                })
+            )
+        } else if al_truthy(&(xav_a64_csp_tag0_p(cur, gcs))) {
+            st
+        } else {
+            map_put(st, r, sym("tag0"))
+        }
+    }
+}
+
+/// True when none of the SSA names in `cur` are live-in to AIR block `bid` (checked via `ax` slot 10 `li` and slot 3 `eqv`).
+// local
+fn xav_a64_csp_tok_dead_at_p(cur: Val, ax: Vec<Val>, bid: i64) -> bool {
+    let li = al_at(ax, 10);
+    let eqv = al_at(ax, 3);
+    let ns = xav_a64_csp_tnames(cur);
+    if ns.is_none() {
+        true
+    } else if (li.is_none() || (bid < 0) || (bid >= li.len())) {
+        None
+    } else {
+        let lv = al_at(li, bid);
+        (!(al_truthy(&(al_map_fold((|hit: bool, nm: String, _v| -> bool {
+            (if al_truthy(&(hit)) { hit } else { (!(member(xav_a64_csp_root(eqv, nm, 16), ns)).is_none()) })
+        }), None, lv)))))
+    }
+}
+
+/// Add in-block post-call availability watches for block `bid` instructions `iv[p, ni)` after call at `(j, idx)`:
+/// for every operand whose canonical root `rt` is in `want`, watch `rt` at `xav-a64-csp-use-point`.
+// local
+fn xav_a64_csp_blk_watches(iv: Vec<Val>, p: i64, ni: i64, hm: HashMap<Val, Val>, bid: i64, idx: i64, j: i64, al: HashMap<Val, Val>, want: HashMap<Val, Val>, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (p >= ni) {
+        m
+    } else {
+        let hr = al_map_get_or(hm, xav_a64_csp_pk(bid, p), None);
+        let wp = (if pairp(hr) { xav_a64_csp_use_point(hm, bid, p, idx, j, nth(0, hr)) } else { -1 });
+        let m1 = if (pairp(hr) && (wp > j)) {
+            xav_list_fold(
+                (|m2: HashMap<Val, Val>, nm| -> HashMap<Val, Val> {
+                    let rt = xav_a64_csp_root(al, nm, 16);
+                    if want.contains_key(rt) {
+                        map_put(m2, wp, cons(vec![sym("avail"), rt], al_map_get_or(m2, wp, None)))
+                    } else {
+                        m2
+                    }
+                }),
+                m,
+                xav_a64_csp_uses(al_at(iv, p), None)
+            )
+        } else {
+            m
+        };
+        xav_a64_csp_blk_watches(iv, al_wrap((p + 1)), ni, hm, bid, idx, j, al, want, m1)
+    }
+}
+
+/// Slot of a parameter location name: register `0..63` via xav-a64-csp-loc-slot, or GC frame slot `"g-OFF"` (`OFF >= 16`,
+/// 8-byte aligned) returning `-OFF`, else `-1`.
+// local
+fn xav_a64_csp_param_loc_slot(s: String) -> i64 {
+    let r = xav_a64_csp_loc_slot(s);
+    if (r >= 0) {
+        r
+    } else if ((s.len() >= 4) &&
+        ((&s[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "g-")) {
+        let ds = (&s[2..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if al_truthy(&(xav_a64_csp_digits_p(ds, 0))) {
+            let off = (ds as i64);
+            if ((off >= 16) && ((off & 7) == 0)) {
+                al_wrap((0 - off))
+            } else {
+                -1
+            }
+        } else {
+            -1
+        }
+    } else {
+        -1
+    }
+}
+
+/// True when `ins` is a closure-env capture load `(ldur-x 16 base off)` from the entry closure pointer `(e . 9)` at a
+/// valid GC-traced closure-env slot offset (`off >= 36` and `(off - 36) % 8 == 0`).
+// local
+fn xav_a64_csp_clo_env_load_p(st: Vec<Val>, ins: Vec<Val>) -> bool {
+    if al_eq(head(ins), sym("ldur-x")) {
+        if (xav_i1(ins) == 16) {
+            if al_truthy(&(fixnump(xav_i2(ins)))) {
+                if al_truthy(&(fixnump(xav_i3(ins)))) {
+                    (
+                        (xav_i3(ins) >= 36) &&
+                        (
+                            ((al_wrap((xav_i3(ins) - 36)) & 7) == 0) &&
+                            (xav_a64_csp_gtok(st, xav_i2(ins), None) == cons(sym("e"), 9))
+                        )
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when runtime helper `sym` is in the exact allowlist of routines whose declared return type in `src/xa_air_rt*.aln`
+/// is `(val)` in `x0` (excludes raw `i64`/`f64`/`ptr`/`void` helpers such as `rt_b_i64_bit_raw`, `rt_b_f64_vec_sum_u`,
+/// `rt_b_f64_vec_dot_u`, `rt_b_error`, and `rt_alloc`).
+// local
+fn xav_a64_csp_rt_val_ret_p(sym_2: Val) -> bool {
+    (
+        stringp(sym_2) &&
+        (!(member(
+            sym_2,
+            vec![
+                "rt_add2",
+                "rt_alloc_clo",
+                "rt_b_add",
+                "rt_b_append",
+                "rt_b_append_file",
+                "rt_b_apply",
+                "rt_b_assoc",
+                "rt_b_at",
+                "rt_b_bits_to_f64",
+                "rt_b_bytes_aes128_ecb_block",
+                "rt_b_bytes_aes128_gcm_open",
+                "rt_b_bytes_aes128_gcm_seal",
+                "rt_b_bytes_aes256_gcm_open",
+                "rt_b_bytes_aes256_gcm_seal",
+                "rt_b_bytes_ascii_downcase",
+                "rt_b_bytes_ascii_upcase",
+                "rt_b_bytes_byte",
+                "rt_b_bytes_chacha20_poly1305_open",
+                "rt_b_bytes_chacha20_poly1305_seal",
+                "rt_b_bytes_concat",
+                "rt_b_bytes_crc32c",
+                "rt_b_bytes_f32_at",
+                "rt_b_bytes_f64_at",
+                "rt_b_bytes_f64be_at",
+                "rt_b_bytes_find_byte",
+                "rt_b_bytes_find_byte_in",
+                "rt_b_bytes_find_json_special",
+                "rt_b_bytes_find_non_ascii",
+                "rt_b_bytes_from_tvec",
+                "rt_b_bytes_i64_at",
+                "rt_b_bytes_keccak_absorb",
+                "rt_b_bytes_keccak_f1600",
+                "rt_b_bytes_keccak_f1600_4x",
+                "rt_b_bytes_keccak_sponge",
+                "rt_b_bytes_keccak_xof4x",
+                "rt_b_bytes_patch_u32",
+                "rt_b_bytes_scan_atom",
+                "rt_b_bytes_sha384",
+                "rt_b_bytes_sha512",
+                "rt_b_bytes_skip_json_ws",
+                "rt_b_bytes_skip_ws",
+                "rt_b_bytes_to_f32_vec",
+                "rt_b_bytes_to_f64_vec",
+                "rt_b_bytes_to_i32_vec",
+                "rt_b_bytes_to_i64_vec",
+                "rt_b_bytes_u16_at",
+                "rt_b_bytes_u16be_at",
+                "rt_b_bytes_u32",
+                "rt_b_bytes_u32_at",
+                "rt_b_bytes_u32be_at",
+                "rt_b_bytes_u56_at",
+                "rt_b_bytes_u64",
+                "rt_b_bytes_u64_at",
+                "rt_b_bytes_write_file",
+                "rt_b_bytes_xxh32",
+                "rt_b_bytes_xxh64",
+                "rt_b_bytes_xxh64_low",
+                "rt_b_caar",
+                "rt_b_cadr",
+                "rt_b_car",
+                "rt_b_cdar",
+                "rt_b_cddr",
+                "rt_b_cdr",
+                "rt_b_char_code",
+                "rt_b_char_code_at",
+                "rt_b_cli_args",
+                "rt_b_cons",
+                "rt_b_crc32c_str",
+                "rt_b_crc32c_u8_vec",
+                "rt_b_elt",
+                "rt_b_eq",
+                "rt_b_equal",
+                "rt_b_f32_beam_search",
+                "rt_b_f32_beam_step",
+                "rt_b_f32_vec_add",
+                "rt_b_f32_vec_dot",
+                "rt_b_f32_vec_dot_at",
+                "rt_b_f32_vec_dot_batch",
+                "rt_b_f32_vec_dot_rows",
+                "rt_b_f32_vec_from_list",
+                "rt_b_f32_vec_len",
+                "rt_b_f32_vec_make",
+                "rt_b_f32_vec_ref",
+                "rt_b_f32_vec_rng_select",
+                "rt_b_f32_vec_scale",
+                "rt_b_f32_vec_set",
+                "rt_b_f32_vec_sum",
+                "rt_b_f32_vecp",
+                "rt_b_f64",
+                "rt_b_f64_add",
+                "rt_b_f64_beam_merge",
+                "rt_b_f64_beam_pop",
+                "rt_b_f64_beam_reset",
+                "rt_b_f64_beam_sort",
+                "rt_b_f64_div",
+                "rt_b_f64_eq",
+                "rt_b_f64_gt",
+                "rt_b_f64_lt",
+                "rt_b_f64_mul",
+                "rt_b_f64_sqrt",
+                "rt_b_f64_sub",
+                "rt_b_f64_to_bits",
+                "rt_b_f64_to_int",
+                "rt_b_f64_to_str",
+                "rt_b_f64_vec_add",
+                "rt_b_f64_vec_axpy",
+                "rt_b_f64_vec_axpy_u",
+                "rt_b_f64_vec_dot",
+                "rt_b_f64_vec_dot_sel",
+                "rt_b_f64_vec_filter_sel",
+                "rt_b_f64_vec_from_list",
+                "rt_b_f64_vec_len",
+                "rt_b_f64_vec_make",
+                "rt_b_f64_vec_mask_dot",
+                "rt_b_f64_vec_mask_filter",
+                "rt_b_f64_vec_mul",
+                "rt_b_f64_vec_mul_add1",
+                "rt_b_f64_vec_ref",
+                "rt_b_f64_vec_scale",
+                "rt_b_f64_vec_scale_u",
+                "rt_b_f64_vec_scatter_add",
+                "rt_b_f64_vec_scatter_add2",
+                "rt_b_f64_vec_set",
+                "rt_b_f64_vec_sum",
+                "rt_b_f64_vecp",
+                "rt_b_f64p",
+                "rt_b_fd_close",
+                "rt_b_fd_fallocate",
+                "rt_b_fd_fallocate_keep_size",
+                "rt_b_fd_fdatasync",
+                "rt_b_fd_flock",
+                "rt_b_fd_fsync_dir",
+                "rt_b_fd_ftruncate",
+                "rt_b_fd_mmap_len",
+                "rt_b_fd_mmap_read_f32_vec",
+                "rt_b_fd_mmap_read_f64_vec",
+                "rt_b_fd_mmap_read_i32_vec",
+                "rt_b_fd_mmap_read_i64",
+                "rt_b_fd_mmap_read_i64_vec",
+                "rt_b_fd_mmap_read_u8",
+                "rt_b_fd_mmap_ro",
+                "rt_b_fd_munmap",
+                "rt_b_fd_open",
+                "rt_b_fd_pread",
+                "rt_b_fd_pread_u8",
+                "rt_b_fd_pwrite",
+                "rt_b_fd_pwrite_u8",
+                "rt_b_fd_size",
+                "rt_b_fd_write_append",
+                "rt_b_force",
+                "rt_b_format_program",
+                "rt_b_format_sexp",
+                "rt_b_funcall",
+                "rt_b_functionp",
+                "rt_b_future",
+                "rt_b_futurep",
+                "rt_b_fx_add",
+                "rt_b_fx_div",
+                "rt_b_fx_eq",
+                "rt_b_fx_ge",
+                "rt_b_fx_gt",
+                "rt_b_fx_le",
+                "rt_b_fx_lt",
+                "rt_b_fx_mod",
+                "rt_b_fx_mul",
+                "rt_b_fx_sub",
+                "rt_b_fx_sub_v",
+                "rt_b_fxand",
+                "rt_b_fxmulhi",
+                "rt_b_fxor",
+                "rt_b_fxshl",
+                "rt_b_fxshr",
+                "rt_b_fxxor",
+                "rt_b_ge",
+                "rt_b_gt",
+                "rt_b_hmac_sha256",
+                "rt_b_i32_vec_add",
+                "rt_b_i32_vec_dot",
+                "rt_b_i32_vec_filter_range",
+                "rt_b_i32_vec_filter_sel",
+                "rt_b_i32_vec_from_list",
+                "rt_b_i32_vec_hist",
+                "rt_b_i32_vec_len",
+                "rt_b_i32_vec_make",
+                "rt_b_i32_vec_mask_range",
+                "rt_b_i32_vec_pack_cond",
+                "rt_b_i32_vec_ref",
+                "rt_b_i32_vec_set",
+                "rt_b_i32_vec_sum",
+                "rt_b_i32_vecp",
+                "rt_b_i64_clz",
+                "rt_b_i64_ctz",
+                "rt_b_i64_popcnt",
+                "rt_b_i64_vec_count_distinct_sel",
+                "rt_b_i64_vec_ecc",
+                "rt_b_i64_vec_from_list",
+                "rt_b_i64_vec_hash_sum",
+                "rt_b_i64_vec_len",
+                "rt_b_i64_vec_make",
+                "rt_b_i64_vec_ntt",
+                "rt_b_i64_vec_pqmul",
+                "rt_b_i64_vec_radix_part8",
+                "rt_b_i64_vec_ref",
+                "rt_b_i64_vec_set",
+                "rt_b_i64_vec_sum",
+                "rt_b_i64_vecp",
+                "rt_b_int",
+                "rt_b_le",
+                "rt_b_len",
+                "rt_b_length",
+                "rt_b_list",
+                "rt_b_list_to_vec",
+                "rt_b_lt",
+                "rt_b_make_map",
+                "rt_b_make_pid",
+                "rt_b_map_del",
+                "rt_b_map_fold",
+                "rt_b_map_from_pairs",
+                "rt_b_map_get",
+                "rt_b_map_get_raw",
+                "rt_b_map_get_sym_raw",
+                "rt_b_map_has",
+                "rt_b_map_has_raw",
+                "rt_b_map_has_sym_raw",
+                "rt_b_map_keys",
+                "rt_b_map_len",
+                "rt_b_map_merge",
+                "rt_b_map_new",
+                "rt_b_map_put",
+                "rt_b_mapp",
+                "rt_b_member",
+                "rt_b_mmap_file",
+                "rt_b_monitor",
+                "rt_b_mul",
+                "rt_b_node_connect",
+                "rt_b_node_listen",
+                "rt_b_not",
+                "rt_b_nth",
+                "rt_b_null",
+                "rt_b_num_eq",
+                "rt_b_number_to_string",
+                "rt_b_numberp",
+                "rt_b_pairp",
+                "rt_b_par_run",
+                "rt_b_parse_lisp",
+                "rt_b_pfold",
+                "rt_b_pidp",
+                "rt_b_pmap",
+                "rt_b_pmap_vec",
+                "rt_b_print",
+                "rt_b_print_err",
+                "rt_b_print_str",
+                "rt_b_print_err_str",
+                "rt_b_proc_read_line",
+                "rt_b_proc_spawn",
+                "rt_b_proc_wait",
+                "rt_b_proc_write",
+                "rt_b_put",
+                "rt_b_read_file",
+                "rt_b_read_line",
+                "rt_b_recv",
+                "rt_b_recv_deadline",
+                "rt_b_recv_mbox_raw",
+                "rt_b_recv_stash_put",
+                "rt_b_recv_stash_take",
+                "rt_b_recv_timeout",
+                "rt_b_reverse",
+                "rt_b_self",
+                "rt_b_send",
+                "rt_b_sha256",
+                "rt_b_shm_ring_attach",
+                "rt_b_shm_ring_call",
+                "rt_b_shm_ring_close",
+                "rt_b_slice",
+                "rt_b_slice_eq",
+                "rt_b_slice_len",
+                "rt_b_slice_ref",
+                "rt_b_slice_to_string",
+                "rt_b_slice_to_symbol",
+                "rt_b_slicep",
+                "rt_b_spawn",
+                "rt_b_str",
+                "rt_b_strbuf_clear",
+                "rt_b_strbuf_len",
+                "rt_b_strbuf_new",
+                "rt_b_strbuf_push_backref",
+                "rt_b_strbuf_push_byte",
+                "rt_b_strbuf_push_f32",
+                "rt_b_strbuf_push_f64",
+                "rt_b_strbuf_push_i64",
+                "rt_b_strbuf_push_slice",
+                "rt_b_strbuf_push_str",
+                "rt_b_strbuf_push_u16",
+                "rt_b_strbuf_push_u32",
+                "rt_b_strbuf_push_u56",
+                "rt_b_strbuf_push_u64",
+                "rt_b_strbuf_to_str",
+                "rt_b_strbufp",
+                "rt_b_string_append",
+                "rt_b_string_downcase",
+                "rt_b_string_eq_at",
+                "rt_b_string_find",
+                "rt_b_string_join",
+                "rt_b_string_length",
+                "rt_b_string_ref",
+                "rt_b_string_to_number",
+                "rt_b_string_to_symbol",
+                "rt_b_stringp",
+                "rt_b_sub",
+                "rt_b_substring",
+                "rt_b_sym",
+                "rt_b_symbol_to_string",
+                "rt_b_symbolp",
+                "rt_b_sys_argv",
+                "rt_b_sys_exec",
+                "rt_b_sys_fd_read_bytes",
+                "rt_b_sys_fd_read_exact_ptr",
+                "rt_b_sys_fd_read_ptr",
+                "rt_b_sys_fd_write_bytes",
+                "rt_b_sys_fd_write_ptr",
+                "rt_b_sys_getcwd",
+                "rt_b_sys_lstat",
+                "rt_b_sys_mkdir",
+                "rt_b_sys_random_bytes",
+                "rt_b_sys_readdir",
+                "rt_b_sys_readlink",
+                "rt_b_sys_rename",
+                "rt_b_sys_stat",
+                "rt_b_sys_time_ns",
+                "rt_b_sys_unlink",
+                "rt_b_sys_wall_seconds",
+                "rt_b_u8_vec_adc_rows",
+                "rt_b_u8_vec_copy_str",
+                "rt_b_u8_vec_find",
+                "rt_b_u8_vec_from_list",
+                "rt_b_u8_vec_hamming_rows",
+                "rt_b_u8_vec_len",
+                "rt_b_u8_vec_make",
+                "rt_b_u8_vec_ref",
+                "rt_b_u8_vec_set",
+                "rt_b_u8_vec_sum",
+                "rt_b_u8_vecp",
+                "rt_b_unix_accept",
+                "rt_b_unix_close",
+                "rt_b_unix_connect",
+                "rt_b_unix_listen",
+                "rt_b_unix_read_line",
+                "rt_b_unix_read_line_bounded",
+                "rt_b_unix_write",
+                "rt_b_unix_write_bounded",
+                "rt_b_uring_batch_pread_u8",
+                "rt_b_uring_batch_pwrite_sync",
+                "rt_b_uring_close",
+                "rt_b_uring_open",
+                "rt_b_uring_probe",
+                "rt_b_uring_ring_pread_u8",
+                "rt_b_uring_ring_pwrite_sync",
+                "rt_b_vec",
+                "rt_b_vec_len",
+                "rt_b_vec_make",
+                "rt_b_vec_ref",
+                "rt_b_vec_set",
+                "rt_b_vecp",
+                "rt_b_vecx_append",
+                "rt_b_vecx_drop",
+                "rt_b_vecx_push",
+                "rt_b_vecx_sub",
+                "rt_b_vecx_tail",
+                "rt_b_vecx_take",
+                "rt_b_write_elf_raw",
+                "rt_b_write_file",
+                "rt_b_write_stdout",
+                "rt_b_xa_jit_call",
+                "rt_b_xa_jit_sandbox",
+                "rt_b_xa_jit_sandbox_isolated",
+                "rt_b_xa_jit_sandbox_stats",
+                "rt_b_xa_try",
+                "rt_call_clo",
+                "rt_div2",
+                "rt_i64_to_val",
+                "rt_mod2",
+                "rt_mul2",
+                "rt_neg",
+                "rt_sub2"
+            ]
+        )).is_none())
+    )
+}
+
+/// True when `r` is caller-saved (`< 19`) and every SSA name in `ns` is also held in a root register (`x19..x22`) of `st`
+/// (so refining `r` to constant nil/t cannot lose any live root).
+// local
+fn xav_a64_csp_held_elsewhere_p(st: Vec<Val>, r: i64, ns: Vec<Val>) -> bool {
+    if (r < 19) {
+        xav_list_fold(
+            (|ok: bool, nm| -> bool {
+                (if al_truthy(&(ok)) { xav_a64_csp_reg_has_other_p(st, 19, 23, -1, nm) } else { None })
+            }),
+            true,
+            ns
+        )
+    } else {
+        None
+    }
+}
+
+/// True when any GPR in `[i, e)` other than `skip` holds SSA name `nm`.
+// local
+fn xav_a64_csp_reg_has_other_p(st: Vec<Val>, i: i64, e: i64, skip: i64, nm: Val) -> bool {
+    if (i >= e) {
+        None
+    } else if ((!(i == skip)) && al_truthy(&(xav_a64_csp_tok_has_p(al_at(st, i), nm)))) {
+        true
+    } else {
+        xav_a64_csp_reg_has_other_p(st, al_wrap((i + 1)), e, skip, nm)
+    }
+}
+
+/// True when machine block `b` is a short edge-store/trampoline block (`<= 3` instructions ending in unconditional `b`).
+// local
+fn xav_a64_csp_edge_blk_p(v: Vec<Val>, cfg: Vec<Val>, b: i64) -> bool {
+    let bs = al_at(al_at(cfg, 0), b);
+    let be = al_at(al_at(cfg, 1), b);
+    ((be > bs) && ((al_wrap((be - bs)) <= 3) && al_eq(head(al_at(v, al_wrap((be - 1)))), sym("b"))))
+}
+
+/// Refine GPR `r` in `st` to constant `(k . k)` along a proven equality edge when `r` is not a frame address or
+/// clobbered/stale, and either `r` is unnamed/non-GC-safe or (`edge-p` and `r < 19`) `k` is nil/t (`7`/`15`) and
+/// `r`'s SSA names are dead at `bid` or still held in a root register.
+// local
+fn xav_a64_csp_refine_const(st: Vec<Val>, r: i64, k: i64, ax: Vec<Val>, bid: i64, edge_p: bool) -> Vec<Val> {
+    if ((r < 0) || (r >= 31)) {
+        st
+    } else {
+        let cur = al_at(st, r);
+        let gcs = al_at(ax, 8);
+        if (al_truthy(&(xav_a64_csp_frame_tok_p(cur))) ||
+            al_eq(cur, sym("clob")) ||
+            al_eq(cur, sym("stale"))) {
+            st
+        } else if (!(al_truthy(&(xav_a64_csp_gc_safe_p(cur, gcs))))) {
+            map_put(st, r, cons(sym("k"), k))
+        } else if (al_truthy(&(edge_p)) &&
+            (r < 19) &&
+            ((k == 7) || (k == 15)) &&
+            (al_truthy(&(xav_a64_csp_tok_dead_at_p(cur, ax, bid))) ||
+                al_truthy(&(xav_a64_csp_held_elsewhere_p(st, r, xav_a64_csp_tnames(cur)))))) {
+            map_put(st, r, cons(sym("k"), k))
+        } else {
+            st
+        }
+    }
+}
+
+/// Refine a register (and both inputs of a preceding `orr-r`) on a proven zero-tag (`(r & 7) == 0`) edge.
+// local
+fn xav_a64_csp_refine_tag0_pair(st: Vec<Val>, v: Vec<Val>, ps: i64, idx: i64, r: i64, gcs: HashMap<Val, Val>) -> Vec<Val> {
+    let s1 = xav_a64_csp_refine_tag0(st, r, gcs);
+    if (idx > ps) {
+        let p2 = al_at(v, al_wrap((idx - 1)));
+        if (al_eq(head(p2), sym("orr-r")) &&
+            (xav_i1(p2) == r) &&
+            al_truthy(&(fixnump(xav_i2(p2)))) &&
+            al_truthy(&(fixnump(xav_i3(p2))))) {
+            xav_a64_csp_refine_tag0(xav_a64_csp_refine_tag0(s1, xav_i2(p2), gcs), xav_i3(p2), gcs)
+        } else {
+            s1
+        }
+    } else {
+        s1
+    }
+}
+
+/// Target AIR block id of `b` (or of its single unconditional `(b L)` target when `b` is a 1-instruction trampoline).
+// local
+fn xav_a64_csp_tramp_bid(v: Vec<Val>, cfg: Vec<Val>, ax: Vec<Val>, b: i64, bid: i64) -> i64 {
+    let bs = al_at(al_at(cfg, 0), b);
+    let be = al_at(al_at(cfg, 1), b);
+    let su = al_at(al_at(cfg, 3), b);
+    if ((al_wrap((be - bs)) == 1) &&
+        al_eq(head(al_at(v, bs)), sym("b")) &&
+        pairp(su) &&
+        tail(su).is_none()) {
+        let s2 = al_at(al_at(cfg, 0), head(su));
+        let tw = al_at(al_at(ax, 2), s2);
+        if vecp(tw) {
+            al_at(tw, 0)
+        } else {
+            bid
+        }
+    } else {
+        bid
+    }
+}
+
+/// Path-sensitive constant and tag-000 refinement on CFG edge `p -> b` from predecessor `p`'s terminating branch:
+/// `cbz`/`cbnz` proves `r == 0` on the zero edge (and `(src & 7) == 0` after `and-bm r src 0 2`); `cmp-i r K` +
+/// `bcond eq/ne` proves `r == K` on the equal edge; `tst-bm r 0 2` + `bcond eq/ne` proves `(r & 7) == 0` on the
+/// zero-tag edge (and both inputs of a preceding `orr-r`).
+// local
+fn xav_a64_csp_edge_refine(st: Vec<Val>, v: Vec<Val>, cfg: Vec<Val>, p: i64, b: i64, ax: Vec<Val>, bid: i64) -> Vec<Val> {
+    let ps = al_at(al_at(cfg, 0), p);
+    let pe = al_at(al_at(cfg, 1), p);
+    let bs = al_at(al_at(cfg, 0), b);
+    let li = (if (pe > ps) { al_at(v, al_wrap((pe - 1))) } else { None });
+    let op = (if pairp(li) { head(li) } else { None });
+    let tgt = (if pairp(li) { xav_a64_csp_br_tgt(li) } else { None });
+    let blbl = (if al_eq(head(al_at(v, bs)), sym("lbl")) { xav_i1(al_at(v, bs)) } else { None });
+    let taken = ((!tgt.is_none()) && ((!blbl.is_none()) && (tgt == blbl)));
+    let fall = (b == al_wrap((p + 1)));
+    let bid2 = xav_a64_csp_tramp_bid(v, cfg, ax, b, bid);
+    let gcs = al_at(ax, 8);
+    if (li.is_none() || (al_truthy(&(taken)) && al_truthy(&(fall)))) {
+        st
+    } else if (((al_eq(op, sym("cbz")) && al_truthy(&(taken))) ||
+            (al_eq(op, sym("cbnz")) && al_truthy(&(fall)))) &&
+        al_truthy(&(fixnump(xav_i1(li))))) {
+        let r = xav_i1(li);
+        let s1 = xav_a64_csp_refine_const(st, r, 0, ax, bid2, xav_a64_csp_edge_blk_p(v, cfg, b));
+        if (al_wrap((pe - 1)) > ps) {
+            let prev = al_at(v, al_wrap((pe - 2)));
+            if (al_eq(head(prev), sym("and-bm")) &&
+                (xav_i1(prev) == r) &&
+                al_truthy(&(fixnump(xav_i2(prev)))) &&
+                (xav_i3(prev) == 0) &&
+                (xav_i4(prev) == 2)) {
+                xav_a64_csp_refine_tag0_pair(s1, v, ps, al_wrap((pe - 2)), xav_i2(prev), gcs)
+            } else {
+                s1
+            }
+        } else {
+            s1
+        }
+    } else if (al_eq(op, sym("bcond")) && (al_wrap((pe - 1)) > ps)) {
+        let prev = al_at(v, al_wrap((pe - 2)));
+        let cc = xav_i1(li);
+        if (al_eq(head(prev), sym("cmp-i")) &&
+            al_truthy(&(fixnump(xav_i1(prev)))) &&
+            al_truthy(&(fixnump(xav_i2(prev)))) &&
+            ((al_truthy(&(taken)) && (cc == "eq")) || (al_truthy(&(fall)) && (cc == "ne")))) {
+            let r = xav_i1(prev);
+            let k = xav_i2(prev);
+            let s1 = xav_a64_csp_refine_const(st, r, k, ax, bid2, xav_a64_csp_edge_blk_p(v, cfg, b));
+            if ((k == 0) && (al_wrap((pe - 2)) > ps)) {
+                let p2 = al_at(v, al_wrap((pe - 3)));
+                if (al_eq(head(p2), sym("and-bm")) &&
+                    (xav_i1(p2) == r) &&
+                    al_truthy(&(fixnump(xav_i2(p2)))) &&
+                    (xav_i3(p2) == 0) &&
+                    (xav_i4(p2) == 2)) {
+                    xav_a64_csp_refine_tag0_pair(s1, v, ps, al_wrap((pe - 3)), xav_i2(p2), gcs)
+                } else {
+                    s1
+                }
+            } else {
+                s1
+            }
+        } else if (al_eq(head(prev), sym("tst-bm")) &&
+            al_truthy(&(fixnump(xav_i1(prev)))) &&
+            (xav_i2(prev) == 0) &&
+            (xav_i3(prev) == 2) &&
+            ((al_truthy(&(taken)) && (cc == "eq")) || (al_truthy(&(fall)) && (cc == "ne")))) {
+            xav_a64_csp_refine_tag0_pair(st, v, ps, al_wrap((pe - 2)), xav_i1(prev), gcs)
+        } else {
+            st
+        }
+    } else {
+        st
+    }
+}
+
+/// True when AIR block `bid` is a pure trap block (terminator is `trap`).
+// local
+fn xav_a64_csp_trap_blk_p(af: Vec<Val>, bid: i64) -> bool {
+    let b = al_at(al_at(af, 10), bid);
+    let term = al_at(b, 4);
+    (pairp(term) && (nth(1, term) == "trap"))
+}
+
+/// Find the single source variable of `(l.eq (l.and (l.val.bits X) (i 7)) (i 0))` defining `cond-nm` in block `b`, or nil.
+// local
+fn xav_a64_csp_fix_guard_var(b: Vec<Val>, cond_nm: String, want_op: String) -> Val {
+    let defs = xav_list_fold(
+        (|m: HashMap<Val, Val>, pi: Vec<Val>| -> HashMap<Val, Val> {
+            if (pairp(nth(0, pi)) && pairp(head(nth(0, pi)))) {
+                map_put(m, head(head(nth(0, pi))), pi)
+            } else {
+                m
+            }
+        }),
+        HashMap::new(),
+        al_at(b, 3)
+    );
+    let p1 = al_map_get_or(defs, cond_nm, None);
+    if (pairp(p1) &&
+        (nth(1, p1) == want_op) &&
+        (xav_list_len(nth(2, p1)) == 2) &&
+        symbolp(nth(0, nth(2, p1))) &&
+        (nth(1, nth(2, p1)) == vec![sym("i"), 0])) {
+        let p2 = al_map_get_or(defs, (nth(0, nth(2, p1))).to_string(), None);
+        if (pairp(p2) &&
+            (nth(1, p2) == "l.and") &&
+            (xav_list_len(nth(2, p2)) == 2) &&
+            symbolp(nth(0, nth(2, p2))) &&
+            (nth(1, nth(2, p2)) == vec![sym("i"), 7])) {
+            let p3 = al_map_get_or(defs, (nth(0, nth(2, p2))).to_string(), None);
+            if (pairp(p3) &&
+                (nth(1, p3) == "l.val.bits") &&
+                (xav_list_len(nth(2, p3)) == 1) &&
+                symbolp(nth(0, nth(2, p3)))) {
+                (nth(0, nth(2, p3))).to_string()
+            } else {
+                (nth(0, nth(2, p2))).to_string()
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Walk the straight-line dominator guard chain from block `bid` (at most `fuel` steps) and mark every value proven
+/// `(X & 7) == 0` by a trap guard as `b1` (pointer-free fixnum) in `m`.
+// local
+fn xav_a64_csp_entry_fix_names(af: Vec<Val>, eqv: HashMap<Val, Val>, bid: i64, fuel: i64, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if ((fuel <= 0) || (bid < 0) || (bid >= al_at(af, 6))) {
+        m
+    } else {
+        let b = al_at(al_at(af, 10), bid);
+        let term = al_at(b, 4);
+        let es = al_at(al_at(af, 7), bid);
+        if (pairp(term) &&
+            (nth(1, term) == "br") &&
+            (xav_list_len(es) == 2) &&
+            pairp(nth(2, term)) &&
+            symbolp(nth(0, nth(2, term)))) {
+            let t0 = head(nth(0, es));
+            let t1 = head(nth(1, es));
+            let cn = (nth(0, nth(2, term))).to_string();
+            if (al_truthy(&(xav_a64_csp_trap_blk_p(af, t1))) &&
+                (!(al_truthy(&(xav_a64_csp_trap_blk_p(af, t0)))))) {
+                let v = xav_a64_csp_fix_guard_var(b, cn, "l.eq");
+                xav_a64_csp_entry_fix_names(af, eqv, t0, al_wrap((fuel - 1)), (if stringp(v) { map_put(m, xav_a64_csp_root(eqv, v, 16), sym("tag0")) } else { m }))
+            } else if (al_truthy(&(xav_a64_csp_trap_blk_p(af, t0))) &&
+                (!(al_truthy(&(xav_a64_csp_trap_blk_p(af, t1)))))) {
+                let v = xav_a64_csp_fix_guard_var(b, cn, "l.ne");
+                xav_a64_csp_entry_fix_names(af, eqv, t1, al_wrap((fuel - 1)), (if stringp(v) { map_put(m, xav_a64_csp_root(eqv, v, 16), sym("tag0")) } else { m }))
+            } else {
+                m
+            }
+        } else {
+            m
+        }
+    }
+}
+
+/// Token of `(csel rd rn rm cc)` from operand tokens `a` and `b` (depth-1 `csel` token only when at least one operand
+/// carries a value name, else `tjoin` so loop fixpoints cannot oscillate).
+// local
+fn xav_a64_csp_csel_tok(a: Val, b: Val, gcs: HashMap<Val, Val>) -> Val {
+    if (al_truthy(&(xav_a64_csp_frame_tok_p(a))) || al_truthy(&(xav_a64_csp_frame_tok_p(b)))) {
+        sym("fpu")
+    } else if (al_truthy(&(xav_a64_csp_tc_tok_p(a))) || al_truthy(&(xav_a64_csp_tc_tok_p(b)))) {
+        sym("tcu")
+    } else if (al_eq(a, sym("clob")) || al_eq(b, sym("clob"))) {
+        sym("clob")
+    } else if (al_eq(a, sym("stale")) || al_eq(b, sym("stale"))) {
+        sym("stale")
+    } else if (a == b) {
+        a
+    } else if ((pairp(a) && al_eq(head(a), sym("csel"))) || (pairp(b) && al_eq(head(b), sym("csel")))) {
+        xav_a64_csp_tjoin(a, b, gcs)
+    } else if (pairp(xav_a64_csp_tnames(a)) || pairp(xav_a64_csp_tnames(b))) {
+        vec![sym("csel"), a, b]
+    } else {
+        xav_a64_csp_tjoin(a, b, gcs)
+    }
+}
+
+/// Def-map entries for `dup` ranges (and shrink-wrapped loop-header copies of `[4, pp)`) that copy a single-result
+/// `l.load (type val)` instruction: the copied `ldur-x`/`ldr-x` defines a weak token of the AIR load's destination so
+/// joins with the hot path preserve GC-safety.
+// local
+fn xav_a64_csp_dup_val_defs(af: Vec<Val>, v: Vec<Val>, ov: Vec<Val>, eqv: HashMap<Val, Val>, dm: HashMap<Val, Val>, j: i64, n: i64) -> HashMap<Val, Val> {
+    let dm1 = xav_a64_csp_dup_val_defs_loop(af, v, ov, eqv, dm, j, n);
+    xav_a64_csp_sw_val_defs(af, v, dm1, n)
+}
+
+/// Loop of xav-a64-csp-dup-val-defs over `dup` ranges in v[j, n).
+// local
+fn xav_a64_csp_dup_val_defs_loop(af: Vec<Val>, v: Vec<Val>, ov: Vec<Val>, eqv: HashMap<Val, Val>, dm: HashMap<Val, Val>, j: i64, n: i64) -> HashMap<Val, Val> {
+    if (j >= n) {
+        dm
+    } else {
+        let ow = al_at(ov, j);
+        let ins = al_at(v, j);
+        let pi = if (vecp(ow) &&
+                (al_at(ow, 2) == "dup") &&
+                al_truthy(&(member(head(ins), vec![sym("ldur-x"), sym("ldr-x")])))) {
+            xav_a64_csp_air_ins(af, al_at(ow, 0), al_at(ow, 1))
+        } else {
+            None
+        };
+        xav_a64_csp_dup_val_defs_loop(af, v, ov, eqv, if (pairp(pi) &&
+                (nth(1, pi) == "l.load") &&
+                pairp(nth(0, pi)) &&
+                (tail(nth(0, pi))).is_none() &&
+                (tail(head(nth(0, pi))) == "val") &&
+                al_truthy(&(fixnump(xav_i1(ins)))) &&
+                (xav_i1(ins) >= 0) &&
+                (xav_i1(ins) < 31) &&
+                (!dm.contains_key(j))) {
+            {
+                let rt = xav_a64_csp_root(eqv, head(head(nth(0, pi))), 16);
+                map_put(dm, j, vec![cons(cons(sym("w"), rt), cons(xav_i1(ins), None))])
+            }
+        } else {
+            dm
+        }, al_wrap((j + 1)), n)
+    }
+}
+
+/// Index of the first `(stp-pre 29 30 31 -2)` in v[i, n), or -1.
+// local
+fn xav_a64_csp_find_push(v: Vec<Val>, i: i64, n: i64) -> i64 {
+    if (i >= n) {
+        -1
+    } else if (al_at(v, i) == vec![sym("stp-pre"), 29, 30, 31, -2]) {
+        i
+    } else {
+        xav_a64_csp_find_push(v, al_wrap((i + 1)), n)
+    }
+}
+
+/// Index of the first unconditional `(b L)` in v[i, hi), or -1.
+// local
+fn xav_a64_csp_find_b(v: Vec<Val>, i: i64, hi: i64) -> i64 {
+    if (i >= hi) {
+        -1
+    } else if al_eq(head(al_at(v, i)), sym("b")) {
+        i
+    } else {
+        xav_a64_csp_find_b(v, al_wrap((i + 1)), hi)
+    }
+}
+
+/// Index of `(lbl L)` in v[i, n), or -1.
+// local
+fn xav_a64_csp_find_lbl(v: Vec<Val>, i: i64, n: i64, lbl: Val) -> i64 {
+    if (i >= n) {
+        -1
+    } else if (al_eq(head(al_at(v, i)), sym("lbl")) && (xav_i1(al_at(v, i)) == lbl)) {
+        i
+    } else {
+        xav_a64_csp_find_lbl(v, al_wrap((i + 1)), n, lbl)
+    }
+}
+
+/// Map `offset -> val-root-name` for every `val`-anchored `(ldur-x r base off)` in the shrink-wrap prefix v[i, pp).
+// local
+fn xav_a64_csp_sw_prefix_loads(af: Vec<Val>, v: Vec<Val>, dm: HashMap<Val, Val>, i: i64, pp: i64, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (i >= pp) {
+        m
+    } else {
+        let ins = al_at(v, i);
+        let ws = al_map_get_or(dm, i, None);
+        let vt = al_at(af, 3);
+        xav_a64_csp_sw_prefix_loads(af, v, dm, al_wrap((i + 1)), pp, if (al_eq(head(ins), sym("ldur-x")) &&
+                al_truthy(&(fixnump(xav_i3(ins)))) &&
+                pairp(ws) &&
+                pairp(head(head(ws))) &&
+                (al_map_get_or(vt, tail(head(head(ws))), "") == "val")) {
+            map_put(m, xav_i3(ins), tail(head(head(ws))))
+        } else {
+            m
+        })
+    }
+}
+
+/// Bind unanchored `(ldur-x r base off)` instructions in a shrink-wrapped loop header v[i, ji) whose offset matches a
+/// `val`-anchored load in `[4, pp)` (the loop header is a shrink-wrap copy of `[4, pp)` jumping into `join_lbl`).
+// local
+fn xav_a64_csp_sw_hdr_loads(v: Vec<Val>, om: HashMap<Val, Val>, dm: HashMap<Val, Val>, i: i64, ji: i64) -> HashMap<Val, Val> {
+    if (i >= ji) {
+        dm
+    } else {
+        let ins = al_at(v, i);
+        let rt = if (al_eq(head(ins), sym("ldur-x")) &&
+                al_truthy(&(fixnump(xav_i3(ins)))) &&
+                (!dm.contains_key(i)) &&
+                al_truthy(&(fixnump(xav_i1(ins)))) &&
+                (xav_i1(ins) >= 0) &&
+                (xav_i1(ins) < 31)) {
+            al_map_get_or(om, xav_i3(ins), None)
+        } else {
+            None
+        };
+        xav_a64_csp_sw_hdr_loads(v, om, if stringp(rt) {
+            map_put(dm, i, vec![cons(cons(sym("w"), rt), cons(xav_i1(ins), None))])
+        } else {
+            dm
+        }, al_wrap((i + 1)), ji)
+    }
+}
+
+/// Add weak `val` defs symmetrically between the shrink-wrap prefix `[4, pp)` and loop-header copy `[bi+1, ji)`.
+// local
+fn xav_a64_csp_sw_val_defs(af: Vec<Val>, v: Vec<Val>, dm: HashMap<Val, Val>, n: i64) -> HashMap<Val, Val> {
+    let pp = xav_a64_csp_find_push(v, 0, n);
+    if (pp <= 4) {
+        dm
+    } else {
+        let bi = xav_a64_csp_find_b(v, pp, (if (al_wrap((pp + 100)) < n) { al_wrap((pp + 100)) } else { n }));
+        let ji = if (bi >= 0) {
+            xav_a64_csp_find_lbl(v, al_wrap((bi + 1)), n, xav_i1(al_at(v, bi)))
+        } else {
+            -1
+        };
+        if ((bi >= 0) && (ji > al_wrap((bi + 1))) && (al_wrap((ji - bi)) < 256)) {
+            let om1 = xav_a64_csp_sw_prefix_loads(af, v, dm, 4, pp, HashMap::new());
+            let om2 = xav_a64_csp_sw_prefix_loads(af, v, dm, al_wrap((bi + 1)), ji, HashMap::new());
+            let dm1 = (if (om1.len() > 0) { xav_a64_csp_sw_hdr_loads(v, om1, dm, al_wrap((bi + 1)), ji) } else { dm });
+            if (om2.len() > 0) {
+                xav_a64_csp_sw_hdr_loads(v, om2, dm1, 4, pp)
+            } else {
+                dm1
+            }
+        } else {
+            dm
+        }
+    }
+}
+
+/// Collect all rename chains from block `x` to `bid` (both direct edges and paths through codeless/0-inst blocks):
+/// fast path when `x` has a direct edge to `bid` (instant `nil` when `bid` has no params; 1-hop codeless check else),
+/// else BFS up to 16 visits.
+// local
+fn xav_a64_csp_edge_paths(ax: Vec<Val>, x: i64, bid: i64) -> Val {
+    let af = al_at(ax, 0);
+    let es = al_at(al_at(af, 7), x);
+    let hit = xav_a64_csp_alist(bid, es);
+    let bps = al_at(al_at(al_at(af, 10), bid), 2);
+    if (pairp(hit) && bps.is_none()) {
+        vec![None]
+    } else if pairp(hit) {
+        let d1 = vec![xav_a64_csp_edges_ren(ax, es, bid)];
+        let found = xav_list_fold(
+            (|acc: Vec<Val>, e2| -> Vec<Val> {
+                let u = head(e2);
+                if ((u == bid) ||
+                    (!(al_truthy(&(xav_a64_csp_codeless_p(ax, u, 0))) ||
+                        ((al_at(al_at(al_at(af, 10), u), 6)).len() == 0)))) {
+                    acc
+                } else {
+                    let es2 = al_at(al_at(af, 7), u);
+                    if pairp(xav_a64_csp_alist(bid, es2)) {
+                        cons(vec![xav_a64_csp_edges_ren(ax, es, u), xav_a64_csp_edges_ren(ax, es2, bid)], acc)
+                    } else {
+                        acc
+                    }
+                }
+            }),
+            vec![d1],
+            es
+        );
+        if tail(found).is_none() {
+            d1
+        } else {
+            vec![xav_a64_csp_merge_ren_chains(found, None)]
+        }
+    } else {
+        let found0 = xav_a64_csp_edge_bfs_all(ax, bid, vec![x], None, map_put(HashMap::new(), x, cons(-1, None)), 0, None, None);
+        let found = if found0.is_none() {
+            xav_a64_csp_edge_bfs_all(ax, bid, vec![x], None, map_put(HashMap::new(), x, cons(-1, None)), 0, None, true)
+        } else {
+            found0
+        };
+        if found.is_none() {
+            sym("none")
+        } else if tail(found).is_none() {
+            head(found)
+        } else {
+            vec![xav_a64_csp_merge_ren_chains(found, None)]
+        }
+    }
+}
+
+/// True when AIR block `u` is a pure branch-only block (only pure comparison/bit-test/const ops and `br`/`jump`
+/// terminator) that jump-threading can legally skip on an edge.
+// local
+fn xav_a64_csp_pure_br_blk_p(af: Vec<Val>, u: i64) -> bool {
+    let b = al_at(al_at(af, 10), u);
+    let term = al_at(b, 4);
+    if pairp(term) {
+        if al_truthy(&(member(nth(1, term), vec!["br", "jump"]))) {
+            xav_list_fold(
+                (|ok: bool, pi: Vec<Val>| -> bool {
+                    if al_truthy(&(ok)) {
+                        member(
+                            nth(1, pi),
+                            vec![
+                                "l.val.bits",
+                                "l.fix.word",
+                                "l.and",
+                                "l.or",
+                                "l.xor",
+                                "l.eq",
+                                "l.ne",
+                                "l.lt",
+                                "l.le",
+                                "l.gt",
+                                "l.ge",
+                                "l.ult",
+                                "l.ule",
+                                "l.ugt",
+                                "l.uge",
+                                "h.is",
+                                "h.const"
+                            ]
+                        )
+                    } else {
+                        None
+                    }
+                }),
+                true,
+                al_at(b, 3)
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// BFS collecting all paths from `cur` to `bid` through codeless (or when `br-ok`, pure branch-only) blocks onto `acc`.
+// local
+fn xav_a64_csp_edge_bfs_all(ax: Vec<Val>, bid: i64, cur: Vec<Val>, nxt: Vec<Val>, par: HashMap<Val, Val>, k: i64, acc: Vec<Val>, br_ok: bool) -> Vec<Val> {
+    if (cur.is_none() && nxt.is_none()) {
+        acc
+    } else if cur.is_none() {
+        xav_a64_csp_edge_bfs_all(ax, bid, reverse(nxt), None, par, k, acc, br_ok)
+    } else if (k > (if al_truthy(&(br_ok)) { 8 } else { 16 })) {
+        acc
+    } else {
+        let af = al_at(ax, 0);
+        let u = head(cur);
+        let es = al_at(al_at(af, 7), u);
+        let hit = xav_a64_csp_alist(bid, es);
+        let acc1 = if pairp(hit) {
+            cons(xav_a64_csp_edge_chain(ax, par, u, vec![xav_a64_csp_edges_ren(ax, es, bid)]), acc)
+        } else {
+            acc
+        };
+        let r = xav_list_fold(
+            (|a, e2| -> Val {
+                let v2 = head(e2);
+                if ((v2 == bid) ||
+                    head(a).contains_key(v2) ||
+                    (!(al_truthy(&(xav_a64_csp_codeless_p(ax, v2, 0))) ||
+                        ((al_at(al_at(al_at(af, 10), v2), 6)).len() == 0) ||
+                        (al_truthy(&(br_ok)) &&
+                            pairp(al_at(al_at(al_at(af, 10), v2), 2)) &&
+                            al_truthy(&(xav_a64_csp_pure_br_blk_p(af, v2))))))) {
+                    a
+                } else {
+                    cons(map_put(head(a), v2, cons(u, tail(e2))), cons(v2, tail(a)))
+                }
+            }),
+            cons(par, nxt),
+            es
+        );
+        xav_a64_csp_edge_bfs_all(ax, bid, tail(cur), tail(r), head(r), al_wrap((k + 1)), acc1, br_ok)
+    }
+}
+
+/// Merge multiple rename chains into one rename alist (keeping both slot-specific and spilled-param pairs, plus
+/// `(slot (sel . specs) . to)` carrying the exact edge-argument specs for each slot-bound parameter).
+// local
+fn xav_a64_csp_merge_ren_chains(chains: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    if chains.is_none() {
+        xav_a64_csp_add_sel_pairs(acc)
+    } else {
+        let last_al = head(reverse(head(chains)));
+        xav_a64_csp_merge_ren_chains(tail(chains), append(last_al, acc))
+    }
+}
+
+/// Attach `(slot (sel . specs) . (w . tp))` to rename alist `al` for each `(slot . tp)` with slot-bound incoming edge
+/// arguments, where `specs` lists only the exact `(v . fa)` names and `(k . kw)` constants passed to `tp` across `al`.
+// local
+fn xav_a64_csp_add_sel_pairs(al: Vec<Val>) -> Vec<Val> {
+    let km = xav_list_fold(
+        (|m: HashMap<Val, Val>, pr| -> HashMap<Val, Val> {
+            if ((!al_truthy(&(fixnump(head(pr))))) &&
+                pairp(head(pr)) &&
+                al_eq(head(head(pr)), sym("k")) &&
+                pairp(tail(pr))) {
+                let tp = tail(tail(pr));
+                map_put(m, tp, cons(head(pr), al_map_get_or(m, tp, None)))
+            } else {
+                m
+            }
+        }),
+        HashMap::new(),
+        al
+    );
+    let sm = xav_list_fold(
+        (|m: HashMap<Val, Val>, pr| -> HashMap<Val, Val> {
+            if (al_truthy(&(fixnump(head(pr)))) &&
+                pairp(head(tail(pr))) &&
+                al_eq(head(head(tail(pr))), sym("v")) &&
+                pairp(tail(tail(pr)))) {
+                let k = concat(head(pr).to_string(), ":", tail(tail(tail(pr))));
+                let cur = al_map_get_or(m, k, vec![head(pr), tail(tail(tail(pr))), None]);
+                map_put(m, k, vec![nth(0, cur), nth(1, cur), cons(head(tail(pr)), nth(2, cur))])
+            } else {
+                m
+            }
+        }),
+        HashMap::new(),
+        al
+    );
+    al_map_fold((|acc: Vec<Val>, _k: String, ent| -> Vec<Val> {
+        let specs = append(nth(2, ent), al_map_get_or(km, nth(1, ent), None));
+        if pairp(specs) {
+            cons(cons(nth(0, ent), cons(cons(sym("sel"), specs), cons(sym("w"), nth(1, ent)))), acc)
+        } else {
+            acc
+        }
+    }), al, sm)
+}
+
+/// True when `x` is a `(csel op1 op2)` whose two operands each match an edge argument spec in `specs`
+/// (`(v . nm)` by token name or `(k . kw)` by exact constant).
+// local
+fn xav_a64_csp_sel_match_p(x: Val, specs: Vec<Val>, gcs: HashMap<Val, Val>) -> bool {
+    if pairp(x) {
+        if al_eq(head(x), sym("csel")) {
+            if al_truthy(&(xav_a64_csp_sel_op_ok_p(nth(1, x), specs, gcs))) {
+                xav_a64_csp_sel_op_ok_p(nth(2, x), specs, gcs)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs` (`tag0` matches only `tag0` specs).
+// local
+fn xav_a64_csp_sel_op_ok_p(op: Val, specs: Vec<Val>, gcs: HashMap<Val, Val>) -> bool {
+    if specs.is_none() {
+        None
+    } else if (al_eq(head(head(specs)), sym("v")) &&
+        (al_truthy(&(xav_a64_csp_tok_has_p(op, tail(head(specs))))) ||
+            (al_eq(op, sym("tag0")) && al_eq(al_map_get_or(gcs, tail(head(specs)), None), sym("tag0"))))) {
+        true
+    } else if (al_eq(head(head(specs)), sym("k")) && (op == head(specs))) {
+        true
+    } else {
+        xav_a64_csp_sel_op_ok_p(op, tail(specs), gcs)
+    }
+}
+
+/// True when token `x` is a derived-pointer token (`dp` or `(dp . N)`).
+// local
+fn xav_a64_csp_dp_tok_p(x: Val) -> bool {
+    (al_eq(x, sym("dp")) || (pairp(x) && al_eq(head(x), sym("dp"))))
+}
+
+/// True when token `x` can hold a GC-managed heap pointer (or a pointer derived from one).
+// local
+fn xav_a64_csp_ptr_src_p(x: Val, vt: Val, gcs: HashMap<Val, Val>) -> bool {
+    if (al_eq(x, sym("gcok")) || al_eq(x, sym("eroot")) || al_truthy(&(xav_a64_csp_dp_tok_p(x)))) {
+        true
+    } else if (pairp(x) && al_eq(head(x), sym("e")) && (tail(x) >= 19) && (tail(x) <= 22)) {
+        true
+    } else if (pairp(x) && al_eq(head(x), sym("csel"))) {
+        al_or(xav_a64_csp_ptr_src_p(nth(1, x), vt, gcs), || xav_a64_csp_ptr_src_p(nth(2, x), vt, gcs))
+    } else if (pairp(xav_a64_csp_tnames(x)) && (!(al_truthy(&(xav_a64_csp_fxk_p(x, gcs)))))) {
+        if mapp(vt) {
+            xav_list_fold(
+                (|acc: bool, nm| -> bool {
+                    (if al_truthy(&(acc)) { acc } else { (al_map_get_or(vt, nm, "val") == "val") })
+                }),
+                None,
+                xav_a64_csp_tnames(x)
+            )
+        } else {
+            true
+        }
+    } else {
+        None
+    }
+}
+
+/// True when joining `x` with an unknown/non-GC-safe token must preserve pointer staleness as `dp`.
+// local
+fn xav_a64_csp_dp_join_p(x: Val, gcs: HashMap<Val, Val>) -> bool {
+    if (al_eq(x, sym("gcok")) || al_eq(x, sym("eroot")) || al_truthy(&(xav_a64_csp_dp_tok_p(x)))) {
+        true
+    } else if (pairp(x) && al_eq(head(x), sym("e")) && (tail(x) >= 19) && (tail(x) <= 22)) {
+        true
+    } else if (pairp(x) && al_eq(head(x), sym("csel"))) {
+        al_or(xav_a64_csp_dp_join_p(nth(1, x), gcs), || xav_a64_csp_dp_join_p(nth(2, x), gcs))
+    } else if pairp(xav_a64_csp_tnames(x)) {
+        if (!(al_truthy(&(xav_a64_csp_fxk_p(x, gcs))))) {
+            xav_a64_csp_gc_safe_p(x, gcs)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when any GPR in bitmask `m` (from `r`) holds a pointer-bearing token in `st`.
+// local
+fn xav_a64_csp_mask_ptr_p(st: Vec<Val>, m: i64, r: i64, vt: Val, gcs: HashMap<Val, Val>) -> bool {
+    if ((r >= 31) || (m == 0)) {
+        None
+    } else if ((!((m & xav_bit(r)) == 0)) && al_truthy(&(xav_a64_csp_ptr_src_p(al_at(st, r), vt, gcs)))) {
+        true
+    } else {
+        xav_a64_csp_mask_ptr_p(st, m, al_wrap((r + 1)), vt, gcs)
+    }
+}
+
+/// True when any FP/SIMD register in bitmask `m` (from `r`) holds a pointer-bearing or stale token in `st`.
+// local
+fn xav_a64_csp_fp_mask_ptr_p(st: Vec<Val>, m: i64, r: i64, vt: Val, gcs: HashMap<Val, Val>) -> bool {
+    if ((r >= 32) || (m == 0)) {
+        None
+    } else if ((!((m & xav_bit(r)) == 0)) &&
+        al_truthy(&({
+            let t1 = al_at(st, al_wrap((32 + r)));
+            (if al_eq(t1, sym("stale")) { true } else { xav_a64_csp_ptr_src_p(t1, vt, gcs) })
+        }))) {
+        true
+    } else {
+        xav_a64_csp_fp_mask_ptr_p(st, m, al_wrap((r + 1)), vt, gcs)
+    }
+}
+
+/// Token a Q store writes into each word: a vector constant keeps it, stale stays stale, pointer-bearing words become
+/// derived pointers `(dp . N)`, else fresh.
+// local
+fn xav_a64_csp_qtok(q: Val, fr: Val, vt: Val, gcs: HashMap<Val, Val>) -> Val {
+    if (pairp(q) && al_eq(head(q), sym("k"))) {
+        q
+    } else if al_eq(q, sym("stale")) {
+        sym("stale")
+    } else if al_truthy(&(xav_a64_csp_ptr_src_p(q, vt, gcs))) {
+        cons(sym("dp"), tail(fr))
+    } else {
+        fr
+    }
+}
+
+/// Token kind (`stale`, `dp`, or nil) for a non-8B frame load of bytes [lo, hi) overlapping tracked 8B words in `fm`.
+// local
+fn xav_a64_csp_load_ov_tok(fm: HashMap<Val, Val>, lo: i64, hi: i64, vt: Val, gcs: HashMap<Val, Val>) -> Val {
+    al_map_fold((|acc, k: i64, t1| -> Val {
+        if al_eq(acc, sym("stale")) {
+            sym("stale")
+        } else if ((k < hi) && (al_wrap((k + 8)) > lo)) {
+            if al_eq(t1, sym("stale")) {
+                sym("stale")
+            } else if al_truthy(&(xav_a64_csp_ptr_src_p(t1, vt, gcs))) {
+                sym("dp")
+            } else {
+                acc
+            }
+        } else {
+            acc
+        }
+    }), None, fm)
+}
+
+/// State after load `ins` at `j` through a frame base of offset `o`: 8-byte X and D loads copy their word's token;
+/// non-8B frame loads overlapping a stale or pointer-bearing tracked frame word propagate `stale` or `(dp . j)`, else fresh.
+// local
+fn xav_a64_csp_step_load(st: Vec<Val>, ins: Vec<Val>, j: i64, o: i64, cx: Vec<Val>) -> Vec<Val> {
+    let op = head(ins);
+    let ls = xav_a64_csp_load_span(ins);
+    let w = al_wrap((o + head(tail(ls))));
+    let wt = (|k: i64| -> Val {
+        al_map_get_or(al_at(st, 64), k, (if (k >= 16) { vec![sym("f"), j, 0] } else { al_at(st, 65) }))
+    });
+    let __xar_case_k = op;
+    if __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldr-x") {
+        xav_a64_csp_gset(st, xav_i1(ins), wt(w))
+    } else if __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldr-d") {
+        map_put(st, al_wrap((32 + xav_i1(ins))), wt(w))
+    } else if __xar_case_k == sym("ldp-off") {
+        xav_a64_csp_gset(xav_a64_csp_gset(st, xav_i1(ins), wt(w)), xav_i2(ins), wt(al_wrap((w + 8))))
+    } else if __xar_case_k == sym("ldp-d-off") {
+        map_put(map_put(st, al_wrap((32 + xav_i1(ins))), wt(w)), al_wrap((32 + xav_i2(ins))), wt(al_wrap((w + 8))))
+    } else {
+        let wm = xav_a64_gpr_write_mask(ins);
+        let fm = xav_a64_fp_dest_mask(ins);
+        let ov = xav_a64_csp_load_ov_tok(al_at(st, 64), w, al_wrap((w + tail(tail(ls)))), al_at(cx, 2), al_at(cx, 6));
+        if al_eq(ov, sym("stale")) {
+            xav_a64_csp_fresh_loop(
+                xav_a64_csp_fresh_loop(st, wm, 0, 31, 0, sym("stale")),
+                fm,
+                0,
+                32,
+                32,
+                sym("stale")
+            )
+        } else {
+            xav_a64_csp_write_fresh(st, wm, fm, j, 0, al_eq(ov, sym("dp")))
+        }
+    }
+}
+
+/// True when `ins` provably extracts only small non-pointer scalar bits (low <=8-bit mask/bitfield, `clz`, or `crc32c*`).
+// local
+fn xav_a64_csp_non_ptr_op_p(ins: Vec<Val>) -> bool {
+    let op = head(ins);
+    if al_truthy(&(member(op, vec![sym("clz"), sym("crc32cb"), sym("crc32ch"), sym("crc32cw"), sym("crc32cx")]))) {
+        true
+    } else if al_truthy(&(member(op, vec![sym("and-bm"), sym("and-bm0")]))) {
+        if (xav_i3(ins) == 0) {
+            if al_truthy(&(fixnump(xav_i4(ins)))) {
+                ((xav_i4(ins) >= 0) && (xav_i4(ins) <= 7))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if al_truthy(&(member(op, vec![sym("ubfm"), sym("sbfm")]))) {
+        if al_truthy(&(fixnump(xav_i3(ins)))) {
+            if al_truthy(&(fixnump(xav_i4(ins)))) {
+                ((xav_i3(ins) <= xav_i4(ins)) && (al_wrap((xav_i4(ins) - xav_i3(ins))) <= 7))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Stale any explicit ALU-derived pointer `(dp . N)` in root registers `[r, e)` at a safepoint.
+// local
+fn xav_a64_csp_stale_dp_regs(st: Vec<Val>, r: i64, e: i64) -> Vec<Val> {
+    if (r >= e) {
+        st
+    } else if (pairp(al_at(st, r)) && al_eq(head(al_at(st, r)), sym("dp"))) {
+        xav_a64_csp_stale_dp_regs(map_put(st, r, sym("stale")), al_wrap((r + 1)), e)
+    } else {
+        xav_a64_csp_stale_dp_regs(st, al_wrap((r + 1)), e)
+    }
+}
+
+/// True when token `x` can hold a GC-managed heap pointer that becomes stale if kept outside roots/GC slots across a
+/// safepoint (`gcok`, entry root `(e . 19..22)`, a derived pointer `dp`/`(dp . N)`, a `val` token, or a `csel` with any
+/// such operand).
+// local
+fn xav_a64_csp_stale_tok_p(x: Val, vt: HashMap<Val, Val>, raw: HashMap<Val, Val>) -> bool {
+    if (al_eq(x, sym("gcok")) || al_eq(x, sym("eroot")) || al_truthy(&(xav_a64_csp_dp_tok_p(x)))) {
+        true
+    } else if (pairp(x) && al_eq(head(x), sym("e")) && (tail(x) >= 19) && (tail(x) <= 22)) {
+        true
+    } else if (pairp(x) && al_eq(head(x), sym("csel"))) {
+        al_or(
+            xav_a64_csp_stale_tok_p(nth(1, x), vt, raw),
+            || xav_a64_csp_stale_tok_p(nth(2, x), vt, raw)
+        )
+    } else {
+        xav_a64_csp_val_tok_p(x, vt, raw)
+    }
+}
+
+/// Map of label ids defined inside `v[k, ce)` to their instruction index, so cold-tail exit reachability resolves
+/// internal forward and backward branches.
+// local
+fn xav_a64_csp_cold_lbls(v: Vec<Val>, k: i64, ce: i64, m: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (k >= ce) {
+        m
+    } else if al_eq(head(al_at(v, k)), sym("lbl")) {
+        xav_a64_csp_cold_lbls(v, al_wrap((k + 1)), ce, map_put(m, xav_i1(al_at(v, k)), k))
+    } else {
+        xav_a64_csp_cold_lbls(v, al_wrap((k + 1)), ce, m)
+    }
+}
+
+/// Worklist reachability over cold tail `v[j+1, ce)` after a cold safepoint: attaches an `avail` watch for `res-live`
+/// at every reachable exiting branch (`b`/`bcond`/`cbz`/`cbnz`/`tbz`/`tbnz` outside `[j+1, ce)`), `ret`, `br`, and on
+/// fallthrough past `ce - 1`, following internal branches in `il` in either direction.
+// local
+fn xav_a64_csp_cold_exits(v: Vec<Val>, ce: i64, il: HashMap<Val, Val>, wl: Vec<Val>, vis: HashMap<Val, Val>, res_live: Vec<Val>, w: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if wl.is_none() {
+        w
+    } else {
+        let k = head(wl);
+        let rest = tail(wl);
+        if (k >= ce) {
+            let wk = al_wrap((-2 - al_wrap((ce - 1))));
+            xav_a64_csp_cold_exits(v, ce, il, rest, map_put(vis, ce, true), res_live, if vis.contains_key(ce) {
+                w
+            } else {
+                map_put(w, wk, cons(cons(sym("avail"), res_live), al_map_get_or(w, wk, None)))
+            })
+        } else if vis.contains_key(k) {
+            xav_a64_csp_cold_exits(v, ce, il, rest, vis, res_live, w)
+        } else {
+            let ins = al_at(v, k);
+            let op = head(ins);
+            let vis1 = map_put(vis, k, true);
+            if al_eq(op, sym("brk")) {
+                xav_a64_csp_cold_exits(v, ce, il, rest, vis1, res_live, w)
+            } else if al_truthy(&(member(op, vec![sym("ret"), sym("br")]))) {
+                xav_a64_csp_cold_exits(v, ce, il, rest, vis1, res_live, map_put(w, k, cons(cons(sym("avail"), res_live), al_map_get_or(w, k, None))))
+            } else if al_truthy(&(xav_a64_csp_br_p(ins))) {
+                let tgt = xav_a64_csp_br_tgt(ins);
+                let int_p = ((!tgt.is_none()) && il.contains_key(tgt));
+                let wl1 = (if al_truthy(&(int_p)) { cons(il.get(tgt), rest) } else { rest });
+                let wl2 = (if al_truthy(&(xav_a64_csp_uncond_p(ins))) { wl1 } else { cons(al_wrap((k + 1)), wl1) });
+                let w1 = if al_truthy(&(int_p)) {
+                    w
+                } else {
+                    map_put(w, k, cons(cons(sym("avail"), res_live), al_map_get_or(w, k, None)))
+                };
+                xav_a64_csp_cold_exits(v, ce, il, wl2, vis1, res_live, w1)
+            } else {
+                xav_a64_csp_cold_exits(v, ce, il, cons(al_wrap((k + 1)), rest), vis1, res_live, w)
+            }
+        }
+    }
+}
+
+/// Add cold-tail rejoin `avail` watches when safepoint `j` lies inside cold range `(cs ce)` of `(bid, idx)`: every live
+/// value in `lc` (plus any live result of `res`) must still be held at every exit/rejoin reachable from `j` in `(j, ce)`.
+// local
+fn xav_a64_csp_cold_watch(v: Vec<Val>, cm_cold: HashMap<Val, Val>, bid: i64, idx: i64, j: i64, lc: Vec<Val>, res: Vec<Val>, lco: Vec<Val>, iv: Vec<Val>, ni: i64, al: HashMap<Val, Val>, w: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    let cr = al_map_get_or(cm_cold, xav_a64_csp_pk(bid, idx), None);
+    if (!(pairp(cr) && (j >= nth(0, cr)) && (j < nth(1, cr)))) {
+        w
+    } else {
+        let ce = nth(1, cr);
+        let res_live = xav_list_fold(
+            (|acc: Vec<Val>, r| -> Vec<Val> {
+                if (al_truthy(&(member(r, lco))) ||
+                    al_truthy(&(xav_a64_csp_used_in_blk_p(iv, al_wrap((idx + 1)), ni, al, r)))) {
+                    cons(r, acc)
+                } else {
+                    acc
+                }
+            }),
+            lc,
+            res
+        );
+        if res_live.is_none() {
+            w
+        } else {
+            xav_a64_csp_cold_exits(v, ce, xav_a64_csp_cold_lbls(v, al_wrap((j + 1)), ce, HashMap::new()), vec![al_wrap((j + 1))], HashMap::new(), res_live, w)
+        }
+    }
+}
+
+/// True when canonical root `rt` is read by some AIR instruction in `iv[p, ni)`.
+// local
+fn xav_a64_csp_used_in_blk_p(iv: Vec<Val>, p: i64, ni: i64, al: HashMap<Val, Val>, rt: String) -> bool {
+    if (p >= ni) {
+        None
+    } else if al_truthy(&(xav_list_fold(
+        (|hit: bool, nm| -> bool {
+            (if al_truthy(&(hit)) { hit } else { (xav_a64_csp_root(al, nm, 16) == rt) })
+        }),
+        None,
+        xav_a64_csp_uses(al_at(iv, p), None)
+    ))) {
+        true
+    } else {
+        xav_a64_csp_used_in_blk_p(iv, al_wrap((p + 1)), ni, al, rt)
+    }
+}
+
+/// True when `specs` contains any `(k . _)` constant edge-argument spec.
+// local
+fn xav_a64_csp_specs_has_k_p(specs: Vec<Val>) -> bool {
+    if specs.is_none() {
+        None
+    } else if (pairp(head(specs)) && al_eq(head(head(specs)), sym("k"))) {
+        true
+    } else {
+        xav_a64_csp_specs_has_k_p(tail(specs))
+    }
+}
+
+/// True when `csel` operand `op` is a definite wrong operand for `specs`: a constant `(k . _)` or a non-`tag0` GC `val`
+/// token that does not match any spec in `specs` (ignores imprecise join tokens and `i64`/`tag0` shrink-wrap aliases).
+// local
+fn xav_a64_csp_def_wrong_sel_op_p(op: Val, specs: Vec<Val>, gcs: HashMap<Val, Val>) -> bool {
+    if al_truthy(&(if (pairp(op) && al_eq(head(op), sym("k"))) {
+            true
+        } else {
+            if pairp(xav_a64_csp_tnames(op)) {
+                if al_truthy(&(xav_a64_csp_gc_safe_p(op, gcs))) {
+                    (!(al_truthy(&(xav_a64_csp_tag0_p(op, gcs)))))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })) {
+        (!(al_truthy(&(xav_a64_csp_sel_op_ok_p(op, specs, gcs)))))
+    } else {
+        None
+    }
+}
+
+/// True when some pure-variable `(sl (sel . specs) . _)` entry in `ch` proves `tok` = `(csel op1 op2)` has a definite
+/// wrong operand (constant or non-`tag0` `val` not in `specs`).
+// local
+fn xav_a64_csp_chain_wrong_sel_p(sl: i64, tok: Val, ch: Vec<Val>, gcs: HashMap<Val, Val>) -> bool {
+    if ch.is_none() {
+        None
+    } else if al_truthy(&(xav_a64_csp_pairs_wrong_sel_p(sl, tok, head(ch), gcs))) {
+        true
+    } else {
+        xav_a64_csp_chain_wrong_sel_p(sl, tok, tail(ch), gcs)
+    }
+}
+
+/// True when `pairs` has a pure-variable `(sl (sel . specs) . (w . tp))` entry (where `tp` is a heap-pointer `val` in
+/// `gcs`, not `tag0`/`b1`, and `specs` has no `(k . _)`) that proves `tok` = `(csel op1 op2)` has a definite wrong operand.
+// local
+fn xav_a64_csp_pairs_wrong_sel_p(sl: i64, tok: Val, pairs: Vec<Val>, gcs: HashMap<Val, Val>) -> bool {
+    if pairs.is_none() {
+        None
+    } else if (al_truthy(&(fixnump(head(head(pairs))))) &&
+        (head(head(pairs)) == sl) &&
+        pairp(head(tail(head(pairs)))) &&
+        al_eq(head(head(tail(head(pairs)))), sym("sel")) &&
+        pairp(tail(tail(head(pairs)))) &&
+        al_eq(al_map_get_or(gcs, tail(tail(tail(head(pairs)))), None), true) &&
+        al_truthy(&({
+            let specs = tail(head(tail(head(pairs))));
+            if (!al_truthy(&(xav_a64_csp_specs_has_k_p(specs)))) {
+                if (!(al_truthy(&(xav_a64_csp_sel_match_p(tok, specs, gcs))))) {
+                    al_or(
+                        xav_a64_csp_def_wrong_sel_op_p(nth(1, tok), specs, gcs),
+                        || xav_a64_csp_def_wrong_sel_op_p(nth(2, tok), specs, gcs)
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        true
+    } else {
+        xav_a64_csp_pairs_wrong_sel_p(sl, tok, tail(pairs), gcs)
+    }
+}
+
+/// Clobber register `sl` in `r0` if predecessor `p`'s last non-branch instruction is `(csel sl ...)` for a pure-variable
+/// heap-`val` `(sl (sel . specs) . (w . tp))` merge edge in `ch` and pre-rename `o1[sl]` holds a `(csel ...)` with a
+/// definite wrong operand.
+// local
+fn xav_a64_csp_bad_sel_clob(o1: Vec<Val>, r0: Vec<Val>, v: Vec<Val>, cfg: Vec<Val>, p: i64, ch: Vec<Val>, gcs: HashMap<Val, Val>) -> Vec<Val> {
+    let ps = al_at(al_at(cfg, 0), p);
+    let pe = al_at(al_at(cfg, 1), p);
+    let k = if ((pe > ps) && al_truthy(&(xav_a64_csp_br_p(al_at(v, al_wrap((pe - 1))))))) {
+        al_wrap((pe - 2))
+    } else {
+        al_wrap((pe - 1))
+    };
+    let ins = (if (k >= ps) { al_at(v, k) } else { None });
+    if (pairp(ins) &&
+        al_eq(head(ins), sym("csel")) &&
+        al_truthy(&(fixnump(xav_i1(ins)))) &&
+        (xav_i1(ins) >= 0) &&
+        (xav_i1(ins) < 31)) {
+        let sl = xav_i1(ins);
+        let tok = al_at(o1, sl);
+        if (pairp(tok) &&
+            al_eq(head(tok), sym("csel")) &&
+            al_truthy(&(xav_a64_csp_chain_wrong_sel_p(sl, tok, ch, gcs)))) {
+            map_put(r0, sl, sym("clob"))
+        } else {
+            r0
+        }
+    } else {
+        r0
+    }
+}
+
+/// Propagate known constant machine words from `cm` to block parameters whose incoming edge arguments all resolve to the
+/// exact same fixnum constant `K` (2 sweeps via prebuilt incoming-edge map).
+// local
+fn xav_a64_csp_const_phis(af: Vec<Val>, cm: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    let pm = xav_a64_csp_in_edges_map(al_at(af, 7), 0, al_at(af, 6), HashMap::new());
+    xav_a64_csp_const_phis_sweep(af, pm, xav_a64_csp_const_phis_sweep(af, pm, cm, 0, al_at(af, 6)), 0, al_at(af, 6))
+}
+
+/// One sweep of xav-a64-csp-const-phis over blocks `[bi, nb)`.
+// local
+fn xav_a64_csp_const_phis_sweep(af: Vec<Val>, pm: HashMap<Val, Val>, cm: HashMap<Val, Val>, bi: i64, nb: i64) -> HashMap<Val, Val> {
+    if (bi >= nb) {
+        cm
+    } else {
+        let ps = al_at(al_at(al_at(af, 10), bi), 2);
+        let ies = al_map_get_or(pm, bi, None);
+        xav_a64_csp_const_phis_sweep(af, pm, (if (ps.is_none() || ies.is_none()) { cm } else { xav_a64_csp_const_blk_phis(ies, cm, ps, 0) }), al_wrap((bi + 1)), nb)
+    }
+}
+
+/// Check each block parameter of `ps` at index `pi` against incoming edge-arg lists `ies`: if all non-self incoming args
+/// map to the same fixnum constant `K` in `cm`, bind the parameter to `K` in `cm`.
+// local
+fn xav_a64_csp_const_blk_phis(ies: Vec<Val>, cm: HashMap<Val, Val>, ps: Vec<Val>, pi: i64) -> HashMap<Val, Val> {
+    if ps.is_none() {
+        cm
+    } else {
+        let pnm = head(head(ps));
+        let cm1 = if cm.contains_key(pnm) {
+            cm
+        } else {
+            {
+                let kw = xav_list_fold(
+                    (|acc, as_| -> Val {
+                        if al_eq(acc, sym("bad")) {
+                            sym("bad")
+                        } else {
+                            let a = (if (pairp(as_) && (pi < xav_list_len(as_))) { nth(pi, as_) } else { None });
+                            let an = (if symbolp(a) { a.to_string() } else { "" });
+                            let v = (if symbolp(a) { al_map_get_or(cm, an, None) } else { None });
+                            if (an == pnm) {
+                                acc
+                            } else if (!al_truthy(&(fixnump(v)))) {
+                                sym("bad")
+                            } else if al_eq(acc, sym("none")) {
+                                v
+                            } else if (acc == v) {
+                                acc
+                            } else {
+                                sym("bad")
+                            }
+                        }
+                    }),
+                    sym("none"),
+                    ies
+                );
+                if al_truthy(&(fixnump(kw))) {
+                    map_put(cm, pnm, kw)
+                } else {
+                    cm
+                }
+            }
+        };
+        xav_a64_csp_const_blk_phis(ies, cm1, tail(ps), al_wrap((pi + 1)))
+    }
+}
+
+/// Exact tagged machine word of a constant AIR instruction `pi` (`(h.const (i N))` -> `N << 3`, `nil` -> `7`, `t` ->
+/// `15`), or `t` for any other constant.
+// local
+fn xav_a64_csp_const_word(pi: Vec<Val>) -> Val {
+    if ((nth(1, pi) == "h.const") && pairp(nth(2, pi))) {
+        let arg = nth(0, nth(2, pi));
+        if (pairp(arg) && (xav_a64_csp_head(arg) == "i") && al_truthy(&(fixnump(nth(1, arg))))) {
+            al_wrap((nth(1, arg) << 3))
+        } else if arg.is_none() {
+            7
+        } else if al_eq(arg, true) {
+            15
+        } else {
+            true
+        }
+    } else {
+        true
+    }
+}
+
+/// True when AIR instruction `pi` produces a tag-000 word (`(l.shl _ (i k))` with `k >= 3`, or `(l.and _ (i -8))`).
+// local
+fn xav_a64_csp_air_tag0_p(pi: Vec<Val>) -> bool {
+    let op = nth(1, pi);
+    let args = nth(2, pi);
+    if pairp(args) {
+        if (xav_list_len(args) == 2) {
+            if pairp(nth(1, args)) {
+                if (xav_a64_csp_head(nth(1, args)) == "i") {
+                    if al_truthy(&(fixnump(nth(1, nth(1, args))))) {
+                        (
+                            ((op == "l.shl") && (nth(1, nth(1, args)) >= 3)) ||
+                            ((op == "l.and") && ((nth(1, nth(1, args)) & 7) == 0))
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Propagate tag-000 (`b1`) through pure integer arithmetic and block parameters (phis whose non-self incoming args are
+/// all tag-000) in `af`, `rounds` sweeps.
+// local
+fn xav_a64_csp_tag0_prop(af: Vec<Val>, eqv: HashMap<Val, Val>, m: HashMap<Val, Val>, rounds: i64) -> HashMap<Val, Val> {
+    let pm = xav_a64_csp_in_edges_map(al_at(af, 7), 0, al_at(af, 6), HashMap::new());
+    xav_a64_csp_tag0_prop_loop(af, eqv, pm, m, rounds)
+}
+
+/// Build map `target-bid -> list of incoming edge-arg lists` in O(nb + E).
+// local
+fn xav_a64_csp_in_edges_map(succs: Vec<Val>, u: i64, nb: i64, pm: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (u >= nb) {
+        pm
+    } else {
+        xav_a64_csp_in_edges_map(succs, al_wrap((u + 1)), nb, xav_list_fold(
+            (|m: HashMap<Val, Val>, e| -> HashMap<Val, Val> {
+                map_put(m, head(e), cons(tail(e), al_map_get_or(m, head(e), None)))
+            }),
+            pm,
+            al_at(succs, u)
+        ))
+    }
+}
+
+/// Sweep loop of xav-a64-csp-tag0-prop with prebuilt incoming-edge map `pm`.
+// local
+fn xav_a64_csp_tag0_prop_loop(af: Vec<Val>, eqv: HashMap<Val, Val>, pm: HashMap<Val, Val>, m: HashMap<Val, Val>, rounds: i64) -> HashMap<Val, Val> {
+    if (rounds <= 0) {
+        m
+    } else {
+        let m1 = xav_list_fold(
+            (|acc: HashMap<Val, Val>, b| -> HashMap<Val, Val> {
+                xav_list_fold(
+                    (|m2: HashMap<Val, Val>, pi: Vec<Val>| -> HashMap<Val, Val> {
+                        if (pairp(nth(0, pi)) &&
+                            pairp(head(nth(0, pi))) &&
+                            al_truthy(&(xav_a64_csp_air_tag0_op_p(pi, eqv, m2)))) {
+                            map_put(m2, xav_a64_csp_root(eqv, head(head(nth(0, pi))), 16), sym("tag0"))
+                        } else {
+                            m2
+                        }
+                    }),
+                    acc,
+                    al_at(b, 3)
+                )
+            }),
+            m,
+            al_at(af, 1)
+        );
+        let m2 = xav_a64_csp_tag0_phis(af, eqv, pm, m1, 0, al_at(af, 6));
+        xav_a64_csp_tag0_prop_loop(af, eqv, pm, m2, al_wrap((rounds - 1)))
+    }
+}
+
+/// Mark every block parameter of blocks `[bi, nb)` in `af` whose incoming edge arguments (ignoring self-edges) are all
+/// proven tag-000 under `eqv` and `m` as `b1`.
+// local
+fn xav_a64_csp_tag0_phis(af: Vec<Val>, eqv: HashMap<Val, Val>, pm: HashMap<Val, Val>, m: HashMap<Val, Val>, bi: i64, nb: i64) -> HashMap<Val, Val> {
+    if (bi >= nb) {
+        m
+    } else {
+        let ps = al_at(al_at(al_at(af, 10), bi), 2);
+        let ies = al_map_get_or(pm, bi, None);
+        xav_a64_csp_tag0_phis(af, eqv, pm, if (ps.is_none() || ies.is_none()) {
+            m
+        } else {
+            xav_a64_csp_tag0_blk_phis(eqv, ies, m, ps, 0)
+        }, al_wrap((bi + 1)), nb)
+    }
+}
+
+/// Check each block parameter at index `pi` against incoming edge-arg lists `ies` and mark its canonical root as `b1`
+/// when all non-self incoming args are tag-000.
+// local
+fn xav_a64_csp_tag0_blk_phis(eqv: HashMap<Val, Val>, ies: Vec<Val>, m: HashMap<Val, Val>, ps: Vec<Val>, pi: i64) -> HashMap<Val, Val> {
+    if ps.is_none() {
+        m
+    } else {
+        let pnm = xav_a64_csp_root(eqv, head(head(ps)), 16);
+        let m1 = if al_eq(al_map_get_or(m, pnm, None), sym("tag0")) {
+            m
+        } else {
+            {
+                let ok = xav_list_fold(
+                    (|acc: bool, as_| -> bool {
+                        if (!al_truthy(&(acc))) {
+                            None
+                        } else {
+                            let a = (if (pairp(as_) && (pi < xav_list_len(as_))) { nth(pi, as_) } else { None });
+                            let ar = (if symbolp(a) { xav_a64_csp_root(eqv, a.to_string(), 16) } else { "" });
+                            (if (symbolp(a) && (ar == pnm)) { true } else { xav_a64_csp_arg_tag0_p(a, eqv, m) })
+                        }
+                    }),
+                    true,
+                    ies
+                );
+                if al_truthy(&(ok)) {
+                    map_put(m, pnm, sym("tag0"))
+                } else {
+                    m
+                }
+            }
+        };
+        xav_a64_csp_tag0_blk_phis(eqv, ies, m1, tail(ps), al_wrap((pi + 1)))
+    }
+}
+
+/// True when AIR operand `a` is proven tag-000 under `eqv` and `m` (an `(i k)` multiple of 8, or a `tag0`-marked var).
+// local
+fn xav_a64_csp_arg_tag0_p(a: Val, eqv: HashMap<Val, Val>, m: HashMap<Val, Val>) -> bool {
+    if (pairp(a) && (xav_a64_csp_head(a) == "i") && al_truthy(&(fixnump(nth(1, a))))) {
+        ((nth(1, a) & 7) == 0)
+    } else if symbolp(a) {
+        al_eq(al_map_get_or(m, xav_a64_csp_root(eqv, a.to_string(), 16), None), sym("tag0"))
+    } else {
+        None
+    }
+}
+
+/// True when AIR instruction `pi` produces a tag-000 word given known tag-000 map `m`.
+// local
+fn xav_a64_csp_air_tag0_op_p(pi: Vec<Val>, eqv: HashMap<Val, Val>, m: HashMap<Val, Val>) -> bool {
+    let op = nth(1, pi);
+    let args = nth(2, pi);
+    if al_truthy(&(xav_a64_csp_air_tag0_p(pi))) {
+        true
+    } else if (!(pairp(args) && (xav_list_len(args) == 2))) {
+        None
+    } else if al_truthy(&(member(op, vec!["l.add", "l.sub", "l.add.ovf", "l.sub.ovf", "l.or", "l.xor"]))) {
+        if al_truthy(&(xav_a64_csp_arg_tag0_p(nth(0, args), eqv, m))) {
+            xav_a64_csp_arg_tag0_p(nth(1, args), eqv, m)
+        } else {
+            None
+        }
+    } else if (op == "l.mul") {
+        al_or(
+            xav_a64_csp_arg_tag0_p(nth(0, args), eqv, m),
+            || xav_a64_csp_arg_tag0_p(nth(1, args), eqv, m)
+        )
+    } else {
+        None
+    }
+}
+
+/// If block `b` has a single AIR predecessor `p` (from `af[7]`) that has a direct edge to `bid`, return `p -> bid`'s
+/// rename chain, else nil (handles a peephole hoisting an instruction from `b` ahead of `p`'s branch to `bid`).
+// local
+fn xav_a64_csp_pred_edge_ren(ax: Vec<Val>, b: i64, bid: i64) -> Vec<Val> {
+    if (b == bid) {
+        None
+    } else {
+        let af = al_at(ax, 0);
+        let nb = al_at(af, 6);
+        let ps = xav_a64_csp_air_preds(al_at(af, 7), b, 0, nb, None);
+        if (pairp(ps) && tail(ps).is_none()) {
+            let es = al_at(al_at(af, 7), head(ps));
+            if pairp(xav_a64_csp_alist(bid, es)) {
+                vec![xav_a64_csp_edges_ren(ax, es, bid)]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// AIR predecessor block ids of `target` in `succs[i, nb)`, onto `acc`.
+// local
+fn xav_a64_csp_air_preds(succs: Vec<Val>, target: i64, i: i64, nb: i64, acc: Vec<Val>) -> Vec<Val> {
+    if (i >= nb) {
+        acc
+    } else if pairp(xav_a64_csp_alist(target, al_at(succs, i))) {
+        xav_a64_csp_air_preds(succs, target, al_wrap((i + 1)), nb, cons(i, acc))
+    } else {
+        xav_a64_csp_air_preds(succs, target, al_wrap((i + 1)), nb, acc)
+    }
+}
+
+/// True when `(str-x 16 31 0)` at `j` is the backend's 6-instruction far-offset scratch-save sequence
+/// `(sub-i 31 31 16); (str-x 16 31 0); (sub-i/sub-i12 16 29 ...); (str-x _ 16 0); (ldr-x 16 31 0); (add-i 31 31 16)`.
+// local
+fn xav_a64_csp_far_x16_save_p(v: Vec<Val>, j: i64) -> bool {
+    let n = v.len();
+    if (j > 0) {
+        if (al_wrap((j + 4)) < n) {
+            if (al_at(v, al_wrap((j - 1))) == vec![sym("sub-i"), 31, 31, 16]) {
+                if (al_at(v, j) == vec![sym("str-x"), 16, 31, 0]) {
+                    if al_truthy(&(member(head(al_at(v, al_wrap((j + 1)))), vec![sym("sub-i"), sym("sub-i12")]))) {
+                        if (xav_i1(al_at(v, al_wrap((j + 1)))) == 16) {
+                            if (xav_i2(al_at(v, al_wrap((j + 1)))) == 29) {
+                                if al_truthy(&(member(
+                                        head(al_at(v, al_wrap((j + 2)))),
+                                        vec![
+                                            sym("str-x"),
+                                            sym("stur-x"),
+                                            sym("str-d"),
+                                            sym("stur-d"),
+                                            sym("str-w"),
+                                            sym("stur-w"),
+                                            sym("str-b"),
+                                            sym("stur-b"),
+                                            sym("str-h"),
+                                            sym("stur-h")
+                                        ]
+                                    ))) {
+                                    (
+                                        (xav_i2(al_at(v, al_wrap((j + 2)))) == 16) &&
+                                        (
+                                            (al_at(v, al_wrap((j + 3))) == vec![sym("ldr-x"), 16, 31, 0]) &&
+                                            (al_at(v, al_wrap((j + 4))) == vec![sym("add-i"), 31, 31, 16])
+                                        )
+                                    )
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when `(ldr-x 16 31 0)` at `j` is the matching scratch reload of xav-a64-csp-far-x16-save-p.
+// local
+fn xav_a64_csp_far_x16_reload_p(v: Vec<Val>, j: i64) -> bool {
+    (if (j >= 3) { xav_a64_csp_far_x16_save_p(v, al_wrap((j - 3))) } else { None })
+}
+
+/// State after a load `ins` at `j` through an unknown-offset frame base `fpu`: never propagates `fpu` to the loaded
+/// word; propagates `stale` if any tracked frame slot (< 1000000) is stale, `(dp . j)` if any is pointer-bearing, else fresh.
+// local
+fn xav_a64_csp_step_fpu_load(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Vec<Val> {
+    let wm = xav_a64_gpr_write_mask(ins);
+    let fm_d = xav_a64_fp_dest_mask(ins);
+    let ov = al_map_fold((|acc, k: i64, t1| -> Val {
+        if (al_eq(acc, sym("stale")) || (k >= 1000000)) {
+            acc
+        } else if al_eq(t1, sym("stale")) {
+            sym("stale")
+        } else if al_truthy(&(xav_a64_csp_ptr_src_p(t1, al_at(cx, 2), al_at(cx, 6)))) {
+            sym("dp")
+        } else {
+            acc
+        }
+    }), None, al_at(st, 64));
+    if al_eq(ov, sym("stale")) {
+        xav_a64_csp_fresh_loop(
+            xav_a64_csp_fresh_loop(st, wm, 0, 31, 0, sym("stale")),
+            fm_d,
+            0,
+            32,
+            32,
+            sym("stale")
+        )
+    } else {
+        xav_a64_csp_write_fresh(st, wm, fm_d, j, 0, al_eq(ov, sym("dp")))
+    }
+}
+
+/// `'clob` or `'stale` if any 8-byte TC extra-argument word overlapping `[lo, hi)` holds it, else nil.
+// local
+fn xav_a64_csp_tc_ov_tok(fm: HashMap<Val, Val>, lo: i64, hi: i64, def: Val) -> Val {
+    if (lo >= hi) {
+        None
+    } else {
+        let k = xav_a64_csp_tc_key((lo & -8));
+        let t1 = (if (k >= 0) { al_map_get_or(fm, k, def) } else { None });
+        let rest = xav_a64_csp_tc_ov_tok(fm, al_wrap(((lo & -8) + 8)), hi, def);
+        if (al_eq(t1, sym("clob")) || al_eq(rest, sym("clob"))) {
+            sym("clob")
+        } else if (al_eq(t1, sym("stale")) || al_eq(rest, sym("stale"))) {
+            sym("stale")
+        } else {
+            None
+        }
+    }
+}
+
+/// State after a load `ins` at `j` from the thread-context extra-argument area `[x28 + 512 .. 8704)`: reads tracked TC
+/// words or the post-call TC default at key 1000000 (`stale` / `clob` after a call, `unk` before).
+// local
+fn xav_a64_csp_step_tc_load(st: Vec<Val>, ins: Vec<Val>, j: i64, lo: i64, hi: i64) -> Vec<Val> {
+    let op = head(ins);
+    let fm = al_at(st, 64);
+    let def = al_map_get_or(fm, 1000000, sym("unk"));
+    let k = xav_a64_csp_tc_key(lo);
+    if (al_truthy(&(member(op, vec![sym("ldr-x"), sym("ldur-x"), sym("ldar-x"), sym("ldaxr-x")]))) &&
+        (k >= 0)) {
+        xav_a64_csp_gset(st, xav_i1(ins), al_map_get_or(fm, k, def))
+    } else if (al_truthy(&(member(op, vec![sym("ldr-d"), sym("ldur-d")]))) && (k >= 0)) {
+        map_put(st, al_wrap((32 + xav_i1(ins))), al_map_get_or(fm, k, def))
+    } else if (al_eq(op, sym("ldp-off")) && (k >= 0)) {
+        xav_a64_csp_gset(
+            xav_a64_csp_gset(st, xav_i1(ins), al_map_get_or(fm, k, def)),
+            xav_i2(ins),
+            al_map_get_or(fm, al_wrap((k + 8)), def)
+        )
+    } else if (al_eq(op, sym("ldp-d-off")) && (k >= 0)) {
+        map_put(map_put(st, al_wrap((32 + xav_i1(ins))), al_map_get_or(fm, k, def)), al_wrap((32 + xav_i2(ins))), al_map_get_or(fm, al_wrap((k + 8)), def))
+    } else {
+        let wm = xav_a64_gpr_write_mask(ins);
+        let fm_d = xav_a64_fp_dest_mask(ins);
+        let ov = xav_a64_csp_tc_ov_tok(fm, lo, hi, def);
+        if al_truthy(&(member(ov, vec![sym("clob"), sym("stale")]))) {
+            xav_a64_csp_fresh_loop(xav_a64_csp_fresh_loop(st, wm, 0, 31, 0, ov), fm_d, 0, 32, 32, ov)
+        } else {
+            xav_a64_csp_write_fresh(st, wm, fm_d, j, 0, None)
+        }
+    }
+}
+
+/// True for a thread-context address token `(tc . OFF)` or `tcu`.
+// local
+fn xav_a64_csp_tc_tok_p(x: Val) -> bool {
+    (al_eq(x, sym("tcu")) || (pairp(x) && al_eq(head(x), sym("tc"))))
+}
+
+/// True when a GPR of mask `m` (from `r`) holds a thread-context address token.
+// local
+fn xav_a64_csp_mask_tc_p(st: Vec<Val>, m: i64, r: i64) -> bool {
+    if (r >= 31) {
+        None
+    } else if ((!((m & xav_bit(r)) == 0)) && al_truthy(&(xav_a64_csp_tc_tok_p(al_at(st, r))))) {
+        true
+    } else {
+        xav_a64_csp_mask_tc_p(st, m, al_wrap((r + 1)))
+    }
+}
+
+/// True when register `r` (`sp-p`: 31 is sp, else xzr) or its token in `st` is a frame, stack, or TC address.
+// local
+fn xav_a64_csp_addr_reg_p(st: Vec<Val>, r: Val, sp_p: bool) -> bool {
+    if al_truthy(&(fixnump(r))) {
+        if (r == 29) {
+            true
+        } else {
+            if (r == 28) {
+                true
+            } else {
+                al_or(
+                    (if al_truthy(&(sp_p)) { (r == 31) } else { None }),
+                    || {
+                        let t1 = xav_a64_csp_gtok(st, r, sp_p);
+                        al_or(xav_a64_csp_frame_tok_p(t1), || xav_a64_csp_tc_tok_p(t1))
+                    }
+                )
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// Diagnostic when a register-offset (`ldr-r*`/`str-r*`) or atomic store (`stlr-*`/`stlxr-*`/LSE) instruction uses a
+/// frame, stack, or thread-context address register, or nil.
+// local
+fn xav_a64_csp_dyn_addr_err(st: Vec<Val>, ins: Vec<Val>, j: i64) -> Option<String> {
+    let di = xav_a64_dyn_index(ins);
+    let dsb = xav_a64_dyn_store_base(ins);
+    if ((di >= 0) &&
+        (al_truthy(&(xav_a64_csp_addr_reg_p(st, xav_i2(ins), true))) ||
+            al_truthy(&(xav_a64_csp_addr_reg_p(st, di, None))))) {
+        concat("@", j.to_string(), ": register-offset memory access through frame/stack/TC")
+    } else if ((dsb >= 0) && (di < 0) && al_truthy(&(xav_a64_csp_addr_reg_p(st, dsb, true)))) {
+        concat("@", j.to_string(), ": atomic store through frame/stack/TC")
+    } else {
+        None
+    }
+}
+
+/// Drop tracked TC extra-argument keys in `[512, 8704)` whose 8-byte word overlaps `[lo, hi)`.
+// local
+fn xav_a64_csp_tc_drop_ov(fm: HashMap<Val, Val>, lo: i64, hi: i64) -> HashMap<Val, Val> {
+    if (lo >= hi) {
+        fm
+    } else {
+        let k = xav_a64_csp_tc_key((lo & -8));
+        xav_a64_csp_tc_drop_ov((if ((k >= 0) && fm.contains_key(k)) { map_del(fm, k) } else { fm }), al_wrap(((lo & -8) + 8)), hi)
+    }
+}
+
+/// State after a store `ins` to the thread-context extra-argument area `[x28 + lo .. hi)` overlapping `[512, 8704)`:
+/// tracks 8-byte X/D words (single and pair) and drops overlapped TC keys on partial or other stores.
+// local
+fn xav_a64_csp_step_tc_store(st: Vec<Val>, ins: Vec<Val>, lo: i64, hi: i64) -> Vec<Val> {
+    let op = head(ins);
+    let fm = al_at(st, 64);
+    let k = xav_a64_csp_tc_key(lo);
+    let k2 = xav_a64_csp_tc_key(al_wrap((lo + 8)));
+    map_put(st, 64, (if (al_truthy(&(member(op, vec![sym("str-x"), sym("stur-x")]))) && (k >= 0)) { map_put(fm, k, xav_a64_csp_gtok(st, xav_i1(ins), None)) } else { (if (al_truthy(&(member(op, vec![sym("str-d"), sym("stur-d")]))) && (k >= 0)) { map_put(fm, k, al_at(st, al_wrap((32 + xav_i1(ins))))) } else { (if (al_eq(op, sym("stp-off")) && (k >= 0)) { {
+        let m1 = map_put(fm, k, xav_a64_csp_gtok(st, xav_i1(ins), None));
+        if (k2 >= 0) {
+            map_put(m1, k2, xav_a64_csp_gtok(st, xav_i2(ins), None))
+        } else {
+            m1
+        }
+    } } else { (if (al_eq(op, sym("stp-d-off")) && (k >= 0)) { {
+        let m1 = map_put(fm, k, al_at(st, al_wrap((32 + xav_i1(ins)))));
+        if (k2 >= 0) {
+            map_put(m1, k2, al_at(st, al_wrap((32 + xav_i2(ins)))))
+        } else {
+            m1
+        }
+    } } else { xav_a64_csp_tc_drop_ov(fm, lo, hi) }) }) }) }))
+}
+
+/// State after a load `ins` at `j` through an unknown-offset TC base `tcu`: propagates `clob`/`stale` if the post-call
+/// TC default or any tracked TC word (`>= 1000000`) holds it, else fresh.
+// local
+fn xav_a64_csp_step_tcu_load(st: Vec<Val>, ins: Vec<Val>, j: i64) -> Vec<Val> {
+    let wm = xav_a64_gpr_write_mask(ins);
+    let fm_d = xav_a64_fp_dest_mask(ins);
+    let ov = al_map_fold((|acc, k: i64, t1| -> Val {
+        if (al_eq(acc, sym("clob")) || (k < 1000000)) {
+            acc
+        } else if al_eq(t1, sym("clob")) {
+            sym("clob")
+        } else if al_eq(t1, sym("stale")) {
+            sym("stale")
+        } else {
+            acc
+        }
+    }), None, al_at(st, 64));
+    if al_truthy(&(member(ov, vec![sym("clob"), sym("stale")]))) {
+        xav_a64_csp_fresh_loop(xav_a64_csp_fresh_loop(st, wm, 0, 31, 0, ov), fm_d, 0, 32, 32, ov)
+    } else {
+        xav_a64_csp_write_fresh(st, wm, fm_d, j, 0, None)
+    }
+}
+
+/// Memory and generic instructions of xav-a64-csp-step-raw: frame stores and loads through a frame address base, the
+/// 8-byte words of the thread-context extra-argument area (`[x28 + 512 ..]`, kept in the frame map under
+/// xav-a64-csp-tc-key until a call), register-offset and unknown-base frame/TC accesses, any other write fresh.
+// local
+fn xav_a64_csp_step_mem(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Vec<Val> {
+    let ss = xav_a64_csp_store_span(ins);
+    let ls = (if pairp(ss) { None } else { xav_a64_csp_load_span(ins) });
+    let bt = (if pairp(ss) { xav_a64_csp_gtok(st, head(ss), true) } else { (if pairp(ls) { xav_a64_csp_gtok(st, head(ls), true) } else { None }) });
+    let fo = (if (pairp(bt) && al_eq(head(bt), sym("f"))) { tail(bt) } else { None });
+    let tco = (if (pairp(bt) && al_eq(head(bt), sym("tc"))) { tail(bt) } else { (if ((pairp(ss) && (head(ss) == 28)) || (pairp(ls) && (head(ls) == 28))) { 0 } else { None }) });
+    let di = xav_a64_dyn_index(ins);
+    if ((di >= 0) &&
+        (al_truthy(&(xav_a64_csp_addr_reg_p(st, xav_i2(ins), true))) ||
+            al_truthy(&(xav_a64_csp_addr_reg_p(st, di, None))))) {
+        xav_a64_csp_fresh_loop(
+            xav_a64_csp_fresh_loop(st, xav_a64_gpr_write_mask(ins), 0, 31, 0, sym("stale")),
+            xav_a64_fp_dest_mask(ins),
+            0,
+            32,
+            32,
+            sym("stale")
+        )
+    } else if (pairp(ss) && al_truthy(&(fixnump(fo)))) {
+        xav_a64_csp_step_store(st, ins, j, fo, cx)
+    } else if (pairp(ss) &&
+        al_truthy(&(fixnump(tco))) &&
+        (al_wrap((tco + head(tail(ss)))) < 8704) &&
+        (al_wrap((tco + tail(tail(ss)))) > 512)) {
+        xav_a64_csp_step_tc_store(st, ins, al_wrap((tco + head(tail(ss)))), al_wrap((tco + tail(tail(ss)))))
+    } else if (pairp(ls) &&
+        al_truthy(&(fixnump(tco))) &&
+        (al_wrap((tco + head(tail(ls)))) < 8704) &&
+        (al_wrap((tco + al_wrap((head(tail(ls)) + tail(tail(ls)))))) > 512)) {
+        xav_a64_csp_step_tc_load(st, ins, j, al_wrap((tco + head(tail(ls)))), al_wrap((tco + al_wrap((head(tail(ls)) + tail(tail(ls)))))))
+    } else if pairp(ss) {
+        if (al_eq(bt, sym("fpu")) && (!(ins == vec![sym("str-x"), 16, 31, 0]))) {
+            map_put(st, 64, HashMap::new())
+        } else {
+            st
+        }
+    } else if (pairp(ls) && al_truthy(&(fixnump(fo)))) {
+        xav_a64_csp_step_load(st, ins, j, fo, cx)
+    } else if (pairp(ls) && al_eq(bt, sym("fpu"))) {
+        xav_a64_csp_step_fpu_load(st, ins, j, cx)
+    } else if (pairp(ls) && al_eq(bt, sym("tcu"))) {
+        xav_a64_csp_step_tcu_load(st, ins, j)
+    } else if al_truthy(&(xav_a64_csp_clo_env_load_p(st, ins))) {
+        xav_a64_csp_gset(st, xav_i1(ins), sym("gcok"))
+    } else {
+        let src = xav_a64_gpr_val_read_mask(ins);
+        let fsrc = xav_a64_fp_src_mask(ins);
+        xav_a64_csp_write_fresh(
+            st,
+            xav_a64_gpr_write_mask(ins),
+            xav_a64_fp_dest_mask(ins),
+            j,
+            (if pairp(ls) { 0 } else { src }),
+            if (!al_truthy(&(xav_a64_csp_non_ptr_op_p(ins)))) {
+                al_or(
+                    xav_a64_csp_mask_ptr_p(st, src, 0, al_at(cx, 2), al_at(cx, 6)),
+                    || xav_a64_csp_fp_mask_ptr_p(st, fsrc, 0, al_at(cx, 2), al_at(cx, 6))
+                )
+            } else {
+                None
+            }
+        )
+    }
+}
+
+/// State after `stp-pre rt1 rt2 base imm`: canonical frame prologue `(stp-pre 29 30 31 -2)` resets the frame map,
+/// keeping TC words; any other `stp-pre` computes `new-base = tadd(base, imm*8)`, records the stored pair into the
+/// frame map (for `(f . o)`), drops the frame map on `fpu`, or tracks TC extra-arg words for `(tc . o)` / `x28`, then
+/// writes `new-base` back into `base`.
+// local
+fn xav_a64_csp_step_stp_pre(st: Vec<Val>, ins: Vec<Val>) -> Vec<Val> {
+    if (ins == vec![sym("stp-pre"), 29, 30, 31, -2]) {
+        map_put(map_put(map_put(st, 31, sym("unk")), 64, xav_a64_csp_tc_words(al_at(st, 64))), 65, sym("undef"))
+    } else {
+        let base = xav_i3(ins);
+        let off = al_wrap((8 * xav_i4(ins)));
+        let nb = xav_a64_csp_tadd(xav_a64_csp_gtok(st, base, true), off, sym("unk"));
+        let t1 = xav_a64_csp_gtok(st, xav_i1(ins), None);
+        let t2 = xav_a64_csp_gtok(st, xav_i2(ins), None);
+        let tco = (if (pairp(nb) && al_eq(head(nb), sym("tc"))) { tail(nb) } else { (if (base == 28) { off } else { None }) });
+        let s1 = (if (pairp(nb) && al_eq(head(nb), sym("f"))) { {
+            let lo = tail(nb);
+            map_put(st, 64, xav_a64_csp_fm_store(
+                al_at(st, 64),
+                lo,
+                al_wrap((lo + 16)),
+                vec![cons(lo, t1), cons(al_wrap((lo + 8)), t2)]
+            ))
+        } } else { (if al_eq(nb, sym("fpu")) { map_put(st, 64, HashMap::new()) } else { (if (al_truthy(&(fixnump(tco))) && (tco < 8704) && (al_wrap((tco + 16)) > 512)) { {
+            let fm = al_at(st, 64);
+            let k1 = xav_a64_csp_tc_key(tco);
+            let k2 = xav_a64_csp_tc_key(al_wrap((tco + 8)));
+            let m1 = (if (k1 >= 0) { map_put(fm, k1, t1) } else { fm });
+            map_put(st, 64, (if (k2 >= 0) { map_put(m1, k2, t2) } else { m1 }))
+        } } else { st }) }) });
+        if (base == 31) {
+            map_put(s1, 31, nb)
+        } else if (al_truthy(&(fixnump(base))) && (base >= 0) && (base < 31)) {
+            xav_a64_csp_gset(s1, base, nb)
+        } else {
+            s1
+        }
+    }
+}
+
+/// State after `ldp-post rt1 rt2 base imm`: canonical epilogue `(ldp-post 29 30 31 2)` resets the frame map, keeping TC
+/// words; any other `ldp-post` reads `base` before writeback, loads `rt1`/`rt2` from the tracked frame/TC words (or via
+/// `fpu`/`tcu` load semantics so post-safepoint pops propagate `stale`/`clob`), and writes `tadd(base, imm*8)` to `base`.
+// local
+fn xav_a64_csp_step_ldp_post(st: Vec<Val>, ins: Vec<Val>, j: i64, cx: Vec<Val>) -> Vec<Val> {
+    if (ins == vec![sym("ldp-post"), 29, 30, 31, 2]) {
+        map_put(map_put(map_put(map_put(map_put(st, 29, cons(sym("f"), 0)), 30, cons(sym("i"), j)), 31, sym("unk")), 64, xav_a64_csp_tc_words(al_at(st, 64))), 65, sym("unk"))
+    } else {
+        let base = xav_i3(ins);
+        let off = al_wrap((8 * xav_i4(ins)));
+        let b = xav_a64_csp_gtok(st, base, true);
+        let nb = xav_a64_csp_tadd(b, off, sym("unk"));
+        let r1 = xav_i1(ins);
+        let r2 = xav_i2(ins);
+        let tco = (if (pairp(b) && al_eq(head(b), sym("tc"))) { tail(b) } else { (if (base == 28) { 0 } else { None }) });
+        let s1 = (if (pairp(b) && al_eq(head(b), sym("f"))) { {
+            let w = tail(b);
+            let fm = al_at(st, 64);
+            let def = al_at(st, 65);
+            xav_a64_csp_gset(
+                xav_a64_csp_gset(st, r1, al_map_get_or(fm, w, def)),
+                r2,
+                al_map_get_or(fm, al_wrap((w + 8)), def)
+            )
+        } } else { (if al_eq(b, sym("fpu")) { xav_a64_csp_step_fpu_load(st, ins, j, cx) } else { (if (al_truthy(&(fixnump(tco))) && (tco < 8704) && (al_wrap((tco + 16)) > 512)) { {
+            let fm = al_at(st, 64);
+            let def = al_map_get_or(fm, 1000000, sym("unk"));
+            let k1 = xav_a64_csp_tc_key(tco);
+            let k2 = xav_a64_csp_tc_key(al_wrap((tco + 8)));
+            xav_a64_csp_gset(
+                xav_a64_csp_gset(st, r1, (if (k1 >= 0) { al_map_get_or(fm, k1, def) } else { cons(sym("i"), j) })),
+                r2,
+                (if (k2 >= 0) { al_map_get_or(fm, k2, def) } else { cons(sym("i"), j) })
+            )
+        } } else { (if al_eq(b, sym("tcu")) { xav_a64_csp_step_tcu_load(st, ins, j) } else { (if (base == 31) { xav_a64_csp_step_fpu_load(st, ins, j, cx) } else { xav_a64_csp_write_fresh(st, xav_a64_gpr_write_mask(ins), 0, j, 0, None) }) }) }) }) });
+        if (base == 31) {
+            map_put(s1, 31, nb)
+        } else if (al_truthy(&(fixnump(base))) && (base >= 0) && (base < 31)) {
+            xav_a64_csp_gset(s1, base, nb)
+        } else {
+            s1
+        }
+    }
+}
+
+/// Diagnostic for non-canonical `stp-pre` / `ldp-post` through an unknown-offset frame (`fpu`) or TC (`tcu`) base, or
+/// a non-canonical `ldp-post` reading an uninitialized frame slot below `x29`, or nil.
+// local
+fn xav_a64_csp_pp_err(st: Vec<Val>, ins: Vec<Val>, j: i64, nn: i64) -> Option<String> {
+    let op = head(ins);
+    if (al_eq(op, sym("stp-pre")) && (!(ins == vec![sym("stp-pre"), 29, 30, 31, -2]))) {
+        let nb = xav_a64_csp_tadd(xav_a64_csp_gtok(st, xav_i3(ins), true), al_wrap((8 * xav_i4(ins))), sym("unk"));
+        if al_eq(nb, sym("fpu")) {
+            concat("@", j.to_string(), ": store through an x29-derived register of unknown offset")
+        } else if al_eq(nb, sym("tcu")) {
+            concat("@", j.to_string(), ": store through a thread-context register of unknown offset")
+        } else {
+            None
+        }
+    } else if (al_eq(op, sym("ldp-post")) && (!(ins == vec![sym("ldp-post"), 29, 30, 31, 2]))) {
+        let b = xav_a64_csp_gtok(st, xav_i3(ins), true);
+        if (al_eq(b, sym("fpu")) && (!(ins == vec![sym("ldp-post"), 9, 30, 31, 2]))) {
+            concat("@", j.to_string(), ": load through an x29-derived register of unknown offset")
+        } else if al_eq(b, sym("tcu")) {
+            concat("@", j.to_string(), ": load through a thread-context register of unknown offset")
+        } else if (pairp(b) &&
+            al_eq(head(b), sym("f")) &&
+            (tail(b) < 0) &&
+            (al_eq(al_map_get_or(al_at(st, 64), tail(b), al_at(st, 65)), sym("undef")) ||
+                ((al_wrap((tail(b) + 8)) < 0) &&
+                    al_eq(al_map_get_or(al_at(st, 64), al_wrap((tail(b) + 8)), al_at(st, 65)), sym("undef"))))) {
+            concat("@", j.to_string(), ": load of ", (if al_truthy(&(xav_a64_csp_in_fp_p(tail(b), nn))) { "a GC" } else { "a raw" }), " frame slot [x29 - ", (al_wrap((0 - tail(b)))).to_string(), "] that no store on some path to it writes")
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+

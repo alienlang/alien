@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Static type errors in unreachable def- helpers are still reported when tree-shaking drops the helper.
+(def- dead ((x i64)) -> i64 (cat x "a"))
+(def main () -> i64 42)

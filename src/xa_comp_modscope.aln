@@ -1,0 +1,887 @@
+;;; xa_comp_modscope.aln -- Module-scope trait-capture checks and the printed module privacy record.
+;;; Split out of src/xa_comp_mod.aln (Wave R0 size ratchet): the call-head scanner that decides which names a
+;;; `(module ...)` body actually binds and calls, the merged module-scope bind map the trait checks use, and the
+;;; `(__xa_mod_priv_meta ...)` record that carries a module's privacy map through cached whole-program text and
+;;; cross-unit `.xme` expansions.
+
+;; Lowercase method names of the `(trait ...)` forms in a module body, as an AVL set.
+(def xa-mod-own-trait-methods (body acc)
+  (if (null (pairp body))
+    acc
+    (xa-mod-own-trait-methods (cdr body)
+      (if (equal (xa-mpm-head (car body)) "trait")
+        (xa-mpm-put-syms (xa-mod-spec-heads (xa-list-tail-safe (car body) 2) nil nil) acc)
+        acc))))
+
+;; Method names a trait body declares: a signature names itself by its head, a default method by the name after
+;; `def`, while a `:super` keyword and the supertrait spec that follows it name no method at all.
+(def xa-mod-spec-heads (ms skip acc)
+  (if (null (pairp ms))
+    acc
+    (let* ((x (car ms))
+           (kw (and (symbolp x) (not (null x)) (xa-mod-kw-name-p (str x))))
+           (nm (if (or skip kw) nil (xa-mod-trait-elem-name x))))
+      (xa-mod-spec-heads (cdr ms) kw (if (null nm) acc (cons nm acc))))))
+
+;; Method name of one trait body element, or nil when it declares none.
+(def xa-mod-trait-elem-name (x)
+  (cond
+    ((null (pairp x)) nil)
+    ((null (symbolp (car x))) nil)
+    ((xa-str-in (string-downcase (str (car x))) "def" "def-" "defun" "defun-local")
+     (xa-def-hdr-name (xa-list-nth-safe x 1)))
+    ((>= (string-find (str (car x)) "/" 0) 0) nil)
+    (t (car x))))
+
+;; Whether a symbol name is a keyword (`:super`).
+(def xa-mod-kw-name-p (s)
+  (and (> (len s) 1) (equal (sub s 0 1) ":")))
+
+;; Tail of `x` after `n` elements, or nil when the structure runs out (improper lists included).
+(def xa-list-tail-safe (x n)
+  (cond
+    ((null (pairp x)) nil)
+    ((<= n 0) x)
+    (t (xa-list-tail-safe (cdr x) (- n 1)))))
+
+;; Element `n` of `x`, or nil when `x` is shorter or improper.
+(def xa-list-nth-safe (x n)
+  (let ((tl (xa-list-tail-safe x n)))
+    (if (pairp tl) (car tl) nil)))
+
+;; Adds the lowercase names a `let`-style binding list binds to `bnd`, typed binders `((name T) init)` included.
+(def xa-mod-uses-bind-names (bs bnd)
+  (if (null (pairp bs))
+    bnd
+    (xa-mod-uses-bind-names (cdr bs) (xa-mod-uses-bind-one (xa-mod-uses-bind-name (car bs)) bnd))))
+
+;; The name one binding pair binds, plain `(name init)` or typed `((name T) init)`, or nil.
+(def xa-mod-uses-bind-name (b)
+  (if (null (pairp b))
+    nil
+    (let ((h (car b)))
+      (cond
+        ((and (symbolp h) (not (null h))) h)
+        ((and (pairp h) (symbolp (car h)) (not (null (car h)))) (car h))
+        (t nil)))))
+
+;; Adds one binder name to `bnd`.
+(def xa-mod-uses-bind-one (nm bnd)
+  (if (null nm) bnd (xa-avl-put (string-downcase (str nm)) t bnd)))
+
+;; Adds every lowercase symbol of a parameter list or match pattern to `bnd`.
+(def xa-mod-uses-pat-names (stk bnd)
+  (if (null stk)
+    bnd
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((and (symbolp x) (not (null x))) (xa-mod-uses-pat-names rem (xa-avl-put (string-downcase (str x)) t bnd)))
+        ((pairp x) (xa-mod-uses-pat-names (cons (car x) (cons (cdr x) rem)) bnd))
+        (t (xa-mod-uses-pat-names rem bnd))))))
+
+;; Pushes each element of `xs` onto the call-head work stack under binder set `bnd`.
+(def xa-mod-uses-push (xs bnd stk)
+  (if (null (pairp xs))
+    stk
+    (xa-mod-uses-push (cdr xs) bnd (cons (cons (car xs) bnd) stk))))
+
+;; Pushes each clause body of a `match` (`patp`: under the pattern's variables, never its constructor head) or of a
+;; `case` (its keys are data, and bind nothing).
+(def xa-mod-uses-clauses (cs bnd patp stk)
+  (if (null (pairp cs))
+    stk
+    (xa-mod-uses-clauses (cdr cs) bnd patp
+      (let ((c (car cs)))
+        (if (null (pairp c))
+          stk
+          (xa-mod-uses-push (xa-list-tail-safe c 1)
+            (if patp (xa-mod-uses-pat-names (xa-mod-pat-vars (car c)) bnd) bnd)
+            (if patp (xa-mod-uses-push (xa-mpat-dflt-exprs (car c)) bnd stk) stk)))))))
+
+;; The variable positions of a match pattern: every element but a constructor head, which names a data variant.
+(def xa-mod-pat-vars (p)
+  (if (and (pairp p) (symbolp (car p)) (not (null (car p))))
+    (xa-list-tail-safe p 1)
+    (list p)))
+
+;; Lowercase names called in head position by the work stack's expressions, as an AVL set. Lexically bound names
+;; (parameters, `let` / `bind` / `lambda` / `match` binders) and quoted data never count: only a call of a free name
+;; can be captured by a module-scope binding of that name. Threading steps (`->>`, `->`) name functions in argument
+;; position, and `quasiquote` templates are code wherever they unquote, so both are scanned.
+(def xa-mod-uses-loop (stk acc)
+  (if (null stk)
+    acc
+    (let* ((it (car stk))
+           (x (car it))
+           (bnd (cdr it))
+           (rem (cdr stk))
+           (hn (if (pairp x) (xa-mpm-head x) "")))
+      (cond
+        ((null (pairp x)) (xa-mod-uses-loop rem acc))
+        ((xa-str-in hn "quote" "__xa_vec_lit") (xa-mod-uses-loop rem acc))
+        ((equal hn "quasiquote")
+         (xa-mod-uses-loop (xa-mod-uses-push (xa-chk-push-qq-unq-raw (list (cons (xa-list-nth-safe x 1) 0)) nil) bnd rem) acc))
+        ((xa-str-in hn "let" "let*" "par-let")
+         (xa-mod-uses-loop (xa-mod-uses-let x hn bnd rem) acc))
+        ((xa-str-in hn "lambda" "bind" "mv-let")
+         (xa-mod-uses-loop
+           (xa-mod-uses-push (xa-list-tail-safe x (if (equal hn "lambda") 2 3))
+             (xa-mod-uses-pat-names (list (xa-list-nth-safe x 1)) bnd)
+             (if (equal hn "lambda") rem (xa-mod-uses-push (list (xa-list-nth-safe x 2)) bnd rem)))
+           acc))
+        ((xa-str-in hn "match" "recv-match")
+         (xa-mod-uses-loop
+           (xa-mod-uses-clauses (xa-list-tail-safe x 2) bnd t (xa-mod-uses-push (list (xa-list-nth-safe x 1)) bnd rem))
+           acc))
+        ((equal hn "case")
+         (xa-mod-uses-loop
+           (xa-mod-uses-clauses (xa-list-tail-safe x 2) bnd nil (xa-mod-uses-push (list (xa-list-nth-safe x 1)) bnd rem))
+           acc))
+        ((equal hn "cond") (xa-mod-uses-loop (xa-mod-uses-cond-clauses (xa-list-tail-safe x 1) bnd rem) acc))
+        ((xa-str-in hn "->>" "->") (xa-mod-uses-loop (xa-mod-uses-steps (xa-list-tail-safe x 1) bnd rem) acc))
+        (t
+         (let* ((h (car x))
+                (nm (if (and (symbolp h) (not (null h))) (string-downcase (str h)) nil))
+                (acc2 (if (or (null nm) (not (null (xa-sb-has-p nm bnd)))) acc (xa-avl-put nm t acc))))
+           (xa-mod-uses-loop (xa-mod-uses-push (if (pairp h) x (xa-list-tail-safe x 1)) bnd rem) acc2)))))))
+
+;; Pushes a `let` family form: the body sees every binder, while a `let*` initializer sees only the binders before
+;; it and a `let` or `par-let` initializer only the outer ones.
+(def xa-mod-uses-let (x hn bnd rem)
+  (let* ((bs (xa-list-nth-safe x 1))
+         (nb (xa-mod-uses-bind-names bs bnd)))
+    (xa-mod-uses-let-inits bs (equal hn "let*") bnd (xa-mod-uses-push (xa-list-tail-safe x 2) nb rem))))
+
+;; Pushes each initializer of a binding list under the binders in scope for it.
+(def xa-mod-uses-let-inits (bs seq bnd stk)
+  (if (null (pairp bs))
+    stk
+    (xa-mod-uses-let-inits (cdr bs) seq
+      (if seq (xa-mod-uses-bind-one (xa-mod-uses-bind-name (car bs)) bnd) bnd)
+      (xa-mod-uses-push (xa-list-tail-safe (car bs) 1) bnd stk))))
+
+;; Pushes the steps of a `->>` / `->` chain: a bare symbol step names the function the chain calls.
+(def xa-mod-uses-steps (xs bnd stk)
+  (if (null (pairp xs))
+    stk
+    (xa-mod-uses-steps (cdr xs) bnd
+      (if (and (symbolp (car xs)) (not (null (car xs))))
+        (cons (cons (list (car xs)) bnd) stk)
+        (cons (cons (car xs) bnd) stk)))))
+
+;; Pushes every element of each `cond` clause: a clause is a test plus body forms, never a call.
+(def xa-mod-uses-cond-clauses (cs bnd stk)
+  (if (null (pairp cs))
+    stk
+    (xa-mod-uses-cond-clauses (cdr cs) bnd (if (pairp (car cs)) (xa-mod-uses-push (car cs) bnd stk) stk))))
+
+;; Body forms of a definition: the `-> <type>` return annotation and the effect tags that follow it name types and
+;; effects, not calls, so the scanner starts after them.
+(def xa-mod-def-body (rest)
+  (cond
+    ((null (pairp rest)) nil)
+    ((and (symbolp (car rest)) (equal (str (car rest)) "->")) (xa-mod-def-body (xa-list-tail-safe rest 2)))
+    ((xa-mod-eff-form-p (car rest)) (xa-mod-def-body (cdr rest)))
+    (t rest)))
+
+;; Whether a form is an effect tag (`!io`) or a list of them.
+(def xa-mod-eff-form-p (x)
+  (cond
+    ((and (symbolp x) (not (null x))) (xa-mod-bang-name-p (str x)))
+    ((and (pairp x) (symbolp (car x)) (not (null (car x)))) (xa-mod-bang-name-p (str (car x))))
+    (t nil)))
+
+;; Whether a symbol name starts with `!`.
+(def xa-mod-bang-name-p (s)
+  (and (> (len s) 1) (equal (sub s 0 1) "!")))
+
+;; Adds the lowercase parameter names of a definition header's parameter list to `bnd`.
+(def xa-mod-uses-param-names (ps bnd)
+  (if (null (pairp ps))
+    bnd
+    (xa-mod-uses-param-names (cdr ps)
+      (let ((p (car ps)))
+        (cond
+          ((and (symbolp p) (not (null p))) (xa-avl-put (string-downcase (str p)) t bnd))
+          ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (xa-avl-put (string-downcase (str (car p))) t bnd))
+          (t bnd))))))
+
+;; Call heads of one module-body form: a definition's body under its parameter names, an impl block's methods, or a
+;; top-level expression. A `defmacro` body is walked raw (every symbol of a template can become a call head), and
+;; declarations and `import` / `export` clauses name nothing the body calls.
+(def xa-mod-form-uses (f acc)
+  (let ((hn (xa-mpm-head f)))
+    (cond
+      ((xa-str-in hn "import" "export" "type") acc)
+      ((xa-str-in hn "struct" "defstruct")
+       (xa-mod-uses-loop (xa-mod-uses-specs (xa-list-tail-safe f 2) nil nil) acc))
+      ((equal hn "data") (xa-mod-uses-loop (xa-mod-uses-variant-specs (xa-list-tail-safe f 2) nil) acc))
+      ((equal hn "trait") (xa-mod-trait-uses (xa-list-tail-safe f 2) acc))
+      ((and (equal hn "defmacro") (pairp (cdr f))) (xa-mpm-sym-set-loop (list (xa-list-tail-safe f 2)) acc))
+      ((and (xa-str-in hn "def" "def-" "defun" "defun-local") (pairp (cdr f)))
+       (let ((bnd (xa-mod-uses-param-names (xa-list-nth-safe f 2) nil)))
+         (xa-mod-uses-loop
+           (xa-mod-uses-push (xa-mod-def-body (xa-list-tail-safe f 3)) bnd
+             (xa-mod-uses-specs (xa-list-nth-safe f 2) bnd nil))
+           acc)))
+      ((and (equal hn "impl") (pairp (cdr f))) (xa-mod-impl-uses (xa-list-tail-safe f 2) acc))
+      (t (xa-mod-uses-loop (list (cons f nil)) acc)))))
+
+;; Pushes the refinement predicate of each `(name type pred ...)` spec: a predicate is code, a type is not.
+(def xa-mod-uses-specs (ps bnd stk)
+  (if (null (pairp ps))
+    stk
+    (xa-mod-uses-specs (cdr ps) bnd
+      (if (pairp (car ps)) (xa-mod-uses-push (xa-list-tail-safe (car ps) 2) bnd stk) stk))))
+
+;; Pushes the refinement predicates of every variant's fields in a `data` declaration.
+(def xa-mod-uses-variant-specs (vs stk)
+  (if (null (pairp vs))
+    stk
+    (xa-mod-uses-variant-specs (cdr vs)
+      (if (pairp (car vs)) (xa-mod-uses-specs (xa-list-tail-safe (car vs) 1) nil stk) stk))))
+
+;; Call heads of the default method bodies a trait declaration carries; its signatures declare no calls.
+(def xa-mod-trait-uses (ms acc)
+  (if (null (pairp ms))
+    acc
+    (xa-mod-trait-uses (cdr ms)
+      (if (and (pairp (car ms)) (symbolp (car (car ms)))
+               (xa-str-in (string-downcase (str (car (car ms)))) "def" "def-" "defun" "defun-local"))
+        (xa-mod-form-uses (car ms) acc)
+        acc))))
+
+;; Call heads of an impl block's method definitions.
+(def xa-mod-impl-uses (ms acc)
+  (if (null (pairp ms))
+    acc
+    (xa-mod-impl-uses (cdr ms) (if (pairp (car ms)) (xa-mod-form-uses (car ms) acc) acc))))
+
+;; Call heads of a whole module body.
+(def xa-mod-body-uses (body acc)
+  (if (null (pairp body))
+    acc
+    (xa-mod-body-uses (cdr body) (xa-mod-form-uses (car body) acc))))
+
+;; Adds each name of `ks` the module body calls to `acc` as `name -> "<what> in module <mname>"`, skipping the
+;; methods of its own traits (`own`), which shadow a top-level trait's method of the same name by design; `pfx` is
+;; nil for the body's own definitions and macros or the module an unqualified import binds `ks` from.
+(def xa-mod-scope-binds (ks own uses pfx mname acc)
+  (if (null ks)
+    acc
+    (xa-mod-scope-binds (cdr ks) own uses pfx mname
+      (if (or (xa-sb-has-p (car ks) own) (null (xa-sb-has-p (car ks) uses)))
+        acc
+        (xa-avl-put (car ks)
+          (cat (if (null pfx) (cat "the definition of " (car ks)) (cat "imported " (cat pfx (cat "/" (car ks)))))
+            (cat " in module " mname))
+          acc)))))
+
+;; Adds the names each unqualified `(import ...)` clause of a module body binds and calls (`:only` names, or every
+;; export when there is neither `:as` nor `:only`) to `acc` through `xa-mod-scope-binds`.
+(def xa-mod-import-binds (body modmap uses mname acc)
+  (if (null (pairp body))
+    acc
+    (let* ((f (car body))
+           (tname (if (and (equal (xa-mpm-head f) "import") (pairp (cdr f)) (symbolp (nth 1 f)))
+                    (string-downcase (str (nth 1 f)))
+                    nil))
+           (mhit (if (null tname) nil (xa-avl-get tname modmap)))
+           (expmap (if (null mhit) nil (nth 0 (cdr mhit))))
+           (opts (if (null mhit) nil (xa-mod-parse-imp-opts (cdr (cdr f)) tname expmap nil nil nil)))
+           (ks (if (or (null opts) (not (null (nth 0 opts))))
+                 nil
+                 (xa-avl-keys-stk (list (if (nth 2 opts) (nth 1 opts) expmap)) nil))))
+      (xa-mod-import-binds (cdr body) modmap uses mname (xa-mod-scope-binds ks nil uses tname mname acc)))))
+
+;; Every unqualified name the `(module ...)` bodies of `forms` bind and call, merged into one map
+;; `name -> "<what> in module <m>"` for the trait-method capture checks.
+(def xa-mod-scope-binds-all (forms modmap acc)
+  (if (null (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (mname (if (and (equal (xa-mpm-head f) "module") (pairp (cdr f)) (symbolp (nth 1 f)))
+                    (string-downcase (str (nth 1 f)))
+                    nil))
+           (mhit (if (null mname) nil (xa-avl-get mname modmap)))
+           (body (if (null mhit) nil (cdr (cdr f))))
+           (uses (if (null mhit) nil (xa-mod-body-uses body nil))))
+      (xa-mod-scope-binds-all (cdr forms) modmap
+        (if (null uses)
+          acc
+          (xa-mod-import-binds body modmap uses mname
+            (xa-mod-scope-binds (xa-avl-keys-stk (list (nth 1 (cdr mhit))) nil)
+              (xa-mod-own-trait-methods body nil) uses nil mname acc)))))))
+
+;; Module-scope bindings of a unit's own modules, collected before macro expansion flattens them so every wave's
+;; macro-generated top-level `(trait ...)` is checked against them too (`xa-umac-chk-scope-traits`).
+(def xa-mod-scope-bind-map (forms ifm)
+  (let* ((outer-types (xa-mod-ifm-types ifm nil))
+         (seed-mods (xa-mod-ifm-mods ifm nil))
+         (global-types (xa-mod-prescan-types forms outer-types))
+         (global-decls (xa-mod-put-tdecls (xa-avl-keys-stk (list global-types) nil) global-types nil))
+         (mod-exptyps (xa-mod-prescan-mod-exptyps forms
+                        (xa-mod-seed-exptyps (xa-avl-keys-stk (list seed-mods) nil) seed-mods nil)))
+         (col (xa-mod-collect-loop forms seed-mods nil nil nil global-decls mod-exptyps)))
+    (xa-mod-scope-binds-all forms (nth 0 col) nil)))
+
+;; A trait method visible in a module body (a top-level trait's, or one a sibling interface seeds) may not be called
+;; there under a name an unqualified binding of that body takes (a definition, a macro or an unqualified import),
+;; exactly as at the top level: the binding would silently capture the call.
+(def xa-mod-chk-scope-traits (forms ifm modmap)
+  (let ((binds (if (null modmap) nil (xa-mod-scope-binds-all forms modmap nil))))
+    (if (null binds) t (xa-umac-chk-scope-traits (if (null ifm) forms (xa-append-fast forms ifm)) binds))))
+
+;; Rejects any top-level trait of `forms`, written or emitted by a macro wave, whose method name a module-scope
+;; binding of `binds` takes and calls.
+(def xa-umac-chk-scope-traits (forms binds)
+  (if (null binds)
+    t
+    (let ((hit (xa-tr-macro-hit (xa-mod-trait-forms forms nil) binds)))
+      (if (null hit)
+        t
+        (error (cat "Trait error: method " (cat (car hit) (cat " of trait " (cat (cdr hit)
+          (cat " collides with " (cdr (xa-avl-get (car hit) binds))))))))))))
+
+;; The top-level `(trait ...)` forms and seeded `__xa_trait_meta` records of `forms`, in order.
+(def xa-mod-trait-forms (forms acc)
+  (if (null (pairp forms))
+    (reverse acc)
+    (let ((hn (xa-mpm-head (car forms))))
+      (xa-mod-trait-forms (cdr forms)
+        (if (xa-str-in hn "trait" "__xa_trait_meta" "__xa_trait_meta2") (cons (car forms) acc) acc)))))
+
+;; Union the unit's written module privacy with its authenticated expansion metadata; written ownership wins.
+(def xa-mod-unit-privmap (forms ifm xme)
+  (let ((own (if (xa-mod-has-forms-p forms) (cdr (xa-mod-unit-iface forms ifm)) nil)))
+    (if (null xme) own (xa-mod-priv-union (xa-avl-keys-stk (list xme) nil) xme own))))
+
+;; Adds the entries of `src` that `dst` does not already own.
+(def xa-mod-priv-union (ks src dst)
+  (if (null ks)
+    dst
+    (xa-mod-priv-union (cdr ks) src
+      (if (null (xa-avl-get (car ks) dst)) (xa-avl-put (car ks) (cdr (xa-avl-get (car ks) src)) dst) dst))))
+
+;; Write privacy, optional vector aliases, and optional module interface metas in the authenticated XME payload.
+(def xa-mod-privmeta-src-ex (privmap aliases mod-metas)
+  (if (and (null privmap) (null aliases) (null mod-metas))
+    nil
+    (let ((pm (list 'quote (xa-mod-priv-alist (xa-avl-keys-stk (list privmap) nil) privmap nil))))
+      (cond
+        ((not (null mod-metas))
+         (list '__xa_mod_priv_meta pm (list 'quote aliases) (list 'quote (xa-xao-mod-metas-to-entries mod-metas nil))))
+        ((null aliases)
+         (list '__xa_mod_priv_meta pm))
+        (t
+         (list '__xa_mod_priv_meta pm (list 'quote aliases)))))))
+
+;; Write privacy and optional vector aliases only in the authenticated XME payload, never ordinary source text.
+(def xa-mod-privmeta-src (privmap aliases)
+  (xa-mod-privmeta-src-ex privmap aliases nil))
+
+;; `((name . owner) ...)` of a privacy map, in canonical key order.
+(def xa-mod-priv-alist (ks privmap acc)
+  (if (null ks)
+    (reverse acc)
+    (xa-mod-priv-alist (cdr ks) privmap (cons (cons (car ks) (cdr (xa-avl-get (car ks) privmap))) acc))))
+
+;; Whether `forms` carry a top-level privacy record.
+(def xa-mod-has-privmeta-p (forms)
+  (cond
+    ((null (pairp forms)) nil)
+    ((equal (xa-mpm-head (car forms)) "__xa_mod_priv_meta") t)
+    (t (xa-mod-has-privmeta-p (cdr forms)))))
+
+;; Decode authenticated XME records into `(list forms privmap mod-metas)` with shared vector identity restored.
+(def xa-mod-xao-xme-meta (forms)
+  (if (null (xa-mod-has-privmeta-p forms))
+    (list forms nil nil)
+    (xa-mod-xao-privmeta-loop forms nil nil nil nil)))
+
+;; Decode the authenticated XME records, returning `(forms . privmap)` with shared vector identity restored.
+(def xa-mod-xao-privmeta (forms)
+  (let ((r (xa-mod-xao-xme-meta forms)))
+    (cons (nth 0 r) (nth 1 r))))
+
+;; Separate metadata from code before restoring aliases; ordinary compiler entry points reject the record.
+(def xa-mod-xao-privmeta-loop (forms pm aliases mods acc)
+  (if (null (pairp forms))
+    (list (xa-xme-restore-aliases (reverse acc) aliases) pm mods)
+    (let ((f (car forms)))
+      (if (equal (xa-mpm-head f) "__xa_mod_priv_meta")
+        (let* ((a (xa-list-nth-safe f 2))
+               (m (xa-list-nth-safe f 3))
+               (nmods (if (and (pairp m) (eq (car m) 'quote))
+                        (xa-append-fast mods (xa-xao-read-pre-mods (xa-list-nth-safe m 1) nil))
+                        mods)))
+          (xa-mod-xao-privmeta-loop (cdr forms) (xa-mod-priv-from-src (xa-list-nth-safe f 1) pm)
+            (if (and (pairp a) (eq (car a) 'quote)) (xa-list-nth-safe a 1) aliases) nmods acc))
+        (xa-mod-xao-privmeta-loop (cdr forms) pm aliases mods (cons f acc))))))
+
+;; Rebuilds a privacy map from the `((name . owner) ...)` alist a printed record carries; entries of any other shape
+;; are ignored, and a hand-written record can only make more names private, never fewer.
+(def xa-mod-priv-from-src (x pm)
+  (xa-mod-priv-put-alist (if (and (equal (xa-mpm-head x) "quote") (pairp (cdr x))) (xa-list-nth-safe x 1) x) pm))
+
+;; Accumulating half of `xa-mod-priv-from-src`.
+(def xa-mod-priv-put-alist (al pm)
+  (if (null (pairp al))
+    pm
+    (xa-mod-priv-put-alist (cdr al)
+      (let ((e (car al)))
+        (if (and (pairp e) (stringp (car e)) (stringp (cdr e)))
+          (xa-avl-put (car e) (cdr e) pm)
+          (error "Module error: malformed module privacy record"))))))
+
+;; Leading `(module ...)` forms of `forms` and the forms after them: `(mods . rest)`.
+(def xa-mpp-split (forms acc)
+  (if (and (pairp forms) (equal (xa-mpm-head (car forms)) "module"))
+    (xa-mpp-split (cdr forms) (cons (car forms) acc))
+    (cons (reverse acc) forms)))
+
+;; True when no form of `forms` is a `(module ...)` declaration.
+(def xa-mpp-no-mods-p (forms)
+  (cond
+    ((null (pairp forms)) t)
+    ((equal (xa-mpm-head (car forms)) "module") nil)
+    (t (xa-mpp-no-mods-p (cdr forms)))))
+
+;; Body forms of module `mname` without the definitions the reference expansion pruned (`mname/name` absent from
+;; `rdefs`, e.g. helpers only its macros called).
+(def xa-mpp-keep-defs (body mname rdefs acc)
+  (if (null (pairp body))
+    (reverse acc)
+    (let ((nm (xa-umac-any-def-name (car body))))
+      (xa-mpp-keep-defs (cdr body) mname rdefs
+        (if (and (not (null nm)) (null (xa-avl-get (cat mname (cat "/" nm)) rdefs))) acc (cons (car body) acc))))))
+
+;; Header clauses with the macro names of `mset` dropped from every `(export ...)`: the expansion consumed the macros.
+(def xa-mpp-hdrs (hdrs mset acc)
+  (if (null hdrs)
+    (reverse acc)
+    (let ((f (car hdrs)))
+      (xa-mpp-hdrs (cdr hdrs) mset
+        (cons (if (equal (xa-mpm-head f) "export") (cons (car f) (xa-mpp-drop-syms (cdr f) mset nil)) f) acc)))))
+
+;; Elements of `syms` other than symbols naming a key of `mset`.
+(def xa-mpp-drop-syms (syms mset acc)
+  (if (null (pairp syms))
+    (reverse acc)
+    (xa-mpp-drop-syms (cdr syms) mset
+      (if (and (symbolp (car syms)) (not (null (car syms)))
+               (not (null (xa-avl-get (string-downcase (str (car syms))) mset))))
+        acc
+        (cons (car syms) acc)))))
+
+;; Expands a module body's own macros in isolation, as Tier 1 does (`xa-mpm-body-prep`, the waves, `xa-mpm-body-post`),
+;; returning `(t . expanded-body)`, or nil when any step rejects the body.
+(def xa-mpp-expand-body (body) (!try !jit)
+  (let ((pr (xa-try (lambda () (xa-mpm-body-prep body)))))
+    (if (not (equal (at pr 0) 'ok))
+      nil
+      (let ((res (xa-umac-run-pass-try-mpm body (at pr 1) 0 nil (xa-umac-total-fuel) nil nil
+                   (xa-mpm-sym-set-loop (list body) nil))))
+        (if (null (car res))
+          nil
+          (let ((po (xa-try (lambda () (xa-mpm-body-post (car (cdr res)) (cdr (cdr res)))))))
+            (if (equal (at po 0) 'ok) (cons t (at po 1)) nil)))))))
+
+;; Module form `mf` with its own macros expanded inside its body and the definitions the reference expansion pruned
+;; dropped (`xa-mpp-keep-defs`), or nil when its body cannot be expanded on its own.
+(def xa-mpp-module (mf rdefs) (!try !jit)
+  (let ((sp (xa-try (lambda () (xa-mpm-split-body (cdr (cdr mf)) nil nil)))))
+    (if (not (equal (at sp 0) 'ok))
+      nil
+      (let* ((hdrs (car (at sp 1)))
+             (body (cdr (at sp 1)))
+             (mset (xa-mpm-macro-names body nil))
+             (eb (if (null mset) (cons t body) (xa-mpp-expand-body body))))
+        (if (null eb)
+          nil
+          (cons 'module (cons (nth 1 mf)
+                          (xa-append-fast (xa-mpp-hdrs hdrs mset nil)
+                            (xa-mpp-keep-defs (cdr eb) (string-downcase (str (nth 1 mf))) rdefs nil)))))))))
+
+;; `xa-mpp-module` of every leading module form, `(t . modules)`, or nil if any of them fails.
+(def xa-mpp-modules (mods rdefs acc) (!try !jit)
+  (if (null mods)
+    (cons t (reverse acc))
+    (let ((m2 (xa-mpp-module (car mods) rdefs)))
+      (if (null m2) nil (xa-mpp-modules (cdr mods) rdefs (cons m2 acc))))))
+
+;; `(import <mod> :only ())` for each module of `mods`: canonical qualified access with no unqualified binding.
+(def xa-mpp-imports (mods acc)
+  (if (null mods)
+    (reverse acc)
+    (xa-mpp-imports (cdr mods) (cons (list 'import (nth 1 (car mods)) ':only nil) acc))))
+
+;; `xs` without its first `n` elements.
+(def xa-mpp-drop (xs n)
+  (if (or (<= n 0) (null (pairp xs))) xs (xa-mpp-drop (cdr xs) (- n 1))))
+
+;; Module-preserving source of `forms0` equal (up to gensym numbering) to its flattened reference expansion `ref`, or
+;; nil: the leading modules stay `(module ...)` forms (own macros expanded inside, as in Tier 1), the rest comes from
+;; `ref`. Flattened text loses the privacy only `__xa_mod_priv_meta` gives struct/data/trait helpers, so a Tier-2
+;; cached build of it would export what the direct build keeps private; macro-free programs print the same way, so a
+;; Tier-1 pre-expanded bundle and its uncached original give identical `--expand-macros` text.
+(def xa-mpp-source (forms0 ref) (!try !jit)
+  (let* ((forms (xa-norm-vec-lits forms0))
+         (sp (xa-mpp-split forms nil))
+         (mods (car sp))
+         (mr (if (or (null mods) (null (xa-mpp-no-mods-p (cdr sp))))
+               nil
+               (xa-mpp-modules mods (xa-mpm-def-names ref nil) nil)))
+         (fr (if (null mr) nil (xa-try (lambda () (xa-mpm-flatten (cdr mr)))))))
+    (if (or (null fr) (not (equal (at fr 0) 'ok)))
+      nil
+      (let* ((cand (xa-append-fast (cdr mr) (xa-append-fast (xa-mpp-imports mods nil) (xa-mpp-drop ref (xa-list-len (at fr 1))))))
+             (txt (xa-fmt-src-prog-loop cand nil (xa-std-lparen) (xa-std-rparen)))
+             (chk (xa-try (lambda ()
+                            (let ((back (xa-norm-vec-lits (xa-std-parse-lisp txt))))
+                              (if (xa-umac-has-defmacro-p back) nil (xa-expand-program back)))))))
+        (if (and (equal (at chk 0) 'ok) (not (null (at chk 1)))
+                 (xa-mpm-alpha-eq (xa-norm-vec-lits ref) (xa-norm-vec-lits (at chk 1))))
+          txt
+          nil)))))
+
+;; The private `(name . owning-module)` a lowercase name resolves to in `privmap`, or nil. An impl helper
+;; `__xat_impl_*` is as private as the trait it implements, and a specialization or check copy
+;; `<mod>/<fn>__xat_<suffix>` as its template `<mod>/<fn>`, so a macro synthesizing such a name reaches nothing
+;; the module keeps private.
+(def xa-mod-priv-hit (low privmap)
+  (let ((hit (xa-avl-get low privmap)))
+    (if (not (null hit))
+      (cons low (cdr hit))
+      (let* ((tr (xa-tr-helper-trait low))
+             (cut (if (null tr) (xa-tr-last-xat low 0 -1) -1)))
+        (cond
+          ((not (null tr)) (if (< (string-find tr "/" 0) 0) nil (xa-mod-priv-hit tr privmap)))
+          ((and (> cut 0) (>= (string-find low "/" 0) 0)) (xa-mod-priv-hit (sub low 0 cut) privmap))
+          (t nil))))))
+
+;; Drops the `__xa_trait_meta` / impl records of traits a module keeps private, so a sibling unit never sees (or can
+;; name) a trait its owner does not export. A private trait named in a public signature stays visible so that
+;; signature keeps typechecking, matched by its full `<module>/<trait>` name: an unrelated public type of the same
+;; base name must not republish it.
+(def xa-xif-pub-trait-metas (metas privmap sig-types acc)
+  (cond
+    ((null privmap) metas)
+    ((null (pairp metas)) (reverse acc))
+    (t
+     (let* ((m (car metas))
+            (nm (if (and (pairp m) (pairp (cdr m)) (stringp (nth 1 m))) (string-downcase (nth 1 m)) nil))
+            (keep (or (null nm)
+                      (null (xa-mod-priv-hit nm privmap))
+                      (not (null (xa-sb-has-p nm sig-types))))))
+       (xa-xif-pub-trait-metas (cdr metas) privmap sig-types (if keep (cons m acc) acc))))))
+
+;; Print the canonical macro expansion for tooling, preserving module structure when possible.
+(def xa-expand-program-source (forms0) (!try !jit)
+  (xa-expand-program-source-mode forms0 nil))
+
+;; Return only the nocache marker when the expansion cannot be safely read back for compilation.
+(def xa-expand-program-source-cacheable (forms0) (!try !jit)
+  (xa-expand-program-source-mode forms0 t))
+
+;; Share the source printer, but let tooling request text even when flattening loses privacy or vector identity.
+(def xa-expand-program-source-mode (forms0 cacheable) (!try !jit)
+  (let* ((fp (xa-expand-program-pm forms0 nil))
+         (forms (car fp)))
+    (cond
+      ((null forms) "")
+      ((and cacheable (xa-esq-loop forms (map))) ";; xa-nocache: shared vector literal\n")
+      (t
+       (let ((mp (xa-mpp-source forms0 forms)))
+         (if (stringp mp)
+           mp
+           (let ((loses-p (xa-mod-flat-drops-privacy-p forms (cdr fp))))
+             (if (and cacheable loses-p)
+               ";; xa-nocache: flattened module privacy\n"
+               (cat (if loses-p (xa-mod-nocache-marker) "")
+                 (xa-fmt-src-prog-loop forms nil (xa-std-lparen) (xa-std-rparen)))))))))))
+
+;; Whether flattening `forms` loses privacy the expansion knew: a definition keeps it as `defun-local`, but a
+;; `struct`, `data`, `trait` or `impl` declaration of a module with private names expands into helpers only the
+;; privacy map can mark, so text carrying one is not reusable.
+(def xa-mod-flat-drops-privacy-p (forms privmap)
+  (if (null privmap)
+    nil
+    (xa-mod-flat-decl-p forms (xa-mod-priv-owners (xa-avl-keys-stk (list privmap) nil) privmap nil))))
+
+;; The set of modules that own a private name.
+(def xa-mod-priv-owners (ks privmap acc)
+  (if (null ks)
+    acc
+    (xa-mod-priv-owners (cdr ks) privmap (xa-avl-put (cdr (xa-avl-get (car ks) privmap)) t acc))))
+
+;; Whether any flattened declaration belongs to a module of `owners`.
+(def xa-mod-flat-decl-p (forms owners)
+  (cond
+    ((null (pairp forms)) nil)
+    ((xa-mod-decl-owner-p (car forms) owners) t)
+    (t (xa-mod-flat-decl-p (cdr forms) owners))))
+
+;; Whether one form declares a `struct`, `data`, `trait` or `impl` owned by a module of `owners`.
+(def xa-mod-decl-owner-p (f owners)
+  (let* ((hn (xa-mpm-head f))
+         (hdr (if (xa-str-in hn "struct" "defstruct" "data" "trait" "impl") (xa-list-nth-safe f 1) nil))
+         (nm0 (if (pairp hdr) (car hdr) hdr))
+         (nm (if (and (symbolp nm0) (not (null nm0))) (string-downcase (str nm0)) nil))
+         (sl (if (null nm) -1 (xa-mod-last-slash nm 0 -1))))
+    (and (> sl 0) (not (null (xa-sb-has-p (sub nm 0 sl) owners))))))
+
+;; Leading comment line marking printed source whose module privacy the flattening dropped: the CLI never caches it.
+(def xa-mod-nocache-marker ()
+  ";; xa-mod-flat: module privacy is not preserved in this flattened expansion; not cacheable\n")
+
+;; Checks a symbol against `privmap` (through `xa-mod-priv-hit`) and raises a privacy error if referenced from
+;; outside its owning module.
+(def xa-mod-priv-fail (low privmap ownmod)
+  (let ((hit (xa-mod-priv-hit low privmap)))
+    (if (or (null hit) (and (not (null ownmod)) (equal (cdr hit) ownmod)))
+      t
+      (let* ((nm (car hit))
+             (sl (xa-mod-last-slash nm 0 -1))
+             (mem (if (< sl 0) nm (sub nm (+ sl 1) (len nm)))))
+        (error (cat "Module error: symbol " (cat mem (cat " is not exported by module " (cdr hit)))))))))
+
+;; Program frontend expansion returning `(forms . privmap)`: the privacy map of this unit's `(module ...)` forms, or
+;; the one a cached or cross-unit expansion carried in its `(__xa_mod_priv_meta ...)` record, so the caller can
+;; localize the struct, data and trait helpers that `xa-prep-forms-opts` generates after this point.
+(def xa-expand-program-pm (forms0 ifm) !jit
+  (if (xa-umac-has-defmacro-p forms0)
+    (xa-expand-user-macros-pm forms0 nil ifm)
+    (let* ((forms (xa-norm-vec-lits forms0))
+           (spm nil)
+           (_chk (xa-check-no-internal-ops forms))
+           (_chkx (xa-umac-chk-no-xam-defs forms))
+           (_nchk (xa-mod-chk-nested-modimp forms))
+           (hasm (xa-mod-has-forms-p forms)))
+      (if (null hasm)
+        (cons (xa-nt-desugar-forms forms) spm)
+        (let* ((ex (xa-expand-modules-if (xa-nt-desugar-forms forms) ifm))
+               (pm (nth 1 (xa-mod-find-privmeta ex nil nil nil nil))))
+          (cons (xa-mod-enforce-privs ex) (if (null pm) spm pm)))))))
+
+;; Shares the frontend with standalone builds while keeping XIF type names visible during module flattening.
+(def xa-expand-program-if (forms0 ifm) !jit
+  (car (xa-expand-program-pm forms0 ifm)))
+
+;; Rejects a top-level `(trait (Name ...) ...)` that a macro wave produced (or a module macro left in a `__xa_mod_top`
+;; wrapper) whose name an unqualified top-level import binds, exactly as module flattening rejects a written one.
+(def xa-umac-chk-trait-names (forms unqual)
+  (if (or (null unqual) (null (pairp forms)))
+    t
+    (let* ((f0 (car forms))
+           (f (if (and (equal (xa-mpm-head f0) "__xa_mod_top") (pairp (cdr f0)) (pairp (cdr (cdr f0)))) (nth 2 f0) f0))
+           (hdr (if (and (equal (xa-mpm-head f) "trait") (pairp (cdr f))) (nth 1 f) nil))
+           (tn (if (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (string-downcase (str (car hdr))) nil))
+           (hit (if (null tn) nil (xa-avl-get tn unqual))))
+      (if (null hit)
+        (xa-umac-chk-trait-names (cdr forms) unqual)
+        (error (cat "Module error: top-level definition of " (cat tn (cat " conflicts with imported " (cdr (cdr hit))))))))))
+
+;; The `.xme` variant `alien-link` calls for a unit it compiles from the authenticated macro-expansion cache: only
+;; here is a `(__xa_mod_priv_meta ...)` record read, carrying the privacy of the modules that expansion flattened.
+(def xa-compile-xao-a64-xme (forms objid extforms) (!jit !io !try)
+  (let ((u (xa-xao-unpack-extforms extforms)))
+    (xa-compile-xao-a64-core-fmt forms objid (car u) nil (cdr u) nil t)))
+
+;; `XAO7` sibling of `xa-compile-xao-a64-xme`.
+(def xa-compile-xao7-a64-xme (forms objid extforms) (!jit !io !try)
+  (let ((u (xa-xao-unpack-extforms extforms)))
+    (xa-compile-xao-a64-core-fmt forms objid (car u) nil (cdr u) t t)))
+
+;; The `.xme` variant `alien-link` calls for a unit it compiles from the authenticated macro-expansion cache: only
+;; here is a `(__xa_mod_priv_meta ...)` record read, carrying the privacy of the modules that expansion flattened.
+(def xa-compile-xao-air-x64-xme (forms objid extforms) (!jit !io !try)
+  (let ((u (xa-xao-unpack-extforms extforms)))
+    (xa-compile-xao-air-x64-core-fmt forms objid (car u) nil (cdr u) nil t)))
+
+;; `XAO7` sibling of `xa-compile-xao-air-x64-xme`.
+(def xa-compile-xao7-air-x64-xme (forms objid extforms) (!jit !io !try)
+  (let ((u (xa-xao-unpack-extforms extforms)))
+    (xa-compile-xao-air-x64-core-fmt forms objid (car u) nil (cdr u) t t)))
+
+;; The `.xme` variant of `xa-xao-iface-with`: reads the privacy record of an authenticated macro expansion.
+(def xa-xao-iface-with-xme (forms0 extforms) (!jit !try)
+  (let* ((_shape (if (or (null extforms) (and (pairp extforms) (null (cdr extforms)))) t (error "Malformed XAO extforms")))
+         (items0 (if (pairp extforms) (car extforms) nil))
+         (_ok (xa-xao-chk-ifitems items0))
+         (items (xa-nte-items items0))
+         (_t18 (xa-tref-chk-items-t18 items nil nil))
+         (ifm (xa-xif-pick-item-metas items nil)))
+    (xa-xao-iface-core forms0 ifm (xa-xif-pick-dbase-pins items nil) (null ifm) t)))
+
+;; The `.xme` variant of `xa-xao-iface`: reads the privacy record of an authenticated macro expansion.
+(def xa-xao-iface-xme (forms0) (!jit !try)
+  (xa-xao-iface-core forms0 nil nil t t))
+
+;; Expanded source contains every vector in print order, plus a sparse list of `(use prior)` aliases for source
+;; objects seen twice. Do not intern equal contents: they only select a bounded identity-lookup bucket.
+(def xa-xme-vec-aliases (forms)
+  (xa-xme-alias-scan (list forms) (map) 0 nil))
+
+;; Match the source printer's raw and normalized vector forms, including quoted and nested data.
+(def xa-xme-vec-p (x)
+  (or (vecp x) (xa-fmt-src-is-veclit-p x)))
+
+;; Return the vector's elements in source order regardless of its representation.
+(def xa-xme-vec-elems (x)
+  (if (vecp x) (xa-xme-raw-elems x (fx- (vec-len x) 1) nil) (cdr x)))
+
+;; Build the sequence of children without recursion on vector depth.
+(def xa-xme-raw-elems (x i acc)
+  (if (fx< i 0) acc (xa-xme-raw-elems x (fx- i 1) (cons (vec-ref x i) acc))))
+
+;; Search only as far as AIR's identity bucket window, keeping the cost bounded even for identical contents.
+(def xa-xme-alias-find (entries x fuel)
+  (cond
+    ((or (null entries) (fx= fuel 0)) nil)
+    ((eq (car (car entries)) x) (cdr (car entries)))
+    (t (xa-xme-alias-find (cdr entries) x (fx- fuel 1)))))
+
+;; Walk the syntax in the same preorder as the source printer: vector before its children, then left to right.
+(def xa-xme-alias-scan (stk seen i aliases)
+  (if (null stk)
+    (reverse aliases)
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((xa-xme-vec-p x)
+         (let* ((key (xa-esq-key x))
+                (ents (get seen key))
+                (hit (xa-xme-alias-find ents x 256))
+                (kids (xa-append-fast (xa-xme-vec-elems x) rest)))
+           (if (null hit)
+             (xa-xme-alias-scan kids (put seen key (cons (cons x i) ents)) (fx+ i 1) aliases)
+             (xa-xme-alias-scan kids seen (fx+ i 1) (cons (list i hit) aliases)))))
+        ((pairp x) (xa-xme-alias-scan (cons (car x) (cons (cdr x) rest)) seen i aliases))
+        (t (xa-xme-alias-scan rest seen i aliases))))))
+
+;; Index the sparse alias records and mark their referenced ordinals as canonical values to retain during re-read.
+(def xa-xme-alias-index (aliases idx prev)
+  (if (null aliases)
+    idx
+    (let ((a (if (pairp aliases) (car aliases) nil)))
+      (if (and (pairp a) (pairp (cdr a)) (null (cdr (cdr a)))
+               (numberp (car a)) (not (f64p (car a))) (numberp (nth 1 a)) (not (f64p (nth 1 a)))
+               (> (car a) prev) (>= (nth 1 a) 0) (< (nth 1 a) (car a)))
+        (let ((prior (nth 1 a)))
+          (xa-xme-alias-index (cdr aliases) (put (put idx prior prior) (car a) prior) (car a)))
+        (error "Malformed XME vector identity metadata")))))
+
+;; Normalize first: normalizing two shared raw vectors separately would rebuild two distinct literal forms again.
+(def xa-xme-restore-aliases (forms aliases)
+  (if (null aliases)
+    forms
+    (xa-xme-restore-loop (list (cons 0 (xa-norm-vec-lits forms))) nil 0
+      (xa-xme-alias-index aliases (map) -1) (map))))
+
+;; Schedule vector children from right to left so the explicit worklist visits them in source order.
+(def xa-xme-restore-kids (rev stk)
+  (if (null rev) stk (xa-xme-restore-kids (cdr rev) (cons (cons 0 (car rev)) stk))))
+
+;; Rebuild just the paths to aliases, retaining the first vector object for each referenced ordinal.
+(def xa-xme-restore-loop (stk vals i pending saved)
+  (if (null stk)
+    (if (fx= (len pending) 0) (car vals) (error "Unresolved XME vector identity metadata"))
+    (let* ((fr (car stk)) (kind (car fr)) (x (cdr fr)) (rest (cdr stk)))
+      (cond
+        ((eq kind 1)
+         (let ((a (nth 1 vals)) (d (car vals)))
+           (xa-xme-restore-loop rest (cons (if (and (eq a (car x)) (eq d (cdr x))) x (cons a d)) (cdr (cdr vals))) i pending saved)))
+        ((eq kind 2)
+         (let* ((ord (nth 0 x)) (orig (nth 1 x)) (kids (nth 2 x))
+                (p (xa-nvl-pop-n (xa-list-len kids) vals nil)) (elems (car p)) (prior (get pending ord)))
+           (cond
+             ((and (not (null prior)) (not (eq ord prior)))
+              (let ((v (get saved prior)))
+                (if (null v) (error "Missing XME vector identity target")
+                  (xa-xme-restore-loop rest (cons v (cdr p)) i (del pending ord) saved))))
+             (t
+              (let ((v (cond ((xa-nvl-same-p elems kids) orig)
+                             ((vecp orig) (apply vec elems))
+                             (t (cons '__xa_vec_lit elems)))))
+                (if (null prior)
+                  (xa-xme-restore-loop rest (cons v (cdr p)) i pending saved)
+                  (xa-xme-restore-loop rest (cons v (cdr p)) i (del pending ord) (put saved ord v))))))))
+        ((xa-xme-vec-p x)
+         (let* ((kids (xa-xme-vec-elems x)) (resume (cons (cons 2 (list i x kids)) rest)))
+           (xa-xme-restore-loop (xa-xme-restore-kids (reverse kids) resume) vals (fx+ i 1) pending saved)))
+        ((pairp x)
+         (xa-xme-restore-loop (cons (cons 0 (car x)) (cons (cons 0 (cdr x)) (cons (cons 1 x) rest))) vals i pending saved))
+        (t (xa-xme-restore-loop rest (cons x vals) i pending saved))))))
+
+;; Expand one XAO unit. Attach literal aliases alongside privacy metadata, leaving its source readable by the linker.
+(def xa-xao-expand-unit-xme (unit-forms prelude-items unit-idx-str) !jit
+  (let* ((res (xa-xao-expand-unit-core unit-forms prelude-items unit-idx-str))
+         ;; Match the ordinary frontend's normalization before observing identity; macro-built raw vectors
+         ;; are rebuilt per occurrence there and must not become aliases just because the XME pass came first.
+         (forms (xa-norm-vec-lits (nth 0 res)))
+         (hdr (cat ";; xao-xme-meta: " (cat (xa-std-format-sexp (list (nth 1 res) (nth 2 res))) "\n")))
+         (meta (xa-mod-privmeta-src-ex (nth 3 res) (xa-xme-vec-aliases forms) (nth 4 res)))
+         (out (if (null meta) forms (xa-append-fast forms (list meta))))
+         (body (if (null out) "" (xa-fmt-src-prog-loop out nil (xa-std-lparen) (xa-std-rparen)))))
+    (cat hdr body)))
+
+;;; ============================================================================
+;;; Macro-Cache Shared-Vector-Datum Guard
+;;; ============================================================================
+
+;; Find identical vector datum `d` in bucket `ents`, returning `'hit`, `'miss`, or `'full` after `lim` entries.
+(def xa-esq-find (ents d lim)
+  (cond
+    ((null ents) 'miss)
+    ((fx<= lim 0) 'full)
+    ((eq (car ents) d) 'hit)
+    (t (xa-esq-find (cdr ents) d (fx- lim 1)))))
+
+;; Count the pairs on `x`'s spine (improper tails allowed) for large-vector bucket keys.
+(def xa-esq-plen (x n)
+  (if (pairp x) (xa-esq-plen (cdr x) (fx+ n 1)) n))
+
+;; Bucket key for a vector datum: compact printed text when <=128 nodes, else element count or spine length.
+(def xa-esq-key (d)
+  (cond
+    ((xa-air-l-small-sexp-p d nil 128) (cat "C:" (xa-std-format-sexp d)))
+    ((vecp d) (cat "V:" (number-to-string (vec-len d))))
+    (t (cat "L:" (number-to-string (xa-esq-plen d 0))))))
+
+;; Check whether `d` is a vector datum (raw vector or `(__xa_vec_lit ...)` form).
+(def xa-esq-vec-p (d)
+  (or (vecp d) (and (pairp d) (symbolp (car d)) (equal (symbol-to-string (car d)) "__xa_vec_lit"))))
+
+;; Record vector datum `d` in `seen`, failing closed (nil) on a duplicate object or a >256-entry equal-content bucket.
+(def xa-esq-note (d seen)
+  (let* ((k (xa-esq-key d))
+         (ents (get seen k)))
+    (if (eq (xa-esq-find ents d 256) 'miss) (put seen k (cons d ents)) nil)))
+
+;; Walk worklist `stk`; t when one quoted or code-position vector datum object is reached from two sites (or hits cap).
+(def xa-esq-loop (stk seen)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rest (cdr stk)))
+      (cond
+        ((vecp x)
+         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        ((not (pairp x)) (xa-esq-loop rest seen))
+        ((and (symbolp (car x)) (equal (symbol-to-string (car x)) "quote") (pairp (cdr x)))
+         (let ((d (car (cdr x))))
+           (if (xa-esq-vec-p d)
+             (let ((s1 (xa-esq-note d seen))) (if (null s1) t (xa-esq-loop rest s1)))
+             (xa-esq-loop rest seen))))
+        ((xa-esq-vec-p x)
+         (let ((s1 (xa-esq-note x seen))) (if (null s1) t (xa-esq-loop rest s1))))
+        (t (xa-esq-loop (cons (car x) (cons (cdr x) rest)) seen))))))
+
+;; Enforces module privacy on `(__xa_uniq kind expr (quote T))`, checking the type quote only when `chk-types-p` is set.
+(def xa-mod-chk-priv-uniq (args rem privmap ownmod chk-types-p)
+  (let* ((_tok (if (and chk-types-p (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))))
+                 (xa-mod-chk-priv-quote (list (nth 2 args)) privmap ownmod)
+                 t))
+         (next (if (and (pairp args) (pairp (cdr args))) (cons (nth 1 args) rem) rem)))
+    (xa-mod-chk-priv-loop-ex next privmap ownmod chk-types-p)))

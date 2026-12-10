@@ -1,0 +1,108 @@
+;;; Seeded bounded hostile-input properties for Wave 7 HTTP parsers and request codecs.
+(import result :as res)
+(import compress_bytes :as b)
+(import deflate :as df)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import web.compress_req :as dec)
+
+;; Reproduce each failing vector from a small deterministic seed.
+(def- step ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Choose punctuation, separators, case and whitespace used by the header grammars.
+(def- noise ((x i64) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc
+    (let* ((y (step x)) (alphabet "*W/w\"\t, ;=._-q0123459abcdefghijkABCDEFGH"))
+      (noise y (fx- n 1) (cat acc (bytes-byte (byte alphabet (fxmod (fxshr y 16) (len alphabet)))))))))
+
+;; Report the parser and exact reproduction seed on failure.
+(def- check ((label str) (seed i64) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label " at seed " (str seed)))))
+
+;; Preserve offered-coding and field-joining invariants under arbitrary lists.
+(def- header-properties ((x i64) (s str)) -> bool
+  (let* ((a (if (fx= (fxand x 3) 0) "GZip;q=0, *" s)) (c (if (fx= (fxand x 1) 0) "br, deflate;q=1.001" s))
+         (offer (list (hc/CodingGzip) (hc/CodingDeflate)))
+         (coding (hc/coding-token (hc/ae-negotiate (hc/ae-parse (list a c)) offer)))
+         (coalesced (hc/coding-token (hc/ae-negotiate (hc/ae-parse (list (cat a "," c))) offer)))
+         (hs (list (cons "VaRy" a) (cons "vary" c) (cons "Other" s)))
+         (vary (hc/vary-merge hs (list "Accept-Encoding"))))
+    (and (check "Accept-Encoding field coalescing" x (equal coding coalesced))
+         (check "unoffered coding" x (not (null (member coding (list "gzip" "deflate" "identity")))))
+         (check "Vary canonical and idempotent" x (and (fx= (len (hc/header-values vary "vary")) 1)
+           (equal (hc/header-values vary "other") (list s)) (equal (hc/vary-merge vary (list "Accept-Encoding")) vary))))))
+
+;; Accepted entity tags must round trip byte for byte, including weak and quoted-comma forms.
+(def- tags-property ((tags (list hc/EtagTag))) -> bool
+  (or (null tags)
+      (let* ((t0 (car tags)) (tag (hc/etag-parse (hc/etag-render t0))))
+        (and (not (null tag)) (hc/etag-weak-eq t0 tag) (eq (hc/etagtag-weak t0) (hc/etagtag-weak tag))
+             (tags-property (cdr tags))))))
+
+;; Malformed If-None-Match is safe for GET and rejected for unsafe methods.
+(def- conditional-properties ((x i64) (s str)) -> bool
+  (let* ((prefix (if (fx= (fxand x 1) 0) "W/\"a,b\"" "w/\"a,b\""))
+         (l (hc/if-list-parse (list prefix s))) (state (hc/CondPresent nil)))
+    (check "If-list semantics" x
+      (match l
+        ((hc/IfTags tags) (tags-property tags))
+        ((hc/IfMalformed) (and
+           (match (hc/cond-eval "GET" (hc/IfAbsent) l state) ((hc/CondProceed) t) (_ nil))
+           (match (hc/cond-eval "PUT" (hc/IfAbsent) l state) ((hc/CondBadRequest) t) (_ nil))))
+        (_ nil)))))
+
+;; Exercise allowed combinations, duplicate checks, and bounded seconds deterministically.
+(def- cc-properties ((x i64)) -> bool
+  (let* ((n (fx- (fxmod x 31536002) 1))
+         (ds (list (hc/CcMaxAge n) (hc/CcImmutable) (if (fx= (fxand x 3) 0) (hc/CcNoStore) (hc/CcPrivate))))
+         (valid (and (fx>= n 1) (not (fx= (fxand x 3) 0)))))
+    (check "Cache-Control builder" x
+      (match (hc/cache-control-build ds)
+        ((res/Ok value) (and valid (equal value (cat "private, max-age=" (str n) ", immutable"))
+                            (match (hc/cache-control-build (reverse ds)) ((res/Ok other) (equal other value)) (_ nil))))
+        ((res/Err _) (not valid))))))
+
+;; Flip one varied bit, truncate at a varied offset, or retain an unmodified control stream.
+(def- mutate ((s str) (x i64)) -> str
+  (let* ((at (fxmod (fxshr x 4) (len s))) (bit (fxshl 1 (fxand (fxshr x 18) 7))))
+    (case (fxmod x 5)
+      ((0) s) ((1) (sub s 0 at))
+      (else (cat (sub s 0 at) (bytes-byte (fxxor (byte s at) bit)) (sub s (fx+ at 1) (len s)))))))
+
+;; Validate stacked spellings equivalently across repeated and coalesced field lines.
+(def- req ((headers (list (pair str str))) (body str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "POST" "/test" "" "localhost" headers (vec) (wt/ReqBytes body) "" "" 0 "fuzz"))
+
+;; Every output is bounded, with exact rewritten framing, and invalid encodings fail closed.
+(def- decode-properties ((p dec/ReqDecodePlan) (x i64) (name str) (stream str) (known str) (s str)) -> bool
+  (let* ((payload (mutate stream x)) (hdr (if (fx= (fxand x 3) 0) s name))
+         (good (dec/req-decode p (req (list (cons "Content-Encoding" name)) payload)))
+         (stacks (dec/req-decode-body p (req (list (cons "Content-Encoding" "Identity, gzip") (cons "content-encoding" hdr)) ""))))
+    (and (check "Content-Encoding validated before empty body" x (match stacks
+           ((hc/BodyReject status _ _) (if (equal (wt/trim-ows hdr) "") (fx= status 400) (or (fx= status 400) (fx= status 415)))) (_ nil)))
+         (check "compressed body bounds" x (match good
+           ((dec/ReqDecoded r)
+            (match (wt/webreq-body r)
+              ((wt/ReqBytes out) (and (fx<= (len out) 256) (null (wt/req-header-get r "content-encoding"))
+                                      (equal (wt/req-headers-all r "content-length") (list (str (len out))))
+                                      (or (not (equal payload stream)) (equal out known)))) (_ nil)))
+           ((dec/ReqDecodeReject status _ _) (and (not (equal payload stream)) (or (fx= status 400) (fx= status 413))))
+           (_ nil))))))
+
+;; Drive every parser on each iteration and rotate through all three compressed formats.
+(def- loop ((i i64) (x i64) (p dec/ReqDecodePlan) (fixtures (vec str)) (body str)) -> i64
+  (if (fx= i 1500) i
+    (let* ((next (step x)) (s (noise next (fxmod (fxshr next 13) 130) ""))
+           (k (fxmod i 3)) (name (at (vec "gzip" "deflate" "zstd") k)))
+      (if (and (header-properties next s) (conditional-properties next s) (cc-properties next)
+               (decode-properties p next name (at fixtures k) body s))
+        (loop (fx+ i 1) next p fixtures body) (error "FAIL: Wave 7 fuzz")))))
+
+;; Keep encoded bodies small and deterministic so assertion failures are reproducible without fixture files.
+(def main () -> i64
+  (let ((body (b/repeat-byte 65 128)))
+    (match (dec/req-decode-cfg-validate (dec/make-reqdecodecfg 1024 256 100 8
+             (list (hc/CodingGzip) (hc/CodingDeflate) (hc/CodingZstd)) 8388608))
+      ((res/Ok plan) (loop 0 20261207 plan (vec (df/gzip-compress body) (df/zlib-compress body)
+                       (cat (bytes-u32 4247762216) (bytes-u32 67338272) (sub (bytes-u32 16640) 0 2))) body))
+      ((res/Err e) (error e)))))

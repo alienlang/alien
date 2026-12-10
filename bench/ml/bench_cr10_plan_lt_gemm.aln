@@ -1,0 +1,341 @@
+;;; bench/ml/bench_cr10_plan_lt_gemm.aln -- CR10-W1 A100 benchmark: POP_LT_GEMM plan op vs unfused GEMM epilogues.
+;;;
+;;; One CUDA daemon (ALIEN_ML_PLAN_CGRAPH=1: every PLAN_RUN step replays one auto-captured CUDA Graph) runs each
+;;; workload as an unfused plan and as the plan ml.plan_lt_fuse rewrites into LT_GEMM ops, in ABBA rounds
+;;; (median wall time per PLAN_RUN step, one RPC included). Every fused result is first checked against the
+;;; unfused result (fail-closed, BF16 tolerance):
+;;;   flagship  the CR8 Flagship-shaped BF16 infer stack (B 256 sequences of 128 tokens, D 256 = 4 heads x 64,
+;;;             TBE + HSTU + LayerNorm + MLP 256 -> 1024 -> 256) as raw plan lines; fuse-plan-lines folds
+;;;             GEMM -> FILL -> bias + SiLU kernel into one LT_GEMM silu_bias (fused sm_80 mma kernel)
+;;;   mlp_relu  4-layer BF16 autocast MLP (M 8192, 1024 -> 1024 x 4, f32 biases, ReLU) through
+;;;   mlp_silu  ml-plan-compile-opts! with LT_GEMM fusion off vs on (and the same with SiLU)
+;;;
+;;; Run from the repo root on a CUDA host inside your exclusive GPU allocation:
+;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_cr10_plan_lt_gemm.aln --bin /tmp/b && /tmp/b --call main
+;;; Env: ALIEN_ML_RT_BIN (prebuilt daemon, else rt-build-daemon), ALIEN_BENCH_ROUNDS (default 3), ALIEN_BENCH_ITERS
+;;;      (steps per measurement, default 20), ALIEN_BENCH_PARTS (comma list of flagship, mlp; default all),
+;;;      ALIEN_BENCH_OUT (optional JSON results path).
+
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.mixed_precision :as mp)
+(import ml.exec_rt :as xr)
+(import ml.plan_lt_fuse :as plf)
+(import ml.cuda_ln_warp :as lw)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the benchmark with a label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "bench_cr10_plan_lt_gemm: " label))))
+
+;; Unwraps (ok . v) or raises with the daemon error.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "bench_cr10_plan_lt_gemm " label ": " (format-sexp r)))))
+
+;; Positive integer environment setting or the default.
+(def- env-int ((name str) (dflt i64)) -> i64 !exec
+  (let ((v (s/parse-int-strict (sh/getenv-or name (str dflt))))) (if (or (null v) (fx<= v 0)) dflt v)))
+
+;; LCG step for deterministic data.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n f32 values in (-scale, scale).
+(def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
+  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 7)) scale))
+
+;; Tail loop of rnd.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
+      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+;; i64-vec of n values (i * step) or LCG ids below m (step 0).
+(def- ivec ((n i64) (step i64) (m i64)) -> i64-vec
+  (ivec-fill! (i64-vec-make n 0) 0 n step m (lcg 5)))
+
+;; Tail loop of ivec.
+(def- ivec-fill! ((v !i64-vec) (i i64) (n i64) (step i64) (m i64) (x i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (let (((v1 !i64-vec) (put v i (if (fx> step 0) (fx* i step) (fxmod (fxshr x 5) m)))))
+      (ivec-fill! v1 (fx+ i 1) n step m (lcg x)))))
+
+;; Uploads values as dt (f32 or bf16).
+(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (ok (cat "upload " (str dt)) (if (eq dt 'bf16) (rt/rt-upload-bf16 sess v) (rt/rt-upload-f32 sess v))))
+
+;; Frees handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Median of a list of f64.
+(def- median ((xs (list f64))) -> f64
+  (let* ((v (s/sort-f64s xs)) (n (length v)))
+    (if (fx= n 0) 0.0 (nth (fx/ n 2) v))))
+
+;; Non-negative f64 with 2 decimals.
+(def- f2 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
+    (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
+
+;; Largest |a[i] - b[i]| relative to max(1, |b[i]|).
+(def- max-rel ((a f32-vec) (b f32-vec) (i i64) (m f64)) -> f64
+  (if (fx>= i (len b))
+    m
+    (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d (f64- x y)) (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+           (ay (if (f64< y 0.0) (f64- 0.0 y) y)) (r (f64/ ad (if (f64> ay 1.0) ay 1.0))))
+      (max-rel a b (fx+ i 1) (if (f64> r m) r m)))))
+
+;; Prints one row (unfused, fused, speedup, op counts) and returns its JSON fragment.
+(def- report ((part str) (a f64) (b f64) (na i64) (nb i64)) -> str !io
+  (let ((sp (if (f64> b 0.0) (f64/ a b) 0.0)))
+    (print (cat "  " part "  unfused " (f2 a) " us (" (str na) " ops)  LT_GEMM " (f2 b) " us (" (str nb) " ops)  speedup "
+                (f2 sp) "x"))
+    (cat "{\"part\":\"" part "\",\"unfused_us\":" (f2 a) ",\"lt_gemm_us\":" (f2 b) ",\"speedup\":" (f2 sp)
+         ",\"unfused_ops\":" (str na) ",\"lt_gemm_ops\":" (str nb) "}")))
+
+;; Median wall time (us) of n PLAN_RUN steps; outputs are freed.
+(def- plan-us ((sess rt/RtSession) (plan i64) (ins (list i64)) (n i64) (acc (list f64))) -> f64 (!io !net !try)
+  (if (fx<= n 0)
+    (median acc)
+    (let* ((t0 (sys-time-ns)) (outs (ok "PLAN_RUN" (rt/rt-plan-run sess plan ins nil))) (t1 (sys-time-ns)))
+      (free-all! sess outs)
+      (plan-us sess plan ins (fx- n 1) (cons (f64/ (f64 (fx- t1 t0)) 1000.0) acc)))))
+
+;; ABBA rounds of two raw plans: (median-a median-b).
+(def- abba ((sess rt/RtSession) (pa i64) (pb i64) (ins (list i64)) (iters i64) (k i64) (xa (list f64)) (xb (list f64)))
+  -> (list f64) (!io !net !try)
+  (if (fx<= k 0)
+    (list (median xa) (median xb))
+    (let* ((m1 (plan-us sess pa ins iters nil)) (m2 (plan-us sess pb ins iters nil))
+           (m3 (plan-us sess pb ins iters nil)) (m4 (plan-us sess pa ins iters nil)))
+      (abba sess pa pb ins iters (fx- k 1) (cons m1 (cons m4 xa)) (cons m2 (cons m3 xb))))))
+
+;; Op count of a daemon plan (PLAN_INFO ops=N).
+(def- plan-ops ((sess rt/RtSession) (plan i64)) -> i64 (!io !net !try)
+  (let* ((info (ok "PLAN_INFO" (rt/rt-plan-info sess plan))) (w (car (s/split-ws info))))
+    (s/parse-int-strict (sub w 4 (len w)))))
+
+;; Asserts a plan replays from its CUDA Graph (captured once, replayed since) and prints its PLAN_INFO.
+(def- check-graph! ((sess rt/RtSession) (label str) (plan i64)) -> bool (!io !net !try)
+  (let ((info (ok "PLAN_INFO" (rt/rt-plan-info sess plan))))
+    (print (cat "  " label ": " info))
+    (check (cat label ": captured once and replayed (" info ")")
+           (and (fx>= (string-find info " captures=1 " 0) 0) (fx< (string-find info " replays=0 " 0) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Flagship-shaped BF16 infer stack (raw plan lines)
+;; ---------------------------------------------------------------------------
+
+;; f32 -> bf16 cast of the TBE output (packed words).
+(def- cast-ast () -> any
+  '(def-kernel cr10_cast_f32_bf16 ((x (slice f32 global)) (y (slice u32 global mut)) (n i64))
+     (:block (256 1 1))
+     (let ((i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+       (if (< i n)
+         (put! y i (bit-or (f32-to-bf16-u32 (at x (* i 2))) (shl (f32-to-bf16-u32 (at x (+ (* i 2) 1))) (cast u32 16))))))))
+
+;; SiLU of an f32 value (2^x approximation).
+(def- silu-expr ((v any)) -> any
+  `(/ ,v (+ 1.0 (exp2-approx (* (- 0.0 ,v) 1.4426950408889634)))))
+
+;; y = SiLU(x + b[column]) over packed bf16 words (the CR8 stack's unfused bias + SiLU kernel).
+(def- bias-silu-ast () -> any
+  `(def-kernel cr10_bias_silu_bf16 ((x (slice u32 global)) (b (slice u32 global)) (y (slice u32 global mut)) (n i64) (fw i64))
+     (:block (256 1 1))
+     (let ((i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+       (if (< i n)
+         (let* ((xw u32 (at x i)) (bw u32 (at b (% i fw)))
+                (a f32 (+ (bf16-u32-to-f32 xw) (bf16-u32-to-f32 bw)))
+                (c f32 (+ (bf16-u32-to-f32 (shr xw (cast u32 16))) (bf16-u32-to-f32 (shr bw (cast u32 16))))))
+           (put! y i (bit-or (f32-to-bf16-u32 ,(silu-expr 'a)) (shl (f32-to-bf16-u32 ,(silu-expr 'c)) (cast u32 16)))))))))
+
+;; Parses, verifies and loads one kernel.
+(def- kload! ((sess rt/RtSession) (label str) (ast any)) -> i64 (!io !fs !net !try)
+  (let ((pk (ok (cat label " parse") (fe/parse-kernel ast))))
+    (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label (gv/verify-kernel pk)) nil)))))
+
+;; Sequences per batch of the Flagship-shaped stack.
+(def- sk-b () -> i64 256)
+;; Tokens per sequence.
+(def- sk-t () -> i64 128)
+;; Tokens in the batch (B x T).
+(def- sk-n () -> i64 32768)
+;; Model width (4 heads x 64).
+(def- sk-d () -> i64 256)
+;; MLP hidden width.
+(def- sk-f () -> i64 1024)
+;; Embedding table rows.
+(def- sk-r () -> i64 50000)
+
+;; Resident BF16 stack handles and kernels.
+(struct Sk (w i64) (ro i64) (lnw i64) (lnb i64) (w1 i64) (b1 i64) (w2 i64) (kc i64) (kl i64) (ks i64))
+
+;; Uploads the BF16 stack.
+(def- sk-up! ((sess rt/RtSession)) -> Sk (!io !fs !fs-ro !net !try)
+  (make-sk (up! sess 'bf16 (rnd 61 (fx* (sk-r) (sk-d)) 0.8)) (ok "ro" (rt/rt-upload-i64 sess (ivec 2 (sk-r) 0)))
+           (up! sess 'bf16 (rnd 62 (sk-d) 1.0)) (up! sess 'bf16 (rnd 63 (sk-d) 0.2))
+           (up! sess 'bf16 (rnd 64 (fx* (sk-d) (sk-f)) 0.06)) (up! sess 'bf16 (rnd 65 (sk-f) 0.3))
+           (up! sess 'bf16 (rnd 66 (fx* (sk-f) (sk-d)) 0.03))
+           (kload! sess "cast" (cast-ast)) (kload! sess "ln" (lw/ln-warp-fwd-ast-dt t 'bf16)) (kload! sess "act" (bias-silu-ast))))
+
+;; "h:<handle>".
+(def- hh ((h i64)) -> str
+  (cat "h:" (str h)))
+
+;; The 10 forward lines (output r:9): TBE_FWD, cast, HSTU_ATTN_FWD, LayerNorm, GEMM, bias + SiLU, GEMM.
+(def- sk-fwd-lines ((k Sk)) -> (list str)
+  (let* ((n (sk-n)) (d (sk-d)) (nd (fx* n d)) (nf (fx* n (sk-f)))
+         (rpb (lw/ln-warp-fwd-rows-per-block-dt 'bf16 n d)) (uc (fx/ nd 2)) (uf (fx/ nf 2)))
+    (list (cat "TBE_FWD " (hh (sk-w k)) " " (hh (sk-ro k)) " p:0 p:1 none " (str n) " 1 " (str d) " 0")
+          (cat "FILL bf16 " (str nd) " 0.0")
+          (fru/fmt-cuda-launch (sk-kc k) (list (fx/ (fx+ uc 255) 256) 1 1) '(256 1 1)
+                               (list "r:f32:r:0" "w:bf16:r:1" (cat "s:i64:" (str uc))))
+          (cat "HSTU_ATTN_FWD r:1 r:1 r:1 p:2 none " (str (sk-b)) " " (str n) " 4 64 " (str (sk-t)) " 0 0.125 0 1")
+          (cat "FILL bf16 " (str nd) " 0.0")
+          (fru/fmt-cuda-launch (sk-kl k) (list (fx/ (fx+ n (fx- rpb 1)) rpb) 1 1) '(32 1 1)
+                               (list "r:bf16:r:3" (cat "r:bf16:" (hh (sk-lnw k))) (cat "r:bf16:" (hh (sk-lnb k)))
+                                     "w:bf16:r:4" (cat "s:i32:" (str d)) (cat "s:f64:" (cdr (fru/format-wire-scalar 'f64 1.0e-5)))
+                                     (cat "s:i32:" (str n)) (cat "s:i32:" (str rpb)) (cat "s:i32:" (str (lw/ln-warp-fwd-lanes-dt 'bf16 d)))))
+          (cat "GEMM r:4 " (hh (sk-w1 k)) " " (str n) " " (str (sk-f)) " " (str d) " 0 0")
+          (cat "FILL bf16 " (str nf) " 0.0")
+          (fru/fmt-cuda-launch (sk-ks k) (list (fx/ (fx+ uf 255) 256) 1 1) '(256 1 1)
+                               (list "r:bf16:r:6" (cat "r:bf16:" (hh (sk-b1 k))) "w:bf16:r:7"
+                                     (cat "s:i64:" (str uf)) (cat "s:i64:" (str (fx/ (sk-f) 2)))))
+          (cat "GEMM r:7 " (hh (sk-w2 k)) " " (str n) " " (str d) " " (str (sk-f)) " 0 0"))))
+
+;; The flagship part: unfused 10-op plan vs the fuse-plan-lines LT_GEMM plan.
+(def- flagship-part ((sess rt/RtSession) (rounds i64) (iters i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((k (sk-up! sess))
+         (idx (ok "ids" (rt/rt-upload-i64 sess (ivec (fx* 8 (sk-n)) 0 (sk-r)))))
+         (bo (ok "bags" (rt/rt-upload-i64 sess (ivec (fx+ (sk-n) 1) 8 0))))
+         (so (ok "seqs" (rt/rt-upload-i64 sess (ivec (fx+ (sk-b) 1) (sk-t) 0))))
+         (lines (sk-fwd-lines k))
+         (fl (plf/fuse-plan-lines lines '(9) (list (cons (sk-ks k) "silu_bias"))))
+         (_n (check "flagship: one LT_GEMM silu_bias fusion" (fx= (plf/ltfused-n-fused fl) 1)))
+         (pu (ok "plan" (rt/rt-plan-create sess 3 '(9) lines)))
+         (pf (ok "plan" (rt/rt-plan-create sess 3 (plf/ltfused-out-regs fl) (plf/ltfused-lines fl))))
+         (ins (list idx bo so))
+         (yu (car (ok "run" (rt/rt-plan-run sess pu ins nil)))) (yf (car (ok "run" (rt/rt-plan-run sess pf ins nil))))
+         (err (max-rel (ok "dl" (rt/rt-download-bf16 sess yf)) (ok "dl" (rt/rt-download-bf16 sess yu)) 0 0.0))
+         (_c (check (cat "flagship: fused vs unfused max rel err " (str err)) (f64< err 0.05)))
+         (_w (list (plan-us sess pu ins 3 nil) (plan-us sess pf ins 3 nil)))
+         (_g (list (check-graph! sess "flagship unfused" pu) (check-graph! sess "flagship LT_GEMM" pf)))
+         (r (abba sess pu pf ins iters rounds nil nil))
+         (row (report "flagship_bf16_infer" (car r) (cadr r) (plan-ops sess pu) (plan-ops sess pf))))
+    (free-all! sess (list yu yf idx bo so (sk-w k) (sk-ro k) (sk-lnw k) (sk-lnb k) (sk-w1 k) (sk-b1 k) (sk-w2 k)))
+    (ok "free" (rt/rt-plan-free sess pu))
+    (ok "free" (rt/rt-plan-free sess pf))
+    (print (cat "  flagship: B=" (str (sk-b)) " x T=" (str (sk-t)) ", D=" (str (sk-d)) ", MLP " (str (sk-d)) "->" (str (sk-f))
+                "->" (str (sk-d)) ", max rel err " (str err)))
+    (list row)))
+
+;; ---------------------------------------------------------------------------
+;; 4-layer BF16 autocast MLP (ml-plan-compile-opts!)
+;; ---------------------------------------------------------------------------
+
+;; Activation by name.
+(def- act ((name sym) (x ten/Tensor)) -> ten/Tensor
+  (if (eq name 'silu) (ops/t-silu x) (ops/t-relu x)))
+
+;; Layers i.. of y = cast_bf16(act(autocast-linear(x, w_i, b_i))).
+(def- mlp-fwd ((ws (list ten/Tensor)) (bs (list ten/Tensor)) (a sym) (x ten/Tensor)) -> ten/Tensor
+  (if (null ws)
+    x
+    (mlp-fwd (cdr ws) (cdr bs) a
+             (ops/t-cast (act a (mp/autocast-linear (mp/make-bf16-policy) x (car ws) (car bs))) 'bf16))))
+
+;; Symbolic plan inputs (bf16 weights, f32 biases) of n layers of width d and their uploaded values.
+(def- mlp-params! ((sess rt/RtSession) (n i64) (d i64) (i i64) (ws (list ten/Tensor)) (bs (list ten/Tensor)) (hs (list i64)))
+  -> (list any) (!io !fs !net !try)
+  (if (fx>= i n)
+    (list (reverse ws) (reverse bs) (reverse hs))
+    (let ((hw (up! sess 'bf16 (rnd (fx+ 70 (fx* 2 i)) (fx* d d) 0.05))) (hb (up! sess 'f32 (rnd (fx+ 71 (fx* 2 i)) d 0.2))))
+      (mlp-params! sess n d (fx+ i 1)
+                   (cons (ten/tensor-symbolic (cat "w" (str i)) 'bf16 (list d d)) ws)
+                   (cons (ten/tensor-symbolic (cat "b" (str i)) 'f32 (list d)) bs)
+                   (cons hb (cons hw hs))))))
+
+;; Reorders (w0 b0 w1 b1 ..) handles, as uploaded, into (w0 w1 .. b0 b1 ..).
+(def- split-wb ((hs (list i64)) (ws (list i64)) (bs (list i64))) -> (list i64)
+  (if (null hs) (append (reverse ws) (reverse bs)) (split-wb (cddr hs) (cons (car hs) ws) (cons (cadr hs) bs))))
+
+;; One MLP workload: LT_GEMM fusion off vs on, results compared, ABBA timed.
+(def- mlp-case ((sess rt/RtSession) (a sym) (rounds i64) (iters i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((m 8192) (d 1024) (pr (mlp-params! sess 4 d 0 nil nil nil))
+         (x (ten/tensor-symbolic "x" 'bf16 (list m d)))
+         (ins (cons x (append (car pr) (cadr pr))))
+         (hs (cons (up! sess 'bf16 (rnd 69 (fx* m d) 1.0)) (split-wb (at pr 2) nil nil)))
+         (y (mlp-fwd (car pr) (cadr pr) a x))
+         (pu (ok "compile" (xr/ml-plan-compile-opts! sess ins (list y) t nil)))
+         (pf (ok "compile" (xr/ml-plan-compile-opts! sess ins (list y) t t)))
+         (ru (ok "run" (rt/rt-plan-run sess (xr/rtplan-plan-id pu) hs nil)))
+         (rf (ok "run" (rt/rt-plan-run sess (xr/rtplan-plan-id pf) hs nil)))
+         (err (max-rel (ok "dl" (rt/rt-download-bf16 sess (car rf))) (ok "dl" (rt/rt-download-bf16 sess (car ru))) 0 0.0))
+         (label (cat "mlp_" (str a) "_bf16"))
+         (_c (check (cat label ": fused vs unfused max rel err " (str err)) (f64< err 0.05)))
+         (_w (list (plan-us sess (xr/rtplan-plan-id pu) hs 3 nil) (plan-us sess (xr/rtplan-plan-id pf) hs 3 nil)))
+         (_g (check-graph! sess (cat label " LT_GEMM") (xr/rtplan-plan-id pf)))
+         (r (abba sess (xr/rtplan-plan-id pu) (xr/rtplan-plan-id pf) hs iters rounds nil nil))
+         (row (report label (car r) (cadr r) (plan-ops sess (xr/rtplan-plan-id pu)) (plan-ops sess (xr/rtplan-plan-id pf)))))
+    (free-all! sess (append hs (append ru rf)))
+    (ok "free" (xr/ml-plan-free! sess pu))
+    (ok "free" (xr/ml-plan-free! sess pf))
+    row))
+
+;; The MLP part (ReLU and SiLU).
+(def- mlp-part ((sess rt/RtSession) (rounds i64) (iters i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let ((r1 (mlp-case sess 'relu rounds iters)))
+    (print "  mlp: M=8192, 4 x (1024 -> 1024), bf16 weights, f32 biases (autocast-linear), plan inputs")
+    (list r1 (mlp-case sess 'silu rounds iters))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; True when name (trimmed entries) appears in names.
+(def- listed ((name str) (names (list str))) -> bool
+  (cond ((null names) nil) ((equal name (s/trim (car names))) t) (t (listed name (cdr names)))))
+
+;; Launcher exporting the daemon environment before exec'ing it.
+(def- launcher! ((dir str) (bin str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-cgraph")))
+    (check "write launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Resolves only a caller-supplied executable or the source-fingerprinted build cache.
+(def- daemon () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Starts the daemon, runs the parts and writes the optional JSON.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (daemon))
+         (dir (sh/mktemp-dir "alien-cr10-bench"))
+         (parts (s/split-str (sh/getenv-or "ALIEN_BENCH_PARTS" "flagship,mlp") ","))
+         (rounds (env-int "ALIEN_BENCH_ROUNDS" 3)) (iters (env-int "ALIEN_BENCH_ITERS" 20))
+         (sess (ok "cuda daemon" (rt/rt-start (launcher! dir bin) "cuda")))
+         (r (xa-try (lambda ()
+                      (print (cat "bench_cr10_plan_lt_gemm: unfused plan vs POP_LT_GEMM plan, GPU "
+                                  (get (ok "INFO" (rt/rt-info sess)) "device_name")))
+                      (append (if (listed "flagship" parts) (flagship-part sess rounds iters) nil)
+                              (if (listed "mlp" parts) (mlp-part sess rounds iters) nil))))))
+    (rt/rt-stop sess)
+    (sh/rm-rf dir)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (let ((out (sh/getenv-or "ALIEN_BENCH_OUT" "")))
+      (if (equal out "") t
+        (sh/write-atomic out (cat "{\"bench\":\"cr10_plan_lt_gemm\",\"results\":[" (string-join (at r 1) ",") "]}\n") 420)))
+    (print "BENCH_CR10_PLAN_LT_GEMM_DONE")
+    0))

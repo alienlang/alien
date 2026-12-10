@@ -1,0 +1,1 @@
+COMPILE-ERROR: return expected (record &open r), got (record &open)

@@ -1,0 +1,2 @@
+;; regress: modes=o1,o2,gc64k,eval
+(def main () (fxshl 1 1000000000000000000000003))

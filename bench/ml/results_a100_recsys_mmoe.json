@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "suite": "a100_recsys_mmoe_vs_pytorch",
+  "provenance": {
+    "date_utc": "2026-12-09T21:55:03Z",
+    "git_commit": "0f3225542",
+    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_recsys_mmoe.aln --out-elf /tmp/bench_mmoe && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_mmoe --call main -- --out /tmp/aln_mmoe.json",
+    "reproduce_merge": "python3 bench/ml/bench_a100_recsys_mmoe_pt.py --alien /tmp/aln_mmoe.json --out bench/ml/results_a100_recsys_mmoe.json"
+  },
+  "hardware": {
+    "gpu": "NVIDIA A100-PG509-200",
+    "vram_gib": 39
+  },
+  "software": {
+    "pytorch_version": "2.8.0+cu128",
+    "cuda_version": "12.8"
+  },
+  "rows": [
+    {
+      "cell": "mmoe_b4096_t4_e6_h512_bf16_fwd",
+      "mode": "fwd",
+      "dtype": "bf16",
+      "batch": 4096,
+      "n_tasks": 4,
+      "n_experts": 6,
+      "hidden": 512,
+      "compile_ms": 1.154141,
+      "alien_us": 63.175106666666665,
+      "pt_eager_us": 227.04688017256558,
+      "pt_cudagraph_us": 221.76393948029727,
+      "speedup_vs_pt_eager": 3.594,
+      "speedup_vs_pt_cudagraph": 3.51
+    },
+    {
+      "cell": "mmoe_b4096_t4_e6_h512_bf16_train",
+      "mode": "train",
+      "dtype": "bf16",
+      "batch": 4096,
+      "n_tasks": 4,
+      "n_experts": 6,
+      "hidden": 512,
+      "compile_ms": 0.633126,
+      "alien_us": 173.49062,
+      "pt_eager_us": 508.82794021163136,
+      "pt_cudagraph_us": 492.5340902991593,
+      "speedup_vs_pt_eager": 2.933,
+      "speedup_vs_pt_cudagraph": 2.839
+    },
+    {
+      "cell": "mmoe_b4096_t7_e6_h512_bf16_fwd",
+      "mode": "fwd",
+      "dtype": "bf16",
+      "batch": 4096,
+      "n_tasks": 7,
+      "n_experts": 6,
+      "hidden": 512,
+      "compile_ms": 0.24115,
+      "alien_us": 73.70836,
+      "pt_eager_us": 231.85448022559285,
+      "pt_cudagraph_us": 195.32731035724282,
+      "speedup_vs_pt_eager": 3.146,
+      "speedup_vs_pt_cudagraph": 2.65
+    },
+    {
+      "cell": "mmoe_b4096_t7_e6_h512_bf16_train",
+      "mode": "train",
+      "dtype": "bf16",
+      "batch": 4096,
+      "n_tasks": 7,
+      "n_experts": 6,
+      "hidden": 512,
+      "compile_ms": 0.198949,
+      "alien_us": 203.50677,
+      "pt_eager_us": 462.3228998389095,
+      "pt_cudagraph_us": 422.73228988051414,
+      "speedup_vs_pt_eager": 2.272,
+      "speedup_vs_pt_cudagraph": 2.077
+    },
+    {
+      "cell": "mmoe_b2048_t15_e8_h512_bf16_fwd",
+      "mode": "fwd",
+      "dtype": "bf16",
+      "batch": 2048,
+      "n_tasks": 15,
+      "n_experts": 8,
+      "hidden": 512,
+      "compile_ms": 0.128697,
+      "alien_us": 68.52123333333333,
+      "pt_eager_us": 90.3822499094531,
+      "pt_cudagraph_us": 86.3966002361849,
+      "speedup_vs_pt_eager": 1.319,
+      "speedup_vs_pt_cudagraph": 1.261
+    },
+    {
+      "cell": "mmoe_b2048_t15_e8_h512_bf16_train",
+      "mode": "train",
+      "dtype": "bf16",
+      "batch": 2048,
+      "n_tasks": 15,
+      "n_experts": 8,
+      "hidden": 512,
+      "compile_ms": 0.168438,
+      "alien_us": 212.03892,
+      "pt_eager_us": 432.22676031291485,
+      "pt_cudagraph_us": 251.16570992395282,
+      "speedup_vs_pt_eager": 2.038,
+      "speedup_vs_pt_cudagraph": 1.185
+    },
+    {
+      "cell": "mmoe_b2048_t7_e6_h512_f32_fwd",
+      "mode": "fwd",
+      "dtype": "f32",
+      "batch": 2048,
+      "n_tasks": 7,
+      "n_experts": 6,
+      "hidden": 512,
+      "compile_ms": 0.535716,
+      "alien_us": 65.24609333333333,
+      "pt_eager_us": 159.0682496316731,
+      "pt_cudagraph_us": 157.42143034003675,
+      "speedup_vs_pt_eager": 2.438,
+      "speedup_vs_pt_cudagraph": 2.413
+    },
+    {
+      "cell": "mmoe_b2048_t7_e6_h512_f32_train",
+      "mode": "train",
+      "dtype": "f32",
+      "batch": 2048,
+      "n_tasks": 7,
+      "n_experts": 6,
+      "hidden": 512,
+      "compile_ms": 0.499316,
+      "alien_us": 189.89474,
+      "pt_eager_us": 511.3400495611131,
+      "pt_cudagraph_us": 494.65516000054777,
+      "speedup_vs_pt_eager": 2.693,
+      "speedup_vs_pt_cudagraph": 2.605
+    }
+  ]
+}

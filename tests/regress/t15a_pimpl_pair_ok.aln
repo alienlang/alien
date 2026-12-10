@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15: a parameterized impl over a constructor in the first position and a concrete type in the second.
+(trait (Convert a b)
+  (convert ((x a)) -> b))
+(impl (Convert i64 str)
+  (def convert ((x i64)) -> str (number-to-string x)))
+(impl (Convert str i64)
+  (def convert ((x str)) -> i64 (string-to-number x)))
+(trait (Show a) (shw ((v a)) -> str))
+(impl (Show i64) (def shw ((v i64)) -> str (number-to-string v)))
+(impl (Show str) (def shw ((v str)) -> str v))
+(impl ((a Show) (b Show)) (Convert (pair a b) str)
+  (def convert ((x (pair a b))) -> str (cat (shw (car x)) (cat "," (shw (cdr x))))))
+(def join2 ((x str) (y str)) -> str (cat x y))
+(def main () -> str
+  (let (((p (pair i64 str)) (cons 1 "x"))
+        ((q (pair str i64)) (cons "y" 2)))
+    (join2 (convert p) (join2 "|" (convert q)))))

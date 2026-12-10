@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15 Feature B: `get-or` is presence based: a required key yields its type, an optional key yields T with
+;; a T default and (? T) with a nil default; a present nil value is returned, not the default.
+(def g1 ((r (record (:a i64) (:t :opt i64) (:n (? str))))) -> i64 (+ (get-or r ':a 0) (get-or r ':t 5)))
+(def g2 ((r (record (:a i64) (:t :opt i64) (:n (? str))))) -> (? i64) (get-or r ':t nil))
+(def g3 ((r (record (:a i64) (:t :opt i64) (:n (? str))))) -> (? str) (get-or r ':n "dflt"))
+(def main () (list (g1 (map ':a 1 ':n nil)) (g1 (map ':a 1 ':t 2 ':n nil)) (g2 (map ':a 1 ':n nil)) (g3 (map ':a 1 ':n nil))))

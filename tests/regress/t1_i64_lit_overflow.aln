@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A literal outside the 61-bit i64 range but still inside the signed 64-bit `allowbig` window stays gradual,
+;; so it reaches the `i64` parameter guard and traps at run time (a literal wider than 64 bits is rejected
+;; statically instead; see t11_int_lit_wide_i64_rej).
+(def h ((x i64)) -> i64 x)
+(def main () (h 1152921504606846976))

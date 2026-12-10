@@ -1,0 +1,187 @@
+;; regress: modes=o1,noa64
+;; Wave-T22 Track 1 live regression: verifies examples/newtypes_demo.aln, examples/linear_vecn_par_demo.aln,
+;; and examples/macros_demo.aln across -O1, -O2, GC64K, alien-eval, alien-verify, --verify-native --caps none,
+;; alien-lean (plus live Lean 4.36.0 when lean is installed), and alien-render (rust, ts, py, compact, go).
+
+;; True when needle occurs anywhere inside hay.
+(def- t22-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Strips one trailing LF byte from a captured output line.
+(def- t22-chomp ((s str)) -> str
+  (if (and (fx> (len s) 0) (fx= (at s (fx- (len s) 1)) 10))
+    (sub s 0 (fx- (len s) 1))
+    s))
+
+;; Walks up from CWD to the repo root containing build/alien and examples/newtypes_demo.aln.
+(def- t22-repo-root () -> any !exec
+  (let ((r (sys-exec
+             (list "/bin/sh" "-c"
+                   "d=$PWD; i=0; while [ $i -lt 6 ]; do if [ -x \"$d/build/alien\" ] && [ -f \"$d/examples/newtypes_demo.aln\" ]; then printf %s \"$d\"; exit 0; fi; d=$(dirname \"$d\"); i=$((i+1)); done; exit 1")
+             "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; Discovers optional host lean binary via PATH or rootless $HOME/.local installs, returning path or nil.
+(def- t22-find-lean () -> any !exec
+  (let ((r (sys-exec
+             (list "/bin/sh" "-c"
+                   "PATH=\"$HOME/.local/bin:$HOME/.local/lean4/bin:$HOME/.elan/bin:$PATH\" command -v lean 2>/dev/null")
+             "")))
+    (if (and (fx= (car r) 0) (fx> (len (t22-chomp (cadr r))) 0))
+      (t22-chomp (cadr r))
+      nil)))
+
+;; Runs argv under a 120s timeout and returns (rc . stdout+stderr).
+(def- t22-exec ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sys-exec (cons "/usr/bin/timeout" (cons "120" argv)) "")))
+    (cons (car r) (cat (nth 1 r) (nth 2 r)))))
+
+;; Runs argv under a 120s timeout and returns (rc . chomped-stdout).
+(def- t22-exec-out ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sys-exec (cons "/usr/bin/timeout" (cons "120" argv)) "")))
+    (cons (car r) (t22-chomp (nth 1 r)))))
+
+;; Compiles src to bin at opt ("-O1" or "-O2") with --strict-types --caps none and checks exit 0.
+(def- t22-compile ((cli str) (opt str) (src str) (bin str)) -> bool !exec
+  (let ((r (t22-exec (list cli opt "--strict-types" "--caps" "none" "--file" src "--out-elf" bin))))
+    (fx= (car r) 0)))
+
+;; Runs compiled binary bin calling entry (optionally with 64K GC) and compares stdout to want.
+(def- t22-run-eq ((bin str) (entry str) (gc64k bool) (want str)) -> bool !exec
+  (let* ((argv (if gc64k
+                 (list bin "--gc-size" "65536" "--call" entry)
+                 (list bin "--call" entry)))
+         (r (t22-exec-out argv)))
+    (and (fx= (car r) 0) (equal (cdr r) want))))
+
+;; Runs alien-eval on src calling entry and compares stdout to want.
+(def- t22-eval-eq ((ev str) (src str) (entry str) (want str)) -> bool !exec
+  (let ((r (t22-exec-out (list ev "--eval-file" src "--call" entry))))
+    (and (fx= (car r) 0) (equal (cdr r) want))))
+
+;; Runs alien-verify and alien --verify-native --caps none on src.
+(def- t22-verify-ok ((av str) (cli str) (src str)) -> bool !exec
+  (let ((r1 (t22-exec (list av "--file" src)))
+        (r2 (t22-exec (list cli "--verify-native" "--caps" "none" "--file" src))))
+    (and (fx= (car r1) 0) (fx= (car r2) 0) (t22-has (cdr r2) "[VERIFIED-NATIVE]"))))
+
+;; Extracts Lean 4 via alien-lean (checking 0 sorry and needle), and runs lean -DwarningAsError=true when lean-bin is present.
+(def- t22-lean-ok ((al str) lean-bin (src str) (mod-name str) (roots str) (out-lean str) (needle str)) -> bool (!fs-ro !exec)
+  (let* ((base (list al "--file" src "--module" mod-name "--out" out-lean))
+         (argv (if (fx> (len roots) 0) (append base (list "--roots" roots)) base))
+         (r (t22-exec argv)))
+    (if (not (fx= (car r) 0))
+      nil
+      (let ((code (read-file out-lean)))
+        (cond
+          ((or (t22-has code "sorry") (not (t22-has code needle))) nil)
+          ((null lean-bin) t)
+          (t
+           (let ((lr (t22-exec (list lean-bin "-DwarningAsError=true" out-lean))))
+             (and (fx= (car lr) 0) (not (t22-has (cdr lr) "sorryAx"))))))))))
+
+;; Runs alien-render for lang on src and verifies exit 0 plus an expected idiomatic substring.
+(def- t22-render-ok ((ren str) (lang str) (src str) (needle str)) -> bool !exec
+  (let ((r (t22-exec (list ren "--lang" lang src))))
+    (and (fx= (car r) 0) (t22-has (cdr r) needle))))
+
+;; Extracts the BEGIN..END VERIFIABLE CORE slice of examples/newtypes_demo.aln into dst.
+(def- t22-extract-nt-core ((src str) (dst str)) -> bool (!fs-ro !fs-rw)
+  (let* ((txt (read-file src))
+         (p0 (string-find txt ";; BEGIN VERIFIABLE CORE" 0))
+         (p1 (if (fx>= p0 0) (string-find txt ";; END VERIFIABLE CORE" p0) -1)))
+    (if (and (fx>= p0 0) (fx> p1 p0))
+      (progn (write-file dst (sub txt p0 p1)) t)
+      nil)))
+
+;; Checks examples/newtypes_demo.aln across -O1/-O2/GC64K, alien-eval, alien-verify, alien-lean, and 5 render views.
+(def- t22-check-newtypes ((root str) (work str) lean-bin) -> (list bool) (!fs-ro !fs-rw !exec)
+  (let* ((cli (cat root "/build/alien"))
+         (ev (cat root "/build/alien-eval"))
+         (av (cat root "/build/alien-verify"))
+         (al (cat root "/build/alien-lean"))
+         (ren (cat root "/build/alien-render"))
+         (src (cat root "/examples/newtypes_demo.aln"))
+         (b1 (cat work "/nt_o1"))
+         (b2 (cat work "/nt_o2"))
+         (core (cat work "/nt_core.aln"))
+         (lout (cat work "/NewtypesCore.lean"))
+         (c1 (t22-compile cli "-O1" src b1))
+         (c2 (t22-compile cli "-O2" src b2))
+         (core-ok (t22-extract-nt-core src core))
+         (w-main "(12 12 8081 17 107 8098 63)")
+         (w-eval "(12 12 8081 63)"))
+    (list
+      (and c1 (t22-run-eq b1 "main" nil w-main))
+      (and c2 (t22-run-eq b2 "main" nil w-main))
+      (and c1 (t22-run-eq b1 "main" t w-main))
+      (and c1 (t22-run-eq b1 "eval-demo" nil w-eval) (t22-eval-eq ev src "eval-demo" w-eval) (t22-eval-eq ev src "main" w-main))
+      (and core-ok (t22-verify-ok av cli core))
+      (and core-ok
+           (t22-lean-ok al lean-bin core "NewtypesCore"
+             "port-number,bump-port,sum-dyn-weights,pack-and-sum-dyn,verify-port-demo"
+             lout "theorem sum_dyn_weights_spec"))
+      (and (t22-render-ok ren "rust" src "pub struct UserId(pub i64);")
+           (t22-render-ok ren "ts" src "readonly __brand: \"UserId\"")
+           (t22-render-ok ren "py" src "UserId = NewType(\"UserId\", int)")
+           (t22-render-ok ren "compact" src "(newtype UserId i64)")
+           (t22-render-ok ren "go" src "type UserId int64")))))
+
+;; Checks examples/linear_vecn_par_demo.aln across -O1/-O2/GC64K, alien-eval, alien-verify, alien-lean, and 5 render views.
+(def- t22-check-linear ((root str) (work str) lean-bin) -> (list bool) (!fs-ro !exec)
+  (let* ((cli (cat root "/build/alien"))
+         (ev (cat root "/build/alien-eval"))
+         (av (cat root "/build/alien-verify"))
+         (al (cat root "/build/alien-lean"))
+         (ren (cat root "/build/alien-render"))
+         (src (cat root "/examples/linear_vecn_par_demo.aln"))
+         (b1 (cat work "/lin_o1"))
+         (b2 (cat work "/lin_o2"))
+         (lout (cat work "/LinearVecnParDemo.lean"))
+         (c1 (t22-compile cli "-O1" src b1))
+         (c2 (t22-compile cli "-O2" src b2))
+         (want "#(__struct_linearreport 5 5 2 3 3 40 5 99 4 55)"))
+    (list
+      (and c1 (t22-run-eq b1 "main" nil want))
+      (and c2 (t22-run-eq b2 "main" nil want))
+      (and c1 (t22-run-eq b1 "main" t want))
+      (t22-eval-eq ev src "main" want)
+      (t22-verify-ok av cli src)
+      (t22-lean-ok al lean-bin src "LinearVecnParDemo" "" lout "theorem sum_pos_range_spec")
+      (and (t22-render-ok ren "rust" src "fn sum_pos_range(v: &[i64],")
+           (t22-render-ok ren "ts" src "function sumPosRange(v: readonly bigint[],")
+           (t22-render-ok ren "py" src "def sum_pos_range(v: Sequence[int],")
+           (t22-render-ok ren "compact" src "(def- sum-pos-range ((v &i64-vec)")
+           (t22-render-ok ren "go" src "func sumPosRange(")))))
+
+;; Confirms examples/macros_demo.aln compiles cleanly with --lib-dir lib and prints the expected demo output.
+(def- t22-check-macros ((root str) (work str)) -> bool !exec
+  (let* ((cli (cat root "/build/alien"))
+         (libd (cat root "/lib"))
+         (src (cat root "/examples/macros_demo.aln"))
+         (bin (cat work "/macros_o1"))
+         (rc (t22-exec (list cli "--strict-types" "--lib-dir" libd "--file" src "--out-elf" bin))))
+    (if (not (fx= (car rc) 0))
+      nil
+      (let ((run (t22-exec-out (list bin "--call" "demo"))))
+        (and (fx= (car run) 0)
+             (t22-has (cdr run) "(macros-ok ")
+             (t22-has (cdr run) "(newtype 42 "))))))
+
+;; Runs the full Wave-T22 Track 1 example matrix inside a temporary directory and cleans up.
+(def main () (!io !fs-ro !fs-rw !exec !try)
+  (let ((root (t22-repo-root)))
+    (if (null root)
+      "NO-REPO-ROOT"
+      (let* ((mk (sys-exec (list "mktemp" "-d" "--" "/tmp/t22_examples_ok.XXXXXX") ""))
+             (work (t22-chomp (nth 1 mk)))
+             (lean-bin (t22-find-lean)))
+        (if (or (not (fx= (car mk) 0)) (fx= (len work) 0))
+          "MKTEMP-FAIL"
+          (let* ((res (xa-try
+                        (lambda ()
+                          (list (t22-check-newtypes root work lean-bin)
+                                (t22-check-linear root work lean-bin)
+                                (t22-check-macros root work)))))
+                 (_rm (sys-exec (list "/bin/rm" "-rf" "--" work) "")))
+            (if (eq (at res 0) 'ok) (at res 1) res)))))))

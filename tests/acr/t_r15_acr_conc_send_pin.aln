@@ -1,0 +1,262 @@
+;;; tests/acr/t_r15_acr_conc_send_pin.aln -- Regression test for per-actor send-destination cache pins (r15).
+;;; A green sender keeps a reference to its last looked-up destination in its TC cache (+122944/+122952) and drops
+;;; or hands it over on its next distinct destination, a TC detach, or reap. Gates:
+;;;   A) ping-pong and an N-actor ring deliver every token in order (repeat-destination hits);
+;;;   B) monitored children report to their parent, a sibling and the parent again, and
+;;;      every down notice arrives whether or not the exiting child still pins its watcher;
+;;;   C) sends to a destination that exited are dropped silently while the dead pin is held, also after the
+;;;      sender moves on; a self-send loop works; a destination reached both through the pin and the worker cache
+;;;      (native main and green senders interleaved) receives everything exactly once;
+;;;   D) 60,000 short-lived senders that exit still pinning short-lived targets leave RSS bounded (no leaked pins).
+;;; Run: alien --acr --lib-dir lib --file tests/acr/t_r15_acr_conc_send_pin.aln --bin /tmp/t && ALIEN_ACR_WORKERS=4 /tmp/t
+
+;; Abort with label unless ok holds.
+(def- assert-ok ((label str) ok) -> bool
+  (if ok t (error (cat "t_r15_acr_conc_send_pin FAIL: " label))))
+
+;; Receive one message within to-ms, failing on timeout.
+(def- recv-one ((label str) (to-ms i64)) !actors
+  (let ((r (recv-timeout to-ms)))
+    (assert-ok (cat label ": timed out") (pairp r))
+    (cdr r)))
+
+;; Wait for a monitored gate actor's want report and then its normal exit, so a failed assertion (an error exit)
+;; fails the test at once and no stray down notice reaches a later gate.
+(def- await-gate ((label str) want (to-ms i64)) -> bool !actors
+  (let ((m (recv-one label to-ms)))
+    (assert-ok (cat label ": gate failed: " (format-sexp m)) (equal m want)))
+  (let ((d (recv-one label to-ms)))
+    (assert-ok (cat label ": gate did not exit normally")
+      (and (pairp d) (eq (car d) 'down) (or (eq (nth 2 d) 'normal) (eq (nth 2 d) 'noproc))))))
+
+;; Ping-pong responder: echoes n+1 back to peer until it receives -1.
+(def- ponger ((peer pid)) !actors
+  (let ((n (recv)))
+    (if (fx= n -1)
+      'done
+      (progn
+        (send peer (fx+ n 1))
+        (ponger peer)))))
+
+;; Ping side: rounds strict-increment round trips, then reports the final token.
+(def- pinger ((parent pid) (rounds i64)) !actors
+  (let ((pong (spawn ponger (list (self)))))
+    (send parent (list 'pp-done (pp-loop pong rounds 0)))))
+
+;; Tail-recursive ping loop checking every echo.
+(def- pp-loop ((pong pid) (rem i64) (tok i64)) -> i64 !actors
+  (if (fx<= rem 0)
+    (progn (send pong -1) tok)
+    (progn
+      (send pong tok)
+      (let ((rep (recv)))
+        (assert-ok "A: ping-pong token" (fx= rep (fx+ tok 1)))
+        (pp-loop pong (fx- rem 1) rep)))))
+
+;; Ring node: forwards tokens (incremented) to next for revs revolutions.
+(def- ring-node ((next pid) (revs i64)) !actors
+  (if (fx<= revs 0)
+    'done
+    (let ((tok (recv)))
+      (send next (fx+ tok 1))
+      (ring-node next (fx- revs 1)))))
+
+;; Build a ring of n nodes whose last hop returns to head; returns the first node.
+(def- build-ring ((n i64) (next pid) (revs i64)) -> pid !actors
+  (if (fx<= n 0)
+    next
+    (build-ring (fx- n 1) (spawn ring-node (list next revs)) revs)))
+
+;; Drive revs revolutions through the ring, returning the final token.
+(def- ring-drive ((first pid) (revs i64) (tok i64)) -> i64 !actors
+  (if (fx<= revs 0)
+    tok
+    (progn
+      (send first tok)
+      (ring-drive first (fx- revs 1) (recv)))))
+
+;; Gate B child: reports to its parent, then a sibling, then the parent again; odd ids end on the sibling instead,
+;; so the monitoring parent's down notice comes both from a matching pin and from a lookup.
+(def- b-child ((parent pid) (sib pid) (id i64)) !actors
+  ;; Wait for parent to install monitor before sending/exiting so exit always runs the live monitor path.
+  (recv)
+  (send parent (list 'b1 id))
+  (if (fx= (fxand id 1) 0)
+    (progn
+      (send sib (list 'b-sib id))
+      (send parent (list 'b2 id)))
+    (progn
+      (send parent (list 'b2 id))
+      (send sib (list 'b-sib id)))))
+
+;; Gate B sibling: counts n messages then reports their id sum to parent.
+(def- b-sibling ((parent pid) (n i64) (sum i64)) !actors
+  (if (fx<= n 0)
+    (send parent (list 'b-sib-done sum))
+    (let ((m (recv)))
+      (b-sibling parent (fx- n 1) (fx+ sum (nth 1 m))))))
+
+;; Collect gate-B parent reports: n b1 and n b2 messages, n normal down notices and the sibling's summary;
+;; returns the three id sums.
+(def- collect-b ((n i64) (downs i64) (s1 i64) (s2 i64) (sib i64)) -> (list i64) !actors
+  (if (and (fx<= n 0) (fx<= downs 0) (fx>= sib 0))
+    (list s1 s2 sib)
+    (let ((m (recv-one "B" 20000)))
+      (cond
+        ((eq (car m) 'b1) (collect-b n downs (fx+ s1 (nth 1 m)) s2 sib))
+        ((eq (car m) 'b2) (collect-b (fx- n 1) downs s1 (fx+ s2 (nth 1 m)) sib))
+        ((eq (car m) 'b-sib-done) (collect-b n downs s1 s2 (nth 1 m)))
+        ((and (eq (car m) 'down) (eq (nth 2 m) 'normal)) (collect-b n (fx- downs 1) s1 s2 sib))
+        (t (error (cat "t_r15_acr_conc_send_pin FAIL: B unexpected message " (format-sexp m))))))))
+
+;; Spawn and monitor n gate-B children.
+(def- spawn-b ((parent pid) (sib pid) (i i64) (n i64)) -> bool !actors
+  (if (fx> i n)
+    t
+    (let ((child (spawn b-child (list parent sib i))))
+      (monitor child)
+      (send child 'go)
+      (spawn-b parent sib (fx+ i 1) n))))
+
+;; Short-lived target that exits immediately after announcing itself.
+(def- quick-exit ((parent pid)) !actors
+  (send parent 'quick-up))
+
+;; One-shot target: forwards its single message to parent, then exits.
+(def- one-shot ((parent pid)) !actors
+  (send parent (list 'one-shot-got (recv))))
+
+;; Collector: sums numeric messages until 'stop, then reports the sum.
+(def- collector ((parent pid) (sum i64)) !actors
+  (let ((m (recv)))
+    (if (eq m 'stop)
+      (send parent (list 'coll-sum sum))
+      (collector parent (fx+ sum m)))))
+
+;; Gate C green sender: sends to destinations that then exit (one never pinned, one held as its pinned
+;; destination), keeps sending to both (dropped), moves on to the collector, sends to itself, and interleaves with
+;; native main on the collector.
+(def- c-sender ((parent pid) (coll pid)) !actors
+  (let* ((me (self))
+         (dead (spawn quick-exit (list me)))
+         (_up (recv-one "C: quick-up" 20000))
+         (_m (monitor dead))
+         (_d (recv-one "C: down" 20000))
+         (shot (spawn one-shot (list me)))
+         (_ms (monitor shot))
+         (_s (send shot 'hello))
+         (got (recv-one "C: one-shot" 20000))
+         (_ds (recv-one "C: one-shot down" 20000)))
+    (assert-ok "C: one-shot reply" (equal got (list 'one-shot-got 'hello)))
+    ;; Both targets have exited (shot is still this actor's pinned destination): these must be dropped silently.
+    (send shot 1)
+    (send dead 2)
+    (send shot 3)
+    (send coll 10)
+    (send dead 4)
+    (send coll 20)
+    (send me 'self-1)
+    (assert-ok "C: self-send" (eq (recv-one "C: self" 20000) 'self-1))
+    (send coll 30)
+    (send parent 'c-done)))
+
+;; Gate B parent on a green actor, so its children's cached destination is a green actor.
+(def- gate-b ((top pid)) !actors
+  (let* ((me (self))
+         (sib (spawn b-sibling (list me 500 0))))
+    (spawn-b me sib 1 500)
+    (let ((sums (collect-b 500 500 0 0 -1)))
+      (assert-ok "B: sums" (and (fx= (nth 0 sums) 125250) (fx= (nth 1 sums) 125250) (fx= (nth 2 sums) 125250))))
+    (send top 'b-done)))
+
+;; Gate D target: reports to parent once it has received one message, then exits.
+(def- d-target ((parent pid)) !actors
+  (recv)
+  (send parent 1))
+
+;; Gate D sender: reports to parent, then sends its last message to target, so it exits still pinning target;
+;; its reap must drop or hand over that pin or target's descriptor could never be recycled.
+(def- d-sender ((parent pid) (target pid)) !actors
+  (send parent 2)
+  (send target 'go))
+
+;; Run waves of batch short-lived target/sender pairs, draining both reports of every pair (3 per pair).
+(def- d-waves ((parent pid) (rem i64) (batch i64) (sum i64)) -> i64 !actors
+  (if (fx<= rem 0)
+    sum
+    (let ((k (if (fx< rem batch) rem batch)))
+      (d-spawn parent k)
+      (d-waves parent (fx- rem k) batch (d-drain (fx* 2 k) sum)))))
+
+;; Spawn k target/sender pairs.
+(def- d-spawn ((parent pid) (k i64)) -> bool !actors
+  (if (fx<= k 0)
+    t
+    (progn
+      (spawn d-sender (list parent (spawn d-target (list parent))))
+      (d-spawn parent (fx- k 1)))))
+
+;; Receive k numeric messages, adding them to sum.
+(def- d-drain ((k i64) (sum i64)) -> i64 !actors
+  (if (fx<= k 0)
+    sum
+    (d-drain (fx- k 1) (fx+ sum (recv-one "D: drain" 20000)))))
+
+;; Exact resident set size in KiB from /proc/self/smaps_rollup, which walks the page tables (0 when unavailable);
+;; VmRSS in /proc/self/status sums per-CPU counter deltas lazily and can be off by megabytes.
+(def- rss-kb () -> i64 !fs-ro
+  (if (null (sys-stat "/proc/self/smaps_rollup"))
+    0
+    (let* ((s (read-file "/proc/self/smaps_rollup"))
+           (i (string-find s "Rss:" 0)))
+      (if (fx< i 0) 0 (parse-kb s (fx+ i 4) (len s) 0)))))
+
+;; Parse the decimal KiB count after a status field label.
+(def- parse-kb ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-kb s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48))))
+        ((fx> acc 0) acc)
+        (t (parse-kb s (fx+ i 1) n acc))))))
+
+;; Gate D driver on a green actor: warm up, then 60k more pairs, bounding exact RSS growth.
+(def- gate-d ((parent pid)) (!io !actors !fs-ro)
+  (let* ((me (self))
+         (warm (d-waves me 10000 64 0))
+         (rss0 (rss-kb))
+         (more (d-waves me 60000 64 0))
+         (rss1 (rss-kb)))
+    (assert-ok "D: report totals" (and (fx= warm 30000) (fx= more 180000)))
+    ;; 60k targets kept alive by leaked pins would retain ~15 MiB of descriptors; the magazines are already warm.
+    (assert-ok (cat "D: RSS grew " (str (fx- rss1 rss0)) " KiB over 60k pinned pairs") (fx< (fx- rss1 rss0) 6144))
+    (send parent 'd-done)))
+
+;; Run every gate, printing PASS at the end.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro)
+  (let ((me (self)))
+    ;; A: ping-pong and a 64-node ring.
+    (monitor (spawn pinger (list me 20000)))
+    (await-gate "A: pingpong" (list 'pp-done 20000) 60000)
+    (let* ((first (build-ring 63 me 200))
+           (tok (ring-drive first 200 0)))
+      (assert-ok "A: ring tokens" (fx= tok (fx* 63 200))))
+    ;; B: 500 children of a green parent report to it, a sibling, and the parent again.
+    (monitor (spawn gate-b (list me)))
+    (await-gate "B" 'b-done 60000)
+    ;; C: dead pins, self-sends, and native main interleaving with a green sender on one collector.
+    (let ((coll (spawn collector (list me 0))))
+      (send coll 1)
+      (monitor (spawn c-sender (list me coll)))
+      (send coll 2)
+      (await-gate "C: sender" 'c-done 60000)
+      (send coll 3)
+      (send coll 'stop)
+      (let ((m (recv-one "C: collector" 20000)))
+        (assert-ok (cat "C: collector sum " (format-sexp m)) (and (eq (car m) 'coll-sum) (fx= (nth 1 m) 66)))))
+    ;; D: bounded RSS over 60k exited senders that pinned exited targets.
+    (monitor (spawn gate-d (list me)))
+    (await-gate "D" 'd-done 120000)
+    (print "PASS t_r15_acr_conc_send_pin")
+    0))

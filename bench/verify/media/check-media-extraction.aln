@@ -1,0 +1,1079 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
+;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
+;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
+;;; automated 6-case negative self-tests (--self-test).
+(import sh :as sh)
+(import str :as s)
+
+;; Strips Alien ; line comments and replaces string literal contents with spaces so comments/strings never satisfy caller checks.
+(def- strip-aln ((src str) (i i64) (n i64) (in-str bool) (in-cmt bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte src i)))
+      (cond
+        (in-cmt
+         (if (fx= b 10)
+           (strip-aln src (fx+ i 1) n nil nil (strbuf-push-byte! sb 10))
+           (strip-aln src (fx+ i 1) n nil t sb)))
+        (in-str
+         (cond
+           ((and (fx= b 92) (fx< (fx+ i 1) n)) (strip-aln src (fx+ i 2) n t nil (strbuf-push-byte! sb 32)))
+           ((fx= b 34) (strip-aln src (fx+ i 1) n nil nil (strbuf-push-byte! sb 34)))
+           (t (strip-aln src (fx+ i 1) n t nil (strbuf-push-byte! sb 32)))))
+        ((fx= b 59) (strip-aln src (fx+ i 1) n nil t sb))
+        ((fx= b 34) (strip-aln src (fx+ i 1) n t nil (strbuf-push-byte! sb 34)))
+        (t (strip-aln src (fx+ i 1) n nil nil (strbuf-push-byte! sb b)))))))
+
+;; Returns true iff byte b is ASCII whitespace.
+(def- ws? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; Skips whitespace in stripped source starting at i.
+(def- skip-ws ((src str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws? (byte src i))) (skip-ws src (fx+ i 1) n) i))
+
+;; Scans end of an atom token in stripped source.
+(def- scan-atom ((src str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (ws? (byte src i)))
+           (not (fx= (byte src i) 40)) (not (fx= (byte src i) 41)))
+    (scan-atom src (fx+ i 1) n)
+    i))
+
+;; Parses one S-expression starting at pos, returning (expr . next-pos).
+(def- parse-sexp ((src str) (pos i64) (n i64)) -> (pair any i64)
+  (let ((i (skip-ws src pos n)))
+    (cond
+      ((fx>= i n) (cons nil i))
+      ((fx= (byte src i) 40) (parse-list src (fx+ i 1) n nil))
+      ((fx= (byte src i) 34)
+       (let ((j (scan-str src (fx+ i 1) n))) (cons (sub src i j) j)))
+      (t (let ((j (scan-atom src i n))) (cons (sub src i j) j))))))
+
+;; Scans closing quote of a stripped string literal.
+(def- scan-str ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 34) (fx+ i 1))
+    (t (scan-str src (fx+ i 1) n))))
+
+;; Parses elements of a parenthesized S-expression list until ')'.
+(def- parse-list ((src str) (pos i64) (n i64) (acc (list any))) -> (pair any i64)
+  (let ((i (skip-ws src pos n)))
+    (cond
+      ((fx>= i n) (cons (reverse acc) i))
+      ((fx= (byte src i) 41) (cons (reverse acc) (fx+ i 1)))
+      (t (let ((r (parse-sexp src i n)))
+           (parse-list src (cdr r) n (cons (car r) acc)))))))
+
+;; Finds matching closing paren index for open paren at pos, or n if unclosed.
+(def- match-form-end ((src str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 40) (match-form-end src (fx+ i 1) n (fx+ depth 1)))
+    ((fx= (byte src i) 41) (if (fx= depth 1) (fx+ i 1) (match-form-end src (fx+ i 1) n (fx- depth 1))))
+    (t (match-form-end src (fx+ i 1) n depth))))
+
+;; Parses the stripped S-expression for the top-level def starting with pfx, or nil.
+(def- parse-def-form ((clean str) (pfx str)) -> any
+  (let ((hit (s/index-of clean pfx)))
+    (if (fx< hit 0)
+      nil
+      (let ((end (match-form-end clean hit (len clean) 0)))
+        (car (parse-sexp clean hit end))))))
+
+;; Returns true iff S-expression tree e contains a call (callee ...) anywhere.
+(def- expr-calls? ((e any) (callee str)) -> bool
+  (cond
+    ((not (pairp e)) nil)
+    ((and (stringp (car e)) (equal (car e) callee)) t)
+    (t (list-any-calls? e callee))))
+
+;; Returns true iff any element of list xs contains a call to callee.
+(def- list-any-calls? ((xs (list any)) (callee str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((expr-calls? (car xs) callee) t)
+    (t (list-any-calls? (cdr xs) callee))))
+
+;; Returns true iff S-expression e references symbol name as an atom anywhere.
+(def- expr-uses-var? ((e any) (name str)) -> bool
+  (cond
+    ((stringp e) (equal e name))
+    ((pairp e) (or (expr-uses-var? (car e) name) (expr-uses-var? (cdr e) name)))
+    (t nil)))
+
+;; Constant-folds a sequence of expressions to the truth of its final element.
+(def- const-seq ((xs (list any))) -> sym
+  (cond
+    ((null xs) 'unknown)
+    ((null (cdr xs)) (const-truth (car xs)))
+    (t (const-seq (cdr xs)))))
+
+;; Constant-folds a cond clause list.
+(def- const-cond ((clauses (list any))) -> sym
+  (if (null clauses)
+    'false
+    (let* ((cl (car clauses))
+           (test (if (pairp cl) (car cl) nil))
+           (body (if (pairp cl) (cdr cl) nil))
+           (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (const-cond (cdr clauses)))
+        ((eq ct 'true) (if (null body) 'true (const-seq body)))
+        (t 'unknown)))))
+
+;; Evaluates constant boolean truth of an S-expression: 'true, 'false, or 'unknown.
+(def- const-truth ((e any)) -> sym
+  (cond
+    ((and (stringp e) (equal e "t")) 'true)
+    ((and (stringp e) (equal e "nil")) 'false)
+    ((not (pairp e)) 'unknown)
+    (t (let ((hd (car e)) (tl (cdr e)))
+         (cond
+           ((and (stringp hd) (equal hd "not") (pairp tl))
+            (let ((v (const-truth (car tl)))) (cond ((eq v 'true) 'false) ((eq v 'false) 'true) (t 'unknown))))
+           ((and (stringp hd) (equal hd "or")) (const-or tl 'false))
+           ((and (stringp hd) (equal hd "and")) (const-and tl 'true))
+           ((and (stringp hd) (equal hd "if") (pairp tl) (pairp (cdr tl)))
+            (let* ((ct (const-truth (car tl)))
+                   (t-br (car (cdr tl)))
+                   (e-br (if (pairp (cdr (cdr tl))) (car (cdr (cdr tl))) "nil")))
+              (cond
+                ((eq ct 'true) (const-truth t-br))
+                ((eq ct 'false) (const-truth e-br))
+                (t (let ((tv (const-truth t-br)) (ev (const-truth e-br)))
+                     (if (and (not (eq tv 'unknown)) (eq tv ev)) tv 'unknown))))))
+           ((and (stringp hd) (equal hd "cond")) (const-cond tl))
+           ((and (stringp hd) (equal hd "progn")) (const-seq tl))
+           (t 'unknown))))))
+
+;; Constant-folds (or xs...).
+(def- const-or ((xs (list any)) (acc sym)) -> sym
+  (if (null xs)
+    acc
+    (let ((v (const-truth (car xs))))
+      (cond ((eq v 'true) 'true) ((eq v 'false) (const-or (cdr xs) acc)) (t (const-or (cdr xs) 'unknown))))))
+
+;; Constant-folds (and xs...).
+(def- const-and ((xs (list any)) (acc sym)) -> sym
+  (if (null xs)
+    acc
+    (let ((v (const-truth (car xs))))
+      (cond ((eq v 'false) 'false) ((eq v 'true) (const-and (cdr xs) acc)) (t (const-and (cdr xs) 'unknown))))))
+
+;; Checks whether any operand before a constant short-circuiting operand (dead-sym = 'true for or, 'false for and)
+;; contains a live call to callee.
+(def- live-call-short-circuit? ((xs (list any)) (dead-sym sym) (callee str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((eq (const-truth (car xs)) dead-sym) nil)
+    ((live-call-in-expr? (car xs) callee) t)
+    (t (live-call-short-circuit? (cdr xs) dead-sym callee))))
+
+;; Checks cond clauses in order, skipping clauses whose test is constant false and stopping after constant true.
+(def- live-call-in-cond? ((clauses (list any)) (callee str)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((cl (car clauses))
+           (test (if (pairp cl) (car cl) nil))
+           (body (if (pairp cl) (cdr cl) nil))
+           (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (or (live-call-in-expr? test callee) (live-call-in-cond? (cdr clauses) callee)))
+        ((eq ct 'true) (or (live-call-in-expr? test callee) (live-call-in-seq? body callee)))
+        (t (or (live-call-in-expr? test callee)
+               (live-call-in-seq? body callee)
+               (live-call-in-cond? (cdr clauses) callee)))))))
+
+;; Checks Rule 2 (live non-discarded value): callee is called in a live reachable expression position
+;; (prunes dead branches of constant if/cond/and/or, skips _ bindings, shadowed vars, and non-final progn).
+(def- live-call-in-expr? ((e any) (callee str)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e))
+          (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd callee)) t)
+        ((and (stringp hd) (equal hd "or")) (and (not (eq (const-truth e) 'true)) (live-call-short-circuit? tl 'true callee)))
+        ((and (stringp hd) (equal hd "and")) (and (not (eq (const-truth e) 'false)) (live-call-short-circuit? tl 'false callee)))
+        ((and (stringp hd) (equal hd "if"))
+         (let* ((test (car tl))
+                (ct (const-truth test))
+                (then-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                (else-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+           (cond
+             ((eq ct 'true) (or (live-call-in-expr? test callee) (live-call-in-expr? then-br callee)))
+             ((eq ct 'false) (or (live-call-in-expr? test callee) (live-call-in-expr? else-br callee)))
+             (t (or (live-call-in-expr? test callee) (live-call-in-expr? then-br callee) (live-call-in-expr? else-br callee))))))
+        ((and (stringp hd) (equal hd "cond"))
+         (live-call-in-cond? tl callee))
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (let ((binds (car tl))
+               (body (cdr tl)))
+           (or (live-call-in-binds? binds body callee)
+               (live-call-in-seq? body callee))))
+        ((and (stringp hd) (equal hd "progn"))
+         (live-call-in-seq? tl callee))
+        (t (live-call-in-list? tl callee))))))
+
+;; Checks whether the final expression of a sequence contains a live call to callee.
+(def- live-call-in-seq? ((xs (list any)) (callee str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) (live-call-in-expr? (car xs) callee))
+    (t (live-call-in-seq? (cdr xs) callee))))
+
+;; Checks whether any element in an argument list contains a live call to callee.
+(def- live-call-in-list? ((xs (list any)) (callee str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((live-call-in-expr? (car xs) callee) t)
+    (t (live-call-in-list? (cdr xs) callee))))
+
+;; Extracts bound variable name from a let binding lhs (either "var" or ("var" type)).
+(def- bind-name ((lhs any)) -> str
+  (cond
+    ((stringp lhs) lhs)
+    ((and (pairp lhs) (stringp (car lhs))) (car lhs))
+    (t "_")))
+
+;; Returns true iff variable vname reaches a live non-discarded expression in bindings+body
+;; respecting lexical shadowing (stops tracing old vname once a later binding rebinds lhs == vname).
+(def- var-reaches-live? ((binds (list any)) (body (list any)) (vname str)) -> bool
+  (if (null binds)
+    (live-var-in-seq? body vname)
+    (let* ((b (car binds))
+           (rest (cdr binds))
+           (lhs (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+           (via-this (and (not (equal lhs "_"))
+                          (live-var-in-expr? rhs vname)
+                          (var-reaches-live? rest body lhs))))
+      (cond
+        (via-this t)
+        ((equal lhs vname) nil)
+        (t (var-reaches-live? rest body vname))))))
+
+;; Checks whether any operand before a constant short-circuiting operand uses vname live.
+(def- live-var-short-circuit? ((xs (list any)) (dead-sym sym) (vname str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((eq (const-truth (car xs)) dead-sym) nil)
+    ((live-var-in-expr? (car xs) vname) t)
+    (t (live-var-short-circuit? (cdr xs) dead-sym vname))))
+
+;; Returns true iff variable vname appears in a live non-discarded controlling position of expression e.
+(def- live-var-in-expr? ((e any) (vname str)) -> bool
+  (cond
+    ((stringp e) (equal e vname))
+    ((not (pairp e)) nil)
+    (t (let ((hd (car e)) (tl (cdr e)))
+         (cond
+           ((and (stringp hd) (equal hd "or")) (and (not (eq (const-truth e) 'true)) (live-var-short-circuit? tl 'true vname)))
+           ((and (stringp hd) (equal hd "and")) (and (not (eq (const-truth e) 'false)) (live-var-short-circuit? tl 'false vname)))
+           ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+            (var-reaches-live? (car tl) (cdr tl) vname))
+           ((and (stringp hd) (equal hd "progn")) (live-var-in-seq? tl vname))
+           (t (live-var-in-list? e vname)))))))
+
+;; Returns true iff final expression of sequence xs uses vname live.
+(def- live-var-in-seq? ((xs (list any)) (vname str)) -> bool
+  (cond ((null xs) nil) ((null (cdr xs)) (live-var-in-expr? (car xs) vname)) (t (live-var-in-seq? (cdr xs) vname))))
+
+;; Returns true iff any element of list xs uses vname live.
+(def- live-var-in-list? ((xs (list any)) (vname str)) -> bool
+  (cond ((null xs) nil) ((live-var-in-expr? (car xs) vname) t) (t (live-var-in-list? (cdr xs) vname))))
+
+;; Sums live calls across reachable cond clauses (skips constant-false clauses, stops after constant-true).
+(def- count-live-calls-in-cond ((clauses (list any)) (callee str) (acc i64)) -> i64
+  (if (null clauses)
+    acc
+    (let* ((cl (car clauses))
+           (test (if (pairp cl) (car cl) nil))
+           (body (if (pairp cl) (cdr cl) nil))
+           (ct (const-truth test))
+           (tc (count-live-calls-in-expr test callee)))
+      (cond
+        ((eq ct 'false) (count-live-calls-in-cond (cdr clauses) callee (fx+ acc tc)))
+        ((eq ct 'true) (fx+ acc (fx+ tc (count-live-calls-in-seq body callee))))
+        (t (count-live-calls-in-cond (cdr clauses) callee (fx+ acc (fx+ tc (count-live-calls-in-seq body callee)))))))))
+
+;; Helper checking whether name is in list of strings xs.
+(def- str-in-list? ((name str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal name (car xs)) t)
+    (t (str-in-list? name (cdr xs)))))
+
+;; True iff any binding in binds rebinds a variable already in outer-vars that is referenced by dp, a0, or a1.
+(def- binds-shadow-any? ((binds (list any)) (outer (list str)) (dp any) (a0 any) (a1 any)) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds))
+           (vname (if (pairp b) (bind-name (car b)) "_")))
+      (if (and (not (equal vname "_"))
+               (str-in-list? vname outer)
+               (or (expr-uses-var? dp vname) (expr-uses-var? a0 vname) (expr-uses-var? a1 vname)))
+        t
+        (binds-shadow-any? (cdr binds) (if (equal vname "_") outer (cons vname outer)) dp a0 a1)))))
+
+;; Collects all bound variable names added by binds on top of outer.
+(def- extend-outer ((binds (list any)) (outer (list str))) -> (list str)
+  (if (null binds)
+    outer
+    (let* ((b (car binds))
+           (vname (if (pairp b) (bind-name (car b)) "_")))
+      (extend-outer (cdr binds) (if (equal vname "_") outer (cons vname outer))))))
+
+;; True iff AST e contains a reachable (bind ((v0 _) (v1 _) (v2 _) (v3 _)) (callee ...) body...)
+;; whose OWN body contains all four matching lane stores (skipping dead if/cond branches, _ binds, shadowing, and non-final progn).
+(def- live-bind4-with-lanes? ((e any) (callee str) (v0 str) (v1 str) (v2 str) (v3 str) (store-callee str)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd "bind") (fx>= (len tl) 3) (pairp (car tl)) (pairp (nth 1 tl))
+              (stringp (car (nth 1 tl))) (equal (car (nth 1 tl)) callee)
+              (fx= (len (car tl)) 4)
+              (equal (bind-name (nth 0 (car tl))) v0)
+              (equal (bind-name (nth 1 (car tl))) v1)
+              (equal (bind-name (nth 2 (car tl))) v2)
+              (equal (bind-name (nth 3 (car tl))) v3))
+         (let ((bseq (cdr (cdr tl)))
+               (outer (list "ho" v0 v1 v2 v3)))
+           (and (live-lane-in-seq? bseq "ho" store-callee v0 "" outer)
+                (live-lane-in-seq? bseq (list "fx+" "ho" "1") store-callee v1 "" outer)
+                (live-lane-in-seq? bseq (list "fx+" "ho" "2") store-callee v2 "" outer)
+                (live-lane-in-seq? bseq (list "fx+" "ho" "3") store-callee v3 "" outer))))
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (or (live-bind4-in-binds? (car tl) (cdr tl) callee v0 v1 v2 v3 store-callee)
+             (live-bind4-in-seq? (cdr tl) callee v0 v1 v2 v3 store-callee)))
+        ((and (stringp hd) (equal hd "if"))
+         (let* ((ct (const-truth (car tl)))
+                (t-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                (e-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+           (cond
+             ((eq ct 'true) (live-bind4-with-lanes? t-br callee v0 v1 v2 v3 store-callee))
+             ((eq ct 'false) (live-bind4-with-lanes? e-br callee v0 v1 v2 v3 store-callee))
+             (t (or (live-bind4-with-lanes? t-br callee v0 v1 v2 v3 store-callee)
+                    (live-bind4-with-lanes? e-br callee v0 v1 v2 v3 store-callee))))))
+        ((and (stringp hd) (equal hd "cond"))
+         (live-bind4-in-cond? tl callee v0 v1 v2 v3 store-callee))
+        ((and (stringp hd) (equal hd "progn"))
+         (live-bind4-in-seq? tl callee v0 v1 v2 v3 store-callee))
+        ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
+         (live-bind4-in-seq? (cdr (cdr tl)) callee v0 v1 v2 v3 store-callee))
+        (t (live-bind4-in-list? tl callee v0 v1 v2 v3 store-callee))))))
+
+;; Helper walking sequence for live-bind4-with-lanes?.
+(def- live-bind4-in-seq? ((xs (list any)) (c str) (v0 str) (v1 str) (v2 str) (v3 str) (sc str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) (live-bind4-with-lanes? (car xs) c v0 v1 v2 v3 sc))
+    (t (live-bind4-in-seq? (cdr xs) c v0 v1 v2 v3 sc))))
+
+;; Helper walking list for live-bind4-with-lanes?.
+(def- live-bind4-in-list? ((xs (list any)) (c str) (v0 str) (v1 str) (v2 str) (v3 str) (sc str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((live-bind4-with-lanes? (car xs) c v0 v1 v2 v3 sc) t)
+    (t (live-bind4-in-list? (cdr xs) c v0 v1 v2 v3 sc))))
+
+;; Helper walking reachable cond clauses for live-bind4-with-lanes?.
+(def- live-bind4-in-cond? ((clauses (list any)) (c str) (v0 str) (v1 str) (v2 str) (v3 str) (sc str)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil)) (body (if (pairp cl) (cdr cl) nil)) (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (live-bind4-in-cond? (cdr clauses) c v0 v1 v2 v3 sc))
+        ((eq ct 'true) (live-bind4-in-seq? body c v0 v1 v2 v3 sc))
+        (t (or (live-bind4-in-seq? body c v0 v1 v2 v3 sc) (live-bind4-in-cond? (cdr clauses) c v0 v1 v2 v3 sc)))))))
+
+;; Helper walking non-discarded live bindings for live-bind4-with-lanes?.
+(def- live-bind4-in-binds? ((binds (list any)) (body (list any)) (c str) (v0 str) (v1 str) (v2 str) (v3 str) (sc str)) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds)) (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+      (if (and (not (equal vname "_")) (live-bind4-with-lanes? rhs c v0 v1 v2 v3 sc) (var-reaches-live? rest body vname))
+        t
+        (live-bind4-in-binds? rest body c v0 v1 v2 v3 sc)))))
+
+;; True iff AST e represents a live store (i32-vec-set _ dst-expr (callee ...)) whose destination and call args match exact patterns.
+(def- store-matches-lane? ((e any) (dst-pat any) (callee str) (a0-pat any) (a1-pat any)) -> bool
+  (and (pairp e) (stringp (car e)) (equal (car e) "i32-vec-set")
+       (fx>= (len e) 4)
+       (equal (nth 2 e) dst-pat)
+       (let ((val (nth 3 e)))
+         (and (pairp val) (stringp (car val)) (equal (car val) callee)
+              (if (equal a1-pat "")
+                (and (fx>= (len val) 2) (equal (nth 1 val) a0-pat))
+                (and (fx>= (len val) 5) (equal (nth 2 val) a0-pat) (equal (nth 4 val) a1-pat)))))))
+
+;; Walks live reachable AST e checking whether any live store matches (dst-pat, callee, a0-pat, a1-pat) without shadowing outer vars.
+(def- live-lane-store? ((e any) (dst-pat any) (callee str) (a0-pat any) (a1-pat any) (outer (list str))) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((store-matches-lane? e dst-pat callee a0-pat a1-pat) t)
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (or (live-lane-in-binds? (car tl) (cdr tl) dst-pat callee a0-pat a1-pat outer)
+             (and (not (binds-shadow-any? (car tl) outer dst-pat a0-pat a1-pat))
+                  (live-lane-in-seq? (cdr tl) dst-pat callee a0-pat a1-pat (extend-outer (car tl) outer)))))
+        ((and (stringp hd) (equal hd "bind"))
+         (or (live-lane-store? (nth 1 tl) dst-pat callee a0-pat a1-pat outer)
+             (and (not (binds-shadow-any? (car tl) outer dst-pat a0-pat a1-pat))
+                  (live-lane-in-seq? (cdr (cdr tl)) dst-pat callee a0-pat a1-pat (extend-outer (car tl) outer)))))
+        ((and (stringp hd) (equal hd "if"))
+         (let* ((test (car tl)) (ct (const-truth test))
+                (then-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                (else-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+           (cond
+             ((eq ct 'true) (live-lane-store? then-br dst-pat callee a0-pat a1-pat outer))
+             ((eq ct 'false) (live-lane-store? else-br dst-pat callee a0-pat a1-pat outer))
+             (t (or (live-lane-store? then-br dst-pat callee a0-pat a1-pat outer)
+                    (live-lane-store? else-br dst-pat callee a0-pat a1-pat outer))))))
+        ((and (stringp hd) (equal hd "cond")) (live-lane-in-cond? tl dst-pat callee a0-pat a1-pat outer))
+        ((and (stringp hd) (equal hd "progn")) (live-lane-in-seq? tl dst-pat callee a0-pat a1-pat outer))
+        ((and (stringp hd) (or (equal hd "def") (equal hd "def-"))) (live-lane-in-seq? (cdr (cdr tl)) dst-pat callee a0-pat a1-pat outer))
+        (t (live-lane-in-list? tl dst-pat callee a0-pat a1-pat outer))))))
+
+;; Helper walking sequence for live-lane-store?.
+(def- live-lane-in-seq? ((xs (list any)) (dp any) (c str) (a0 any) (a1 any) (outer (list str))) -> bool
+  (cond ((null xs) nil) ((null (cdr xs)) (live-lane-store? (car xs) dp c a0 a1 outer)) (t (live-lane-in-seq? (cdr xs) dp c a0 a1 outer))))
+
+;; Helper walking list for live-lane-store?.
+(def- live-lane-in-list? ((xs (list any)) (dp any) (c str) (a0 any) (a1 any) (outer (list str))) -> bool
+  (cond ((null xs) nil) ((live-lane-store? (car xs) dp c a0 a1 outer) t) (t (live-lane-in-list? (cdr xs) dp c a0 a1 outer))))
+
+;; Helper walking reachable cond clauses for live-lane-store?.
+(def- live-lane-in-cond? ((clauses (list any)) (dp any) (c str) (a0 any) (a1 any) (outer (list str))) -> bool
+  (if (null clauses)
+    nil
+    (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil)) (body (if (pairp cl) (cdr cl) nil)) (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (live-lane-in-cond? (cdr clauses) dp c a0 a1 outer))
+        ((eq ct 'true) (live-lane-in-seq? body dp c a0 a1 outer))
+        (t (or (live-lane-in-seq? body dp c a0 a1 outer) (live-lane-in-cond? (cdr clauses) dp c a0 a1 outer)))))))
+
+;; Helper walking non-discarded live bindings for live-lane-store? (stops if any outer var used by dp/a0/a1 is rebound).
+(def- live-lane-in-binds? ((binds (list any)) (body (list any)) (dp any) (c str) (a0 any) (a1 any) (outer (list str))) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds)) (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+           (shadows? (and (not (equal vname "_"))
+                          (str-in-list? vname outer)
+                          (or (expr-uses-var? dp vname) (expr-uses-var? a0 vname) (expr-uses-var? a1 vname))))
+           (next-outer (if (equal vname "_") outer (cons vname outer))))
+      (cond
+        ((and (not (equal vname "_")) (live-lane-store? rhs dp c a0 a1 outer) (var-reaches-live? rest body vname)) t)
+        (shadows? nil)
+        (t (live-lane-in-binds? rest body dp c a0 a1 next-outer))))))
+
+;; True iff AST e contains atom tok anywhere.
+(def- ast-has-token? ((e any) (tok str)) -> bool
+  (cond
+    ((stringp e) (equal e tok))
+    ((not (pairp e)) nil)
+    (t (or (ast-has-token? (car e) tok) (ast-has-token? (cdr e) tok)))))
+
+;; True iff expression e contains a reachable live call to callee whose args contain tok (verifies per-lane inputs).
+(def- live-call-with-tok? ((e any) (callee str) (tok str)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd callee)) (ast-has-token? tl tok))
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (or (live-call-tok-in-binds? (car tl) (cdr tl) callee tok) (live-call-tok-in-seq? (cdr tl) callee tok)))
+        ((and (stringp hd) (equal hd "if"))
+         (let* ((test (car tl)) (ct (const-truth test))
+                (then-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                (else-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+           (cond
+             ((eq ct 'true) (or (live-call-with-tok? test callee tok) (live-call-with-tok? then-br callee tok)))
+             ((eq ct 'false) (or (live-call-with-tok? test callee tok) (live-call-with-tok? else-br callee tok)))
+             (t (or (live-call-with-tok? test callee tok) (live-call-with-tok? then-br callee tok) (live-call-with-tok? else-br callee tok))))))
+        ((and (stringp hd) (equal hd "cond")) (live-call-tok-in-cond? tl callee tok))
+        ((and (stringp hd) (equal hd "progn")) (live-call-tok-in-seq? tl callee tok))
+        ((and (stringp hd) (or (equal hd "def") (equal hd "def-"))) (live-call-tok-in-seq? (cdr (cdr tl)) callee tok))
+        (t (live-call-tok-in-list? tl callee tok))))))
+
+;; Helper walking sequence for live-call-with-tok?.
+(def- live-call-tok-in-seq? ((xs (list any)) (callee str) (tok str)) -> bool
+  (cond ((null xs) nil) ((null (cdr xs)) (live-call-with-tok? (car xs) callee tok)) (t (live-call-tok-in-seq? (cdr xs) callee tok))))
+
+;; Helper walking list for live-call-with-tok?.
+(def- live-call-tok-in-list? ((xs (list any)) (callee str) (tok str)) -> bool
+  (cond ((null xs) nil) ((live-call-with-tok? (car xs) callee tok) t) (t (live-call-tok-in-list? (cdr xs) callee tok))))
+
+;; Helper walking reachable cond clauses for live-call-with-tok?.
+(def- live-call-tok-in-cond? ((clauses (list any)) (callee str) (tok str)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((cl (car clauses)) (test (if (pairp cl) (car cl) nil)) (body (if (pairp cl) (cdr cl) nil)) (ct (const-truth test)))
+      (cond
+        ((eq ct 'false) (or (live-call-with-tok? test callee tok) (live-call-tok-in-cond? (cdr clauses) callee tok)))
+        ((eq ct 'true) (or (live-call-with-tok? test callee tok) (live-call-tok-in-seq? body callee tok)))
+        (t (or (live-call-with-tok? test callee tok) (live-call-tok-in-seq? body callee tok) (live-call-tok-in-cond? (cdr clauses) callee tok)))))))
+
+;; Helper walking non-discarded live bindings for live-call-with-tok?.
+(def- live-call-tok-in-binds? ((binds (list any)) (body (list any)) (callee str) (tok str)) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds)) (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+      (if (and (not (equal vname "_")) (live-call-with-tok? rhs callee tok) (var-reaches-live? rest body vname))
+        t
+        (live-call-tok-in-binds? rest body callee tok)))))
+
+;; Counts live non-discarded calls to callee inside expression e (respecting dead branches of if/cond and shadowing).
+(def- count-live-calls-in-expr ((e any) (callee str)) -> i64
+  (if (not (pairp e))
+    0
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd callee))
+         (fx+ 1 (count-live-calls-in-list tl callee)))
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (count-live-calls-in-binds (car tl) (cdr tl) callee 0))
+        ((and (stringp hd) (equal hd "bind"))
+         (fx+ (count-live-calls-in-expr (nth 1 tl) callee)
+              (count-live-calls-in-seq (cdr (cdr tl)) callee)))
+        ((and (stringp hd) (equal hd "if"))
+         (let* ((test (car tl))
+                (ct (const-truth test))
+                (then-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                (else-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+           (cond
+             ((eq ct 'true) (fx+ (count-live-calls-in-expr test callee) (count-live-calls-in-expr then-br callee)))
+             ((eq ct 'false) (fx+ (count-live-calls-in-expr test callee) (count-live-calls-in-expr else-br callee)))
+             (t (fx+ (count-live-calls-in-expr test callee)
+                     (fx+ (count-live-calls-in-expr then-br callee) (count-live-calls-in-expr else-br callee)))))))
+        ((and (stringp hd) (equal hd "cond"))
+         (count-live-calls-in-cond tl callee 0))
+        ((and (stringp hd) (equal hd "progn"))
+         (count-live-calls-in-seq tl callee))
+        ((and (stringp hd) (or (equal hd "def") (equal hd "def-")))
+         (count-live-calls-in-seq (cdr (cdr tl)) callee))
+        (t (count-live-calls-in-list tl callee))))))
+
+;; Counts live calls in final expression of sequence xs.
+(def- count-live-calls-in-seq ((xs (list any)) (callee str)) -> i64
+  (cond
+    ((null xs) 0)
+    ((null (cdr xs)) (count-live-calls-in-expr (car xs) callee))
+    (t (count-live-calls-in-seq (cdr xs) callee))))
+
+;; Sums live calls across a list of argument expressions.
+(def- count-live-calls-in-list ((xs (list any)) (callee str)) -> i64
+  (if (null xs)
+    0
+    (fx+ (count-live-calls-in-expr (car xs) callee) (count-live-calls-in-list (cdr xs) callee))))
+
+;; Sums live calls across non-discarded bindings whose bound vars reach a live sink, plus body.
+(def- count-live-calls-in-binds ((binds (list any)) (body (list any)) (callee str) (acc i64)) -> i64
+  (if (null binds)
+    (fx+ acc (count-live-calls-in-seq body callee))
+    (let* ((b (car binds))
+           (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil))
+           (add (if (and (not (equal vname "_")) (var-reaches-live? rest body vname))
+                  (count-live-calls-in-expr rhs callee)
+                  0)))
+      (count-live-calls-in-binds rest body callee (fx+ acc add)))))
+
+;; Checks whether any non-discarded binding in binds calls callee and its var reaches a live sink.
+(def- live-call-in-binds? ((binds (list any)) (body (list any)) (callee str)) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds))
+           (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+      (if (and (not (equal vname "_"))
+               (live-call-in-expr? rhs callee)
+               (var-reaches-live? rest body vname))
+        t
+        (live-call-in-binds? rest body callee)))))
+
+;; Returns the branch of the final clause in a cond clause list.
+(def- last-cond-br ((clauses (list any))) -> any
+  (cond
+    ((null clauses) nil)
+    ((null (cdr clauses)) (let ((c (car clauses))) (if (and (pairp c) (pairp (cdr c))) (cdr c) nil)))
+    (t (last-cond-br (cdr clauses)))))
+
+;; Counts distinct cond clauses whose test calls pred-callee and whose branch differs from the final accept branch.
+(def- count-pred-branches ((e any) (pred-callee str)) -> i64
+  (if (not (pairp e))
+    0
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd "cond"))
+         (fx+ (count-cond-distinct tl (last-cond-br tl) pred-callee 0) (count-list-pred tl pred-callee 0)))
+        (t (count-list-pred tl pred-callee 0))))))
+
+;; Counts cond clauses referencing pred-callee live in test whose branch differs from fallthrough-br.
+(def- count-cond-distinct ((clauses (list any)) (fall-br any) (pred-callee str) (acc i64)) -> i64
+  (if (or (null clauses) (null (cdr clauses)))
+    acc
+    (let* ((c0 (car clauses))
+           (test (if (pairp c0) (car c0) nil))
+           (br0 (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil))
+           (hit (if (and (live-call-in-expr? test pred-callee) (not (equal br0 fall-br))) 1 0)))
+      (count-cond-distinct (cdr clauses) fall-br pred-callee (fx+ acc hit)))))
+
+;; Sums count-pred-branches over a list of expressions.
+(def- count-list-pred ((xs (list any)) (pred-callee str) (acc i64)) -> i64
+  (if (null xs) acc (count-list-pred (cdr xs) pred-callee (fx+ acc (count-pred-branches (car xs) pred-callee)))))
+
+;; Checks whether cond clauses contain a live test referencing var/callee with syntactically distinct branches.
+(def- cond-distinct-for? ((clauses (list any)) (pred-callee str) (bound-var str)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((c0 (car clauses))
+           (rest (cdr clauses))
+           (test (if (pairp c0) (car c0) nil))
+           (then-br (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil))
+           (uses? (or (and (fx> (len pred-callee) 0) (live-call-in-expr? test pred-callee))
+                      (and (fx> (len bound-var) 0) (live-var-in-expr? test bound-var)))))
+      (if (and uses? (not (null rest)))
+        (let* ((c1 (car rest))
+               (else-br (if (and (pairp c1) (pairp (cdr c1))) (cdr c1) nil)))
+          (if (not (equal then-br else-br)) t (cond-distinct-for? rest pred-callee bound-var)))
+        (cond-distinct-for? rest pred-callee bound-var)))))
+
+;; Walks or/and operands stopping at a constant short-circuiting operand (dead-sym).
+(def- pred-branch-short-circuit? ((xs (list any)) (dead-sym sym) (pred-callee str) (bound-var str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((eq (const-truth (car xs)) dead-sym) nil)
+    ((pred-controls-distinct-branch? (car xs) pred-callee bound-var) t)
+    (t (pred-branch-short-circuit? (cdr xs) dead-sym pred-callee bound-var))))
+
+;; Checks Rule 1 (predicate controls conditional with distinct accept/reject branches):
+;; either (if <live pred/var> A B) with A != B, or (cond (<live pred/var> A) (_ B)) with A != B,
+;; never descending into unreachable constant-short-circuited operands or dead if-branches.
+(def- pred-controls-distinct-branch? ((e any) (pred-callee str) (bound-var str)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e))
+          (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd "or")) (pred-branch-short-circuit? tl 'true pred-callee bound-var))
+        ((and (stringp hd) (equal hd "and")) (pred-branch-short-circuit? tl 'false pred-callee bound-var))
+        ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+         (let ((test (nth 0 tl))
+               (br1 (nth 1 tl))
+               (br2 (nth 2 tl))
+               (ct (const-truth (nth 0 tl))))
+           (or (and (eq ct 'unknown)
+                    (or (and (fx> (len pred-callee) 0) (live-call-in-expr? test pred-callee))
+                        (and (fx> (len bound-var) 0) (live-var-in-expr? test bound-var)))
+                    (not (equal br1 br2)))
+               (and (not (eq ct 'false)) (pred-controls-distinct-branch? br1 pred-callee bound-var))
+               (and (not (eq ct 'true)) (pred-controls-distinct-branch? br2 pred-callee bound-var)))))
+        ((and (stringp hd) (equal hd "cond"))
+         (or (cond-distinct-for? tl pred-callee bound-var)
+             (list-any-pred-branch? tl pred-callee bound-var)))
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (let ((binds (car tl))
+               (body (cdr tl)))
+           (or (binds-pred-branch? binds body pred-callee bound-var)
+               (list-any-pred-branch? body pred-callee bound-var))))
+        (t (list-any-pred-branch? tl pred-callee bound-var))))))
+
+;; Walks a list of forms checking pred-controls-distinct-branch?.
+(def- list-any-pred-branch? ((xs (list any)) (pred-callee str) (bound-var str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((pred-controls-distinct-branch? (car xs) pred-callee bound-var) t)
+    (t (list-any-pred-branch? (cdr xs) pred-callee bound-var))))
+
+;; Tracks a non-discarded binding of pred-callee to a variable vname and checks whether vname controls a distinct branch.
+(def- binds-pred-branch? ((binds (list any)) (body (list any)) (pred-callee str) (bound-var str)) -> bool
+  (if (null binds)
+    nil
+    (let* ((b (car binds))
+           (rest (cdr binds))
+           (vname (if (pairp b) (bind-name (car b)) "_"))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (car (cdr b)) nil)))
+      (cond
+        ((and (not (equal vname "_"))
+              (fx> (len pred-callee) 0)
+              (live-call-in-expr? rhs pred-callee)
+              (or (list-any-pred-branch? rest "" vname)
+                  (list-any-pred-branch? body "" vname)))
+         t)
+        ((pred-controls-distinct-branch? rhs pred-callee bound-var) t)
+        (t (binds-pred-branch? rest body pred-callee bound-var))))))
+
+;; Checks structural drift for W2 PNG callers + W5 media callers (Rules 1 and 2).
+(def- check-all-caller-links ((pf-raw str) (pu-raw str) (pn-raw str)
+                              (im-raw str) (mf-raw str) (mr-raw str)
+                              (my-raw str) (ml-raw str) (mz-raw str)) -> (list str)
+  (let* ((pf (strip-aln pf-raw 0 (len pf-raw) nil nil (strbuf-new (len pf-raw))))
+         (pu (strip-aln pu-raw 0 (len pu-raw) nil nil (strbuf-new (len pu-raw))))
+         (pn (strip-aln pn-raw 0 (len pn-raw) nil nil (strbuf-new (len pn-raw))))
+         (im (strip-aln im-raw 0 (len im-raw) nil nil (strbuf-new (len im-raw))))
+         (mf (strip-aln mf-raw 0 (len mf-raw) nil nil (strbuf-new (len mf-raw))))
+         (mr (strip-aln mr-raw 0 (len mr-raw) nil nil (strbuf-new (len mr-raw))))
+         (my (strip-aln my-raw 0 (len my-raw) nil nil (strbuf-new (len my-raw))))
+         (ml (strip-aln ml-raw 0 (len ml-raw) nil nil (strbuf-new (len ml-raw))))
+         (mz (strip-aln mz-raw 0 (len mz-raw) nil nil (strbuf-new (len mz-raw))))
+         ;; W2 forms
+         (f-eb (parse-def-form pf "(def png-expected-bytes "))
+         (f-scat (parse-def-form pf "(def- scatter-a7-str-row "))
+         (f-a7s (parse-def-form pf "(def- decode-a7-str-passes "))
+         (f-a7pr (parse-def-form pf "(def- decode-a7-pass-rows "))
+         (f-a7p (parse-def-form pf "(def- decode-a7-passes "))
+         (f-pf (parse-def-form pf "(def- unfilt-paeth "))
+         (f-pu1 (parse-def-form pu "(def- s-paeth1-sb "))
+         (f-pug (parse-def-form pu "(def- s-gen-row "))
+         (f-vct (parse-def-form pn "(def- valid-ct-bd? "))
+         ;; W5 forms
+         (f-icd (parse-def-form im "(def image-check-dims "))
+         (f-cp (parse-def-form mf "(def- check-plane "))
+         (f-mpv (parse-def-form mf "(def- make-packed-validated "))
+         (f-mnv (parse-def-form mf "(def- make-nv-validated "))
+         (f-mtv (parse-def-form mf "(def- make-tri-yuv-validated "))
+         (f-pmr (parse-def-form mf "(def- premul-row! "))
+         (f-pm (parse-def-form mf "(def premultiply "))
+         (f-csr (parse-def-form mr "(def copy-strided-rows! "))
+         (f-yref (parse-def-form my "(def- write-ref-px! "))
+         (f-y2r (parse-def-form my "(def yuv-to-rgba "))
+         (f-ypl (parse-def-form my "(def yuv-to-rgba-plan "))
+         (f-laxis (parse-def-form ml "(def- build-axis-go! "))
+         (f-lrs (parse-def-form ml "(def- lut-rows! "))
+         (f-bs0 (parse-def-form mz "(def resize-band-sy0 "))
+         (f-bs1 (parse-def-form mz "(def resize-band-sy1 "))
+         (f-ba (parse-def-form mz "(def- build-bilin-axis "))
+         (f-ar (parse-def-form mz "(def- build-area-row "))
+         (f-hb (parse-def-form mz "(def- h-bilin-ch! "))
+         (f-hb4 (parse-def-form mz "(def- h-bilin-row4! "))
+         (f-ha (parse-def-form mz "(def- h-area-ch! "))
+         (f-ha4 (parse-def-form mz "(def- h-area-row4! "))
+         (f-hpr (parse-def-form mz "(def- h-pass-rows! "))
+         (f-hr4 (parse-def-form mz "(def- h-pass-r4! "))
+         (f-hprs (parse-def-form mz "(def- h-pass-rows-scalar! "))
+         (f-vpr (parse-def-form mz "(def- v-pass-rows! "))
+         (f-vb (parse-def-form mz "(def- v-bilin-row! "))
+         (f-va (parse-def-form mz "(def- v-area-row! "))
+         (checks
+           (list
+             ;; W2 checks
+             (list "png_filter:png-expected-bytes" (live-call-in-expr? f-eb "pg/png-expected-bytes"))
+             (list "png_filter:scatter-a7-str-row:start" (live-call-in-expr? f-scat "pg/a7-pass-row-start"))
+             (list "png_filter:scatter-a7-str-row:step" (live-call-in-expr? f-scat "pg/a7-pixel-step"))
+             (list "png_filter:decode-a7-str-passes:w" (live-call-in-expr? f-a7s "pg/a7-pass-w"))
+             (list "png_filter:decode-a7-str-passes:h" (live-call-in-expr? f-a7s "pg/a7-pass-h"))
+             (list "png_filter:decode-a7-pass-rows:start" (live-call-in-expr? f-a7pr "pg/a7-pass-row-start"))
+             (list "png_filter:decode-a7-passes:step" (live-call-in-expr? f-a7p "pg/a7-pixel-step"))
+             (list "png_filter:unfilt-paeth" (live-call-in-expr? f-pf "pg/paeth"))
+             (list "png_unfilter:s-paeth1-sb" (live-call-in-expr? f-pu1 "pg/paeth"))
+             (list "png_unfilter:s-gen-row" (live-call-in-expr? f-pug "pg/paeth"))
+             (list "png:valid-ct-bd?" (live-call-in-expr? f-vct "pg/valid-ct-bd?"))
+             ;; W5 Rule 1: predicates control distinct accept/reject branches
+             (list "image:image-check-dims:pred" (pred-controls-distinct-branch? f-icd "mg/check-dims-code" ""))
+             (list "media_frame:check-plane:pred" (pred-controls-distinct-branch? f-cp "mg/plane-in-bounds?" ""))
+             (list "media_frame:make-packed:pred" (pred-controls-distinct-branch? f-mpv "mg/check-dims-code" ""))
+             (list "media_frame:make-nv:dims-pred" (pred-controls-distinct-branch? f-mnv "mg/check-frame-dims" ""))
+             (list "media_frame:make-nv:disj-pred" (pred-controls-distinct-branch? f-mnv "mg/spans-disjoint?" ""))
+             (list "media_frame:make-tri-yuv:dims-pred" (pred-controls-distinct-branch? f-mtv "mg/check-frame-dims" ""))
+             (list "media_frame:make-tri-yuv:disj-pred-all3" (fx>= (count-pred-branches f-mtv "mg/spans-disjoint?") 3))
+             (list "media_yuv:yuv-to-rgba-plan:pred" (pred-controls-distinct-branch? f-ypl "mg/plane-in-bounds?" ""))
+             ;; W5 Rule 2: computed values feed live non-discarded expressions
+             (list "media_frame:check-plane:rspan" (live-call-in-expr? f-cp "mg/plane-row-span"))
+             (list "media_frame:check-plane:tspan" (live-call-in-expr? f-cp "mg/plane-total-span"))
+             (list "media_frame:premul-row!:premul" (live-call-in-expr? f-pmr "mg/premul-u8"))
+             (list "media_frame:premultiply:dims" (live-call-in-expr? f-pm "mg/check-dims-bytes"))
+             (list "media_row:copy-strided-rows!:off" (live-call-in-expr? f-csr "mg/plane-row-offset"))
+             (list "media_yuv:write-ref-px!:r" (live-call-in-expr? f-yref "mg/yuv-ref-r"))
+             (list "media_yuv:write-ref-px!:g" (live-call-in-expr? f-yref "mg/yuv-ref-g"))
+             (list "media_yuv:write-ref-px!:b" (live-call-in-expr? f-yref "mg/yuv-ref-b"))
+             (list "media_yuv:yuv-to-rgba:dims" (live-call-in-expr? f-y2r "mg/check-dims-bytes"))
+             (list "media_lut:build-axis-go!:pos" (live-call-in-expr? f-laxis "mg/lut-pos"))
+             (list "media_lut:build-axis-go!:idx" (live-call-in-expr? f-laxis "mg/lut-idx"))
+             (list "media_lut:build-axis-go!:frac" (live-call-in-expr? f-laxis "mg/lut-frac"))
+             (list "media_lut:lut-rows!:dispatch4" (live-call-in-expr? f-lrs "lut-row4!"))
+             (list "media_lut:lut-rows!:dispatch3" (live-call-in-expr? f-lrs "lut-row!"))
+             (list "media_resize:band-sy0:bilin" (live-call-in-expr? f-bs0 "mg/bilinear-x0"))
+             (list "media_resize:band-sy0:area" (live-call-in-expr? f-bs0 "mg/area-tap-start"))
+             (list "media_resize:band-sy1:bilin" (live-call-in-expr? f-bs1 "mg/bilinear-x1"))
+             (list "media_resize:band-sy1:area" (live-call-in-expr? f-bs1 "mg/area-tap-end"))
+             (list "media_resize:build-bilin-axis:w0" (live-call-in-expr? f-ba "mg/bilinear-w0"))
+             (list "media_resize:build-bilin-axis:w1" (live-call-in-expr? f-ba "mg/bilinear-w1"))
+             (list "media_resize:build-area-row:ov" (live-call-in-expr? f-ar "mg/area-overlap"))
+             (list "media_resize:h-pass-rows!:r4" (live-call-in-expr? f-hpr "h-pass-r4!"))
+             (list "media_resize:h-pass-rows!:scalar" (live-call-in-expr? f-hpr "h-pass-rows-scalar!"))
+             (list "media_resize:h-pass-r4!:resample-h" (live-call-in-expr? f-hr4 "u8-vec-resample-h"))
+             (list "media_resize:v-pass-rows!:resample-v16" (live-call-in-expr? f-vpr "u8-vec-resample-v16"))
+             (list "media_resize:v-pass-rows!:scalar" (live-call-in-expr? f-vpr "v-pass-rows-scalar!"))
+             (list "media_resize:h-pass-rows-scalar!:bilin4" (live-call-in-expr? f-hprs "h-bilin-row4!"))
+             (list "media_resize:h-pass-rows-scalar!:bilin" (live-call-in-expr? f-hprs "h-bilin-row!"))
+             (list "media_resize:h-pass-rows-scalar!:area4" (live-call-in-expr? f-hprs "h-area-row4!"))
+             (list "media_resize:h-pass-rows-scalar!:area" (live-call-in-expr? f-hprs "h-area-row!"))
+             (list "media_resize:h-bilin-ch!" (live-call-in-expr? f-hb "mg/bilinear-h-q8"))
+             (list "media_resize:h-bilin-row4!:lanes4"
+                   (and (live-lane-store? f-hb4 "ho" "mg/bilinear-h-q8" (list "fxand" "p0" "255") (list "fxand" "p1" "255") nil)
+                        (live-lane-store? f-hb4 (list "fx+" "ho" "1") "mg/bilinear-h-q8"
+                                          (list "fxand" (list "fxshr" "p0" "8") "255")
+                                          (list "fxand" (list "fxshr" "p1" "8") "255") nil)
+                        (live-lane-store? f-hb4 (list "fx+" "ho" "2") "mg/bilinear-h-q8"
+                                          (list "fxand" (list "fxshr" "p0" "16") "255")
+                                          (list "fxand" (list "fxshr" "p1" "16") "255") nil)
+                        (live-lane-store? f-hb4 (list "fx+" "ho" "3") "mg/bilinear-h-q8"
+                                          (list "fxshr" "p0" "24")
+                                          (list "fxshr" "p1" "24") nil)))
+             (list "media_resize:h-area-ch!" (live-call-in-expr? f-ha "mg/area-h-q8"))
+             (list "media_resize:h-area-row4!:lanes4"
+                   (live-bind4-with-lanes? f-ha4 "area-h-sum4" "s0" "s1" "s2" "s3" "mg/area-h-q8"))
+             (list "media_resize:v-bilin-row!:lanes5" (fx>= (count-live-calls-in-expr f-vb "mg/bilinear-v-u8") 5))
+             (list "media_resize:v-area-row!:lanes5" (fx>= (count-live-calls-in-expr f-va "mg/area-v-u8") 5)))))
+    (missing-checks checks nil)))
+
+;; Collects labels of failed caller checks.
+(def- missing-checks ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (missing-checks (cdr xs) (if (nth 1 (car xs)) acc (cons (nth 0 (car xs)) acc)))))
+
+;; Replaces first occurrence of old with new in s.
+(def- replace-once ((s str) (old str) (new str)) -> str
+  (let ((hit (s/index-of s old)))
+    (if (fx< hit 0) s (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
+
+;; Runs lane/dispatch/shadowing negative self-test cases 13..22 against media_resize.aln.
+(def- run-self-test-lanes ((pf str) (pu str) (pn str) (im str) (mf str) (mr str) (my str) (ml str) (mz str)) -> i64 !io
+  (let* (;; 13) Replacing ONLY p0's alpha input with red inside h-bilin-row4! (p1 still uses 24)
+         (mz-lane (replace-once mz "(mg/bilinear-h-q8 w0 (fxshr p0 24) w1 (fxshr p1 24))"
+                                   "(mg/bilinear-h-q8 w0 (fxand p0 255) w1 (fxshr p1 24))"))
+         (miss13 (check-all-caller-links pf pu pn im mf mr my ml mz-lane))
+         ;; 14) Disabling RGBA h-bilin-row4! dispatch via constant-false branch (if nil ...)
+         (mz-disp (replace-once mz "(if (fx= ch 4)" "(if nil"))
+         (miss14 (check-all-caller-links pf pu pn im mf mr my ml mz-disp))
+         ;; 15) Disabling v-bilin-row! scalar tail cond clause via constant-false test
+         (mz-tail (replace-once mz "((fx< i row-elems)" "(nil"))
+         (miss15 (check-all-caller-links pf pu pn im mf mr my ml mz-tail))
+         ;; 16) Disabling RGBA dispatch via wrapped constant (if t nil (fx= ch 4))
+         (mz-wrap (replace-once mz "(if (fx= ch 4)" "(if (if t nil (fx= ch 4))"))
+         (miss16 (check-all-caller-links pf pu pn im mf mr my ml mz-wrap))
+         ;; 17) Swapping s0 and s1 positional bind variables in h-area-row4!
+         (mz-swap (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64))"
+                                   "(bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64))"))
+         (miss17 (check-all-caller-links pf pu pn im mf mr my ml mz-swap))
+         ;; 18) Disabling RGBA dispatch via bodyless (not (cond (t)))
+         (mz-bc (replace-once mz "(if (fx= ch 4)" "(if (not (cond (t)))"))
+         (miss18 (check-all-caller-links pf pu pn im mf mr my ml mz-bc))
+         ;; 19) Dead-cond decoy bind paired with swapped s0/s1 live bind in h-area-row4!
+         (mz-dec (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64))"
+                                  "(progn (cond (nil (bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) (area-h-sum4 src srow x-idx x-w ks ke 0 0 0 0) hbuf))) (bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64))"))
+         (mz-dec2 (replace-once mz-dec
+                                "(h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w))))))"
+                                "(h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w)))))))"))
+         (miss19 (check-all-caller-links pf pu pn im mf mr my ml mz-dec2))
+         ;; 20) Shadowing swap (tmp-s0 s0) (s0 s1) (s1 tmp-s0) inside h-area-row4! store let*
+         (mz-shw (replace-once mz "(let* (((h0 !i32-vec) (i32-vec-set hbuf ho (mg/area-h-q8 s0 src-w)))"
+                                  "(let* ((tmp-s0 s0) (s0 s1) (s1 tmp-s0) ((h0 !i32-vec) (i32-vec-set hbuf ho (mg/area-h-q8 s0 src-w)))"))
+         (miss20 (check-all-caller-links pf pu pn im mf mr my ml mz-shw))
+         ;; 21) Compound destination shadowing: wrapping lane-1 store in (let ((ho (fx- ho 1))) ...)
+         (mz-ho (replace-once mz "(i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w))"
+                                 "(let ((ho (fx- ho 1))) (i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w)))"))
+         (miss21 (check-all-caller-links pf pu pn im mf mr my ml mz-ho))
+         ;; 22) Compound destination shadowing via nested (bind ((ho i64) (junk i64)) (values (fx- ho 1) 0) ...)
+         (mz-bho (replace-once mz "(i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w))"
+                                  "(bind ((ho i64) (junk i64)) (values (fx- ho 1) 0) (i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w)))"))
+         (miss22 (check-all-caller-links pf pu pn im mf mr my ml mz-bho))
+         ;; 23) W6-C: dropping mg/lut-pos in build-axis-go!
+         (ml-ax (replace-once ml "(p (mg/lut-pos v n))" "(p 0)"))
+         (miss23 (check-all-caller-links pf pu pn im mf mr my ml-ax mz))
+         ;; 24) W6-D: disabling R4 u8-vec-resample-h dispatch in h-pass-rows!
+         (mz-r4h (replace-once mz "(h-pass-r4! plan src src-off src-stride (make-h-params plan) hbuf r nrows)"
+                                  "(h-pass-rows-scalar! plan src src-off src-stride hbuf r nrows)"))
+         (miss24 (check-all-caller-links pf pu pn im mf mr my ml mz-r4h))
+         ;; 25) W6-D: disabling R4 u8-vec-resample-v16 dispatch in v-pass-rows!
+         (mz-r4v (replace-once mz "(u8-vec-resample-v16 dst dst-off hbuf row-elems"
+                                  "(progn (v-pass-rows-scalar! plan hbuf sy0 y0 y y1 dst dst-off dst-stride)) ;; (u8-vec-resample-v16 dst dst-off hbuf row-elems"))
+         (miss25 (check-all-caller-links pf pu pn im mf mr my ml mz-r4v)))
+    (cond
+      ((not (str-in-list? "media_resize:h-bilin-row4!:lanes4" miss13))
+       (progn (print-err "[FAIL] media proof self-test: single-input alpha swap in h-bilin-row4! was accepted") 1))
+      ((not (str-in-list? "media_resize:h-pass-rows-scalar!:bilin4" miss14))
+       (progn (print-err "[FAIL] media proof self-test: unreachable (if nil ...) RGBA dispatch was accepted") 1))
+      ((not (str-in-list? "media_resize:v-bilin-row!:lanes5" miss15))
+       (progn (print-err "[FAIL] media proof self-test: unreachable v-bilin-row! tail cond clause was accepted") 1))
+      ((not (str-in-list? "media_resize:h-pass-rows-scalar!:bilin4" miss16))
+       (progn (print-err "[FAIL] media proof self-test: wrapped (if t nil ...) RGBA dispatch was accepted") 1))
+      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss17))
+       (progn (print-err "[FAIL] media proof self-test: swapped s0/s1 bind in h-area-row4! was accepted") 1))
+      ((not (str-in-list? "media_resize:h-pass-rows-scalar!:bilin4" miss18))
+       (progn (print-err "[FAIL] media proof self-test: bodyless (not (cond (t))) RGBA dispatch was accepted") 1))
+      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss19))
+       (progn (print-err "[FAIL] media proof self-test: dead-cond decoy bind with swapped s0/s1 was accepted") 1))
+      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss20))
+       (progn (print-err "[FAIL] media proof self-test: shadowed s0/s1 swap inside store let* was accepted") 1))
+      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss21))
+       (progn (print-err "[FAIL] media proof self-test: compound dst ho shadowing in h-area-row4! was accepted") 1))
+      ((not (str-in-list? "media_resize:h-area-row4!:lanes4" miss22))
+       (progn (print-err "[FAIL] media proof self-test: nested bind ho shadowing in h-area-row4! was accepted") 1))
+      ((not (str-in-list? "media_lut:build-axis-go!:pos" miss23))
+       (progn (print-err "[FAIL] media proof self-test: dropped mg/lut-pos in build-axis-go! was accepted") 1))
+      ((not (str-in-list? "media_resize:h-pass-rows!:r4" miss24))
+       (progn (print-err "[FAIL] media proof self-test: disabled R4 h-pass-r4! dispatch was accepted") 1))
+      ((not (str-in-list? "media_resize:v-pass-rows!:resample-v16" miss25))
+       (progn (print-err "[FAIL] media proof self-test: disabled R4 u8-vec-resample-v16 dispatch was accepted") 1))
+      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=25") 0)))))
+
+;; Automated negative gate self-test without mutating repository files.
+(def- run-self-test ((runner str) (rv-path str) (proofs-path str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((tmp (sh/mktemp-dir "media_proof_neg")))
+    (if (null tmp)
+      (progn (print-err "[FAIL] media proof self-test: could not create temp dir") 1)
+      (let* ((raw (read-file proofs-path))
+             (pf (read-file "lib/png_filter.aln"))
+             (pu (read-file "lib/png_unfilter.aln"))
+             (pn (read-file "lib/png.aln"))
+             (im (read-file "lib/image.aln"))
+             (mf (read-file "lib/media_frame.aln"))
+             (mr (read-file "lib/media_row.aln"))
+             (my (read-file "lib/media_yuv.aln"))
+             (ml (read-file "lib/media_lut.aln"))
+             (mz (read-file "lib/media_resize.aln"))
+             ;; 0) Baseline must be completely clean (0 missing checks) so negative tests cannot pass via baseline failure!
+             (base-miss (check-all-caller-links pf pu pn im mf mr my ml mz))
+             ;; 1) Spoof: import Std + trivial True theorem
+             (spoof (cat "import Std\nnamespace MediaProofs\n"
+                         "theorem p1_plain : True := True.intro\n#print axioms p1_plain\nend MediaProofs\n"))
+             (p1 (sh/path-join tmp "MediaProofs.lean"))
+             (_ (write-file p1 spoof))
+             (r1 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p1) ""))
+             ;; 2) Block-commented required theorem
+             (cmt (replace-once raw "theorem p1_regression_edges :" "/- theorem p1_regression_edges :"))
+             (cmt2 (replace-once cmt "#print axioms p1_regression_edges" "-/\n/- #print axioms p1_regression_edges -/"))
+             (_ (write-file p1 cmt2))
+             (r2 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p1) ""))
+             ;; 3) Weakened statement
+             (weak (replace-once raw
+                     "theorem p3_paeth_col0_up (b : Int) (hb0 : 0 ≤ b) (hb1 : b ≤ 255) :\n    png_geom_paeth_typed 0 b 0 = b := by"
+                     "theorem p3_paeth_col0_up : True := by"))
+             (_ (write-file p1 weak))
+             (r3 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p1) ""))
+             ;; 4) Commented-out caller link
+             (pf-bad (replace-once pf "(step (pg/a7-pixel-step obpp p))" "(step obpp) ;; (pg/a7-pixel-step obpp p)"))
+             (miss4 (check-all-caller-links pf-bad pu pn im mf mr my ml mz))
+             ;; 5) Rule 2 violation: discarded (_ (mg/premul-u8 ...)) call
+             (mf-disc (replace-once mf "(pr (mg/premul-u8 r a))" "(_ (mg/premul-u8 r a)) (pr r)"))
+             (mf-disc2 (replace-once mf-disc "(pg (mg/premul-u8 g a))" "(pg g)"))
+             (mf-disc3 (replace-once mf-disc2 "(pb (mg/premul-u8 b a))" "(pb b)"))
+             (miss5 (check-all-caller-links pf pu pn im mf-disc3 mr my ml mz))
+             ;; 6) Rule 1 violation: identical-branch conditional over mg/plane-in-bounds?
+             (mf-same (replace-once mf
+                        "(res/Err \"media: plane span out of buffer bounds\")"
+                        "(res/Ok (mg/plane-total-span exp-rows (plane-row-stride pl) rspan))"))
+             (miss6 (check-all-caller-links pf pu pn im mf-same mr my ml mz))
+             ;; 7) Dead-chain Rule 2 violation: binding mg/premul-u8 to a var only used by a discarded (_ tmp) binding
+             (mf-dead (replace-once mf "(pr (mg/premul-u8 r a))" "(tmp-pr (mg/premul-u8 r a)) (_ tmp-pr) (pr r)"))
+             (mf-dead2 (replace-once mf-dead "(pg (mg/premul-u8 g a))" "(pg g)"))
+             (mf-dead3 (replace-once mf-dead2 "(pb (mg/premul-u8 b a))" "(pb b)"))
+             (miss7 (check-all-caller-links pf pu pn im mf-dead3 mr my ml mz))
+             ;; 8) Missing one of the 3 required spans-disjoint? guards in make-tri-yuv-validated
+             (mf-disj (replace-once mf "(not (mg/spans-disjoint? s1 e1 s2 e2))" "nil"))
+             (miss8 (check-all-caller-links pf pu pn im mf-disj mr my ml mz))
+             ;; 9) Lexical shadowing violation: binding pr to mg/premul-u8 then immediately shadowing pr with r
+             (mf-sh1 (replace-once mf "(pr (mg/premul-u8 r a))" "(pr (mg/premul-u8 r a)) (pr r)"))
+             (mf-sh2 (replace-once mf-sh1 "(pg (mg/premul-u8 g a))" "(pg g)"))
+             (mf-sh3 (replace-once mf-sh2 "(pb (mg/premul-u8 b a))" "(pb b)"))
+             (miss9 (check-all-caller-links pf pu pn im mf-sh3 mr my ml mz))
+             ;; 10) Predicate discarded inside branch test: (if (let ((_ (mg/plane-in-bounds? ...))) t) ...)
+             (mf-dt0 (replace-once mf
+                       "(if (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"
+                       "(if (let ((_ (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"))
+             (mf-dt (replace-once mf-dt0
+                      "(plane-row-stride pl) rspan max-bytes)"
+                      "(plane-row-stride pl) rspan max-bytes))) t)"))
+             (miss10 (check-all-caller-links pf pu pn im mf-dt mr my ml mz))
+             ;; 11) Nested short-circuited unreachable predicate: (if (or (or t nil) (mg/plane-in-bounds? ...)) ...)
+             (mf-sc0 (replace-once mf
+                       "(if (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"
+                       "(if (or (or t nil) (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"))
+             (mf-sc (replace-once mf-sc0
+                      "(plane-row-stride pl) rspan max-bytes)"
+                      "(plane-row-stride pl) rspan max-bytes))"))
+             (miss11 (check-all-caller-links pf pu pn im mf-sc mr my ml mz))
+             ;; 12) Bound predicate variable rendered non-controlling via (let ((fits? (mg/...))) (or t fits?))
+             (mf-sc2a (replace-once mf
+                        "(if (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"
+                        "(if (let ((fits? (mg/plane-in-bounds? blen (plane-offset pl) exp-rows"))
+             (mf-sc2 (replace-once mf-sc2a
+                       "(plane-row-stride pl) rspan max-bytes)"
+                       "(plane-row-stride pl) rspan max-bytes))) (or t fits?))"))
+             (miss12 (check-all-caller-links pf pu pn im mf-sc2 mr my ml mz))
+             (_ (sh/rm-rf tmp)))
+        (cond
+          ((not (null base-miss)) (progn (print-err (cat "[FAIL] media proof self-test: dirty baseline: " (string-join base-miss ", "))) 1))
+          ((fx= (at r1 0) 0) (progn (print-err "[FAIL] media proof self-test: import Std spoof was accepted") 1))
+          ((fx= (at r2 0) 0) (progn (print-err "[FAIL] media proof self-test: block-commented theorem was accepted") 1))
+          ((fx= (at r3 0) 0) (progn (print-err "[FAIL] media proof self-test: weakened theorem statement was accepted") 1))
+          ((null miss4) (progn (print-err "[FAIL] media proof self-test: commented-out caller link was accepted") 1))
+          ((null miss5) (progn (print-err "[FAIL] media proof self-test: discarded mg/premul-u8 call was accepted") 1))
+          ((null miss6) (progn (print-err "[FAIL] media proof self-test: identical-branch conditional was accepted") 1))
+          ((null miss7) (progn (print-err "[FAIL] media proof self-test: dead-chain binding to _ was accepted") 1))
+          ((null miss8) (progn (print-err "[FAIL] media proof self-test: dropped 1 of 3 spans-disjoint? guards was accepted") 1))
+          ((null miss9) (progn (print-err "[FAIL] media proof self-test: shadowed mg/premul-u8 binding was accepted") 1))
+          ((null miss10) (progn (print-err "[FAIL] media proof self-test: predicate discarded inside test was accepted") 1))
+          ((null miss11) (progn (print-err "[FAIL] media proof self-test: nested short-circuited predicate was accepted") 1))
+          ((null miss12) (progn (print-err "[FAIL] media proof self-test: bound var in (or t fits?) was accepted") 1))
+          (t (run-self-test-lanes pf pu pn im mf mr my ml mz)))))))
+
+;; Verifies extraction parity, run_verify.aln static/contract/import gate, and structural caller drift checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (runner (sh/abs-path "build/alien-run"))
+         (lean-ext (sh/abs-path "build/alien-lean"))
+         (proofs-path "bench/verify/media/MediaProofs.lean")
+         (rv-path "bench/verify/run_verify.aln"))
+    (cond
+      ((equal args (list "--self-test"))
+       (if (not (sh/exec-p runner))
+         (progn (print-err "[FAIL] media extraction: build/alien-run not found") 1)
+         (run-self-test runner rv-path proofs-path)))
+      ((not (or (null args) (equal args (list "--check"))))
+       (progn (print-err "usage: check-media-extraction.aln [--check|--self-test] (regenerate with ./bench/verify/run_verify.aln --media-extract)") 2))
+      ((not (sh/exec-p runner))
+       (progn (print-err "[FAIL] media extraction: build/alien-run not found") 1))
+      ((not (sh/exec-p lean-ext))
+       (progn (print-err "[FAIL] media extraction: build/alien-lean not found") 1))
+      ((not (sh/file-p proofs-path))
+       (progn (print-err (cat "[FAIL] media extraction: missing " proofs-path)) 1))
+      (t
+       (let ((r1 (sh/exec-cmd
+                   (list runner "--lib-dir" "lib" rv-path "--check-crypto-extraction" "MediaExtracted") "")))
+         (if (not (fx= (at r1 0) 0))
+           (progn
+             (if (fx> (len (at r1 1)) 0) (print (at r1 1)) nil)
+             (if (fx> (len (at r1 2)) 0) (print-err (at r1 2)) nil)
+             (at r1 0))
+           (let ((r2 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" proofs-path) "")))
+             (if (not (fx= (at r2 0) 0))
+               (progn
+                 (if (fx> (len (at r2 1)) 0) (print (at r2 1)) nil)
+                 (if (fx> (len (at r2 2)) 0) (print-err (at r2 2)) nil)
+                 (at r2 0))
+               (let ((caller-miss (check-all-caller-links
+                                    (read-file "lib/png_filter.aln") (read-file "lib/png_unfilter.aln")
+                                    (read-file "lib/png.aln") (read-file "lib/image.aln")
+                                    (read-file "lib/media_frame.aln") (read-file "lib/media_row.aln")
+                                    (read-file "lib/media_yuv.aln") (read-file "lib/media_lut.aln")
+                                    (read-file "lib/media_resize.aln"))))
+                 (if (not (null caller-miss))
+                   (progn (print-err (cat "[FAIL] structural caller drift check failed: "
+                                          (string-join caller-miss ", "))) 1)
+                   (progn (print "MEDIA_EXTRACTION_OK theorems=40") 0)))))))))))

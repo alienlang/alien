@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15 Feature B: `map-merge` of two closed records: an optional right field joins both value types and is
+;; required iff required on either side (the right value wins only when present at runtime).
+(def m1 ((a (record (:x i64) (:y str))) (b (record (:y :opt str) (:z i64))))
+  -> (record (:x i64) (:y str) (:z i64))
+  (map-merge a b))
+(def main () (let ((r (m1 (map ':x 1 ':y "a") (map ':z 3))) (s (m1 (map ':x 1 ':y "a") (map ':y "b" ':z 4))))
+  (list (get r ':y) (get s ':y) (+ (get r ':z) (get s ':x)))))

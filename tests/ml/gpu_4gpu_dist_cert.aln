@@ -1,0 +1,1435 @@
+;;; tests/ml/gpu_4gpu_dist_cert.aln -- 4x A100 NCCL distributed silicon certification
+;;;
+;;; Spawns 4 worker processes bound to GPUs 0..3 (alien-ml-rt --backend cuda --device r,
+;;; real libnccl.so.2) and certifies:
+;;;   colls  ALLREDUCE(sum/mean/max) ALLGATHER REDUCESCATTER BROADCAST BARRIER in f32/f64/bf16/f16,
+;;;          plus uneven-count ALLGATHER/REDUCESCATTER (ZeRO-1/FSDP floor shards, numel % 4 != 0)
+;;;   bw     4-GPU ring ALLREDUCE busbw at 16/64/256 MiB (f32) and 64 MiB (bf16)
+;;;   p2p    grouped NCCL SENDRECV ring, explicit SEND/RECV pairs, grouped ALL_TO_ALL (f32/f64/bf16),
+;;;          P2P bandwidth, DIST_PG_INFO, and bounded ERR_DIST_TIMEOUT on a mismatched P2P schedule
+;;;   mesh   2D TP(2) x DP(2) mesh via DIST_SPLIT (and per-group DIST_INIT), hybrid TP x DP MLP
+;;;          training, 5 AdamW steps, parity vs an independent 1-GPU full-batch reference
+;;;   pp     4-stage 1F1B pipeline-parallel Mini-GPT-4L (1 layer per GPU, 8 microbatches),
+;;;          5 AdamW steps, parity vs an independent 1-GPU full-batch reference
+;;;   train  4-way DDP (f32 + bf16) / ZeRO-1 / FSDP parity vs 1-GPU reference, even and uneven
+;;;          (numel % 4 != 0) shards, plus an FSDP nil-optimizer-state handle-leak regression
+;;;
+;;; Usage: build/alien --file tests/ml/gpu_4gpu_dist_cert.aln --lib-dir lib --bin /tmp/c4 -O2 &&
+;;;        flock /tmp/alien-swarm/all4gpu.lock /tmp/c4 --call main -- [--require-gpu] [--phases colls,bw,p2p,mesh,pp,train]
+;;; Prints GATE_S17_4X_A100_DIST_CERTIFIED on success; prints [SKIP] and exits 0 without 4 GPUs
+;;; unless --require-gpu is given.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.philox :as ph)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.dist :as dist)
+(import ml.mixed_precision :as mp)
+(import ml.dist_4gpu :as d4)
+
+;; ---------------------------------------------------------------------------
+;; Small helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps (ok . v) or raises with the label and error payload.
+(def assert-ok (label res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERT_OK FAILED [" label "]: " (str res)))))
+
+;; Raises unless c holds.
+(def assert-true (label c)
+  (if c t (error (cat "ASSERT_TRUE FAILED [" label "]"))))
+
+;; f64 less-or-equal.
+(def f64<= (a b) (not (f64> a b)))
+
+;; Formats x with two decimals (for timings and bandwidth).
+(def fmt2 (x)
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (sc (int (f64+ (f64* ax 100.0) 0.5)))
+         (w (fx/ sc 100))
+         (f (fxmod sc 100)))
+    (cat (if neg "-" "") (str w) "." (if (fx< f 10) (cat "0" (str f)) (str f)))))
+
+;; Normalizes ax into [1, 10) returning (mantissa . exponent).
+(def sci-norm (ax e)
+  (cond
+    ((not (f64< ax 10.0)) (sci-norm (f64/ ax 10.0) (fx+ e 1)))
+    ((f64< ax 1.0) (sci-norm (f64* ax 10.0) (fx- e 1)))
+    (t (cons ax e))))
+
+;; Formats a non-negative error magnitude in scientific notation (e.g. 3.15e-07).
+(def fmt-sci (x)
+  (if (not (f64> x 0.0))
+    "0.00e+00"
+    (let* ((p (sci-norm x 0))
+           (e (cdr p))
+           (ae (if (fx< e 0) (fx- 0 e) e)))
+      (cat (fmt2 (car p)) "e" (if (fx< e 0) "-" "+") (if (fx< ae 10) "0" "") (str ae)))))
+
+;; Reads a flag value from an argv list.
+(def cli-get (args flag default-val)
+  (cond
+    ((or (null args) (null (cdr args))) default-val)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (cli-get (cdr args) flag default-val))))
+
+;; True iff flag occurs in args.
+(def cli-has (args flag)
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
+
+;; Builds the integer list [a, b).
+(def range-list (a b acc)
+  (if (fx>= a b) (reverse acc) (range-list (fx+ a 1) b (cons a acc))))
+
+;; Deterministic pseudo-random f64 list of length n in roughly [bias, bias + 22*scale].
+(def det-list (i n scale bias acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (det-list (fx+ i 1) n scale bias
+              (cons (f64+ (f64* (f64 (fxmod (fx+ (fx* i 17) 5) 23)) scale) bias) acc))))
+
+;; Maximum absolute elementwise difference of two equal-length numeric lists.
+(def max-diff (xs ys mx)
+  (cond
+    ((and (null xs) (null ys)) mx)
+    ((or (null xs) (null ys)) (error (cat "max-diff: length mismatch")))
+    (t (let* ((a (car xs)) (b (car ys))
+              (d (f64- (if (f64p a) a (f64 a)) (if (f64p b) b (f64 b))))
+              (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+         (max-diff (cdr xs) (cdr ys) (if (f64> ad mx) ad mx))))))
+
+;; Downloads any tensor to a host list (lazy views are materialized into a temporary buffer).
+(def host! (sess x) (!io !fs !fs-ro !net !try)
+  (if (and (ten/tensor-is-rt-p x) (ten/tensor-contiguous-p x) (fx= (ten/tensor-offset x) 0)
+           (equal (ten/tensor-node x) '(const)))
+    (assert-ok "to-host" (xrt/ml-to-host-list! sess x))
+    (let* ((m (car (assert-ok "materialize" (xrt/ml-run! sess (list (ten/t-contiguous x)) nil))))
+           (v (assert-ok "to-host" (xrt/ml-to-host-list! sess m))))
+      (rt/rt-free sess (ten/tensor-rt-handle m))
+      v)))
+
+;; Uploads a list as a 1D tensor of dtype dt and returns its handle.
+(def upload-dt! (sess dt xs) (!io !fs !net !try)
+  (cond
+    ((equal dt "f32") (ten/tensor-rt-handle (assert-ok "up f32" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list (len xs)) xs)))))
+    ((equal dt "f64") (ten/tensor-rt-handle (assert-ok "up f64" (xrt/ml-upload-tensor! sess (ten/tensor-from-f64-list (list (len xs)) xs)))))
+    ((equal dt "bf16") (assert-ok "up bf16" (rt/rt-upload-bf16 sess xs)))
+    ((equal dt "f16") (assert-ok "up f16" (rt/rt-upload-f16 sess xs)))
+    (t (error (cat "unknown dtype " dt)))))
+
+;; Converts an f32-vec / f64-vec prefix to a list.
+(def fvec-list (v i n acc)
+  (if (fx>= i n) (reverse acc) (fvec-list v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Downloads handle h of dtype dt as a list of f64.
+(def download-dt! (sess dt h) (!io !fs-ro !net !try)
+  (cond
+    ((equal dt "f32") (let ((v (assert-ok "dl f32" (rt/rt-download-f32 sess h)))) (fvec-list v 0 (f32-vec-len v) nil)))
+    ((equal dt "f64") (let ((v (assert-ok "dl f64" (rt/rt-download-f64 sess h)))) (fvec-list v 0 (f64-vec-len v) nil)))
+    ((equal dt "bf16") (let ((v (assert-ok "dl bf16" (rt/rt-download-bf16 sess h)))) (fvec-list v 0 (f32-vec-len v) nil)))
+    ((equal dt "f16") (let ((v (assert-ok "dl f16" (rt/rt-download-f16 sess h)))) (fvec-list v 0 (f32-vec-len v) nil)))
+    (t (error (cat "unknown dtype " dt)))))
+
+;; Frees a list of handles.
+(def free-all! (sess hs) (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; World-wide max of a per-rank f64 (all ranks get the result).
+(def world-max! (sess pg seq v) (!io !fs !fs-ro !net !try)
+  (let* ((h (upload-dt! sess "f64" (list v)))
+         (o (assert-ok "world-max" (rt/rt-dist-allreduce sess pg seq "max" h)))
+         (r (car (download-dt! sess "f64" o))))
+    (free-all! sess (list h o))
+    r))
+
+;; Prints on rank 0 only.
+(def say0 (rank msg) !io
+  (if (fx= rank 0) (print-err msg) nil))
+
+;; ---------------------------------------------------------------------------
+;; Phase colls: 5 collectives x 4 dtypes + uneven counts
+;; ---------------------------------------------------------------------------
+
+;; Rank r's 8-element payload 10r + i + 1 (exact in bf16/f16 including 4-rank sums).
+(def coll-xs (r) (map-list-xs r 0 8 nil))
+;; Tail loop building 10r + i + 1 for i in [i, n).
+(def map-list-xs (r i n acc)
+  (if (fx>= i n) (reverse acc) (map-list-xs r (fx+ i 1) n (cons (f64 (fx+ (fx* 10 r) (fx+ i 1))) acc))))
+
+;; Builds list f(i) for i in [0, n) where f is one of the fixed expected-value formulas.
+(def expect-list (kind r i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (expect-list kind r (fx+ i 1) n
+                 (cons (cond
+                         ((eq kind 'sum) (f64 (fx+ 60 (fx* 4 (fx+ i 1)))))
+                         ((eq kind 'mean) (f64 (fx+ 15 (fx+ i 1))))
+                         ((eq kind 'max) (f64 (fx+ 30 (fx+ i 1))))
+                         (t 0.0))
+                       acc))))
+
+;; Concatenation of every rank's coll-xs in rank order.
+(def gather-expect (r w acc)
+  (if (fx>= r w) acc (gather-expect (fx+ r 1) w (append acc (coll-xs r)))))
+
+;; Sum over ranks of the uneven reduce-scatter payload u_r[i] = r * 3 + i (numel 10).
+(def uneven-rs-sum (i) (f64 (fx+ (fx* 4 i) 18)))
+
+;; Expected rank-r floor chunk [r*10/4, (r+1)*10/4) of the uneven reduce-scatter sum.
+(def uneven-rs-expect (r)
+  (let* ((a (fx/ (fx* r 10) 4)) (b (fx/ (fx* (fx+ r 1) 10) 4)))
+    (uneven-rs-loop a b nil)))
+;; Tail loop collecting uneven-rs-sum over [i, b).
+(def uneven-rs-loop (i b acc)
+  (if (fx>= i b) (reverse acc) (uneven-rs-loop (fx+ i 1) b (cons (uneven-rs-sum i) acc))))
+
+;; Rank r contributes r+1 elements 10r + j to the uneven all-gather (exact in bf16/f16).
+(def uneven-ag-xs (r) (uneven-ag-loop r 0 (fx+ r 1) nil))
+;; Tail loop building rank r's uneven all-gather payload.
+(def uneven-ag-loop (r j n acc)
+  (if (fx>= j n) (reverse acc) (uneven-ag-loop r (fx+ j 1) n (cons (f64 (fx+ (fx* 10 r) j)) acc))))
+;; Rank-order concatenation of every rank's uneven all-gather payload.
+(def uneven-ag-expect (r w acc)
+  (if (fx>= r w) acc (uneven-ag-expect (fx+ r 1) w (append acc (uneven-ag-xs r)))))
+
+;; Certifies all collectives for one dtype on the 4-rank world group.
+(def check-colls-dtype! (sess pg rank w dt seq) (!io !fs !fs-ro !net !try)
+  (let* ((h (upload-dt! sess dt (coll-xs rank)))
+         (hs (assert-ok (cat "allreduce sum " dt) (rt/rt-dist-allreduce sess pg seq "sum" h)))
+         (ha (assert-ok (cat "allreduce mean " dt) (rt/rt-dist-allreduce sess pg (fx+ seq 1) "mean" h)))
+         (hm (assert-ok (cat "allreduce max " dt) (rt/rt-dist-allreduce sess pg (fx+ seq 2) "max" h)))
+         (hg (assert-ok (cat "allgather " dt) (rt/rt-dist-allgather sess pg (fx+ seq 3) h)))
+         (hr (assert-ok (cat "reducescatter " dt) (rt/rt-dist-reducescatter sess pg (fx+ seq 4) "sum" h)))
+         (hb (assert-ok (cat "broadcast " dt) (rt/rt-dist-broadcast sess pg (fx+ seq 5) 2 h)))
+         (_bar (assert-ok (cat "barrier " dt) (rt/rt-dist-barrier sess pg (fx+ seq 6))))
+         (sum-e (expect-list 'sum 0 0 8 nil))
+         (rs-e (list (nth (fx* 2 rank) sum-e) (nth (fx+ (fx* 2 rank) 1) sum-e)))
+         (d (max-diff (download-dt! sess dt hs) sum-e 0.0))
+         (d (max-diff (download-dt! sess dt ha) (expect-list 'mean 0 0 8 nil) d))
+         (d (max-diff (download-dt! sess dt hm) (expect-list 'max 0 0 8 nil) d))
+         (d (max-diff (download-dt! sess dt hg) (gather-expect 0 w nil) d))
+         (d (max-diff (download-dt! sess dt hr) rs-e d))
+         (d (max-diff (download-dt! sess dt hb) (coll-xs 2) d))
+         ;; Uneven counts (floor shards when numel % W != 0), the ZeRO-1/FSDP shape on 4 GPUs.
+         (hu (upload-dt! sess dt (range-f64 (fx* rank 3) (fx+ (fx* rank 3) 10) nil)))
+         (hur (assert-ok (cat "uneven reducescatter " dt) (rt/rt-dist-reducescatter sess pg (fx+ seq 7) "sum" hu)))
+         (hv (upload-dt! sess dt (uneven-ag-xs rank)))
+         (hvg (assert-ok (cat "uneven allgather " dt) (rt/rt-dist-allgather sess pg (fx+ seq 8) hv)))
+         (d (max-diff (download-dt! sess dt hur) (uneven-rs-expect rank) d))
+         (d (max-diff (download-dt! sess dt hvg) (uneven-ag-expect 0 w nil) d)))
+    (free-all! sess (list h hs ha hm hg hr hb hu hur hv hvg))
+    (assert-true (cat "colls exact " dt " rank " (str rank) " diff " (fmt-sci d)) (f64<= d 0.0))
+    (say0 rank (cat "  [4xA100 NCCL OK] " dt ": ALLREDUCE(sum/mean/max) ALLGATHER REDUCESCATTER BROADCAST(root 2) BARRIER"
+                    " + uneven ALLGATHER(1,2,3,4) / REDUCESCATTER(10 -> 2,3,2,3): bit-exact"))
+    (fx+ seq 10)))
+
+;; Builds the f64 list [a, b).
+(def range-f64 (a b acc)
+  (if (fx>= a b) (reverse acc) (range-f64 (fx+ a 1) b (cons (f64 a) acc))))
+
+;; Phase colls entry.
+(def phase-colls! (sess pg rank w seq) (!io !fs !fs-ro !net !try)
+  (->> seq
+    (check-colls-dtype! sess pg rank w "f32")
+    (check-colls-dtype! sess pg rank w "f64")
+    (check-colls-dtype! sess pg rank w "bf16")
+    (check-colls-dtype! sess pg rank w "f16")))
+
+;; ---------------------------------------------------------------------------
+;; Phase bw: ring ALLREDUCE bus bandwidth
+;; ---------------------------------------------------------------------------
+
+;; Runs iters allreduces of h, freeing each output.
+(def ar-loop! (sess pg h seq iters) (!io !net !try)
+  (if (fx<= iters 0)
+    seq
+    (let ((o (assert-ok "bw allreduce" (rt/rt-dist-allreduce sess pg seq "sum" h))))
+      (rt/rt-free sess o)
+      (ar-loop! sess pg h (fx+ seq 1) (fx- iters 1)))))
+
+;; Measures ring allreduce busbw = algbw * 2(W-1)/W for numel elements of dt.
+(def bench-allreduce! (sess pg rank w dt numel esize iters seq) (!io !net !try)
+  (let* ((h (assert-ok "bw fill" (rt/rt-fill sess dt numel (if (fx= rank 0) 1.0 0.5))))
+         (s1 (ar-loop! sess pg h seq 2))
+         (_b0 (assert-ok "bw barrier0" (rt/rt-dist-barrier sess pg s1)))
+         (t0 (sys-time-ns))
+         (s2 (ar-loop! sess pg h (fx+ s1 1) iters))
+         (_b1 (assert-ok "bw barrier1" (rt/rt-dist-barrier sess pg s2)))
+         (secs (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000000.0))
+         (bytes (f64* (f64 numel) (f64 esize)))
+         (algbw (f64/ (f64* bytes (f64 iters)) (f64* secs 1000000000.0)))
+         (busbw (f64* algbw (f64/ (f64* 2.0 (f64 (fx- w 1))) (f64 w)))))
+    (rt/rt-free sess h)
+    (say0 rank (cat "  [4xA100 NCCL BW] allreduce " dt " " (fmt2 (f64/ bytes 1048576.0)) " MiB: "
+                    (fmt2 (f64/ (f64* secs 1000.0) (f64 iters))) " ms/op  algbw " (fmt2 algbw)
+                    " GB/s  busbw " (fmt2 busbw) " GB/s"))
+    (fx+ s2 1)))
+
+;; Phase bw entry.
+(def phase-bw! (sess pg rank w seq) (!io !net !try)
+  (->> seq
+    (bench-allreduce! sess pg rank w "f32" 4194304 4 10)
+    (bench-allreduce! sess pg rank w "f32" 16777216 4 10)
+    (bench-allreduce! sess pg rank w "f32" 67108864 4 5)
+    (bench-allreduce! sess pg rank w "bf16" 33554432 2 10)))
+
+;; ---------------------------------------------------------------------------
+;; Phase p2p: grouped send/recv, all-to-all, P2P bandwidth, bounded timeout
+;; ---------------------------------------------------------------------------
+
+;; Ring payload of rank r: base*r + (i mod modv).
+(def ring-xs (r n base modv) (ring-loop r 0 n base modv nil))
+;; Tail loop building the ring payload base*r + (i mod modv).
+(def ring-loop (r i n base modv acc)
+  (if (fx>= i n) (reverse acc)
+    (ring-loop r (fx+ i 1) n base modv (cons (f64 (fx+ (fx* base r) (fxmod i modv))) acc))))
+
+;; All-to-all payload: chunk p (k elements) of rank r holds a*r + b*p + j.
+(def a2a-xs (r w k a b) (a2a-loop r 0 w k a b nil))
+;; Tail loop appending rank r's all-to-all chunks p .. w-1.
+(def a2a-loop (r p w k a b acc)
+  (if (fx>= p w) acc
+    (a2a-loop r (fx+ p 1) w k a b (append acc (a2a-chunk (fx+ (fx* a r) (fx* b p)) 0 k nil)))))
+;; One all-to-all chunk: base + j for j in [j, k).
+(def a2a-chunk (base j k acc)
+  (if (fx>= j k) (reverse acc) (a2a-chunk base (fx+ j 1) k (cons (f64 (fx+ base j)) acc))))
+;; Expected all-to-all output on rank r: chunk p = rank p's chunk r = a*p + b*r + j.
+(def a2a-expect (r w k a b) (a2a-exp-loop r 0 w k a b nil))
+;; Tail loop appending the expected all-to-all output chunks p .. w-1.
+(def a2a-exp-loop (r p w k a b acc)
+  (if (fx>= p w) acc
+    (a2a-exp-loop r (fx+ p 1) w k a b (append acc (a2a-chunk (fx+ (fx* a p) (fx* b r)) 0 k nil)))))
+
+;; Grouped ring shift: every rank sends to r+1 while receiving from r-1 in ONE NCCL group.
+(def check-ring! (sess pg rank w dt n base modv seq) (!io !fs !fs-ro !net !try)
+  (let* ((h (upload-dt! sess dt (ring-xs rank n base modv)))
+         (nxt (fxmod (fx+ rank 1) w))
+         (prv (fxmod (fx+ rank (fx- w 1)) w))
+         (o (assert-ok (cat "sendrecv ring " dt) (d4/rt-dist-sendrecv sess pg seq nxt h prv dt n)))
+         (d (max-diff (download-dt! sess dt o) (ring-xs prv n base modv) 0.0)))
+    (free-all! sess (list h o))
+    (assert-true (cat "ring " dt " diff " (fmt-sci d)) (f64<= d 0.0))
+    (fx+ seq 1)))
+
+;; Explicit SEND/RECV pairs: even -> odd, then odd -> even.
+(def check-pairs! (sess pg rank seq) (!io !fs !fs-ro !net !try)
+  (let* ((even (fx= (fxmod rank 2) 0))
+         (xs (ring-xs rank 64 7 64))
+         (h (upload-dt! sess "f32" xs))
+         (r1 (if even
+               (let ((_s (assert-ok "send even->odd" (d4/rt-dist-send sess pg seq (fx+ rank 1) h)))) nil)
+               (assert-ok "recv odd<-even" (d4/rt-dist-recv sess pg seq (fx- rank 1) "f32" 64))))
+         (r2 (if even
+               (assert-ok "recv even<-odd" (d4/rt-dist-recv sess pg (fx+ seq 1) (fx+ rank 1) "f32" 64))
+               (let ((_s (assert-ok "send odd->even" (d4/rt-dist-send sess pg (fx+ seq 1) (fx- rank 1) h)))) nil)))
+         (got (download-dt! sess "f32" (if even r2 r1)))
+         (peer (if even (fx+ rank 1) (fx- rank 1)))
+         (d (max-diff got (ring-xs peer 64 7 64) 0.0)))
+    (free-all! sess (list h (if even r2 r1)))
+    (assert-true (cat "pairs diff " (fmt-sci d)) (f64<= d 0.0))
+    (fx+ seq 2)))
+
+;; Grouped all-to-all exactness for one dtype.
+(def check-a2a! (sess pg rank w dt k a b seq) (!io !fs !fs-ro !net !try)
+  (let* ((h (upload-dt! sess dt (a2a-xs rank w k a b)))
+         (o (assert-ok (cat "alltoall " dt) (d4/rt-dist-alltoall sess pg seq h)))
+         (d (max-diff (download-dt! sess dt o) (a2a-expect rank w k a b) 0.0)))
+    (free-all! sess (list h o))
+    (assert-true (cat "alltoall " dt " diff " (fmt-sci d)) (f64<= d 0.0))
+    (fx+ seq 1)))
+
+;; Iterates grouped ring exchanges of h for bandwidth.
+(def ring-bw-loop! (sess pg h rank w dt n seq iters) (!io !net !try)
+  (if (fx<= iters 0)
+    seq
+    (let ((o (assert-ok "p2p bw" (d4/rt-dist-sendrecv sess pg seq (fxmod (fx+ rank 1) w) h
+                                                     (fxmod (fx+ rank (fx- w 1)) w) dt n))))
+      (rt/rt-free sess o)
+      (ring-bw-loop! sess pg h rank w dt n (fx+ seq 1) (fx- iters 1)))))
+
+;; Measures per-rank unidirectional P2P bandwidth of the grouped ring exchange.
+(def bench-p2p! (sess pg rank w numel iters seq) (!io !net !try)
+  (let* ((h (assert-ok "p2p fill" (rt/rt-fill sess "f32" numel 1.0)))
+         (s1 (ring-bw-loop! sess pg h rank w "f32" numel seq 2))
+         (_b0 (assert-ok "p2p bar0" (rt/rt-dist-barrier sess pg s1)))
+         (t0 (sys-time-ns))
+         (s2 (ring-bw-loop! sess pg h rank w "f32" numel (fx+ s1 1) iters))
+         (_b1 (assert-ok "p2p bar1" (rt/rt-dist-barrier sess pg s2)))
+         (secs (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000000.0))
+         (bytes (f64* (f64 numel) 4.0))
+         (gbs (f64/ (f64* bytes (f64 iters)) (f64* secs 1000000000.0))))
+    (rt/rt-free sess h)
+    (say0 rank (cat "  [4xA100 NCCL P2P BW] grouped ring SENDRECV f32 " (fmt2 (f64/ bytes 1048576.0)) " MiB: "
+                    (fmt2 (f64/ (f64* secs 1000.0) (f64 iters))) " ms/op -> " (fmt2 gbs)
+                    " GB/s per rank (send+recv concurrently)"))
+    (fx+ s2 1)))
+
+;; Mismatched P2P schedule on a FRESH short-timeout group: rank 0 waits for a message rank 1 never
+;; sends.  DIST_INIT pre-connects every peer pair, so even this first-contact receive must end with
+;; ERR_DIST_TIMEOUT within the group timeout instead of wedging the daemon in ncclGroupEnd.
+(def check-timeout! (sess wpg rank w port seq) (!io !fs !fs-ro !net !try)
+  (let* ((tpg 6)
+         (_i (assert-ok "timeout pg init" (rt/rt-dist-init sess tpg rank w "nccl" "127.0.0.1" port "s17_timeout" 2000)))
+         (t0 (sys-time-ns))
+         (res (if (fx= rank 0) (d4/rt-dist-recv sess tpg 1 1 "f32" 4) (cons 'ok 0)))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_b (assert-ok "post-timeout world barrier" (rt/rt-dist-barrier sess wpg seq)))
+         (info (if (fx= rank 0) (d4/rt-dist-pg-info sess tpg) (cons 'ok nil)))
+         (_d (assert-ok "timeout pg destroy" (rt/rt-dist-destroy sess tpg)))
+         (_b2 (assert-ok "world still healthy" (rt/rt-dist-barrier sess wpg (fx+ seq 1)))))
+    (if (fx= rank 0)
+      (let ((msg (str (cdr res))))
+        (assert-true (cat "mismatched recv must fail: " msg) (eq (car res) 'err))
+        (assert-true (cat "ERR_DIST_TIMEOUT expected: " msg) (s/contains msg "ERR_DIST_TIMEOUT"))
+        (assert-true (cat "bounded wait " (str ms) " ms") (and (fx>= ms 1500) (fx< ms 15000)))
+        (assert-true "aborted group reported" (equal (get (cdr info) "aborted") "1"))
+        (say0 rank (cat "  [4xA100 NCCL OK] mismatched P2P schedule -> ERR_DIST_TIMEOUT after " (str ms)
+                        " ms (fresh pre-connected group, timeout 2000 ms), communicator aborted, world group healthy")))
+      nil)
+    (fx+ seq 2)))
+
+;; Phase p2p entry.
+(def phase-p2p! (sess pg rank w port seq) (!io !fs !fs-ro !net !try)
+  (let* ((info (assert-ok "pg-info" (d4/rt-dist-pg-info sess pg)))
+         (_v (say0 rank (cat "  [4xA100 NCCL] world rank=" (get info "rank") " world=" (get info "world")
+                             " nccl_version=" (get info "nccl_version") " p2p=" (get info "p2p")
+                             " live_groups=" (get info "live_groups"))))
+         (_c (assert-true "p2p symbols" (equal (get info "p2p") "1")))
+         (s1 (check-ring! sess pg rank w "f32" 1024 1000 1024 seq))
+         (s2 (check-ring! sess pg rank w "f64" 1024 1000 1024 s1))
+         (s3 (check-ring! sess pg rank w "bf16" 1024 16 16 s2))
+         (s4 (check-ring! sess pg rank w "f16" 1024 16 64 s3))
+         (s5 (check-pairs! sess pg rank s4))
+         (_p (say0 rank "  [4xA100 NCCL OK] grouped SENDRECV ring (f32/f64/bf16/f16) + explicit SEND/RECV pairs: bit-exact, zero deadlock"))
+         (s6 (check-a2a! sess pg rank w "f32" 8 100 10 s5))
+         (s7 (check-a2a! sess pg rank w "f64" 8 100 10 s6))
+         (s8 (check-a2a! sess pg rank w "bf16" 4 16 4 s7))
+         (_a (say0 rank "  [4xA100 NCCL OK] grouped ALL_TO_ALL (f32/f64/bf16, 4 chunks): bit-exact"))
+         (s9 (bench-p2p! sess pg rank w 16777216 10 s8)))
+    (check-timeout! sess pg rank w (fx+ port 1) s9)))
+
+;; ---------------------------------------------------------------------------
+;; Phase mesh: 2D TP(2) x DP(2) hybrid parallel MLP vs 1-GPU reference
+;; ---------------------------------------------------------------------------
+
+;; Hybrid MLP dims and hyperparameters.
+(def hy-din () 8)
+;; Hybrid MLP hidden width (split 8/8 across the TP pair).
+(def hy-dh () 16)
+;; Hybrid MLP output width.
+(def hy-dout () 4)
+;; Hybrid MLP global batch rows (split 4/4 across the DP pair).
+(def hy-rows () 8)
+
+;; Full (unsharded) initial MLP parameters as pure tensors.
+(def hy-init-params ()
+  (put (put (put (put (map)
+                      "w1" (ten/tensor-from-f32-list (list (hy-dh) (hy-din)) (det-list 0 (fx* (hy-dh) (hy-din)) 0.02 -0.2 nil)))
+                 "b1" (ten/tensor-from-f32-list (list (hy-dh)) (det-list 3 (fx+ 3 (hy-dh)) 0.01 -0.1 nil)))
+            "w2" (ten/tensor-from-f32-list (list (hy-dout) (hy-dh)) (det-list 7 (fx+ 7 (fx* (hy-dout) (hy-dh))) 0.02 -0.2 nil)))
+       "b2" (ten/tensor-from-f32-list (list (hy-dout)) (det-list 1 (fx+ 1 (hy-dout)) 0.01 0.0 nil))))
+
+;; Global batch inputs/targets.
+(def hy-x () (ten/tensor-from-f32-list (list (hy-rows) (hy-din)) (det-list 2 (fx+ 2 (fx* (hy-rows) (hy-din))) 0.05 -0.5 nil)))
+;; Hybrid MLP global regression targets.
+(def hy-t () (ten/tensor-from-f32-list (list (hy-rows) (hy-dout)) (det-list 5 (fx+ 5 (fx* (hy-rows) (hy-dout))) 0.04 -0.3 nil)))
+
+;; Reference full-batch MSE loss of the 2-layer MLP.
+(def hy-loss (p x t)
+  (let* ((y (ops/t-linear (ops/t-silu (ops/t-linear x (get p "w1") (get p "b1"))) (get p "w2") (get p "b2")))
+         (d (ops/t-sub y t)))
+    (ops/t-mean (ops/t-mul d d) nil nil)))
+
+;; Materializes AdamW params+moments for sorted keys ks; returns (new-params . new-state) on the runtime.
+(def ref-adam! (sess params grads st ks lr) (!io !fs !net !try)
+  (let* ((upd (opt/adamw-step params grads st lr 0.9 0.999 1e-8 0.01))
+         (nst (cdr upd))
+         (outs (append (vals-of (car upd) ks) (append (vals-of (opt/adamstate-m nst) ks) (vals-of (opt/adamstate-v nst) ks))))
+         (vals (assert-ok "ref adam run" (xrt/ml-run! sess outs nil)))
+         (n (len ks)))
+    (free-tensors! sess (vals-of params ks))
+    (free-tensors! sess (vals-of grads ks))
+    (free-tensors! sess (vals-of (opt/adamstate-m st) ks))
+    (free-tensors! sess (vals-of (opt/adamstate-v st) ks))
+    (cons (zip-keys ks vals (map))
+          (opt/make-adamstate (opt/adamstate-step nst) (zip-keys ks (drop-n vals n) (map))
+                              (zip-keys ks (drop-n vals (fx* 2 n)) (map))))))
+
+;; Map values in key order.
+(def vals-of (m ks) (if (null ks) nil (cons (get m (car ks)) (vals-of m (cdr ks)))))
+;; Zips keys with values into a map.
+(def zip-keys (ks vs acc) (if (or (null ks) (null vs)) acc (zip-keys (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+;; Drops n leading elements.
+(def drop-n (xs n) (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Runs steps of the independent single-GPU reference: (final-params losses final-state).
+(def ref-train-loop! (sess loss-fn params st ks lr step steps losses) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx>= step steps)
+    (list params (reverse losses) st)
+    (let* ((vg (ag/value-and-grad loss-fn params))
+           (outs (assert-ok "ref fwd/bwd" (xrt/ml-run! sess (cons (car vg) (vals-of (cdr vg) ks)) nil)))
+           (lv (car (host! sess (car outs))))
+           (_fl (free-tensors! sess (list (car outs))))
+           (g (zip-keys ks (cdr outs) (map)))
+           (up (ref-adam! sess params g st ks lr)))
+      (ref-train-loop! sess loss-fn (car up) (cdr up) ks lr (fx+ step 1) steps (cons lv losses)))))
+
+;; Runs steps of the hybrid TP x DP step: (final-shards losses seq final-state).
+(def hy-dist-loop! (mesh seq params st x t step steps losses) (!io !fs !fs-ro !net !try)
+  (if (fx>= step steps)
+    (list params (reverse losses) seq st)
+    (let ((r (assert-ok (cat "hybrid step " (str step))
+               (d4/hybrid-mlp-step! mesh seq params st x t (fx* (hy-rows) (hy-dout)) 0.01 0.9 0.999 1e-8 0.01))))
+      (hy-dist-loop! mesh (nth 3 r) (nth 1 r) (nth 2 r) x t (fx+ step 1) steps (cons (nth 0 r) losses)))))
+
+;; Downloads a contiguous slice [a, b) along axis of a runtime tensor.
+(def slice-host! (sess x axis a b) (!io !fs !fs-ro !net !try)
+  (host! sess (ten/t-contiguous (ten/t-slice x axis a b))))
+
+;; Verifies the subgroup topology by all-reducing world ranks inside each subgroup.
+(def check-mesh-topology! (mesh rank seq label) (!io !fs !fs-ro !net !try)
+  (let* ((tp (d4/mesh2d-tp mesh))
+         (dp (d4/mesh2d-dp mesh))
+         (sess (dist/distgroup-sess tp))
+         (h (upload-dt! sess "f64" (list (f64 rank))))
+         (ot (assert-ok "tp topo" (rt/rt-dist-allreduce sess (dist/distgroup-pg-id tp) seq "sum" h)))
+         (od (assert-ok "dp topo" (rt/rt-dist-allreduce sess (dist/distgroup-pg-id dp) (fx+ seq 1) "sum" h)))
+         (vt (car (download-dt! sess "f64" ot)))
+         (vd (car (download-dt! sess "f64" od)))
+         (et (if (fx< rank 2) 1.0 5.0))
+         (ed (if (fx= (fxmod rank 2) 0) 2.0 4.0)))
+    (free-all! sess (list h ot od))
+    (assert-true (cat label " TP group sum " (str vt)) (f64= vt et))
+    (assert-true (cat label " DP group sum " (str vd)) (f64= vd ed))
+    (assert-true (cat label " coords") (and (fx= (d4/mesh2d-tp-rank mesh) (fxmod rank 2)) (fx= (d4/mesh2d-dp-rank mesh) (fx/ rank 2))))
+    (fx+ seq 2)))
+
+;; One rank passes an invalid DIST_SPLIT target: every rank must fail together and promptly (the
+;; bad rank still joins the exchange with color -2), no sub-group is created, the world stays healthy.
+(def check-split-reject! (sess wpg rank seq) (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (r (d4/rt-dist-split sess wpg (if (fx= rank 2) 99 5) 0 rank))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_b (assert-ok "world healthy after rejected split" (rt/rt-dist-barrier sess wpg seq)))
+         (live (get (assert-ok "pg-info" (d4/rt-dist-pg-info sess wpg)) "live_groups")))
+    (assert-true (cat "rejected split must fail on rank " (str rank) ": " (str r)) (eq (car r) 'err))
+    (assert-true (cat "rejected split fails fast (" (str ms) " ms)") (fx< ms 1500))
+    (assert-true (cat "no group created (live_groups=" live ")") (equal live "1"))
+    (say0 rank (cat "  [4xA100 NCCL OK] DIST_SPLIT with a bad argument on one rank: all 4 ranks fail together in "
+                    (str ms) " ms, world group healthy"))
+    (fx+ seq 1)))
+
+;; Phase mesh entry.
+(def phase-mesh! (sess wpg rank w port seq) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((world (dist/make-distgroup sess wpg rank w "nccl"))
+         (s0 (check-split-reject! sess wpg rank seq))
+         (mesh (assert-ok "mesh2d-init! split" (d4/mesh2d-init! world 2 1 2)))
+         (s1 (check-mesh-topology! mesh rank s0 "split"))
+         (info (assert-ok "pg-info tp" (d4/rt-dist-pg-info sess 1)))
+         (_s (say0 rank (cat "  [4xA100 NCCL OK] 2D mesh via DIST_SPLIT (uid exchange over world comm): TP groups {0,1},{2,3}"
+                             " DP groups {0,2},{1,3}; live_groups=" (get info "live_groups"))))
+         ;; Independent 1-GPU reference (full batch, full params).
+         (ks (list "b1" "b2" "w1" "w2"))
+         (x (hy-x))
+         (tt (hy-t))
+         (p0 (hy-init-params))
+         (rp (zip-keys ks (vals-of-up! sess p0 ks) (map)))
+         (t0 (sys-time-ns))
+         (ref (ref-train-loop! sess (lambda (p) (hy-loss p x tt)) rp (opt/adamw-init rp) ks 0.01 0 5 nil))
+         (ref-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         ;; Distributed hybrid TP x DP.
+         (dpr (d4/mesh2d-dp-rank mesh))
+         (tpr (d4/mesh2d-tp-rank mesh))
+         (half (fx/ (hy-rows) 2))
+         (xl (ten/t-contiguous (ten/t-slice x 0 (fx* dpr half) (fx* (fx+ dpr 1) half))))
+         (tl (ten/t-contiguous (ten/t-slice tt 0 (fx* dpr half) (fx* (fx+ dpr 1) half))))
+         (sh (assert-ok "hybrid shard" (d4/hybrid-mlp-shard! mesh (get p0 "w1") (get p0 "b1") (get p0 "w2") (get p0 "b2"))))
+         (t1 (sys-time-ns))
+         (dres (hy-dist-loop! mesh s1 sh (opt/adamw-init sh) xl tl 0 5 nil))
+         (dist-ms (fx/ (fx- (sys-time-ns) t1) 1000000))
+         (fp (nth 0 dres))
+         (dl (nth 1 dres))
+         (s2 (nth 2 dres))
+         (rf (nth 0 ref))
+         (rl (nth 1 ref))
+         (c0 (fx* tpr (fx/ (hy-dh) 2)))
+         (c1 (fx* (fx+ tpr 1) (fx/ (hy-dh) 2)))
+         (d (max-diff (host! sess (get fp "w1c")) (slice-host! sess (get rf "w1") 0 c0 c1) 0.0))
+         (d (max-diff (host! sess (get fp "b1c")) (slice-host! sess (get rf "b1") 0 c0 c1) d))
+         (d (max-diff (host! sess (get fp "w2r")) (slice-host! sess (get rf "w2") 1 c0 c1) d))
+         (d (max-diff (host! sess (get fp "b2")) (host! sess (get rf "b2")) d))
+         (dloss (max-diff dl rl 0.0))
+         (gd (world-max! sess wpg s2 d))
+         (gl (world-max! sess wpg (fx+ s2 1) dloss)))
+    (assert-true (cat "hybrid param parity " (fmt-sci gd)) (f64<= gd 1e-4))
+    (assert-true (cat "hybrid loss parity " (fmt-sci gl)) (f64<= gl 1e-4))
+    (say0 rank (cat "  [4xA100 TRAIN OK] 2D TP(2)xDP(2) hybrid MLP f32 5 AdamW steps: max_abs_diff=" (fmt-sci gd)
+                    " loss_diff=" (fmt-sci gl) " (tol 1e-4) losses " (fmt2 (car dl)) " -> " (fmt-loss (nth 4 dl))
+                    "  dist " (str dist-ms) " ms vs 1-GPU ref " (str ref-ms) " ms"))
+    (free-state! sess fp (nth 3 dres) (list "b1c" "b2" "w1c" "w2r"))
+    (free-state! sess rf (nth 2 ref) ks)
+    (assert-ok "mesh destroy" (d4/mesh2d-destroy! mesh))
+    ;; Same mesh built with per-group DIST_INIT bootstraps (separate ports) on the NCCL backend.
+    (let* ((m2 (assert-ok "mesh2d-init-tcp! (nccl)" (d4/mesh2d-init-tcp! world 2 3 4 "127.0.0.1" (fx+ port 2) "s17mesh" 20000)))
+           (s3 (check-mesh-topology! m2 rank (fx+ s2 2) "dist-init")))
+      (assert-ok "mesh2 destroy" (d4/mesh2d-destroy! m2))
+      (say0 rank "  [4xA100 NCCL OK] 2D mesh via per-group DIST_INIT bootstraps: identical TP/DP topology")
+      s3)))
+
+;; Frees final params plus AdamW moments.
+(def free-state! (sess params st ks) (!io !net !try)
+  (free-tensors! sess (vals-of params ks))
+  (free-tensors! sess (vals-of (opt/adamstate-m st) ks))
+  (free-tensors! sess (vals-of (opt/adamstate-v st) ks)))
+
+;; Formats a loss value with 5 decimals.
+(def fmt-loss (x) (let* ((sc (int (f64+ (f64* x 100000.0) 0.5)))) (cat (str (fx/ sc 100000)) "." (pad5 (fxmod sc 100000)))))
+;; Left-pads a non-negative integer to 5 digits.
+(def pad5 (v) (let ((sv (str v))) (cat (sub "00000" 0 (fx- 5 (len sv))) sv)))
+
+;; Uploads map values in key order.
+(def vals-of-up! (sess m ks) (!io !fs !net !try)
+  (if (null ks) nil (cons (assert-ok "upload" (xrt/ml-upload-tensor! sess (get m (car ks)))) (vals-of-up! sess m (cdr ks)))))
+
+;; Frees runtime tensors.
+(def free-tensors! (sess ts) (!io !net !try)
+  (if (null ts) t
+    (let ((_f (if (and (car ts) (ten/tensor-is-rt-p (car ts))) (rt/rt-free sess (ten/tensor-rt-handle (car ts))) nil)))
+      (free-tensors! sess (cdr ts)))))
+
+;; ---------------------------------------------------------------------------
+;; Phase pp: 4-stage 1F1B pipeline parallel Mini-GPT-4L vs 1-GPU reference
+;; ---------------------------------------------------------------------------
+
+;; Pipeline model: vocab 32, d 16, 2 heads, 4 layers, d_ff 32, seq 8.
+(def pp-cfg () (nn/make-minigptcfg 32 16 2 4 32 8 10000.0 1e-5))
+;; Pipeline global batch rows (= number of microbatches of one row each).
+(def pp-batch () 8)
+;; Pipeline sequence length.
+(def pp-seq () 8)
+
+;; Token id for row b, position i (targets are the next token).
+(def pp-tok (b i) (fxmod (fx+ (fx* b 7) (fx+ (fx* i 5) (fx* (fx* b i) 3))) 32))
+;; One row of token ids starting at position shift.
+(def pp-row (b shift i acc) (if (fx>= i (pp-seq)) (reverse acc) (pp-row b shift (fx+ i 1) (cons (pp-tok b (fx+ i shift)) acc))))
+;; Flattened token ids for rows [b0, b1).
+(def pp-rows (b0 b1 shift acc) (if (fx>= b0 b1) acc (pp-rows (fx+ b0 1) b1 shift (append acc (pp-row b0 shift 0 nil)))))
+;; Token-id tensor of shape (b1 - b0, seq); shift 1 gives next-token targets.
+(def pp-ids (b0 b1 shift) (ten/tensor-from-i64-list (list (fx- b1 b0) (pp-seq)) (pp-rows b0 b1 shift nil)))
+;; One-row microbatch id tensors for rows [b, n).
+(def pp-mbs (b n shift acc) (if (fx>= b n) (reverse acc) (pp-mbs (fx+ b 1) n shift (cons (pp-ids b (fx+ b 1) shift) acc))))
+
+;; Selects the sub-map of keys ks.
+(def sub-map (m ks acc) (if (null ks) acc (sub-map m (cdr ks) (put acc (car ks) (get m (car ks))))))
+
+;; Runs pipeline steps: (final-stage-params losses seq final-state).
+(def pp-dist-loop! (pg seq cfg params st mb-in mb-tgt step steps losses) (!io !fs !fs-ro !net !try)
+  (if (fx>= step steps)
+    (list params (reverse losses) seq st)
+    (let ((r (assert-ok (cat "1f1b step " (str step))
+               (d4/pp-1f1b-step! pg seq cfg params st mb-in mb-tgt 0.01 0.9 0.999 1e-8 0.01))))
+      (pp-dist-loop! pg (nth 3 r) cfg (nth 1 r) (nth 2 r) mb-in mb-tgt (fx+ step 1) steps (cons (nth 0 r) losses)))))
+
+;; Max diff over keys between two runtime param maps.
+(def maps-diff! (sess a b ks mx) (!io !fs !fs-ro !net !try)
+  (if (null ks) mx (maps-diff! sess a b (cdr ks) (max-diff (host! sess (get a (car ks))) (host! sess (get b (car ks))) mx))))
+
+;; Checks that every adjacent stage pair's P2P traces line up message for message.
+(def check-trace-pairs (n m s)
+  (if (fx>= s (fx- n 1))
+    t
+    (let* ((ta (d4/pp-schedule-comm-trace s n m))
+           (tb (d4/pp-schedule-comm-trace (fx+ s 1) n m)))
+      (assert-true (cat "1f1b trace s" (str s) "->s" (str (fx+ s 1)))
+                   (and (fx= (count-msgs ta 'send (fx+ s 1) 0) (count-msgs tb 'recv s 0))
+                        (fx= (count-msgs tb 'send s 0) (count-msgs ta 'recv (fx+ s 1) 0))
+                        (fx= (count-msgs ta 'send (fx+ s 1) 0) m)))
+      (check-trace-pairs n m (fx+ s 1)))))
+;; Counts trace messages with direction dir and peer.
+(def count-msgs (tr dir peer acc)
+  (cond ((null tr) acc)
+        ((and (eq (car (car tr)) dir) (fx= (car (cdr (car tr))) peer)) (count-msgs (cdr tr) dir peer (fx+ acc 1)))
+        (t (count-msgs (cdr tr) dir peer acc))))
+
+;; Phase pp entry.
+(def phase-pp! (sess wpg rank w seq) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((cfg (pp-cfg))
+         (m (pp-batch))
+         (_t (check-trace-pairs w m 0))
+         (pg (dist/make-distgroup sess wpg rank w "nccl"))
+         (full (nn/init-minigpt cfg (ph/rng-key 17 4)))
+         (all-ks (s/sort-strings (map-keys full)))
+         (x-all (pp-ids 0 m 0))
+         (y-all (pp-ids 0 m 1))
+         ;; Independent 1-GPU reference: full model, full batch, plain minigpt-loss + AdamW.
+         (rp (zip-keys all-ks (vals-of-up! sess full all-ks) (map)))
+         (t0 (sys-time-ns))
+         (ref (ref-train-loop! sess (lambda (p) (nn/minigpt-loss cfg p x-all y-all -100)) rp (opt/adamw-init rp) all-ks 0.01 0 5 nil))
+         (ref-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         ;; Pipeline: this rank owns stage = rank.
+         (ks (d4/pp-stage-keys cfg rank w))
+         (sp (zip-keys ks (vals-of-up! sess full ks) (map)))
+         (t1 (sys-time-ns))
+         (dres (pp-dist-loop! pg seq cfg sp (opt/adamw-init sp) (pp-mbs 0 m 0 nil) (pp-mbs 0 m 1 nil) 0 5 nil))
+         (dist-ms (fx/ (fx- (sys-time-ns) t1) 1000000))
+         (fp (nth 0 dres))
+         (dl (nth 1 dres))
+         (s2 (nth 2 dres))
+         (d (maps-diff! sess fp (nth 0 ref) ks 0.0))
+         (dloss (if (fx= rank (fx- w 1)) (max-diff dl (nth 1 ref) 0.0) 0.0))
+         ;; 1F1B P2P counts differ by stage (middle stages send+recv both ways),
+         ;; so collective world-max! must use a rank-identical collective seq.
+         (col-seq (fx+ seq 1000))
+         (gd (world-max! sess wpg col-seq d))
+         (gl (world-max! sess wpg (fx+ col-seq 1) dloss)))
+    (assert-true (cat "1f1b param parity " (fmt-sci gd)) (f64<= gd 1e-4))
+    (assert-true (cat "1f1b loss parity " (fmt-sci gl)) (f64<= gl 1e-4))
+    (say0 rank (cat "  [4xA100 TRAIN OK] 4-stage 1F1B pipeline Mini-GPT-4L f32 (1 layer/GPU, " (str m)
+                    " microbatches, grouped P2P act fwd + grad bwd) 5 AdamW steps: max_abs_diff=" (fmt-sci gd)
+                    " loss_diff=" (fmt-sci gl) " (tol 1e-4) ref losses " (fmt-loss (car (nth 1 ref))) " -> "
+                    (fmt-loss (nth 4 (nth 1 ref))) "  dist " (str dist-ms) " ms vs 1-GPU ref " (str ref-ms) " ms"))
+    (free-state! sess fp (nth 3 dres) ks)
+    (free-state! sess (nth 0 ref) (nth 2 ref) all-ks)
+    (fx+ col-seq 2)))
+
+;; ---------------------------------------------------------------------------
+;; Phase train: 4-way DDP / ZeRO-1 / FSDP parity (trn- helpers)
+;; ---------------------------------------------------------------------------
+
+;; ---------------------------------------------------------------------------
+;; Small helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps (ok . v) or raises with the failing label.
+(def trn-assert-ok (label res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "TRAIN ASSERT_OK FAILED [" label "]: " (format-sexp res)))))
+
+;; Raises unless c holds.
+(def trn-assert-true (label c)
+  (if c t (error (cat "TRAIN ASSERT_TRUE FAILED [" label "]"))))
+
+;; AdamW learning rate shared by every paradigm and its reference.
+(def trn-lr () 0.005)
+
+;; AdamW epsilon shared by every paradigm and its reference.
+(def trn-eps () 1e-6)
+
+;; Returns the absolute value of an f64.
+(def trn-abs (x) (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Collects values from map m in the order of ks.
+(def trn-map-vals (m ks)
+  (if (null ks) nil (cons (get m (car ks)) (trn-map-vals m (cdr ks)))))
+
+;; Builds a map from parallel key and value lists.
+(def trn-zip-map (ks vs acc)
+  (if (or (null ks) (null vs)) acc (trn-zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Returns the first n elements of xs.
+(def trn-take (n xs)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (trn-take (fx- n 1) (cdr xs)))))
+
+;; Drops the first n elements of xs.
+(def trn-drop (n xs)
+  (if (or (fx<= n 0) (null xs)) xs (trn-drop (fx- n 1) (cdr xs))))
+
+;; Returns elements [start, end) of xs.
+(def trn-slice-list (xs start end)
+  (trn-take (fx- end start) (trn-drop start xs)))
+
+;; Maximum elementwise |a-b| over two equal-length f64 lists.
+(def trn-max-diff (xs ys mx)
+  (cond
+    ((and (null xs) (null ys)) mx)
+    ((or (null xs) (null ys)) (error "trn-max-diff: list length mismatch"))
+    (t (let ((d (trn-abs (f64- (f64 (car xs)) (f64 (car ys))))))
+         (trn-max-diff (cdr xs) (cdr ys) (if (f64> d mx) d mx))))))
+
+;; Maximum diff over two equal-length lists of f64 lists.
+(def trn-max-diff-nested (xss yss mx)
+  (cond
+    ((and (null xss) (null yss)) mx)
+    ((or (null xss) (null yss)) (error "trn-max-diff-nested: length mismatch"))
+    (t (trn-max-diff-nested (cdr xss) (cdr yss) (trn-max-diff (car xss) (car yss) mx)))))
+
+;; Deterministic f32 values in a small symmetric range.
+(def trn-vals (i n seed scale acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((v (f64* scale (f64- (f64 (fxmod (fx+ (fx* i 37) (fx* seed 101)) 29)) 14.0))))
+      (trn-vals (fx+ i 1) n seed scale (cons v acc)))))
+
+;; Wall-clock seconds since t0 (ns) formatted as milliseconds.
+(def trn-ms-since (t0) (!io)
+  (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Uploads every Tensor in ts.
+(def trn-upload-list! (sess ts) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (cons (trn-assert-ok "upload" (xrt/ml-upload-tensor! sess (car ts)))
+          (trn-upload-list! sess (cdr ts)))))
+
+;; Uploads a string-keyed Tensor map preserving ks.
+(def trn-upload-map! (sess m ks) (!io !fs !fs-ro !net !try)
+  (trn-zip-map ks (trn-upload-list! sess (trn-map-vals m ks)) (map)))
+
+;; Downloads a list of runtime Tensors into host f64 lists.
+(def trn-download-list! (sess ts) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (cons (trn-assert-ok "download" (xrt/ml-to-host-list! sess (car ts)))
+          (trn-download-list! sess (cdr ts)))))
+
+;; Frees every runtime-backed Tensor in ts.
+(def trn-free-list! (sess ts) (!io !net !try)
+  (if (null ts)
+    t
+    (let* ((x (car ts))
+           (_f (if (and x (ten/tensor-p x) (ten/tensor-is-rt-p x))
+                 (trn-assert-ok "rt-free" (rt/rt-free sess (ten/tensor-rt-handle x)))
+                 t)))
+      (trn-free-list! sess (cdr ts)))))
+
+;; Frees every runtime Tensor in map m for keys ks.
+(def trn-free-map! (sess m ks) (!io !net !try)
+  (trn-free-list! sess (trn-map-vals m ks)))
+
+;; Max-reduces (param-diff loss-diff) across pg and returns the global pair.
+(def trn-global-max! (sess pg seq pd ld) (!io !fs !fs-ro !net !try)
+  (let* ((r (trn-assert-ok "max-reduce diffs"
+              (dist/dist-all-reduce! pg seq (ten/tensor-from-f64-list '(2) (list pd ld)) 'max)))
+         (vals (trn-assert-ok "dl diffs" (xrt/ml-to-host-list! sess (car r))))
+         (_f (trn-free-list! sess (list (car r)))))
+    (list (f64 (car vals)) (f64 (car (cdr vals))) (cdr r))))
+
+;; Mean-reduces a per-step local loss list across pg (equal local batch sizes).
+(def trn-global-mean-losses! (sess pg seq losses) (!io !fs !fs-ro !net !try)
+  (let* ((n (length losses))
+         (r (trn-assert-ok "mean-reduce losses"
+              (dist/dist-all-reduce! pg seq (ten/tensor-from-f64-list (list n) losses) 'mean)))
+         (vals (trn-assert-ok "dl losses" (xrt/ml-to-host-list! sess (car r))))
+         (_f (trn-free-list! sess (list (car r)))))
+    (cons vals (cdr r))))
+
+;; Host f64 lists of the initial (pure) parameter tensors in ks order.
+(def trn-host-vals (m ks)
+  (if (null ks) nil (cons (ten/tensor-to-list (get m (car ks))) (trn-host-vals m (cdr ks)))))
+
+;; Prints a result line on rank 0 and raises on a tolerance violation (checked on every rank).
+;; mv is the reference's max |final - init| so a no-op training run cannot pass vacuously.
+(def trn-report! (rank label pd ld mv tol ms) (!io)
+  (let ((ok (and (f64< pd tol) (f64< ld tol) (f64> mv (f64* 10.0 tol)))))
+    (if (fx= rank 0)
+      (print-err (cat "  [4xA100 TRAIN " (if ok "OK" "FAIL") "] " label
+                      ": max_abs_diff=" (str pd) " loss_diff=" (str ld)
+                      " (tol " (str tol) ") param_moved=" (str mv) " wall=" (str ms) " ms"))
+      nil)
+    (trn-assert-true (cat label " params max_abs_diff=" (str pd) " >= tol " (str tol)) (f64< pd tol))
+    (trn-assert-true (cat label " loss_diff=" (str ld) " >= tol " (str tol)) (f64< ld tol))
+    (trn-assert-true (cat label " params barely moved (" (str mv) "): vacuous run") (f64> mv (f64* 10.0 tol)))))
+
+;; ---------------------------------------------------------------------------
+;; MiniGPT data and independent single-GPU reference
+;; ---------------------------------------------------------------------------
+
+;; Synthetic token ids for row `rank`; the last pad-count targets are -100 (ignored).
+(def trn-tokens (i n rank vocab shift pad-count acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((tok (if (and (fx> pad-count 0) (fx>= i (fx- n pad-count)))
+                 -100
+                 (fxmod (fx+ (fx* rank 11) (fx+ (fx* (fx+ i shift) 7) 3)) vocab))))
+      (trn-tokens (fx+ i 1) n rank vocab shift pad-count (cons tok acc)))))
+
+;; Per-rank padding (unequal valid-token counts) used by the DDP run.
+(def trn-pad-for (rank padded-p)
+  (if (not padded-p) 0 (nth rank '(0 2 5 1))))
+
+;; Flat input ids for ranks [r, world).
+(def trn-gpt-inputs-all (r world seq-len vocab acc)
+  (if (fx>= r world)
+    acc
+    (trn-gpt-inputs-all (fx+ r 1) world seq-len vocab
+                        (append acc (trn-tokens 0 seq-len r vocab 0 0 nil)))))
+
+;; Flat target ids for ranks [r, world).
+(def trn-gpt-targets-all (r world seq-len vocab padded-p acc)
+  (if (fx>= r world)
+    acc
+    (trn-gpt-targets-all (fx+ r 1) world seq-len vocab padded-p
+                         (append acc (trn-tokens 0 seq-len r vocab 1 (trn-pad-for r padded-p) nil)))))
+
+;; Uploads the rank-local (1, S) MiniGPT batch.
+(def trn-gpt-local-batch! (sess rank seq-len vocab padded-p) (!io !fs !fs-ro !net !try)
+  (let* ((x (ten/tensor-from-i64-list (list 1 seq-len) (trn-tokens 0 seq-len rank vocab 0 0 nil)))
+         (y (ten/tensor-from-i64-list (list 1 seq-len)
+                                      (trn-tokens 0 seq-len rank vocab 1 (trn-pad-for rank padded-p) nil))))
+    (trn-upload-list! sess (list x y))))
+
+;; Uploads the full global (W, S) MiniGPT batch for the single-GPU reference.
+(def trn-gpt-global-batch! (sess world seq-len vocab padded-p) (!io !fs !fs-ro !net !try)
+  (let* ((x (ten/tensor-from-i64-list (list world seq-len) (trn-gpt-inputs-all 0 world seq-len vocab nil)))
+         (y (ten/tensor-from-i64-list (list world seq-len)
+                                      (trn-gpt-targets-all 0 world seq-len vocab padded-p nil))))
+    (trn-upload-list! sess (list x y))))
+
+;; Uploads params and fresh AdamW moments, returning (params . AdamState).
+(def trn-upload-params-opt! (sess host-p ks) (!io !fs !fs-ro !net !try)
+  (let* ((o (opt/adamw-init host-p))
+         (p (trn-upload-map! sess host-p ks))
+         (m (trn-upload-map! sess (opt/adamstate-m o) ks))
+         (v (trn-upload-map! sess (opt/adamstate-v o) ks)))
+    (cons p (opt/make-adamstate 0 m v))))
+
+;; Realizes AdamW params/m/v in one transaction and frees the previous step's buffers.
+(def trn-adamw-realize! (sess ks params grads ostate lr wd) (!io !fs !fs-ro !net !try)
+  (let* ((upd (opt/adamw-step params grads ostate lr 0.9 0.999 (trn-eps) wd))
+         (np (car upd))
+         (no (cdr upd))
+         (n (length ks))
+         (outs (trn-assert-ok "ref adamw run"
+                 (xrt/ml-run! sess (append (trn-map-vals np ks)
+                                           (append (trn-map-vals (opt/adamstate-m no) ks)
+                                                   (trn-map-vals (opt/adamstate-v no) ks)))
+                              nil)))
+         (_f1 (trn-free-map! sess params ks))
+         (_f2 (trn-free-map! sess (opt/adamstate-m ostate) ks))
+         (_f3 (trn-free-map! sess (opt/adamstate-v ostate) ks)))
+    (cons (trn-zip-map ks (trn-take n outs) (map))
+          (opt/make-adamstate (opt/adamstate-step no)
+                              (trn-zip-map ks (trn-take n (trn-drop n outs)) (map))
+                              (trn-zip-map ks (trn-drop (fx* 2 n) outs) (map))))))
+
+;; Plain f32 MiniGPT mean cross-entropy over valid tokens.
+(def trn-f32-lossf (cfg)
+  (lambda (p x y) (nn/minigpt-loss cfg p x y -100)))
+
+;; bf16-autocast MiniGPT mean cross-entropy (FP32 master weights).
+(def trn-bf16-lossf (cfg)
+  (let ((policy (mp/make-bf16-policy)))
+    (lambda (p x y) (mp/autocast-minigpt-loss policy cfg p x y -100))))
+
+;; Single-GPU full-batch MiniGPT AdamW reference loop, returning (params ostate losses).
+(def trn-gpt-ref-loop! (sess lossf ks params ostate x y step nsteps lr wd losses) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx> step nsteps)
+    (list params ostate (reverse losses))
+    (let* ((vg (ag/value-and-grad (lambda (p) (funcall lossf p x y)) params))
+           (outs (trn-assert-ok "ref gpt fwd/bwd"
+                   (xrt/ml-run! sess (cons (car vg) (trn-map-vals (cdr vg) ks)) nil)))
+           (lv (f64 (car (trn-assert-ok "ref loss dl" (xrt/ml-to-host-list! sess (car outs))))))
+           (gmap (trn-zip-map ks (cdr outs) (map)))
+           (po (trn-adamw-realize! sess ks params gmap ostate lr wd))
+           (_fg (trn-free-list! sess outs)))
+      (trn-gpt-ref-loop! sess lossf ks (car po) (cdr po) x y (fx+ step 1) nsteps lr wd (cons lv losses)))))
+
+;; Runs the full single-GPU MiniGPT reference and returns (host-param-lists losses).
+(def trn-gpt-reference! (sess cfg lossf host-p ks world seq-len padded-p nsteps lr wd) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((po (trn-upload-params-opt! sess host-p ks))
+         (xy (trn-gpt-global-batch! sess world seq-len (nn/minigptcfg-vocab-size cfg) padded-p))
+         (res (trn-gpt-ref-loop! sess lossf ks (car po) (cdr po) (car xy) (car (cdr xy)) 1 nsteps lr wd nil))
+         (fp (nth 0 res))
+         (fo (nth 1 res))
+         (vals (trn-download-list! sess (trn-map-vals fp ks)))
+         (_f1 (trn-free-map! sess fp ks))
+         (_f2 (trn-free-map! sess (opt/adamstate-m fo) ks))
+         (_f3 (trn-free-map! sess (opt/adamstate-v fo) ks))
+         (_f4 (trn-free-list! sess xy)))
+    (list vals (nth 2 res))))
+
+;; ---------------------------------------------------------------------------
+;; 1. 4-way DDP MiniGPT-4L
+;; ---------------------------------------------------------------------------
+
+;; Runs dist/ddp-minigpt-step! for nsteps, freeing superseded params and moments.
+(def trn-ddp-loop! (sess pg seq cfg ks params ostate x y step nsteps lr wd losses) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx> step nsteps)
+    (list params ostate (reverse losses) seq)
+    (let* ((res (trn-assert-ok (cat "ddp-minigpt-step " (str step))
+                  (dist/ddp-minigpt-step! pg seq cfg params ostate x y -100 lr 0.9 0.999 (trn-eps) wd)))
+           (_f1 (trn-free-map! sess params ks))
+           (_f2 (trn-free-map! sess (opt/adamstate-m ostate) ks))
+           (_f3 (trn-free-map! sess (opt/adamstate-v ostate) ks)))
+      (trn-ddp-loop! sess pg (nth 3 res) cfg ks (nth 1 res) (nth 2 res) x y (fx+ step 1) nsteps lr wd
+                     (cons (f64 (nth 0 res)) losses)))))
+
+;; Certifies 4-way DDP MiniGPT training against the independent full-batch reference.
+(def trn-ddp-gpt! (sess pg seq rank world label cfg nsteps tol) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((lr (trn-lr)) (wd 0.01) (seq-len (nn/minigptcfg-max-seq cfg))
+         (host-p (nn/init-minigpt cfg (ph/rng-key 42 7)))
+         (ks (s/sort-strings (map-keys host-p)))
+         (ref (trn-gpt-reference! sess cfg (trn-f32-lossf cfg) host-p ks world seq-len t nsteps lr wd))
+         (po (trn-upload-params-opt! sess host-p ks))
+         (xy (trn-gpt-local-batch! sess rank seq-len (nn/minigptcfg-vocab-size cfg) t))
+         (_b0 (trn-assert-ok "ddp pre-barrier" (dist/dist-barrier! pg seq)))
+         (t0 (sys-time-ns))
+         (res (trn-ddp-loop! sess pg (fx+ seq 1) cfg ks (car po) (cdr po) (car xy) (car (cdr xy))
+                             1 nsteps lr wd nil))
+         (ms (trn-ms-since t0))
+         (fp (nth 0 res))
+         (fo (nth 1 res))
+         (vals (trn-download-list! sess (trn-map-vals fp ks)))
+         (pd (trn-max-diff-nested vals (car ref) 0.0))
+         (mv (trn-max-diff-nested (car ref) (trn-host-vals host-p ks) 0.0))
+         (ld (trn-max-diff (nth 2 res) (car (cdr ref)) 0.0))
+         (_f1 (trn-free-map! sess fp ks))
+         (_f2 (trn-free-map! sess (opt/adamstate-m fo) ks))
+         (_f3 (trn-free-map! sess (opt/adamstate-v fo) ks))
+         (_f4 (trn-free-list! sess xy))
+         (g (trn-global-max! sess pg (nth 3 res) pd ld)))
+    (trn-report! rank label (nth 0 g) (nth 1 g) mv tol ms)
+    (nth 2 g)))
+
+;; ---------------------------------------------------------------------------
+;; 1b. 4-way DDP MiniGPT-4L, bf16 autocast compute + bf16 NCCL gradient all-reduce
+;; ---------------------------------------------------------------------------
+
+;; Realizes one plain SGD step (momentum 0, no weight decay) and frees the previous params.
+;; bf16 parity uses SGD because Adam's per-element normalization amplifies bf16 gradient
+;; rounding into ~lr-sized sign noise, which would make a 2e-2 tolerance vacuous.
+(def trn-sgd-realize! (sess ks params grads lr) (!io !fs !fs-ro !net !try)
+  (let* ((upd (opt/sgd-step params grads (opt/sgd-init params) lr 0.0 0.0))
+         (outs (trn-assert-ok "sgd run" (xrt/ml-run! sess (trn-map-vals (car upd) ks) nil)))
+         (_f (trn-free-map! sess params ks)))
+    (trn-zip-map ks outs (map))))
+
+;; Single-GPU full-batch SGD reference loop for the bf16 run, returning (params losses).
+(def trn-sgd-ref-loop! (sess lossf ks params x y step nsteps lr losses) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx> step nsteps)
+    (list params (reverse losses))
+    (let* ((vg (ag/value-and-grad (lambda (p) (funcall lossf p x y)) params))
+           (outs (trn-assert-ok "ref sgd fwd/bwd"
+                   (xrt/ml-run! sess (cons (car vg) (trn-map-vals (cdr vg) ks)) nil)))
+           (lv (f64 (car (trn-assert-ok "ref sgd loss dl" (xrt/ml-to-host-list! sess (car outs))))))
+           (np (trn-sgd-realize! sess ks params (trn-zip-map ks (cdr outs) (map)) lr))
+           (_fg (trn-free-list! sess outs)))
+      (trn-sgd-ref-loop! sess lossf ks np x y (fx+ step 1) nsteps lr (cons lv losses)))))
+
+;; Lazily casts every Tensor in ts to dtype dt.
+(def trn-cast-list (ts dt)
+  (if (null ts) nil (cons (ops/t-cast (car ts) dt) (trn-cast-list (cdr ts) dt))))
+
+;; Number of non-ignored targets in rank r's padded batch row.
+(def trn-valid-count (r seq-len padded-p)
+  (fx- seq-len (trn-pad-for r padded-p)))
+
+;; Sum of valid targets over ranks [r, world).
+(def trn-valid-total (r world seq-len padded-p acc)
+  (if (fx>= r world) acc (trn-valid-total (fx+ r 1) world seq-len padded-p (fx+ acc (trn-valid-count r seq-len padded-p)))))
+
+;; bf16 DDP loop: autocast fwd/bwd scaled by local valid tokens, grads cast to bf16, NCCL bf16
+;; all-reduce via dist/ddp-sync-grads! (exact 1/global_valid), SGD on FP32 master weights.
+(def trn-ddp-bf16-loop! (sess pg seq lossf ks params x y lvalid step nsteps lr lsums) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx> step nsteps)
+    (list params nil (reverse lsums) seq)
+    (let* ((lvf (f64 lvalid))
+           (vg (ag/value-and-grad
+                 (lambda (p) (ops/t-mul (funcall lossf p x y) (ten/tensor-full '() 'f32 lvf)))
+                 params))
+           (outs (trn-assert-ok "bf16 fwd/bwd"
+                   (xrt/ml-run! sess (cons (car vg) (trn-cast-list (trn-map-vals (cdr vg) ks) 'bf16)) nil)))
+           (ls (f64 (car (trn-assert-ok "bf16 loss dl" (xrt/ml-to-host-list! sess (car outs))))))
+           (sres (trn-assert-ok "bf16 ddp-sync-grads!"
+                   (dist/ddp-sync-grads! pg seq ks (trn-zip-map ks (cdr outs) (map)) lvalid)))
+           (np (trn-sgd-realize! sess ks params (car sres) lr))
+           (_f1 (trn-free-list! sess outs))
+           (_f2 (trn-free-map! sess (car sres) ks)))
+      (trn-ddp-bf16-loop! sess pg (cdr sres) lossf ks np x y lvalid (fx+ step 1) nsteps lr
+                          (cons ls lsums)))))
+
+;; Certifies 4-way bf16 DDP MiniGPT-4L against the single-GPU full-batch bf16-autocast reference.
+(def trn-ddp-bf16-gpt! (sess pg seq rank world label cfg nsteps tol) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((lr 0.1) (seq-len (nn/minigptcfg-max-seq cfg))
+         (lossf (trn-bf16-lossf cfg))
+         (host-p (nn/init-minigpt cfg (ph/rng-key 44 3)))
+         (ks (s/sort-strings (map-keys host-p)))
+         ;; Independent single-GPU full-batch reference (f32 grads, never rounded to bf16).
+         (rp (trn-upload-map! sess host-p ks))
+         (gxy (trn-gpt-global-batch! sess world seq-len (nn/minigptcfg-vocab-size cfg) t))
+         (rr (trn-sgd-ref-loop! sess lossf ks rp (car gxy) (car (cdr gxy)) 1 nsteps lr nil))
+         (ref-vals (trn-download-list! sess (trn-map-vals (car rr) ks)))
+         (_r1 (trn-free-map! sess (car rr) ks))
+         (_r2 (trn-free-list! sess gxy))
+         (params (trn-upload-map! sess host-p ks))
+         (xy (trn-gpt-local-batch! sess rank seq-len (nn/minigptcfg-vocab-size cfg) t))
+         (_b0 (trn-assert-ok "bf16 pre-barrier" (dist/dist-barrier! pg seq)))
+         (t0 (sys-time-ns))
+         (res (trn-ddp-bf16-loop! sess pg (fx+ seq 1) lossf ks params (car xy) (car (cdr xy))
+                                  (trn-valid-count rank seq-len t) 1 nsteps lr nil))
+         (ms (trn-ms-since t0))
+         (gs (trn-assert-ok "bf16 loss-sum allreduce"
+               (dist/dist-all-reduce! pg (nth 3 res) (ten/tensor-from-f64-list (list nsteps) (nth 2 res)) 'sum)))
+         (gsum (trn-assert-ok "dl bf16 loss sums" (xrt/ml-to-host-list! sess (car gs))))
+         (glosses (trn-div-list gsum (f64 (trn-valid-total 0 world seq-len t 0))))
+         (fp (nth 0 res))
+         (vals (trn-download-list! sess (trn-map-vals fp ks)))
+         (pd (trn-max-diff-nested vals ref-vals 0.0))
+         (mv (trn-max-diff-nested ref-vals (trn-host-vals host-p ks) 0.0))
+         (ld (trn-max-diff glosses (car (cdr rr)) 0.0))
+         (_f0 (trn-free-list! sess (list (car gs))))
+         (_f1 (trn-free-map! sess fp ks))
+         (_f4 (trn-free-list! sess xy))
+         (g (trn-global-max! sess pg (cdr gs) pd ld)))
+    (trn-report! rank label (nth 0 g) (nth 1 g) mv tol ms)
+    (nth 2 g)))
+
+;; Divides every element of xs by d.
+(def trn-div-list (xs d)
+  (if (null xs) nil (cons (f64/ (f64 (car xs)) d) (trn-div-list (cdr xs) d))))
+
+;; ---------------------------------------------------------------------------
+;; 2. 4-way ZeRO-1 MiniGPT-4L
+;; ---------------------------------------------------------------------------
+
+;; Runs local fwd/bwd + dist/zero1-step! for nsteps, returning (params zstate local-losses seq).
+(def trn-zero1-loop! (sess pg seq cfg ks params zst x y step nsteps lr wd losses) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx> step nsteps)
+    (list params zst (reverse losses) seq)
+    (let* ((vg (ag/value-and-grad (lambda (p) (nn/minigpt-loss cfg p x y -100)) params))
+           (outs (trn-assert-ok "zero1 fwd/bwd"
+                   (xrt/ml-run! sess (cons (car vg) (trn-map-vals (cdr vg) ks)) nil)))
+           (lv (f64 (car (trn-assert-ok "zero1 loss dl" (xrt/ml-to-host-list! sess (car outs))))))
+           (gmap (trn-zip-map ks (cdr outs) (map)))
+           (res (trn-assert-ok (cat "zero1-step " (str step))
+                  (dist/zero1-step! pg seq params gmap zst ks lr 0.9 0.999 (trn-eps) wd)))
+           (_fg (trn-free-list! sess outs))
+           (_fp (trn-free-map! sess params ks))
+           (_fm (trn-free-map! sess (nth 0 zst) ks))
+           (_fv (trn-free-map! sess (nth 1 zst) ks)))
+      (trn-zero1-loop! sess pg (nth 2 res) cfg ks (nth 0 res) (nth 1 res) x y (fx+ step 1) nsteps lr wd
+                       (cons lv losses)))))
+
+;; Certifies 4-way ZeRO-1 MiniGPT training (equal tokens per rank) against the reference.
+(def trn-zero1-gpt! (sess pg seq rank world label cfg nsteps tol) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((lr (trn-lr)) (wd 0.01) (seq-len (nn/minigptcfg-max-seq cfg))
+         (host-p (nn/init-minigpt cfg (ph/rng-key 43 9)))
+         (ks (s/sort-strings (map-keys host-p)))
+         (ref (trn-gpt-reference! sess cfg (trn-f32-lossf cfg) host-p ks world seq-len nil nsteps lr wd))
+         (params (trn-upload-map! sess host-p ks))
+         (xy (trn-gpt-local-batch! sess rank seq-len (nn/minigptcfg-vocab-size cfg) nil))
+         (zst (trn-assert-ok "zero1-init!" (dist/zero1-init! pg params ks)))
+         (_b0 (trn-assert-ok "zero1 pre-barrier" (dist/dist-barrier! pg seq)))
+         (t0 (sys-time-ns))
+         (res (trn-zero1-loop! sess pg (fx+ seq 1) cfg ks params zst (car xy) (car (cdr xy))
+                               1 nsteps lr wd nil))
+         (ms (trn-ms-since t0))
+         (fp (nth 0 res))
+         (fz (nth 1 res))
+         (gl (trn-global-mean-losses! sess pg (nth 3 res) (nth 2 res)))
+         (vals (trn-download-list! sess (trn-map-vals fp ks)))
+         (pd (trn-max-diff-nested vals (car ref) 0.0))
+         (mv (trn-max-diff-nested (car ref) (trn-host-vals host-p ks) 0.0))
+         (ld (trn-max-diff (car gl) (car (cdr ref)) 0.0))
+         (_f1 (trn-free-map! sess fp ks))
+         (_f2 (trn-free-map! sess (nth 0 fz) ks))
+         (_f3 (trn-free-map! sess (nth 1 fz) ks))
+         (_f4 (trn-free-list! sess xy))
+         (g (trn-global-max! sess pg (cdr gl) pd ld)))
+    (trn-report! rank label (nth 0 g) (nth 1 g) mv tol ms)
+    (nth 2 g)))
+
+;; ---------------------------------------------------------------------------
+;; 3. 4-way FSDP 4-layer MLP
+;; ---------------------------------------------------------------------------
+
+;; Builds deterministic host MLP weights for keys ks with (out in) shapes from dims.
+(def trn-mlp-host-params (ks dims seed acc)
+  (if (null ks)
+    acc
+    (let* ((shp (car dims))
+           (n (fx* (car shp) (car (cdr shp))))
+           (w (ten/tensor-from-f32-list shp (trn-vals 0 n seed 0.02 nil))))
+      (trn-mlp-host-params (cdr ks) (cdr dims) (fx+ seed 1) (put acc (car ks) w)))))
+
+;; Builds the forward MLP (SiLU between layers, linear last) over keys ks in order.
+(def trn-mlp-fwd (params ks x)
+  (if (null ks)
+    x
+    (let ((lin (ops/t-linear x (get params (car ks)) nil)))
+      (trn-mlp-fwd params (cdr ks) (if (null (cdr ks)) lin (ops/t-silu lin))))))
+
+;; Mean squared error of the MLP prediction.
+(def trn-mlp-loss (params ks x y)
+  (let ((d (ops/t-sub (trn-mlp-fwd params ks x) y)))
+    (ops/t-mean (ops/t-mul d d) nil nil)))
+
+;; Rank-local MLP rows (x . y) for batch `rows` and dims in/out.
+(def trn-mlp-rows (rank rows din dout)
+  (cons (trn-vals 0 (fx* rows din) (fx+ 50 rank) 0.03 nil)
+        (trn-vals 0 (fx* rows dout) (fx+ 70 rank) 0.02 nil)))
+
+;; Concatenates rank-local MLP rows for ranks [r, world) into (xs . ys).
+(def trn-mlp-rows-all (r world rows din dout xs ys)
+  (if (fx>= r world)
+    (cons xs ys)
+    (let ((p (trn-mlp-rows r rows din dout)))
+      (trn-mlp-rows-all (fx+ r 1) world rows din dout (append xs (car p)) (append ys (cdr p))))))
+
+;; Single-GPU full-batch MLP AdamW reference loop.
+(def trn-mlp-ref-loop! (sess ks params ostate x y step nsteps lr wd losses) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx> step nsteps)
+    (list params ostate (reverse losses))
+    (let* ((vg (ag/value-and-grad (lambda (p) (trn-mlp-loss p ks x y)) params))
+           (outs (trn-assert-ok "ref mlp fwd/bwd"
+                   (xrt/ml-run! sess (cons (car vg) (trn-map-vals (cdr vg) ks)) nil)))
+           (lv (f64 (car (trn-assert-ok "ref mlp loss dl" (xrt/ml-to-host-list! sess (car outs))))))
+           (gmap (trn-zip-map ks (cdr outs) (map)))
+           (po (trn-adamw-realize! sess ks params gmap ostate lr wd))
+           (_fg (trn-free-list! sess outs)))
+      (trn-mlp-ref-loop! sess ks (car po) (cdr po) x y (fx+ step 1) nsteps lr wd (cons lv losses)))))
+
+;; Runs dist/fsdp-mlp-step! for nsteps, freeing superseded shards and moments.
+(def trn-fsdp-loop! (sess pg seq ks sp sopt x y step nsteps lr wd losses) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx> step nsteps)
+    (list sp sopt (reverse losses) seq)
+    (let* ((res (trn-assert-ok (cat "fsdp-mlp-step " (str step))
+                  (dist/fsdp-mlp-step! pg seq sp sopt x y lr 0.9 0.999 (trn-eps) wd)))
+           (_fp (trn-free-map! sess sp ks))
+           (_fo (if (null sopt)
+                  t
+                  (progn (trn-free-map! sess (nth 0 sopt) ks)
+                         (trn-free-map! sess (nth 1 sopt) ks)))))
+      (trn-fsdp-loop! sess pg (nth 3 res) ks (nth 1 res) (nth 2 res) x y (fx+ step 1) nsteps lr wd
+                      (cons (f64 (nth 0 res)) losses)))))
+
+;; Uploads zero AdamW moments matching each FSDP shard (caller-owned, so they can be freed;
+;; passing shard-opt=nil to dist/fsdp-mlp-step! leaks the moments it creates internally).
+(def trn-fsdp-init-opt! (sess sp ks accm accv) (!io !fs !fs-ro !net !try)
+  (if (null ks)
+    (list accm accv 0)
+    (let* ((sh (get sp (car ks)))
+           (zm (trn-assert-ok "up fsdp m" (xrt/ml-upload-tensor! sess (ten/tensor-zeros (ten/tensor-shape sh) (ten/tensor-dtype sh)))))
+           (zv (trn-assert-ok "up fsdp v" (xrt/ml-upload-tensor! sess (ten/tensor-zeros (ten/tensor-shape sh) (ten/tensor-dtype sh))))))
+      (trn-fsdp-init-opt! sess sp (cdr ks) (put accm (car ks) zm) (put accv (car ks) zv)))))
+
+;; Compares each local FSDP shard against the matching floor-bounded slice of the reference.
+(def trn-fsdp-shard-diff (shard-vals ref-vals rank world mx)
+  (if (null shard-vals)
+    mx
+    (let* ((rv (car ref-vals))
+           (b (dist/dist-chunk-bounds (length rv) rank world))
+           (sl (trn-slice-list rv (car b) (cdr b))))
+      (trn-fsdp-shard-diff (cdr shard-vals) (cdr ref-vals) rank world
+                           (trn-max-diff (car shard-vals) sl mx)))))
+
+;; Certifies 4-way FSDP MLP training against the independent full-batch reference.
+(def trn-fsdp-mlp! (sess pg seq rank world label dims rows nsteps tol) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((lr (trn-lr)) (wd 0.01)
+         (ks '("w0" "w1" "w2" "w3"))
+         (din (car (cdr (car dims))))
+         (dout (car (nth 3 dims)))
+         (host-p (trn-mlp-host-params ks dims 5 (map)))
+         ;; Independent single-GPU reference over the concatenated global batch.
+         (gall (trn-mlp-rows-all 0 world rows din dout nil nil))
+         (gx (trn-assert-ok "up gx" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list (fx* rows world) din) (car gall)))))
+         (gy (trn-assert-ok "up gy" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list (fx* rows world) dout) (cdr gall)))))
+         (po (trn-upload-params-opt! sess host-p ks))
+         (rr (trn-mlp-ref-loop! sess ks (car po) (cdr po) gx gy 1 nsteps lr wd nil))
+         (ref-vals (trn-download-list! sess (trn-map-vals (nth 0 rr) ks)))
+         (_r1 (trn-free-map! sess (nth 0 rr) ks))
+         (_r2 (trn-free-map! sess (opt/adamstate-m (nth 1 rr)) ks))
+         (_r3 (trn-free-map! sess (opt/adamstate-v (nth 1 rr)) ks))
+         (_r4 (trn-free-list! sess (list gx gy)))
+         ;; Distributed FSDP run on the rank-local rows.
+         (lrows (trn-mlp-rows rank rows din dout))
+         (x (trn-assert-ok "up fx" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list rows din) (car lrows)))))
+         (y (trn-assert-ok "up fy" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list (list rows dout) (cdr lrows)))))
+         (sp (trn-assert-ok "fsdp-shard-layer!" (dist/fsdp-shard-layer! pg host-p ks)))
+         (_b0 (trn-assert-ok "fsdp pre-barrier" (dist/dist-barrier! pg seq)))
+         (t0 (sys-time-ns))
+         (sopt0 (trn-fsdp-init-opt! sess sp ks (map) (map)))
+         (res (trn-fsdp-loop! sess pg (fx+ seq 1) ks sp sopt0 x y 1 nsteps lr wd nil))
+         (ms (trn-ms-since t0))
+         (fsp (nth 0 res))
+         (fso (nth 1 res))
+         (gl (trn-global-mean-losses! sess pg (nth 3 res) (nth 2 res)))
+         (shard-vals (trn-download-list! sess (trn-map-vals fsp ks)))
+         (pd (trn-fsdp-shard-diff shard-vals ref-vals rank world 0.0))
+         (mv (trn-max-diff-nested ref-vals (trn-host-vals host-p ks) 0.0))
+         (ld (trn-max-diff (car gl) (nth 2 rr) 0.0))
+         (_f1 (trn-free-map! sess fsp ks))
+         (_f2 (trn-free-map! sess (nth 0 fso) ks))
+         (_f3 (trn-free-map! sess (nth 1 fso) ks))
+         (_f4 (trn-free-list! sess (list x y)))
+         (g (trn-global-max! sess pg (cdr gl) pd ld)))
+    (trn-report! rank label (nth 0 g) (nth 1 g) mv tol ms)
+    (nth 2 g)))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; MiniGPT-4L config with every parameter numel divisible by 4.
+(def trn-gpt4l-cfg () (nn/make-minigptcfg 32 16 2 4 32 8 10000.0 1e-5))
+
+;; MiniGPT-4L config whose RMSNorm gains (numel 10) shard unevenly across 4 ranks.
+(def trn-gpt4l-uneven-cfg () (nn/make-minigptcfg 30 10 1 4 22 8 10000.0 1e-5))
+
+;; Runs the even certifications on pg 8 and, per uneven-mode, the uneven ones on pg 9.
+(def trn-run-all! (sess rank world port-base) (!io !fs !fs-ro !net !exec !try !dyn)
+  (trn-run-all-mode! sess rank world port-base "require"))
+
+;; Mode-aware variant: uneven-mode is "require", "probe" (report failure, do not raise) or "skip".
+(def trn-run-all-mode! (sess rank world port-base uneven-mode) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((pg (trn-assert-ok "train dist-init pg8"
+               (dist/dist-init! sess 8 rank world "nccl" "127.0.0.1" port-base "s17_train_even" 60000)))
+         (s1 (trn-ddp-gpt! sess pg 1 rank world "DDP-4 MiniGPT-4L f32 5 steps (unequal valid tokens)"
+                           (trn-gpt4l-cfg) 5 1e-4))
+         (s1b (trn-ddp-bf16-gpt! sess pg s1 rank world "DDP-4 MiniGPT-4L bf16-autocast + bf16 NCCL grads (SGD) 5 steps"
+                                 (trn-gpt4l-cfg) 5 2e-2))
+         (s2 (trn-zero1-gpt! sess pg s1b rank world "ZeRO-1-4 MiniGPT-4L f32 5 steps"
+                             (trn-gpt4l-cfg) 5 1e-4))
+         (s3 (trn-fsdp-mlp! sess pg s2 rank world "FSDP-4 MLP-4L 16-32-32-32-16 f32 5 steps"
+                            '((32 16) (32 32) (32 32) (16 32)) 2 5 1e-4))
+         (_d (trn-assert-ok "train destroy pg8" (dist/dist-destroy! pg))))
+    (if (equal uneven-mode "skip")
+      (progn
+        (if (fx= rank 0) (print-err "  [SKIP] uneven-shard ZeRO-1/FSDP variants (--uneven skip)") nil)
+        t)
+      (let* ((pg9 (trn-assert-ok "train dist-init pg9"
+                    (dist/dist-init! sess 9 rank world "nccl" "127.0.0.1" (fx+ port-base 1) "s17_train_uneven" 60000)))
+             (probe-p (equal uneven-mode "probe"))
+             (r1 (trn-guard! probe-p rank "ZeRO-1 uneven"
+                   (lambda () (trn-zero1-gpt! sess pg9 1 rank world
+                                              "ZeRO-1-4 MiniGPT-4L d10 (uneven numel%4!=0) f32 5 steps"
+                                              (trn-gpt4l-uneven-cfg) 5 1e-4))))
+             (r2 (trn-guard! probe-p rank "FSDP uneven"
+                   (lambda () (trn-fsdp-mlp! sess pg9 100 rank world
+                                             "FSDP-4 MLP-4L uneven (70/90/99/77 numel) f32 5 steps"
+                                             '((10 7) (9 10) (11 9) (7 11)) 2 5 1e-4))))
+             (_d9 (dist/dist-destroy! pg9)))
+        (and r1 r2)))))
+
+;; Runs thunk; in probe mode a failure is reported (rank-tagged) and nil returned instead of raising.
+(def trn-guard! (probe-p rank label thunk) (!io !fs !fs-ro !net !exec !try !dyn)
+  (if (not probe-p)
+    (progn (funcall thunk) t)
+    (let ((r (xa-try thunk)))
+      (if (eq (at r 0) 'ok)
+        t
+        (progn
+          (print-err (cat "  [EXPECTED-FAIL rank " (str rank) "] " label ": " (format-sexp (at r 1))))
+          nil)))))
+
+;; Parses `--flag value` from args.
+(def trn-cli-get (args flag default-val)
+  (cond
+    ((or (null args) (null (cdr args))) default-val)
+    ((equal (car args) flag) (car (cdr args)))
+    (t (trn-cli-get (cdr args) flag default-val))))
+
+;; FSDP regression: fsdp-mlp-step! with nil optimizer state must not leak its internal moments.
+(def check-fsdp-nil-opt-leak! (sess rank w port) (!io !fs !fs-ro !net !try)
+  (let* ((pg (assert-ok "fsdp leak pg" (dist/dist-init! sess 10 rank w "nccl" "127.0.0.1" port "s17_fsdp_leak" 20000)))
+         (h0 (s/parse-int-strict (get (assert-ok "info" (rt/rt-info sess)) "active_handles")))
+         (ks (list "w0" "w1"))
+         (lp (put (put (map) "w0" (ten/tensor-from-f32-list '(6 4) (det-list 0 24 0.02 -0.2 nil)))
+                  "w1" (ten/tensor-from-f32-list '(4 6) (det-list 4 28 0.02 -0.1 nil))))
+         (sh (assert-ok "fsdp shard" (dist/fsdp-shard-layer! pg lp ks)))
+         (x (ten/tensor-from-f32-list '(2 4) (det-list rank (fx+ rank 8) 0.05 -0.3 nil)))
+         (y (ten/tensor-from-f32-list '(2 4) (det-list 9 17 0.04 -0.2 nil)))
+         (r (assert-ok "fsdp nil-opt step" (dist/fsdp-mlp-step! pg 1 sh nil x y 0.01 0.9 0.999 1e-8 0.0)))
+         (nsp (nth 1 r))
+         (nop (nth 2 r)))
+    (free-tensors! sess (vals-of sh ks))
+    (free-tensors! sess (vals-of nsp ks))
+    (free-tensors! sess (vals-of (car nop) ks))
+    (free-tensors! sess (vals-of (car (cdr nop)) ks))
+    (let ((h1 (s/parse-int-strict (get (assert-ok "info" (rt/rt-info sess)) "active_handles"))))
+      (assert-ok "fsdp leak pg destroy" (dist/dist-destroy! pg))
+      (assert-true (cat "fsdp nil-opt leak: active_handles " (str h0) " -> " (str h1)) (fx= h0 h1))
+      (say0 rank "  [4xA100 OK] FSDP fsdp-mlp-step! with nil optimizer state: zero leaked moment handles")
+      t)))
+
+;; Phase train entry.
+(def phase-train! (sess rank w port) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((_t (trn-run-all! sess rank w (fx+ port 10))))
+    (check-fsdp-nil-opt-leak! sess rank w (fx+ port 12))))
+
+;; ---------------------------------------------------------------------------
+;; Worker / coordinator
+;; ---------------------------------------------------------------------------
+
+;; True iff phase name p is enabled in the comma list.
+(def phase-on (phases p) (s/contains (cat "," phases ",") (cat "," p ",")))
+
+;; One rank: CUDA session on GPU=rank, NCCL world group pg 0, selected phases, leak check, teardown.
+(def worker-main! (rt-bin rank port phases) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((w 4)
+         (sess (assert-ok "start dev" (rt/rt-start-device rt-bin "cuda" rank)))
+         (info (assert-ok "info" (rt/rt-info sess)))
+         (_i (assert-ok "dist-init nccl world" (rt/rt-dist-init sess 0 rank w "nccl" "127.0.0.1" port "s17_4gpu_cert" 20000)))
+         (_h (say0 rank (cat "  [4xA100 NCCL] rank 0 device=" (get info "device_name") " sm_arch=" (get info "sm_arch")
+                             " world=4 (GPU r <-> rank r)")))
+         (h0 (s/parse-int-strict (get (assert-ok "info0" (rt/rt-info sess)) "active_handles")))
+         (s1 (if (phase-on phases "colls") (phase-colls! sess 0 rank w 100) 100))
+         (s2 (if (phase-on phases "bw") (phase-bw! sess 0 rank w s1) s1))
+         (s3 (if (phase-on phases "p2p") (phase-p2p! sess 0 rank w port s2) s2))
+         (s4 (if (phase-on phases "mesh") (phase-mesh! sess 0 rank w port s3) s3))
+         (s5 (if (phase-on phases "pp") (phase-pp! sess 0 rank w s4) s4))
+         (_tr (if (phase-on phases "train") (phase-train! sess rank w port) nil))
+         (h1 (s/parse-int-strict (get (assert-ok "info1" (rt/rt-info sess)) "active_handles")))
+         (leak (world-max! sess 0 s5 (f64 (fx- h1 h0))))
+         (live (get (assert-ok "pg-info end" (d4/rt-dist-pg-info sess 0)) "live_groups")))
+    (assert-true (cat "zero handle leaks (max delta " (str leak) ")") (f64<= leak 0.0))
+    (assert-true (cat "only the world group remains (live_groups=" live ")") (equal live "1"))
+    (say0 rank (cat "  [4xA100 OK] zero runtime handle leaks across all ranks; only world pg live before destroy"))
+    (assert-ok "world destroy" (rt/rt-dist-destroy sess 0))
+    (rt/rt-stop sess)
+    0))
+
+;; Returns t when a CUDA session can be opened on GPU 3 (i.e. 4 GPUs are present).
+(def have-4-gpus (rt-bin) (!io !net !exec !try)
+  (let ((r (rt/rt-start-device rt-bin "cuda" 3)))
+    (if (eq (car r) 'ok)
+      (let* ((info (rt/rt-info (cdr r)))
+             (ok (and (eq (car info) 'ok) (equal (get (cdr info) "backend") "cuda"))))
+        (rt/rt-stop (cdr r))
+        ok)
+      nil)))
+
+;; Waits for every worker process, returning the list of exit codes.
+(def wait-all (ps acc) (!exec)
+  (if (null ps) (reverse acc) (wait-all (cdr ps) (cons (proc-wait (car ps)) acc))))
+
+;; Spawns the 4 workers.
+(def spawn-workers (self rt-bin port phases r acc) (!exec)
+  (if (fx>= r 4)
+    (reverse acc)
+    (spawn-workers self rt-bin port phases (fx+ r 1)
+                   (cons (proc-spawn (list self "--call" "main" "--" "--role" "worker" "--rt" rt-bin
+                                           "--rank" (str r) "--port" port "--phases" phases))
+                         acc))))
+
+;; Coordinator (spawns 4 workers after a 4-GPU probe) or worker entry, selected by --role.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (phases (cli-get args "--phases" "colls,bw,p2p,mesh,pp,train")))
+    (if (equal (cli-get args "--role" "coord") "worker")
+      (worker-main! (cli-get args "--rt" "") (s/parse-int-strict (cli-get args "--rank" "0"))
+                    (s/parse-int-strict (cli-get args "--port" "29711")) phases)
+      (let* ((_h (print "=== [Gate S17] 4x A100 NCCL distributed certification (P2P, all-to-all, 2D TPxDP, 1F1B PP) ==="))
+             (rt-arg (cli-get args "--rt" ""))
+             (rt-bin (if (fx> (len rt-arg) 0) rt-arg (assert-ok "build daemon" (rt/rt-build-daemon (let ((wd (sh/cwd))) (if (null wd) "." wd)) nil)))))
+        (if (not (have-4-gpus rt-bin))
+          (if (cli-has args "--require-gpu")
+            (error "[FAIL] 4 CUDA GPUs required (--require-gpu)")
+            (let ((_s (print "[SKIP] gpu_4gpu_dist_cert: fewer than 4 CUDA GPUs"))) 0))
+          (let* ((port (cli-get args "--port" "29711"))
+                 (t0 (sys-time-ns))
+                 (rcs (wait-all (spawn-workers (car (sys-argv)) rt-bin port phases 0 nil) nil)))
+            (assert-true (cat "worker exit codes " (str rcs)) (equal rcs (list 0 0 0 0)))
+            (print (cat "  phases=" phases " wall=" (str (fx/ (fx- (sys-time-ns) t0) 1000000)) " ms"))
+            (print "GATE_S17_4X_A100_DIST_CERTIFIED")
+            0))))))

@@ -1,0 +1,1013 @@
+# [Alien pure view (python) | 45 fns, 0 structs | 3 effectful]
+from __future__ import annotations
+# Alien semantics helpers used below
+class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
+    __slots__ = ("name",)
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+_al_syms = {}
+def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
+def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
+def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    if type(a) is not type(b): return None
+    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
+    if isinstance(a, dict):
+        if len(a) != len(b): return None
+        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}
+        for k, v in a.items():
+            hit = bm.get((type(k), k))
+            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
+        return True
+    if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
+    return True if a == b else None
+def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+    if type(x) is int: return x
+    if type(x) is float:
+        if x != x or x == float("inf") or x == float("-inf"): raise ValueError("int of a non-finite float")
+        return int(x)
+    if type(x) is str:
+        i, n = 0, len(x)
+        while i < n and x[i] in " \t\n\r": i += 1
+        j = i + 1 if i < n and x[i] in "+-" else i
+        k = j
+        while k < n and "0" <= x[k] <= "9": k += 1
+        return int(x[i:k]) if k > j else 0
+    raise TypeError("int: unsupported operand")
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
+    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Build a `-v2` AArch64 MIR dump of one entry `(fname ngc 80 t insts nil ev)` without AIR-L.
+# local
+def xav_a64_csp_v2(fname: str, ngc: int, insts: list[Any], ev: Any) -> list[Any]:
+    return [sym("xa-air-a64-mir-dump-v2"), "a64-test", None, None, [[fname, ngc, 80, True, insts, None, ev]]]
+
+# `(IDX ORIGIN SP)` records of every call of `v` from `i`, re-derived by xav-a64-csp-origin.
+# local
+def xav_a64_csp_t_calls(v: list[Any], i: int, acc: list[Any]) -> list[Any]:
+    if (i >= al_len(v)):
+        return reverse(acc)
+    elif al_truthy(member(head(al_at(v, i)), [sym("bl"), sym("blr")])):
+        o = xav_a64_csp_origin(v, i, al_len(v))
+        return xav_a64_csp_t_calls(v, al_wrap((i + 1)), cons([i, head(parse_lisp(head(o))), tail(o)], acc))
+    else:
+        return xav_a64_csp_t_calls(v, al_wrap((i + 1)), acc)
+
+# Evidence element of machine-only `insts` re-derived with the verifier's own rules (empty binding, no site).
+def xav_a64_csp_t_ev(insts: list[Any]) -> list[Any]:
+    v = vec(*insts)
+    fr = xav_a64_csp_frame(v)
+    return [
+        sym("ev"),
+        1,
+        [
+            sym("csp-v1"),
+            head(fr),
+            tail(fr),
+            [sym("imap")],
+            [sym("def")],
+            [sym("use")],
+            cons(sym("calls"), xav_a64_csp_t_calls(v, 0, None))
+        ]
+    ]
+
+# `-v2` dump of `insts` with its derived evidence.
+# local
+def xav_a64_csp_t_dump(fname: str, ngc: int, insts: list[Any]) -> list[Any]:
+    return xav_a64_csp_v2(fname, ngc, insts, xav_a64_csp_t_ev(insts))
+
+# `xs` with the first element equal to `old` replaced by the elements of `new` (none: deleted).
+# local
+def xav_a64_csp_subst(xs: list[Any], old: Any, new: list[Any]) -> list[Any]:
+    return xav_a64_csp_subst_acc(xs, old, new, None)
+
+# Tail loop of xav-a64-csp-subst with the passed prefix reversed on `acc`.
+# local
+def xav_a64_csp_subst_acc(xs: list[Any], old: Any, new: list[Any], acc: list[Any]) -> list[Any]:
+    if (xs is None):
+        return reverse(acc)
+    elif al_equal(head(xs), old):
+        return append(reverse(acc), append(new, tail(xs)))
+    else:
+        return xav_a64_csp_subst_acc(tail(xs), old, new, cons(head(xs), acc))
+
+# `ev` (an `(ev 1 (csp-v1 ...))` element) with its csp-v1 section transformed by `f`.
+# local
+def xav_a64_csp_map_sec(ev: list[Any], f: Callable[[list[Any]], list[Any]]) -> list[Any]:
+    return [sym("ev"), 1, f(nth(2, ev))]
+
+# `trap user` fixture: two staged arguments, `bl rt_b_error`, the stage scrub and the forwarding epilogue.
+# local
+def xav_a64_csp_f_trapu(fname: str) -> list[Any]:
+    return append(
+        [[sym("lbl"), fname]],
+        [
+            [sym("ldr-x"), 16, 28, 504],
+            [sym("cmp-sp"), 31, 16],
+            [sym("bcond"), "ls", "rt_sb_stack_err"],
+            [sym("stp-pre"), 29, 30, 31, -2],
+            [sym("mov-rr"), 29, 31],
+            [sym("sub-i"), 31, 31, 48],
+            [sym("movz"), 16, 5, 0],
+            [sym("movz"), 17, 7, 0],
+            [sym("stp-off"), 17, 16, 29, -2],
+            [sym("stp-off"), 17, 17, 29, -4],
+            [sym("stp-off"), 17, 17, 29, -6],
+            [sym("cmp-i"), 0, 0],
+            [sym("bcond"), "le", 7],
+            [sym("str-x"), 31, 28, 224],
+            [sym("mov-rr"), 31, 29],
+            [sym("ldp-post"), 29, 30, 31, 2],
+            [sym("ret")],
+            [sym("lbl"), 7],
+            [sym("adr-lbl-add"), 2, "xstr_9", 2],
+            [sym("stp-off"), 2, 0, 29, -5],
+            [sym("stur-x"), 1, 29, -24],
+            [sym("movz"), 0, 3, 0],
+            [sym("sub-i"), 1, 29, 40],
+            [sym("bl"), "rt_b_error"],
+            [sym("movz"), 16, 7, 0],
+            [sym("stp-off"), 16, 16, 29, -4],
+            [sym("stur-x"), 16, 29, -40],
+            [sym("ldr-x"), 16, 28, 224],
+            [sym("cmp-r"), 16, 29],
+            [sym("bcond"), "ne", 10],
+            [sym("ldr-x"), 16, 29, 0],
+            [sym("str-x"), 16, 28, 224],
+            [sym("lbl"), 10],
+            [sym("mov-rr"), 31, 29],
+            [sym("ldp-post"), 29, 30, 31, 2],
+            [sym("ret")]
+        ]
+    )
+
+# Divide fixture: the hot `sdiv` / `msub` remainder with frameless `rt_div_zero` noreturn trap pads.
+# local
+def xav_a64_csp_f_div(fname: str) -> list[Any]:
+    return append(
+        [[sym("lbl"), fname]],
+        [
+            [sym("ldr-x"), 16, 28, 504],
+            [sym("cmp-sp"), 31, 16],
+            [sym("bcond"), "ls", "rt_sb_stack_err"],
+            [sym("cbz"), 1, 13],
+            [sym("sbfm"), 0, 0, 3, 63],
+            [sym("sbfm"), 2, 1, 3, 63],
+            [sym("cbz"), 2, 16],
+            [sym("sdiv"), 3, 0, 2],
+            [sym("msub"), 0, 3, 2, 0],
+            [sym("ubfm"), 0, 0, 61, 60],
+            [sym("str-x"), 31, 28, 224],
+            [sym("ret")],
+            [sym("lbl"), 13],
+            [sym("stp-pre"), 29, 30, 31, -2],
+            [sym("mov-rr"), 29, 31],
+            [sym("bl"), "rt_div_zero"],
+            [sym("brk"), 0],
+            [sym("lbl"), 16],
+            [sym("stp-pre"), 29, 30, 31, -2],
+            [sym("mov-rr"), 29, 31],
+            [sym("bl"), "rt_div_zero"],
+            [sym("brk"), 0]
+        ]
+    )
+
+# The trap-user fixture with `ins` inserted after its counted prologue (before `(cmp-i 0 0)`).
+# local
+def xav_a64_csp_f_body(fname: str, ins: list[Any]) -> list[Any]:
+    return xav_a64_csp_subst(xav_a64_csp_f_trapu(fname), [sym("cmp-i"), 0, 0], append(ins, [[sym("cmp-i"), 0, 0]]))
+
+# The trap-user fixture with an explicit, continuing `rt_b_error` call followed by `ins`.
+# local
+def xav_a64_csp_f_call(fname: str, ins: list[Any]) -> list[Any]:
+    return xav_a64_csp_subst(xav_a64_csp_f_trapu(fname), [sym("movz"), 16, 7, 0], append(ins, [[sym("movz"), 0, 7, 0], [sym("movz"), 16, 7, 0]]))
+
+# Positive machine-only csp-v1 fixtures.
+# local
+def xav_a64_csp_pos_cases() -> list[Any]:
+    return [
+        ["a64-csp-pos-trap-user", None, xav_a64_csp_t_dump("xfn_csp3", 5, xav_a64_csp_f_trapu("xfn_csp3"))],
+        [
+            "a64-csp-pos-trap-user-far-scrub",
+            None,
+            xav_a64_csp_t_dump("xfn_csp3f", 5, xav_a64_csp_subst(xav_a64_csp_f_trapu("xfn_csp3f"), [sym("stur-x"), 16, 29, -40], [[sym("sub-i"), 17, 29, 40], [sym("str-x"), 16, 17, 0]]))
+        ],
+        ["a64-csp-pos-div-trap", None, xav_a64_csp_t_dump("xfn_csp4", 0, xav_a64_csp_f_div("xfn_csp4"))],
+        [
+            "a64-csp-pos-x16-across-lbl",
+            None,
+            xav_a64_csp_t_dump("xfn_csp7", 5, xav_a64_csp_f_body("xfn_csp7", [[sym("movz"), 16, 9, 0], [sym("lbl"), 98], [sym("mov-rr"), 3, 16]]))
+        ],
+        [
+            "a64-csp-pos-frame-store",
+            None,
+            xav_a64_csp_t_dump("xfn_csp6", 5, xav_a64_csp_f_body("xfn_csp6", [[sym("sub-i"), 8, 29, 24], [sym("stur-x"), 0, 8, 0]]))
+        ],
+        [
+            "a64-csp-pos-air-rt-b-error",
+            None,
+            xav_a64_csp_t_dump("xfn_csp5", 5, xav_a64_csp_f_call("xfn_csp5", None))
+        ]
+    ]
+
+# Machine-fault negative with re-derived evidence (`want` the rejecting rule's message).
+# local
+def xav_a64_csp_mfault(nm: str, ngc: int, insts: list[Any], want: str) -> list[Any]:
+    return [nm, None, xav_a64_csp_t_dump("xfn_cspm", ngc, insts), want]
+
+# Negative machine-only fixtures: evidence shape, frame and prologue footprint stores (A-CSP-4).
+# local
+def xav_a64_neg_csp_cases_a() -> list[Any]:
+    f = xav_a64_csp_f_trapu("xfn_cspn")
+    ev = xav_a64_csp_t_ev(f)
+    fm = xav_a64_csp_f_trapu("xfn_cspm")
+    pro = (lambda ins: xav_a64_csp_subst(fm, [sym("stp-off"), 17, 17, 29, -6], cons([sym("stp-off"), 17, 17, 29, -6], ins)))
+    return [
+        [
+            "a64-csp-neg-no-ev",
+            None,
+            [sym("xa-air-a64-mir-dump-v2"), "a64-test", None, None, [["xfn_cspn", 5, 80, True, f, None]]],
+            "lacks its (ev 1"
+        ],
+        [
+            "a64-csp-neg-no-csp-sec",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, [sym("ev"), 1, [sym("tier2-v1")]]),
+            "lacks its (csp-v1"
+        ],
+        [
+            "a64-csp-neg-unknown-sec",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, append(ev, [[sym("bogus-v9")]])),
+            "unknown evidence section"
+        ],
+        [
+            "a64-csp-neg-imap-claim",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, xav_a64_csp_map_sec(ev, (lambda s: xav_a64_csp_subst(s, [sym("imap")], [[sym("imap"), [sym("fn"), "f"], [0, 0, sym("main"), 0, 1]]])))),
+            "bindings in a dump without AIR-L"
+        ],
+        [
+            "a64-csp-neg-site-no-air",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, xav_a64_csp_map_sec(ev, (lambda s: append(s, [[sym("site"), 24, [sym("plan")]]])))),
+            "site record on a noreturn trap call"
+        ],
+        [
+            "a64-csp-neg-use-claim",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, xav_a64_csp_map_sec(ev, (lambda s: xav_a64_csp_subst(s, [sym("use")], [[sym("use"), [sym("x")]]])))),
+            "malformed (csp-v1"
+        ],
+        [
+            "a64-csp-neg-delete-call",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, xav_a64_csp_map_sec(ev, (lambda s: xav_a64_csp_subst(s, nth(6, s), [[sym("calls")]])))),
+            "has no call record"
+        ],
+        [
+            "a64-csp-neg-pend",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 5, f, xav_a64_csp_map_sec(ev, (lambda s: cons(nth(0, s), cons(nth(1, s), cons(3, xav_a64_csp_drop_n(s, 3))))))),
+            "differs from the prologue"
+        ],
+        [
+            "a64-csp-neg-ngc",
+            None,
+            xav_a64_csp_v2("xfn_cspn", 4, f, ev),
+            "differs from the entry's counted slots"
+        ],
+        xav_a64_csp_mfault("a64-csp-neg-pro-stur-d", 5, pro([[sym("stur-d"), 8, 29, -24]]), "raw, FP or non-root word"),
+        xav_a64_csp_mfault("a64-csp-neg-pro-stp-d", 5, pro([[sym("stp-d-off"), 8, 9, 29, -4]]), "raw, FP or non-root word"),
+        xav_a64_csp_mfault("a64-csp-neg-pro-x23", 5, pro([[sym("stur-x"), 23, 29, -24]]), "raw, FP or non-root word"),
+        xav_a64_csp_mfault("a64-csp-neg-pro-xzr", 5, pro([[sym("stur-x"), 31, 29, -48]]), "raw, FP or non-root word"),
+        xav_a64_csp_mfault("a64-csp-neg-prologue-count", 5, xav_a64_csp_subst(fm, [sym("movz"), 16, 5, 0], [[sym("movz"), 16, 2, 0]]), "differs from the entry's counted slots")
+    ]
+
+# Negative machine-only fixtures: body stores through x29-derived registers, the count header, raw words in GC slots
+# and clobbered scratch reads (A-CSP-4/6).
+# local
+def xav_a64_neg_csp_cases_b() -> list[Any]:
+    bd = (lambda ins: xav_a64_csp_f_body("xfn_cspm", ins))
+    return [
+        xav_a64_csp_mfault("a64-csp-neg-str-d-top", 5, bd([[sym("stur-d"), 0, 29, -16]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-str-d-bottom", 5, bd([[sym("stur-d"), 0, 29, -48]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-str-w-slot", 5, bd([[sym("stur-w"), 3, 29, -40]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-hdr-store", 5, bd([[sym("stur-x"), 2, 29, -8]]), "store to the count header"),
+        xav_a64_csp_mfault("a64-csp-neg-mov-x29-d", 5, bd([[sym("mov-rr"), 8, 29], [sym("stur-d"), 0, 8, -16]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-sub-i-x29-d", 5, bd([[sym("sub-i"), 8, 29, 16], [sym("stur-d"), 0, 8, 0]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-sub-r-hdr", 5, bd([[sym("movz"), 17, 8, 0], [sym("sub-r"), 17, 29, 17], [sym("stur-x"), 0, 17, 0]]), "store to the count header"),
+        xav_a64_csp_mfault("a64-csp-neg-sub-i12-slot", 5, bd([[sym("sub-i12"), 17, 29, 1], [sym("add-i"), 17, 17, 4080], [sym("stur-d"), 0, 17, 0]]), "into the GC slot footprint"),
+        xav_a64_csp_mfault("a64-csp-neg-sub-r-unknown", 5, bd([[sym("sub-r"), 17, 29, 9], [sym("stur-x"), 0, 17, 0]]), "unknown-offset"),
+        xav_a64_csp_mfault("a64-csp-neg-clob-into-slot", 5, xav_a64_csp_f_call("xfn_cspm", [[sym("stur-x"), 9, 29, -24]]), "a clobbered register"),
+        xav_a64_csp_mfault("a64-csp-neg-x16-after-call", 5, xav_a64_csp_f_call("xfn_cspm", [[sym("mov-rr"), 3, 16]]), "x16 read after a call"),
+        xav_a64_csp_mfault("a64-csp-neg-x16-fallthrough-lbl", 5, xav_a64_csp_f_call("xfn_cspm", [[sym("lbl"), 99], [sym("mov-rr"), 3, 16]]), "x16 read after a call"),
+        xav_a64_csp_mfault("a64-csp-neg-x9-after-call", 5, xav_a64_csp_f_call("xfn_cspm", [[sym("mov-rr"), 3, 9]]), "x9 read after a call")
+    ]
+
+# Negatives over the trap fixtures: forwarding-trap and noreturn-trap origins must match their machine shapes.
+# local
+def xav_a64_neg_csp_cases_c() -> list[Any]:
+    tu = xav_a64_csp_f_trapu("xfn_cspt")
+    dv = xav_a64_csp_f_div("xfn_cspt")
+    ev_tu = xav_a64_csp_t_ev(tu)
+    ev_dv = xav_a64_csp_t_ev(dv)
+    ab = xav_a64_csp_f_call("xfn_cspt", None)
+    cs = (lambda ev, c: xav_a64_csp_map_sec(ev, (lambda s: xav_a64_csp_subst(s, nth(6, s), c))))
+    return [
+        [
+            "a64-csp-neg-trap-user-as-trap",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, tu, cs(ev_tu, [[sym("calls"), [24, [sym("rt"), sym("trap")], 0]]])),
+            "does not match its machine shape"
+        ],
+        [
+            "a64-csp-neg-trap-user-brk",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, xav_a64_csp_subst(tu, [sym("movz"), 16, 7, 0], [[sym("brk"), 0], [sym("movz"), 16, 7, 0]]), ev_tu),
+            "does not match its machine shape"
+        ],
+        [
+            "a64-csp-neg-trap-user-no-ret",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, xav_a64_csp_subst(tu, [sym("lbl"), 10], [[sym("lbl"), 10], [sym("b"), 10]]), ev_tu),
+            "does not match its machine shape"
+        ],
+        [
+            "a64-csp-neg-trap-user-bne-target",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, xav_a64_csp_subst(xav_a64_csp_subst(tu, [sym("bcond"), "ne", 10], [[sym("bcond"), "ne", 11]]), [sym("lbl"), 10], [[sym("lbl"), 10], [sym("lbl"), 11]]), ev_tu),
+            "does not match its machine shape"
+        ],
+        [
+            "a64-csp-neg-trap-user-no-forward",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, xav_a64_csp_subst(tu, [sym("str-x"), 16, 28, 224], [[sym("nop")]]), ev_tu),
+            "does not match its machine shape"
+        ],
+        [
+            "a64-csp-neg-air-rt-b-error-as-trap-user",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, ab, cs(xav_a64_csp_t_ev(ab), [[sym("calls"), [24, [sym("rt"), sym("trap-user")], 0]]])),
+            "does not match its machine shape"
+        ],
+        [
+            "a64-csp-neg-div-trap-as-call",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 0, dv, cs(ev_dv, [[sym("calls"), [16, [sym("call"), "rt_div_zero"], 1], [21, [sym("rt"), sym("trap")], 0]]])),
+            "does not match its machine shape"
+        ],
+        [
+            "a64-csp-neg-div-trap-as-trap-user",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 0, dv, cs(ev_dv, [[sym("calls"), [16, [sym("rt"), sym("trap-user")], 0], [21, [sym("rt"), sym("trap")], 0]]])),
+            "does not match its machine shape"
+        ],
+        [
+            "a64-csp-neg-sp-bit",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, ab, cs(xav_a64_csp_t_ev(ab), [[sym("calls"), [24, [sym("call"), "rt_b_error"], 0]]])),
+            "recorded safepoint bit"
+        ],
+        [
+            "a64-csp-neg-dup-call",
+            None,
+            xav_a64_csp_v2("xfn_cspt", 5, ab, cs(xav_a64_csp_t_ev(ab), [[sym("calls"), [24, [sym("call"), "rt_b_error"], 1], [24, [sym("call"), "rt_b_error"], 1]]])),
+            "duplicate call record"
+        ]
+    ]
+
+# Build an unprivileged AIR-bound AArch64 MIR dump with one function `fname` and instruction list `insts`.
+# local
+def xav_a64_l2_air_dump(fname: str, insts: list[Any]) -> list[Any]:
+    return [
+        sym("xa-air-a64-mir-dump-v2"),
+        "l2-neg",
+        None,
+        [
+            sym("air-module"),
+            sym("m"),
+            [
+                sym("func"),
+                string_to_symbol(fname),
+                [[sym("a"), sym("val")]],
+                sym("->"),
+                [sym("val")],
+                [sym("attrs"), sym("noguard")],
+                [sym("block"), sym("b0"), [[sym("a"), sym("val")]], [sym("ret"), sym("a")]]
+            ]
+        ],
+        [[fname, 0, 16, True, insts, None, [sym("ev"), 1]]]
+    ]
+
+# L2-Opus (privileged D4a/system opcodes in unprivileged AArch64 AIR-bound MIR) and L1-Opus (large rt_alloc > 32768 B).
+# local
+def xav_a64_neg_l2_cases() -> list[Any]:
+    return [
+        [
+            "l2-neg-a64-unpriv-air-msr",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_1", [[sym("lbl"), "xfn_a64l2_1"], [sym("msr-sysreg"), 0, 24345], [sym("movz"), 0, 7, 0], [sym("ret")]]),
+            "xfn_a64l2_1@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: msr-sysreg"
+        ],
+        [
+            "l2-neg-a64-unpriv-air-dc-ivac",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_2", [[sym("lbl"), "xfn_a64l2_2"], [sym("dc-ivac"), 0], [sym("movz"), 0, 7, 0], [sym("ret")]]),
+            "xfn_a64l2_2@1: forbidden privileged/system instruction in unprivileged AIR-bound MIR: dc-ivac"
+        ],
+        [
+            "l2-neg-a64-unpriv-air-wfi-dead",
+            None,
+            xav_a64_l2_air_dump("xfn_a64l2_3", [[sym("lbl"), "xfn_a64l2_3"], [sym("movz"), 0, 7, 0], [sym("ret")], [sym("wfi")]]),
+            "xfn_a64l2_3@3: forbidden privileged/system instruction in unprivileged AIR-bound MIR: wfi"
+        ],
+        [
+            "l1-neg-a64-x27-large-rt-alloc",
+            None,
+            xav_a64_csp_t_dump("xfn_a64l1_1", 0, [
+                [sym("lbl"), "xfn_a64l1_1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 16],
+                [sym("movz"), 0, 16, 1],
+                [sym("bl"), "rt_alloc"],
+                [sym("add-i"), 27, 0, 8],
+                [sym("movz"), 0, 7, 0],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "xfn_a64l1_1@6: unaligned or unchecked batch bump on x27 after rt_alloc"
+        ]
+    ]
+
+# All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
+# local
+def xav_a64_neg_csp_cases() -> list[Any]:
+    return append(
+        xav_a64_neg_csp_cases_a(),
+        append(xav_a64_neg_csp_cases_b(), append(xav_a64_neg_csp_cases_c(), xav_a64_neg_l2_cases()))
+    )
+
+# `xs` without its first `k` elements.
+# local
+def xav_a64_csp_drop_n(xs: list[Any], k: int) -> list[Any]:
+    if ((k <= 0) or (xs is None)):
+        return xs
+    else:
+        return xav_a64_csp_drop_n(tail(xs), al_wrap((k - 1)))
+
+# Cold-call kernel compiled for the real-dump csp fixtures: `val` values live across cold `call.rt` slow paths.
+# local
+def xav_a64_csp_real_src() -> str:
+    return ("(def walk (xs k acc big)\n" + "  (if (null xs) (list acc big k)\n" + "    (let* ((s (car xs)) (b2 (+ big (* big 3))) (k2 (+ k (len s))))\n" + "      (walk (cdr xs) k2 (+ acc (len s)) (if (> b2 100000000000000000000000000000) 7 b2)))))\n" + "(def main () !io (print (walk (list \"a\" \"bb\") 0 0 4611686018427387000)) 0)\n(main)\n")
+
+# Far-offset kernel: 48 `val` values live across a cold `rt_mul2` call, so its save slots lie below `x29 - 256`; `usemv`
+# keeps two `val`s across the cold slow path of an argument and receives eight results of a branching `values` call.
+# local
+def xav_a64_csp_far_src() -> str:
+    return ("(def big (a b) (let* (" + xav_a64_csp_far_binds(0, None) + " (s (+ b (* b 3)))) (list " + xav_a64_csp_far_uses(0, None) + " s)))\n" + "(def mv8 (a) (if (> a 5) (values a 1 2 3 4 5 6 7) (values 7 6 5 4 3 2 1 a)))\n" + "(def usemv (a b) (let* ((x (cons a b)) (y (cons b a)))\n" + "  (bind (p0 p1 p2 p3 p4 p5 p6 p7) (mv8 (+ a (* b 4611686018427387000))) (list x y p0 p7))))\n" + "(def main () !io (print (len (big 1 4611686018427387000))) (print (usemv 3 4)) 0)\n(main)\n")
+
+# Binding text `(v0 (cons a 0)) ...` of the far-offset kernel from `i` to 47.
+# local
+def xav_a64_csp_far_binds(i: int, acc: list[Any]) -> str:
+    if (i >= 48):
+        return bytes_concat(reverse(acc))
+    else:
+        return xav_a64_csp_far_binds(al_wrap((i + 1)), cons((" (v" + str(i) + " (cons a " + str(i) + "))"), acc))
+
+# Use text `v0 v1 ...` of the far-offset kernel from `i` to 47.
+# local
+def xav_a64_csp_far_uses(i: int, acc: list[Any]) -> str:
+    if (i >= 48):
+        return bytes_concat(reverse(acc))
+    else:
+        return xav_a64_csp_far_uses(al_wrap((i + 1)), cons((" v" + str(i)), acc))
+
+# `(e k (REG CLASS OFF))` of the first site of `fents` with a plan entry below `x29 - 256`, or nil.
+# local
+def xav_a64_csp_pick_far(fents: list[Any], e: int) -> Any:
+    if (fents is None):
+        return None
+    else:
+        hit = xav_list_fold(
+            (lambda acc, st: (
+                acc
+                if (not (acc is None))
+                else (
+                    lambda p:
+                        (None if (p is None) else [e, nth(1, st), p])
+                )(xav_list_fold(
+                        (lambda a, q: (q if ((a is None) and (nth(2, q) < -256)) else a)),
+                        None,
+                        tail(nth(2, st))
+                    ))
+            )),
+            None,
+            xav_a64_csp_drop_n(nth(2, nth(6, head(fents))), 7)
+        )
+        if (hit is None):
+            return xav_a64_csp_pick_far(tail(fents), al_wrap((e + 1)))
+        else:
+            return hit
+
+# Far-offset real-dump cases of dump `form`: `(pos negs)`; the negatives drop the far nil scrub of one save slot and
+# reload one saved register from the neighbouring slot.
+# local
+def xav_a64_csp_far_muts(form: list[Any], pick: list[Any]) -> list[Any]:
+    e = nth(0, pick)
+    k = nth(1, pick)
+    ent = nth(2, pick)
+    v = vec(*(nth(4, nth(e, nth(4, form)))))
+    r = xav_a64_csp_rnum(nth(0, ent))
+    no = al_wrap((0 - nth(2, ent)))
+    ri = xav_a64_csp_find(v, al_wrap((k + 1)), 1, (lambda x: al_equal(x, [sym("sub-i"), r, 29, no])))
+    sc = xav_a64_csp_find(v, al_wrap((k + 1)), 1, (lambda x: al_equal(x, [sym("sub-i"), 17, 29, no])))
+    ins_f = (lambda g: xav_a64_csp_upd_ent(form, e, (lambda x: xav_a64_csp_set_nth(x, 4, g(nth(4, x))))))
+    return [
+        [["a64-csp-real-pos-far", None, form]],
+        (
+            [["a64-csp-real-far-shape", None, "far-offset kernel lacks its reload or scrub"]]
+            if ((ri < 0) or (sc < 0))
+            else [
+                [
+                    "a64-csp-real-neg-far-drop-scrub",
+                    ins_f((lambda xs: xav_a64_csp_set_nth(xav_a64_csp_set_nth(xs, sc, [sym("nop")]), al_wrap((sc + 1)), [sym("nop")]))),
+                    "without a nil scrub"
+                ],
+                [
+                    "a64-csp-real-neg-far-wrong-reload",
+                    ins_f((lambda xs: xav_a64_csp_set_nth(xs, ri, [sym("sub-i"), r, 29, al_wrap((no + 8))]))),
+                    "differs from the machine saves"
+                ]
+            ]
+        )
+    ]
+
+# `xs` with element `i` replaced by `x`.
+# local
+def xav_a64_csp_set_nth(xs: list[Any], i: int, x) -> list[Any]:
+    return xav_a64_csp_set_nth_acc(xs, i, x, None)
+
+# Tail loop of xav-a64-csp-set-nth.
+# local
+def xav_a64_csp_set_nth_acc(xs: list[Any], i: int, x, acc: list[Any]) -> list[Any]:
+    if (xs is None):
+        return reverse(acc)
+    elif al_num_eq(i, 0):
+        return append(reverse(acc), cons(x, tail(xs)))
+    else:
+        return xav_a64_csp_set_nth_acc(tail(xs), al_wrap((i - 1)), x, cons(head(xs), acc))
+
+# `xs` with `x` inserted before element `i`.
+# local
+def xav_a64_csp_ins_nth(xs: list[Any], i: int, x) -> list[Any]:
+    return append(xav_a64_csp_take_n(xs, i), cons(x, xav_a64_csp_drop_n(xs, i)))
+
+# The first `k` elements of `xs`.
+# local
+def xav_a64_csp_take_n(xs: list[Any], k: int) -> list[Any]:
+    if ((k <= 0) or (xs is None)):
+        return None
+    else:
+        return cons(head(xs), xav_a64_csp_take_n(tail(xs), al_wrap((k - 1))))
+
+# Dump `form` with entry `e` transformed by `f`.
+# local
+def xav_a64_csp_upd_ent(form: list[Any], e: int, f: Callable[[list[Any]], list[Any]]) -> list[Any]:
+    return xav_a64_csp_set_nth(form, 4, xav_a64_csp_set_nth(nth(4, form), e, f(nth(e, nth(4, form)))))
+
+# Entry `fe` with its csp-v1 section transformed by `f`.
+# local
+def xav_a64_csp_upd_sec(fe: list[Any], f: Callable[[list[Any]], list[Any]]) -> list[Any]:
+    ev = nth(6, fe)
+    return xav_a64_csp_set_nth(fe, 6, xav_a64_csp_set_nth(ev, 2, f(nth(2, ev))))
+
+# Index `x` shifted for an instruction inserted before index `j`.
+# local
+def xav_a64_csp_sh(x: Any, j: int) -> Any:
+    if (al_truthy(fixnump(x)) and (x >= j)):
+        return al_wrap((x + 1))
+    else:
+        return x
+
+# csp-v1 section `s` with every machine index shifted for an instruction inserted before `j`.
+# local
+def xav_a64_csp_shift_sec(s: list[Any], j: int) -> list[Any]:
+    im = nth(3, s)
+    return append(
+        [
+            nth(0, s),
+            nth(1, s),
+            nth(2, s),
+            cons(
+                sym("imap"),
+                cons(
+                    nth(1, im),
+                    xav_a64_csp_lmap((lambda r: [
+                        nth(0, r),
+                        nth(1, r),
+                        nth(2, r),
+                        (al_wrap((nth(3, r) + 1)) if (nth(3, r) > j) else nth(3, r)),
+                        (al_wrap((nth(4, r) + 1)) if (nth(4, r) > j) else nth(4, r))
+                    ]), tail(tail(im)))
+                )
+            ),
+            cons(
+                sym("def"),
+                xav_a64_csp_lmap((lambda d: [
+                    nth(0, d),
+                    xav_a64_csp_lmap((lambda a: [nth(0, a), xav_a64_csp_sh(nth(1, a), j), nth(2, a)]), nth(1, d)),
+                    nth(2, d)
+                ]), tail(nth(4, s)))
+            ),
+            nth(5, s),
+            cons(
+                sym("calls"),
+                xav_a64_csp_lmap((lambda r: cons(xav_a64_csp_sh(nth(0, r), j), tail(r))), tail(nth(6, s)))
+            )
+        ],
+        xav_a64_csp_lmap((lambda x: [sym("site"), xav_a64_csp_sh(nth(1, x), j), nth(2, x)]), xav_a64_csp_drop_n(s, 7))
+    )
+
+# Entry `fe` with `ins` inserted before instruction `j` and its evidence shifted.
+# local
+def xav_a64_csp_insert(fe: list[Any], j: int, ins: list[Any]) -> list[Any]:
+    return xav_a64_csp_upd_sec(xav_a64_csp_set_nth(fe, 4, xav_a64_csp_ins_nth(nth(4, fe), j, ins)), (lambda s: xav_a64_csp_shift_sec(s, j)))
+
+# `(e k ent)` of the first entry with a site on an AIR-origin call whose plan holds the one `val` entry `ent` (a
+# single-register save, reload and scrub), or nil.
+# local
+def xav_a64_csp_pick_site(fents: list[Any], e: int) -> Any:
+    if (fents is None):
+        return None
+    else:
+        s = nth(2, nth(6, head(fents)))
+        calls = tail(nth(6, s))
+        hit = xav_list_fold(
+            (lambda acc, st: (
+                acc
+                if ((not (acc is None)) or (tail(nth(2, st)) is None) or pairp(tail(tail(nth(2, st)))))
+                else (
+                    lambda rec:
+                        (
+                            [e, nth(1, st), head(tail(nth(2, st)))]
+                            if (pairp(rec) and al_equal(xav_a64_csp_head(nth(1, rec)), "air"))
+                            else None
+                        )
+                )(xav_list_fold((lambda a, r: (r if al_equal(nth(0, r), nth(1, st)) else a)), None, calls))
+            )),
+            None,
+            xav_a64_csp_drop_n(s, 7)
+        )
+        if (hit is None):
+            return xav_a64_csp_pick_site(tail(fents), al_wrap((e + 1)))
+        else:
+            return hit
+
+# Index of the first instruction of `insts` from `i` satisfying `p`, or -1 (scanning toward `step`).
+# local
+def xav_a64_csp_find(v: list[Any], i: int, step: int, p: Callable[[list[Any]], bool]) -> int:
+    if ((i < 0) or (i >= al_len(v))):
+        return -1
+    elif al_truthy(p(al_at(v, i))):
+        return i
+    else:
+        return xav_a64_csp_find(v, al_wrap((i + step)), step, p)
+
+# `f` applied to every element of `xs`, in order.
+# local
+def xav_a64_csp_lmap(f: Callable[[Any], Any], xs: Any) -> list[Any]:
+    return reverse(xav_list_fold((lambda acc, x: cons(f(x), acc)), None, (xs if pairp(xs) else None)))
+
+# Register number of a plan register name ("x3" -> 3).
+# local
+def xav_a64_csp_rnum(s: str) -> int:
+    return al_int(al_sub(s, 1, al_len(s)))
+
+# Real-dump mutations around the site `(e k (REG CLASS OFF))` of dump `form`: `(name dump want)` cases (nil when the
+# machine shape a mutation needs is absent).
+# local
+def xav_a64_csp_site_muts(form: list[Any], pick: list[Any]) -> list[Any]:
+    e = nth(0, pick)
+    k = nth(1, pick)
+    ent = nth(2, pick)
+    fe = nth(e, nth(4, form))
+    v = vec(*(nth(4, fe)))
+    r = xav_a64_csp_rnum(nth(0, ent))
+    off = nth(2, ent)
+    si = xav_a64_csp_find(v, al_wrap((k - 1)), -1, (lambda x: al_equal(tail(x), [r, 29, off])))
+    ri = xav_a64_csp_find(v, al_wrap((k + 1)), 1, (lambda x: (
+        al_equal(tail(x), [r, 29, off])
+        if al_truthy(member(head(x), [sym("ldur-x"), sym("ldr-x")]))
+        else None
+    )))
+    sc = (
+        -1
+        if (ri < 0)
+        else xav_a64_csp_find(v, al_wrap((ri + 1)), 1, (lambda x: al_equal(tail(x), [16, 29, off])))
+    )
+    sec_f = (lambda f: xav_a64_csp_upd_ent(form, e, (lambda x: xav_a64_csp_upd_sec(x, f))))
+    ins_f = (lambda g: xav_a64_csp_upd_ent(form, e, (lambda x: xav_a64_csp_set_nth(x, 4, g(nth(4, x))))))
+    nop3 = (lambda xs: xav_a64_csp_set_nth(xav_a64_csp_set_nth(xav_a64_csp_set_nth(xs, si, [sym("nop")]), ri, [sym("nop")]), sc, [sym("nop")]))
+    no_site = (lambda s: xav_list_fold(
+        (lambda a, x: (
+            a
+            if (pairp(x) and al_equal(xav_a64_csp_head(x), "site") and al_equal(nth(1, x), k))
+            else append(a, [x])
+        )),
+        None,
+        s
+    ))
+    return append(
+        [
+            ["a64-csp-real-neg-delete-site", sec_f(no_site), "has no site record"],
+            [
+                "a64-csp-real-neg-sp-bit",
+                sec_f((lambda s: xav_a64_csp_set_nth(s, 6, cons(
+                    sym("calls"),
+                    xav_a64_csp_lmap((lambda c: ([k, nth(1, c), 0] if al_equal(nth(0, c), k) else c)), tail(nth(6, s)))
+                )))),
+                "recorded safepoint bit"
+            ],
+            [
+                "a64-csp-real-neg-relabel",
+                sec_f((lambda s: xav_a64_csp_set_nth(s, 6, cons(
+                    sym("calls"),
+                    xav_a64_csp_lmap((lambda c: ([k, [sym("call"), nth(1, al_at(v, k))], 1] if al_equal(nth(0, c), k) else c)), tail(nth(6, s)))
+                )))),
+                "carries the backend origin"
+            ],
+            [
+                "a64-csp-real-neg-plan-class",
+                sec_f((lambda s: xav_a64_csp_lmap((lambda x: (
+                    [
+                        sym("site"),
+                        k,
+                        cons(
+                            sym("plan"),
+                            xav_a64_csp_lmap((lambda p: ([nth(0, p), sym("raw"), nth(2, p)] if al_equal(p, ent) else p)), tail(nth(2, x)))
+                        )
+                    ]
+                    if (pairp(x) and al_equal(xav_a64_csp_head(x), "site") and al_equal(nth(1, x), k))
+                    else x
+                )), s))),
+                "differs from the machine saves"
+            ],
+            [
+                "a64-csp-real-neg-plan-delete",
+                sec_f((lambda s: xav_a64_csp_lmap((lambda x: (
+                    [
+                        sym("site"),
+                        k,
+                        cons(
+                            sym("plan"),
+                            xav_list_fold((lambda a, p: (a if al_equal(p, ent) else append(a, [p]))), None, tail(nth(2, x)))
+                        )
+                    ]
+                    if (pairp(x) and al_equal(xav_a64_csp_head(x), "site") and al_equal(nth(1, x), k))
+                    else x
+                )), s))),
+                "differs from the machine saves"
+            ]
+        ],
+        (
+            None
+            if ((si < 0) or (ri < 0) or (sc < 0))
+            else [
+                [
+                    "a64-csp-real-neg-clob-into-slot",
+                    xav_a64_csp_upd_ent(form, e, (lambda x: xav_a64_csp_insert(x, al_wrap((sc + 1)), [sym("stur-x"), 9, 29, off]))),
+                    "a clobbered register"
+                ],
+                [
+                    "a64-csp-real-neg-x16-across-lbl",
+                    xav_a64_csp_upd_ent(form, e, (lambda x: (
+                        lambda li:
+                            xav_a64_csp_insert(xav_a64_csp_insert(x, al_wrap((li + 1)), [sym("mov-rr"), 16, 16]), li, [sym("movz"), 16, 9, 0])
+                    )(xav_a64_csp_find(v, al_wrap((sc + 1)), 1, (lambda y: al_eq(head(y), sym("lbl"))))))),
+                    "x16 read after a call clobbered it (live across the call or a label)"
+                ],
+                [
+                    "a64-csp-real-neg-drop-scrub",
+                    ins_f((lambda xs: xav_a64_csp_set_nth(xs, sc, [sym("nop")]))),
+                    "without a nil scrub"
+                ],
+                [
+                    "a64-csp-real-neg-delete-site-and-saves",
+                    xav_a64_csp_upd_ent(sec_f(no_site), e, (lambda x: xav_a64_csp_set_nth(x, 4, nop3(nth(4, x))))),
+                    "has no site record"
+                ],
+                [
+                    "a64-csp-real-neg-wrong-reload-slot",
+                    ins_f((lambda xs: xav_a64_csp_set_nth(xs, ri, [head(al_at(v, ri)), r, 29, al_wrap((off - 8))]))),
+                    "differs from the machine saves"
+                ],
+                [
+                    "a64-csp-real-neg-saved-reg-clobbered",
+                    xav_a64_csp_upd_ent(sec_f((lambda s: xav_a64_csp_lmap((lambda x: (
+                        [
+                            sym("site"),
+                            k,
+                            cons(
+                                sym("plan"),
+                                xav_a64_csp_lmap((lambda p: (["x9", nth(1, p), nth(2, p)] if al_equal(p, ent) else p)), tail(nth(2, x)))
+                            )
+                        ]
+                        if (pairp(x) and al_equal(xav_a64_csp_head(x), "site") and al_equal(nth(1, x), k))
+                        else x
+                    )), s))), e, (lambda x: xav_a64_csp_insert(xav_a64_csp_set_nth(x, 4, xav_a64_csp_set_nth(xav_a64_csp_set_nth(nth(4, x), si, [head(al_at(v, si)), 9, 29, off]), ri, [head(al_at(v, ri)), 9, 29, off])), al_wrap((k + 1)), [sym("movz"), 9, 0, 0]))),
+                    "written between the call and its reload"
+                ]
+            ]
+        )
+    )
+
+# The reload-before-capture mutation of the site `(e k ...)`: when `x0` is saved and the call's result is captured by
+# `mov Xd, x0` before the `x0` reload, the reload and the capture swap places (the result token is lost).
+# local
+def xav_a64_csp_capture_mut(form: list[Any], pick: list[Any]) -> list[Any]:
+    e = nth(0, pick)
+    k = nth(1, pick)
+    fe = nth(e, nth(4, form))
+    v = vec(*(nth(4, fe)))
+    site = xav_list_fold(
+        (lambda a, x: (x if (pairp(x) and al_equal(xav_a64_csp_head(x), "site") and al_equal(nth(1, x), k)) else a)),
+        None,
+        xav_a64_csp_drop_n(nth(2, nth(6, fe)), 7)
+    )
+    x0 = xav_list_fold((lambda a, p: (p if al_equal(nth(0, p), "x0") else a)), None, tail(nth(2, site)))
+    ri = (
+        -1
+        if (x0 is None)
+        else xav_a64_csp_find(v, al_wrap((k + 1)), 1, (lambda x: (
+            al_equal(tail(x), [0, 29, nth(2, x0)])
+            if al_truthy(member(head(x), [sym("ldur-x"), sym("ldr-x")]))
+            else None
+        )))
+    )
+    ci = (
+        -1
+        if (ri < 0)
+        else xav_a64_csp_find(v, al_wrap((k + 1)), 1, (lambda x: (al_eq(head(x), sym("mov-rr")) and al_equal(nth(2, x), 0))))
+    )
+    if ((ci < 0) or (ci > ri)):
+        return None
+    else:
+        return [
+            [
+                "a64-csp-real-neg-reload-before-capture",
+                xav_a64_csp_upd_ent(form, e, (lambda x: xav_a64_csp_set_nth(x, 4, xav_a64_csp_set_nth(xav_a64_csp_set_nth(nth(4, x), ci, al_at(v, ri)), ri, al_at(v, ci))))),
+                "no longer held anywhere"
+            ]
+        ]
+
+# Binding mutations of entry `e` of dump `form`: a deleted or shifted imap range, a def bound outside its range, an
+# unknown AIR function, a moved call origin.
+# local
+def xav_a64_csp_bind_muts(form: list[Any], e: int) -> list[Any]:
+    fe = nth(e, nth(4, form))
+    s = nth(2, nth(6, fe))
+    rs = tail(tail(nth(3, s)))
+    sec_f = (lambda f: xav_a64_csp_upd_ent(form, e, (lambda x: xav_a64_csp_upd_sec(x, f))))
+    ds = tail(nth(4, s))
+    d0 = xav_list_fold(
+        (lambda a, d: (d if ((a is None) and (not al_truthy(xav_str_starts_with_p(nth(2, d), "=")))) else a)),
+        None,
+        ds
+    )
+    ds_2 = xav_list_fold((lambda a, d: (a if al_equal(d, d0) else append(a, [d]))), None, ds)
+    far = xav_list_fold(
+        (lambda a, r: (r if ((a is None) and (nth(4, r) < nth(3, head(rs)))) else a)),
+        None,
+        reverse(rs)
+    )
+    return [
+        [
+            "a64-csp-real-neg-imap-delete",
+            sec_f((lambda x: xav_a64_csp_set_nth(x, 3, cons(sym("imap"), cons(nth(1, nth(3, x)), tail(rs)))))),
+            "imap"
+        ],
+        [
+            "a64-csp-real-neg-imap-shift",
+            sec_f((lambda x: (
+                lambda r0:
+                    xav_a64_csp_set_nth(x, 3, cons(
+                        sym("imap"),
+                        cons(
+                            nth(1, nth(3, x)),
+                            cons([nth(0, r0), nth(1, r0), nth(2, r0), nth(3, r0), al_wrap((nth(4, r0) + 1))], tail(rs))
+                        )
+                    ))
+            )(head(rs)))),
+            "imap"
+        ],
+        [
+            "a64-csp-real-neg-imap-fn",
+            sec_f((lambda x: xav_a64_csp_set_nth(x, 3, cons(sym("imap"), cons([sym("fn"), "no_such_fn"], rs))))),
+            "names no AIR-L function"
+        ],
+        [
+            "a64-csp-real-neg-def-anchor",
+            sec_f((lambda x: xav_a64_csp_set_nth(x, 4, cons(
+                sym("def"),
+                cons(
+                    [nth(0, d0), [[sym("main"), al_wrap((nth(1, head(nth(1, d0))) + 1)), 0]], nth(2, d0)],
+                    tail(ds_2)
+                )
+            )))),
+            "def"
+        ]
+    ]
+
+# Real-dump csp fixtures: `(pos negs strict-negs)` built from a compiled `-v2` dump of xav-a64-csp-real-src, or a
+# diagnostic string when the dump cannot be produced.
+# !caps: (!fs !exec !try)
+def xav_a64_csp_real_cases(comp: str, td: str) -> Any:
+    fa = xav_a64_csp_real_dump(comp, td, "a64_csp_real", xav_a64_csp_real_src())
+    fb = xav_a64_csp_real_dump(comp, td, "a64_csp_far", xav_a64_csp_far_src())
+    if stringp(fa):
+        return fa
+    elif stringp(fb):
+        return fb
+    else:
+        pick = xav_a64_csp_pick_site(nth(4, fa), 0)
+        pfar = xav_a64_csp_pick_far(nth(4, fb), 0)
+        if (pick is None):
+            return "real csp dump has no val cold-safepoint site"
+        elif (pfar is None):
+            return "far-offset csp dump has no save slot below x29 - 256"
+        else:
+            far = xav_a64_csp_far_muts(fb, pfar)
+            return [
+                cons(["a64-csp-real-pos", None, fa], nth(0, far)),
+                append(
+                    xav_a64_csp_site_muts(fa, pick),
+                    append(
+                        xav_a64_csp_capture_mut(fa, pick),
+                        append(xav_a64_csp_bind_muts(fa, nth(0, pick)), nth(1, far))
+                    )
+                ),
+                [
+                    [
+                        "a64-csp-real-neg-v1-root",
+                        cons(sym("xa-air-a64-mir-dump"), tail(xav_a64_csp_take_n(fa, 5))),
+                        "requires --legacy-dump"
+                    ]
+                ]
+            ]
+
+# Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td`, or a diagnostic string.
+# local
+# !caps: (!fs !exec !try)
+def xav_a64_csp_real_dump(comp: str, td: str, nm: str, src: str) -> Any:
+    sp = xav_path_join(td, (nm + ".aln"))
+    dp = xav_path_join(td, (nm + ".a64dump"))
+    _w = write_file(sp, src)
+    ok, msg = xav_run_cmd(
+    [comp, "--call", "xa-dump-air-a64-mir-to", "--aln-file-arg", sp, "--arg", dp],
+    ("dump-a64 " + nm)
+)
+    if (not al_truthy(ok)):
+        return msg
+    else:
+        return head(parse_lisp(read_file(dp)))
+
+# Run the real-dump csp fixtures (xav-a64-csp-real-cases) under Tier A with `--strict-binding` and without
+# `--legacy-dump` (the -v1 root case): the number of cases, or the first failure.
+# local
+# !caps: (!fs !exec !try)
+def xav_a64_csp_run_real(comp: str, td: str, rt_a: list[Any]) -> Any:
+    rc = xav_a64_csp_real_cases(comp, td)
+    if stringp(rc):
+        return ("A64 csp real-dump fixtures: " + rc)
+    else:
+        okp, np, errp = xav_a64_run_pos_loop(nth(0, rc), xav_a64_csp_strict_tbls(rt_a), rt_a, 0)
+        if (okp is None):
+            return errp
+        else:
+            okn, nn, errn = xav_a64_run_neg_loop(
+    xav_a64_csp_lmap((lambda c: [nth(0, c), None, nth(1, c), nth(2, c)]), append(nth(1, rc), nth(2, rc))),
+    xav_a64_csp_strict_tbls(rt_a),
+    rt_a,
+    0
+)
+            if (okn is None):
+                return errn
+            else:
+                return al_wrap((np + nn))
+

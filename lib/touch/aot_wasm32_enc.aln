@@ -1,0 +1,229 @@
+;;; lib/touch/aot_wasm32_enc.aln -- Freestanding WebAssembly 1.0 binary
+;;; section, LEB128, and instruction encoders for Direct Wasm32 AOT
+;;; (lib/touch/aot_wasm32.aln).
+;;;
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module touch.aot_wasm32_enc
+  (export VAL-I32 VAL-I64
+          SEC-TYPE SEC-IMPORT SEC-FUNC SEC-GLOBAL SEC-EXPORT SEC-CODE SEC-DATA
+          OP-UNREACHABLE OP-NOP OP-BLOCK OP-LOOP OP-IF OP-ELSE OP-END
+          OP-BR OP-BR-IF OP-RETURN OP-CALL OP-DROP OP-SELECT
+          OP-LOCAL-GET OP-LOCAL-SET OP-LOCAL-TEE OP-GLOBAL-GET OP-GLOBAL-SET
+          OP-I32-LOAD OP-I64-LOAD OP-I32-LOAD8-U OP-I32-LOAD16-U
+          OP-I32-STORE OP-I64-STORE OP-I32-STORE8
+          OP-I32-CONST OP-I64-CONST
+          OP-I32-EQZ OP-I32-EQ OP-I32-NE OP-I32-LT-S OP-I32-LT-U OP-I32-GT-U OP-I32-LE-S OP-I32-LE-U OP-I32-GE-S OP-I32-GE-U
+          OP-I64-EQZ OP-I64-EQ OP-I64-NE OP-I64-LT-S OP-I64-LT-U OP-I64-GT-S OP-I64-GT-U OP-I64-LE-S OP-I64-LE-U OP-I64-GE-S OP-I64-GE-U
+          OP-I32-ADD OP-I32-SUB OP-I32-MUL OP-I32-AND OP-I32-OR OP-I32-SHL OP-I32-SHR-U
+          OP-I64-ADD OP-I64-SUB OP-I64-MUL OP-I64-DIV-S OP-I64-DIV-U OP-I64-REM-S OP-I64-REM-U
+          OP-I64-AND OP-I64-OR OP-I64-XOR OP-I64-SHL OP-I64-SHR-S OP-I64-SHR-U
+          OP-I32-WRAP-I64 OP-I64-EXTEND-I32-S OP-I64-EXTEND-I32-U
+          u16-bytes u32-leb s32-leb s64-leb s64-fixnum-leb u64-bytes-leb
+          wasm-str wasm-vec wasm-sec wasm-header
+          sb-u32! sb-s32! sb-s64! sb-fixnum! sb-bytes! sb-op! sb-op-u32! sb-op-s32!)
+
+  ;; Value types.
+  (def VAL-I32 () -> i64 127) ; 0x7F
+  (def VAL-I64 () -> i64 126) ; 0x7E
+
+  ;; Section IDs.
+  (def SEC-TYPE () -> i64 1)
+  (def SEC-IMPORT () -> i64 2)
+  (def SEC-FUNC () -> i64 3)
+  (def SEC-GLOBAL () -> i64 6)
+  (def SEC-EXPORT () -> i64 7)
+  (def SEC-CODE () -> i64 10)
+  (def SEC-DATA () -> i64 11)
+
+  ;; Control flow opcodes.
+  (def OP-UNREACHABLE () -> i64 0)
+  (def OP-NOP () -> i64 1)
+  (def OP-BLOCK () -> i64 2)
+  (def OP-LOOP () -> i64 3)
+  (def OP-IF () -> i64 4)
+  (def OP-ELSE () -> i64 5)
+  (def OP-END () -> i64 11)
+  (def OP-BR () -> i64 12)
+  (def OP-BR-IF () -> i64 13)
+  (def OP-RETURN () -> i64 15)
+  (def OP-CALL () -> i64 16)
+  (def OP-DROP () -> i64 26)
+  (def OP-SELECT () -> i64 27)
+
+  ;; Variable & memory opcodes.
+  (def OP-LOCAL-GET () -> i64 32)
+  (def OP-LOCAL-SET () -> i64 33)
+  (def OP-LOCAL-TEE () -> i64 34)
+  (def OP-GLOBAL-GET () -> i64 35)
+  (def OP-GLOBAL-SET () -> i64 36)
+  (def OP-I32-LOAD () -> i64 40)
+  (def OP-I64-LOAD () -> i64 41)
+  (def OP-I32-LOAD8-U () -> i64 45)
+  (def OP-I32-LOAD16-U () -> i64 47)
+  (def OP-I32-STORE () -> i64 54)
+  (def OP-I64-STORE () -> i64 55)
+  (def OP-I32-STORE8 () -> i64 58)
+
+  ;; Constants & comparisons.
+  (def OP-I32-CONST () -> i64 65)
+  (def OP-I64-CONST () -> i64 66)
+  (def OP-I32-EQZ () -> i64 69)
+  (def OP-I32-EQ () -> i64 70)
+  (def OP-I32-NE () -> i64 71)
+  (def OP-I32-LT-S () -> i64 72)
+  (def OP-I32-LT-U () -> i64 73)
+  (def OP-I32-GT-U () -> i64 75)
+  (def OP-I32-LE-S () -> i64 76)
+  (def OP-I32-LE-U () -> i64 77)
+  (def OP-I32-GE-S () -> i64 78)
+  (def OP-I32-GE-U () -> i64 79)
+  (def OP-I64-EQZ () -> i64 80)
+  (def OP-I64-EQ () -> i64 81)
+  (def OP-I64-NE () -> i64 82)
+  (def OP-I64-LT-S () -> i64 83)
+  (def OP-I64-LT-U () -> i64 84)
+  (def OP-I64-GT-S () -> i64 85)
+  (def OP-I64-GT-U () -> i64 86)
+  (def OP-I64-LE-S () -> i64 87)
+  (def OP-I64-LE-U () -> i64 88)
+  (def OP-I64-GE-S () -> i64 89)
+  (def OP-I64-GE-U () -> i64 90)
+
+  ;; Integer arithmetic & conversions.
+  (def OP-I32-ADD () -> i64 106)
+  (def OP-I32-SUB () -> i64 107)
+  (def OP-I32-MUL () -> i64 108)
+  (def OP-I32-AND () -> i64 113)
+  (def OP-I32-OR () -> i64 114)
+  (def OP-I32-SHL () -> i64 116)
+  (def OP-I32-SHR-U () -> i64 118)
+  (def OP-I64-ADD () -> i64 124)
+  (def OP-I64-SUB () -> i64 125)
+  (def OP-I64-MUL () -> i64 126)
+  (def OP-I64-DIV-S () -> i64 127)
+  (def OP-I64-DIV-U () -> i64 128)
+  (def OP-I64-REM-S () -> i64 129)
+  (def OP-I64-REM-U () -> i64 130)
+  (def OP-I64-AND () -> i64 131)
+  (def OP-I64-OR () -> i64 132)
+  (def OP-I64-XOR () -> i64 133)
+  (def OP-I64-SHL () -> i64 134)
+  (def OP-I64-SHR-S () -> i64 135)
+  (def OP-I64-SHR-U () -> i64 136)
+  (def OP-I32-WRAP-I64 () -> i64 167)
+  (def OP-I64-EXTEND-I32-S () -> i64 172)
+  (def OP-I64-EXTEND-I32-U () -> i64 173)
+
+  ;; Zero-copy !strbuf LEB128 writers.
+  (def sb-u32! ((sb !strbuf) (v i64)) -> !strbuf
+    (let ((b (fxand v 127))
+          (rest (fxshr v 7)))
+      (if (= rest 0)
+        (strbuf-push-byte! sb b)
+        (sb-u32! (strbuf-push-byte! sb (fxor b 128)) rest))))
+
+  (def sb-s64! ((sb !strbuf) (v i64)) -> !strbuf
+    (let* ((b (fxand v 127))
+           (rest (fxshr v 7))
+           (sign-set (not (= (fxand b 64) 0)))
+           (done (or (and (= rest 0) (not sign-set))
+                     (and (= rest -1) sign-set))))
+      (if done
+        (strbuf-push-byte! sb b)
+        (sb-s64! (strbuf-push-byte! sb (fxor b 128)) rest))))
+
+  (def sb-s32! ((sb !strbuf) (v i64)) -> !strbuf
+    (sb-s64! sb v))
+
+  ;; Exact 64-bit signed LEB128 for tagged fixnum (v << 3) without 61-bit overflow.
+  ;; First 7-bit chunk is ((v & 15) << 3); remaining signed value is (v >> 4).
+  (def sb-fixnum! ((sb !strbuf) (v i64)) -> !strbuf
+    (let* ((b0 (* (fxand v 15) 8))
+           (rest (fxshr v 4))
+           (sign-set (not (= (fxand b0 64) 0)))
+           (done (or (and (= rest 0) (not sign-set))
+                     (and (= rest -1) sign-set))))
+      (if done
+        (strbuf-push-byte! sb b0)
+        (sb-s64! (strbuf-push-byte! sb (fxor b0 128)) rest))))
+
+  (def sb-bytes! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-str! sb s))
+
+  (def sb-op! ((sb !strbuf) (op i64)) -> !strbuf
+    (strbuf-push-byte! sb op))
+
+  (def sb-op-u32! ((sb !strbuf) (op i64) (u i64)) -> !strbuf
+    (sb-u32! (strbuf-push-byte! sb op) u))
+
+  (def sb-op-s32! ((sb !strbuf) (op i64) (v i64)) -> !strbuf
+    (sb-s32! (strbuf-push-byte! sb op) v))
+
+  ;; Convenience string wrappers for section construction.
+  (def u32-leb ((v i64)) -> str (strbuf-to-str (sb-u32! (strbuf-new 8) v)))
+  (def s32-leb ((v i64)) -> str (strbuf-to-str (sb-s32! (strbuf-new 8) v)))
+  (def s64-leb ((v i64)) -> str (strbuf-to-str (sb-s64! (strbuf-new 12) v)))
+
+  ;; Encode a compact little-endian rodata descriptor field.
+  (def u16-bytes ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+  (def s64-fixnum-leb ((v i64)) -> str (strbuf-to-str (sb-fixnum! (strbuf-new 12) v)))
+
+  ;; Exact 64-bit signed LEB128 from an 8-byte little-endian unsigned hash byte string.
+  ;; Processes 8 bytes (64 bits) cleanly via low 32 + high 32 halves (no 61-bit overflow).
+  (def- le-u32-at ((bs str) (off i64)) -> i64
+    (+ (byte bs off)
+       (fxshl (byte bs (+ off 1)) 8)
+       (fxshl (byte bs (+ off 2)) 16)
+       (fxshl (byte bs (+ off 3)) 24)))
+
+  (def- emit-u64-sleb-loop ((lo i64) (hi i64) (step i64) (sb !strbuf)) -> str
+    (if (= step 9)
+      ;; After 9*7=63 bits shifted out, bit 63 sits at bit 0 of lo -> 0x00 or 0x7F.
+      (let ((sign-bit (fxand lo 1)))
+        (strbuf-to-str (strbuf-push-byte! sb (if (= sign-bit 1) 127 0))))
+      ;; Extract next 7 bits from (lo, hi) pair (32 bits in lo, 32 bits in hi).
+      (let* ((b (fxand lo 127))
+             (lo1 (fxor (fxand (fxshr lo 7) 33554431) (fxshl (fxand hi 127) 25)))
+             (hi1 (fxand (fxshr hi 7) 33554431)))
+        (emit-u64-sleb-loop lo1 hi1 (+ step 1) (strbuf-push-byte! sb (fxor b 128))))))
+
+  ;; Emit canonical 10-byte signed LEB128 for any arbitrary 64-bit LE byte slice bs[0..7].
+  (def u64-bytes-leb ((bs str)) -> str
+    (let ((lo (if (>= (len bs) 4) (le-u32-at bs 0) 0))
+          (hi (if (>= (len bs) 8) (le-u32-at bs 4) 0)))
+      (emit-u64-sleb-loop lo hi 0 (strbuf-new 10))))
+
+  (def wasm-str ((s str)) -> str
+    (cat (u32-leb (len s)) s))
+
+  (def- sb-push-list! ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (sb-push-list! (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  (def wasm-vec ((xs (list str))) -> str
+    (sb-push-list! xs (sb-u32! (strbuf-new 64) (len xs))))
+
+  (def wasm-sec ((id i64) (body str)) -> str
+    (cat (bytes-byte id) (u32-leb (len body)) body))
+
+  ;; Standard WebAssembly 1.0 magic + version header ("\0asm\x01\x00\x00\x00").
+  (def wasm-header () -> str
+    (strbuf-to-str
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte!
+                    (strbuf-push-byte! (strbuf-new 8) 0)
+                    97)
+                  115)
+                109)
+              1)
+            0)
+          0)
+        0))))

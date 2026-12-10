@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 376" width="390" height="376" role="img" aria-label="50k 4-Stage RPC Throughput">
+  <title>50k 4-Stage RPC Throughput</title>
+  <desc>4-stage RPC throughput across AlienOS, Go, Linux, and C. ACR verifies the pure RPC payload MIR, not an end-to-end Verified-MIR SIP.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="372.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">50k 4-Stage RPC Throughput</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Linear</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">AlienOS L2 / ACR as text (gap too large)</text>
+  <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#1f2328">AlienOS L2 / ACR (p99 0.42 us)</text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">2.63M/s</text>
+  <text x="16.0" y="107.0" font-size="13.0" font-style="italic" fill="#6e7781">10x faster than AlienOS L1 / KVM</text>
+  <text x="16.0" y="123.5" font-size="13.0" font-style="italic" fill="#6e7781">too large for this chart</text>
+  <text x="16.0" y="146.5" font-size="14.5" font-weight="600" fill="#57606a">Go goroutines (p99 4.22 us)</text>
+  <text x="370.0" y="146.5" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1.22M/s</text>
+  <rect x="16.0" y="153.5" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="153.5" width="354.0" height="11.0" rx="4" fill="#0284c7"/>
+  <text x="16.0" y="184.5" font-size="14.5" font-weight="700" fill="#1f2328">AlienOS L1 / KVM (HW-MMU)</text>
+  <text x="370.0" y="184.5" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">260.6k/s</text>
+  <rect x="16.0" y="191.5" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="191.5" width="75.4" height="11.0" rx="4" fill="#14b8a6"/>
+  <text x="16.0" y="222.5" font-size="14.5" font-weight="600" fill="#57606a">Linux processes (p99 43.31 us)</text>
+  <text x="370.0" y="222.5" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">29.9k/s</text>
+  <rect x="16.0" y="229.5" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="229.5" width="8.7" height="11.0" rx="4" fill="#b45309"/>
+  <text x="16.0" y="260.5" font-size="14.5" font-weight="600" fill="#57606a">C pthreads (p99 47.66 us)</text>
+  <text x="370.0" y="260.5" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">26.3k/s</text>
+  <rect x="16.0" y="267.5" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="267.5" width="7.6" height="11.0" rx="4" fill="#475569"/>
+  <rect x="16.0" y="311.5" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="331.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">2.15x Go · 88.0x Linux (L2)</text>
+  <text x="193.0" y="349.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">8.71x Linux w/ HW-MMU</text>
+</svg>

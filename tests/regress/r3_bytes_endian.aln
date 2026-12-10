@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Keep a genuine first-class builtin call in the suite, not just direct runtime dispatch.
+(def encode (f x) (funcall f x))
+
+;; Use unaligned readers and check that patching does not mutate the original byte string.
+(def main ()
+  (let* ((raw (cat "x" (bytes-u32 4294967295) (bytes-u64 18446744073709551615)))
+         (negative -18446744073709551617)
+         (positive 18446744073709551618)
+         (patched (bytes-patch-u32 raw 3 positive)))
+    (list (bytes-u32-at raw 1) (bytes-u64-at raw 5) (bytes-i64-at raw 5)
+          (bytes-u32-at patched 3) (bytes-u32-at raw 3) (byte patched 0)
+          (char-code (bytes-byte 18446744073709551871)) (char-code (bytes-byte negative))
+          (bytes-u32-at (bytes-u32 negative) 0) (bytes-u64-at (encode bytes-u64 negative) 0)
+          (bytes-u64-at (bytes-u64 positive) 0)
+          (bytes-i64-at (bytes-u64 9223372036854775808) 0)
+          (bytes-u32-at (bytes-patch-u32 raw 9 negative) 9))))

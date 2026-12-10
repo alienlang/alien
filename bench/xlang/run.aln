@@ -1,0 +1,414 @@
+#!/usr/bin/env alien-run
+(import bench :as bench)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
+
+(struct Arm (name str) (argv (list str)) (works (list str)) (missing str) (version str))
+(struct Options (against str) (out str) (only str) (reps i64))
+(struct Sample (wall-ns i64) (cpu-us i64) (rss-kib i64) (packed i64))
+
+;; The original matrix uses only standard-library implementations.
+(def- base-workloads () -> (list str)
+  (list "json" "regex" "sha256" "hmac" "base64" "deflate" "csv" "url"))
+
+;; Expands each reference level against the three pinned corpora.
+(def- codec-family ((name str) (levels (list str))) -> (list str)
+  (if (null levels) nil
+      (let ((p (cat name "-" (car levels) "-")))
+        (cons (cat p "text") (cons (cat p "json") (cons (cat p "binary") (codec-family name (cdr levels))))))))
+
+;; LZ4 level 12 uses the high-compression encoder while keeping the same decode format.
+(def- codec-workloads () -> (list str)
+  (append (codec-family "zstd" (list "1" "3" "19")) (codec-family "lz4" (list "1" "12"))))
+
+;; Order is stable so the same interleaving can be reproduced on another host.
+(def- workloads () -> (list str)
+  (append (base-workloads) (unicode-workloads) (codec-workloads)))
+
+;; Any selected workload of this family warrants building its reference arms.
+(def- selected-kind-p ((ws (list str)) (codec bool)) -> bool
+  (if (null ws) nil
+    (or (eq (codec-key-p (car ws)) codec) (selected-kind-p (cdr ws) codec))))
+
+;; Lets a whole codec campaign avoid unrelated small-program comparators.
+(def- codec-key-p ((w str)) -> bool
+  (or (s/starts-with w "zstd-") (s/starts-with w "lz4-")))
+
+;; The unicode rows: normalization, case mapping and grapheme clusters over one multi-script text.
+(def- unicode-workloads () -> (list str)
+  (list "nfc" "nfc-from-nfd" "nfd" "casefold" "upper" "graphemes"))
+
+;; True when every comma-separated name in text is a workload.
+(def- known-workloads-p ((names (list str))) -> bool
+  (cond ((null names) t) ((member (car names) (workloads)) (known-workloads-p (cdr names))) (t nil)))
+
+;; Resolve command-line options as separate argv items, with the same defaults for every host.
+(def- options ((args (list str)) (o Options)) -> Options
+  (cond ((null args) o)
+        ((null (cdr args)) (error "missing option value: --against, --out, --only, or --reps"))
+        ((equal (car args) "--against")
+         (options (cddr args) (make-options (cadr args) (options-out o) (options-only o) (options-reps o))))
+        ((equal (car args) "--out")
+         (options (cddr args) (make-options (options-against o) (cadr args) (options-only o) (options-reps o))))
+        ((and (equal (car args) "--only")
+              (or (equal (cadr args) "codecs") (known-workloads-p (s/split-char (cadr args) 44))))
+         (options (cddr args) (make-options (options-against o) (options-out o) (cadr args) (options-reps o))))
+        ((equal (car args) "--reps")
+         (let ((reps (s/parse-pos-int (cadr args))))
+           (if (and (numberp reps) (>= reps 7) (<= reps 101))
+               (options (cddr args) (make-options (options-against o) (options-out o) (options-only o) reps))
+               (error "--reps requires an integer from 7 to 101"))))
+        (t (error (cat "invalid option or value: " (car args) " " (cadr args))))))
+
+;; Do not publish timings from a failed build, probe or sample.
+(def- checked ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0) (s/trim (at r 1))
+        (error (cat label " failed (" (str (at r 0)) "): " (at r 2) " " (at r 1))))))
+
+;; Only execute located tools, including fixed paths that bypass interpreter wrappers.
+(def- locate ((tool str)) -> str (!fs-ro !exec)
+  (if (= (byte tool 0) 47)
+      (if (sh/exec-p tool) tool "")
+      (let ((p (sh/which tool))) (if (stringp p) p ""))))
+
+;; List tools needed by the runner even if some optional comparison arms are absent.
+(def- needs ((tools (list str)) (ok bool)) -> bool (!io !fs-ro !exec)
+  (cond
+    ((null tools) ok)
+    ((equal (locate (car tools)) "")
+     (progn (print (cat "[SKIP] exp-xlang: " (car tools) " not found")) (needs (cdr tools) nil)))
+    (t (needs (cdr tools) ok))))
+
+;; Store only the first version line, not installation paths or build-host details.
+(def- version ((bin str) (args (list str))) -> str !exec
+  (car (s/split-char (checked (cons bin args) "version probe") 10)))
+
+;; Build optional compiled baselines with standard libraries only and no Go downloads.
+(def- compiled-arm ((name str) (tool str) (works (list str)) (src str) (dir str)) -> Arm (!fs-ro !exec)
+  (let* ((bin (locate tool)) (out (cat dir "/" name)))
+    (if (equal bin "") (make-arm name nil works (cat tool " not found") "")
+        (progn
+          (checked (cond ((equal name "c") (list bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" out src))
+                         ((equal name "rust") (list bin "--edition=2021" "-O" "-D" "warnings" "-o" out src))
+                         (t (list "/usr/bin/env" "GOTOOLCHAIN=local" "GOFLAGS=" "GOPROXY=off" "GO111MODULE=off"
+                                  "CGO_ENABLED=0" bin "build" "-o" out src)))
+                   (cat name " build"))
+          (make-arm name (list out) works "" (version bin (if (equal name "go") (list "version") (list "--version"))))))))
+
+;; Check the requested absolute interpreter path and enforce Node's major version.
+(def- interpreted-arm ((name str) (tool str) (works (list str)) (src str)) -> Arm (!fs-ro !exec)
+  (if (equal (locate tool) "") (make-arm name nil works (cat tool " not found") "")
+      (let ((v (version tool (list "--version"))))
+        (if (and (equal name "node") (not (s/starts-with v "v24.")))
+            (make-arm name nil works "Node 24 not found at /usr/bin/node" v)
+            (make-arm name (if (equal name "python") (list tool "-I" src) (list tool src)) works "" v)))))
+
+;; OTP releases without the standard json module still participate in other workloads.
+(def- erlang-arm ((src str) (dir str)) -> Arm (!fs-ro !exec)
+  (let* ((erl (locate "erl")) (erlc (locate "erlc"))
+         (works (list "json" "regex" "sha256" "hmac" "base64" "deflate" "url")))
+    (cond ((equal erl "") (make-arm "erlang" nil works "erl not found" ""))
+          ((equal erlc "") (make-arm "erlang" nil works "erlc not found" ""))
+          (t
+           (let* ((common (list erl "+S" "1:1" "+SDcpu" "1" "+SDio" "1" "-noshell"))
+                  (probe (s/split-ws (checked (append common (list "-eval" "io:format(\"~s ~p\", [erlang:system_info(otp_release), code:ensure_loaded(json) =:= {module,json}]), halt().")) "OTP probe")))
+                  (available (if (equal (cadr probe) "true") works (cdr works))))
+             (checked (list "/usr/bin/env" "ERL_FLAGS=+S 1:1 +SDcpu 1 +SDio 1" erlc "-Werror" "-o" dir src) "Erlang build")
+             (make-arm "erlang" (append common (list "-pa" dir "-s" "baseline" "main" "-extra")) available "" (cat "OTP " (car probe))))))))
+
+;; Probe one optional library separately; a missing library is not a failed codec call.
+(def- c-codec-arm ((kind str) (works (list str)) (bin str)) -> Arm !exec
+  (let ((name (cat "lib" kind)))
+    (if (equal bin "") (make-arm name nil works "cc not found" "")
+        (let* ((probe (sh/exec-cmd (list bin (cat "--probe-" kind)) "")) (rc (at probe 0)))
+          (cond ((= rc 0) (make-arm name (list bin) works "" (s/trim (at probe 1))))
+                ((= rc 77) (make-arm name nil works (cat name " not found") ""))
+                (t (error (cat name " reference probe failed: " (at probe 2)))))))))
+
+;; Keep downloads out of the runner; callers may build the pinned optional Go and Rust programs.
+(def- external-codec-arm ((name str) (variable str) (works (list str))) -> Arm (!fs-ro !exec)
+  (let ((path (sh/getenv-or variable "")))
+    (cond ((equal path "") (make-arm name nil works (cat variable " not set") ""))
+          ((sh/exec-p path) (make-arm name (list (sh/abs-path path)) works "" (version (sh/abs-path path) (list "--version"))))
+          (t (error (cat variable " must name an executable codec adapter"))))))
+
+;; Resolve optional codec references without changing the stdlib-only comparator builds.
+(def- codec-arms ((src str) (dir str)) -> (list Arm) (!fs-ro !exec)
+  (let* ((cc (locate "cc")) (out (cat dir "/codec-c")) (works (codec-workloads))
+         (bin (if (equal cc "") ""
+                 (progn (checked (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-o" out (cat src "/codec_c.c") "-ldl") "C codec references") out))))
+    (list (c-codec-arm "zstd" (codec-family "zstd" (list "1" "3" "19")) bin)
+          (c-codec-arm "lz4" (codec-family "lz4" (list "1" "12")) bin)
+          (external-codec-arm "go-codecs" "EXP_XLANG_GO_CODECS" works)
+          (external-codec-arm "rust-codecs" "EXP_XLANG_RUST_CODECS" works))))
+
+;; ICU's C API from the system headers and libraries; without the headers the arm is a skip.
+(def- icu-arm ((src str) (dir str)) -> Arm (!fs-ro !exec)
+  (let ((cc (locate "cc")) (out (cat dir "/c-icu")) (works (unicode-workloads)))
+    (cond ((equal cc "") (make-arm "c-icu" nil works "cc not found" ""))
+          ((not (sh/file-p "/usr/include/unicode/unorm2.h")) (make-arm "c-icu" nil works "ICU headers not found" ""))
+          (t (progn (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" out (cat src "/baseline_icu.c")
+                                   "-licuuc" "-licudata") "c-icu build")
+                    (make-arm "c-icu" (list out) works "" (version out (list "--version"))))))))
+
+;; golang.org/x/text from the local module cache named by ALIEN_XLANG_GOMODCACHE; the build never downloads, and
+;; go.sum pins the module hash.
+(def- xtext-arm ((src str) (dir str)) -> Arm (!fs-ro !exec)
+  (let ((go (locate "go")) (cache (sh/getenv-or "ALIEN_XLANG_GOMODCACHE" "")) (out (cat dir "/go-xtext"))
+        (works (list "nfc" "nfc-from-nfd" "nfd" "casefold" "upper")))
+    (cond ((equal go "") (make-arm "go-xtext" nil works "go not found" ""))
+          ((not (sh/dir-p (cat cache "/golang.org/x/text@v0.21.0")))
+           (make-arm "go-xtext" nil works "golang.org/x/text v0.21.0 not in $ALIEN_XLANG_GOMODCACHE" ""))
+          (t (progn (checked (list "/bin/cp" "-R" (cat src "/xtext") (cat dir "/xtext")) "x/text source copy")
+                    (checked (list "/usr/bin/env" "GOTOOLCHAIN=local" "GOFLAGS=-mod=readonly" "GOPROXY=off" "GOSUMDB=off"
+                                   (cat "GOMODCACHE=" cache) "CGO_ENABLED=0" go "build" "-C" (cat dir "/xtext") "-o" out ".")
+                             "go-xtext build")
+                    (make-arm "go-xtext" (list out) works "" (cat (version go (list "version")) ", x/text v0.21.0")))))))
+
+;; The unpacked crate sources the rust-crates arm compiles, in dependency order.
+(def- crate-dirs () -> (list str)
+  (list "tinyvec_macros-0.1.1" "tinyvec-1.8.1" "unicode-normalization-0.1.24" "unicode-segmentation-1.12.0"))
+
+;; True when every crate source directory exists under root.
+(def- crates-present-p ((root str) (names (list str))) -> bool !fs-ro
+  (cond ((null names) t)
+        ((sh/dir-p (cat root "/" (car names) "/src")) (crates-present-p root (cdr names)))
+        (t nil)))
+
+;; Compile one crate as an rlib in dir with plain rustc, the way cargo builds a dependency (lints capped).
+(def- crate-build ((rustc str) (root str) (dir str) (name str) (crate str) (extra (list str))) -> str !exec
+  (checked (append (list rustc "--edition=2018" "--crate-type=rlib" (cat "--crate-name=" crate) "-O" "--cap-lints=allow"
+                         "-L" dir "-o" (cat dir "/lib" crate ".rlib"))
+                   extra (list (cat root "/" name "/src/lib.rs")))
+           (cat crate " build")))
+
+;; unicode-normalization and unicode-segmentation from the unpacked sources under ALIEN_XLANG_RUST_CRATES, compiled
+;; with plain rustc (no cargo, no downloads).
+(def- crates-arm ((src str) (dir str)) -> Arm (!fs-ro !exec)
+  (let ((rustc (locate "rustc")) (root (sh/getenv-or "ALIEN_XLANG_RUST_CRATES" "")) (out (cat dir "/rust-crates"))
+        (works (list "nfc" "nfc-from-nfd" "nfd" "graphemes")))
+    (cond ((equal rustc "") (make-arm "rust-crates" nil works "rustc not found" ""))
+          ((not (crates-present-p root (crate-dirs)))
+           (make-arm "rust-crates" nil works "crate sources not in $ALIEN_XLANG_RUST_CRATES" ""))
+          (t (progn
+               (crate-build rustc root dir "tinyvec_macros-0.1.1" "tinyvec_macros" nil)
+               (crate-build rustc root dir "tinyvec-1.8.1" "tinyvec"
+                            (list "--cfg" "feature=\"alloc\"" "--cfg" "feature=\"tinyvec_macros\""
+                                  "--extern" (cat "tinyvec_macros=" dir "/libtinyvec_macros.rlib")))
+               (crate-build rustc root dir "unicode-normalization-0.1.24" "unicode_normalization"
+                            (list "--cfg" "feature=\"std\"" "--extern" (cat "tinyvec=" dir "/libtinyvec.rlib")))
+               (crate-build rustc root dir "unicode-segmentation-1.12.0" "unicode_segmentation" nil)
+               (checked (list rustc "--edition=2021" "-O" "-D" "warnings" "-L" dir
+                              "--extern" (cat "unicode_normalization=" dir "/libunicode_normalization.rlib")
+                              "--extern" (cat "unicode_segmentation=" dir "/libunicode_segmentation.rlib")
+                              "-o" out (cat src "/baseline_crates.rs"))
+                        "rust-crates build")
+               (make-arm "rust-crates" (list out) works ""
+                         (cat (version rustc (list "--version")) ", unicode-normalization 0.1.24, unicode-segmentation 1.12.0")))))))
+
+;; Build the Alien worker once, with launch, compilation and profiling kept separate.
+(def- arms ((src str) (dir str) (runner str) (against str) (ws (list str))) -> (list Arm) (!fs-ro !exec)
+  (let* ((native (checked (list runner "-O2" "--build-only" (cat src "/driver.aln")) "Alien driver build"))
+         (main (make-arm "alien" (list native) (workloads) "" "-O2"))
+         (classic (base-workloads))
+         (ordinary (if (selected-kind-p ws nil)
+                       (list (compiled-arm "c" "cc" (list "json" "regex" "sha256" "hmac" "base64" "csv" "url") (cat src "/baseline.c") dir)
+                       (icu-arm src dir)
+                       (compiled-arm "go" "go" classic (cat src "/baseline.go") dir)
+                       (xtext-arm src dir)
+                       (compiled-arm "rust" "rustc" (list "base64" "csv" "upper") (cat src "/baseline.rs") dir)
+                       (crates-arm src dir)
+                       (interpreted-arm "node" "/usr/bin/node"
+                                        (list "json" "regex" "sha256" "hmac" "base64" "deflate" "url" "nfc" "nfc-from-nfd" "nfd" "upper")
+                                        (cat src "/baseline.js"))
+                       (interpreted-arm "python" "/usr/bin/python3" (append classic (list "nfc" "nfc-from-nfd" "nfd" "casefold" "upper"))
+                                        (cat src "/baseline.py"))
+                            (erlang-arm (cat src "/baseline.erl") dir)) nil))
+         (others (if (selected-kind-p ws t) (append ordinary (codec-arms src dir)) ordinary)))
+    (cond
+      ((equal against "") (cons main others))
+      ((sh/exec-p against)
+       (cons (make-arm "alien-before" (list (sh/abs-path against)) (workloads) "" "external -O2") (cons main others)))
+      (t (error "--against must name an executable driver")))))
+
+;; Distinguish unavailable tools from workloads with no comparable implementation.
+(def- skip-reason ((a Arm) (w str)) -> str
+  (cond ((not (equal (arm-missing a) "")) (arm-missing a))
+        ((member w (arm-works a)) "")
+        ((and (equal (arm-name a) "erlang") (equal w "json")) "OTP json not found (requires OTP 27+)")
+        (t "not implemented by this baseline")))
+
+;; Start children in the C locale and bound their time independently of the runner.
+(def- limit ((argv (list str))) -> (list str)
+  (append (list "/usr/bin/env" "-u" "NODE_OPTIONS" "LC_ALL=C" "GOMAXPROCS=1"
+                "/usr/bin/timeout" "-k" "2" "120") argv))
+
+;; Verify the complete canonical output before any timed iteration.
+(def- precheck ((a Arm) (work str) (input str) (verify-path str) (gold str)) -> bool (!fs-ro !exec)
+  (let* ((cmd (append (arm-argv a) (list work input verify-path)))
+         (_ (checked (limit cmd) (cat (arm-name a) "/" work " verification")))
+         (digest (s/bytes-to-hex (sha256 (read-file verify-path)))))
+    (if (equal digest gold) t
+        (error (cat (arm-name a) "/" work " full SHA-256 mismatch: " digest " expected " gold)))))
+
+;; Parse GNU time's exact two-decimal seconds without binary-float rounding.
+(def- centiseconds ((text str)) -> i64
+  (let* ((p (s/split-char text 46)) (whole (s/parse-uint (car p))) (frac (s/parse-uint (cadr p))))
+    (if (and (= (len p) 2) (= (len (cadr p)) 2) (numberp whole) (numberp frac))
+        (+ (* 100 whole) frac)
+        (error (cat "invalid GNU time seconds: " text)))))
+
+;; Use the libc adapter for microsecond CPU counters; keep GNU time as a no-compiler fallback.
+(def- timing-tool ((src str) (dir str)) -> str (!io !fs-ro !exec)
+  (let ((cc (locate "cc")) (timer (cat dir "/timer")))
+    (if (equal cc "")
+        (progn (print "[SKIP] wait4 timing adapter: cc not found")
+               (if (needs (list "/usr/bin/time") t) "/usr/bin/time" ""))
+        (progn (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/timer.c"))
+                        "wait4 timing adapter build")
+               timer))))
+
+;; Consume one checked subprocess sample. Read the timing data after the wall clock stops.
+(def- measure ((a Arm) (w str) (input str) (stats str) (sig str) (timer str)) -> Sample (!io !fs-ro !exec)
+  (let* ((gnu (equal timer "/usr/bin/time"))
+         (prefix (if gnu (list timer "-f" "%e %U %S %M" "-o" stats "--") (list timer stats)))
+         (cmd (limit (append prefix (arm-argv a) (list w input))))
+         (start (sys-time-ns)) (out (checked cmd (cat (arm-name a) "/" w " sample")))
+         (elapsed (- (sys-time-ns) start))
+         (words (s/split-ws out)) (fields (s/split-ws (read-file stats)))
+         (wall (if gnu elapsed (s/parse-uint (car fields))))
+         (user (if gnu (* 10000 (centiseconds (cadr fields))) (s/parse-uint (cadr fields))))
+         (sys (if gnu (* 10000 (centiseconds (nth 2 fields))) (s/parse-uint (nth 2 fields))))
+         (rss (s/parse-uint (nth 3 fields))) (packed (s/parse-uint (cadr words))))
+    (if (and (= (length fields) 4) (= (length words) 2) (equal (car words) sig)
+             (numberp wall) (> wall 0) (numberp user) (numberp sys) (numberp rss) (> rss 0)
+             (numberp packed) (if (equal w "deflate") (> packed 0) (= packed 0)))
+        (make-sample wall (+ user sys) rss packed)
+        (error (cat (arm-name a) "/" w " invalid timing or checksum: " out " [" (s/trim (read-file stats)) "]")))))
+
+;; Gather timings without overlapping any measured programs.
+(def- round ((as (list Arm)) (w str) (input str) (stats str) (sig str) (timer str) (rows (map str any))) -> (map str any) (!io !fs-ro !exec)
+  (if (null as) rows
+      (let* ((a (car as)) (key (arm-name a)) (sample (measure a w input stats sig timer)))
+        (round (cdr as) w input stats sig timer (put rows key (cons sample (get-or rows key nil)))))))
+
+;; Rotate the starting arm so no language permanently gets the first position.
+(def- rounds ((as (list Arm)) (w str) (input str) (stats str) (sig str) (timer str) (left i64) (rows (map str any))) -> (map str any) (!io !fs-ro !exec)
+  (if (= left 0) rows
+      (rounds (append (cdr as) (list (car as))) w input stats sig timer (- left 1) (round as w input stats sig timer rows))))
+
+;; Extract one scalar from every measurement for the shared bench median.
+(def- sample-values ((f (fn (Sample) i64)) (samples (list Sample)) (out (list i64))) -> (list i64)
+  (if (null samples) out (sample-values f (cdr samples) (cons (funcall f (car samples)) out))))
+
+;; Publish the medians and their units at full available precision.
+(def- row ((a Arm) (samples (list Sample))) -> (map str any)
+  (map "arm" (arm-name a) "version" (arm-version a) "runs" (length samples)
+       "wall_ns" (bench/median-i64 (sample-values sample-wall-ns samples nil))
+       "cpu_us" (bench/median-i64 (sample-values sample-cpu-us samples nil))
+       "max_rss_kib" (bench/median-i64 (sample-values sample-rss-kib samples nil))
+       "compressed_bytes" (bench/median-i64 (sample-values sample-packed samples nil))))
+
+;; Return summary rows in matrix order, regardless of measurement order.
+(def- arm-rows ((as (list Arm)) (timings (map str any))) -> (list any)
+  (if (null as) nil
+      (cons (row (car as) (get timings (arm-name (car as)))) (arm-rows (cdr as) timings))))
+
+;; Keep a complete matrix, including skipped arms, in both log and JSON output.
+(def- select ((as (list Arm)) (w str) (input str) (target str) (digest str)
+              (eligible (list Arm)) (skips (list any))) -> (pair (list Arm) (list any)) (!io !fs-ro !exec)
+  (if (null as) (cons (reverse eligible) (reverse skips))
+      (let* ((a (car as)) (why (skip-reason a w)))
+        (if (equal why "")
+            (progn (precheck a w input (cat target "." (arm-name a)) digest) (select (cdr as) w input target digest (cons a eligible) skips))
+            (progn (print (cat "[SKIP] " w "/" (arm-name a) ": " why))
+                   (select (cdr as) w input target digest eligible (cons (map "arm" (arm-name a) "reason" why) skips)))))))
+
+;; Verify fixture identity and produce one interleaved series per workload.
+(def- one ((w str) (g (map str any)) (as (list Arm)) (dir str) (timer str) (n i64)) -> (map str any) (!io !fs-ro !exec)
+  (let* ((input (cat dir "/" (get g "fixture")))
+         (bytes (sh/file-size input))
+         (input-hash (get g "input_sha256"))
+         (output-hash (get g "output_sha256"))
+         (sig (get g "sample")))
+    (if (not (and (= bytes (get g "input_bytes")) (equal (s/bytes-to-hex (sha256 (read-file input))) input-hash)))
+      (error (cat w " fixture SHA-256 mismatch"))
+      (let* ((_ (print (cat "[RUN] " w " (" (str bytes) " input bytes)")))
+             (selected (select as w input (cat dir "/" w ".verify") output-hash nil nil))
+             (eligible (car selected))
+             (timings (rounds eligible w input (cat dir "/timing") sig timer n (map)))
+             (row (map "workload" w "input_bytes" bytes "input_sha256" input-hash "output_sha256" output-hash
+                       "sample_signature" sig "skips" (apply vec (cdr selected))
+                       "arms" (apply vec (arm-rows eligible timings)))))
+        (if (codec-key-p w) (put (put row "output_bytes" (get g "output_bytes")) "encoder" (get g "encoder")) row)))))
+
+;; Runs the synthetic compression workload on a separately pinned reference CLI.
+;; Compressed bytes need not be identical across CLI versions; the output SHA is pinned.
+(def- codec-fixture ((key str) (gold (map str any)) (dir str) (enc str)) -> (map str any) (!fs-ro !exec)
+  (let* ((parts (s/split-char key 45)) (codec (car parts)) (level (cadr parts))
+         (plain (cat dir "/" (get gold "fixture"))) (name (cat key ".wire")) (out (cat dir "/" name))
+         (cmd (if (equal codec "zstd")
+                  (list enc "-q" "-T1" (cat "-" level) "--check" "-f" "-o" out plain)
+                  (list enc "-q" "-f" "-BI" "-B7" "--content-size" (cat "-" level) plain out)))
+         (_ (checked cmd "reference fixture compression"))
+         (wire (read-file out)))
+    (put (put (put (put gold "fixture" name) "input_bytes" (len wire))
+              "input_sha256" (s/bytes-to-hex (sha256 wire)))
+         "encoder" (version enc (list "--version")))))
+
+;; Selects the matching original-corpus golden before running any arm.
+(def- codec-one ((w str) (gold (map str any)) (as (list Arm)) (dir str) (timer str) (n i64)) -> (map str any) (!io !fs-ro !exec)
+  (let* ((parts (s/split-char w 45)) (enc (locate (car parts))) (g (get gold (cat "codec_" (nth 2 parts)))))
+    (if (equal enc "")
+        (progn (print (cat "[SKIP] " w ": " (car parts) " encoder not found"))
+               (map "workload" w "arms" (vec) "skips" (vec (map "arm" "all" "reason" "reference encoder missing"))))
+        (one w (codec-fixture w g dir enc) as dir timer n))))
+
+;; Use local Linux metadata without recording the machine's hostname or user paths.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond
+    ((null lines) "unknown")
+    ((s/starts-with (car lines) key)
+     (s/trim (cadr (s/split-char (car lines) 58))))
+    (t (proc-field (cdr lines) key))))
+
+;; Run the prepared matrix serially and atomically publish only complete results.
+(def- suite ((o Options) (src str) (runner str) (dir str) (timer str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((decoded (json/decode (read-file (cat src "/goldens.json"))))
+         (gold (if (eq (car decoded) 'ok) (cdr decoded) (error (cdr decoded))))
+         (ws (cond ((equal (options-only o) "") (workloads))
+                   ((equal (options-only o) "codecs") (codec-workloads))
+                   (t (s/split-char (options-only o) 44))))
+         (as (arms src dir runner (options-against o) ws))
+         (_ (checked (list runner "-O2" (cat src "/fixtures.aln") dir) "fixture generation"))
+         (uptime (locate "uptime"))
+         (cpu (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name"))
+         (affinity (proc-field (s/split-lines (read-file "/proc/self/status")) "Cpus_allowed_list:"))
+         (start (checked (list uptime) "uptime"))
+         (rows (suite-rows ws gold as dir timer (options-reps o) nil))
+         (end (checked (list uptime) "uptime"))
+         (results (map "schema" 1 "timing_method" (if (equal timer "/usr/bin/time") "gnu-time" "wait4") "cpu" cpu "cpu_affinity" affinity "uptime_start" start "uptime_end" end
+                       "reps" (options-reps o) "workloads" (apply vec rows))))
+    (if (not (sh/write-atomic (options-out o) (cat (json/encode-pretty results) "\n") nil))
+        (error "could not write results.json")
+        (progn (print (cat "[OK] Wrote " (options-out o))) 0))))
+
+;; Keep effectful iteration explicit rather than hiding it in a higher-order pure map.
+(def- suite-rows ((ws (list str)) (gold (map str any)) (as (list Arm)) (dir str) (timer str) (n i64) (out (list any))) -> (list any) (!io !fs-ro !exec)
+  (if (null ws) (reverse out)
+      (let* ((w (car ws)) (row (if (codec-key-p w) (codec-one w gold as dir timer n) (one w (get gold w) as dir timer n))))
+        (suite-rows (cdr ws) gold as dir timer n (cons row out)))))
+
+;; Anchor discovery to the script's canonical path rather than the caller's CWD.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+         (root (sh/dirname (sh/dirname src)))
+         (runner (cat root "/build/alien-run"))
+         (o (options (cdr (sys-argv)) (make-options "" (cat src "/results.json") "" 7))))
+    (if (not (needs (list runner "/usr/bin/timeout" "/usr/bin/env" "/bin/sh" "mktemp" "rm" "chmod" "uptime") t))
+        77
+        (sh/with-temp-dir "alien-exp-xlang" (lambda (dir)
+                                              (let ((timer (timing-tool src dir)))
+                                                (if (equal timer "") 77 (suite o src runner dir timer))))))))

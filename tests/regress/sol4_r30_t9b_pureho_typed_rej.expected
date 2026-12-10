@@ -1,0 +1,1 @@
+COMPILE-ERROR: dynamic closure call requires !dyn when module has escaping effectful closures (argument 1 passed in main

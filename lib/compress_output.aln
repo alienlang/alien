@@ -1,0 +1,32 @@
+;;; Shared affine output for the LZ codecs. Parsers validate bounds before emitting commands.
+(module compress_output
+  (export Step Emit Done Fail Sequence Decoded Invalid write-sequence
+    DecodeFault OutputLimit WorkLimit Unsupported Stop Stopped BudgetEmit BDecoded BInvalid)
+
+  ;; Resource failures are typed so a caller never needs to interpret diagnostic text.
+  (data DecodeFault (OutputLimit) (WorkLimit) (Unsupported (reason str)))
+
+  ;; One checked literal and match command, an error, or the byte position after the encoded body.
+  (data (Step a)
+    (Sequence (state a) (source str) (start i64) (length i64) (distance i64) (match-length i64))
+    (Done (next i64))
+    (Fail (message str)) (Stop (fault DecodeFault)))
+
+  ;; Immutable result of expanding a single frame's commands with the legacy decoder.
+  (data Emit (Decoded (output str) (next i64)) (Invalid (message str)))
+
+  ;; An HTTP decoder distinguishes resource refusal from malformed input without comparing text.
+  (data BudgetEmit (BDecoded (output str) (next i64)) (BInvalid (message str)) (Stopped (fault DecodeFault)))
+
+  ;; Cuts the checked dictionary prefix before copying the remainder from the now-available frame history.
+  (def- from-dict ((out !strbuf) (dict str) (dist i64) (need i64) (past i64)) -> !strbuf
+    (let* ((count (if (fx< need past) need past)) (start (fx- (len dict) past))
+           ((with-dict !strbuf) (strbuf-push-slice! out dict start (fx+ start count))))
+      (if (fx= need count) with-dict (strbuf-push-backref! with-dict dist (fx- need count)))))
+
+  ;; Copies literals and repeating history directly into one growable affine buffer.
+  (def write-sequence ((out !strbuf) (dict str) (src str) (p i64) (n i64) (dist i64) (k i64) (o i64)) -> !strbuf
+    (let (((with-literals !strbuf) (if (fx= n 0) out (strbuf-push-slice! out src p (fx+ p n)))))
+      (cond ((fx= k 0) with-literals)
+            ((fx<= dist (fx+ o n)) (strbuf-push-backref! with-literals dist k))
+            (t (from-dict with-literals dict dist k (fx- dist (fx+ o n))))))))

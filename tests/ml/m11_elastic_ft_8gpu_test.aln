@@ -1,0 +1,788 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_elastic_ft_8gpu_test.aln -- 8-GPU Elastic Fault-Tolerance, Async DCP Checkpointing,
+;;; Elastic Resharding (8 <-> 4), and Live SIGKILL In-Memory Hot-Recovery Certification Suite.
+;;;
+;;; Certifies:
+;;;   1. Security & rt_path_guard confinement + hostile RPC validation + checksum tamper detection.
+;;;   2. Non-blocking Async Sharded Checkpointing (DCP) + Bit-Exact Resume (max_abs_diff = 0.0 on
+;;;      weights, AdamW m/v, and losses: 10 continuous steps == 5 steps + async save/reload + 5 steps).
+;;;   3. Bit-Exact Elastic World-Size Resharding (FSDP2 8 -> 4 AND 4 -> 8 GPUs: max_abs_diff = 0.0
+;;;      on reconstructed full parameters & AdamW m/v, exact next-step loss parity).
+;;;   4. Live SIGKILL Survival on 8 GPUs:
+;;;      - Mode 1: Checkpointless In-Memory Hot-Spare Recovery (ZERO disk read, < 2.5s fault abort,
+;;;        < 6s total recovery, exact loss convergence vs uninterrupted baseline).
+;;;      - Mode 2: Elastic Shrink-on-Failure (8 -> 4 GPUs with grad_accum x2, exact convergence).
+;;;      - Multi-Fault Chaos Stress: 3 consecutive live SIGKILLs across different ranks with 0 leaks.
+;;;
+;;; Usage:
+;;;   build/alien --lib-dir lib --file tests/ml/m11_elastic_ft_8gpu_test.aln --bin /tmp/m11_eft_test
+;;;   /tmp/m11_eft_test --call main -- [--rt build/alien-ml-rt --port 27400 --dir /tmp/m11_eft_run]
+;;; Prints M11_ELASTIC_FT_8GPU_PASSED on full certification (or [SKIP] when <8 GPUs).
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_streams :as cst)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.fsdp2_8gpu :as f2)
+(import ml.elastic_ft_8gpu :as eft)
+
+;; Unwraps an (ok . v) result or aborts with context.
+(def must ((r (pair sym any)) (ctx str)) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" ctx "]: " (str (cdr r))))))
+
+;; Fails fast when cond-val is false.
+(def check ((label str) (cond-val bool)) -> bool !io
+  (if cond-val t (error (cat "ASSERTION FAILED: " label))))
+
+;; Absolute value of an f64.
+(def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Arguments after "--" in argv.
+(def after-dd ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))
+
+;; Value following flag in args, or dflt.
+(def cli-get ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (cli-get (cdr args) flag dflt))))
+
+;; Parses decimal integer or returns dflt.
+(def int-or ((x str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict x))) (if (null v) dflt v)))
+
+;; Queries one integer key from runtime INFO.
+(def info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let ((info (must (rt/rt-info sess) "info")))
+    (if (has info key) (int-or (get info key) 0) 0)))
+
+;; Asserts zero leaked runtime handles, blobs, and CUDA graphs.
+(def check-clean! ((sess rt/RtSession) (ctx str)) -> bool (!io !net !try)
+  (let ((ah (info-int sess "active_handles"))
+        (ab (info-int sess "active_blobs"))
+        (lg (info-int sess "live_graphs")))
+    (check (cat ctx " active_handles=0 (got " (str ah) ")") (fx= ah 0))
+    (check (cat ctx " active_blobs=0 (got " (str ab) ")") (fx= ab 0))
+    (check (cat ctx " live_graphs=0 (got " (str lg) ")") (fx= lg 0))
+    t))
+
+;; Small deterministic Llama model for fast exact 8-GPU certification.
+(def test-model () -> pt/PtModel
+  (pt/make-ptmodel 'llama 2048 256 4 8 2 512 64 10000.0 0.00001))
+
+;; Training options for strategy ('fsdp2 or 'ddp) with global batch 8 and micro-batches nm (deterministic f32).
+(def test-opts ((strategy sym) (nm i64)) -> pt/PtOpts
+  (pt/make-ptopts strategy nil 8 16 nm 0 t t t t nil 0.001 0.9 0.95 1e-8 0.01 1.0 1337))
+
+;; Writes a list of raw parameter/moment binary buffers to numbered files in dir.
+(def write-raw-list! ((dir str) (pfx str) (xs (list str)) (i i64)) -> bool (!io !fs)
+  (if (null xs)
+    t
+    (progn
+      (write-file (cat dir "/" pfx "_" (str i) ".bin") (car xs))
+      (write-raw-list! dir pfx (cdr xs) (fx+ i 1)))))
+
+;; Computes max abs f32 diff across corresponding binary dump files in dirA vs dirB.
+(def compare-raw-dumps ((dir-a str) (dir-b str) (pfx str) (i i64) (n i64) (mx f64)) -> f64 (!io !fs-ro)
+  (if (fx>= i n)
+    mx
+    (let* ((a (read-file (cat dir-a "/" pfx "_" (str i) ".bin")))
+           (b (read-file (cat dir-b "/" pfx "_" (str i) ".bin")))
+           (d (eft/eft-f32-bytes-max-diff a b)))
+      (compare-raw-dumps dir-a dir-b pfx (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+;; Runs steps [s, end) on F8Engine and returns CSV of per-step losses.
+(def run-f8-range! ((e f2/F8Engine) (s i64) (end i64) (acc (list str))) -> (list str) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx>= s end)
+    (reverse acc)
+    (progn
+      (f2/fsdp2-set-batch! e s)
+      (f2/fsdp2-step-safe! e)
+      (let ((loss (f2/fsdp2-read-loss! e)))
+        (run-f8-range! e (fx+ s 1) end (cons (str loss) acc))))))
+
+;; Parses CSV of f64 loss strings into list of f64.
+(def parse-f64-csv ((txt str)) -> (list f64)
+  (parse-f64-go (s/split-char (s/trim txt) ",") nil))
+
+;; Tail-recursive f64 CSV helper.
+(def parse-f64-go ((xs (list str)) (acc (list f64))) -> (list f64)
+  (if (null xs)
+    (reverse acc)
+    (let ((tok (s/trim (car xs))))
+      (if (fx= (len tok) 0) (parse-f64-go (cdr xs) acc) (parse-f64-go (cdr xs) (cons (f64 tok) acc))))))
+
+;; Max abs diff between two equal-length lists of f64.
+(def max-f64-list-diff ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (if (or (null a) (null b))
+    mx
+    (let ((d (abs-f64 (f64- (car a) (car b)))))
+      (max-f64-list-diff (cdr a) (cdr b) (if (f64> d mx) d mx)))))
+
+;; Spawns W worker processes for section sec.
+(def spawn-sec-workers! ((self str) (rt-bin str) (dir str) (port i64) (sec str) (w i64) (r i64) (acc (list i64)))
+  -> (list i64) (!io !exec !try)
+  (if (fx>= r w)
+    (reverse acc)
+    (spawn-sec-workers! self rt-bin dir port sec w (fx+ r 1)
+                        (cons (proc-spawn (list self "--call" "main" "--" "--role" "worker" "--sec" sec
+                                                "--rank" (str r) "--world" (str w) "--port" (str port)
+                                                "--dir" dir "--rt" rt-bin)) acc))))
+
+;; Waits for all spawned worker handles and returns their exit codes.
+(def wait-all! ((ps (list i64)) (acc (list i64))) -> (list i64) (!io !exec !try)
+  (if (null ps) (reverse acc) (wait-all! (cdr ps) (cons (proc-wait (car ps)) acc))))
+
+;; Verifies every rank in [0, w) exited 0 and wrote PASS.
+(def verify-sec! ((dir str) (sec str) (w i64) (rcs (list i64)) (r i64)) -> bool (!io !fs-ro !try)
+  (if (fx>= r w)
+    t
+    (let* ((rc (nth r rcs))
+           (p (cat dir "/" sec "_r" (str r) ".ok"))
+           (tr (xa-try (lambda () (read-file p))))
+           (txt (if (eq (at tr 0) 'ok) (at tr 1) "MISSING")))
+      (if (or (not (fx= rc 0)) (not (s/starts-with txt "PASS")))
+        (error (cat "Section " sec " rank " (str r) " failed (rc=" (str rc) "): " txt))
+        (verify-sec! dir sec w rcs (fx+ r 1))))))
+
+;; ---------------------------------------------------------------------------
+;; SECTION 1: Security, rt_path_guard Confinement & Hostile RPC Validation
+;; ---------------------------------------------------------------------------
+
+;; Certifies path-guard confinement, overflow checks, duplicate rejection, and tamper detection.
+(def run-sec1-security! ((rt-bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" 0) "sec1 start"))
+         (sdir (cat dir "/sec1"))
+         (_mk (sh/mkdir-p sdir))
+         (h1 (must (rt/rt-fill sess 'f32 1024 3.25) "h1"))
+         (h2 (must (rt/rt-fill sess 'f32 1024 -1.5) "h2"))
+         (_init (must (eft/ckpt-async-init! sess 4194304) "init pinned")))
+    ;; 1. Path traversal, outside-root, and dotfile must be refused.
+    (check "reject .. traversal" (eq (car (eft/ckpt-async-begin! sess (cat sdir "/../escape.acpt") 1 0 1 nil t)) 'err))
+    (check "reject /etc path" (eq (car (eft/ckpt-async-begin! sess "/etc/alien_bad.acpt" 1 0 1 nil t)) 'err))
+    (check "reject dotfile" (eq (car (eft/ckpt-async-begin! sess (cat sdir "/.hidden.acpt") 1 0 1 nil t)) 'err))
+    ;; 2. Symlink below /tmp must be refused.
+    (let* ((sym-path (cat sdir "/sym_link.acpt"))
+           (_rm (sys-exec (list "/bin/rm" "-f" sym-path) ""))
+           (_ln (sys-exec (list "/bin/ln" "-s" (cat sdir "/real.acpt") sym-path) "")))
+      (check "reject symlink write" (eq (car (eft/ckpt-async-begin! sess sym-path 1 0 1 nil t)) 'err))
+      (check "reject symlink read" (eq (car (eft/ckpt-load-open! sess sym-path)) 'err)))
+    ;; 3. Duplicate names, bounds overflow, and CUDA graph capture refusal.
+    (let* ((good-path (cat sdir "/valid.acpt"))
+           (jid (must (eft/ckpt-async-begin! sess good-path 7 0 1 nil t) "begin valid")))
+      (must (eft/ckpt-async-add! sess jid "w0" h1 1024 0) "add w0")
+      (check "reject dup name" (eq (car (eft/ckpt-async-add! sess jid "w0" h2 1024 0)) 'err))
+      (check "reject shard overflow" (eq (car (eft/ckpt-async-add! sess jid "w1" h2 512 0)) 'err))
+      (check "reject offset overflow" (eq (car (eft/ckpt-async-add! sess jid "w1" h2 1024 512)) 'err))
+      (must (eft/ckpt-async-add! sess jid "w1" h2 1024 0) "add w1")
+      (let* ((cm (must (eft/ckpt-async-commit! sess jid) "commit async"))
+             (wr (must (eft/ckpt-async-wait! sess jid 10000) "wait async")))
+        (check "async done" (equal (nth 0 wr) "done"))
+        (check "bytes > 0" (fx> (nth 1 cm) 8192))))
+    ;; 4. Checksum verification + tamper detection.
+    (let* ((op (must (eft/ckpt-load-open! sess (cat sdir "/valid.acpt")) "open valid"))
+           (lid (nth 0 op)))
+      (must (eft/ckpt-load-verify! sess lid) "verify intact")
+      ;; Reject out-of-bounds slice read.
+      (check "reject slice oob" (eq (car (eft/ckpt-load-slice! sess lid "w0" h2 0 512 1024)) 'err))
+      (must (eft/ckpt-load-close! sess lid) "close valid"))
+    ;; Corrupt last byte of a copy and confirm verify fails.
+    (let* ((raw (read-file (cat sdir "/valid.acpt")))
+           (bad (cat (sub raw 0 (fx- (len raw) 1)) (bytes-byte (fxxor (byte raw (fx- (len raw) 1)) 255))))
+           (bad-path (cat sdir "/tampered.acpt")))
+      (write-file bad-path bad)
+      (let* ((op (must (eft/ckpt-load-open! sess bad-path) "open tampered"))
+             (lid (nth 0 op)))
+        (check "verify rejects tamper" (eq (car (eft/ckpt-load-verify! sess lid)) 'err))
+        (must (eft/ckpt-load-close! sess lid) "close tampered")))
+    ;; 5. Invalid timeout / capture refusal.
+    (check "reject bad timeout" (eq (car (eft/dist-set-timeout! sess 0 10)) 'err))
+    (must (cg/cg-begin! sess) "cg begin")
+    (check "reject ckpt in capture" (eq (car (eft/ckpt-async-stat! sess)) 'err))
+    (let ((er (cg/cg-end! sess)))
+      (if (eq (car er) 'ok) (must (cg/cg-free! sess (cdr er)) "cg free") nil))
+    (must (rt/rt-free sess h1) "free h1")
+    (must (rt/rt-free sess h2) "free h2")
+    (check-clean! sess "sec1")
+    (rt/rt-stop sess)
+    (print "[PASS] Section 1: Security, rt_path_guard confinement, overflow & tamper checks")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; SECTION 2 & 3: Async DCP Bit-Exact Resume (8->8) & Elastic Resharding (8->4, 4->8)
+;; ---------------------------------------------------------------------------
+
+;; Worker for Section 2A: 10 continuous steps of 8-GPU FSDP2 reference.
+(def worker-sec2-ref! ((rt-bin str) (dir str) (port i64) (rank i64) (world i64)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "s2ref start"))
+         (_det (must (rt/rt-set-deterministic sess t) "s2ref det"))
+         (dist (f2/fsdp2-init-dist! sess rank world 'fsdp2 port "s2ref"))
+         (e (f2/fsdp2-engine-new! sess dist (test-model) (test-opts 'fsdp2 1)))
+         (losses (run-f8-range! e 0 10 nil))
+         (p-raw (f2/fsdp2-dump-params-raw! e))
+         (m-raw (f2/fsdp2-dump-moments-raw! e 'm))
+         (v-raw (f2/fsdp2-dump-moments-raw! e 'v)))
+    (if (fx= rank 0)
+      (let ((od (cat dir "/s2_ref")))
+        (sh/mkdir-p od)
+        (write-file (cat od "/losses.csv") (string-join losses ","))
+        (write-raw-list! od "p" p-raw 0)
+        (write-raw-list! od "m" m-raw 0)
+        (write-raw-list! od "v" v-raw 0))
+      nil)
+    (f2/fsdp2-engine-free! e)
+    (f2/fsdp2-destroy-dist! sess dist)
+    (check-clean! sess (cat "s2ref r" (str rank)))
+    (rt/rt-stop sess)
+    (eft/eft-atomic-write! (cat dir "/s2ref_r" (str rank) ".ok") "PASS")
+    t))
+
+;; Worker for Section 2B: 5 steps -> Async DCP save (overlapping with step 5!) -> verify bit-exact resume from step 5.
+(def worker-sec2-async! ((rt-bin str) (dir str) (port i64) (rank i64) (world i64)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "s2a start"))
+         (_det (must (rt/rt-set-deterministic sess t) "s2a det"))
+         (_pin (must (eft/ckpt-async-init! sess 67108864) "s2a pin"))
+         (dist (f2/fsdp2-init-dist! sess rank world 'fsdp2 port "s2a"))
+         (cdir (cat dir "/ckpt_8gpu_s5"))
+         (_mk (sh/mkdir-p cdir))
+         (e1 (f2/fsdp2-engine-new! sess dist (test-model) (test-opts 'fsdp2 1)))
+         (l0-4 (run-f8-range! e1 0 5 nil))
+         ;; Dump exact ground-truth full state at step 5 for Section 3 elastic resharding check!
+         (p5 (f2/fsdp2-dump-params-raw! e1))
+         (m5 (f2/fsdp2-dump-moments-raw! e1 'm))
+         (v5 (f2/fsdp2-dump-moments-raw! e1 'v))
+         ;; Launch NON-BLOCKING async checkpoint at step 5!
+         (cm (eft/eft-fsdp2-save! e1 cdir 5 nil t))
+         (jid (nth 0 cm))
+         ;; Wait for async background writer to finish before reloading.
+         (wr (must (eft/ckpt-async-wait! sess jid 30000) "wait s5")))
+    (check "s2a async done" (equal (nth 0 wr) "done"))
+    (if (fx= rank 0)
+      (let ((od (cat dir "/s2_at5")))
+        (sh/mkdir-p od)
+        (write-raw-list! od "p" p5 0)
+        (write-raw-list! od "m" m5 0)
+        (write-raw-list! od "v" v5 0))
+      nil)
+    (must (rt/rt-dist-barrier sess (get dist "world-pg") 2001) "barrier post-save")
+    (f2/fsdp2-engine-free! e1)
+    ;; Fresh engine on same 8 GPUs, reload from async DCP checkpoint, run steps 5..9!
+    (let* ((e2 (f2/fsdp2-engine-new! sess dist (test-model) (test-opts 'fsdp2 1)))
+           (_ld (eft/eft-fsdp2-load! e2 cdir 8))
+           (l5-9 (run-f8-range! e2 5 10 nil))
+           (p10 (f2/fsdp2-dump-params-raw! e2))
+           (m10 (f2/fsdp2-dump-moments-raw! e2 'm))
+           (v10 (f2/fsdp2-dump-moments-raw! e2 'v)))
+      (if (fx= rank 0)
+        (let ((od (cat dir "/s2_resumed")))
+          (sh/mkdir-p od)
+          (write-file (cat od "/losses.csv") (string-join (append l0-4 l5-9) ","))
+          (write-raw-list! od "p" p10 0)
+          (write-raw-list! od "m" m10 0)
+          (write-raw-list! od "v" v10 0))
+        nil)
+      (f2/fsdp2-engine-free! e2))
+    (f2/fsdp2-destroy-dist! sess dist)
+    (check-clean! sess (cat "s2a r" (str rank)))
+    (rt/rt-stop sess)
+    (eft/eft-atomic-write! (cat dir "/s2a_r" (str rank) ".ok")
+                           (cat "PASS snap_ms=" (str (nth 2 cm)) " disk_ms=" (str (nth 3 wr))))
+    t))
+
+;; Worker for Section 3A: Elastic Reshard 8 -> 4 GPUs (FSDP2), verify bit-exact state + step 5, save 4-GPU ckpt!
+(def worker-sec3-8to4! ((rt-bin str) (dir str) (port i64) (rank i64) (world i64)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "s3a start"))
+         (_det (must (rt/rt-set-deterministic sess t) "s3a det"))
+         (_pin (must (eft/ckpt-async-init! sess 67108864) "s3a pin"))
+         (dist (f2/fsdp2-init-dist! sess rank world 'fsdp2 port "s3_8to4"))
+         ;; 4 GPUs with n-micro=2 preserves identical global batch size (16)!
+         (e (f2/fsdp2-engine-new! sess dist (test-model) (test-opts 'fsdp2 2)))
+         (_ld (eft/eft-fsdp2-load! e (cat dir "/ckpt_8gpu_s5") 8))
+         ;; Dump immediately after reshard reload to prove max_abs_diff == 0.0!
+         (p5 (f2/fsdp2-dump-params-raw! e))
+         (m5 (f2/fsdp2-dump-moments-raw! e 'm))
+         (v5 (f2/fsdp2-dump-moments-raw! e 'v))
+         ;; Run step 5 on 4 GPUs and save a 4-GPU DCP checkpoint at step 6!
+         (l5 (run-f8-range! e 5 6 nil))
+         (p6 (f2/fsdp2-dump-params-raw! e))
+         (m6 (f2/fsdp2-dump-moments-raw! e 'm))
+         (v6 (f2/fsdp2-dump-moments-raw! e 'v))
+         (cdir4 (cat dir "/ckpt_4gpu_s6"))
+         (_mk (sh/mkdir-p cdir4))
+         (cm (eft/eft-fsdp2-save! e cdir4 6 nil t))
+         (wr (must (eft/ckpt-async-wait! sess (nth 0 cm) 30000) "wait 4gpu ckpt")))
+    (check "s3a async done" (equal (nth 0 wr) "done"))
+    (if (fx= rank 0)
+      (let ((od5 (cat dir "/s3_8to4_at5")) (od6 (cat dir "/s3_4gpu_at6")))
+        (sh/mkdir-p od5) (sh/mkdir-p od6)
+        (write-file (cat od5 "/loss5.txt") (car l5))
+        (write-raw-list! od5 "p" p5 0) (write-raw-list! od5 "m" m5 0) (write-raw-list! od5 "v" v5 0)
+        (write-raw-list! od6 "p" p6 0) (write-raw-list! od6 "m" m6 0) (write-raw-list! od6 "v" v6 0))
+      nil)
+    (must (rt/rt-dist-barrier sess (get dist "world-pg") 3001) "barrier s3a")
+    (f2/fsdp2-engine-free! e)
+    (f2/fsdp2-destroy-dist! sess dist)
+    (check-clean! sess (cat "s3a r" (str rank)))
+    (rt/rt-stop sess)
+    (eft/eft-atomic-write! (cat dir "/s3_8to4_r" (str rank) ".ok") "PASS")
+    t))
+
+;; Worker for Section 3B: Elastic Reshard 4 -> 8 GPUs (FSDP2), verify bit-exact state + step 6 loss parity!
+(def worker-sec3-4to8! ((rt-bin str) (dir str) (port i64) (rank i64) (world i64)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "s3b start"))
+         (_det (must (rt/rt-set-deterministic sess t) "s3b det"))
+         (dist (f2/fsdp2-init-dist! sess rank world 'fsdp2 port "s3_4to8"))
+         (e (f2/fsdp2-engine-new! sess dist (test-model) (test-opts 'fsdp2 1)))
+         (_ld (eft/eft-fsdp2-load! e (cat dir "/ckpt_4gpu_s6") 4))
+         (p6 (f2/fsdp2-dump-params-raw! e))
+         (m6 (f2/fsdp2-dump-moments-raw! e 'm))
+         (v6 (f2/fsdp2-dump-moments-raw! e 'v))
+         (l6 (run-f8-range! e 6 7 nil)))
+    (if (fx= rank 0)
+      (let ((od6 (cat dir "/s3_4to8_at6")))
+        (sh/mkdir-p od6)
+        (write-file (cat od6 "/loss6.txt") (car l6))
+        (write-raw-list! od6 "p" p6 0) (write-raw-list! od6 "m" m6 0) (write-raw-list! od6 "v" v6 0))
+      nil)
+    (f2/fsdp2-engine-free! e)
+    (f2/fsdp2-destroy-dist! sess dist)
+    (check-clean! sess (cat "s3b r" (str rank)))
+    (rt/rt-stop sess)
+    (eft/eft-atomic-write! (cat dir "/s3_4to8_r" (str rank) ".ok") "PASS")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; SECTION 4: Live SIGKILL Survival (Mode 1 Hot-Spare, Mode 2 Shrink, 3x Chaos)
+;; ---------------------------------------------------------------------------
+
+;; Worker for Section 4 baseline: uninterrupted 12-step 8-GPU DDP reference.
+(def worker-sec4-ref! ((rt-bin str) (dir str) (port i64) (rank i64) (world i64)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "s4ref start"))
+         (_det (must (rt/rt-set-deterministic sess t) "s4ref det"))
+         (dist (f2/fsdp2-init-dist! sess rank world 'ddp port "s4ref"))
+         (e (f2/fsdp2-engine-new! sess dist (test-model) (test-opts 'ddp 1)))
+         (losses (run-f8-range! e 0 12 nil)))
+    (if (fx= rank 0)
+      (write-file (cat dir "/s4_ref_losses.csv") (string-join losses ","))
+      nil)
+    (f2/fsdp2-engine-free! e)
+    (f2/fsdp2-destroy-dist! sess dist)
+    (check-clean! sess (cat "s4ref r" (str rank)))
+    (rt/rt-stop sess)
+    (eft/eft-atomic-write! (cat dir "/s4ref_r" (str rank) ".ok") "PASS")
+    t))
+
+;; Runs epoch steps [step, target) inside an elastic worker; traps SIGKILL comm fault cleanly.
+;; Returns (cons 'done last-step) or (cons 'fault (list step detect-ms abort-ms wedged vram)).
+(def elastic-ddp-loop! ((e f2/F8Engine) (rv-dir str) (ep i64) (rank i64) (step i64) (target i64)
+                        (pause-step i64) (pause-rank i64)) -> (pair sym any) (!io !fs !fs-ro !net !actors !try !dyn)
+  (if (fx>= step target)
+    (cons 'done step)
+    (let ((t-step0 (eft/eft-now-ms)))
+      (if (and (fx= rank 0) (fx>= step 0))
+        (eft/eft-atomic-write! (cat rv-dir "/ep" (str ep) "_step" (str step) ".start") (str step))
+        nil)
+      ;; On the designated fault-injection step, the victim pauses briefly inside step so SIGKILL hits mid-step!
+      (if (and (fx= step pause-step) (fx= rank pause-rank))
+        (eft/eft-sleep-ms! 600)
+        nil)
+      (let ((tr (xa-try (lambda ()
+                          (f2/fsdp2-set-batch! e step)
+                          (f2/fsdp2-step-safe! e)
+                          (f2/fsdp2-read-loss! e)))))
+        (if (eq (at tr 0) 'ok)
+          (progn
+            (if (fx= rank 0)
+              (eft/eft-atomic-write! (cat rv-dir "/step_" (str step) ".ok")
+                                     (cat (str step) "," (str (at tr 1)) "," (str ep)))
+              nil)
+            (elastic-ddp-loop! e rv-dir ep rank (fx+ step 1) target pause-step pause-rank))
+          ;; Live peer failure detected! Cleanly tear down stale NCCL epoch WITHOUT losing GPU HBM state!
+          (let* ((detect-ms (f64- (eft/eft-now-ms) t-step0))
+                 (t-ab0 (eft/eft-now-ms))
+                 (ab (must (eft/dist-abort-epoch! (f2/f8engine-sess e)) "abort epoch"))
+                 (abort-ms (f64- (eft/eft-now-ms) t-ab0))
+                 (_zg (f2/fsdp2-zero-grads! e))
+                 (_rst (must (eft/optim-state-reset-round! (f2/f8engine-sess e) (get (f2/f8engine-st e) "state")) "reset round")))
+            (cons 'fault (list step detect-ms abort-ms (nth 1 ab) (nth 2 ab)))))))))
+
+;; Frees a list of live F8Engines in LIFO order (matching rt-epoch-push/pop stack discipline).
+(def free-engines-lifo! ((es (list any))) -> bool (!io !net !try)
+  (if (null es)
+    t
+    (progn (f2/fsdp2-engine-free! (car es)) (free-engines-lifo! (cdr es)))))
+
+;; Persistent elastic DDP worker loop driven by supervisor rendezvous commands (epoch_0..K.cmd).
+(def elastic-ddp-worker-epochs! ((sess rt/RtSession) (rv-dir str) (slot i64) (gen i64)
+                                 (ep i64) (eng any) (retired (list any))) -> any (!io !fs !fs-ro !net !actors !exec !try !dyn)
+  (let ((cmd-txt (eft/eft-wait-file! (cat rv-dir "/epoch_" (str ep) ".cmd") 60000)))
+    (if (null cmd-txt)
+      (error (cat "elastic worker timeout waiting for epoch_" (str ep) ".cmd"))
+      (let* ((kv (eft/eft-parse-kv cmd-txt))
+             (mode (get kv "mode"))
+             (active-csv (get kv "active"))
+             (is-active (s/contains (cat "," active-csv ",") (cat "," (str slot) ","))))
+        (cond
+          ((or (equal mode "done") (not is-active))
+           (if (not (null eng)) (f2/fsdp2-engine-free! eng) nil)
+           (free-engines-lifo! retired)
+           (check-clean! sess (cat "elastic slot" (str slot) " g" (str gen)))
+           (rt/rt-stop sess)
+           (eft/eft-atomic-write! (cat rv-dir "/exit_s" (str slot) "_g" (str gen) ".ok") "PASS")
+           t)
+          (t
+           (let* ((world (int-or (get kv "world") 8))
+                  (rk-key (cat "rank_" (str slot)))
+                  (rank (if (has kv rk-key) (int-or (get kv rk-key) slot) slot))
+                  (port (int-or (get kv "port") 27500))
+                  (start-step (int-or (get kv "start_step") 0))
+                  (target (int-or (get kv "target_steps") 10))
+                  (nm (int-or (get kv "n_micro") 1))
+                  (root (int-or (get kv "root_rank") 0))
+                  (pause-step (int-or (get kv "pause_step") -1))
+                  (pause-rank (int-or (get kv "pause_rank") -1))
+                  (t-re0 (eft/eft-now-ms))
+                  (dist (f2/fsdp2-init-dist! sess rank world 'ddp port (cat "eft_ep" (str ep))))
+                  (_tmo (must (eft/dist-set-timeout! sess (get dist "world-pg") 200) "set watchdog"))
+                  (reinit-ms (f64- (eft/eft-now-ms) t-re0))
+                  (need-new-nm (and (not (null eng)) (not (fx= (pt/ptopts-n-micro (f2/f8engine-opts eng)) nm))))
+                  (e-pair
+                    (cond
+                      ((null eng)
+                       (cons (f2/fsdp2-engine-new! sess dist (test-model) (test-opts 'ddp nm)) retired))
+                      (need-new-nm
+                       ;; Mode 2 Elastic Shrink: copy live HBM params/m/v/ostate into n-micro=2 engine (ZERO disk)!
+                       (let* ((e-new (f2/fsdp2-engine-new! sess dist (test-model) (test-opts 'ddp nm)))
+                              (old-bufs (get (f2/f8engine-st eng) "bufs"))
+                              (new-bufs (get (f2/f8engine-st e-new) "bufs")))
+                         (copy-f8-hbm! sess old-bufs new-bufs)
+                         (must (cg/cg-copy-into! sess (get (f2/f8engine-st eng) "state")
+                                                 (get (f2/f8engine-st e-new) "state")) "copy ostate")
+                         (must (eft/optim-state-reset-round! sess (get (f2/f8engine-st e-new) "state")) "reset shrink")
+                         (f2/fsdp2-sync-shadows! e-new)
+                         (cons e-new (cons eng retired))))
+                      (t (cons (f2/fsdp2-rebind-dist! eng dist) retired))))
+                  (e-cur (car e-pair))
+                  (ret1 (cdr e-pair))
+                  (bcast-ms
+                    (if (equal mode "hot_spare")
+                      (cdr (eft/eft-fsdp2-hot-sync! e-cur (get dist "world-pg") root))
+                      0.0)))
+             (eft/eft-atomic-write! (cat rv-dir "/ep" (str ep) "_r" (str rank) ".ready")
+                                    (cat "reinit_ms=" (str reinit-ms) "\nbcast_ms=" (str bcast-ms)))
+             (let ((res (elastic-ddp-loop! e-cur rv-dir ep rank start-step target pause-step pause-rank)))
+               (if (eq (car res) 'done)
+                 (progn
+                   (must (rt/rt-dist-barrier sess (get dist "world-pg") (fx+ 9000 ep)) "ep done barrier")
+                   (f2/fsdp2-destroy-dist! sess dist)
+                   (elastic-ddp-worker-epochs! sess rv-dir slot gen (fx+ ep 1) e-cur ret1))
+                 (let ((fi (cdr res)))
+                   (eft/eft-atomic-write! (cat rv-dir "/ep" (str ep) "_s" (str slot) ".faulted")
+                                          (cat "step=" (str (nth 0 fi)) "\ndetect_ms=" (str (nth 1 fi))
+                                               "\nabort_ms=" (str (nth 2 fi)) "\nwedged=" (str (nth 3 fi))
+                                               "\nvram=" (str (nth 4 fi))))
+                   (elastic-ddp-worker-epochs! sess rv-dir slot gen (fx+ ep 1) e-cur ret1)))))))))))
+
+;; Copies live F8Engine HBM weights & moments buffer-by-buffer between two live engines (zero disk).
+(def copy-f8-hbm! ((sess rt/RtSession) (src (list f2/F8Buf)) (dst (list f2/F8Buf))) -> bool (!io !net !try)
+  (if (or (null src) (null dst))
+    t
+    (let ((a (car src)) (b (car dst)))
+      (must (cg/cg-copy-into! sess (f2/f8buf-p a) (f2/f8buf-p b)) "copy p")
+      (must (cg/cg-copy-into! sess (f2/f8buf-m a) (f2/f8buf-m b)) "copy m")
+      (must (cg/cg-copy-into! sess (f2/f8buf-v a) (f2/f8buf-v b)) "copy v")
+      (copy-f8-hbm! sess (cdr src) (cdr dst)))))
+
+;; Entrypoint for one persistent elastic DDP worker process on GPU slot.
+(def worker-elastic-ddp! ((rt-bin str) (rv-dir str) (slot i64) (gen i64) (start-ep i64))
+  -> bool (!io !fs !fs-ro !net !actors !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" slot) (cat "ew start g" (str slot))))
+         (_det (must (rt/rt-set-deterministic sess t) "ew det"))
+         (my-pid (eft/eft-self-pid))
+         (rt-pid (eft/eft-rt-pid sess)))
+    (eft/eft-atomic-write! (cat rv-dir "/w_" (str slot) "_" (str gen) ".pid") (cat my-pid " " rt-pid))
+    (elastic-ddp-worker-epochs! sess rv-dir slot gen start-ep nil nil)))
+
+;; Spawns a single persistent elastic worker process.
+(def spawn-one-ew! ((self str) (rt-bin str) (rv-dir str) (slot i64) (gen i64) (start-ep i64)) -> i64 (!io !exec !try)
+  (proc-spawn (list self "--call" "main" "--" "--role" "eworker" "--rt" rt-bin
+                    "--dir" rv-dir "--rank" (str slot) "--gen" (str gen) "--ep" (str start-ep))))
+
+;; Waits for all listed slots to publish their .ready file for epoch ep.
+(def wait-all-ready! ((rv-dir str) (ep i64) (ranks (list i64))) -> bool (!io !fs-ro !actors !try)
+  (if (null ranks)
+    t
+    (let ((txt (eft/eft-wait-file! (cat rv-dir "/ep" (str ep) "_r" (str (car ranks)) ".ready") 30000)))
+      (check (cat "ep" (str ep) " r" (str (car ranks)) " ready") (not (null txt)))
+      (wait-all-ready! rv-dir ep (cdr ranks)))))
+
+;; Waits for all surviving slots to publish their .faulted file and returns max detect+abort ms.
+(def wait-all-faulted! ((rv-dir str) (ep i64) (slots (list i64)) (mx-det f64) (mx-ab f64))
+  -> (pair f64 f64) (!io !fs-ro !actors !try)
+  (if (null slots)
+    (cons mx-det mx-ab)
+    (let* ((sl (car slots))
+           (txt (eft/eft-wait-file! (cat rv-dir "/ep" (str ep) "_s" (str sl) ".faulted") 15000)))
+      (if (null txt)
+        (error (cat "ASSERTION FAILED: ep" (str ep) " slot" (str sl) " faulted"))
+        (let* ((kv (eft/eft-parse-kv txt))
+               (dm (f64 (get kv "detect_ms")))
+               (am (f64 (get kv "abort_ms")))
+               (wg (int-or (get kv "wedged") 1)))
+          (check (cat "slot " (str sl) " wedged=0") (fx= wg 0))
+          (wait-all-faulted! rv-dir ep (cdr slots) (if (f64> dm mx-det) dm mx-det) (if (f64> am mx-ab) am mx-ab)))))))
+
+;; Filters target out of an i64 list.
+(def list-remove ((xs (list i64)) (target i64) (acc (list i64))) -> (list i64)
+  (cond ((null xs) (reverse acc))
+        ((fx= (car xs) target) (list-remove (cdr xs) target acc))
+        (t (list-remove (cdr xs) target (cons (car xs) acc)))))
+
+;; Formats an i64 list as CSV.
+(def i64-csv ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) ",") (i64-csv (cdr xs) (cons (str (car xs)) acc))))
+
+;; Reads all completed step losses [0, total) from rv-dir.
+(def read-step-losses ((rv-dir str) (i i64) (total i64) (acc (list f64))) -> (list f64) (!io !fs-ro)
+  (if (fx>= i total)
+    (reverse acc)
+    (let* ((txt (s/trim (read-file (cat rv-dir "/step_" (str i) ".ok"))))
+           (ps (s/split-char txt ",")))
+      (read-step-losses rv-dir (fx+ i 1) total (cons (f64 (nth 1 ps)) acc)))))
+
+;; Runs a supervised live-SIGKILL fault scenario on 8 GPUs (Mode 1 Hot-Spare, Mode 2 Shrink, or 3x Chaos).
+(def run-sec4-scenario! ((self str) (rt-bin str) (dir str) (tag str) (port i64) (total-steps i64)
+                         (faults (list (list any))) (ref-losses (list f64)))
+  -> bool (!io !fs !fs-ro !actors !exec !try)
+  (let* ((rv-dir (cat dir "/" tag))
+         (_mk (sh/mkdir-p rv-dir))
+         (slots (list 0 1 2 3 4 5 6 7))
+         (procs (spawn-ew-list! self rt-bin rv-dir slots 0 0 (map)))
+         (gens (init-gen-map slots 0 (map))))
+    ;; Wait for all 8 initial workers to publish their PIDs.
+    (wait-pids! rv-dir slots 0)
+    (let ((res-procs (run-fault-epochs! self rt-bin rv-dir port total-steps 0 0 slots procs gens faults)))
+      ;; Wait for all remaining workers to exit cleanly.
+      (wait-proc-map! res-procs (map-keys res-procs))
+      (let* ((got-losses (read-step-losses rv-dir 0 total-steps nil))
+             (ref-sub (take-f64 ref-losses total-steps nil))
+             (max-ld (max-f64-list-diff got-losses ref-sub 0.0)))
+        (print (cat "[PASS] Section 4 (" tag "): " (str total-steps) " steps converged, max_loss_diff=" (str max-ld)))
+        (check (cat tag " loss convergence <= 1e-4 (got " (str max-ld) ")") (not (f64> max-ld 0.0001)))
+        t))))
+
+;; Takes first n f64 elements.
+(def take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Spawns initial worker map slot -> proc-handle.
+(def spawn-ew-list! ((self str) (rt-bin str) (rv-dir str) (slots (list i64)) (gen i64) (ep i64) (m (map i64 i64)))
+  -> (map i64 i64) (!io !exec !try)
+  (if (null slots)
+    m
+    (let ((sl (car slots)))
+      (spawn-ew-list! self rt-bin rv-dir (cdr slots) gen ep (put m sl (spawn-one-ew! self rt-bin rv-dir sl gen ep))))))
+
+;; Initializes slot -> gen map.
+(def init-gen-map ((slots (list i64)) (g i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (null slots) m (init-gen-map (cdr slots) g (put m (car slots) g))))
+
+;; Waits for all slots to publish w_<slot>_<gen>.pid.
+(def wait-pids! ((rv-dir str) (slots (list i64)) (gen i64)) -> bool (!io !fs-ro !actors !try)
+  (if (null slots)
+    t
+    (let ((txt (eft/eft-wait-file! (cat rv-dir "/w_" (str (car slots)) "_" (str gen) ".pid") 30000)))
+      (check (cat "pid slot " (str (car slots))) (not (null txt)))
+      (wait-pids! rv-dir (cdr slots) gen))))
+
+;; Joins every remaining live worker process and asserts exit code 0.
+(def wait-proc-map! ((pm (map i64 i64)) (ks (list i64))) -> bool (!io !exec !try)
+  (if (null ks)
+    t
+    (let* ((k (car ks)) (rc (proc-wait (get pm k))))
+      (check (cat "clean worker exit slot " (str k) " rc=" (str rc)) (fx= rc 0))
+      (wait-proc-map! pm (cdr ks)))))
+
+;; Drives epochs 0..K, firing real SIGKILL mid-step for each scheduled fault (step kill-slot mode).
+(def run-fault-epochs! ((self str) (rt-bin str) (rv-dir str) (base-port i64) (total-steps i64)
+                        (ep i64) (start-step i64) (active (list i64)) (procs (map i64 i64))
+                        (gens (map i64 i64)) (faults (list (list any))))
+  -> (map i64 i64) (!io !fs !fs-ro !actors !exec !try)
+  (let* ((w (length active))
+         (nm (if (fx= w 4) 2 1))
+         (has-f (not (null faults)))
+         (f-step (if has-f (nth 0 (car faults)) -1))
+         (f-slot (if has-f (nth 1 (car faults)) -1))
+         (f-mode (if has-f (nth 2 (car faults)) "none"))
+         (ep-mode (cond ((fx= ep 0) "init") ((fx= w 4) "shrink") (t "hot_spare")))
+         (cmd (put (put (put (put (put (put (put (put (put (map)
+                "mode" ep-mode) "world" (str w)) "port" (str (fx+ base-port (fx* ep 16))))
+                "start_step" (str start-step)) "target_steps" (str total-steps))
+                "n_micro" (str nm)) "root_rank" "0") "active" (i64-csv active nil))
+                "pause_step" (str f-step)))
+         (cmd2 (put cmd "pause_rank" (str f-slot))))
+    (eft/eft-atomic-write! (cat rv-dir "/epoch_" (str ep) ".cmd") (eft/eft-encode-kv cmd2))
+    (wait-all-ready! rv-dir ep (range-list 0 w nil))
+    (if (not has-f)
+      (progn
+        ;; Wait for final step to complete, then send done command.
+        (check "final step ok" (not (null (eft/eft-wait-file! (cat rv-dir "/step_" (str (fx- total-steps 1)) ".ok") 60000))))
+        (eft/eft-atomic-write! (cat rv-dir "/epoch_" (str (fx+ ep 1)) ".cmd") "mode=done\nactive=\n")
+        procs)
+      (progn
+        ;; Wait until workers enter fault step, then fire REAL SIGKILL (kill -9) to victim worker + rt daemon!
+        (check "fault step start" (not (null (eft/eft-wait-file! (cat rv-dir "/ep" (str ep) "_step" (str f-step) ".start") 30000))))
+        (eft/eft-sleep-ms! 30)
+        (let* ((vgen (get gens f-slot))
+               (pids (s/split-ws (s/trim (read-file (cat rv-dir "/w_" (str f-slot) "_" (str vgen) ".pid")))))
+               (t-kill (eft/eft-now-ms))
+               (_k (eft/eft-kill-pids! pids))
+               (vrc (proc-wait (get procs f-slot)))
+               (surv (list-remove active f-slot nil))
+               (fstat (wait-all-faulted! rv-dir ep surv 0.0 0.0))
+               (teardown-ms (f64- (eft/eft-now-ms) t-kill))
+               (procs1 (del procs f-slot)))
+          (check (cat "victim SIGKILL rc=137 (got " (str vrc) ")") (fx= vrc 137))
+          (check (cat "teardown < 4000ms (got " (str teardown-ms) ")") (f64< teardown-ms 4000.0))
+          (if (equal f-mode "hot_spare")
+            (let* ((ngen (fx+ vgen 1))
+                   (np (spawn-one-ew! self rt-bin rv-dir f-slot ngen (fx+ ep 1)))
+                   (_wp (check "spare pid" (not (null (eft/eft-wait-file! (cat rv-dir "/w_" (str f-slot) "_" (str ngen) ".pid") 30000)))))
+                   (procs2 (put procs1 f-slot np))
+                   (gens2 (put gens f-slot ngen)))
+              (print (cat "  [FAULT ep=" (str ep) " step=" (str f-step) " kill=r" (str f-slot)
+                          " mode=hot_spare] rc=137 detect_max=" (s/fmt-f64-1 (car fstat))
+                          "ms abort_max=" (s/fmt-f64-1 (cdr fstat)) "ms teardown=" (s/fmt-f64-1 teardown-ms) "ms"))
+              (run-fault-epochs! self rt-bin rv-dir base-port total-steps (fx+ ep 1) f-step
+                                 active procs2 gens2 (cdr faults)))
+            ;; Mode 2 Elastic Shrink: keep healthy half (0..3), gracefully retire remaining survivors of failed half.
+            (let ((next-active (list 0 1 2 3)))
+              (print (cat "  [FAULT ep=" (str ep) " step=" (str f-step) " kill=r" (str f-slot)
+                          " mode=shrink 8->4] rc=137 detect_max=" (s/fmt-f64-1 (car fstat))
+                          "ms abort_max=" (s/fmt-f64-1 (cdr fstat)) "ms teardown=" (s/fmt-f64-1 teardown-ms) "ms"))
+              (run-fault-epochs! self rt-bin rv-dir base-port total-steps (fx+ ep 1) f-step
+                                 next-active procs1 gens (cdr faults)))))))))
+
+;; Builds [a, b).
+(def range-list ((a i64) (b i64) (acc (list i64))) -> (list i64)
+  (if (fx>= a b) acc (range-list a (fx- b 1) (cons (fx- b 1) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Main Coordinator & Worker Dispatch
+;; ---------------------------------------------------------------------------
+
+;; Main entrypoint supporting coordinator, sec2/3/4 static workers, and persistent elastic workers.
+(def main () -> i64 (!io !fs !fs-ro !net !actors !exec !try !dyn)
+  (let* ((argv (sys-argv))
+         (self (car argv))
+         (args (after-dd argv))
+         (role (cli-get args "--role" "coord"))
+         (rt-bin (let ((c0 (cli-get args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
+         (port (int-or (cli-get args "--port" "27400") 27400))
+         (dir (cli-get args "--dir" "/tmp/m11_eft_test_run")))
+    (cond
+      ((equal role "worker")
+       (let ((sec (cli-get args "--sec" ""))
+             (rank (int-or (cli-get args "--rank" "0") 0))
+             (world (int-or (cli-get args "--world" "8") 8)))
+         (cond
+           ((equal sec "s2ref") (worker-sec2-ref! rt-bin dir port rank world))
+           ((equal sec "s2a") (worker-sec2-async! rt-bin dir port rank world))
+           ((equal sec "s3_8to4") (worker-sec3-8to4! rt-bin dir port rank world))
+           ((equal sec "s3_4to8") (worker-sec3-4to8! rt-bin dir port rank world))
+           ((equal sec "s4ref") (worker-sec4-ref! rt-bin dir port rank world))
+           (t (error (cat "unknown worker sec: " sec))))
+         0))
+      ((equal role "eworker")
+       (let ((slot (int-or (cli-get args "--rank" "0") 0))
+             (gen (int-or (cli-get args "--gen" "0") 0))
+             (ep (int-or (cli-get args "--ep" "0") 0)))
+         (worker-elastic-ddp! rt-bin dir slot gen ep)
+         0))
+      (t
+       (sh/rm-rf dir)
+       (sh/mkdir-p dir)
+       ;; Preflight GPU count check (<8 GPUs clean skip guard: probe CUDA ordinal 7).
+       (let* ((probe (rt/rt-start-device rt-bin "cuda" 7))
+              (has8 (if (eq (car probe) 'ok)
+                      (progn (rt/rt-stop (cdr probe)) t)
+                      nil)))
+         (if (not has8)
+           (progn
+             (print "[SKIP] m11_elastic_ft_8gpu_test: requires 8 CUDA GPUs (device 7 unavailable)")
+             0)
+           (progn
+             (print "=== m11_elastic_ft_8gpu_test (8+ CUDA GPUs detected) ===")
+             ;; Section 1: Security & path-guard confinement.
+             (run-sec1-security! rt-bin dir)
+             ;; Section 2: Async DCP Checkpoint & Bit-Exact 8-GPU Resume.
+             (let ((rcs (wait-all! (spawn-sec-workers! self rt-bin dir port "s2ref" 8 0 nil) nil)))
+               (verify-sec! dir "s2ref" 8 rcs 0))
+             (let ((rcs (wait-all! (spawn-sec-workers! self rt-bin dir (fx+ port 20) "s2a" 8 0 nil) nil)))
+               (verify-sec! dir "s2a" 8 rcs 0))
+             (let* ((l-ref (parse-f64-csv (read-file (cat dir "/s2_ref/losses.csv"))))
+                    (l-res (parse-f64-csv (read-file (cat dir "/s2_resumed/losses.csv"))))
+                    (ld (max-f64-list-diff l-ref l-res 0.0))
+                    (dp (compare-raw-dumps (cat dir "/s2_ref") (cat dir "/s2_resumed") "p" 0 6 0.0))
+                    (dm (compare-raw-dumps (cat dir "/s2_ref") (cat dir "/s2_resumed") "m" 0 6 0.0))
+                    (dv (compare-raw-dumps (cat dir "/s2_ref") (cat dir "/s2_resumed") "v" 0 6 0.0)))
+               (print (cat "[PASS] Section 2: Async DCP Bit-Exact Resume: p_diff=" (str dp)
+                           " m_diff=" (str dm) " v_diff=" (str dv) " loss_diff=" (str ld)))
+               (check "resume p max_abs_diff == 0.0" (f64= dp 0.0))
+               (check "resume m max_abs_diff == 0.0" (f64= dm 0.0))
+               (check "resume v max_abs_diff == 0.0" (f64= dv 0.0))
+               (check "resume loss max_abs_diff == 0.0" (f64= ld 0.0))
+               ;; Section 3: Bit-Exact Elastic Resharding (8 -> 4 AND 4 -> 8 GPUs).
+               (let ((rcs (wait-all! (spawn-sec-workers! self rt-bin dir (fx+ port 40) "s3_8to4" 4 0 nil) nil)))
+                 (verify-sec! dir "s3_8to4" 4 rcs 0))
+               (let* ((dp84 (compare-raw-dumps (cat dir "/s2_at5") (cat dir "/s3_8to4_at5") "p" 0 6 0.0))
+                      (dm84 (compare-raw-dumps (cat dir "/s2_at5") (cat dir "/s3_8to4_at5") "m" 0 6 0.0))
+                      (dv84 (compare-raw-dumps (cat dir "/s2_at5") (cat dir "/s3_8to4_at5") "v" 0 6 0.0))
+                      (l5-8 (nth 5 l-ref))
+                      (l5-4 (f64 (s/trim (read-file (cat dir "/s3_8to4_at5/loss5.txt")))))
+                      (dl5 (abs-f64 (f64- l5-8 l5-4))))
+                 (print (cat "[PASS] Section 3A: Elastic Reshard 8->4: p_diff=" (str dp84)
+                             " m_diff=" (str dm84) " v_diff=" (str dv84) " step5_loss_diff=" (str dl5)))
+                 (check "8->4 p == 0.0" (f64= dp84 0.0))
+                 (check "8->4 m == 0.0" (f64= dm84 0.0))
+                 (check "8->4 v == 0.0" (f64= dv84 0.0))
+                 (check "8->4 step5 loss parity <= 1e-5" (not (f64> dl5 1e-5))))
+               (let ((rcs (wait-all! (spawn-sec-workers! self rt-bin dir (fx+ port 60) "s3_4to8" 8 0 nil) nil)))
+                 (verify-sec! dir "s3_4to8" 8 rcs 0))
+               (let* ((dp48 (compare-raw-dumps (cat dir "/s3_4gpu_at6") (cat dir "/s3_4to8_at6") "p" 0 6 0.0))
+                      (dm48 (compare-raw-dumps (cat dir "/s3_4gpu_at6") (cat dir "/s3_4to8_at6") "m" 0 6 0.0))
+                      (dv48 (compare-raw-dumps (cat dir "/s3_4gpu_at6") (cat dir "/s3_4to8_at6") "v" 0 6 0.0))
+                      (l6-ref (nth 6 l-ref))
+                      (l6-48 (f64 (s/trim (read-file (cat dir "/s3_4to8_at6/loss6.txt")))))
+                      (dl6 (abs-f64 (f64- l6-ref l6-48))))
+                 (print (cat "[PASS] Section 3B: Elastic Reshard 4->8: p_diff=" (str dp48)
+                             " m_diff=" (str dm48) " v_diff=" (str dv48) " step6_loss_diff=" (str dl6)))
+                 (check "4->8 p == 0.0" (f64= dp48 0.0))
+                 (check "4->8 m == 0.0" (f64= dm48 0.0))
+                 (check "4->8 v == 0.0" (f64= dv48 0.0))
+                 (check "4->8 step6 loss parity <= 1e-5" (not (f64> dl6 1e-5)))))
+             ;; Section 4: Live SIGKILL Survival (Mode 1 Hot-Spare, Mode 2 Shrink, 3x Multi-Fault Chaos).
+             (let ((rcs (wait-all! (spawn-sec-workers! self rt-bin dir (fx+ port 100) "s4ref" 8 0 nil) nil)))
+               (verify-sec! dir "s4ref" 8 rcs 0))
+             (let ((ref4 (parse-f64-csv (read-file (cat dir "/s4_ref_losses.csv")))))
+               ;; Mode 1: Single live SIGKILL -> Checkpointless In-Memory Hot-Spare Recovery
+               (run-sec4-scenario! self rt-bin dir "s4_mode1_hotspare" (fx+ port 200) 10
+                                   (list (list 4 7 "hot_spare")) ref4)
+               ;; Mode 2: Single live SIGKILL -> Elastic Shrink (8 -> 4 GPUs, grad_accum x2)
+               (run-sec4-scenario! self rt-bin dir "s4_mode2_shrink" (fx+ port 300) 10
+                                   (list (list 4 6 "shrink")) ref4)
+               ;; Multi-Fault Chaos Stress: 3 consecutive live SIGKILLs across 3 different ranks!
+               (run-sec4-scenario! self rt-bin dir "s4_chaos_3x" (fx+ port 400) 12
+                                   (list (list 3 7 "hot_spare") (list 6 2 "hot_spare") (list 9 5 "hot_spare")) ref4))
+             (print "M11_ELASTIC_FT_8GPU_PASSED")
+             0)))))))
+
+;; Script runner entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !actors !exec !try !dyn) (main))

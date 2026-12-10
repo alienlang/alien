@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; M2: type alias referenced in defmacro body let binding is pulled into macro sandbox compile unit.
+(type MyInt i64)
+(defmacro m1 (v) (let (((x MyInt) 40)) (list (quote fx+) x v)))
+(def main () -> i64 (m1 2))

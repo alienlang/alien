@@ -1,0 +1,323 @@
+#!/usr/bin/env alien-run
+;;; W7B regression: v.cmpgt (x86-64 SSE2 pcmpgtb + AArch64), RIP-relative .data v.bcast, and rt_fatal_str nogc.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Run argv and return stdout, failing fast with full diagnostics on non-zero exit.
+(def- w7b-run ((argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat (format-sexp argv) "\n" (at r 1) "\n" (at r 2))))))
+
+;; Count non-overlapping occurrences of `sub-s` inside `hay`.
+(def- w7b-count-sub ((hay str) (sub-s str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find hay sub-s pos)))
+    (if (fx< idx 0)
+      acc
+      (w7b-count-sub hay sub-s (fx+ idx (len sub-s)) (fx+ acc 1)))))
+
+;; Recognize positive immediate pushes (the zero-slot uncounted header `push $0x0` is allowed).
+(def- w7b-counted-p ((xs (list str))) -> bool
+  (and (pairp xs)
+       (or (and (s/contains (car xs) "push") (s/contains (car xs) "$0x")
+                (not (s/contains (car xs) "$0x0")))
+           (w7b-counted-p (cdr xs)))))
+
+;; Detect GC root slot zero-init stores (`movq $0x7, -0x...(%rbp)`).
+(def- w7b-root-init-p ((xs (list str))) -> bool
+  (and (pairp xs)
+       (or (and (s/contains (car xs) "movq") (s/contains (car xs) "$0x7,-0x")
+                (s/contains (car xs) "(%rbp)"))
+           (w7b-root-init-p (cdr xs)))))
+
+;; Build an AIR-L module testing `v.cmpgt` on all 256 byte values against {32, 0, -1, -128, 127} in both directions.
+(def- w7b-vgt-air () -> str
+  "(air-module w7b_vgt (attrs privileged)
+    (func check_k ((buf_i i64) (k i64)) -> (i64)
+      (attrs noguard (effects read write alloc move hp trap div sync))
+      (block entry ((buf_i i64) (k i64))
+        (= (buf ptr) (l.i64.to.ptr buf_i))
+        (= (vk (vec i8 16)) (v.broadcast (type (vec i8 16)) k))
+        (= (w (vec i8 16)) (v.load (type (vec i8 16)) buf (i 0)))
+        (= (gt1 (vec i8 16)) (v.cmpgt vk w))
+        (= (gt2 (vec i8 16)) (v.cmpgt w vk))
+        (= (m1 i64) (v.movemask (type (vec i8 16)) gt1))
+        (= (m2 i64) (v.movemask (type (vec i8 16)) gt2))
+        (jump loop (i 0) (i 0) (i 0)))
+      (block loop ((i i64) (e1 i64) (e2 i64))
+        (= (done b1) (l.ge i (i 16)))
+        (br done (fin) (body)))
+      (block body ()
+        (= (bu8 i8) (l.load (type i8) buf i))
+        (= (bs i64) (l.sext (type i64) bu8))
+        (= (c1 b1) (l.gt k bs))
+        (= (c2 b1) (l.gt bs k))
+        (= (b1 i64) (l.select c1 (i 1) (i 0)))
+        (= (b2 i64) (l.select c2 (i 1) (i 0)))
+        (= (s1 i64) (l.shl b1 i))
+        (= (s2 i64) (l.shl b2 i))
+        (= (ne1 i64) (l.or e1 s1))
+        (= (ne2 i64) (l.or e2 s2))
+        (= (ni i64) (l.add i (i 1)))
+        (jump loop ni ne1 ne2))
+      (block fin ()
+        (= (d1 i64) (l.xor m1 e1))
+        (= (d2 i64) (l.xor m2 e2))
+        (= (diff i64) (l.or d1 d2))
+        (= (ok b1) (l.eq diff (i 0)))
+        (= (rc i64) (l.select ok (i 0) (i 1)))
+        (ret rc)))
+    (func main () -> (i64)
+      (attrs noguard (effects read write alloc move hp trap div sync))
+      (block entry ()
+        (= (buf ptr) (l.alloca (i 16)))
+        (= (buf_i i64) (l.ptr.to.i64 buf))
+        (jump outer (i 0)))
+      (block outer ((base i64))
+        (= (done b1) (l.ge base (i 256)))
+        (br done (pass) (fill_init)))
+      (block fill_init ()
+        (jump fill (i 0)))
+      (block fill ((j i64))
+        (= (fdone b1) (l.ge j (i 16)))
+        (br fdone (chk) (fbody)))
+      (block fbody ()
+        (= (bp ptr) (l.i64.to.ptr buf_i))
+        (= (v i64) (l.add base j))
+        (= (vb i8) (l.trunc (type i8) v))
+        (l.store (type i8) bp j vb)
+        (= (nj i64) (l.add j (i 1)))
+        (jump fill nj))
+      (block chk ()
+        (= (r0 i64) (call (sym check_k) buf_i (i 32)))
+        (= (r1 i64) (call (sym check_k) buf_i (i 0)))
+        (= (r2 i64) (call (sym check_k) buf_i (i -1)))
+        (= (r3 i64) (call (sym check_k) buf_i (i -128)))
+        (= (r4 i64) (call (sym check_k) buf_i (i 127)))
+        (= (e0 i64) (l.or r0 r1))
+        (= (e1 i64) (l.or r2 r3))
+        (= (e2 i64) (l.or e0 e1))
+        (= (err i64) (l.or e2 r4))
+        (= (ok b1) (l.eq err (i 0)))
+        (= (nbase i64) (l.add base (i 16)))
+        (br ok (next) (fail)))
+      (block next ()
+        (jump outer nbase))
+      (block fail ()
+        (ret (i 1)))
+      (block pass ()
+        (ret (i 0)))))")
+
+;; Build an AIR-L fixture verifying `rt_fatal_str` keeps cold-error helpers and their callers non-counted.
+(def- w7b-nogc-air () -> str
+  "(air-module w7b_nogc (attrs privileged)
+    (func checked_inc ((x i64)) -> (i64)
+      (attrs noguard (effects read write alloc move hp trap div sync noreturn))
+      (block entry ((x i64))
+        (= (bad b1) (l.lt x (i 0)))
+        (br bad (trap_blk) (ok_blk)))
+      (block trap_blk ()
+        (= (m val) (h.const \"bounds\"))
+        (call.rt (sym rt_fatal_str) m)
+        (unreachable))
+      (block ok_blk ()
+        (= (r i64) (l.add x (i 1)))
+        (ret r)))
+    (func caller_nogc ((x i64)) -> (i64)
+      (attrs noguard (effects read write alloc move hp trap div sync noreturn))
+      (block entry ((x i64))
+        (= (a i64) (call (sym checked_inc) x))
+        (= (b i64) (call (sym checked_inc) a))
+        (ret b))))")
+
+;; Build a standalone Alien program testing `bytes-find-json-special` across all 256 byte values and lengths 0..80.
+(def- w7b-json-parity-src () -> str
+  "(def- expected-special-p ((b i64)) -> bool
+    (or (fx< b 32) (fx>= b 128) (fx= b 34) (fx= b 92)))
+  (def- fill-plain ((n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (fill-plain (fx- n 1) (cons \"A\" acc))))
+  (def- check-all-256 ((b i64) (off i64)) -> bool
+    (if (fx>= b 256)
+      t
+      (let* ((pfx (fill-plain off nil))
+             (sfx (fill-plain 20 nil))
+             (s (cat pfx (bytes-byte b) sfx))
+             (got (bytes-find-json-special s 0 (len s)))
+             (want (if (expected-special-p b) off (len s))))
+        (if (fx= got want)
+          (check-all-256 (fx+ b 1) off)
+          (error (cat \"byte=\" (str b) \" off=\" (str off) \" got=\" (str got) \" want=\" (str want)))))))
+  (def- check-lens ((n i64)) -> bool
+    (if (fx> n 80)
+      t
+      (let* ((plain (fill-plain n nil))
+             (r0 (bytes-find-json-special plain 0 n)))
+        (if (not (fx= r0 n))
+          (error (cat \"plain len=\" (str n) \" got=\" (str r0)))
+          (let* ((s (cat plain \"\\\"\"))
+                 (r1 (bytes-find-json-special s 0 (fx+ n 1))))
+            (if (fx= r1 n)
+              (check-lens (fx+ n 1))
+              (error (cat \"quote len=\" (str n) \" got=\" (str r1)))))))))
+  (def main ()
+    (check-all-256 0 0)
+    (check-all-256 0 15)
+    (check-all-256 0 16)
+    (check-all-256 0 17)
+    (check-all-256 0 33)
+    (check-lens 0)
+    \"W7B_JSON_OK\")")
+
+;; Build an `--lib` Alien library with a cold `(error ...)` nogc helper and a `bytes-find-json-special` export.
+(def- w7b-lib-src () -> str
+  "(def- checked-add1 ((x i64)) -> i64
+    (if (fx< x 0) (error \"negative\") (fx+ x 1)))
+  (def w7b-call-checked ((x i64)) -> i64
+    (checked-add1 (checked-add1 x)))
+  (def w7b-find-js ((a i64) (b i64)) -> i64
+    (bytes-find-json-special \"0123456789abcdef\\\"tail\" a b))
+  (export-c \"w7b_call_checked\" w7b-call-checked ((x i64)) -> i64)
+  (export-c \"w7b_find_js\" w7b-find-js ((a i64) (b i64)) -> i64)")
+
+;; Build the C host driving `w7b_call_checked` (normal + trap recovery + post-trap call) and `w7b_find_js`.
+(def- w7b-c-host () -> str
+  "#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+extern int32_t alien_lib_init(void);
+extern int32_t alien_lib_shutdown(void);
+extern const char *alien_last_error(void);
+extern int64_t w7b_call_checked(int64_t x);
+extern int64_t w7b_find_js(int64_t a, int64_t b);
+int main(void) {
+  if (alien_lib_init() != 0) { fprintf(stderr, \"init failed\\n\"); return 1; }
+  if (w7b_call_checked(40) != 42) { fprintf(stderr, \"fast path failed\\n\"); return 2; }
+  (void)w7b_call_checked(-5);
+  const char *err = alien_last_error();
+  if (!err || !strstr(err, \"negative\")) {
+    fprintf(stderr, \"expected negative error, got: %s\\n\", err ? err : \"(null)\");
+    return 3;
+  }
+  if (w7b_call_checked(98) != 100) { fprintf(stderr, \"post-trap call failed\\n\"); return 4; }
+  if (w7b_find_js(0, 21) != 16) { fprintf(stderr, \"find_js failed\\n\"); return 5; }
+  (void)alien_lib_shutdown();
+  printf(\"W7B_C_OK\\n\");
+  return 0;
+}")
+
+;; Verify `v.cmpgt` across all 256 byte values on x86-64 (native ELF) and AArch64 (via qemu-aarch64).
+(def- w7b-check-vgt ((dir str) (qemu (? str))) -> bool (!io !fs !exec)
+  (let ((air (cat dir "/vgt.air"))
+        (exe (cat dir "/vgt_x64"))
+        (a64 (cat dir "/vgt_a64")))
+    (write-file air (w7b-vgt-air))
+    (w7b-run (list "build/alien-compiler" "--call" "xa-be-x64-air-elf-cli" "--" air exe))
+    (w7b-run (list "chmod" "+x" exe))
+    (w7b-run (list exe))
+    (print "[PASS] v.cmpgt-exhaustive-256-x86-64")
+    (w7b-run (list "build/alien-compiler" "--call" "xa-be-a64-air-elf-cli" "--" air a64))
+    (w7b-run (list "chmod" "+x" a64))
+    (if (null qemu)
+      (print "[SKIP] v.cmpgt-aarch64: qemu-aarch64 not found")
+      (progn
+        (w7b-run (list qemu a64))
+        (print "[PASS] v.cmpgt-exhaustive-256-aarch64")))
+    t))
+
+;; Disassemble `rt_w1d_json_special` and `rt_b_bytes_find_json_special` to verify pcmpgtb, single pmovmskb, and .data loads.
+(def- w7b-check-simd-disasm ((od str) (obj str)) -> bool (!io !exec)
+  (let* ((js (w7b-run (list od "-d" "--no-show-raw-insn" "--disassemble=rt_w1d_json_special" obj)))
+         (bf (w7b-run (list od "-d" "--no-show-raw-insn" "--disassemble=rt_b_bytes_find_json_special" obj)))
+         (js-ok (and (s/contains js "pcmpgtb")
+                     (fx= (w7b-count-sub js "pmovmskb" 0 0) 1)
+                     (not (s/contains js "paddb"))
+                     (not (s/contains js "movabs"))
+                     (not (s/contains js "punpcklqdq"))
+                     (not (s/contains js "push   %rbp"))
+                     (s/contains js "movdqu")))
+         (bf-ok (and (s/contains bf "pcmpgtb")
+                     (fx= (w7b-count-sub bf "pmovmskb" 0 0) 1)
+                     (not (s/contains bf "paddb"))
+                     (not (s/contains bf "movabs"))
+                     (not (s/contains bf "punpcklqdq"))
+                     (s/contains bf "movdqu"))))
+    (if (not js-ok) (error (cat "rt_w1d_json_special disasm check failed:\n" js)))
+    (if (not bf-ok) (error (cat "rt_b_bytes_find_json_special disasm check failed:\n" bf)))
+    (print "[PASS] disasm-rt_w1d_json_special-pcmpgtb-1pmovmskb-rodata")
+    (print "[PASS] disasm-rt_b_bytes_find_json_special-pcmpgtb-1pmovmskb-rodata")
+    t))
+
+;; Verify `rt_fatal_str` nogc frame elision via AIR-L fixture disassembly and live C ABI trap recovery.
+(def- w7b-check-nogc ((dir str) (od (? str)) (cc (? str)) (lib-obj str)) -> bool (!io !fs !exec)
+  (let ((air (cat dir "/nogc.air"))
+        (obj (cat dir "/nogc.o")))
+    (write-file air (w7b-nogc-air))
+    (w7b-run (list "build/alien-compiler" "--call" "xa-be-x64-nogc-fixture-cli" "--" air obj))
+    (if (null od)
+      (print "[SKIP] nogc-disasm: objdump not found")
+      (let* ((d1 (w7b-run (list od "-d" "--no-show-raw-insn" "--disassemble=xfn_checked_inc" obj)))
+             (d2 (w7b-run (list od "-d" "--no-show-raw-insn" "--disassemble=xfn_caller_nogc" obj)))
+             (l1 (s/split-lines d1))
+             (l2 (s/split-lines d2)))
+        (if (or (w7b-counted-p l1) (w7b-root-init-p l1))
+          (error (cat "checked_inc unexpectedly counted:\n" d1)))
+        (if (or (w7b-counted-p l2) (w7b-root-init-p l2))
+          (error (cat "caller_nogc unexpectedly counted:\n" d2)))
+        (print "[PASS] disasm-rt_fatal_str-nogc-noncounted")))
+    (if (null cc)
+      (print "[SKIP] nogc-c-trap: cc not found")
+      (let ((c-src (cat dir "/host.c"))
+            (exe (cat dir "/host")))
+        (write-file c-src (w7b-c-host))
+        (w7b-run (list cc "-std=c11" "-O2" "-o" exe c-src lib-obj "-lm" "-pthread"))
+        (if (equal (s/trim (w7b-run (list exe))) "W7B_C_OK")
+          (print "[PASS] live-c-export-c-trap-recovery")
+          (error "unexpected C host output"))))
+    t))
+
+;; Compile and run the 256-byte + length 0..80 `bytes-find-json-special` parity suite on x86-64 and AArch64.
+(def- w7b-check-json-parity ((dir str) (qemu (? str))) -> bool (!io !fs !exec)
+  (let ((src (cat dir "/json_parity.aln"))
+        (b-o1 (cat dir "/jp_o1"))
+        (b-o2 (cat dir "/jp_o2"))
+        (b-gc (cat dir "/jp_gc64k"))
+        (b-a64 (cat dir "/jp_a64")))
+    (write-file src (w7b-json-parity-src))
+    (w7b-run (list "build/alien" "--file" src "-O1" "--out-elf" b-o1))
+    (if (not (s/contains (w7b-run (list b-o1 "--call" "main")) "W7B_JSON_OK")) (error "x64 -O1 json parity failed"))
+    (print "[PASS] json-special-parity-x64-O1")
+    (w7b-run (list "build/alien" "--file" src "-O2" "--out-elf" b-o2))
+    (if (not (s/contains (w7b-run (list b-o2 "--call" "main")) "W7B_JSON_OK")) (error "x64 -O2 json parity failed"))
+    (print "[PASS] json-special-parity-x64-O2")
+    (w7b-run (list "build/alien" "--file" src "-O2" "--gc-size" "65536" "--out-elf" b-gc))
+    (if (not (s/contains (w7b-run (list b-gc "--call" "main")) "W7B_JSON_OK")) (error "x64 GC64K json parity failed"))
+    (print "[PASS] json-special-parity-x64-GC64K")
+    (w7b-run (list "build/alien" "--target" "aarch64-linux" "--file" src "-O2" "--out-elf" b-a64))
+    (if (null qemu)
+      (print "[SKIP] json-special-parity-aarch64: qemu-aarch64 not found")
+      (progn
+        (if (not (s/contains (w7b-run (list qemu b-a64 "--call" "main")) "W7B_JSON_OK"))
+          (error "aarch64 json parity failed"))
+        (print "[PASS] json-special-parity-aarch64")))
+    t))
+
+;; Entry point: run all W7B v.cmpgt, .data v.bcast disassembly, JSON parity, and rt_fatal_str nogc checks.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((dir (sh/mktemp-dir "w7b_"))
+         (od (sh/which "objdump"))
+         (cc (sh/which "cc"))
+         (qemu (sh/find-qemu-aarch64))
+         (lib-aln (cat dir "/lib.aln"))
+         (lib-obj (cat dir "/lib.o")))
+    (w7b-check-vgt dir qemu)
+    (write-file lib-aln (w7b-lib-src))
+    (w7b-run (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib" "--out-obj" lib-obj "--file" lib-aln))
+    (if (null od)
+      (print "[SKIP] simd-disasm: objdump not found")
+      (w7b-check-simd-disasm od lib-obj))
+    (w7b-check-nogc dir od cc lib-obj)
+    (w7b-check-json-parity dir qemu)
+    (sh/rm-rf dir)
+    0))

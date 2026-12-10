@@ -1,0 +1,179 @@
+;;; tests/acr/t_w9a_sched_chain.aln -- Timed-call runnext handoff, consolidated fan-out chains & timed collectors
+;;; Run: alien --acr -O2 --lib-dir lib --file tests/acr/t_w9a_sched_chain.aln --bin /tmp/tw9a && /tmp/tw9a
+
+;; Abort with a clear label when cond-ok is false.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t_w9a_sched_chain FAIL: " label))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1: green timed calls (each caller parks timed, the reply takes the runnext handoff)
+;; ---------------------------------------------------------------------------
+
+;; Echo server: answers (ref . x) requests with (ref . x + 1) until told to stop.
+(def- echo-server () -> sym !actors
+  (recv-match
+    ('stop 'stopped)
+    ((list from ref x) (send from (list 'rep ref (fx+ x 1))) (echo-server))))
+
+;; Issue n timed calls against srv, requiring each correlated reply before its deadline; returns the sum of replies.
+(def- timed-calls ((srv pid) (me pid) (i i64) (n i64) (acc i64)) -> i64 !actors
+  (if (fx>= i n)
+    acc
+    (progn
+      (send srv (list me i i))
+      (let ((r (recv-match
+                 ((list 'rep ref v) :when (fx= ref i) v)
+                 ((:after 2000) -1))))
+        (assert-ok "p1-reply-before-deadline" (fx= r (fx+ i 1)))
+        (timed-calls srv me (fx+ i 1) n (fx+ acc r))))))
+
+;; Green client: n timed calls, then a wait with nothing to receive must still time out (its timer is intact).
+(def- timed-client ((parent pid) (n i64)) (!io !actors)
+  (let* ((me (self))
+         (srv (spawn echo-server nil))
+         (sum (timed-calls srv me 0 n 0))
+         (t0 (sys-time-ns))
+         (late (recv-match
+                 ('never-sent 'unexpected)
+                 ((:after 30) 'timeout)))
+         (dt-ms (/ (- (sys-time-ns) t0) 1000000)))
+    (send srv 'stop)
+    (send parent (list 'p1 sum late dt-ms))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 2: serial chain with a two-way fan-out per round (router -> 2 followers -> router -> leader)
+;; ---------------------------------------------------------------------------
+
+;; Follower: acknowledges each (round from) append with (ack round id) to the router.
+(def- follower ((router pid) (id i64)) -> sym !actors
+  (recv-match
+    ('stop 'stopped)
+    ((list 'append round) (send router (list 'ack round id)) (follower router id))))
+
+;; Router: forwards appends to both followers and acks to the leader.
+(def- router ((leader pid) f1 f2) -> sym !actors
+  (recv-match
+    ('stop (send f1 'stop) (send f2 'stop) 'stopped)
+    ((list 'peers a b) (router leader a b))
+    ((list 'append round) (send f1 (list 'append round)) (send f2 (list 'append round)) (router leader f1 f2))
+    ((list 'ack round id) (send leader (list 'ack round id)) (router leader f1 f2))))
+
+;; Leader: per client request, replicate through the router and answer once the first ack of that round arrives;
+;; late second acks are counted too, so every follower ack is accounted for.
+(def- leader-loop (rt (round i64) (acks i64)) -> i64 !actors
+  (recv-match
+    ((list 'router r) (leader-loop r round acks))
+    ((list 'req from) (send rt (list 'append (fx+ round 1))) (leader-await rt from (fx+ round 1) acks))
+    ((list 'ack _ _) (leader-loop rt round (fx+ acks 1)))
+    ((list 'count from) (send from (list 'acks acks)) (leader-loop rt round acks))
+    ('stop acks)))
+
+;; Leader waiting for the first ack of round before replying to the client.
+(def- leader-await (rt (from pid) (round i64) (acks i64)) -> i64 !actors
+  (recv-match
+    ((list 'ack r _) :when (fx= r round) (send from (list 'ok round)) (leader-loop rt round (fx+ acks 1)))
+    ((list 'ack _ _) (leader-await rt from round (fx+ acks 1)))))
+
+;; Client driving n serial requests, each answered by its round number; returns the sum of rounds.
+(def- chain-requests ((ldr pid) (me pid) (i i64) (n i64) (acc i64)) -> i64 !actors
+  (if (fx> i n)
+    acc
+    (progn
+      (send ldr (list 'req me))
+      (let ((r (recv-match
+                 ((list 'ok v) v)
+                 ((:after 5000) -1))))
+        (assert-ok "p2-round" (fx= r i))
+        (chain-requests ldr me (fx+ i 1) n (fx+ acc r))))))
+
+;; Poll the leader's ack count until it reaches want (a round's second ack may still be in flight) or the budget of
+;; 10 ms polls runs out, returning the last count.
+(def- await-acks ((ldr pid) (me pid) (want i64) (budget i64)) -> i64 !actors
+  (send ldr (list 'count me))
+  (let ((k (recv-match
+             ((list 'acks k) k)
+             ((:after 5000) -1))))
+    (if (or (fx>= k want) (fx<= budget 0))
+      k
+      (progn
+        (recv-match ((:after 10) t))
+        (await-acks ldr me want (fx- budget 1))))))
+
+;; Phase 2 driver (green): build the cluster, run n requests, then check every ack arrived exactly once.
+(def- chain-client ((parent pid) (n i64)) !actors
+  (let* ((me (self))
+         (ldr (spawn leader-loop (list nil 0 0)))
+         (rt (spawn router (list ldr nil nil)))
+         (a (spawn follower (list rt 1)))
+         (b (spawn follower (list rt 2))))
+    (send rt (list 'peers a b))
+    (send ldr (list 'router rt))
+    (let* ((sum (chain-requests ldr me 1 n 0))
+           (acks (await-acks ldr me (fx* 2 n) 500)))
+      (send rt 'stop)
+      (send ldr 'stop)
+      (send parent (list 'p2 sum acks)))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 3: timed collector receiving one reply plus one down notice from each of n queued senders
+;; ---------------------------------------------------------------------------
+
+;; Sender: reply with its id and exit (its monitor then delivers a down notice).
+(def- reply-and-exit ((parent pid) (id i64)) !actors
+  (send parent (list 'val id)))
+
+;; Spawn and monitor n senders.
+(def- spawn-senders ((parent pid) (i i64) (n i64)) !actors
+  (if (fx> i n)
+    t
+    (progn
+      (monitor (spawn reply-and-exit (list parent i)))
+      (spawn-senders parent (fx+ i 1) n))))
+
+;; Collect n values and n down notices under a per-message deadline.
+(def- collect ((vals i64) (downs i64) (sum i64)) -> (list i64) !actors
+  (if (and (fx= vals 0) (fx= downs 0))
+    (list sum)
+    (recv-match
+      ((list 'val id) (collect (fx- vals 1) downs (fx+ sum id)))
+      ((list 'down _ _) (collect vals (fx- downs 1) sum))
+      ((:after 10000) (list -1)))))
+
+;; Phase 3 driver (green).
+(def- collector ((parent pid) (n i64)) !actors
+  (spawn-senders (self) 1 n)
+  (send parent (list 'p3 (car (collect n n 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Await one tagged phase result on native main.
+(def- await-phase ((tag sym)) -> (list any) !actors
+  (let ((r (recv-timeout 60000)))
+    (assert-ok (cat "phase result " (str tag)) (and (pairp r) (pairp (cdr r)) (eq (car (cdr r)) tag)))
+    (cdr (cdr r))))
+
+;; Run all phases and print a PASS line.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((me (self))
+         (n1 3000)
+         (_c1 (spawn timed-client (list me n1)))
+         (p1 (await-phase 'p1))
+         (n2 2000)
+         (_c2 (spawn chain-client (list me n2)))
+         (p2 (await-phase 'p2))
+         (n3 2000)
+         (_c3 (spawn collector (list me n3)))
+         (p3 (await-phase 'p3)))
+    (assert-ok "p1-sum" (fx= (nth 0 p1) (fx/ (fx* n1 (fx+ n1 1)) 2)))
+    (assert-ok "p1-timeout-fired" (eq (nth 1 p1) 'timeout))
+    (assert-ok "p1-timeout-bounded" (and (fx>= (nth 2 p1) 25) (fx< (nth 2 p1) 5000)))
+    (assert-ok "p2-sum" (fx= (nth 0 p2) (fx/ (fx* n2 (fx+ n2 1)) 2)))
+    (assert-ok "p2-every-ack" (fx= (nth 1 p2) (fx* 2 n2)))
+    (assert-ok "p3-sum" (fx= (nth 0 p3) (fx/ (fx* n3 (fx+ n3 1)) 2)))
+    (print (cat "PASS t_w9a_sched_chain: timed-calls=" (str n1) " timeout-ms=" (str (nth 2 p1))
+                " chain-rounds=" (str n2) " acks=" (str (nth 1 p2)) " collector=" (str n3)))
+    0))

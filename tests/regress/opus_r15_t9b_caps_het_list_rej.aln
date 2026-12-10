@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k
+;; Audit b58437e6 Crit 2: a list literal mixing `(Router !io)` and `(Router !pure)` has no common element type,
+;; so its elements read back as gradual `any`. Effects are erased at runtime, so an unknown value may never be
+;; cast to a type claiming a definite effect: passing it as `(Router !pure)` would let `use-pure`'s effect-tracked
+;; call run the `!io` handler uncharged.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def use-pure ((r (Router !pure)) (m i64)) -> i64 (funcall (Router-h r) m))
+
+(def main () -> i64 !io (use-pure (car (list (make-Router io-fn) (make-Router inc))) 41))

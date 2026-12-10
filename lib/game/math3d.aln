@@ -1,0 +1,200 @@
+;;; lib/game/math3d.aln -- Pure-Alien 3D perspective camera, rotation, lighting & AGDL v1 3D mesh helpers.
+;;; Zero I/O, zero lib/os_* imports, compiles with --caps none --strict-types to Wasm32 & native.
+
+(module game.math3d
+  (import game.core :as gcore)
+  (import game.draw :as gdraw)
+  (export m3-clamp01 m3-lerp m3-pack-rgba m3-shade-rgba m3-fog-rgba
+          m3-rot-x m3-rot-y m3-proj-x m3-proj-y m3-proj-s
+          m3-emit-quad m3-emit-box m3-emit-octa-gate m3-emit-starfighter)
+
+  (def m3-clamp01 ((x f64)) -> f64
+    (if (f64< x 0.0) 0.0 (if (f64> x 1.0) 1.0 x)))
+
+  (def m3-lerp ((a f64) (b f64) (t f64)) -> f64
+    (f64+ a (f64* (f64- b a) t)))
+
+  (def- ch-byte ((v f64)) -> i64
+    (let ((iv (f64->int (f64* (m3-clamp01 v) 255.0))))
+      (if (fx< iv 0) 0 (if (fx> iv 255) 255 iv))))
+
+  (def m3-pack-rgba ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (fxor (fxshl (fxand r 255) 24)
+      (fxor (fxshl (fxand g 255) 16)
+        (fxor (fxshl (fxand b 255) 8) (fxand a 255)))))
+
+  ;; Multiply RGB of packed 0xRRGGBBAA by lighting scalar k in [0, 2], preserving alpha.
+  (def m3-shade-rgba ((rgba i64) (k f64)) -> i64
+    (let* ((r (f64* (f64 (fxand (fxshr rgba 24) 255)) (f64* k 0.00392156862745098)))
+           (g (f64* (f64 (fxand (fxshr rgba 16) 255)) (f64* k 0.00392156862745098)))
+           (b (f64* (f64 (fxand (fxshr rgba 8) 255)) (f64* k 0.00392156862745098)))
+           (a (fxand rgba 255)))
+      (m3-pack-rgba (ch-byte r) (ch-byte g) (ch-byte b) a)))
+
+  ;; Blend packed RGBA toward fog RGBA by t in [0, 1].
+  (def m3-fog-rgba ((rgba i64) (fog i64) (t f64)) -> i64
+    (let* ((u (m3-clamp01 t))
+           (r0 (f64 (fxand (fxshr rgba 24) 255)))
+           (g0 (f64 (fxand (fxshr rgba 16) 255)))
+           (b0 (f64 (fxand (fxshr rgba 8) 255)))
+           (a0 (fxand rgba 255))
+           (r1 (f64 (fxand (fxshr fog 24) 255)))
+           (g1 (f64 (fxand (fxshr fog 16) 255)))
+           (b1 (f64 (fxand (fxshr fog 8) 255))))
+      (m3-pack-rgba
+        (f64->int (m3-lerp r0 r1 u))
+        (f64->int (m3-lerp g0 g1 u))
+        (f64->int (m3-lerp b0 b1 u))
+        a0)))
+
+  ;; Roll-rotate (x, y) around camera Z axis by cos/sin of roll angle.
+  (def m3-rot-x ((x f64) (y f64) (cr f64) (sr f64)) -> f64
+    (f64- (f64* x cr) (f64* y sr)))
+
+  (def m3-rot-y ((x f64) (y f64) (cr f64) (sr f64)) -> f64
+    (f64+ (f64* x sr) (f64* y cr)))
+
+  ;; Perspective projection: world (x, y, z > 0.35) -> screen (px, py) with horizon (cx, cy) and focal f.
+  (def m3-proj-s ((z f64) (focal f64)) -> f64
+    (let ((zc (if (f64< z 0.4) 0.4 z)))
+      (f64/ focal zc)))
+
+  (def m3-proj-x ((wx f64) (wy f64) (z f64) (cx f64) (focal f64) (cr f64) (sr f64)) -> f64
+    (let ((rx (m3-rot-x wx wy cr sr)))
+      (f64+ cx (f64* rx (m3-proj-s z focal)))))
+
+  (def m3-proj-y ((wx f64) (wy f64) (z f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> f64
+    (let ((ry (m3-rot-y wx wy cr sr)))
+      (f64- cy (f64* ry (m3-proj-s z focal)))))
+
+  ;; Emit a filled 2-triangle quad from 4 screen-space vertices.
+  (def m3-emit-quad ((db gdraw/AgDrawBuf) (flags i64)
+                     (x0 f64) (y0 f64) (x1 f64) (y1 f64)
+                     (x2 f64) (y2 f64) (x3 f64) (y3 f64) (rgba i64)) -> gdraw/AgDrawBuf
+    (let ((d1 (gdraw/agdl-tri db flags x0 y0 x1 y1 x2 y2 rgba)))
+      (gdraw/agdl-tri d1 flags x0 y0 x2 y2 x3 y3 rgba)))
+
+  ;; Emit a lit, fog-shaded 3D axis-aligned monolith box centered at (bx, by, bz) with half-extents (hx, hy, hz).
+  ;; Draws visible side/top/front faces in painter's order + neon edge highlight lines.
+  (def m3-emit-box ((db gdraw/AgDrawBuf)
+                    (bx f64) (by f64) (bz f64)
+                    (hx f64) (hy f64) (hz f64)
+                    (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)
+                    (base-rgba i64) (rim-rgba i64) (fog-rgba i64) (fog-dist f64)) -> gdraw/AgDrawBuf
+    (let ((zf (f64- bz hz))
+          (zb (f64+ bz hz)))
+      (if (f64< zf 0.6)
+        db
+        (let* ((fog-t (m3-clamp01 (f64/ zf fog-dist)))
+               (x0 (f64- bx hx)) (x1 (f64+ bx hx))
+               (y0 (f64- by hy)) (y1 (f64+ by hy))
+               ;; Front face corners (zf)
+               (flbx (m3-proj-x x0 y0 zf cx focal cr sr)) (flby (m3-proj-y x0 y0 zf cy focal cr sr))
+               (frbx (m3-proj-x x1 y0 zf cx focal cr sr)) (frby (m3-proj-y x1 y0 zf cy focal cr sr))
+               (frtx (m3-proj-x x1 y1 zf cx focal cr sr)) (frty (m3-proj-y x1 y1 zf cy focal cr sr))
+               (fltx (m3-proj-x x0 y1 zf cx focal cr sr)) (flty (m3-proj-y x0 y1 zf cy focal cr sr))
+               ;; Back face corners (zb)
+               (blbx (m3-proj-x x0 y0 zb cx focal cr sr)) (blby (m3-proj-y x0 y0 zb cy focal cr sr))
+               (brbx (m3-proj-x x1 y0 zb cx focal cr sr)) (brby (m3-proj-y x1 y0 zb cy focal cr sr))
+               (brtx (m3-proj-x x1 y1 zb cx focal cr sr)) (brty (m3-proj-y x1 y1 zb cy focal cr sr))
+               (bltx (m3-proj-x x0 y1 zb cx focal cr sr)) (blty (m3-proj-y x0 y1 zb cy focal cr sr))
+               (c-front (m3-fog-rgba (m3-shade-rgba base-rgba 1.05) fog-rgba fog-t))
+               (c-top   (m3-fog-rgba (m3-shade-rgba base-rgba 1.38) fog-rgba fog-t))
+               (c-side  (m3-fog-rgba (m3-shade-rgba base-rgba 0.68) fog-rgba fog-t))
+               (c-rim   (m3-fog-rgba rim-rgba fog-rgba (f64* fog-t 0.65)))
+               ;; Draw inner side face facing camera (bx > 0 => left side visible; bx < 0 => right side visible)
+               (d1 (if (f64> bx 0.05)
+                     (m3-emit-quad db 0 blbx blby flbx flby fltx flty bltx blty c-side)
+                     (if (f64< bx -0.05)
+                       (m3-emit-quad db 0 frbx frby brbx brby brtx brty frtx frty c-side)
+                       db)))
+               ;; Draw top face if below camera eye (y1 < 0.8)
+               (d2 (if (f64< y1 0.85)
+                     (m3-emit-quad d1 0 fltx flty frtx frty brtx brty bltx blty c-top)
+                     d1))
+               ;; Draw front face
+               (d3 (m3-emit-quad d2 0 flbx flby frbx frby frtx frty fltx flty c-front))
+               ;; Neon edge outline on front silhouette
+               (lw (f64+ 1.0 (f64* (f64- 1.0 fog-t) 1.6)))
+               (d4 (gdraw/agdl-line d3 1 fltx flty frtx frty lw c-rim))
+               (d5 (gdraw/agdl-line d4 1 frtx frty frbx frby lw c-rim)))
+          (gdraw/agdl-line d5 1 fltx flty flbx flby lw c-rim)))))
+
+  ;; Emit a spinning 3D octagonal holographic warp gate at (gx, gy, gz) with radius r.
+  (def- emit-gate-loop ((db gdraw/AgDrawBuf) (k i64)
+                        (gx f64) (gy f64) (gz f64) (r f64) (ang f64)
+                        (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)
+                        (c-ring i64) (c-glow i64) (lw f64)) -> gdraw/AgDrawBuf
+    (if (fx>= k 8)
+      db
+      (let* ((a0 (f64+ ang (f64* (f64 k) 0.7853981633974483)))
+             (a1 (f64+ a0 0.7853981633974483))
+             (wx0 (f64+ gx (f64* (gcore/ag-cos a0) r))) (wy0 (f64+ gy (f64* (gcore/ag-sin a0) r)))
+             (wx1 (f64+ gx (f64* (gcore/ag-cos a1) r))) (wy1 (f64+ gy (f64* (gcore/ag-sin a1) r)))
+             (ix0 (f64+ gx (f64* (gcore/ag-cos a0) (f64* r 0.78)))) (iy0 (f64+ gy (f64* (gcore/ag-sin a0) (f64* r 0.78))))
+             (ix1 (f64+ gx (f64* (gcore/ag-cos a1) (f64* r 0.78)))) (iy1 (f64+ gy (f64* (gcore/ag-sin a1) (f64* r 0.78))))
+             (px0 (m3-proj-x wx0 wy0 gz cx focal cr sr)) (py0 (m3-proj-y wx0 wy0 gz cy focal cr sr))
+             (px1 (m3-proj-x wx1 wy1 gz cx focal cr sr)) (py1 (m3-proj-y wx1 wy1 gz cy focal cr sr))
+             (qx0 (m3-proj-x ix0 iy0 gz cx focal cr sr)) (qy0 (m3-proj-y ix0 iy0 gz cy focal cr sr))
+             (qx1 (m3-proj-x ix1 iy1 gz cx focal cr sr)) (qy1 (m3-proj-y ix1 iy1 gz cy focal cr sr))
+             (d1 (m3-emit-quad db 1 px0 py0 px1 py1 qx1 qy1 qx0 qy0 c-glow))
+             (d2 (gdraw/agdl-line d1 1 px0 py0 px1 py1 lw c-ring)))
+        (emit-gate-loop d2 (fx+ k 1) gx gy gz r ang cx cy focal cr sr c-ring c-glow lw))))
+
+  (def m3-emit-octa-gate ((db gdraw/AgDrawBuf)
+                          (gx f64) (gy f64) (gz f64) (r f64) (ang f64)
+                          (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)
+                          (c-ring i64) (c-glow i64)) -> gdraw/AgDrawBuf
+    (if (f64< gz 0.7)
+      db
+      (let* ((lw (f64+ 1.6 (f64* (m3-clamp01 (f64/ 8.0 gz)) 3.2)))
+             (scx (m3-proj-x gx gy gz cx focal cr sr))
+             (scy (m3-proj-y gx gy gz cy focal cr sr))
+             (sr2 (f64* r (m3-proj-s gz focal)))
+             (d0 (gdraw/agdl-ring-glow db 1 scx scy (f64* sr2 0.72) (f64* sr2 1.15) c-glow 0)))
+        (emit-gate-loop d0 0 gx gy gz r ang cx cy focal cr sr c-ring c-glow lw))))
+
+  ;; Emit sleek 3D banking Alien delta starfighter with twin swept wings, glass canopy, and blazing thruster plumes.
+  (def m3-emit-starfighter ((db gdraw/AgDrawBuf)
+                            (sx f64) (sy f64) (bank f64) (pulse f64) (boost f64)) -> gdraw/AgDrawBuf
+    (let* ((cb (gcore/ag-cos bank)) (sb (gcore/ag-sin bank))
+           (nx (f64+ sx (m3-rot-x 0.0 -30.0 cb sb)))   (ny (f64+ sy (m3-rot-y 0.0 -30.0 cb sb)))
+           (clx (f64+ sx (m3-rot-x -9.0 4.0 cb sb)))   (cly (f64+ sy (m3-rot-y -9.0 4.0 cb sb)))
+           (crx (f64+ sx (m3-rot-x 9.0 4.0 cb sb)))    (cry (f64+ sy (m3-rot-y 9.0 4.0 cb sb)))
+           (tlx (f64+ sx (m3-rot-x -11.0 16.0 cb sb))) (tly (f64+ sy (m3-rot-y -11.0 16.0 cb sb)))
+           (trx (f64+ sx (m3-rot-x 11.0 16.0 cb sb)))  (try (f64+ sy (m3-rot-y 11.0 16.0 cb sb)))
+           (wlx (f64+ sx (m3-rot-x -38.0 19.0 cb sb))) (wly (f64+ sy (m3-rot-y -38.0 19.0 cb sb)))
+           (wrx (f64+ sx (m3-rot-x 38.0 19.0 cb sb)))  (wry (f64+ sy (m3-rot-y 38.0 19.0 cb sb)))
+           (flx (f64+ sx (m3-rot-x -28.0 24.0 cb sb))) (fly (f64+ sy (m3-rot-y -28.0 24.0 cb sb)))
+           (frx (f64+ sx (m3-rot-x 28.0 24.0 cb sb)))  (fry (f64+ sy (m3-rot-y 28.0 24.0 cb sb)))
+           (tx (f64+ sx (m3-rot-x 0.0 18.0 cb sb)))    (ty (f64+ sy (m3-rot-y 0.0 18.0 cb sb)))
+           (cpx (f64+ sx (m3-rot-x 0.0 -12.0 cb sb)))  (cpy (f64+ sy (m3-rot-y 0.0 -12.0 cb sb)))
+           (cplx (f64+ sx (m3-rot-x -5.0 2.0 cb sb)))  (cply (f64+ sy (m3-rot-y -5.0 2.0 cb sb)))
+           (cprx (f64+ sx (m3-rot-x 5.0 2.0 cb sb)))   (cpry (f64+ sy (m3-rot-y 5.0 2.0 cb sb)))
+           ;; Twin engine exhaust tips
+           (elx (f64+ sx (m3-rot-x -7.5 17.5 cb sb)))  (ely (f64+ sy (m3-rot-y -7.5 17.5 cb sb)))
+           (erx (f64+ sx (m3-rot-x 7.5 17.5 cb sb)))   (ery (f64+ sy (m3-rot-y 7.5 17.5 cb sb)))
+           (plen (f64+ 14.0 (f64+ (f64* boost 22.0) (f64* pulse 5.0))))
+           (el2x (f64+ sx (m3-rot-x -7.5 (f64+ 17.5 plen) cb sb))) (el2y (f64+ sy (m3-rot-y -7.5 (f64+ 17.5 plen) cb sb)))
+           (er2x (f64+ sx (m3-rot-x 7.5 (f64+ 17.5 plen) cb sb)))  (er2y (f64+ sy (m3-rot-y 7.5 (f64+ 17.5 plen) cb sb)))
+           ;; Twin additive plasma thruster plumes + glow orbs
+           (d1 (gdraw/agdl-line db 1 elx ely el2x el2y 6.5 584314572))
+           (d2 (gdraw/agdl-line d1 1 erx ery er2x er2y 6.5 584314572))
+           (d3 (gdraw/agdl-circle d2 1 elx ely (f64+ 6.0 (f64* boost 4.0)) 951974058 0))
+           (d4 (gdraw/agdl-circle d3 1 erx ery (f64+ 6.0 (f64* boost 4.0)) 951974058 0))
+           ;; Swept wings (left lit slightly brighter than right for 3D facet depth)
+           (d5 (gdraw/agdl-tri d4 0 nx ny wlx wly tlx tly 506018815))
+           (d6 (gdraw/agdl-tri d5 0 wlx wly flx fly tlx tly 253176575))
+           (d7 (gdraw/agdl-tri d6 0 nx ny trx try wrx wry 859919871))
+           (d8 (gdraw/agdl-tri d7 0 wrx wry trx try frx fry 506018815))
+           ;; Central fuselage facets
+           (d9 (gdraw/agdl-tri d8 0 nx ny clx cly tx ty 3419791871))
+           (d10 (gdraw/agdl-tri d9 0 nx ny tx ty crx cry 2493757695))
+           ;; Glowing emerald Alien canopy
+           (d11 (gdraw/agdl-tri d10 1 cpx cpy cplx cply cprx cpry 886282734))
+           ;; Wingtip neon trim lines
+           (d12 (gdraw/agdl-line d11 1 nx ny wlx wly 2.0 584314606))
+           (d13 (gdraw/agdl-line d12 1 nx ny wrx wry 2.0 584314606))
+           (d14 (gdraw/agdl-circle d13 1 wlx wly 3.5 4101158621 0)))
+      (gdraw/agdl-circle d14 1 wrx wry 3.5 584314589 0)))
+)

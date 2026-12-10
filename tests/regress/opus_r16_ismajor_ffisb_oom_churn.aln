@@ -1,0 +1,99 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus Rev 774c0242: rt_old_alloc stores the request size in TC is-major and runs a major GC sized for it. When that
+;; collection raised its catchable OOM (its to-space did not fit RLIMIT_AS), is-major stayed set, so the first
+;; collection after an xa-try that caught the failure was a full major GC sized for the abandoned request again: a
+;; probe whose churn fits the address-space limit died with "Out of memory" right after catching the failure, where
+;; the same churn without the failed request runs to the end. Every OOM exit of rt_gc_run (and every other heap OOM
+;; of the module) now clears is-major first (rt_w1s_gc_oom). The case re-runs itself (this build and heap flags,
+;; under qemu-aarch64 for an AArch64 build, through alien-eval in eval mode) under `ulimit -v`: the control probe on a
+;; 100 MB ladder finds the smallest limit its live set and churn fit, then the OOM probe runs 100 MB above it, where
+;; its 256 MiB request fails (else 50 MB above it) and the churn after it must still finish.
+
+;; A live set of k one-MiB byte vectors.
+(def mk (k acc)
+  (if (<= k 0) acc (mk (- k 1) (cons (u8-vec-make 1048576 (mod k 251)) acc))))
+
+;; Allocation churn of k short-lived 4-element lists (several collections on every heap size); at most 64 live.
+(def churn (k acc)
+  (if (<= k 0)
+    (length acc)
+    (churn (- k 1) (if (>= (length acc) 64) nil (cons (list k k k k) acc)))))
+
+;; Control probe: a 160 MiB live set and the churn, no failing request.
+(def r16-ctl ()
+  (let* ((live (mk 160 nil))
+         (c (churn 1000000 nil)))
+    (list c (length live) (u8-vec-ref (car live) 0))))
+
+;; OOM probe: the control probe with a 256 MiB request caught by xa-try before the churn; prints "REQ err" when the
+;; request failed (its major GC raised the OOM), "REQ ok" when it was allocated.
+(def r16-oom () (!io !try)
+  (let* ((live (mk 160 nil))
+         (r (xa-try (lambda () (u8-vec-len (u8-vec-make 268435456 1)))))
+         (_p (print (cat "REQ " (str (at r 0)))))
+         (c (churn 1000000 nil)))
+    (list c (length live) (u8-vec-ref (car live) 0))))
+
+;; First existing qemu-aarch64 among the system dirs, else nil (left to PATH through /usr/bin/env).
+(def- oc-qemu (dirs) !fs-ro
+  (cond
+    ((null dirs) nil)
+    ((not (null (sys-stat (cat (car dirs) "/qemu-aarch64")))) (cat (car dirs) "/qemu-aarch64"))
+    (t (oc-qemu (cdr dirs)))))
+
+;; This run's argv with the value after --call replaced by entry `fn`.
+(def- oc-call (argv fn)
+  (cond
+    ((null argv) (list "--call" fn))
+    ((and (equal (car argv) "--call") (not (null (cdr argv)))) (cons "--call" (cons fn (cddr argv))))
+    (t (cons (car argv) (oc-call (cdr argv) fn)))))
+
+;; Command prefix re-running this program: qemu-aarch64 for an AArch64 ELF (e_machine 183), else nothing (a native
+;; binary, or alien-eval with its --eval-file arguments).
+(def- oc-prefix ((exe str)) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (a64 (and (eq (at r 0) 'ok) (stringp (at r 1)) (>= (len (at r 1)) 20) (= (byte (at r 1) 18) 183)))
+         (q (if a64 (oc-qemu (list "/usr/bin" "/bin" "/usr/local/bin")) nil)))
+    (cond
+      ((not a64) nil)
+      ((null q) (list "/usr/bin/env" "qemu-aarch64"))
+      (t (list q)))))
+
+;; Run entry `fn` of this program under an address-space limit of `cap` KiB; returns (rc stdout stderr).
+(def- oc-run (pfx (cap i64) fn) (!io !exec)
+  (sys-exec (append (list "/usr/bin/timeout" "-k" "5" "120" "/bin/sh" "-c" "ulimit -v \"$0\" && exec \"$@\"" (str cap))
+                    (append pfx (oc-call (sys-argv) fn)))
+            ""))
+
+;; Line `i` (0-based) of text `s`, without its newline, or "" past the end.
+(def- oc-line ((s str) (i i64))
+  (let ((nl (string-find s "\n" 0)))
+    (cond
+      ((< nl 0) (if (= i 0) s ""))
+      ((= i 0) (sub s 0 nl))
+      (t (oc-line (sub s (+ nl 1) (len s)) (- i 1))))))
+
+;; Smallest limit on the ladder cap, cap + 100 MB, ... up to 1.9 GB that the control probe fits, or nil.
+(def- oc-ctl-min (pfx (cap i64)) (!io !exec)
+  (if (> cap 1900000)
+    nil
+    (let ((r (oc-run pfx cap "r16-ctl")))
+      (if (and (= (car r) 0) (equal (oc-line (cadr r) 0) "(40 160 1)"))
+        cap
+        (oc-ctl-min pfx (+ cap 100000))))))
+
+;; The OOM probe under `cap`: its REQ line and its result line (stderr's first line when it died).
+(def- oc-oom (pfx (cap i64)) (!io !exec)
+  (let ((r (oc-run pfx cap "r16-oom")))
+    (list (oc-line (cadr r) 0)
+          (if (= (car r) 0) (oc-line (cadr r) 1) (oc-line (nth 2 r) 0)))))
+
+;; Entry point: the control probe's limit, then the OOM probe's failed request and finished churn above it.
+(def main () (!io !fs-ro !exec !try)
+  (let* ((pfx (oc-prefix (car (sys-argv))))
+         (cmin (oc-ctl-min pfx 100000)))
+    (if (null cmin)
+      (list 'control-never-fit)
+      (let* ((r1 (oc-oom pfx (+ cmin 100000)))
+             (r (if (equal (car r1) "REQ ok") (oc-oom pfx (+ cmin 50000)) r1)))
+        (list 'control-fits (car r) (cadr r))))))

@@ -1,0 +1,240 @@
+;;; Pure syntax, rendering, escaping and budget regressions for template.
+(import template :as tpl)
+(import result :as res)
+
+;; Retains only failing labels in the final report.
+(def- check ((pass bool) (label str)) -> str (if pass "" label))
+
+;; Uses exact output, not a substring, for semantic and escaping assertions.
+(def- output? ((r (res/Result str str)) (expected str)) -> bool
+  (match r ((res/Ok s) (equal s expected)) ((res/Err _) nil)))
+
+;; Checks a specific failure class while requiring the domain prefix.
+(def- (error? a) ((r (res/Result a str)) (reason str)) -> bool
+  (match r ((res/Err s) (and (string-eq-at s 0 "template: ") (fx>= (string-find s reason 0) 0)))
+    ((res/Ok _) nil)))
+
+;; Compares a fixture's single-call render against its literal expectation.
+(def- render-check ((src str) (data tpl/TplVal) (expected str)) -> str
+  (match (tpl/tpl-render-str src data)
+    ((res/Ok s) (check (equal s expected) (cat "wrong output: " src " => " (format-sexp s))))
+    ((res/Err e) (cat "unexpected error: " src " => " e))))
+
+;; Compiles with the selected caps before rendering with the caller's partial registry.
+(def- render-with ((src str) (data tpl/TplVal) (opts tpl/TplOpts) (ps (map str tpl/Template))) -> (res/Result str str)
+  (match (tpl/tpl-compile-opts src opts)
+    ((res/Err e) (res/Err e))
+    ((res/Ok p) (tpl/tpl-render-with-partials p data ps))))
+
+;; Provides deliberately small budgets for focused limit tests.
+(def- limits ((src i64) (bytes i64) (depth i64) (steps i64) (pd i64) (strict bool)) -> tpl/TplOpts
+  (res/result-unwrap-or (tpl/tpl-opts src bytes depth steps pd strict) (tpl/tpl-default-opts)))
+
+;; Includes scalar, list, and map kinds and shadows a dotted path's first component.
+(def- context () -> tpl/TplVal
+  (tpl/TMap (map "title" (tpl/tpl-str "<&>\"'") "true" (tpl/tpl-bool t) "false" (tpl/tpl-bool nil)
+    "nil" (tpl/tpl-null) "empty" (tpl/tpl-list nil) "empty-map" (tpl/tpl-map (map))
+    "zero" (tpl/tpl-int 0) "int" (tpl/tpl-int -42) "float" (tpl/tpl-float 2.5)
+    "rows" (tpl/TList (list (tpl/TStr "one") (tpl/TStr "two")))
+    "user" (tpl/TMap (map "profile" (tpl/TMap (map "name" (tpl/TStr "  Ada  ")))))
+    "inner" (tpl/TMap (map "user" (tpl/TNull) "nil" (tpl/TStr "inner")))
+    "url" (tpl/TStr "HTTPs://example.test/?one=1&two=2"))))
+
+;; Covers section semantics, explicit scope selection and delimiting characters.
+(def- core-tests () -> (list str)
+  (let ((v (context)))
+    (list
+      (render-check "" v "")
+      (render-check "{{ title }}|{{{title}}}|{{& title}}" v "&lt;&amp;&gt;&quot;&#39;|<&>\"'|<&>\"'")
+      (render-check "{{int}},{{float}},{{true}},{{false}},[{{nil}}],[{{missing}}]" v "-42,2.5,true,false,[],[]")
+      (render-check "a{{! {{ inert }}b" v "ab")
+      (render-check " a \t\n{{~ ! gone ~}}\r\n b \t{{~# true ~}} X {{~/true~}} c" v " abXc")
+      (render-check " a \n{{{~ title ~}}} b" v " a<&>\"'b")
+      (render-check "{{user.profile.name}}" v "  Ada  ")
+      (render-check "{{#inner}}[{{user.profile.name}}]{{../user.profile.name}}|{{nil}}|{{../nil}}{{/inner}}" v "[]  Ada  |inner|")
+      (render-check "{{#true}}yes{{/true}}{{#false}}no{{/false}}{{^empty}}empty{{/empty}}{{#empty-map}}map{{/empty-map}}{{^zero}}0{{/zero}}{{^missing}}?{{/missing}}" v "yesemptymap0?")
+      (render-check "{{#rows}}{{@index}}:{{.}}:{{@first}}:{{@last}}:{{../int}};{{/rows}}" v "0:one:true:false:-42;1:two:false:true:-42;")
+      (render-check "{{#rows}}{{#if @first}}{{.}}{{else}}{{../int}}{{/if}}{{#user}}{{../@index}}{{/user}}{{/rows}}" v "one0-421")
+      (render-check "{{#user}}{{#profile}}{{name}}{{../../int}}{{/profile}}{{/user}}" v "  Ada  -42")
+      (render-check "{{#int}}{{.}}{{/int}}/{{#if rows}}yes{{else}}no{{/if}}/{{#if nil}}yes{{else}}no{{/if}}" v "-42/yes/no")
+      (render-check "{{.}}|{{../.}}" (tpl/TStr "self") "self|"))))
+
+;; Tests all filters, their composition, JSON typing and UTF-8-safe truncation.
+(def- filter-tests () -> (list str)
+  (let ((v (context)))
+    (list
+      (render-check "{{user.profile.name | trim | upper}}/{{user.profile.name|lower|trim}}" v "ADA/ada")
+      (render-check "{{missing|default: a<&>}}/{{false|default:no}}/{{true|default:no}}" v "a&lt;&amp;&gt;/no/true")
+      (render-check "{{title|urlencode}}" v "%3C%26%3E%22%27")
+      (render-check "{{rows|len}}/{{inner|len}}/{{user.profile.name|len}}/{{nil|len}}" v "2/2/7/0")
+      (render-check "{{title|truncate:2}}/{{title|truncate:99999999999999999999999999999999}}" v "&lt;&amp;/&lt;&amp;&gt;&quot;&#39;")
+      (render-check "{{.|truncate:2}}/{{.|truncate:3}}/{{.|truncate:4}}/{{.|truncate:7}}" (tpl/TStr "aé🌍z") "a/aé/aé/aé🌍")
+      (render-check "{{title|html}}/{{{title | html}}}/{{title|html|upper}}" v "&lt;&amp;&gt;&quot;&#39;/&lt;&amp;&gt;&quot;&#39;/&lt;&amp;&gt;&quot;&#39;")
+      (render-check "{{.|attr|html}}" (tpl/TStr "a /`=\t\"&") "a&#x20;&#x2f;&#x60;&#x3d;&#x09;&quot;&amp;")
+      (render-check "{{& rows | json}}/{{title|json}}" v "[\"one\",\"two\"]/&quot;&lt;&amp;&gt;\\&quot;&#39;&quot;")
+      (render-check "{{{.|json}}}" (tpl/TMap (map "z" (tpl/TFloat 2.5) "a" (tpl/TList (list (tpl/TInt -7) (tpl/TBool nil) (tpl/TNull) (tpl/TStr "é\n")))))
+        "{\"a\":[-7,false,null,\"é\\n\"],\"z\":2.5}")
+      (render-check "{{{.|json}}}" (tpl/TStr (cat (bytes-byte 0) (bytes-byte 1) "\r\t\\")) "\"\\u0000\\u0001\\r\\t\\\\\"")
+      (check (error? (tpl/tpl-render-str "{{.|json}}" (tpl/TStr (bytes-byte 192))) "UTF-8") "invalid UTF-8 in JSON")
+      (check (error? (tpl/tpl-render-str "{{.|json}}" (tpl/TStr (cat "\"" (bytes-byte 255)))) "UTF-8") "invalid UTF-8 after quote in JSON")
+      (check (error? (tpl/tpl-render-str "{{{.|json}}}" (tpl/TStr (cat "a\n" (bytes-byte 192) "x"))) "UTF-8") "invalid UTF-8 after newline in JSON")
+      (check (error? (tpl/tpl-render-str "{{.|json}}" (tpl/TMap (map "v" (tpl/TStr (cat "\"" (bytes-byte 255)))))) "UTF-8") "invalid UTF-8 after quote in JSON map")
+      (check (error? (tpl/tpl-render-str "{{.|json}}" (tpl/TFloat (f64/ 0.0 0.0))) "non-finite") "non-finite JSON")
+      (render-check "<a href=\"{{url|safe_url}}\">" v "<a href=\"HTTPs://example.test/?one=1&amp;two=2\">")
+      (render-check "{{{.|safe_url}}}" (tpl/TStr "?x=\"y\"") "?x=&quot;y&quot;")
+      (render-check "{{.|safe_url|attr}}" (tpl/TStr "/x?q=1") "&#x2f;x?q&#x3d;1")
+      (render-check "{{.|safe_url}}" (tpl/TStr "http://example.test") "http://example.test")
+      (render-check "{{.|safe_url}}" (tpl/TStr "mailto:a@example.test") "mailto:a@example.test")
+      (render-check "{{.|safe_url}}" (tpl/TStr "#fragment") "#fragment")
+      (check (error? (tpl/tpl-render-str "{{.|safe_url|default:javascript:}}" (tpl/TNull)) "unsafe URL") "safe_url survives later filters"))))
+
+;; Rejects malformed syntax even if its containing branch would not be evaluated.
+(def- invalid-tests ((xs (list str)) (fail (list str))) -> (list str)
+  (if (null xs) fail
+    (invalid-tests (cdr xs) (cons (check (error? (tpl/tpl-compile (car xs)) "at byte") (cat "accepted syntax: " (car xs))) fail))))
+
+;; Defensive vectors vary every case independently in text, unquoted attribute and URL modes.
+(def- xss-vectors ((i i64)) -> str
+  (if (fx= i 400) ""
+    (let* ((n (str i)) (prefix (case (fxmod i 10)
+             (0 "JaVaScRiPt:") (1 "data:") (2 "VBSCRIPT:") (3 "//") (4 "/\\") (5 " javascript:")
+             (6 "javascript&#58;") (7 "x:") (8 (cat "https://example.test/" (bytes-byte (fxmod i 32))))
+             (else (cat "#" (bytes-byte 127)))))
+           (text (tpl/TStr (cat "<x" n ">\"'&")))
+           (attr (tpl/TStr (cat "k" n "\t /`=\"'&<>")))
+           (url (tpl/TStr (cat prefix n))))
+      (cond ((not (output? (tpl/tpl-render-str "{{.}}" text) (cat "&lt;x" n "&gt;&quot;&#39;&amp;"))) (cat "text vector " n))
+            ((not (output? (tpl/tpl-render-str "{{.|attr}}" attr) (cat "k" n "&#x09;&#x20;&#x2f;&#x60;&#x3d;&quot;&#39;&amp;&lt;&gt;")))
+             (cat "attr vector " n))
+            ((not (error? (tpl/tpl-render-str "{{.|safe_url}}" url) "unsafe URL")) (cat "URL vector " n))
+            (t (xss-vectors (fx+ i 1)))))))
+
+;; Registers a valid fixture without causing a second failure if parsing was broken.
+(def- register ((ps (map str tpl/Template)) (name str) (s str)) -> (map str tpl/Template)
+  (match (tpl/tpl-compile s) ((res/Ok p) (put ps name p)) ((res/Err _) ps)))
+
+;; Doubles each partial up to level branch-through, then chains single references up to n, never expanding text.
+(def- ladder ((ps (map str tpl/Template)) (i i64) (n i64) (branch-through i64)) -> (map str tpl/Template)
+  (if (fx> i n) ps
+    (let* ((ref (cat "{{>p" (str (fx- i 1)) "}}")) (src (if (fx<= i branch-through) (cat ref ref) ref)))
+      (ladder (register ps (cat "p" (str i)) src) (fx+ i 1) n branch-through))))
+
+;; Tests shared lexical scopes, static cycles in dead branches and memoized graph limits.
+(def- partial-tests () -> (list str)
+  (let* ((v (context)) (d (tpl/tpl-default-opts))
+         (shared (register (register (register (map) "leaf" "{{.}}:{{../int}};") "two" "{{>leaf}}{{>leaf}}") "one" "{{>leaf}}"))
+         (cycle (register (register (map) "a" "{{>b}}") "b" "{{#false}}{{>a}}{{/false}}"))
+         (nested (register (register (map) "a" "{{>b}}") "b" "{{#true}}ok{{/true}}"))
+         (deep (limits 1048576 4194304 256 2000000 64 nil))
+         (bomb (ladder (register (map) "p0" "ha") 1 31 31))
+         (empty-bomb (ladder (register (map) "p0" "") 1 31 31)))
+    (list
+      (check (output? (render-with "{{#rows}}{{>one}}{{>two}}{{/rows}}" v d shared)
+               "one:-42;one:-42;one:-42;two:-42;two:-42;two:-42;") "partials and item scope")
+      (check (error? (render-with "{{>a}}" v d (register (map) "a" "{{>a}}")) "partial cycle") "direct cycle")
+      (check (error? (render-with "{{>a}}" v d cycle) "partial cycle") "cycle behind false block")
+      (check (error? (render-with "{{#false}}{{>absent}}{{/false}}" v d (map)) "missing partial") "missing partial behind false block")
+      (check (error? (render-with "{{>b}}{{>a}}" v (limits 100 100 10 100 1 nil) nested) "partial depth") "memoized longer chain")
+      (check (error? (render-with "{{#true}}{{>b}}{{/true}}" v (limits 100 100 2 100 2 nil) nested) "render nesting depth") "combined nesting")
+      (check (error? (render-with "{{>b}}" v (limits 20 100 10 100 10 nil) nested) "source byte budget") "aggregate source bytes")
+      (check (error? (render-with "{{>b}}" v (limits 100 100 10 2 10 nil) nested) "compile step budget") "aggregate compile steps")
+      (check (error? (render-with "{{#true}}{{>p31}}{{/true}}" v deep bomb) "output byte budget") "output bomb in taken branch")
+      (check (error? (render-with "{{>p31}}" v deep empty-bomb) "render step budget") "zero-output bomb"))))
+
+;; Positive and negative BigInts reach the clamping boundary, not an i64 argument guard.
+(def- clamping-tests () -> (list str)
+  (let* ((hi 4611686018427387904) (lo -4611686018427387904) (d (tpl/tpl-default-opts))
+         (a (res/result-unwrap-or (tpl/tpl-opts hi hi hi hi hi t) d))
+         (b (res/result-unwrap-or (tpl/tpl-opts lo lo lo lo lo nil) d)))
+    (list
+      (check (and (fx= (tpl/tplopts-max-template-bytes a) 16777216) (fx= (tpl/tplopts-max-output-bytes a) 67108864)
+                  (fx= (tpl/tplopts-max-depth a) 256) (fx= (tpl/tplopts-max-steps a) 2000000)
+                  (fx= (tpl/tplopts-max-partial-depth a) 64) (tpl/tplopts-strict-vars? a)) "positive BigInt ceilings")
+      (check (and (fx= (tpl/tplopts-max-template-bytes b) 0) (fx= (tpl/tplopts-max-output-bytes b) 0)
+                  (fx= (tpl/tplopts-max-depth b) 0) (fx= (tpl/tplopts-max-steps b) 0)
+                  (fx= (tpl/tplopts-max-partial-depth b) 0) (not (tpl/tplopts-strict-vars? b))) "negative BigInt floors")
+      (check (error? (tpl/tpl-opts 1 "2" 3 4 5 nil) "integer limits") "invalid integer option")
+      (check (error? (tpl/tpl-opts 1 2 3 4.0 5 nil) "integer limits") "float option")
+      (check (error? (tpl/tpl-opts 1 2 3 4 5 'true) "boolean") "invalid strict option"))))
+
+;; Creates large inputs with logarithmically many doublings.
+(def- double ((s str) (n i64)) -> str (if (fx= n 0) s (double (cat s s) (fx- n 1))))
+
+;; Checks copy debits across a pipeline and shared partials, without a high-volume fixture.
+;; A copied slice costs 1 + bytes/64 steps (513 for 32 KiB); a value returned unchanged costs nothing extra.
+(def- truncate-budget-tests () -> (list str)
+  (let* ((v (tpl/TStr (double "x" 16)))
+         (opts (limits 4096 65536 32 600 16 nil))
+         (ps (ladder (register (map) "p0" "{{.|truncate:32768|len}}") 1 15 5)))
+    (list
+      (check (error? (render-with "{{.|truncate:32768|truncate:32767|len}}" v opts (map))
+                "render step budget") "chained truncate charges both copies")
+      (check (error? (render-with "{{>p15}}" v opts ps) "render step budget") "shared partials debit truncate copies")
+      (check (output? (render-with "{{.|truncate:32768|len}}" v (limits 100 65536 1 518 1 nil) (map)) "32768")
+        "32 KiB copy fits in 518 steps")
+      (check (error? (render-with "{{.|truncate:32768|len}}" v (limits 100 65536 1 517 1 nil) (map))
+                "render step budget") "32 KiB copy needs 518 steps")
+      (check (output? (render-with "{{.|truncate:10|len}}" v (limits 100 100 1 6 1 nil) (map)) "10")
+        "short truncate of a large value fits in six steps")
+      (check (output? (render-with "{{.|truncate:65536|len}}" v (limits 100 65536 1 5 1 nil) (map)) "65536")
+        "equal-length truncate adds no copy debit")
+      (check (output? (render-with "{{.|truncate:65537|len}}" v (limits 100 65536 1 5 1 nil) (map)) "65536")
+        "larger truncate adds no copy debit"))))
+
+;; Asserts exact inclusive byte limits and errors before assembling an oversized output.
+(def- size-tests () -> (list str)
+  (let* ((opts (limits 100 67108865 10 2000000 2 nil)) (half (double "x" 25)) (v (tpl/TStr half)))
+    (list
+      (check (match (render-with "{{.}}{{.}}" v opts (map))
+               ((res/Ok s) (and (fx= (len s) 67108864) (fx= (byte s 67108863) 120)))
+               ((res/Err _) nil)) "exact 64 MiB escaped output")
+      (check (error? (render-with "{{{.}}}{{{.}}}!" v opts (map)) "output byte budget") "64 MiB + 1 rejected")
+      (check (error? (render-with "{{.}}" (tpl/TStr "&&") (limits 50 9 3 100 3 nil) (map)) "output byte budget") "expanded bytes debit")
+      (check (output? (render-with "{{.}}" (tpl/TStr "&&") (limits 50 10 3 100 3 nil) (map)) "&amp;&amp;") "escaped exact budget"))))
+
+;; Verifies strict lookup, inclusive depth, compile work and empty-output iteration work.
+(def- small-budget-tests () -> (list str)
+  (let* ((v (context)) (strict (limits 100 100 4 100 2 t)))
+    (list
+      (check (output? (render-with "[{{nil}}]{{#false}}{{never}}{{/false}}" v strict (map)) "[]") "null is present in strict mode")
+      (check (error? (render-with "{{#missing}}x{{/missing}}" v strict (map)) "missing variable") "strict missing section")
+      (check (error? (render-with "{{missing|default:x}}" v strict (map)) "missing variable") "strict missing before defaults")
+      (check (error? (render-with "{{../.}}" v strict (map)) "missing variable") "strict parent outside stack")
+      (check (error? (tpl/tpl-compile-opts "abcd" (limits 3 100 2 100 1 nil)) "source byte budget") "source bytes")
+      (check (error? (tpl/tpl-compile-opts "{{#true}}{{#true}}{{/true}}{{/true}}" (limits 100 100 1 100 1 nil)) "nesting depth") "parse depth")
+      (check (error? (tpl/tpl-compile-opts "{{!a}}{{!b}}" (limits 100 100 1 1 1 nil)) "compile step budget") "comment compile budget")
+      (check (error? (render-with "{{#.}}{{/.}}" (tpl/TList (list v v v v v)) (limits 100 100 1 5 1 nil) (map))
+                "render step budget") "empty list-body work")
+      (check (error? (render-with "{{.|json}}" (tpl/TList (list (tpl/TList (list v)))) (limits 100 100 1 100 1 nil) (map))
+                "JSON nesting depth") "JSON value depth")
+      (check (output? (render-with "" v (limits 0 0 0 0 0 nil) (map)) "") "zero budget admits empty template"))))
+
+;; Repeats a delimiter in constant stack space for the depth boundary fixtures.
+(def- repeat-tag ((s str) (n i64) (parts (list str))) -> str
+  (if (fx= n 0) (bytes-concat parts) (repeat-tag s (fx- n 1) (cons s parts))))
+
+;; Constructs the same valid nested shape on either side of the depth ceiling.
+(def- nested ((n i64)) -> str
+  (cat (repeat-tag "{{#true}}" n nil) "ok" (repeat-tag "{{/true}}" n nil)))
+
+;; Exercises the highest legal parser/render depth, not just shallow rejection.
+(def- depth-tests () -> (list str)
+  (let ((opts (limits 10000 10 256 2000 64 nil)) (v (context)))
+    (list (check (output? (render-with (nested 256) v opts (map)) "ok") "depth 256 renders")
+          (check (error? (tpl/tpl-compile-opts (nested 257) opts) "nesting depth") "depth 257 fails closed"))))
+
+;; Keeps all failure labels while discarding successful checks.
+(def- failures ((xs (list str)) (out (list str))) -> (list str)
+  (cond ((null xs) (reverse out)) ((fx= (len (car xs)) 0) (failures (cdr xs) out))
+        (t (failures (cdr xs) (cons (car xs) out)))))
+
+;; Test process reports the same marker without using any capabilities.
+(def main () -> str
+  (let ((bad (failures (append (core-tests) (filter-tests) (partial-tests) (clamping-tests)
+                         (small-budget-tests) (truncate-budget-tests) (depth-tests) (size-tests) (list (xss-vectors 0))
+                         (invalid-tests (list "{{" "{{{" "{{ }}" "{{#}}" "{{/.}}" "{{#a}}x" "{{#x}}{{/y}}"
+                                          "{{else}}" "{{#if }}{{/if}}" "{{#if x}}{{else}}{{else}}{{/if}}" "{{#x}}{{else}}{{/x}}"
+                                          "{{x..y}}" "{{...}}" "{{../}}" "{{x y}}" "{{> ../x}}" "{{>}}"
+                                          "{{x|}}" "{{x|wat}}" "{{x|upper:y}}" "{{x|truncate:-1}}"
+                                          "{{x|truncate:}}" "{{{!not-a-raw-path}}}" "{{^missing}}{{x|bad}}{{/missing}}") nil)) nil)))
+    (if (null bad) "ALL_TESTS_PASSED (1200 XSS vectors)" (cat "FAIL: " (string-join bad "\n")))))

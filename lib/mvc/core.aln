@@ -1,0 +1,235 @@
+;;; lib/mvc/core.aln -- AlienMVC zero-dependency shared ADT leaf
+;;; 100% pure (--caps none --strict-types) and imports ONLY result, so native, AOT mobile and wasm32 builds reuse it
+;;; unchanged: generic before-action outcomes, field errors, provenance-tagged changesets, strong-parameter
+;;; containers with fail-closed scalar access, pages, route descriptors and the typed repository error domain.
+
+(module mvc.core
+  (export
+    BeforeOutcome BeforeContinue BeforeHalt
+    FieldErr make-fielderr fielderr-p fielderr-field fielderr-code fielderr-msg
+    Changeset changeset-p changeset-model-tag changeset-op-kind changeset-expected-ver changeset-data
+    changeset-errors changeset-valid changeset-new changeset-with-error
+    ParamErr make-paramerr paramerr-p paramerr-code paramerr-field paramerr-msg param-err-msg
+    RawParams rawparams-p rawparams-values rawparams-raw-count
+    rawparams-empty rawparams-add rawparams-from-pairs rawparams-get-list rawparams-get-scalar rawparams-keys
+    PermittedParams make-permittedparams permittedparams-p permittedparams-values permittedparams-multi
+    permitted-empty permitted-get permitted-get-or permitted-get-i64 permitted-get-bool permitted-get-multi
+    parse-i64-strict
+    Page make-page page-p page-items page-page page-per-page page-total page-total-pages page-next-cursor page-new
+    RouteDoc make-routedoc routedoc-p routedoc-method routedoc-pattern routedoc-handler-name routedoc-auth-mode
+    routedoc-format routedoc-helper-name
+    ApiFieldMeta make-apifieldmeta apifieldmeta-name apifieldmeta-ty apifieldmeta-pk apifieldmeta-expose
+    apifieldmeta-permit-create apifieldmeta-permit-update apifieldmeta-required
+    RepoErr RepoErrNotFound RepoErrConflict RepoErrPrecondFailed RepoErrValidation RepoErrFenced RepoErrTimeout RepoErrDecode
+    RepoErrInternal repo-err-msg)
+
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Before-action outcomes, field errors & changesets
+  ;; ---------------------------------------------------------------------------
+
+  ;; Result of one before-action: continue with a (possibly refined) context, or halt with a final response.
+  (data (BeforeOutcome ctx resp)
+    (BeforeContinue (ctx ctx))
+    (BeforeHalt (resp resp)))
+
+  ;; One validation failure on a named field: stable machine code plus human-readable message.
+  (struct FieldErr
+    (field str)
+    (code str)
+    (msg str))
+
+  ;; Validated model candidate tagged with its model and operation ('create / 'update) and, for updates, the
+  ;; row-ver the write must match. valid is true iff errors is empty; the raw constructor stays unexported.
+  (struct (Changeset a)
+    (model-tag sym)
+    (op-kind sym)
+    (expected-ver i64)
+    (data a)
+    (errors (list FieldErr))
+    (valid bool))
+
+  ;; The only way to mint a Changeset: valid is derived from the error list, never supplied.
+  (def (changeset-new a) ((model-tag sym) (op-kind sym) (expected-ver i64) (data a) (errors (list FieldErr)))
+      -> (Changeset a)
+    (make-changeset model-tag op-kind expected-ver data errors (null errors)))
+
+  ;; Append one error (keeping insertion order) and mark the changeset invalid.
+  (def (changeset-with-error a) ((cs (Changeset a)) (e FieldErr)) -> (Changeset a)
+    (make-changeset (changeset-model-tag cs) (changeset-op-kind cs) (changeset-expected-ver cs) (changeset-data cs)
+      (append (changeset-errors cs) (list e)) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Strong parameters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parameter rejection: code ('ambiguous-key, 'spelling-conflict, 'bad-int, 'bad-bool, ...), field and message.
+  (struct ParamErr
+    (code sym)
+    (field str)
+    (msg str))
+
+  ;; One-line diagnostic for a ParamErr (suitable for a 400 body).
+  (def param-err-msg ((e ParamErr)) -> str
+    (cat (str (paramerr-code e)) ": " (paramerr-field e) ": " (paramerr-msg e)))
+
+  ;; Decoded, normalized request parameters: every value of every key in arrival order, plus the raw field count.
+  (struct RawParams
+    (values (map str (list str)))
+    (raw-count i64))
+
+  ;; Allowlisted parameters: single-valued keys and explicit multi-value keys.
+  (struct PermittedParams
+    (values (map str str))
+    (multi (map str (list str))))
+
+  ;; Empty RawParams.
+  (def rawparams-empty () -> RawParams
+    (make-rawparams (map) 0))
+
+  ;; All values of key k (nil when absent).
+  (def rawparams-get-list ((rp RawParams) (k str)) -> (list str)
+    (let ((vs (get (rawparams-values rp) k)))
+      (if (null vs) nil vs)))
+
+  ;; Append value v to key k (zero append allocation when key is new).
+  (def rawparams-add ((rp RawParams) (k str) (v str)) -> RawParams
+    (let* ((m (rawparams-values rp))
+           (old (get m k))
+           (next (if (null old) (list v) (append old (list v)))))
+      (make-rawparams (put m k next) (fx+ (rawparams-raw-count rp) 1))))
+
+  ;; Fold (key . value) pairs into acc in order.
+  (def- rawparams-from-pairs-loop ((ps (list (pair str str))) (acc RawParams)) -> RawParams
+    (if (null ps) acc (rawparams-from-pairs-loop (cdr ps) (rawparams-add acc (car (car ps)) (cdr (car ps))))))
+
+  ;; RawParams from (key . value) pairs in order.
+  (def rawparams-from-pairs ((ps (list (pair str str)))) -> RawParams
+    (rawparams-from-pairs-loop ps (rawparams-empty)))
+
+  ;; Keys in canonical (bytewise) order.
+  (def rawparams-keys ((rp RawParams)) -> (list str)
+    (map-keys (rawparams-values rp)))
+
+  ;; Fail-closed scalar access: Ok nil when absent, Ok v for exactly one value, Err 'ambiguous-key for several.
+  (def rawparams-get-scalar ((rp RawParams) (k str)) -> (res/Result (? str) ParamErr)
+    (let ((vs (rawparams-get-list rp k)))
+      (cond
+        ((null vs) (res/Ok nil))
+        ((null (cdr vs)) (res/Ok (car vs)))
+        (t (res/Err (make-paramerr 'ambiguous-key k "parameter supplied more than once"))))))
+
+  ;; Empty PermittedParams.
+  (def permitted-empty () -> PermittedParams
+    (make-permittedparams (map) (map)))
+
+  ;; Permitted scalar value of k, or nil.
+  (def permitted-get ((p PermittedParams) (k str)) -> (? str)
+    (get (permittedparams-values p) k))
+
+  ;; Permitted scalar value of k, or dflt when absent.
+  (def permitted-get-or ((p PermittedParams) (k str) (dflt str)) -> str
+    (let ((v (get (permittedparams-values p) k)))
+      (if (null v) dflt v)))
+
+  ;; True iff s[i..n) is all ASCII digits.
+  (def- digits-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Decimal value of the digits s[i..n).
+  (def- digits-val ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (digits-val s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Strict decimal i64: optional "-", then 1..18 digits (no "+", spaces, "-0" or leading-zero padding beyond "0").
+  (def parse-i64-strict ((s str)) -> (? i64)
+    (let* ((n (len s))
+           (neg (and (fx> n 0) (fx= (byte s 0) 45)))
+           (i (if neg 1 0))
+           (nd (fx- n i)))
+      (if (and (fx>= nd 1) (fx<= nd 18) (digits-p s i n)
+               (or (and (not neg) (fx= nd 1)) (not (fx= (byte s i) 48))))
+        (let ((v (digits-val s i n 0)))
+          (if neg (fx- 0 v) v))
+        nil)))
+
+  ;; Permitted i64: Ok nil when absent, Ok v when strictly decimal, Err 'bad-int otherwise.
+  (def permitted-get-i64 ((p PermittedParams) (k str)) -> (res/Result (? i64) ParamErr)
+    (let ((v (permitted-get p k)))
+      (if (null v)
+        (res/Ok nil)
+        (let ((n (parse-i64-strict v)))
+          (if (null n) (res/Err (make-paramerr 'bad-int k "is not a valid integer")) (res/Ok n))))))
+
+  ;; Permitted bool: "true"/"1"/"on" and "false"/"0"/"off"/"" (HTML checkbox forms), dflt when absent, Err
+  ;; 'bad-bool otherwise.
+  (def permitted-get-bool ((p PermittedParams) (k str) (dflt bool)) -> (res/Result bool ParamErr)
+    (let ((v (permitted-get p k)))
+      (cond
+        ((null v) (res/Ok dflt))
+        ((or (equal v "true") (equal v "1") (equal v "on")) (res/Ok t))
+        ((or (equal v "false") (equal v "0") (equal v "off") (equal v "")) (res/Ok nil))
+        (t (res/Err (make-paramerr 'bad-bool k "is not a valid boolean"))))))
+
+  ;; Permitted multi-value list of k (nil when absent).
+  (def permitted-get-multi ((p PermittedParams) (k str)) -> (list str)
+    (let ((vs (get (permittedparams-multi p) k)))
+      (if (null vs) nil vs)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Pages, route descriptors & repository errors
+  ;; ---------------------------------------------------------------------------
+
+  ;; One page of results: items, 1-based page number, page size, total count, page count and keyset cursor.
+  (struct (Page a)
+    (items (list a))
+    (page i64)
+    (per-page i64)
+    (total i64)
+    (total-pages i64)
+    (next-cursor (? i64)))
+
+  ;; Page with total-pages = ceil(total / per-page) (0 for an empty or non-positive page size).
+  (def (page-new a) ((items (list a)) (page i64) (per-page i64) (total i64) (next-cursor (? i64))) -> (Page a)
+    (make-page items page per-page total
+      (if (or (fx<= per-page 0) (fx<= total 0)) 0 (fx/ (fx+ total (fx- per-page 1)) per-page))
+      next-cursor))
+
+  ;; Pure route descriptor shared by web routing, docs and mobile deep links.
+  (struct RouteDoc
+    (method str)
+    (pattern str)
+    (handler-name str)
+    (auth-mode sym)
+    (format sym)
+    (helper-name str))
+
+  ;; Macro-projected API field; secret columns and internal row versions never enter this inventory.
+  (struct ApiFieldMeta (name str) (ty sym) (pk bool) (expose bool) (permit-create bool) (permit-update bool)
+    (required bool))
+
+  ;; Typed repository failure (never swallowed into nil or a 404).
+  (data RepoErr
+    (RepoErrNotFound (msg str))
+    (RepoErrConflict (msg str))
+    (RepoErrPrecondFailed (msg str))
+    (RepoErrValidation (msg str))
+    (RepoErrFenced (msg str))
+    (RepoErrTimeout (msg str))
+    (RepoErrDecode (msg str))
+    (RepoErrInternal (msg str)))
+
+  ;; Human-readable diagnostic for any RepoErr variant.
+  (def repo-err-msg ((e RepoErr)) -> str
+    (match e
+      ((RepoErrNotFound m) (cat "not-found: " m))
+      ((RepoErrConflict m) (cat "conflict: " m))
+      ((RepoErrPrecondFailed m) (cat "precond-failed: " m))
+      ((RepoErrValidation m) (cat "validation: " m))
+      ((RepoErrFenced m) (cat "fenced: " m))
+      ((RepoErrTimeout m) (cat "timeout: " m))
+      ((RepoErrDecode m) (cat "decode: " m))
+      ((RepoErrInternal m) (cat "internal: " m)))))

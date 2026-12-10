@@ -1,0 +1,1256 @@
+;;; lib/diff.aln -- Pure Myers O(ND) and patience diff, GNU unified diff format/parse/apply and 3-way merge
+;;; Usage:
+;;;   (import diff :as df)
+;;;   (df/unified-format "a" "b" old new)       ; -> (res/Ok "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n")
+;;;   (df/unified-apply old patch)             ; -> (res/Ok new); unified-apply-reverse maps new back to old
+;;;   (df/merge3 base ours theirs)             ; -> (res/Ok Merge3); merge3-format renders conflict markers
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`). Every entry point returns (res/Ok v) or (res/Err "diff: ...") and never
+;;; raises on malformed patches or exhausted limits. Line diffs intern lines to dense ids, drop lines absent from the
+;;; other side, then run Myers' linear-space middle-snake search over an explicit box stack (an exact shortest edit
+;;; script) and GNU diff's boundary shifting. Lines keep their terminators, so CRLF, NUL bytes and a missing final
+;;; newline are compared and reproduced byte for byte. diff-lines-gnu-with reproduces GNU diff's own, not always
+;;; shortest, script; merge3 runs it the way GNU diff3 does and builds diff3's blocks from it.
+
+(module diff
+  (import result :as res)
+  (import diff_myers :only (DBox make-dbox dbox-x0 dbox-x1 dbox-y0 dbox-y1
+                                intern-all myers-marks patience-marks gnu-marks shift-all gnu-region))
+  (export Edit Same Delete Insert Diff make-diff diff-a diff-b diff-edits DiffLimits make-difflimits difflimits-max-lines
+          difflimits-max-edit-d difflimits-max-output-bytes difflimits-max-work default-limits
+          split-lines split-words diff-tokens diff-tokens-patience diff-lines diff-lines-with diff-lines-patience
+          diff-lines-patience-with diff-lines-gnu-with diff-words diff-words-with diff-distance diff-apply-edits
+          HLine HCtx HDel HAdd Hunk make-hunk hunk-old-start hunk-old-count hunk-new-start hunk-new-count
+          hunk-heading hunk-lines Patch make-patch patch-old-label patch-new-label patch-hunks
+          diff-to-patch unified-render unified-format unified-format-with unified-parse patch-apply
+          unified-apply unified-apply-reverse unified-apply-with
+          MChunk MClean MConflict Merge3 merge3-clean merge3-conflicts merge3-chunks merge3 merge3-with
+          merge3-format)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Types and limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; One run of an edit script: n tokens kept (a[a..a+n) equals b[b..b+n)), deleted from a at a (b is the position in
+  ;; b where they would sit) or inserted from b at b (before a[a]). A Delete always precedes an Insert at one point.
+  (data Edit (Same (a i64) (b i64) (n i64)) (Delete (a i64) (b i64) (n i64)) (Insert (a i64) (b i64) (n i64)))
+
+  ;; A computed diff: both token vectors and the edit script that turns a into b.
+  (struct Diff (a (vec str)) (b (vec str)) (edits (list Edit)))
+
+  ;; Resource limits: tokens per side, insertions plus deletions, output bytes (capped at 64 MiB) and search steps.
+  (struct DiffLimits (max-lines i64) (max-edit-d i64) (max-output-bytes i64) (max-work i64))
+
+  ;; Largest string the runtime allocates (64 MiB); larger output caps act as this cap.
+  (def- max-str-bytes () -> i64
+    67108864)
+
+  ;; Default limits: 1048576 tokens per side, edit distance 1048576, 64 MiB of output and 100M search steps (enough
+  ;; for about 10000 scattered edits; an adversarial pair fails after one to two seconds of CPU instead of hanging).
+  (def default-limits () -> DiffLimits
+    (make-difflimits 1048576 1048576 67108864 100000000))
+
+  ;; Output cap of lim clamped into [0, 64 MiB].
+  (def- out-cap ((lim DiffLimits)) -> i64
+    (let ((x (difflimits-max-output-bytes lim)))
+      (cond
+        ((fx< x 0) 0)
+        ((fx> x (max-str-bytes)) (max-str-bytes))
+        (t x))))
+
+  ;; Error text when a result would pass the output cap.
+  (def- out-msg () -> str
+    "diff: output exceeds max-output-bytes")
+
+  ;; Sequential Result binder: each (var expr) binds the res/Ok payload of expr to var in order, and the first res/Err
+  ;; is returned as is; expands to the nested match forms it replaces.
+  (defmacro ok-let (bnds body)
+    (let ((go (lambda (self bs)
+                (if (null bs)
+                  body
+                  (list 'match (car (cdr (car bs)))
+                        (list (list 'res/Err 'ok-let-err) (list 'res/Err 'ok-let-err))
+                        (list (list 'res/Ok (car (car bs))) (self self (cdr bs))))))))
+      (go go bnds)))
+
+  ;; Appends each string piece to strbuf sb in order, expanding to the nested strbuf-push-str! chain.
+  (defmacro sb-push (sb &rest pieces)
+    (let ((go (lambda (self acc xs)
+                (if (null xs) acc (self self (list 'strbuf-push-str! acc (car xs)) (cdr xs))))))
+      (go go sb pieces)))
+
+  ;; Fills fresh unique dst[idx..0] backwards from reversed string list acc in one zero-alloc pass.
+  (def- fill-rev-str ((acc (list str)) (dst (!vec str)) (idx i64)) -> (vec str)
+    (if (fx< idx 0)
+      (let ((done dst)) done)
+      (fill-rev-str (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
+
+  ;; Concatenation of v[s..e) into a pre-sized strbuf.
+  (def- join-range ((v (vec str)) (s i64) (e i64)) -> str
+    (if (fx>= s e)
+      ""
+      (let ((n (bytes-range v s e 0)))
+        (strbuf-to-str (join-range-loop v s e (strbuf-new (if (fx< n 16) 16 n)))))))
+
+  ;; Appends v[i..e) to sb.
+  (def- join-range-loop ((v (vec str)) (i i64) (e i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i e) sb (join-range-loop v (fx+ i 1) e (strbuf-push-str! sb (vec-ref v i)))))
+
+  ;; Total byte length of v[i..e) plus acc.
+  (def- bytes-range ((v (vec str)) (i i64) (e i64) (acc i64)) -> i64
+    (if (fx>= i e) acc (bytes-range v (fx+ i 1) e (fx+ acc (len (vec-ref v i))))))
+
+  ;; Total byte length of v[i..e) plus acc, stopping once it passes cap to avoid overflow.
+  (def- bytes-range-cap ((v (vec str)) (i i64) (e i64) (acc i64) (cap i64)) -> i64
+    (if (or (fx>= i e) (fx> acc cap)) acc (bytes-range-cap v (fx+ i 1) e (fx+ acc (len (vec-ref v i))) cap)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tokenizers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lines of s, each keeping its "\n" (a CR before it stays part of the line); a final line without "\n" is kept.
+  (def split-lines ((s str)) -> (vec str)
+    (let ((n (len s)))
+      (if (fx= n 0) (vec) (split-lines-loop s 0 n nil 0))))
+
+  ;; Collects lines of s[i..n) onto a counted reversed list, then fills the flat vector backwards via fill-rev-str.
+  (def- split-lines-loop ((s str) (i i64) (n i64) (acc (list str)) (cnt i64)) -> (vec str)
+    (if (fx>= i n)
+      (if (fx= cnt 0) (vec) (fill-rev-str (cdr acc) (vec-make cnt (car acc)) (fx- cnt 2)))
+      (let ((k (bytes-find-byte s i 10)))
+        (if (fx< k 0)
+          (fill-rev-str acc (vec-make (fx+ cnt 1) (sub s i n)) (fx- cnt 1))
+          (split-lines-loop s (fx+ k 1) n (cons (sub s i (fx+ k 1)) acc) (fx+ cnt 1))))))
+
+  ;; Checks whether ref[idx] equals s[i..end) byte-for-byte without allocating a substring.
+  (def- ref-line-eq? ((ref (vec str)) (idx i64) (nref i64) (s str) (i i64) (w i64)) -> bool
+    (and (fx>= idx 0) (fx< idx nref)
+         (let ((r (vec-ref ref idx)))
+           (and (fx= (len r) w) (string-eq-at s i r)))))
+
+  ;; Tokenizes lines of s while reusing identical string handles from ref via a sliding alignment offset.
+  (def- split-lines-sharing ((s str) (ref (vec str))) -> (vec str)
+    (let ((n (len s)) (nref (len ref)))
+      (cond
+        ((fx= n 0) (vec))
+        ((fx= nref 0) (split-lines-loop s 0 n nil 0))
+        (t (split-share-loop s 0 n ref nref 0 0 nil 0)))))
+
+  ;; Counted line tokenizer reusing ref[cnt+off] (and +/-1 shifts); bails to split-lines-loop after 16 misses.
+  (def- split-share-loop ((s str) (i i64) (n i64) (ref (vec str)) (nref i64) (off i64) (miss i64)
+                           (acc (list str)) (cnt i64)) -> (vec str)
+    (let* ((k (bytes-find-byte s i 10))
+           (end (if (fx< k 0) n (fx+ k 1)))
+           (w (fx- end i))
+           (ai (fx+ cnt off)))
+      (bind ((tok str) (off2 i64) (m2 i64))
+        (cond
+          ((ref-line-eq? ref ai nref s i w) (values (vec-ref ref ai) off 0))
+          ((ref-line-eq? ref (fx+ ai 1) nref s i w) (values (vec-ref ref (fx+ ai 1)) (fx+ off 1) 0))
+          ((ref-line-eq? ref (fx- ai 1) nref s i w) (values (vec-ref ref (fx- ai 1)) (fx- off 1) 0))
+          (t (values (sub s i end) off (fx+ miss 1))))
+        (cond
+          ((or (fx< k 0) (fx>= end n))
+           (fill-rev-str acc (vec-make (fx+ cnt 1) tok) (fx- cnt 1)))
+          ((fx>= m2 16)
+           (split-lines-loop s end n (cons tok acc) (fx+ cnt 1)))
+          (t (split-share-loop s end n ref nref off2 m2 (cons tok acc) (fx+ cnt 1)))))))
+
+  ;; Number of lines split-lines returns for s[i..n), counted without allocating (fast 7-byte LF run skip).
+  (def- count-lines ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i n) acc)
+      ((and (fx<= (fx+ i 7) n) (fx= (bytes-u56-at s i) 2825788001487370))
+       (count-lines s (fx+ i 7) n (fx+ acc 7)))
+      (t
+       (let ((k (bytes-find-byte s i 10)))
+         (if (fx< k 0) (fx+ acc 1) (count-lines s (fx+ k 1) n (fx+ acc 1)))))))
+
+  ;; Token class of a byte via 128-byte ASCII table: 0 word ([A-Za-z0-9_] and >=128), 1 whitespace, 2 other.
+  (def- byte-class ((b i64)) -> i64
+    (if (fx>= b 128)
+      0
+      (fx- (byte "22222222211111222222222222222222122222222222222200000000002222222000000000000000000000000002222020000000000000000000000000022222" b) 48)))
+
+  ;; End of the token of class k starting at i: runs for words and whitespace, a single byte otherwise.
+  (def- word-end ((s str) (i i64) (n i64) (k i64)) -> i64
+    (if (or (fx= k 2) (fx>= i n) (not (fx= (byte-class (byte s i)) k))) i (word-end s (fx+ i 1) n k)))
+
+  ;; Word tokens of s: runs of word bytes, runs of whitespace and single other bytes; they concatenate back to s.
+  (def split-words ((s str)) -> (vec str)
+    (let ((n (len s)))
+      (if (fx= n 0) (vec) (split-words-loop s 0 n nil 0))))
+
+  ;; Collects word tokens of s[i..n) onto a counted reversed list, then fills the flat vector via fill-rev-str.
+  (def- split-words-loop ((s str) (i i64) (n i64) (acc (list str)) (cnt i64)) -> (vec str)
+    (if (fx>= i n)
+      (if (fx= cnt 0) (vec) (fill-rev-str (cdr acc) (vec-make cnt (car acc)) (fx- cnt 2)))
+      (let* ((k (byte-class (byte s i)))
+             (e (word-end s (fx+ i 1) n k)))
+        (split-words-loop s e n (cons (sub s i e) acc) (fx+ cnt 1)))))
+
+  ;; Number of word tokens of s[i..n), counted without allocating.
+  (def- count-words ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (count-words s (word-end s (fx+ i 1) n (byte-class (byte s i))) n (fx+ acc 1))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Edit scripts and change boxes from marks
+  ;; ---------------------------------------------------------------------------
+
+  ;; First index k >= i (k < n) whose mark at base + k is clear, or n.
+  (def- run-end ((mk u8-vec) (base i64) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (u8-vec-ref mk (fx+ base i)) 0)) i (run-end mk base (fx+ i 1) n)))
+
+  ;; Length of the run of unmarked token pairs starting at (i, j).
+  (def- same-run ((mk u8-vec) (na i64) (nb i64) (i i64) (j i64) (k i64)) -> i64
+    (if (and (fx< i na) (fx< j nb) (fx= (u8-vec-ref mk (fx+ 1 i)) 0) (fx= (u8-vec-ref mk (fx+ (fx+ na 3) j)) 0))
+      (same-run mk na nb (fx+ i 1) (fx+ j 1) (fx+ k 1))
+      k))
+
+  ;; Edit script read off the marks: at each point a Delete run, then an Insert run, else a Same run.
+  (def- build-edits ((mk u8-vec) (na i64) (nb i64) (i i64) (j i64) (acc (list Edit))) -> (list Edit)
+    (cond
+      ((and (fx>= i na) (fx>= j nb)) (reverse acc))
+      ((and (fx< i na) (fx= (u8-vec-ref mk (fx+ 1 i)) 1))
+       (let ((e (run-end mk 1 i na)))
+         (build-edits mk na nb e j (cons (Delete i j (fx- e i)) acc))))
+      ((and (fx< j nb) (fx= (u8-vec-ref mk (fx+ (fx+ na 3) j)) 1))
+       (let ((e (run-end mk (fx+ na 3) j nb)))
+         (build-edits mk na nb i e (cons (Insert i j (fx- e j)) acc))))
+      (t
+       (let ((k (same-run mk na nb i j 0)))
+         (if (fx= k 0)
+           (reverse (if (fx< i na) (cons (Delete i j (fx- na i)) acc) (cons (Insert i j (fx- nb j)) acc)))
+           (build-edits mk na nb (fx+ i k) (fx+ j k) (cons (Same i j k) acc)))))))
+
+  ;; Change boxes read directly off the marks vector (swapped=t swaps (x,y) to (y,x) for merge3 base-first boxes).
+  (def- marks-changes ((mk u8-vec) (na i64) (nb i64) (i i64) (j i64) (swapped bool) (acc (list DBox))) -> (list DBox)
+    (cond
+      ((and (fx>= i na) (fx>= j nb)) (reverse acc))
+      ((and (fx< i na) (fx< j nb) (fx= (u8-vec-ref mk (fx+ 1 i)) 0) (fx= (u8-vec-ref mk (fx+ (fx+ na 3) j)) 0))
+       (let ((k (same-run mk na nb (fx+ i 1) (fx+ j 1) 1)))
+         (marks-changes mk na nb (fx+ i k) (fx+ j k) swapped acc)))
+      (t
+       (let* ((ei (if (and (fx< i na) (fx= (u8-vec-ref mk (fx+ 1 i)) 1)) (run-end mk 1 (fx+ i 1) na) i))
+              (ej (if (and (fx< j nb) (fx= (u8-vec-ref mk (fx+ (fx+ na 3) j)) 1)) (run-end mk (fx+ na 3) (fx+ j 1) nb) j))
+              (box (if swapped (make-dbox j ej i ei) (make-dbox i ei j ej))))
+         (marks-changes mk na nb ei ej swapped (cons box acc))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Diff entry points
+  ;; ---------------------------------------------------------------------------
+
+  ;; Runs Myers, patience, or GNU diff search on a and b, returning the shifted marks vector or Err.
+  (def- diff-marks ((lim DiffLimits) (a (vec str)) (b (vec str)) (mode i64) (h i64)) -> (res/Result u8-vec str)
+    (let ((na (len a))
+          (nb (len b))
+          (ml (difflimits-max-lines lim)))
+      (if (or (fx> na ml) (fx> nb ml))
+        (res/Err "diff: input exceeds max-lines")
+        (let* ((ids (intern-all a b))
+               (rg (if (fx= mode 2) (gnu-region a b ids (imax h 0)) (make-dbox 0 na 0 nb)))
+               (md (difflimits-max-edit-d lim))
+               (mw (difflimits-max-work lim))
+               ((mk !u8-vec) (cond
+                               ((fx= mode 1) (patience-marks md mw ids na nb))
+                               ((fx= mode 2) (gnu-marks md mw ids na nb rg))
+                               (t (myers-marks md mw ids na nb))))
+               (st (u8-vec-ref mk (fx- (len mk) 1))))
+          (cond
+            ((fx= st 1) (res/Err "diff: search exceeds max-work"))
+            ((fx= st 2) (res/Err "diff: edit distance exceeds max-edit-d"))
+            ((fx= st 3) (res/Err "diff: internal error"))
+            (t
+             (let* ((m2 (shift-all ids na rg mk))
+                    (dd (u8-vec-sum m2)))
+               (if (fx> dd md)
+                 (res/Err "diff: edit distance exceeds max-edit-d")
+                 (res/Ok m2)))))))))
+
+  ;; Edit script between token vectors a and b: mode 0 exact Myers, 1 patience anchors, 2 GNU diff with horizon h.
+  (def- diff-core ((lim DiffLimits) (a (vec str)) (b (vec str)) (mode i64) (h i64)) -> (res/Result Diff str)
+    (ok-let ((m2 (diff-marks lim a b mode h)))
+      (res/Ok (make-diff a b (build-edits m2 (len a) (len b) 0 0 nil)))))
+
+  ;; Exact shortest edit script (Myers) between two token vectors.
+  (def diff-tokens ((lim DiffLimits) (a (vec str)) (b (vec str))) -> (res/Result Diff str)
+    (diff-core lim a b 0 0))
+
+  ;; Patience diff between two token vectors: unique common tokens anchor the script, Myers fills the gaps.
+  (def diff-tokens-patience ((lim DiffLimits) (a (vec str)) (b (vec str))) -> (res/Result Diff str)
+    (diff-core lim a b 1 0))
+
+  ;; True when text s has more than ml lines (O(1) fast check when byte length <= ml; stops early past ml).
+  (def- lines-over-p ((s str) (ml i64)) -> bool
+    (or (fx< ml 0) (and (fx> (len s) ml) (fx< (count-lines-lim s 0 (len s) ml 0) 0))))
+
+  ;; True when text s has more than ml word tokens (O(1) fast check when byte length <= ml).
+  (def- words-over-p ((s str) (ml i64)) -> bool
+    (or (fx< ml 0) (and (fx> (len s) ml) (fx> (count-words s 0 (len s) 0) ml))))
+
+  ;; True when edit-distance and work limits admit a zero-cost identical-input fast path.
+  (def- limits-nonneg-p ((lim DiffLimits)) -> bool
+    (and (fx>= (difflimits-max-edit-d lim) 0) (fx>= (difflimits-max-work lim) 0)))
+
+  ;; Line diff under lim in mode with horizon h (see diff-core); checks line counts before allocating lines.
+  (def- diff-lines-mode ((lim DiffLimits) (a str) (b str) (mode i64) (h i64)) -> (res/Result Diff str)
+    (let ((ml (difflimits-max-lines lim)))
+      (cond
+        ((or (lines-over-p a ml) (lines-over-p b ml)) (res/Err "diff: input exceeds max-lines"))
+        ((and (limits-nonneg-p lim) (equal a b))
+         (let ((va (split-lines a)))
+           (res/Ok (make-diff va va (if (fx= (len va) 0) nil (list (Same 0 0 (len va))))))))
+        (t
+         (let* ((va (split-lines a))
+                (vb (split-lines-sharing b va)))
+           (diff-core lim va vb mode h))))))
+
+  ;; Exact shortest line edit script (Myers) between two texts under lim.
+  (def diff-lines-with ((lim DiffLimits) (a str) (b str)) -> (res/Result Diff str)
+    (diff-lines-mode lim a b 0 0))
+
+  ;; Exact shortest line edit script (Myers) between two texts under the default limits.
+  (def diff-lines ((a str) (b str)) -> (res/Result Diff str)
+    (diff-lines-mode (default-limits) a b 0 0))
+
+  ;; Patience line diff under lim.
+  (def diff-lines-patience-with ((lim DiffLimits) (a str) (b str)) -> (res/Result Diff str)
+    (diff-lines-mode lim a b 1 0))
+
+  ;; Patience line diff under the default limits.
+  (def diff-lines-patience ((a str) (b str)) -> (res/Result Diff str)
+    (diff-lines-mode (default-limits) a b 1 0))
+
+  ;; GNU diff's own line script, as `diff --horizon-lines=h` computes it (plain `diff -U n` uses horizon n): not
+  ;; always the shortest, since GNU discards lines with no match or very many matches, but byte-identical output.
+  (def diff-lines-gnu-with ((lim DiffLimits) (h i64) (a str) (b str)) -> (res/Result Diff str)
+    (diff-lines-mode lim a b 2 h))
+
+  ;; Word diff under lim (tokens of split-words; max-lines bounds the tokens per side).
+  (def diff-words-with ((lim DiffLimits) (a str) (b str)) -> (res/Result Diff str)
+    (let ((ml (difflimits-max-lines lim)))
+      (cond
+        ((or (words-over-p a ml) (words-over-p b ml)) (res/Err "diff: input exceeds max-lines"))
+        ((and (limits-nonneg-p lim) (equal a b))
+         (let ((va (split-words a)))
+           (res/Ok (make-diff va va (if (fx= (len va) 0) nil (list (Same 0 0 (len va))))))))
+        (t (diff-core lim (split-words a) (split-words b) 0 0)))))
+
+  ;; Exact shortest word edit script between two texts under the default limits.
+  (def diff-words ((a str) (b str)) -> (res/Result Diff str)
+    (diff-words-with (default-limits) a b))
+
+  ;; Insertions plus deletions of the script, in tokens.
+  (def diff-distance ((d Diff)) -> i64
+    (distance-loop (diff-edits d) 0))
+
+  ;; Sum of the Delete and Insert run lengths of es plus acc.
+  (def- distance-loop ((es (list Edit)) (acc i64)) -> i64
+    (if (null es)
+      acc
+      (distance-loop (cdr es)
+                     (match (car es)
+                       ((Same _a _b _n) acc)
+                       ((Delete _a _b n) (fx+ acc n))
+                       ((Insert _a _b n) (fx+ acc n))))))
+
+  ;; Rebuilds b by replaying the script on a (Same runs copy a's tokens, Insert runs b's); Err when a run is out of
+  ;; order, out of range or keeps differing tokens, or the result would pass 64 MiB. Checks a script.
+  (def diff-apply-edits ((d Diff)) -> (res/Result str str)
+    (let ((a (diff-a d))
+          (b (diff-b d))
+          (es (diff-edits d)))
+      (ok-let ((n (replay-check a b es 0 0 0)))
+        (sized-str (replay-emit a b es (strbuf-new (fx+ n 1))) n))))
+
+  ;; Contents of sb when it holds exactly the n bytes its size pass computed, otherwise an internal error.
+  (def- sized-str ((sb !strbuf) (n i64)) -> (res/Result str str)
+    (if (fx= (strbuf-len sb) n) (res/Ok (strbuf-to-str sb)) (res/Err "diff: internal error")))
+
+  ;; True when n > 0 and [i, i + n) lies inside [0, lim0), compared without fixnum overflow.
+  (def- span-ok ((i i64) (n i64) (lim0 i64)) -> bool
+    (and (fx>= i 0) (fx> n 0) (fx<= i lim0) (fx<= n (fx- lim0 i))))
+
+  ;; Validates es from positions (i, j) and sums the bytes it emits into acc, failing once that passes 64 MiB.
+  (def- replay-check ((a (vec str)) (b (vec str)) (es (list Edit)) (i i64) (j i64) (acc i64)) -> (res/Result i64 str)
+    (cond
+      ((fx> acc (max-str-bytes)) (res/Err (out-msg)))
+      ((null es) (if (and (fx= i (len a)) (fx= j (len b))) (res/Ok acc) (res/Err "diff: script does not cover input")))
+      (t
+       (match (car es)
+         ((Same x y n)
+          (if (and (fx= x i) (fx= y j) (span-ok i n (len a)) (span-ok j n (len b)) (same-toks a b i j n))
+            (replay-check a b (cdr es) (fx+ i n) (fx+ j n) (bytes-range-cap a i (fx+ i n) acc (max-str-bytes)))
+            (res/Err "diff: invalid Same run")))
+         ((Delete x y n)
+          (if (and (fx= x i) (fx= y j) (span-ok i n (len a)))
+            (replay-check a b (cdr es) (fx+ i n) j acc)
+            (res/Err "diff: invalid Delete run")))
+         ((Insert x y n)
+          (if (and (fx= x i) (fx= y j) (span-ok j n (len b)))
+            (replay-check a b (cdr es) i (fx+ j n) (bytes-range-cap b j (fx+ j n) acc (max-str-bytes)))
+            (res/Err "diff: invalid Insert run")))))))
+
+  ;; Appends the tokens a validated script emits.
+  (def- replay-emit ((a (vec str)) (b (vec str)) (es (list Edit)) (sb !strbuf)) -> !strbuf
+    (if (null es)
+      sb
+      (match (car es)
+        ((Same x _y n) (replay-emit a b (cdr es) (join-range-loop a x (fx+ x n) sb)))
+        ((Delete _x _y _n) (replay-emit a b (cdr es) sb))
+        ((Insert _x y n) (replay-emit a b (cdr es) (join-range-loop b y (fx+ y n) sb))))))
+
+  ;; True when a[i..i+n) equals b[j..j+n).
+  (def- same-toks ((a (vec str)) (b (vec str)) (i i64) (j i64) (n i64)) -> bool
+    (cond
+      ((fx= n 0) t)
+      ((equal (vec-ref a i) (vec-ref b j)) (same-toks a b (fx+ i 1) (fx+ j 1) (fx- n 1)))
+      (t nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; GNU unified diff: build, render
+  ;; ---------------------------------------------------------------------------
+
+  ;; One hunk body line: context, deleted or added text with its terminator ("\n" is absent only on a last line).
+  (data HLine (HCtx (text str)) (HDel (text str)) (HAdd (text str)))
+
+  ;; One hunk: header numbers as printed (the start of an empty range is the line before it), the section heading
+  ;; after the closing "@@" (empty for GNU diff) and the body lines.
+  (struct Hunk (old-start i64) (old-count i64) (new-start i64) (new-count i64) (heading str) (lines (list HLine)))
+
+  ;; A single-file unified diff: the text after "--- " and "+++ " and the hunks in order.
+  (struct Patch (old-label str) (new-label str) (hunks (list Hunk)))
+
+  ;; Length of the Insert run that directly follows (a Delete), or 0.
+  (def- next-insert ((es (list Edit))) -> i64
+    (if (null es)
+      0
+      (match (car es)
+        ((Insert _a _b n) n)
+        ((Same _a _b _n) 0)
+        ((Delete _a _b _n) 0))))
+
+  ;; Change records of a script in order: a[x0..x1) replaced by b[y0..y1), a Delete merged with the Insert after it.
+  (def- edits-changes ((es (list Edit)) (acc (list DBox))) -> (list DBox)
+    (if (null es)
+      (reverse acc)
+      (match (car es)
+        ((Same _a _b _n) (edits-changes (cdr es) acc))
+        ((Insert a b n) (edits-changes (cdr es) (cons (make-dbox a a b (fx+ b n)) acc)))
+        ((Delete a b n)
+         (let ((ins (next-insert (cdr es))))
+           (edits-changes (if (fx> ins 0) (cdr (cdr es)) (cdr es)) (cons (make-dbox a (fx+ a n) b (fx+ b ins)) acc)))))))
+
+  ;; Splits off the changes of the hunk starting with the head of cs: the next change joins while fewer than
+  ;; 2 * ctx + 1 unchanged lines separate it (GNU find_hunk); returns the group reversed and the rest.
+  (def- take-group ((cs (list DBox)) (ctx i64) (acc (list DBox))) -> (values (list DBox) (list DBox))
+    (if (or (null cs) (and (pairp acc) (fx>= (fx- (dbox-x0 (car cs)) (dbox-x1 (car acc))) (fx+ (fx* 2 ctx) 1))))
+      (values acc cs)
+      (take-group (cdr cs) ctx (cons (car cs) acc))))
+
+  ;; Body lines of a hunk: for each change, the context up to it, its deleted lines, then its added lines.
+  (def- hunk-body ((a (vec str)) (b (vec str)) (cs (list DBox)) (p0 i64) (e0 i64) (acc (list HLine))) -> (list HLine)
+    (if (null cs)
+      (reverse (push-lines a p0 e0 0 acc))
+      (let ((c (car cs)))
+        (hunk-body a b (cdr cs) (dbox-x1 c) e0
+                   (push-lines b (dbox-y0 c) (dbox-y1 c) 2
+                               (push-lines a (dbox-x0 c) (dbox-x1 c) 1 (push-lines a p0 (dbox-x0 c) 0 acc)))))))
+
+  ;; Prepends v[i..e) to acc as context (kind 0), deleted (1) or added (2) lines.
+  (def- push-lines ((v (vec str)) (i i64) (e i64) (kind i64) (acc (list HLine))) -> (list HLine)
+    (if (fx>= i e)
+      acc
+      (push-lines v (fx+ i 1) e kind
+                  (cons (cond ((fx= kind 0) (HCtx (vec-ref v i))) ((fx= kind 1) (HDel (vec-ref v i))) (t (HAdd (vec-ref v i))))
+                        acc))))
+
+  ;; Hunk built from a group of changes (in order, with precomputed last box) and ctx lines of context.
+  (def- make-group-hunk ((a (vec str)) (b (vec str)) (cs (list DBox)) (last DBox) (ctx i64)) -> Hunk
+    (let* ((first (car cs))
+           (s0 (imax (fx- (dbox-x0 first) ctx) 0))
+           (s1 (imax (fx- (dbox-y0 first) ctx) 0))
+           (e0 (imin (fx+ (dbox-x1 last) ctx) (len a)))
+           (e1 (imin (fx+ (dbox-y1 last) ctx) (len b)))
+           (oc (fx- e0 s0))
+           (nc (fx- e1 s1)))
+      (make-hunk (if (fx= oc 0) s0 (fx+ s0 1)) oc (if (fx= nc 0) s1 (fx+ s1 1)) nc "" (hunk-body a b cs s0 e0 nil))))
+
+  ;; Hunks of the changes cs in order, prepended to acc.
+  (def- make-hunks ((a (vec str)) (b (vec str)) (cs (list DBox)) (ctx i64) (acc (list Hunk))) -> (list Hunk)
+    (if (null cs)
+      (reverse acc)
+      (bind ((g (list DBox)) (rest (list DBox)))
+            (take-group cs ctx nil)
+        (make-hunks a b rest ctx (cons (make-group-hunk a b (reverse g) (car g) ctx) acc)))))
+
+  ;; Smaller of two fixnums.
+  (def- imin ((x i64) (y i64)) -> i64
+    (if (fx< x y) x y))
+
+  ;; Larger of two fixnums.
+  (def- imax ((x i64) (y i64)) -> i64
+    (if (fx> x y) x y))
+
+  ;; True when the runs of es tile a[i..na) and b[j..nb) in order with positive lengths (token equality unchecked).
+  (def- script-ok ((es (list Edit)) (i i64) (j i64) (na i64) (nb i64)) -> bool
+    (if (null es)
+      (and (fx= i na) (fx= j nb))
+      (match (car es)
+        ((Same x y n) (if (and (fx= x i) (fx= y j) (span-ok i n na) (span-ok j n nb)) (script-ok (cdr es) (fx+ i n) (fx+ j n) na nb) nil))
+        ((Delete x y n) (if (and (fx= x i) (fx= y j) (span-ok i n na)) (script-ok (cdr es) (fx+ i n) j na nb) nil))
+        ((Insert x y n) (if (and (fx= x i) (fx= y j) (span-ok j n nb)) (script-ok (cdr es) i (fx+ j n) na nb) nil)))))
+
+  ;; Unified patch of a line diff with ctx context lines (negative acts as 0, above 2^30 as 2^30), grouped exactly as
+  ;; GNU diff -U; Err for a label holding a newline, a script that does not tile both token vectors, or non-line tokens.
+  (def diff-to-patch ((d Diff) (old-label str) (new-label str) (ctx i64)) -> (res/Result Patch str)
+    (let ((a (diff-a d))
+          (b (diff-b d)))
+      (cond
+        ((or (has-nl old-label) (has-nl new-label)) (res/Err "diff: label contains a newline"))
+        ((not (script-ok (diff-edits d) 0 0 (len a) (len b))) (res/Err "diff: invalid edit script"))
+        ((not (and (valid-lines-vec a 0 (len a)) (valid-lines-vec b 0 (len b))))
+         (res/Err "diff: diff-to-patch requires line tokens"))
+        (t
+         (res/Ok (make-patch old-label new-label
+                             (make-hunks a b (edits-changes (diff-edits d) nil) (imin (imax ctx 0) 1073741824) nil)))))))
+
+  ;; True when s holds a newline byte.
+  (def- has-nl ((s str)) -> bool
+    (fx>= (bytes-find-byte s 0 10) 0))
+
+  ;; True when tx is one non-empty line with no newline byte before its final byte.
+  (def- valid-line-p ((tx str)) -> bool
+    (let ((n (len tx)))
+      (if (fx= n 0)
+        nil
+        (let ((k (bytes-find-byte tx 0 10)))
+          (or (fx< k 0) (fx= k (fx- n 1)))))))
+
+  ;; True when v[i..n) is a valid line vector (each element is one non-empty line and all but the last end with "\n").
+  (def- valid-lines-vec ((v (vec str)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((tx (vec-ref v i)))
+        (if (and (valid-line-p tx) (or (fx= i (fx- n 1)) (terminated-p tx)))
+          (valid-lines-vec v (fx+ i 1) n)
+          nil))))
+
+  ;; GNU's marker printed after a line that lacks its final newline.
+  (def- nonl-marker () -> str
+    "\n\\ No newline at end of file\n")
+
+  ;; True when tx ends with a newline.
+  (def- terminated-p ((tx str)) -> bool
+    (and (fx> (len tx) 0) (fx= (byte tx (fx- (len tx) 1)) 10)))
+
+  ;; Text of a hunk body line.
+  (def- hline-text ((hl HLine)) -> str
+    (match hl
+      ((HCtx tx) tx)
+      ((HDel tx) tx)
+      ((HAdd tx) tx)))
+
+  ;; Rendered size of hunk lines hl plus acc (prefix byte, text and any no-newline marker), clamped past cap,
+  ;; or Err when a line is empty or contains an embedded newline.
+  (def- lines-size ((hl (list HLine)) (acc i64) (cap i64)) -> (res/Result i64 str)
+    (if (null hl)
+      (res/Ok acc)
+      (let ((tx (hline-text (car hl))))
+        (if (not (valid-line-p tx))
+          (res/Err "diff: invalid hunk line text")
+          (let ((next (if (fx> acc cap)
+                        acc
+                        (fx+ acc (fx+ (fx+ 1 (len tx)) (if (terminated-p tx) 0 29))))))
+            (lines-size (cdr hl) next cap))))))
+
+  ;; Rendered size of the "@@ -o +n @@heading" line of h, its newline included, with zero allocations.
+  (def- hunk-head-size ((h Hunk)) -> i64
+    (fx+ (fx+ (range-len (hunk-old-start h) (hunk-old-count h)) (range-len (hunk-new-start h) (hunk-new-count h)))
+         (fx+ 10 (len (hunk-heading h)))))
+
+  ;; Rendered size of hunks hs plus acc (clamped past cap), or Err for a negative range, heading newline or bad line.
+  (def- hunks-size ((hs (list Hunk)) (acc i64) (cap i64)) -> (res/Result i64 str)
+    (if (null hs)
+      (res/Ok acc)
+      (let ((h (car hs)))
+        (cond
+          ((or (fx< (hunk-old-start h) 0) (fx< (hunk-old-count h) 0) (fx< (hunk-new-start h) 0) (fx< (hunk-new-count h) 0))
+           (res/Err "diff: negative hunk range"))
+          ((has-nl (hunk-heading h)) (res/Err "diff: hunk heading contains a newline"))
+          (t
+           (let ((n0 (if (fx> acc cap) acc (fx+ acc (hunk-head-size h)))))
+             (match (lines-size (hunk-lines h) n0 cap)
+               ((res/Err e) (res/Err e))
+               ((res/Ok n1) (hunks-size (cdr hs) n1 cap)))))))))
+
+  ;; Appends one body line with its prefix byte, adding GNU's marker after a line without a final newline.
+  (def- push-hline ((sb !strbuf) (pfx i64) (tx str)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! sb pfx) tx)))
+      (if (terminated-p tx) s1 (strbuf-push-str! s1 (nonl-marker)))))
+
+  ;; Appends hunk body lines.
+  (def- render-lines ((sb !strbuf) (hl (list HLine))) -> !strbuf
+    (if (null hl)
+      sb
+      (render-lines (match (car hl)
+                      ((HCtx tx) (push-hline sb 32 tx))
+                      ((HDel tx) (push-hline sb 45 tx))
+                      ((HAdd tx) (push-hline sb 43 tx)))
+                    (cdr hl))))
+
+  ;; Decimal digit count of non-negative integer n.
+  (def- dec-len ((n i64)) -> i64
+    (cond
+      ((fx< n 10) 1)
+      ((fx< n 100) 2)
+      ((fx< n 1000) 3)
+      ((fx< n 10000) 4)
+      ((fx< n 100000) 5)
+      ((fx< n 1000000) 6)
+      (t (fx+ 6 (dec-len (fx/ n 1000000))))))
+
+  ;; Rendered byte length of a hunk range ("s" when c == 1, else "s,c").
+  (def- range-len ((s i64) (c i64)) -> i64
+    (if (fx= c 1) (dec-len s) (fx+ (fx+ (dec-len s) 1) (dec-len c))))
+
+  ;; Appends a hunk range ("s" or "s,c") to sb without allocating temporary strings.
+  (def- push-range ((sb !strbuf) (s i64) (c i64)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-i64! sb s)))
+      (if (fx= c 1) s1 (strbuf-push-i64! (strbuf-push-byte! s1 44) c))))
+
+  ;; Appends each hunk: its "@@ -o +n @@" header (plus heading) piece by piece, then its body.
+  (def- render-hunks ((sb !strbuf) (hs (list Hunk))) -> !strbuf
+    (if (null hs)
+      sb
+      (let* ((h (car hs))
+             ((s1 !strbuf) (strbuf-push-str! sb "@@ -"))
+             ((s2 !strbuf) (push-range s1 (hunk-old-start h) (hunk-old-count h)))
+             ((s3 !strbuf) (strbuf-push-str! s2 " +"))
+             ((s4 !strbuf) (push-range s3 (hunk-new-start h) (hunk-new-count h)))
+             ((s5 !strbuf) (sb-push s4 " @@" (hunk-heading h) "\n")))
+        (render-hunks (render-lines s5 (hunk-lines h)) (cdr hs)))))
+
+  ;; Rendered size of lines v[i..e) with 1-byte prefix and optional no-newline marker, clamped past cap.
+  (def- vec-lines-size ((v (vec str)) (i i64) (e i64) (acc i64) (cap i64)) -> i64
+    (if (or (fx>= i e) (fx> acc cap))
+      acc
+      (let ((tx (vec-ref v i)))
+        (vec-lines-size v (fx+ i 1) e (fx+ acc (fx+ (fx+ 1 (len tx)) (if (terminated-p tx) 0 29))) cap))))
+
+  ;; Rendered size of a hunk body built directly from change boxes cs inside [p0..e0), clamped past cap.
+  (def- direct-body-size ((a (vec str)) (b (vec str)) (cs (list DBox)) (p0 i64) (e0 i64) (acc i64) (cap i64)) -> i64
+    (cond
+      ((fx> acc cap) acc)
+      ((null cs) (vec-lines-size a p0 e0 acc cap))
+      (t
+       (let* ((c (car cs))
+              (n1 (vec-lines-size a p0 (dbox-x0 c) acc cap))
+              (n2 (vec-lines-size a (dbox-x0 c) (dbox-x1 c) n1 cap))
+              (n3 (vec-lines-size b (dbox-y0 c) (dbox-y1 c) n2 cap)))
+         (direct-body-size a b (cdr cs) (dbox-x1 c) e0 n3 cap)))))
+
+  ;; Rendered size of all hunk groups for change boxes cs, clamped past cap.
+  (def- direct-groups-size ((a (vec str)) (b (vec str)) (cs (list DBox)) (ctx i64) (acc i64) (cap i64)) -> i64
+    (if (or (null cs) (fx> acc cap))
+      acc
+      (bind ((g (list DBox)) (rest (list DBox)))
+            (take-group cs ctx nil)
+        (let* ((ord (reverse g))
+               (first (car ord))
+               (last (car g))
+               (s0 (imax (fx- (dbox-x0 first) ctx) 0))
+               (s1 (imax (fx- (dbox-y0 first) ctx) 0))
+               (e0 (imin (fx+ (dbox-x1 last) ctx) (len a)))
+               (e1 (imin (fx+ (dbox-y1 last) ctx) (len b)))
+               (oc (fx- e0 s0))
+               (nc (fx- e1 s1))
+               (os (if (fx= oc 0) s0 (fx+ s0 1)))
+               (ns (if (fx= nc 0) s1 (fx+ s1 1)))
+               (n0 (fx+ acc (fx+ 10 (fx+ (range-len os oc) (range-len ns nc)))))
+               (n1 (direct-body-size a b ord s0 e0 n0 cap)))
+          (direct-groups-size a b rest ctx n1 cap)))))
+
+  ;; Appends lines v[i..e) with prefix byte pfx directly to sb.
+  (def- push-vec-lines ((sb !strbuf) (v (vec str)) (i i64) (e i64) (pfx i64)) -> !strbuf
+    (if (fx>= i e)
+      sb
+      (push-vec-lines (push-hline sb pfx (vec-ref v i)) v (fx+ i 1) e pfx)))
+
+  ;; Renders one hunk body directly from change boxes cs inside [p0..e0).
+  (def- direct-render-body ((sb !strbuf) (a (vec str)) (b (vec str)) (cs (list DBox)) (p0 i64) (e0 i64)) -> !strbuf
+    (if (null cs)
+      (push-vec-lines sb a p0 e0 32)
+      (let* ((c (car cs))
+             ((s1 !strbuf) (push-vec-lines sb a p0 (dbox-x0 c) 32))
+             ((s2 !strbuf) (push-vec-lines s1 a (dbox-x0 c) (dbox-x1 c) 45))
+             ((s3 !strbuf) (push-vec-lines s2 b (dbox-y0 c) (dbox-y1 c) 43)))
+        (direct-render-body s3 a b (cdr cs) (dbox-x1 c) e0))))
+
+  ;; Renders all hunk groups for change boxes cs directly into sb.
+  (def- direct-render-groups ((sb !strbuf) (a (vec str)) (b (vec str)) (cs (list DBox)) (ctx i64)) -> !strbuf
+    (if (null cs)
+      sb
+      (bind ((g (list DBox)) (rest (list DBox)))
+            (take-group cs ctx nil)
+        (let* ((ord (reverse g))
+               (first (car ord))
+               (last (car g))
+               (s0 (imax (fx- (dbox-x0 first) ctx) 0))
+               (s1 (imax (fx- (dbox-y0 first) ctx) 0))
+               (e0 (imin (fx+ (dbox-x1 last) ctx) (len a)))
+               (e1 (imin (fx+ (dbox-y1 last) ctx) (len b)))
+               (oc (fx- e0 s0))
+               (nc (fx- e1 s1))
+               (os (if (fx= oc 0) s0 (fx+ s0 1)))
+               (ns (if (fx= nc 0) s1 (fx+ s1 1)))
+               ((s1b !strbuf) (strbuf-push-str! sb "@@ -"))
+               ((s2b !strbuf) (push-range s1b os oc))
+               ((s3b !strbuf) (strbuf-push-str! s2b " +"))
+               ((s4b !strbuf) (push-range s3b ns nc))
+               ((s5b !strbuf) (strbuf-push-str! s4b " @@\n")))
+          (direct-render-groups (direct-render-body s5b a b ord s0 e0) a b rest ctx)))))
+
+  ;; Appends the "--- old" and "+++ new" header lines of p.
+  (def- push-header ((sb !strbuf) (p Patch)) -> !strbuf
+    (sb-push sb "--- " (patch-old-label p) "\n" "+++ " (patch-new-label p) "\n"))
+
+  ;; GNU unified text of p (nothing at all when p has no hunks). The exact size is computed first, so the text is
+  ;; built only when it fits max-bytes (capped at 64 MiB); Err for a newline in a label or heading.
+  (def unified-render ((p Patch) (max-bytes i64)) -> (res/Result str str)
+    (cond
+      ((null (patch-hunks p)) (res/Ok ""))
+      ((or (has-nl (patch-old-label p)) (has-nl (patch-new-label p))) (res/Err "diff: label contains a newline"))
+      (t
+       (let ((cap (imin (imax max-bytes 0) (max-str-bytes))))
+         (ok-let ((n (hunks-size (patch-hunks p) (fx+ 10 (fx+ (len (patch-old-label p)) (len (patch-new-label p)))) cap)))
+           (if (fx> n cap)
+             (res/Err (out-msg))
+             (sized-str (render-hunks (push-header (strbuf-new (fx+ n 1)) p) (patch-hunks p)) n)))))))
+
+  ;; GNU `diff -U ctx --label old-label --label new-label` of texts a and b (Myers, or patience when set) under lim.
+  (def unified-format-with ((lim DiffLimits) (ctx i64) (patience bool) (old-label str) (new-label str) (a str) (b str))
+                            -> (res/Result str str)
+    (let ((ml (difflimits-max-lines lim)))
+      (cond
+        ((fx< ctx 0) (res/Err "diff: negative context"))
+        ((or (has-nl old-label) (has-nl new-label))
+         (res/Err "diff: label contains a newline"))
+        ((or (lines-over-p a ml) (lines-over-p b ml)) (res/Err "diff: input exceeds max-lines"))
+        ((and (limits-nonneg-p lim) (equal a b)) (res/Ok ""))
+        (t
+         (let* ((va (split-lines a))
+                (vb (split-lines-sharing b va)))
+           (ok-let ((m2 (diff-marks lim va vb (if patience 1 0) 0)))
+             (let ((cs (marks-changes m2 (len va) (len vb) 0 0 nil nil)))
+               (if (null cs)
+                 (res/Ok "")
+                 (let* ((c (imin (imax ctx 0) 1073741824))
+                        (cap (out-cap lim))
+                        (hdr (fx+ 10 (fx+ (len old-label) (len new-label))))
+                        (n (direct-groups-size va vb cs c hdr cap)))
+                   (if (fx> n cap)
+                     (res/Err (out-msg))
+                     (sized-str (direct-render-groups
+                                  (sb-push (strbuf-new (fx+ n 1)) "--- " old-label "\n" "+++ " new-label "\n")
+                                  va vb cs c)
+                                n)))))))))))
+
+  ;; GNU `diff -u --label old-label --label new-label` of texts a and b: Myers, 3 lines of context, default limits.
+  (def unified-format ((old-label str) (new-label str) (a str) (b str)) -> (res/Result str str)
+    (unified-format-with (default-limits) 3 nil old-label new-label a b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; GNU unified diff: strict parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parsed hunk body: its lines, the offset and line number after it, and whether it ended either side's file.
+  (struct PBody (lines (list HLine)) (next i64) (ln i64) (oe bool) (ne bool))
+
+  ;; Offset just past the line starting at i (its "\n" included), or -1 when the text ends inside the line.
+  (def- line-next ((s str) (i i64)) -> i64
+    (let ((k (bytes-find-byte s i 10)))
+      (if (fx< k 0) -1 (fx+ k 1))))
+
+  ;; Offset of the first "--- " line followed by a "+++ " line from i, -1 when none, -2 when a hunk header comes first.
+  (def- find-header ((s str) (i i64)) -> i64
+    (cond
+      ((fx>= i (len s)) -1)
+      ((string-eq-at s i "@@") -2)
+      (t
+       (let ((nx (line-next s i)))
+         (cond
+           ((fx< nx 0) -1)
+           ((and (string-eq-at s i "--- ") (string-eq-at s nx "+++ ")) i)
+           (t (find-header s nx)))))))
+
+  ;; Single-pass decimal integer scanner accumulating up to 15 digits: (values acc end-pos).
+  (def- parse-num-loop ((s str) (i i64) (lim i64) (acc i64)) -> (values i64 i64)
+    (if (fx>= i lim)
+      (values acc i)
+      (let ((d (fx- (byte s i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9))
+          (parse-num-loop s (fx+ i 1) lim (fx+ (fx* acc 10) d))
+          (values acc i)))))
+
+  ;; Canonical decimal at offset i (no sign, no leading zero, at most 15 digits) and offset after it, or -1 if invalid.
+  (def- parse-num ((s str) (i i64)) -> (values i64 i64)
+    (let ((n (len s)))
+      (if (fx>= i n)
+        (values -1 i)
+        (let ((d0 (fx- (byte s i) 48)))
+          (cond
+            ((or (fx< d0 0) (fx> d0 9)) (values -1 i))
+            ((fx= d0 0)
+             (let ((p1 (fx+ i 1)))
+               (if (and (fx< p1 n) (fx>= (byte s p1) 48) (fx<= (byte s p1) 57))
+                 (values -1 i)
+                 (values 0 p1))))
+            (t
+             (let* ((cap (fx+ i 15))
+                    (lim (if (fx< cap n) cap n)))
+               (bind ((val i64) (e i64)) (parse-num-loop s (fx+ i 1) lim d0)
+                 (if (and (fx< e n) (fx>= (byte s e) 48) (fx<= (byte s e) 57))
+                   (values -1 i)
+                   (values val e))))))))))
+
+  ;; Optional ",count" at offset i: the count (1 when absent, -1 when malformed) and the offset after it.
+  (def- parse-count ((s str) (i i64)) -> (values i64 i64)
+    (if (and (fx< i (len s)) (fx= (byte s i) 44)) (parse-num s (fx+ i 1)) (values 1 i)))
+
+  ;; Error text for patch line ln.
+  (def- line-err ((what str) (ln i64)) -> str
+    (cat "diff: " what " at patch line " (str ln)))
+
+  ;; Applies a "\ No newline at end of file" marker to the last parsed line: strips its newline and records which
+  ;; file sides it ends.
+  (def- apply-marker ((s str) (e i64) (ln i64) (ol i64) (nl i64) (oe bool) (ne bool) (acc (list HLine)))
+                      -> (res/Result PBody str)
+    (if (null acc)
+      (res/Err (line-err "no-newline marker without a line" ln))
+      (let* ((hl (car acc))
+             (tx (hline-text hl))
+             (n (len tx)))
+        (cond
+          ((or (fx= n 0) (not (fx= (byte tx (fx- n 1)) 10)))
+           (res/Err (line-err "repeated no-newline marker" ln)))
+          ((fx= n 1)
+           (res/Err (line-err "no-newline marker on an empty line" ln)))
+          (t
+           (let ((cut (sub tx 0 (fx- n 1))))
+             (match hl
+               ((HCtx _x) (parse-body s e (fx+ ln 1) ol nl t t (cons (HCtx cut) (cdr acc))))
+               ((HDel _x) (parse-body s e (fx+ ln 1) ol nl t ne (cons (HDel cut) (cdr acc))))
+               ((HAdd _x) (parse-body s e (fx+ ln 1) ol nl oe t (cons (HAdd cut) (cdr acc)))))))))))
+
+  ;; Parses hunk body lines from offset i until ol old and nl new lines are read (plus a trailing marker); oe and ne
+  ;; are set once a line without newline ended the old or new file, after which that side takes no more lines.
+  (def- parse-body ((s str) (i i64) (ln i64) (ol i64) (nl i64) (oe bool) (ne bool) (acc (list HLine)))
+                    -> (res/Result PBody str)
+    (let ((n (len s)))
+      (cond
+        ((and (fx= ol 0) (fx= nl 0) (not (and (fx< i n) (fx= (byte s i) 92))))
+         (res/Ok (make-pbody (reverse acc) i ln oe ne)))
+        ((fx>= i n) (res/Err (line-err "hunk is truncated" ln)))
+        (t
+         (let ((e (line-next s i)))
+           (if (fx< e 0)
+             (res/Err (line-err "patch ends without a newline" ln))
+             (case (byte s i)
+               (92
+                (if (and (fx= (byte s (fx+ i 1)) 32) (fx< (fx+ i 2) (fx- e 1)))
+                  (apply-marker s e ln ol nl oe ne acc)
+                  (res/Err (line-err "malformed no-newline marker" ln))))
+               ((32 10)
+                (if (and (fx> ol 0) (fx> nl 0) (not oe) (not ne))
+                  (parse-body s e (fx+ ln 1) (fx- ol 1) (fx- nl 1) oe ne
+                    (cons (HCtx (if (fx= (byte s i) 10) "\n" (sub s (fx+ i 1) e))) acc))
+                  (res/Err (line-err "context line does not fit the hunk" ln))))
+               (45
+                (if (and (fx> ol 0) (not oe))
+                  (parse-body s e (fx+ ln 1) (fx- ol 1) nl oe ne (cons (HDel (sub s (fx+ i 1) e)) acc))
+                  (res/Err (line-err "removed line does not fit the hunk" ln))))
+               (43
+                (if (and (fx> nl 0) (not ne))
+                  (parse-body s e (fx+ ln 1) ol (fx- nl 1) oe ne (cons (HAdd (sub s (fx+ i 1) e)) acc))
+                  (res/Err (line-err "added line does not fit the hunk" ln))))
+               (else (res/Err (line-err "malformed hunk line" ln))))))))))
+
+  ;; Parses the "@@ -os,oc +ns,nc @@heading" line at offset i and its body, then the hunks after it; po and pn are
+  ;; the old and new line indexes reached so far, so hunks must not overlap or go backwards.
+  (def- parse-hunk ((s str) (i i64) (ln i64) (po i64) (pn i64) (acc (list Hunk))) -> (res/Result (list Hunk) str)
+    (let ((e (line-next s i)))
+      (if (fx< e 0)
+        (res/Err (line-err "patch ends without a newline" ln))
+        (bind ((os i64) (i1 i64)) (parse-num s (fx+ i 4))
+          (bind ((oc i64) (i2 i64)) (parse-count s i1)
+            (if (not (string-eq-at s i2 " +"))
+              (res/Err (line-err "malformed hunk header" ln))
+              (bind ((ns i64) (i3 i64)) (parse-num s (fx+ i2 2))
+                (bind ((nc i64) (i4 i64)) (parse-count s i3)
+                  (let ((oi (if (fx= oc 0) os (fx- os 1)))
+                        (ni (if (fx= nc 0) ns (fx- ns 1))))
+                    (cond
+                      ((or (fx< os 0) (fx< oc 0) (fx< ns 0) (fx< nc 0) (not (string-eq-at s i4 " @@")) (fx> (fx+ i4 3) (fx- e 1)))
+                       (res/Err (line-err "malformed hunk header" ln)))
+                      ((and (fx= oc 0) (fx= nc 0)) (res/Err (line-err "empty hunk" ln)))
+                      ((or (fx< oi 0) (fx< ni 0)) (res/Err (line-err "hunk starts at line 0" ln)))
+                      ((or (fx< oi po) (fx< ni pn)) (res/Err (line-err "hunks overlap or are out of order" ln)))
+                      (t
+                       (ok-let ((pb (parse-body s e (fx+ ln 1) oc nc nil nil nil)))
+                         (parse-hunks s (pbody-next pb) (pbody-ln pb) (fx+ oi oc) (fx+ ni nc)
+                                      (or (pbody-oe pb) (pbody-ne pb))
+                                      (cons (make-hunk os oc ns nc (sub s (fx+ i4 3) (fx- e 1)) (pbody-lines pb)) acc))))))))))))))
+
+  ;; Parses the hunks from offset i to the end of the text; eof is set once a hunk ended a file.
+  (def- parse-hunks ((s str) (i i64) (ln i64) (po i64) (pn i64) (eof bool) (acc (list Hunk)))
+                     -> (res/Result (list Hunk) str)
+    (cond
+      ((fx>= i (len s)) (res/Ok (reverse acc)))
+      ((string-eq-at s i "@@ -")
+       (if eof (res/Err (line-err "hunk after the end of a file" ln)) (parse-hunk s i ln po pn acc)))
+      ((string-eq-at s i "--- ") (res/Err (line-err "second file header (multi-file patches are not supported)" ln)))
+      (t (res/Err (line-err "unexpected text after hunk" ln)))))
+
+  ;; Strict parse of a single-file GNU unified diff: an optional preamble, the "--- " and "+++ " header, then hunks
+  ;; whose line counts, order, context prefixes and no-newline markers must all be well formed. "" is the empty patch.
+  (def unified-parse ((text str)) -> (res/Result Patch str)
+    (let ((h (find-header text 0)))
+      (cond
+        ((fx= h -2) (res/Err "diff: hunk before the --- and +++ header"))
+        ((fx= h -1) (if (fx= (len text) 0) (res/Ok (make-patch "" "" nil)) (res/Err "diff: no unified diff header")))
+        (t
+         (let* ((e1 (line-next text h))
+                (e2 (line-next text e1))
+                (ln (fx+ (count-lines text 0 h 0) 1)))
+           (if (fx< e2 0)
+             (res/Err (line-err "patch ends without a newline" (fx+ ln 1)))
+             (ok-let ((hs (parse-hunks text e2 (fx+ ln 2) 0 0 nil nil)))
+               (res/Ok (make-patch (sub text (fx+ h 4) (fx- e1 1)) (sub text (fx+ e1 4) (fx- e2 1)) hs)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; GNU unified diff: zero-substring i64-vec offset two-pass exact applier
+  ;; ---------------------------------------------------------------------------
+
+  ;; Error text for hunk hno (1-based) failing at source line k (0-based).
+  (def- hunk-err ((hno i64) (what str) (k i64)) -> str
+    (cat "diff: hunk " (str hno) " " what " at line " (str (fx+ k 1))))
+
+  ;; Counts lines of s[i..n), returning -1 as soon as count exceeds ml (7-byte SWAR fast skip on LF runs).
+  (def- count-lines-lim ((s str) (i i64) (n i64) (ml i64) (acc i64)) -> i64
+    (cond
+      ((fx> acc ml) -1)
+      ((fx>= i n) acc)
+      ((and (fx<= (fx+ i 7) n) (fx= (bytes-u56-at s i) 2825788001487370))
+       (count-lines-lim s (fx+ i 7) n ml (fx+ acc 7)))
+      (t
+       (let ((k (bytes-find-byte s i 10)))
+         (if (fx< k 0)
+           (if (fx>= acc ml) -1 (fx+ acc 1))
+           (count-lines-lim s (fx+ k 1) n ml (fx+ acc 1)))))))
+
+  ;; Fills offs[idx..nlines] with end-byte offsets of each line of s[i..n) in place.
+  (def- fill-line-offs ((s str) (i i64) (n i64) (idx i64) (offs !i64-vec)) -> i64-vec
+    (if (fx>= i n)
+      (let ((done offs)) done)
+      (let ((k (bytes-find-byte s i 10)))
+        (if (fx< k 0)
+          (let ((done (i64-vec-set offs idx n))) done)
+          (fill-line-offs s (fx+ k 1) n (fx+ idx 1) (i64-vec-set offs idx (fx+ k 1)))))))
+
+  ;; True when source line k of text (described by offs) equals tx byte-for-byte with zero allocation.
+  (def- src-line-eq? ((text str) (offs i64-vec) (nlines i64) (k i64) (tx str)) -> bool
+    (and (fx< k nlines)
+         (let* ((lo (i64-vec-ref offs k))
+                (hi (i64-vec-ref offs (fx+ k 1))))
+           (and (fx= (fx- hi lo) (len tx)) (string-eq-at text lo tx)))))
+
+  ;; Pass 1 validation of one hunk body: returns (values ok k n total last-open bad-open err) with zero allocations.
+  (def- ap-check-body ((text str) (offs i64-vec) (nlines i64) (hl (list HLine)) (rev bool) (hno i64) (k i64) (n i64)
+                       (total i64) (cap i64) (lo bool) (bo bool))
+                      -> (values bool i64 i64 i64 bool bool str)
+    (if (null hl)
+      (values t k n total lo bo "")
+      (match (car hl)
+        ((HCtx tx)
+         (cond
+           ((not (valid-line-p tx)) (values nil 0 0 0 nil nil "diff: invalid hunk line text"))
+           ((src-line-eq? text offs nlines k tx)
+            (ap-check-body text offs nlines (cdr hl) rev hno (fx+ k 1) (fx+ n 1)
+              (if (fx> total cap) total (fx+ total (len tx))) cap (not (terminated-p tx)) (or bo lo)))
+           (t (values nil 0 0 0 nil nil (hunk-err hno "context does not match" k)))))
+        ((HDel tx) (ap-check-line text offs nlines (cdr hl) rev hno k n total cap lo bo tx (not rev)))
+        ((HAdd tx) (ap-check-line text offs nlines (cdr hl) rev hno k n total cap lo bo tx rev)))))
+
+  ;; Pass 1 check of one removed or added hunk line.
+  (def- ap-check-line ((text str) (offs i64-vec) (nlines i64) (hl (list HLine)) (rev bool) (hno i64) (k i64) (n i64)
+                       (total i64) (cap i64) (lo bool) (bo bool) (tx str) (src bool))
+                      -> (values bool i64 i64 i64 bool bool str)
+    (cond
+      ((not (valid-line-p tx)) (values nil 0 0 0 nil nil "diff: invalid hunk line text"))
+      (src
+       (if (src-line-eq? text offs nlines k tx)
+         (ap-check-body text offs nlines hl rev hno (fx+ k 1) n total cap lo bo)
+         (values nil 0 0 0 nil nil (hunk-err hno "removed line does not match" k))))
+      (t
+       (ap-check-body text offs nlines hl rev hno k (fx+ n 1)
+         (if (fx> total cap) total (fx+ total (len tx))) cap (not (terminated-p tx)) (or bo lo)))))
+
+  ;; Pass 1 over all hunks: validates headers/body/counts and computes exact output size in O(1) per unchanged span.
+  (def- ap-check-hunks ((text str) (offs i64-vec) (nlines i64) (hs (list Hunk)) (rev bool) (hno i64) (pos i64) (outn i64)
+                        (total i64) (cap i64) (lo bool) (bo bool)) -> (res/Result i64 str)
+    (if (null hs)
+      (let* ((has-tail (fx< pos nlines))
+             (bo2 (or bo (and has-tail lo)))
+             (span (if has-tail (fx- (i64-vec-ref offs nlines) (i64-vec-ref offs pos)) 0))
+             (tot2 (if (fx> total cap) total (fx+ total span))))
+        (cond
+          (bo2 (res/Err "diff: a line without newline is not the last line"))
+          ((fx> tot2 cap) (res/Err (out-msg)))
+          (t (res/Ok tot2))))
+      (let* ((h (car hs))
+             (ss (if rev (hunk-new-start h) (hunk-old-start h)))
+             (sc (if rev (hunk-new-count h) (hunk-old-count h)))
+             (ds (if rev (hunk-old-start h) (hunk-new-start h)))
+             (dc (if rev (hunk-old-count h) (hunk-new-count h)))
+             (bad (or (fx< ss 0) (fx< sc 0) (fx< ds 0) (fx< dc 0)))
+             (si (cond (bad -1) ((fx= sc 0) ss) (t (fx- ss 1))))
+             (di (cond (bad -1) ((fx= dc 0) ds) (t (fx- ds 1)))))
+        (cond
+          ((or bad (fx< si 0) (fx< di 0) (fx< si pos))
+           (res/Err (cat "diff: hunk " (str hno) " overlaps the previous hunk or is out of order")))
+          ((or (fx> si nlines) (fx> sc (fx- nlines si))) (res/Err (cat "diff: hunk " (str hno) " is out of range")))
+          ((not (fx= di (fx+ outn (fx- si pos)))) (res/Err (cat "diff: hunk " (str hno) " has inconsistent line offsets")))
+          (t
+           (let* ((has-gap (fx< pos si))
+                  (gap-end (if has-gap (i64-vec-ref offs si) 0))
+                  (gap-bytes (if has-gap (fx- gap-end (i64-vec-ref offs pos)) 0))
+                  (tot1 (if (fx> total cap) total (fx+ total gap-bytes)))
+                  (bo1 (or bo (and has-gap lo)))
+                  (lo1 (if has-gap (not (fx= (byte text (fx- gap-end 1)) 10)) lo)))
+             (bind ((ok bool) (k2 i64) (n2 i64) (tot2 i64) (lo2 bool) (bo2 bool) (err str))
+                   (ap-check-body text offs nlines (hunk-lines h) rev hno si 0 tot1 cap lo1 bo1)
+               (cond
+                 ((not ok) (res/Err err))
+                 ((or (not (fx= k2 (fx+ si sc))) (not (fx= n2 dc)))
+                  (res/Err (cat "diff: hunk " (str hno) " line counts do not match its header")))
+                 (t (ap-check-hunks text offs nlines (cdr hs) rev (fx+ hno 1) (fx+ si sc) (fx+ di dc) tot2 cap lo2 bo2))))))))))
+
+  ;; Pass 2 emits one validated hunk body directly into sb.
+  (def- ap-emit-body ((hl (list HLine)) (rev bool) (sb !strbuf)) -> !strbuf
+    (if (null hl)
+      sb
+      (ap-emit-body (cdr hl) rev
+        (match (car hl)
+          ((HCtx tx) (strbuf-push-str! sb tx))
+          ((HDel tx) (if rev (strbuf-push-str! sb tx) sb))
+          ((HAdd tx) (if rev sb (strbuf-push-str! sb tx)))))))
+
+  ;; Pass 2 copies each unchanged span from text in one bulk strbuf-push-slice! and emits each hunk body.
+  (def- ap-emit-hunks ((text str) (offs i64-vec) (nlines i64) (hs (list Hunk)) (rev bool) (pos i64) (sb !strbuf)) -> !strbuf
+    (if (null hs)
+      (if (fx< pos nlines)
+        (strbuf-push-slice! sb text (i64-vec-ref offs pos) (i64-vec-ref offs nlines))
+        sb)
+      (let* ((h (car hs))
+             (ss (if rev (hunk-new-start h) (hunk-old-start h)))
+             (sc (if rev (hunk-new-count h) (hunk-old-count h)))
+             (si (if (fx= sc 0) ss (fx- ss 1)))
+             ((s1 !strbuf) (if (fx< pos si)
+                             (strbuf-push-slice! sb text (i64-vec-ref offs pos) (i64-vec-ref offs si))
+                             sb)))
+        (ap-emit-hunks text offs nlines (cdr hs) rev (fx+ si sc) (ap-emit-body (hunk-lines h) rev s1)))))
+
+  ;; Applies p to text (forward, or reversed when rev is set) exactly as written under lim, or Err.
+  (def patch-apply ((p Patch) (text str) (rev bool) (lim DiffLimits)) -> (res/Result str str)
+    (let* ((ml (difflimits-max-lines lim))
+           (nlines (if (fx< ml 0) -1 (count-lines-lim text 0 (len text) ml 0))))
+      (if (fx< nlines 0)
+        (res/Err "diff: input exceeds max-lines")
+        (let* ((offs (if (fx= nlines 0)
+                       (i64-vec-make 1 0)
+                       (fill-line-offs text 0 (len text) 1 (i64-vec-make (fx+ nlines 1) 0))))
+               (hs (patch-hunks p))
+               (cap (out-cap lim)))
+          (ok-let ((n (ap-check-hunks text offs nlines hs rev 1 0 0 0 cap nil nil)))
+            (sized-str (ap-emit-hunks text offs nlines hs rev 0 (strbuf-new (fx+ n 1))) n))))))
+
+  ;; Parses patch and applies it to text (rev set: maps the new text back to the old one) under lim.
+  (def unified-apply-with ((lim DiffLimits) (rev bool) (text str) (patch str)) -> (res/Result str str)
+    (ok-let ((p (unified-parse patch)))
+      (patch-apply p text rev lim)))
+
+  ;; Applies a unified diff to the old text, giving the new text; fails closed on any mismatch.
+  (def unified-apply ((a str) (patch str)) -> (res/Result str str)
+    (unified-apply-with (default-limits) nil a patch))
+
+  ;; Applies a unified diff in reverse to the new text, giving the old text; fails closed on any mismatch.
+  (def unified-apply-reverse ((b str) (patch str)) -> (res/Result str str)
+    (unified-apply-with (default-limits) t b patch))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3-way merge (GNU diff3 blocks)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One piece of a merge: text no side disputes, or a conflict with each side's text.
+  (data MChunk (MClean (text str)) (MConflict (ours str) (base str) (theirs str)))
+
+  ;; Merge result: true when conflict-free, the number of conflicts and the pieces in order.
+  (struct Merge3 (clean bool) (conflicts i64) (chunks (list MChunk)))
+
+  ;; One diff3 block: the first/last boxes of each side it uses, remaining hunks and its base end.
+  (struct M3Block (u0 (list DBox)) (u1 (list DBox)) (l0 (? DBox)) (l1 (? DBox)) (r0 (list DBox)) (r1 (list DBox)) (hwm i64))
+
+  ;; Grows a block: the next hunk of the side opposite the high-water side joins while it starts at or before the
+  ;; high-water mark hwm (so touching hunks join, as in GNU diff3); a hunk ending later moves the mark to its side.
+  (def- m3-collect ((r0 (list DBox)) (r1 (list DBox)) (u0 (list DBox)) (u1 (list DBox)) (hwt i64) (hwm i64)) -> M3Block
+    (let ((other (if (fx= hwt 0) r1 r0)))
+      (if (and (pairp other) (fx<= (dbox-x0 (car other)) hwm))
+        (let* ((o (car other))
+               (up (fx> (dbox-x1 o) hwm))
+               (nhwt (if up (fx- 1 hwt) hwt))
+               (nhwm (if up (dbox-x1 o) hwm)))
+          (if (fx= hwt 0)
+            (m3-collect r0 (cdr r1) u0 (cons o u1) nhwt nhwm)
+            (m3-collect (cdr r0) r1 (cons o u0) u1 nhwt nhwm)))
+        (make-m3block (reverse u0) (reverse u1) (if (null u0) nil (car u0)) (if (null u1) nil (car u1)) r0 r1 hwm))))
+
+  ;; Start of a side's text in block [b0, b1): mapped through its first hunk, or shifted by off when it has none.
+  (def- side-lo ((u (list DBox)) (b0 i64) (off i64)) -> i64
+    (if (null u) (fx+ b0 off) (fx- (dbox-y0 (car u)) (fx- (dbox-x0 (car u)) b0))))
+
+  ;; End of a side's text in block [b0, b1): mapped through its precomputed last hunk, or shifted by off when none.
+  (def- side-hi ((last (? DBox)) (b1 i64) (off i64)) -> i64
+    (if (null last) (fx+ b1 off) (fx+ (dbox-y1 last) (fx- b1 (dbox-x1 last)))))
+
+  ;; Offset (side line minus base line) after a block: from the side's precomputed last hunk, else unchanged.
+  (def- side-off ((last (? DBox)) (off i64)) -> i64
+    (if (null last) off (fx- (dbox-y1 last) (dbox-x1 last))))
+
+  ;; Flushes accumulated clean bytes in sb to acc as one MClean chunk (if non-empty).
+  (def- flush-sb ((sb !strbuf) (acc (list MChunk))) -> (list MChunk)
+    (if (fx= (strbuf-len sb) 0) acc (cons (MClean (strbuf-to-str sb)) acc)))
+
+  ;; Walks base->ours (h0) and base->theirs (h1) blocks, streaming clean runs directly into one !strbuf (zero double copy).
+  (def- m3-loop ((bv (vec str)) (ov (vec str)) (tv (vec str)) (h0 (list DBox)) (h1 (list DBox)) (off0 i64) (off1 i64)
+                 (bpos i64) (nconf i64) (total i64) (cap i64) (clean-sb !strbuf) (acc (list MChunk))) -> (res/Result Merge3 str)
+    (if (and (null h0) (null h1))
+      (if (fx> (bytes-range-cap bv bpos (len bv) total cap) cap)
+        (res/Err (out-msg))
+        (res/Ok (make-merge3 (fx= nconf 0) nconf (reverse (flush-sb (join-range-loop bv bpos (len bv) clean-sb) acc)))))
+      (let* ((bt (if (or (null h1) (and (pairp h0) (fx<= (dbox-x0 (car h0)) (dbox-x0 (car h1))))) 0 1))
+             (first (if (fx= bt 0) (car h0) (car h1)))
+             (blk (if (fx= bt 0)
+                    (m3-collect (cdr h0) h1 (list first) nil 0 (dbox-x1 first))
+                    (m3-collect h0 (cdr h1) nil (list first) 1 (dbox-x1 first))))
+             (u0 (m3block-u0 blk))
+             (u1 (m3block-u1 blk))
+             (l0 (m3block-l0 blk))
+             (l1 (m3block-l1 blk))
+             (b0 (dbox-x0 first))
+             (b1 (m3block-hwm blk))
+             (olo (side-lo u0 b0 off0))
+             (ohi (side-hi l0 b1 off0))
+             (tlo (side-lo u1 b0 off1))
+             (thi (side-hi l1 b1 off1))
+             (same (and (fx= (fx- ohi olo) (fx- thi tlo)) (same-toks ov tv olo tlo (fx- ohi olo))))
+             (conflict (and (pairp u0) (pairp u1) (not same)))
+             (tot0 (bytes-range-cap bv bpos b0 total cap))
+             (tot (cond
+                    (conflict (bytes-range-cap bv b0 b1 (bytes-range-cap tv tlo thi (bytes-range-cap ov olo ohi tot0 cap) cap) cap))
+                    ((null u0) (bytes-range-cap tv tlo thi tot0 cap))
+                    (t (bytes-range-cap ov olo ohi tot0 cap)))))
+        (if (fx> tot cap)
+          (res/Err (out-msg))
+          (let (((sb1 !strbuf) (join-range-loop bv bpos b0 clean-sb)))
+            (if conflict
+              (m3-loop bv ov tv (m3block-r0 blk) (m3block-r1 blk) (side-off l0 off0) (side-off l1 off1) b1
+                       (fx+ nconf 1) tot cap (strbuf-new 256)
+                       (cons (MConflict (join-range ov olo ohi) (join-range bv b0 b1) (join-range tv tlo thi))
+                             (flush-sb sb1 acc)))
+              (let (((sb2 !strbuf) (if (null u0) (join-range-loop tv tlo thi sb1) (join-range-loop ov olo ohi sb1))))
+                (m3-loop bv ov tv (m3block-r0 blk) (m3block-r1 blk) (side-off l0 off0) (side-off l1 off1) b1
+                         nconf tot cap sb2 acc))))))))
+
+  ;; 3-way merge under lim built like GNU diff3 (`diff --horizon-lines=100 side base` per side), splitting base once.
+  (def merge3-with ((lim DiffLimits) (base str) (ours str) (theirs str)) -> (res/Result Merge3 str)
+    (let ((ml (difflimits-max-lines lim)))
+      (if (or (lines-over-p base ml) (lines-over-p ours ml))
+        (res/Err "diff: input exceeds max-lines")
+        (let* ((bv (split-lines base))
+               (same-o (and (limits-nonneg-p lim) (equal ours base)))
+               (ov (if same-o bv (split-lines-sharing ours bv))))
+          (ok-let ((h0 (if same-o
+                         (res/Ok nil)
+                         (ok-let ((m0 (diff-marks lim ov bv 2 100)))
+                           (res/Ok (marks-changes m0 (len ov) (len bv) 0 0 t nil))))))
+            (if (lines-over-p theirs ml)
+              (res/Err "diff: input exceeds max-lines")
+              (let* ((same-t (and (limits-nonneg-p lim) (equal theirs base)))
+                     (tv (if same-t bv (split-lines-sharing theirs bv))))
+                (ok-let ((h1 (if same-t
+                               (res/Ok nil)
+                               (ok-let ((m1 (diff-marks lim tv bv 2 100)))
+                                 (res/Ok (marks-changes m1 (len tv) (len bv) 0 0 t nil))))))
+                  (let* ((cap (out-cap lim))
+                         (init-cap (imin (imax (len base) 256) (imin cap 1048576))))
+                    (m3-loop bv ov tv h0 h1 0 0 0 0 0 cap (strbuf-new init-cap) nil))))))))))
+
+  ;; 3-way merge under the default limits.
+  (def merge3 ((base str) (ours str) (theirs str)) -> (res/Result Merge3 str)
+    (merge3-with (default-limits) base ours theirs))
+
+  ;; Appends a conflict side, then a newline when it is non-empty and lacks one, so the next marker starts a line.
+  (def- push-side ((sb !strbuf) (tx str)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-str! sb tx)))
+      (if (or (fx= (len tx) 0) (terminated-p tx)) s1 (strbuf-push-byte! s1 10))))
+
+  ;; Bytes push-side appends for tx.
+  (def- side-size ((tx str)) -> i64
+    (if (or (fx= (len tx) 0) (terminated-p tx)) (len tx) (fx+ (len tx) 1)))
+
+  ;; Appends a marker line: the seven marker bytes m, a space and the label unless it is empty, and a newline.
+  (def- push-marker ((sb !strbuf) (m str) (label str)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-str! sb m)))
+      (if (fx= (len label) 0)
+        (strbuf-push-byte! s1 10)
+        (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! s1 32) label) 10))))
+
+  ;; Bytes push-marker appends for label.
+  (def- marker-size ((label str)) -> i64
+    (if (fx= (len label) 0) 8 (fx+ 9 (len label))))
+
+  ;; Rendered size of the merge pieces cs plus acc (lo, lb and lt are the marker line sizes), stopping past 64 MiB.
+  (def- chunks-size ((cs (list MChunk)) (diff3 bool) (lo i64) (lb i64) (lt i64) (acc i64)) -> i64
+    (if (or (null cs) (fx> acc (max-str-bytes)))
+      acc
+      (chunks-size (cdr cs) diff3 lo lb lt
+                   (fx+ acc (match (car cs)
+                              ((MClean tx) (len tx))
+                              ((MConflict o b th)
+                               (fx+ (fx+ (fx+ lo (side-size o)) (if diff3 (fx+ lb (side-size b)) 0)) (fx+ (fx+ 8 (side-size th)) lt))))))))
+
+  ;; Appends the merge pieces; conflicts get diff3 -E style markers, plus the base section when diff3 is set.
+  (def- format-chunks ((sb !strbuf) (cs (list MChunk)) (diff3 bool) (lo str) (lb str) (lt str)) -> !strbuf
+    (if (null cs)
+      sb
+      (format-chunks (match (car cs)
+                       ((MClean tx) (strbuf-push-str! sb tx))
+                       ((MConflict o b th)
+                        (let* (((s1 !strbuf) (push-side (push-marker sb "<<<<<<<" lo) o))
+                               ((s2 !strbuf) (if diff3 (push-side (push-marker s1 "|||||||" lb) b) s1)))
+                          (push-marker (push-side (strbuf-push-str! s2 "=======\n") th) ">>>>>>>" lt))))
+                     (cdr cs) diff3 lo lb lt)))
+
+  ;; Merged text with `<<<<<<<`/`=======`/`>>>>>>>` markers (plus `|||||||` base sections when diff3 is set), sized
+  ;; before it is built; Err when a label holds a newline or the text would pass 64 MiB.
+  (def merge3-format ((m Merge3) (diff3 bool) (ours-label str) (base-label str) (theirs-label str)) -> (res/Result str str)
+    (if (or (has-nl ours-label) (has-nl base-label) (has-nl theirs-label))
+      (res/Err "diff: label contains a newline")
+      (let ((n (chunks-size (merge3-chunks m) diff3 (marker-size ours-label) (marker-size base-label) (marker-size theirs-label) 0)))
+        (if (fx> n (max-str-bytes))
+          (res/Err (out-msg))
+          (sized-str (format-chunks (strbuf-new (fx+ n 1)) (merge3-chunks m) diff3 ours-label base-label theirs-label) n))))))

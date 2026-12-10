@@ -1,0 +1,193 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_alien_quant.aln -- Full 7-Format Compression Pareto Frontier on Real 32L Llama-3.1-8B-Instruct
+;;;
+;;; Measures head-to-head on the exact same GPU and strictly disjoint held-out natural-language eval set:
+;;;   1. BF16 Dense (reference baseline)
+;;;   2. W8A8 SmoothQuant (INT8 Tensor Core)
+;;;   3. Magnitude 2:4 Sparse BF16 (mma.sp, uncalibrated baseline)
+;;;   4. Wanda 2:4 Sparse BF16 (mma.sp, calibrated zero-training)
+;;;   5. Wanda 2:4 + 50-Step Support-Masked Sparse-LoRA Recovery (mma.sp, 0% overhead!)
+;;;   6. W4A16 RTN g128
+;;;   7. W4A16 Hessian-GPTQ g128
+;;;   8. W4A16 AWQ-Scale g128
+;;;   9. Native NVFP4 (E2M1 + FP8-E4M3 block-16 + FP32 macro-scale)
+;;;  10. Native MXFP4 (E2M1 + UE8M0 block-32)
+;;;
+;;; Usage:
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_alien_quant.aln --out-elf /tmp/bench_aq
+;;;   /tmp/bench_aq --call main -- --ckpt /tmp/llama3_1_8b_ckpt --calib /tmp/aq_calib.txt --eval /tmp/aq_eval.txt
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.w8a8_serve :as w8)
+(import ml.alien_quant :as aq)
+
+;; Unwraps (ok . v) or aborts with a labelled error.
+(def must ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok)) (cdr res) (error (cat "BENCH FAILED [" name "]: " (format-sexp res)))))
+
+;; Parses --flag value from argv, returning default when absent.
+(def arg-val ((args (list str)) (flag str) (default str)) -> str
+  (let ((tail (member flag args)))
+    (if (and (not (null tail)) (not (null (cdr tail)))) (car (cdr tail)) default)))
+
+;; Resolves the alien-ml-rt binary path.
+(def rt-bin-path ((args (list str))) -> str (!io !exec)
+  (let* ((cli (arg-val args "--rt" "")) (env-v (sh/getenv "ALIEN_ML_RT")))
+    (cond ((fx> (len cli) 0) cli) ((and (stringp env-v) (fx> (len env-v) 0)) env-v) (t "build/alien-ml-rt"))))
+
+;; Formats an f64 to 4 decimal places.
+(def fmt4 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (int (f64+ (f64* ax 10000.0) 0.5)))
+         (ip (fx/ sc 10000)) (fp (fxmod sc 10000)))
+    (cat (if neg "-" "") (str ip) "." (s/pad-left (str fp) 4 "0"))))
+
+;; Parses a whitespace-separated integer token file into a list of token-id lists.
+(def load-token-file ((path str)) -> (list (list i64)) (!io !fs-ro)
+  (let ((lines (s/split-lines (read-file path))))
+    (parse-lines lines nil)))
+
+;; Parses non-empty lines into token-id lists.
+(def parse-lines ((lines (list str)) (acc (list (list i64)))) -> (list (list i64))
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (parse-lines (cdr lines) acc)
+        (parse-lines (cdr lines) (cons (parse-ints (s/split-ws ln) nil) acc))))))
+
+;; Parses a list of numeric strings into i64s.
+(def parse-ints ((toks (list str)) (acc (list i64))) -> (list i64)
+  (if (null toks) (reverse acc)
+    (let ((tk (s/trim (car toks))))
+      (if (fx= (len tk) 0)
+        (parse-ints (cdr toks) acc)
+        (parse-ints (cdr toks) (cons (s/parse-int-strict tk) acc))))))
+
+;; Evaluates quality, benchmarks Prefill S=2048 & Decode B=1/B=64, verifies safetensors round-trip, and prints row.
+(def eval-and-report! ((sess rt/RtSession) (tag str) (label str) (md aq/AqModel) (ref-logits i64)
+                       (eval-seqs (list (list i64))) (quant-s f64) (pre-s i64) (tmp-dir str))
+  -> str (!io !fs !fs-ro !net !try !dyn)
+  (let* ((v (l3/l3config-vocab (aq/aqmodel-cfg md)))
+         (lg (aq/aq-forward-logits! sess md eval-seqs))
+         (ev (aq/aq-eval-against-ref! sess ref-logits lg eval-seqs v))
+         (_fl (rt/rt-free sess lg))
+         (tps (aq/aq-bench-model! sess md pre-s))
+         (rt-ok (aq/aq-verify-safetensors-roundtrip! sess md (sh/path-join tmp-dir (cat "st_" tag ".safetensors"))))
+         (vram-gib (f64/ (f64 (aq/aqmodel-weight-bytes md)) 1073741824.0))
+         (ppl (aq/aqevalmetrics-ppl ev)) (kl (aq/aqevalmetrics-kl ev))
+         (t1 (aq/aqevalmetrics-top1 ev)) (t5 (aq/aqevalmetrics-top5 ev))
+         (pre-tps (nth 0 tps)) (b1-tps (nth 1 tps)) (b64-tps (nth 2 tps)))
+    (print (cat "| " (s/pad-right label 24 " ")
+                " | " (s/pad-left (s/fmt-f64-2 quant-s) 7 " ") " s"
+                " | " (s/pad-left (s/fmt-f64-2 vram-gib) 6 " ") " GiB"
+                " | " (s/pad-left (s/fmt-f64-2 ppl) 8 " ")
+                " | " (s/pad-left (s/fmt-f64-2 t1) 6 " ") "%"
+                " | " (s/pad-left (s/fmt-f64-2 t5) 6 " ") "%"
+                " | " (s/pad-left (fmt4 kl) 8 " ")
+                " | " (s/pad-left (s/fmt-f64-1 pre-tps) 8 " ")
+                " | " (s/pad-left (s/fmt-f64-1 b1-tps) 6 " ")
+                " | " (s/pad-left (s/fmt-f64-1 b64-tps) 7 " ")
+                " | " (if rt-ok "PASS" "FAIL") " |"))
+    (cat "{\"format\":\"" label "\",\"quant_s\":" (s/fmt-f64-2 quant-s)
+         ",\"weight_gib\":" (s/fmt-f64-2 vram-gib)
+         ",\"ppl\":" (fmt4 ppl) ",\"top1_pct\":" (s/fmt-f64-2 t1)
+         ",\"top5_pct\":" (s/fmt-f64-2 t5) ",\"mean_kl\":" (fmt4 kl)
+         ",\"prefill_s2048_tok_s\":" (s/fmt-f64-1 pre-tps)
+         ",\"decode_b1_tok_s\":" (s/fmt-f64-1 b1-tps)
+         ",\"decode_b64_tok_s\":" (s/fmt-f64-1 b64-tps)
+         ",\"safetensors_bit_exact\":" (if rt-ok "true" "false") "}")))
+
+;; Takes the first n elements of a list.
+(def take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Main benchmark runner across all 7 formats + Wanda 2:4 Sparse-LoRA recovery + AWQ-Scale W4.
+(def main () -> any (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (sys-argv))
+         (rt-bin (rt-bin-path args))
+         (ckpt (arg-val args "--ckpt" "/tmp/llama3_1_8b_ckpt"))
+         (calib-p (arg-val args "--calib" "/tmp/alien-wave5/aq_calib_ids.txt"))
+         (eval-p (arg-val args "--eval" "/tmp/alien-wave5/aq_eval_ids.txt"))
+         (out-json (arg-val args "--json" "/tmp/wave5_results/alien_quant_pareto.json"))
+         (max-l (s/parse-int-strict (arg-val args "--layers" "0")))
+         (steps (s/parse-int-strict (arg-val args "--lora-steps" "50")))
+         (rank (s/parse-int-strict (arg-val args "--lora-rank" "16")))
+         (pre-s (s/parse-int-strict (arg-val args "--prefill-s" "2048")))
+         (tmp-dir (sh/path-join "/tmp" (cat "aq_bench_" (str (fxmod (sys-time-ns) 1000000000)))))
+         (_md (sh/mkdir-p tmp-dir))
+         (calib-seqs (load-token-file calib-p))
+         (eval-seqs (load-token-file eval-p))
+         (gptq-seqs (take-n calib-seqs 8 nil))
+         (sess (must "start rt" (rt/rt-start rt-bin "cuda"))))
+    (must "qs prep" (aq/qs-prepare! sess))
+    (must "nv4 prep" (aq/nvfp4-prepare! sess))
+    (must "mx4 prep" (aq/mxfp4-prepare! sess))
+    (must "w8 prep" (w8/w8-prepare! sess (fx* 2048 14336)))
+    (must "l3 prep" (l3/l3-x! sess "L3_PREPARE"))
+    (print "=== alien-quant: Complete 7-Format Compression Pareto Frontier on Real 32L Llama-3.1-8B-Instruct ===")
+    (print (cat "  Checkpoint: " ckpt " | Calib: " (str (length calib-seqs)) "x" (str (length (car calib-seqs)))
+                " | Held-Out Eval: " (str (length eval-seqs)) "x" (str (length (car eval-seqs)))
+                " | Prefill S=" (str pre-s) " | Sparse-LoRA steps=" (str steps) " rank=" (str rank)))
+    (print "| Format                   |  Quant s |   VRAM |      PPL |  Top-1 |  Top-5 |  Mean KL | Prefill  | Dec B1 | Dec B64 | ST RT |")
+    (print "|--------------------------|---------:|-------:|---------:|-------:|-------:|---------:|---------:|-------:|--------:|-------|")
+    (let* ((bf16 (aq/aq-load-bf16-dir! sess ckpt max-l))
+           (ref-log (aq/aq-forward-logits! sess bf16 eval-seqs))
+           (r0 (eval-and-report! sess "bf16" "BF16 Dense" bf16 ref-log eval-seqs 0.0 pre-s tmp-dir))
+           ;; 2. W8A8 SmoothQuant
+           (w8m (aq/aq-compress-w8a8! sess bf16 calib-seqs))
+           (r1 (eval-and-report! sess "w8a8" "W8A8 SmoothQuant" w8m ref-log eval-seqs
+                                 (f64/ (f64 (aq/aqmodel-quant-ns w8m)) 1e9) pre-s tmp-dir))
+           (_f1 (aq/aq-model-free! sess w8m))
+           ;; 3a. Magnitude 2:4 (uncalibrated baseline)
+           (magm (aq/aq-compress-sp24-mag! sess bf16))
+           (r2 (eval-and-report! sess "sp24_mag" "Mag 2:4 (Uncalibrated)" magm ref-log eval-seqs
+                                 (f64/ (f64 (aq/aqmodel-quant-ns magm)) 1e9) pre-s tmp-dir))
+           (_f2 (aq/aq-model-free! sess magm))
+           ;; 3b. Calibrated Wanda 2:4 (zero training!)
+           (wanm (aq/aq-compress-sp24-wanda! sess bf16 calib-seqs))
+           (wan-s (f64/ (f64 (aq/aqmodel-quant-ns wanm)) 1e9))
+           (r3 (eval-and-report! sess "sp24_wanda" "Wanda 2:4 (Zero-Train)" wanm ref-log eval-seqs wan-s pre-s tmp-dir))
+           ;; 3c. Calibrated Wanda 2:4 + 50-Step Support-Masked Sparse-LoRA Recovery (100% mma.sp speed & VRAM!)
+           (rec (aq/aq-recover-sp24-lora! sess bf16 wanm calib-seqs steps rank 0.0004))
+           (r4 (eval-and-report! sess "sp24_lora" "Wanda 2:4 + 50-LoRA" wanm ref-log eval-seqs
+                                 (f64+ wan-s (cdr rec)) pre-s tmp-dir))
+           (_f4 (aq/aq-model-free! sess wanm))
+           ;; 4. W4A16 RTN g128
+           (rtnm (aq/aq-compress-w4-rtn! sess bf16))
+           (r5 (eval-and-report! sess "w4_rtn" "W4A16 RTN g128" rtnm ref-log eval-seqs
+                                 (f64/ (f64 (aq/aqmodel-quant-ns rtnm)) 1e9) pre-s tmp-dir))
+           (_f5 (aq/aq-model-free! sess rtnm))
+           ;; 5. W4A16 Hessian-GPTQ g128
+           (gptm (aq/aq-compress-w4-gptq! sess bf16 gptq-seqs 0.01 8))
+           (r6 (eval-and-report! sess "w4_gptq" "W4A16 Hessian-GPTQ" gptm ref-log eval-seqs
+                                 (f64/ (f64 (aq/aqmodel-quant-ns gptm)) 1e9) pre-s tmp-dir))
+           (_f6 (aq/aq-model-free! sess gptm))
+           ;; Bonus: W4A16 AWQ-Scale g128
+           (awqm (aq/aq-compress-awq-w4! sess bf16 calib-seqs 0.5))
+           (r7 (eval-and-report! sess "w4_awq" "W4A16 AWQ-Scale" awqm ref-log eval-seqs
+                                 (f64/ (f64 (aq/aqmodel-quant-ns awqm)) 1e9) pre-s tmp-dir))
+           (_f7 (aq/aq-model-free! sess awqm))
+           ;; 6. Native NVFP4 (E2M1 + FP8-E4M3 block-16)
+           (nv4m (aq/aq-compress-nvfp4! sess bf16))
+           (r8 (eval-and-report! sess "nvfp4" "Native NVFP4 (b16)" nv4m ref-log eval-seqs
+                                 (f64/ (f64 (aq/aqmodel-quant-ns nv4m)) 1e9) pre-s tmp-dir))
+           (_f8 (aq/aq-model-free! sess nv4m))
+           ;; 7. Native MXFP4 (E2M1 + UE8M0 block-32)
+           (mx4m (aq/aq-compress-mxfp4! sess bf16))
+           (r9 (eval-and-report! sess "mxfp4" "Native MXFP4 (b32)" mx4m ref-log eval-seqs
+                                 (f64/ (f64 (aq/aqmodel-quant-ns mx4m)) 1e9) pre-s tmp-dir))
+           (_f9 (aq/aq-model-free! sess mx4m))
+           (rows (list r0 r1 r2 r3 r4 r5 r6 r7 r8 r9))
+           (js (cat "{\"model\":\"Llama-3.1-8B-Instruct\",\"rows\":[" (string-join rows ",") "]}\n")))
+      (write-file out-json js)
+      (rt/rt-free sess ref-log)
+      (aq/aq-model-free! sess bf16)
+      (print (cat "Wrote JSON summary -> " out-json))
+      (rt/rt-stop sess)
+      (sh/exec-in-dir "." nil (list "rm" "-rf" tmp-dir) "")
+      0)))
+
+(def xa-cli-main () -> any (!io !fs !fs-ro !net !exec !try !dyn) (main))

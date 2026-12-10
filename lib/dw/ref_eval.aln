@@ -1,0 +1,487 @@
+;;; lib/dw/ref_eval.aln -- Simple, auditable row-oriented 3VL/bag reference oracle
+;;; 100% pure (--caps none --strict-types, 0 !dyn). Executes any DwPlan directly over row lists
+;;; with zero zone-map pruning, zero SBBF, zero radix slabs, and zero staged macros, serving as
+;;; the ground-truth differential oracle for vectorized DwPlan, staged (defquery), and SQL tests.
+
+(module dw.ref_eval
+  (export
+    dw-table->rows
+    dw-rows->table
+    dw-exec-distinct-rows
+    dw-exec-setop-rows
+    dw-exec-window-rows
+    dw-ref-eval-plan)
+
+  (import result :as res)
+  (import dw.schema :as s)
+  (import dw.column :as c)
+  (import dw.plan :as p)
+  (import dw.exec_scan :as es)
+  (import dw.exec_agg :as ea)
+  (import dw.exec_join :as ej)
+
+  ;; Extract one row r across projected column indices proj[i..n) from chunk ch.
+  (def- chunk-row-proj ((sc s/DwSchema) (cols (pvec c/DwColChunk)) (proj (pvec i64)) (r i64)
+                        (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+    (if (fx>= i n)
+      acc
+      (let* ((cidx (pvec-ref proj i))
+             (ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) cidx))))
+        (chunk-row-proj sc cols proj r (fx+ i 1) n
+                        (pvec-push acc (c/dw-col-val-at ty (pvec-ref cols cidx) r))))))
+
+  ;; Extract all rows [r..nr) of chunk ch into acc (reversed).
+  (def- chunk-rows-loop ((sc s/DwSchema) (ch c/DwChunk) (proj (pvec i64))
+                         (r i64) (nr i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (fx>= r nr)
+      acc
+      (chunk-rows-loop sc ch proj (fx+ r 1) nr
+                       (cons (chunk-row-proj sc (c/dwchunk-cols ch) proj r 0 (pvec-len proj) (pvec-empty)) acc))))
+
+  ;; Extract rows across chunks [ci..nc).
+  (def- chunks-rows-loop ((sc s/DwSchema) (chs (pvec c/DwChunk)) (proj (pvec i64))
+                          (ci i64) (nc i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (fx>= ci nc)
+      acc
+      (chunks-rows-loop sc chs proj (fx+ ci 1) nc
+                        (chunk-rows-loop sc (pvec-ref chs ci) proj 0 (c/dwchunk-rows (pvec-ref chs ci)) acc))))
+
+  ;; Extract rows across stripes [si..ns).
+  (def- stripes-rows-loop ((sc s/DwSchema) (sts (pvec c/DwStripe)) (proj (pvec i64))
+                           (si i64) (ns i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (fx>= si ns)
+      (reverse acc)
+      (let ((chs (c/dwstripe-chunks (pvec-ref sts si))))
+        (stripes-rows-loop sc sts proj (fx+ si 1) ns
+                           (chunks-rows-loop sc chs proj 0 (pvec-len chs) acc)))))
+
+  ;; Build identity column index pvec [0..n).
+  (def- id-proj-loop ((i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n) acc (id-proj-loop (fx+ i 1) n (pvec-push acc i))))
+
+  ;; Materialize an entire DwTable into row-major (list (pvec DwVal)) in canonical order.
+  (def dw-table->rows ((tbl c/DwTable)) -> (list (pvec s/DwVal))
+    (let* ((sc (c/dwtable-schema tbl))
+           (proj (id-proj-loop 0 (s/dw-schema-col-count sc) (pvec-empty)))
+           (sts (c/dwtable-stripes tbl)))
+      (stripes-rows-loop sc sts proj 0 (pvec-len sts) nil)))
+
+  ;; Filter row list in exact 3VL (keep row strictly iff pred evaluates to TriTrue).
+  (def- ref-filter-loop ((rows (list (pvec s/DwVal))) (pred p/DwPred) (acc (list (pvec s/DwVal))))
+                        -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (null rows)
+      (res/Ok (reverse acc))
+      (match (es/dw-eval-pred-row pred (car rows))
+        ((res/Err e) (res/Err e))
+        ((res/Ok t3)
+         (ref-filter-loop (cdr rows) pred (if (es/dw-tri-true-p t3) (cons (car rows) acc) acc))))))
+
+  ;; Evaluate projection expression list [i..n) on one row.
+  (def- eval-proj-row ((es-v (pvec p/DwExpr)) (row (pvec s/DwVal)) (i i64) (n i64) (acc (pvec s/DwVal)))
+                      -> (res/Result (pvec s/DwVal) s/DwErr)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (match (es/dw-eval-expr-row (pvec-ref es-v i) row)
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (eval-proj-row es-v row (fx+ i 1) n (pvec-push acc v))))))
+
+  ;; Apply PlanProject over row list.
+  (def- ref-proj-loop ((rows (list (pvec s/DwVal))) (es-v (pvec p/DwExpr)) (acc (list (pvec s/DwVal))))
+                      -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (null rows)
+      (res/Ok (reverse acc))
+      (match (eval-proj-row es-v (car rows) 0 (pvec-len es-v) (pvec-empty))
+        ((res/Err e) (res/Err e))
+        ((res/Ok r2) (ref-proj-loop (cdr rows) es-v (cons r2 acc))))))
+
+  ;; Drop first off elements then take at most lim elements.
+  (def- slice-rows ((rows (list (pvec s/DwVal))) (off i64) (lim i64) (acc (list (pvec s/DwVal))))
+                   -> (list (pvec s/DwVal))
+    (cond
+      ((null rows) (reverse acc))
+      ((fx> off 0) (slice-rows (cdr rows) (fx- off 1) lim acc))
+      ((fx<= lim 0) (reverse acc))
+      (t (slice-rows (cdr rows) 0 (fx- lim 1) (cons (car rows) acc)))))
+
+  ;; Compute column width of a row-list output plan node (for unmatched Left/ASOF join NULL padding).
+  (def- plan-right-ncols ((tables (map str c/DwTable)) (pl p/DwPlan)) -> i64
+    (match pl
+      ((p/PlanScan tn proj _)
+        (cond
+          ((fx> (pvec-len proj) 0) (pvec-len proj))
+          ((map-has tables tn)
+           (s/dw-schema-col-count (c/dwtable-schema (map-get-or tables tn (c/dw-table-from-stripes (s/make-dwschema "" (pvec-empty) (pvec-empty) 0) (pvec-empty))))))
+          (t 0)))
+      ((p/PlanFilter inp _) (plan-right-ncols tables inp))
+      ((p/PlanProject _ es _) (pvec-len es))
+      ((p/PlanHashAgg _ gcs aggs) (fx+ (pvec-len gcs) (pvec-len aggs)))
+      ((p/PlanHashJoin kind l r _ _ _ _)
+       (match kind
+         (p/JoinSemi (plan-right-ncols tables l))
+         (p/JoinAnti (plan-right-ncols tables l))
+         (p/JoinNullAwareAnti (plan-right-ncols tables l))
+         (_ (fx+ (plan-right-ncols tables l) (plan-right-ncols tables r)))))
+      ((p/PlanAsofJoin _ l r _ _ _ _ _ _ _ _ _) (fx+ (plan-right-ncols tables l) (plan-right-ncols tables r)))
+      ((p/PlanTopN inp _ _ _) (plan-right-ncols tables inp))
+      ((p/PlanSort inp _) (plan-right-ncols tables inp))
+      ((p/PlanLimit inp _ _) (plan-right-ncols tables inp))
+      ((p/PlanEmpty n) n)
+      ((p/PlanDistinct inp) (plan-right-ncols tables inp))
+      ((p/PlanSetOp _ l _) (plan-right-ncols tables l))
+      ((p/PlanWindow inp specs) (fx+ (plan-right-ncols tables inp) (pvec-len specs)))
+      ((p/PlanWith _ _ _ body) (plan-right-ncols tables body))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Materializing Row Lists to DwTable (for PlanWith CTEs), Distinct, SetOps & Windows
+  ;; ---------------------------------------------------------------------------
+
+  (def- val-infer-type ((cur s/DwType) (v s/DwVal)) -> s/DwType
+    (match v
+      (s/DwValNull cur)
+      ((s/DwValBool _) (s/DwBool))
+      ((s/DwValI32 _) (match cur (s/DwF64 (s/DwF64)) (s/DwI64 (s/DwI64)) (_ (s/DwI64))))
+      ((s/DwValI64 _) (match cur (s/DwF64 (s/DwF64)) (_ (s/DwI64))))
+      ((s/DwValF32 _) (s/DwF64))
+      ((s/DwValF64 _) (s/DwF64))
+      ((s/DwValDec64 _ sc) (s/DwDec64 sc))
+      ((s/DwValStr _) (s/DwStrView))
+      ((s/DwValBytes _) (s/DwBytes))))
+
+  (def- scan-col-type ((rows (list (pvec s/DwVal))) (ci i64) (cur s/DwType) (seen bool)) -> s/DwType
+    (if (null rows) cur
+      (let* ((r (car rows))
+             (v (if (fx< ci (pvec-len r)) (pvec-ref r ci) (s/DwValNull))))
+        (if (s/dw-val-null-p v)
+          (scan-col-type (cdr rows) ci cur seen)
+          (let ((nxt (if seen (val-infer-type cur v) (val-infer-type (s/DwI64) v))))
+            (scan-col-type (cdr rows) ci nxt t))))))
+
+  (def- build-inferred-cols ((rows (list (pvec s/DwVal))) (cns (pvec str)) (i i64) (n i64)
+                            (acc (pvec s/DwColDef))) -> (pvec s/DwColDef)
+    (if (fx>= i n) acc
+      (let ((nm (if (fx< i (pvec-len cns)) (pvec-ref cns i) (cat "c" (str i))))
+            (ty (scan-col-type rows i (s/DwI64) nil)))
+        (build-inferred-cols rows cns (fx+ i 1) n (pvec-push acc (s/make-dwcoldef nm ty t))))))
+
+  (def- coerce-cell ((ty s/DwType) (v s/DwVal)) -> s/DwVal
+    (match ty
+      (s/DwF64
+       (match v
+         ((s/DwValI32 x) (s/DwValF64 (f64 x)))
+         ((s/DwValI64 x) (s/DwValF64 (f64 x)))
+         (_ v)))
+      (s/DwI64
+       (match v
+         ((s/DwValI32 x) (s/DwValI64 x))
+         (_ v)))
+      (_ v)))
+
+  (def- coerce-row ((cols (pvec s/DwColDef)) (r (pvec s/DwVal)) (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+    (if (fx>= i n) acc
+      (let ((v (if (fx< i (pvec-len r)) (pvec-ref r i) (s/DwValNull))))
+        (coerce-row cols r (fx+ i 1) n (pvec-push acc (coerce-cell (s/dwcoldef-type (pvec-ref cols i)) v))))))
+
+  (def- rows-list->pvec ((cols (pvec s/DwColDef)) (rs (list (pvec s/DwVal))) (acc (pvec (pvec s/DwVal))))
+                        -> (pvec (pvec s/DwVal))
+    (if (null rs) acc
+      (rows-list->pvec cols (cdr rs) (pvec-push acc (coerce-row cols (car rs) 0 (pvec-len cols) (pvec-empty))))))
+
+  ;; Convert a row-list CTE result + column names into a typed columnar DwTable!
+  (def dw-rows->table ((name str) (col-names (pvec str)) (rows (list (pvec s/DwVal)))) -> c/DwTable
+    (let* ((nc (if (fx> (pvec-len col-names) 0)
+                 (pvec-len col-names)
+                 (if (null rows) 0 (pvec-len (car rows)))))
+           (cols (build-inferred-cols rows col-names 0 nc (pvec-empty)))
+           (sc (s/make-dwschema name cols (pvec-empty) 0))
+           (rpv (rows-list->pvec cols rows (pvec-empty))))
+      (if (fx= (pvec-len rpv) 0)
+        (c/dw-table-from-stripes sc (pvec-empty))
+        (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rpv 0))))
+
+  ;; Canonical exact value key for DISTINCT / UNION / INTERSECT / EXCEPT (exact 61-bit I64 + integral F64 parity).
+  (def- val-canon-key ((v s/DwVal)) -> str
+    (match v
+      (s/DwValNull "N")
+      ((s/DwValBool b) (if b "B1" "B0"))
+      ((s/DwValI32 x) (cat "I" (str x)))
+      ((s/DwValI64 x) (cat "I" (str x)))
+      ((s/DwValF32 x)
+       (let ((c (s/dw-f64-canon x)))
+         (if (and (f64= c c)
+                  (not (f64< c -4503599627370496.0)) (not (f64> c 4503599627370496.0))
+                  (f64= (f64 (f64->int c)) c))
+           (cat "I" (str (f64->int c)))
+           (cat "F" (str c)))))
+      ((s/DwValF64 x)
+       (let ((c (s/dw-f64-canon x)))
+         (if (and (f64= c c)
+                  (not (f64< c -4503599627370496.0)) (not (f64> c 4503599627370496.0))
+                  (f64= (f64 (f64->int c)) c))
+           (cat "I" (str (f64->int c)))
+           (cat "F" (str c)))))
+      ((s/DwValDec64 m sc) (cat "D" (str sc) ":" (str m)))
+      ((s/DwValStr st) (cat "S" (str (len st)) ":" st))
+      ((s/DwValBytes bs) (cat "X" (str (len bs)) ":" bs))))
+
+  (def- row-canon-key-lp ((r (pvec s/DwVal)) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (row-canon-key-lp r (fx+ i 1) n (cons (cat (if (fx> i 0) "\x1f" "") (val-canon-key (pvec-ref r i))) acc))))
+
+  (def- row-canon-key ((r (pvec s/DwVal))) -> str (row-canon-key-lp r 0 (pvec-len r) nil))
+
+  (def- distinct-lp ((rs (list (pvec s/DwVal))) (seen (map str bool)) (acc (list (pvec s/DwVal))))
+                    -> (list (pvec s/DwVal))
+    (if (null rs) (reverse acc)
+      (let* ((r (car rs)) (k (row-canon-key r)))
+        (if (map-has seen k)
+          (distinct-lp (cdr rs) seen acc)
+          (distinct-lp (cdr rs) (map-put seen k t) (cons r acc))))))
+
+  (def dw-exec-distinct-rows ((rs (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (distinct-lp rs (make-map) nil))
+
+  (def- build-key-set ((rs (list (pvec s/DwVal))) (m (map str bool))) -> (map str bool)
+    (if (null rs) m (build-key-set (cdr rs) (map-put m (row-canon-key (car rs)) t))))
+
+  (def- filter-in-set ((rs (list (pvec s/DwVal))) (m (map str bool)) (want bool)
+                       (seen (map str bool)) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+    (if (null rs) (reverse acc)
+      (let* ((r (car rs)) (k (row-canon-key r)) (in-m (map-has m k)))
+        (if (and (eq in-m want) (not (map-has seen k)))
+          (filter-in-set (cdr rs) m want (map-put seen k t) (cons r acc))
+          (filter-in-set (cdr rs) m want seen acc)))))
+
+  (def dw-exec-setop-rows ((op p/DwSetOp) (lrs (list (pvec s/DwVal))) (rrs (list (pvec s/DwVal))))
+                          -> (list (pvec s/DwVal))
+    (match op
+      (p/SetUnionAll (append lrs rrs))
+      (p/SetUnion (dw-exec-distinct-rows (append lrs rrs)))
+      (p/SetIntersect (filter-in-set lrs (build-key-set rrs (make-map)) t (make-map) nil))
+      (p/SetExcept (filter-in-set lrs (build-key-set rrs (make-map)) nil (make-map) nil))))
+
+  ;; Window evaluation over general row lists (supports multi-col PARTITION BY, ORDER BY, frames, peer ranks, LAG/LEAD).
+  (def- row-part-key-lp ((r (pvec s/DwVal)) (pcs (pvec i64)) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (row-part-key-lp r pcs (fx+ i 1) n (cons (cat (if (fx> i 0) "\x1f" "") (val-canon-key (pvec-ref r (pvec-ref pcs i)))) acc))))
+
+  (def- build-win-sort-keys ((pcs (pvec i64)) (oks (pvec p/DwSortKey)) (i i64) (np i64) (j i64) (no i64)
+                             (acc (pvec p/DwSortKey))) -> (pvec p/DwSortKey)
+    (cond
+      ((fx< i np) (build-win-sort-keys pcs oks (fx+ i 1) np j no (pvec-push acc (p/make-dwsortkey (pvec-ref pcs i) nil t))))
+      ((fx< j no) (build-win-sort-keys pcs oks i np (fx+ j 1) no (pvec-push acc (pvec-ref oks j))))
+      (t acc)))
+
+  ;; Exact value-order peer comparison matching sort order (handles I64 2^53 == F64 2^53.0 and NULL == NULL!).
+  (def- rows-peer-eq-p ((a (pvec s/DwVal)) (b (pvec s/DwVal)) (oks (pvec p/DwSortKey)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      (t (let* ((ci (p/dwsortkey-col (pvec-ref oks i)))
+                (va (pvec-ref a ci)) (vb (pvec-ref b ci))
+                (na (s/dw-val-null-p va)) (nb (s/dw-val-null-p vb))
+                (eq-p (if (and na nb) t (if (or na nb) nil (fx= (s/dw-val-cmp va vb) 0)))))
+           (if (not eq-p) nil (rows-peer-eq-p a b oks (fx+ i 1) n))))))
+
+  (def- val-as-f64 ((v s/DwVal)) -> (? f64)
+    (match v
+      ((s/DwValI32 x) (f64 x))
+      ((s/DwValI64 x) (f64 x))
+      ((s/DwValF32 x) x)
+      ((s/DwValF64 x) x)
+      ((s/DwValDec64 m _) (f64 m))
+      (_ nil)))
+
+  ;; Checked window frame aggregation: exact IntSum117 with overflow check for integer WinSum, f64 for floats/Avg!
+  (def- eval-frame-agg ((op p/DwWinOp) (part (pvec (pvec s/DwVal))) (col i64) (lo i64) (hi i64)
+                        (i i64) (cnt i64) (all-int bool) (isum s/IntSum117) (acc-f f64) (best s/DwVal))
+                       -> (res/Result s/DwVal s/DwErr)
+    (if (fx> i hi)
+      (match op
+        (p/WinSum
+         (if (fx= cnt 0) (res/Ok (s/DwValNull))
+           (if all-int
+             (let ((mv (s/dw-isum-finalize isum)))
+               (cond
+                 ((null mv) (res/Ok (s/DwValNull)))
+                 ((fixnump mv) (res/Ok (s/DwValI64 (fx+ mv 0))))
+                 (t (res/Err (s/DwErrOverflow "window integer SUM exceeds 61-bit fixnum range")))))
+             (res/Ok (s/DwValF64 (s/dw-f64-canon acc-f))))))
+        (p/WinAvg (res/Ok (if (fx= cnt 0) (s/DwValNull) (s/DwValF64 (s/dw-f64-canon (f64/ acc-f (f64 cnt)))))))
+        (_ (res/Ok best)))
+      (let ((v (pvec-ref (pvec-ref part i) col)))
+        (if (s/dw-val-null-p v)
+          (eval-frame-agg op part col lo hi (fx+ i 1) cnt all-int isum acc-f best)
+          (match op
+            (p/WinMin
+             (let ((b2 (if (or (s/dw-val-null-p best) (fx< (s/dw-val-cmp v best) 0)) v best)))
+               (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int isum acc-f b2)))
+            (p/WinMax
+             (let ((b2 (if (or (s/dw-val-null-p best) (fx> (s/dw-val-cmp v best) 0)) v best)))
+               (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int isum acc-f b2)))
+            (_
+             (match v
+               ((s/DwValI32 x)
+                (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int
+                                (if all-int (s/dw-isum-add isum x) isum) (f64+ acc-f (f64 x)) best))
+               ((s/DwValI64 x)
+                (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) all-int
+                                (if all-int (s/dw-isum-add isum x) isum) (f64+ acc-f (f64 x)) best))
+               (_
+                (let ((mf (val-as-f64 v)))
+                  (if (null mf)
+                    (eval-frame-agg op part col lo hi (fx+ i 1) cnt nil isum acc-f best)
+                    (eval-frame-agg op part col lo hi (fx+ i 1) (fx+ cnt 1) nil isum (f64+ acc-f mf) best)))))))))))
+
+  (def- eval-win-part ((sp p/DwWinSpec) (part (pvec (pvec s/DwVal))) (i i64) (n i64)
+                       (rk i64) (drk i64) (acc (list (pvec s/DwVal)))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (fx>= i n) (res/Ok (reverse acc))
+      (let* ((row (pvec-ref part i))
+             (oks (p/dwwinspec-order-keys sp))
+             (same-peer (and (fx> i 0) (rows-peer-eq-p (pvec-ref part (fx- i 1)) row oks 0 (pvec-len oks))))
+             (rk1 (if (fx= i 0) 1 (if same-peer rk (fx+ i 1))))
+             (drk1 (if (fx= i 0) 1 (if same-peer drk (fx+ drk 1))))
+             (op (p/dwwinspec-op sp))
+             (col (p/dwwinspec-col sp))
+             (wres (match op
+                     (p/WinRowNumber (res/Ok (s/DwValI64 (fx+ i 1))))
+                     (p/WinRank (res/Ok (s/DwValI64 rk1)))
+                     (p/WinDenseRank (res/Ok (s/DwValI64 drk1)))
+                     (p/WinLag
+                      (let ((src (fx- i (p/dwwinspec-offset sp))))
+                        (res/Ok (if (or (fx< src 0) (fx>= src n)) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part src) col)))))
+                     (p/WinLead
+                      (let ((src (fx+ i (p/dwwinspec-offset sp))))
+                        (res/Ok (if (or (fx< src 0) (fx>= src n)) (p/dwwinspec-default-val sp) (pvec-ref (pvec-ref part src) col)))))
+                     (_
+                      (let* ((fpre (p/dwwinspec-frame-pre sp))
+                             (ffol (p/dwwinspec-frame-fol sp))
+                             (lo0 (if (fx< fpre 0) 0 (fx- i fpre)))
+                             (hi0 (if (fx< ffol 0) (fx- n 1) (fx+ i ffol)))
+                             (lo (if (fx< lo0 0) 0 lo0))
+                             (hi (if (fx>= hi0 n) (fx- n 1) hi0)))
+                        (if (fx> lo hi) (res/Ok (s/DwValNull))
+                          (eval-frame-agg op part col lo hi lo 0 t (s/dw-isum-zero) 0.0 (s/DwValNull))))))))
+        (match wres
+          ((res/Err e) (res/Err e))
+          ((res/Ok wval) (eval-win-part sp part (fx+ i 1) n rk1 drk1 (cons (pvec-push row wval) acc)))))))
+
+  (def- eval-win-sorted-lp ((sp p/DwWinSpec) (pcs (pvec i64)) (rs (list (pvec s/DwVal)))
+                            (cur-pk str) (cur (pvec (pvec s/DwVal))) (acc (list (pvec s/DwVal))))
+                           -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (null rs)
+      (if (fx= (pvec-len cur) 0) (res/Ok acc)
+        (match (eval-win-part sp cur 0 (pvec-len cur) 1 1 nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ps) (res/Ok (append acc ps)))))
+      (let* ((r (car rs)) (pk (row-part-key-lp r pcs 0 (pvec-len pcs) nil)))
+        (if (or (fx= (pvec-len cur) 0) (equal pk cur-pk))
+          (eval-win-sorted-lp sp pcs (cdr rs) pk (pvec-push cur r) acc)
+          (match (eval-win-part sp cur 0 (pvec-len cur) 1 1 nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok ps) (eval-win-sorted-lp sp pcs (cdr rs) pk (pvec-push (pvec-empty) r) (append acc ps))))))))
+
+  (def- apply-win-specs ((rs (list (pvec s/DwVal))) (specs (pvec p/DwWinSpec)) (i i64) (n i64))
+                        -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (or (fx>= i n) (null rs)) (res/Ok rs)
+      (let* ((sp (pvec-ref specs i))
+             (pcs (p/dwwinspec-part-cols sp))
+             (oks (p/dwwinspec-order-keys sp))
+             (skeys (build-win-sort-keys pcs oks 0 (pvec-len pcs) 0 (pvec-len oks) (pvec-empty)))
+             (sorted (if (fx= (pvec-len skeys) 0) rs (ea/dw-exec-sort-rows rs skeys))))
+        (match (eval-win-sorted-lp sp pcs sorted "" (pvec-empty) nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok rs2) (apply-win-specs rs2 specs (fx+ i 1) n))))))
+
+  (def dw-exec-window-rows ((rs (list (pvec s/DwVal))) (specs (pvec p/DwWinSpec)))
+                           -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (apply-win-specs rs specs 0 (pvec-len specs)))
+
+  ;; Project one row to columns proj[0..np).
+  (def- project-row-idxs ((row (pvec s/DwVal)) (proj (pvec i64)) (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+    (if (fx>= i n) acc (project-row-idxs row proj (fx+ i 1) n (pvec-push acc (pvec-ref row (pvec-ref proj i))))))
+
+  ;; Project all rows to column indices proj.
+  (def- project-rows-idxs ((rows (list (pvec s/DwVal))) (proj (pvec i64)) (acc (list (pvec s/DwVal))))
+                          -> (list (pvec s/DwVal))
+    (if (null rows)
+      (reverse acc)
+      (project-rows-idxs (cdr rows) proj (cons (project-row-idxs (car rows) proj 0 (pvec-len proj) (pvec-empty)) acc))))
+
+  ;; Reference row-oriented 3VL/bag evaluator for any DwPlan over a catalog map of DwTables.
+  (def dw-ref-eval-plan ((cfg s/DwExecConfig) (tables (map str c/DwTable)) (pl p/DwPlan))
+                        -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (match pl
+      ((p/PlanEmpty _) (res/Ok nil))
+      ((p/PlanScan tn proj mp)
+       (if (not (map-has tables tn))
+         (res/Err (s/DwErrNotFound (cat "table not found: " tn)))
+         (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+                (tbl (map-get-or tables tn (c/dw-table-from-stripes empty-sc (pvec-empty))))
+                (all-rows (dw-table->rows tbl))
+                (filt-res (if (null mp) (res/Ok all-rows) (ref-filter-loop all-rows mp nil))))
+           (match filt-res
+             ((res/Err e) (res/Err e))
+             ((res/Ok rs)
+              (if (fx= (pvec-len proj) 0)
+                (res/Ok rs)
+                (res/Ok (project-rows-idxs rs proj nil))))))))
+      ((p/PlanFilter inp pred)
+       (match (dw-ref-eval-plan cfg tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rs) (ref-filter-loop rs pred nil))))
+      ((p/PlanProject inp es _)
+       (match (dw-ref-eval-plan cfg tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rs) (ref-proj-loop rs es nil))))
+      ((p/PlanHashAgg inp gcs aggs)
+       (match (dw-ref-eval-plan cfg tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rs) (ea/dw-exec-agg-general rs gcs aggs))))
+      ((p/PlanHashJoin kind l r lks rks resid _)
+       (match (dw-ref-eval-plan cfg tables l)
+         ((res/Err e) (res/Err e))
+         ((res/Ok lrs)
+          (match (dw-ref-eval-plan cfg tables r)
+            ((res/Err e) (res/Err e))
+            ((res/Ok rrs)
+             (ej/dw-exec-hash-join-rows kind cfg lrs rrs (plan-right-ncols tables r) lks rks resid))))))
+      ((p/PlanAsofJoin is-left l r leq req lts rts op tol ac cc tie)
+       (match (dw-ref-eval-plan cfg tables l)
+         ((res/Err e) (res/Err e))
+         ((res/Ok lrs)
+          (match (dw-ref-eval-plan cfg tables r)
+            ((res/Err e) (res/Err e))
+            ((res/Ok rrs)
+             (ej/dw-exec-asof-join-rows is-left lrs rrs (plan-right-ncols tables r)
+                                        leq req lts rts op (fx>= tol 0) tol ac cc tie))))))
+      ((p/PlanSort inp keys)
+       (match (dw-ref-eval-plan cfg tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rs) (res/Ok (ea/dw-exec-sort-rows rs keys)))))
+      ((p/PlanTopN inp keys lim off)
+       (match (dw-ref-eval-plan cfg tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rs) (res/Ok (slice-rows (ea/dw-exec-sort-rows rs keys) off lim nil)))))
+      ((p/PlanLimit inp lim off)
+       (match (dw-ref-eval-plan cfg tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rs) (res/Ok (slice-rows rs off lim nil)))))
+      ((p/PlanDistinct inp)
+       (match (dw-ref-eval-plan cfg tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rs) (res/Ok (dw-exec-distinct-rows rs)))))
+      ((p/PlanSetOp op l r)
+       (match (dw-ref-eval-plan cfg tables l)
+         ((res/Err e) (res/Err e))
+         ((res/Ok lrs)
+          (match (dw-ref-eval-plan cfg tables r)
+            ((res/Err e) (res/Err e))
+            ((res/Ok rrs) (res/Ok (dw-exec-setop-rows op lrs rrs)))))))
+      ((p/PlanWindow inp specs)
+       (match (dw-ref-eval-plan cfg tables inp)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rs) (dw-exec-window-rows rs specs))))
+      ((p/PlanWith nm cns cte body)
+       (match (dw-ref-eval-plan cfg tables cte)
+         ((res/Err e) (res/Err e))
+         ((res/Ok crs)
+          (dw-ref-eval-plan cfg (map-put tables nm (dw-rows->table nm cns crs)) body)))))))

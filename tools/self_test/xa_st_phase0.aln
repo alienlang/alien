@@ -1,0 +1,1641 @@
+
+;; Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
+(def xat-phase0-t7-selfcheck ()
+  (let* ((ok-src
+           (cat
+             "(type xa-OptInt (? i64))\n"
+             "(type xa-PairIS (tuple i64 str))\n"
+             "(type xa-FutInt (future i64))\n"
+             "(type xa-MvIS (values i64 str))\n"
+             "(struct xa-s-opt (v ?))\n"
+             "(struct xa-s-tup (v tuple))\n"
+             "(struct xa-s-fut (v future))\n"
+             "(struct xa-s-val (v values))\n"
+             "(def (xa-t7-poly a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x))\n"
+             "(def (xa-t7-poly2 a !e) ((x a) (f (fn (a) a !e))) -> a (!io !e) (funcall f x))\n"
+             "(def xa-t7-tail-bind ((x i64)) -> i64\n"
+             "  (if (fx<= x 0) 0 (bind ((a i64)) (values (fx- x 1)) (xa-t7-tail-bind a))))\n"
+             "(def xa-t7-use ((o (? i64)) (p (tuple i64 str)) (fut (future i64))) -> (values i64 str)\n"
+             "  (let ((inc (lambda ((n i64) d) -> i64 (+ n d)))\n"
+             "        (so (make-xa-s-opt o))\n"
+             "        (st (make-xa-s-tup p))\n"
+             "        (sf (make-xa-s-fut fut))\n"
+             "        (sv (make-xa-s-val (values 1 2))))\n"
+             "    (bind ((a i64) (b str)) (values (funcall inc (if (null o) 0 o) (at p 0)) (at p 1))\n"
+             "      (mv-let ((k i64) s) (values (+ a (force fut)) b)\n"
+             "        (let ((_keep (list so st sf sv)))\n"
+             "          (values (xa-t7-poly k inc) s))))))\n"))
+         (btr
+           (xat-audit-tail-rec
+             (xa-std-parse-lisp
+               (cat
+                 "(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n"
+                 "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n"
+                 "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n"))))
+         (bst
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n"
+                 "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n"
+                 "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n"
+                 "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n"
+                 "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n"
+                 "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n"
+                 "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n"
+                 "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n"
+                 "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n"
+                 "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n"
+                 "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n"
+                 "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n"
+                 "(type (xa-t7-bad-te !io) i64)\n"
+                 "(struct (xa-t7-bad-se !vec) (x i64))\n"
+                 "(data (xa-t7-bad-de !dyn) (xa-c i64))\n"))))
+         (bcap (xat-static-audit (xa-std-parse-lisp "(def (xa-t7-bad-cap !io) ((x i64)) x)\n") (map)))
+         (buniq (xat-static-audit (xa-std-parse-lisp "(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n") (map)))
+         (bemp (xat-static-audit (xa-std-parse-lisp "(def (xa-t7-bad-empty !) ((x i64)) x)\n") (map))))
+    (bind (ok-err _ar _names _tnames) (xat-sc-positive "t7 positive" ok-src)
+      (cond
+        (ok-err ok-err)
+        ((xat-missing-any btr (list "xa-t7-nt-lam" "xa-t7-nt-bind1" "xa-t7-nt-bind2"))
+         "t7 missed non-tail self-rec in typed lambda or bind")
+        ((xat-missing-any bst (list "xa-t7-ub-lam:unbound:z" "xa-t7-ub-bind:unbound:w" "xa-t7-bad-cl:unbound:missing-v"))
+         "t7 missed unbound var in typed lambda, bind, or malformed cap list")
+        ((xat-missing-any bst
+           (list "xa-t7-bad-lu:bad_lambda" "xa-t7-bad-lup:bad_lambda" "xa-t7-bad-lus:bad_lambda" "xa-t7-bad-lret:bad_lambda"
+                 "xa-t7-bad-ldup:bad_lambda" "xa-t7-bad-lnb:bad_lambda" "xa-t7-bad-bu:bad_mv_let" "xa-t7-bad-bus:bad_mv_let"
+                 "xa-t7-bad-bd:bad_mv_let"))
+         "t7 missed invalid typed lambda or bind form")
+        ((or (null (member "def:bad_hdr" bcap))
+             (null (member "def:bad_hdr" buniq))
+             (null (member "def:bad_hdr" bemp))
+             (xat-missing-any bst (list "type:bad_decl" "struct:bad_hdr" "data:bad_hdr")))
+         "t7 missed invalid effect/type parameter header")
+        (t nil)))))
+
+;; Verify the Phase 0 auditor reads Wave-T9A forms (typed &rest binders, typed actors (pid M), closed unions)
+;; cleanly: no false static issues, arity counts only the fixed leading parameters, a variadic call with
+;; any number of rest arguments passes, and under-application plus bad rest/lambda shapes are still caught.
+(def xat-phase0-t9a-selfcheck ()
+  (let* ((ok-src
+           (cat
+             "(type xa-t9a-u (or i64 str))\n"
+             "(type xa-t9a-ou (? (or i64 str)))\n"
+             "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n"
+             "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n"
+             "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n"
+             "(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n"
+             "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n"
+             "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n"
+             "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n"
+             "    (fx+ (xa-t9a-rest n)\n"
+             "         (fx+ (xa-t9a-rest n n n)\n"
+             "              (fx+ (xa-t9a-rest-bare n n)\n"
+             "                   (fx+ (funcall f n n n)\n"
+             "                        (len (list (xa-t9a-pick n)\n"
+             "                                   (make-xa-s-t9a n (xa-t9a-pid p))))))))))\n"))
+         (bad-iss
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n"
+                 "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n"))))
+         (ba-iss
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n"
+                 "(def xa-t9a-f1 ((a i64)) -> i64 a)\n"
+                 "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n"
+                 "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n"
+                 "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n"
+                 "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n")))))
+    (bind (ok-err ok-ar _names _tnames) (xat-sc-positive "t9a positive" ok-src)
+      (cond
+        (ok-err ok-err)
+        ((not (fx= (map-get-or ok-ar "xa-t9a-rest" -1) 1))
+         "t9a &rest arity must count only the fixed leading parameters")
+        ((not (fx= (map-get-or ok-ar "xa-t9a-rest-bare" -1) 1))
+         "t9a bare &rest arity must count only the fixed leading parameters")
+        ((not (has ok-ar (xat-varfn-key "xa-t9a-rest")))
+         "t9a arity table lost the variadic marker for a typed &rest def")
+        ((not (has ok-ar (xat-varfn-key "xa-t9a-rest-bare")))
+         "t9a arity table lost the variadic marker for a bare &rest def")
+        ((has ok-ar (xat-varfn-key "xa-t9a-pick"))
+         "t9a marked a fixed-arity def as variadic")
+        ((null (member "xa-t9a-bad-lu:bad_lambda" bad-iss))
+         "t9a missed a !unique typed &rest lambda binder")
+        ((null (member "xa-t9a-bad-ub:unbound:qq" bad-iss))
+         "t9a missed an unbound variable in a typed &rest def body")
+        ((not (null (member "xa-t9a-call3:arity:xa-t9a-r2" ba-iss)))
+         "t9a flagged a valid variadic call with two rest arguments as over-application")
+        ((not (null (member "xa-t9a-call1:arity:xa-t9a-r2" ba-iss)))
+         "t9a flagged a valid variadic call with zero rest arguments as an arity error")
+        ((null (member "xa-t9a-call0:arity:xa-t9a-r2" ba-iss))
+         "t9a missed an under-applied call to a typed &rest def")
+        ((null (member "xa-t9a-call2:arity:xa-t9a-f1" ba-iss))
+         "t9a missed an over-applied call to a fixed-arity def")
+        (t nil)))))
+
+;; Verify the Phase 0 auditor handles Wave-T9B forms (effect-parameterized struct/data/type headers and
+;; length-indexed vector annotations) while still catching body bugs and rejecting concrete capability binders.
+(def xat-phase0-t9b-selfcheck ()
+  (let* ((ok-src
+           (cat
+             "(type (xa-t9b-handler !e) (fn (i64) i64 !e))\n"
+             "(type xa-t9b-v4 (f64-vec 4))\n"
+             "(struct (xa-s-t9b !e) (h (fn (i64) i64 !e)) (v (f64-vec 4)))\n"
+             "(data (xa-d-t9b !e) (xa-t9b-mk (f (fn () i64 !e))))\n"
+             "(def (xa-t9b-run !e) ((s (xa-s-t9b !e)) (x i64)) -> i64 !e (funcall (xa-s-t9b-h s) x))\n"
+             "(def xa-t9b-lanes ((v (f64-vec 4)) (w (vec i64 3)) (b (!i64-vec 2))) -> i64\n"
+             "  (fx+ (f64-vec-len v) (fx+ (len w) (i64-vec-len b))))\n"
+             "(def xa-t9b-use ((s (xa-s-t9b !io)) (v xa-t9b-v4) (w (vec i64 3)) (b (!i64-vec 2))) -> i64\n"
+             "  (fx+ (xa-t9b-run s 1) (xa-t9b-lanes v w b)))\n"))
+         (bad-iss (xat-sc-audit (xa-std-parse-lisp "(def xa-t9b-bad-ub ((v (f64-vec 4))) -> i64 (fx+ (f64-vec-len v) qq))\n")))
+         (bad-hdr-tnames
+           (xat-collect-type-names-loop
+             (xa-std-parse-lisp
+               (cat
+                 "(struct (xa-s-t9b-bad !io) (x i64))\n"
+                 "(type (xa-t9b-bad-u !vec) i64)\n"
+                 "(struct (xa-s-t9b-dup !e !e) (x i64))\n"))
+             nil)))
+    (bind (ok-err ok-ar _names ok-tnames) (xat-sc-positive "t9b positive" ok-src)
+      (cond
+        (ok-err ok-err)
+        ((null (member "xa-s-t9b" ok-tnames))
+         "t9b dropped an effect-parameterized struct type name")
+        ((null (member "xa-t9b-handler" ok-tnames))
+         "t9b dropped an effect-parameterized type alias name")
+        ((not (fx= (map-get-or ok-ar "xa-t9b-run" -1) 2))
+         "t9b miscounted the arity of a def taking an effect-parameterized struct")
+        ((not (fx= (map-get-or ok-ar "xa-t9b-lanes" -1) 3))
+         "t9b miscounted the arity of a def taking length-indexed vector parameters")
+        ((not (fx= (map-get-or ok-ar "make-xa-s-t9b" -1) 2))
+         "t9b miscounted the constructor arity of an effect-parameterized struct")
+        ((not (fx= (map-get-or ok-ar "xa-s-t9b-h" -1) 1))
+         "t9b lost a field accessor of an effect-parameterized struct")
+        ((not (null bad-hdr-tnames))
+         "t9b accepted a concrete capability, uniqueness, or duplicate effect binder in a type header")
+        ((null (member "xa-t9b-bad-ub:unbound:qq" bad-iss))
+         "t9b missed an unbound variable in a length-indexed vector def body")
+        (t nil)))))
+
+;; Verify the Phase 0 auditor handles Wave-T9C forms (trait declarations, impl method clauses, and
+;; trait-constrained generic def headers) while still catching body bugs, non-tail impl recursion, and
+;; malformed trait/impl declarations.
+;; Verify the Phase 0 auditor handles Wave T11 syntax: `int`/`num` primitive type annotations, a trait header
+;; carrying `:super <spec>`, default `(def ...)` methods inside a trait body, and parameterized
+;; `(impl ((a Ord)) (Ord (list a)) ...)` blocks, while still catching real bugs inside both of the new shapes.
+(def xat-phase0-t11-selfcheck ()
+  (let* ((ok-src
+           (cat
+             "(struct xa-t11-pi (v int))\n"
+             "(struct xa-t11-pn (v num))\n"
+             "(trait (xa-t11-eq a) (xa-t11-eqp ((x a) (y a)) -> bool))\n"
+             "(trait (xa-t11-ord a) :super (xa-t11-eq a)\n"
+             "  (xa-t11-cmp ((x a) (y a)) -> int)\n"
+             "  (def xa-t11-lt ((x a) (y a)) -> bool (fx< (xa-t11-cmp x y) 0)))\n"
+             "(impl (xa-t11-ord i64)\n"
+             "  (def xa-t11-cmp ((x int) (y int)) -> int (fx- x y)))\n"
+             "(impl ((a xa-t11-ord)) (xa-t11-ord (list a))\n"
+             "  (def xa-t11-cmp ((x (list a)) (y (list a))) -> int 0))\n"
+             "(def xa-t11-scale ((x num) (k num)) -> num (* x k))\n"
+             "(def (xa-t11-max (a xa-t11-ord)) ((x a) (y a)) -> a (if (xa-t11-lt x y) y x))\n"))
+         (bad-iss
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(trait (xa-t11-ord a)\n"
+                 "  (xa-t11-cmp ((x a) (y a)) -> int)\n"
+                 "  (def xa-t11-lt ((x a) (y a)) -> bool (fx< (xa-t11-cmp x y) 0)))\n"
+                 "(impl ((a xa-t11-ord)) (xa-t11-ord (list a))\n"
+                 "  (def xa-t11-cmp ((x (list a)) (y (list a))) -> int (fx+ 1 zz)))\n"
+                 "(def xa-t11-call ((x int)) -> bool (xa-t11-lt x))\n"))))
+         (bad-def-iss
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(trait (xa-t11-bad a) :super (xa-t11-eq a)\n"
+                 "  (def xa-t11-dflt ((x a)) -> int (fx+ 1 ww)))\n"))))
+         (bad-tr
+           (xat-audit-tail-rec
+             (xa-std-parse-lisp
+               (cat
+                 "(trait (xa-t11-num a)\n"
+                 "  (def xa-t11-dbl ((x a)) -> int (if (fx= x 0) 0 (fx+ 1 (xa-t11-dbl (fx- x 1))))))\n"
+                 "(impl ((a xa-t11-num)) (xa-t11-num (list a))\n"
+                 "  (def xa-t11-tri ((x (list a))) -> int (fx+ 1 (xa-t11-tri x))))\n"))))
+         (bad-decl-iss
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(trait (xa-t11-bad2 a) :super (xa-t11-eq a) (xa-t11-m))\n"
+                 "(impl ((a xa-t11-bad2)) xa-t11-bad2 (def xa-t11-m ((x int)) -> int 1))\n")))))
+    (bind (ok-err ok-ar ok-names ok-tnames) (xat-sc-positive "t11 positive" ok-src)
+      (cond
+        (ok-err ok-err)
+        ((not (fx= (map-get-or ok-ar "make-xa-t11-pi" -1) 1))
+         "t11 misread an `int` struct field type as a second field")
+        ((not (fx= (map-get-or ok-ar "make-xa-t11-pn" -1) 1))
+         "t11 misread a `num` struct field type as a second field")
+        ((null (member "xa-t11-ord" ok-tnames))
+         "t11 dropped the type name of a trait declaring a supertrait")
+        ((not (fx= (map-get-or ok-ar "xa-t11-cmp" -1) 2))
+         "t11 miscounted the declared arity of a trait method past a :super entry")
+        ((not (fx= (map-get-or ok-ar "xa-t11-lt" -1) 2))
+         "t11 miscounted the arity of a trait default method")
+        ((null (member "xa-t11-lt" ok-names))
+         "t11 dropped a trait default method from the namespace audit")
+        ((has ok-ar "def")
+         "t11 registered a trait default method under the `def` keyword")
+        ((null (member "xa-t11-cmp:unbound:zz" bad-iss))
+         "t11 missed an unbound variable in a parameterized impl method body")
+        ((null (member "xa-t11-call:arity:xa-t11-lt" bad-iss))
+         "t11 missed an under-applied call to a trait default method")
+        ((null (member "xa-t11-dflt:unbound:ww" bad-def-iss))
+         "t11 missed an unbound variable in a trait default method body")
+        ((null (member "xa-t11-dbl" bad-tr))
+         "t11 missed non-tail direct self-recursion in a trait default method")
+        ((null (member "xa-t11-tri" bad-tr))
+         "t11 missed non-tail direct self-recursion in a parameterized impl method")
+        ((null (member "trait:bad_hdr" bad-decl-iss))
+         "t11 accepted a trait method signature with no parameter list past a :super entry")
+        ((null (member "impl:bad_hdr" bad-decl-iss))
+         "t11 accepted a parameterized impl with no (Trait Type) header")
+        (t nil)))))
+
+(def xat-phase0-t9c-selfcheck ()
+  (let* ((ok-src
+           (cat
+             "(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n"
+             "(trait (xa-t9c-show b) (xa-t9c-shw ((x b)) -> str))\n"
+             "(impl (xa-t9c-ord i64)\n"
+             "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 1)))\n"
+             "(impl (xa-t9c-show sym)\n"
+             "  (def xa-t9c-shw ((x sym)) -> str (str x)))\n"
+             "(def (xa-t9c-max (a xa-t9c-ord) (b xa-t9c-show) !e) ((x a) (y a) (tg b)) -> str !e\n"
+             "  (cat (xa-t9c-shw tg) (str (if (fx> (xa-t9c-cmp x y) 0) x y))))\n"))
+         (bad-iss
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n"
+                 "(impl (xa-t9c-ord i64)\n"
+                 "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n"
+                 "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n"))))
+         (bad-tr
+           (xat-audit-tail-rec
+             (xa-std-parse-lisp
+               (cat
+                 "(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n"
+                 "(impl (xa-t9c-num i64)\n"
+                 "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n"))))
+         (bad-decl-iss
+           (xat-sc-audit
+             (xa-std-parse-lisp
+               (cat
+                 "(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n"
+                 "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n"))))
+         (mod-src
+           (cat
+             "(trait (xa-t9cm/ord a) (xa-t9cm/cmp ((x a) (y a)) -> i64))\n"
+             "(struct xa-t9cm/pt (x i64))\n"
+             "(impl (xa-t9cm/ord xa-t9cm/pt)\n"
+             "  (def xa-t9cm/cmp ((p xa-t9cm/pt) (q xa-t9cm/pt)) -> i64\n"
+             "    (fx- (xa-t9cm/pt-x p) (xa-t9cm/pt-x q))))\n"
+             "(def (xa-t9cm/max (a xa-t9cm/ord)) ((x a) (y a)) -> a\n"
+             "  (if (fx> (xa-t9cm/cmp x y) 0) x y))\n")))
+    (bind (ok-err ok-ar ok-names ok-tnames) (xat-sc-positive "t9c positive" ok-src)
+      (bind (mod-err mod-ar mod-names mod-tnames) (xat-sc-positive "t9c module-scoped" mod-src)
+        (cond
+          (ok-err ok-err)
+          ((null (member "xa-t9c-ord" ok-tnames))
+           "t9c dropped a trait declaration type name")
+          ((not (fx= (map-get-or ok-ar "xa-t9c-cmp" -1) 2))
+           "t9c miscounted the declared arity of a trait method")
+          ((not (fx= (map-get-or ok-ar "xa-t9c-max" -1) 3))
+           "t9c miscounted the arity of a trait-constrained generic def")
+          ((null (member "xa-t9c-cmp" ok-names))
+           "t9c dropped a trait method from the namespace audit")
+          (mod-err mod-err)
+          ((null (member "xa-t9cm/ord" mod-tnames))
+           "t9c dropped the type name of a trait declared inside a module")
+          ((not (fx= (map-get-or mod-ar "xa-t9cm/cmp" -1) 2))
+           "t9c miscounted the declared arity of a module trait method")
+          ((not (fx= (map-get-or mod-ar "xa-t9cm/max" -1) 2))
+           "t9c miscounted the arity of a module constrained generic def")
+          ((null (member "xa-t9cm/cmp" mod-names))
+           "t9c dropped a module trait method from the namespace audit")
+          ((null (member "xa-t9c-cmp:unbound:qq" bad-iss))
+           "t9c missed an unbound variable in an impl method body")
+          ((null (member "xa-t9c-call:arity:xa-t9c-cmp" bad-iss))
+           "t9c missed an under-applied call to a trait method")
+          ((null (member "xa-t9c-dbl" bad-tr))
+           "t9c missed non-tail direct self-recursion in an impl method body")
+          ((null (member "trait:bad_hdr" bad-decl-iss))
+           "t9c accepted a trait declaration without a (Name a) header")
+          ((null (member "impl:bad_hdr" bad-decl-iss))
+           "t9c accepted an impl declaration without a (Trait Type) header")
+          (t nil))))))
+
+;; Phase 0 lint of the Phase 23 corpus: a missing or malformed `;; regress:` header or NAME.expected fails here, in the
+;; cheap static gate, instead of only in a full corpus run. Returns nil, or the first problem found.
+(def xat-phase0-regress-lint (rdir) !fs-ro
+  (let ((st (sys-stat rdir)))
+    (if (or (null st) (not (fx= (fxand (nth 2 st) 61440) 16384)))
+      nil
+      (xat-phase0-regress-lint-loop rdir (xat-rg-collect-files (sys-readdir rdir) nil)))))
+
+;; Applies Phase 23's case checks (header prefix, strict mode list, NAME.expected) to each corpus file in turn.
+(def xat-phase0-regress-lint-loop (rdir files) !fs-ro
+  (if (null files)
+    nil
+    (let* ((f (car files))
+           (name (sub f 0 (fx- (len f) 4)))
+           (hdr (xat-first-line (read-file (xat-path-join rdir f))))
+           (hdr-ok (xat-startswith hdr ";; regress:"))
+           (mpos (string-find hdr "modes=" 0))
+           (mres (if hdr-ok
+                   (xat-rg-modes-loop (if (fx< mpos 0) "o1,o2,gc64k,eval" (sub hdr (fx+ mpos 6) (len hdr))) nil)
+                   (cons nil nil))))
+      (cond
+        ((not hdr-ok)
+         (cat f ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" (xat-trunc hdr 80) "')"))
+        ((not (null (car mres))) (cat f ": bad header modes: " (car mres)))
+        ((null (cdr mres)) (cat f ": no modes would execute"))
+        ((not (xat-stat-exists (xat-path-join rdir (cat name ".expected")))) (cat f ": missing " name ".expected"))
+        (t (xat-phase0-regress-lint-loop rdir (cdr files)))))))
+
+;;; ---- Phase 0 size ratchet lint & compiler module-list parity (docs/REFACTORING-PLAN.md sections 2 and 3.1) ----
+;;; xat-sl-*: a single-pass, reader-compatible span scanner (strings, `;` comments, `|sym|`, `#(`, quote prefixes)
+;;; that records top-level, `(module ...)` and `(impl ...)` definitions and checks them against tools/size_ratchet.sexp.
+
+;; Map the Phase 0 `--dir` source directory to its checkout root (`.` for a bare relative `src`).
+(def xat-sl-root (dir)
+  (let ((d (sub dir 0 (xat-strip-trailing-slash dir (len dir)))))
+    (if (xat-contains d "/") (xat-dirname d) ".")))
+
+;; Return the smaller of two fixnum indices.
+(def- xat-sl-min (a b)
+  (if (fx< a b) a b))
+
+;; Return the next index >= i of byte b (n when absent), reusing a cached hit p that is still at or past i.
+(def- xat-sl-next (s i n b p)
+  (if (fx>= p i)
+    p
+    (let ((q (bytes-find-byte s i b)))
+      (if (fx< q 0) n q))))
+
+;; Recognize the shared reader's atom delimiters: whitespace, `"`, `'`, `(`, `)`, `,`, `;` and backtick.
+(def- xat-sl-delim-p (cc)
+  (or (fx= cc 32) (fx= cc 10) (fx= cc 9) (fx= cc 13) (fx= cc 34) (fx= cc 39)
+      (fx= cc 40) (fx= cc 41) (fx= cc 44) (fx= cc 59) (fx= cc 96)))
+
+;; Count the run of backslashes ending just before index q, stopping at lo.
+(def- xat-sl-bs-run (s q lo k)
+  (if (and (fx> q lo) (fx= (at s (fx- q 1)) 92)) (xat-sl-bs-run s (fx- q 1) lo (fx+ k 1)) k))
+
+;; Return the index just past the closing `term` of a `"..."` or `|...|` body starting at lo; a `term` preceded by an
+;; odd backslash run is escaped (the shared reader's backslash-escapes-next-byte rule). -1 when unterminated.
+(def- xat-sl-delim-end (s i lo term)
+  (let ((q (bytes-find-byte s i term)))
+    (cond
+      ((fx< q 0) -1)
+      ((fx= (fxand (xat-sl-bs-run s q lo 0) 1) 0) (fx+ q 1))
+      (t (xat-sl-delim-end s (fx+ q 1) lo term)))))
+
+;; Report whether a `|` at m opens a quoted symbol: only at a token start (after a delimiter, a `,@` prefix, or the
+;; end le of the previous string or `|sym|` token), since the reader keeps a mid-atom `|` inside the atom.
+(def- xat-sl-bar-start-p (s m le)
+  (or (fx= m 0) (fx= m le) (xat-sl-delim-p (at s (fx- m 1)))
+      (and (fx>= m 2) (fx= (at s (fx- m 1)) 64) (fx= (at s (fx- m 2)) 44))))
+
+;; Return the index just past the `)` closing the list being skipped at the given depth, hopping between cached next
+;; `(` po, `)` pc, `"` pq, `;` ps and `|` pb hits (each the first at or after the cursor, n when absent); -1 when
+;; unterminated. Parens refresh only their own cache; xat-sl-skip-rare handles the reader's other tokens.
+(def- xat-sl-skip (s n depth po pc pq ps pb le)
+  (let ((m (xat-sl-min (xat-sl-min (xat-sl-min po pc) (xat-sl-min pq ps)) pb)))
+    (cond
+      ((fx>= m n) -1)
+      ((fx= m po)
+       (let ((q (bytes-find-byte s (fx+ m 1) 40)))
+         (xat-sl-skip s n (fx+ depth 1) (if (fx< q 0) n q) pc pq ps pb le)))
+      ((fx= m pc)
+       (if (fx= depth 1)
+         (fx+ m 1)
+         (let ((q (bytes-find-byte s (fx+ m 1) 41)))
+           (xat-sl-skip s n (fx- depth 1) po (if (fx< q 0) n q) pq ps pb le))))
+      (t (xat-sl-skip-rare s m n depth po pc pq ps pb le)))))
+
+;; Handle a `;` comment, a `"..."` string, or a `|` (a quoted symbol only at a token start) at m inside a skipped
+;; list, then resume xat-sl-skip with every stale cache refreshed past the consumed token.
+(def- xat-sl-skip-rare (s m n depth po pc pq ps pb le)
+  (let* ((c (at s m))
+         (m1 (fx+ m 1))
+         (e (cond
+              ((fx= c 59) (let ((nl (bytes-find-byte s m1 10))) (if (fx< nl 0) -1 (fx+ nl 1))))
+              ((and (fx= c 124) (not (xat-sl-bar-start-p s m le))) m1)
+              (t (xat-sl-delim-end s m1 m1 c)))))
+    (if (fx< e 0)
+      -1
+      (xat-sl-skip s n depth (xat-sl-next s e n 40 po) (xat-sl-next s e n 41 pc) (xat-sl-next s e n 34 pq)
+                   (xat-sl-next s e n 59 ps) (xat-sl-next s e n 124 pb)
+                   (if (or (fx= c 34) (and (fx= c 124) (not (fx= e m1)))) e le)))))
+
+;; Skip the rest of a list from body index i (depth 1), where le is the end of a just-read string or `|sym|` token.
+(def- xat-sl-skip-from (s i n le)
+  (xat-sl-skip s n 1 (xat-sl-next s i n 40 -1) (xat-sl-next s i n 41 -1) (xat-sl-next s i n 34 -1)
+               (xat-sl-next s i n 59 -1) (xat-sl-next s i n 124 -1) le))
+
+;; Skip whitespace and `;` line comments from i, returning the next datum index (n at EOF).
+(def- xat-sl-ws (s i n)
+  (let ((j (bytes-skip-ws s i)))
+    (if (and (fx< j n) (fx= (at s j) 59))
+      (let ((e (bytes-find-byte s j 10)))
+        (if (fx< e 0) n (xat-sl-ws s (fx+ e 1) n)))
+      j)))
+
+;; Return the index just past the datum at i (after any `'`, backtick, `,` or `,@` prefixes), or -1 when it is missing
+;; or unterminated.
+(def- xat-sl-skip-datum (s i n)
+  (let ((j (xat-sl-ws s i n)))
+    (if (fx>= j n)
+      -1
+      (let ((c (at s j))
+            (j1 (fx+ j 1)))
+        (cond
+          ((fx= c 40) (xat-sl-skip-from s j1 n -1))
+          ((fx= c 41) -1)
+          ((and (fx= c 35) (fx< j1 n) (fx= (at s j1) 40)) (xat-sl-skip-from s (fx+ j 2) n -1))
+          ((or (fx= c 39) (fx= c 96)) (xat-sl-skip-datum s j1 n))
+          ((fx= c 44) (xat-sl-skip-datum s (if (and (fx< j1 n) (fx= (at s j1) 64)) (fx+ j 2) j1) n))
+          ((or (fx= c 34) (fx= c 124)) (xat-sl-delim-end s j1 j1 c))
+          (t (bytes-scan-atom s j)))))))
+
+;; Read the symbol at i (bare atom or unescaped `|sym|`) as `(values text end)`; text is nil for any other datum.
+(def- xat-sl-token (s i n)
+  (let ((j (xat-sl-ws s i n)))
+    (if (fx>= j n)
+      (values nil j)
+      (let ((c (at s j)))
+        (cond
+          ((fx= c 124)
+           (bind (ni sv) (xa-std-read-delimited s (fx+ j 1) n 124)
+             (if (null ni) (values nil n) (values sv ni))))
+          ((xat-sl-delim-p c) (values nil j))
+          (t
+           (let ((e (bytes-scan-atom s j)))
+             (values (sub s j e) e))))))))
+
+;; Recognize the definition heads the fn cap applies to (`def`, `def-`, `defun`, `defun-local`, `defmacro`).
+(def- xat-sl-def-head-p (h)
+  (or (equal h "def") (equal h "def-") (equal h "defun") (equal h "defun-local") (equal h "defmacro")))
+
+;; Return the name after a definition head, also inside a generic `(name a !e)` header, or nil.
+(def- xat-sl-def-name (s i n)
+  (let ((j (xat-sl-ws s i n)))
+    (bind (nm _e) (xat-sl-token s (if (and (fx< j n) (fx= (at s j) 40)) (fx+ j 1) j) n)
+      nm)))
+
+;; Parse an `impl` header at i into `(values trait types end)` (trait nil when malformed): the concrete
+;; `(Trait T1 ... Tn)` or, for a parameterized `(impl (vars ...) (Trait P1 ... Pn) ...)`, the trait application after
+;; the variable list (the shared Wave-T15 rule: the second element is a list headed by a symbol that is no
+;; definition keyword and no keyword). Each target keeps its raw source text, the tuple space-joined, so distinct
+;; instantiations never share a scope and a single-target key reads exactly as before.
+(def- xat-sl-impl-hdr (s i n)
+  (let ((j (xat-sl-ws s i n)))
+    (if (or (fx>= j n) (not (fx= (at s j) 40)))
+      (values nil nil j)
+      (let* ((xe (xat-sl-skip-datum s j n))
+             (k (if (fx< xe 0) n (xat-sl-ws s xe n))))
+        (if (xat-sl-pimpl-y-p s k n) (xat-sl-hdr-list s k n) (xat-sl-hdr-list s j n))))))
+
+;; Report whether the datum at k is a list headed by a symbol that is no definition keyword (by base name) and no
+;; keyword: the trait application of a parameterized impl.
+(def- xat-sl-pimpl-y-p (s k n)
+  (and (fx< k n) (fx= (at s k) 40)
+    (bind (h _he) (xat-sl-token s (fx+ k 1) n)
+      (and (not (null h)) (fx> (len h) 0) (not (fx= (at h 0) 58))
+        (not (xat-sl-def-head-p (string-downcase (xat-sl-base-name h))))))))
+
+;; Base name of a possibly module-qualified symbol text: everything after its last `/`.
+(def- xat-sl-base-name (h)
+  (let ((sl (xat-sl-last-slash h 0 -1)))
+    (if (fx< sl 0) h (sub h (fx+ sl 1) (len h)))))
+
+;; Index of the last `/` of a string, or -1.
+(def- xat-sl-last-slash (h i best)
+  (cond
+    ((fx>= i (len h)) best)
+    ((fx= (at h i) 47) (xat-sl-last-slash h (fx+ i 1) i))
+    (t (xat-sl-last-slash h (fx+ i 1) best))))
+
+;; Read the trait application list at j as `(values trait "T1 ... Tn" end)`, trait nil when malformed or empty.
+(def- xat-sl-hdr-list (s j n)
+  (bind (tr te) (xat-sl-token s (fx+ j 1) n)
+    (if (null tr) (values nil nil j) (xat-sl-hdr-tys s te n tr nil j))))
+
+;; Collect the raw target texts of a trait application up to its `)`.
+(def- xat-sl-hdr-tys (s i n tr acc j0)
+  (let ((k (xat-sl-ws s i n)))
+    (cond
+      ((fx>= k n) (values nil nil j0))
+      ((fx= (at s k) 41) (if (null acc) (values nil nil j0) (values tr (string-join (reverse acc) " ") (fx+ k 1))))
+      (t
+       (let ((ke (xat-sl-skip-datum s k n)))
+         (if (fx< ke 0) (values nil nil j0) (xat-sl-hdr-tys s ke n tr (cons (sub s k ke) acc) j0)))))))
+
+;; Classify the list at j by its head: a definition is recorded as `(vec scope name start end)` and skipped whole (so
+;; quoted templates inside it never count), `module`/`impl` bodies are walked at their allowed depth, and any other list
+;; is skipped; returns `(values end acc err)`.
+(def- xat-sl-form (s j n mode scope mname acc)
+  (bind (head he) (xat-sl-token s (fx+ j 1) n)
+    (let ((h (if (null head) "" (string-downcase head))))
+      (cond
+        ((xat-sl-def-head-p h)
+         (let ((e (xat-sl-skip-from s he n he)))
+           (if (fx< e 0)
+             (values n acc "unterminated definition")
+             (let ((nm (xat-sl-def-name s he n)))
+               (values e (if (null nm) acc (cons (vec scope (string-downcase nm) j e) acc)) nil)))))
+        ((and (fx= mode 0) (equal h "module"))
+         (bind (mn me) (xat-sl-token s he n)
+           (if (null mn)
+             (xat-sl-skip-list s j n acc)
+             (xat-sl-body s me n 1 (format-sexp (list 'mod mn)) mn acc))))
+        ((and (fx< mode 2) (equal h "impl"))
+         (bind (tr ty ie) (xat-sl-impl-hdr s he n)
+           (cond
+             ((null tr) (xat-sl-skip-list s j n acc))
+             ((fx= mode 0) (xat-sl-body s ie n 2 (format-sexp (list 'impl tr ty)) mname acc))
+             (t (xat-sl-body s ie n 3 (format-sexp (list 'mod-impl mname tr ty)) mname acc)))))
+        (t (xat-sl-skip-list s j n acc))))))
+
+;; Skip the uninteresting list opening at j, returning `(values end acc err)`.
+(def- xat-sl-skip-list (s j n acc)
+  (let ((e (xat-sl-skip-from s (fx+ j 1) n -1)))
+    (if (fx< e 0) (values n acc "unterminated list") (values e acc nil))))
+
+;; Walk a form sequence from i (mode 0 top level to EOF; 1 module, 2 impl, 3 module impl bodies ending at their `)`),
+;; collecting definitions onto acc; returns `(values end acc err)`.
+(def- xat-sl-body (s i n mode scope mname acc)
+  (let ((j (xat-sl-ws s i n)))
+    (if (fx>= j n)
+      (values n acc (if (fx= mode 0) nil (cat "unterminated " scope " body")))
+      (let ((c (at s j)))
+        (cond
+          ((fx= c 41)
+           (if (fx= mode 0) (values j acc "unbalanced ')'") (values (fx+ j 1) acc nil)))
+          ((fx= c 40)
+           (bind (e acc2 err) (xat-sl-form s j n mode scope mname acc)
+             (if (null err) (xat-sl-body s e n mode scope mname acc2) (values j acc2 err))))
+          (t
+           (let ((e (xat-sl-skip-datum s j n)))
+             (if (fx< e 0)
+               (values j acc "unterminated datum")
+               (xat-sl-body s e n mode scope mname acc)))))))))
+
+;; Count LF bytes in s[i, lim) by hopping between hits, accumulating onto acc.
+(def- xat-sl-count-nl (s i lim acc)
+  (let ((q (bytes-find-byte s i 10)))
+    (if (or (fx< q 0) (fx>= q lim)) acc (xat-sl-count-nl s (fx+ q 1) lim (fx+ acc 1)))))
+
+;; Physical line count with `wc -l` semantics plus one for a non-empty final line lacking its LF.
+(def xat-sl-loc (s)
+  (let* ((n (len s))
+         (k (xat-sl-count-nl s 0 n 0)))
+    (if (and (fx> n 0) (not (fx= (at s (fx- n 1)) 10))) (fx+ k 1) k)))
+
+;; Scan one source text into `(values defs err)` with defs in source order, skipping a line-0 `#!` like the reader.
+(def xat-sl-scan-defs (s)
+  (let* ((n (len s))
+         (e0 (if (and (fx>= n 2) (string-eq-at s 0 "#!")) (bytes-find-byte s 0 10) 0))
+         (i0 (if (fx< e0 0) n e0)))
+    (bind (e acc err) (xat-sl-body s i0 n 0 "top" "" nil)
+      (values (reverse acc)
+              (if (null err) nil (cat err " near line " (str (fx+ (xat-sl-count-nl s 0 (xat-sl-min e n) 0) 1))))))))
+
+;; Attach line facts to ordered definitions with one forward LF cursor: each becomes `(vec scope name line span w)`,
+;; where w is the docblock waiver state (0, 1, or an error string) when wok says the text has a waiver marker.
+(def- xat-sl-spans (s defs pos line wok acc)
+  (if (null defs)
+    (reverse acc)
+    (let* ((d (car defs))
+           (st (vec-ref d 2))
+           (cl (fx- (vec-ref d 3) 1))
+           (l1 (xat-sl-count-nl s pos st line))
+           (l2 (xat-sl-count-nl s st cl l1)))
+      (xat-sl-spans s (cdr defs) cl l2 wok
+        (cons (vec (vec-ref d 0) (vec-ref d 1) (fx+ l1 1) (fx+ (fx- l2 l1) 1) (if wok (xat-sl-waiver s st) 0)) acc)))))
+
+;; Pure per-file facts for the lint fold (run in parallel): `(vec path loc scan-err defs)` with spanned definitions.
+(def- xat-sl-file-facts (src)
+  (let* ((path (car src))
+         (s (cdr src))
+         (loc (xat-sl-loc s)))
+    (bind (defs err) (xat-sl-scan-defs s)
+      (if (null err)
+        (vec path loc nil (xat-sl-spans s defs 0 0 (xat-contains s "lint:allow-long-fn") nil))
+        (vec path loc err nil)))))
+
+;; Return the index of the first byte of the line containing p.
+(def- xat-sl-line-start (s p)
+  (cond
+    ((fx<= p 0) 0)
+    ((fx= (at s (fx- p 1)) 10) p)
+    (t (xat-sl-line-start s (fx- p 1)))))
+
+;; Report whether s[i, j) holds only spaces and tabs.
+(def- xat-sl-blank-p (s i j)
+  (cond
+    ((fx>= i j) t)
+    ((or (fx= (at s i) 32) (fx= (at s i) 9)) (xat-sl-blank-p s (fx+ i 1) j))
+    (t nil)))
+
+;; Walk the contiguous `;;` docblock ending just above line start ls (a blank or code line ends it); returns found
+;; (0 none, 1 waived) or an error string for a waiver marker without a reason.
+(def- xat-sl-doc-waiver (s ls found)
+  (if (fx<= ls 0)
+    found
+    (let* ((ps (xat-sl-line-start s (fx- ls 1)))
+           (ln (xat-trim (sub s ps (fx- ls 1)))))
+      (cond
+        ((not (xat-startswith ln ";;")) found)
+        ((xat-startswith ln ";; lint:allow-long-fn")
+         (let ((rest (sub ln 21 (len ln))))
+           (if (or (equal (xat-trim rest) "") (not (xat-is-ws-cc (at rest 0))))
+             "`;; lint:allow-long-fn` waiver needs a non-empty reason"
+             (xat-sl-doc-waiver s ps 1))))
+        (t (xat-sl-doc-waiver s ps found))))))
+
+;; Waiver state of the definition starting at p: its `(` must lead its line so the adjacent docblock attaches.
+(def- xat-sl-waiver (s p)
+  (let ((ls (xat-sl-line-start s p)))
+    (if (xat-sl-blank-p s ls p) (xat-sl-doc-waiver s ls 0) 0)))
+
+;; File LOC cap for a repo-relative path: 2,000 under lib/, 3,000 under src/ and tools/.
+(def- xat-sl-file-cap (p)
+  (if (xat-startswith p "lib/") 2000 3000))
+
+;; Report whether a ratchet path is canonical: relative, `.aln`, under src/, tools/ or lib/, with no `./`, `..` or `//`.
+(def- xat-sl-canon-path-p (p)
+  (and (stringp p) (fx> (len p) 4) (xat-endswith p ".aln")
+       (or (xat-startswith p "src/") (xat-startswith p "tools/") (xat-startswith p "lib/"))
+       (not (xat-contains p "//")) (not (xat-contains p "/./")) (not (xat-contains p ".."))))
+
+;; Report whether every element of a proper list is a string.
+(def- xat-sl-all-str-p (xs)
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (stringp (car xs))) (xat-sl-all-str-p (cdr xs)))
+    (t nil)))
+
+;; Validate a ratchet scope datum (`top`, `(mod M)`, `(impl T Ty)`, `(mod-impl M T Ty)`, string fields) and return its
+;; canonical printed text (the same text the scanner builds), or nil.
+(def- xat-sl-scope-text (sc)
+  (cond
+    ((symbolp sc) (if (equal (str sc) "top") "top" nil))
+    ((and (pairp sc) (symbolp (car sc)) (xat-sl-all-str-p (cdr sc)))
+     (let ((h (str (car sc)))
+           (k (xat-list-len (cdr sc))))
+       (if (or (and (equal h "mod") (fx= k 1)) (and (equal h "impl") (fx= k 2)) (and (equal h "mod-impl") (fx= k 3)))
+         (format-sexp sc)
+         nil)))
+    (t nil)))
+
+;; Report whether x is an integer limit in (lo, 10^9].
+(def- xat-sl-limit-p (x lo)
+  (and (numberp x) (not (f64p x)) (> x lo) (<= x 1000000000)))
+
+;; Join the path, scope text and lowercase name of a definition into its ratchet map key.
+(def- xat-sl-key (path scope name)
+  (cat path "\t" scope "\t" name))
+
+;; Validate `(files ...)` entries `("path" ceiling)` into `(values err fmap order)`, rejecting non-canonical paths,
+;; duplicates and ceilings that do not exceed the path's file cap.
+(def- xat-sl-parse-files (es fmap order)
+  (if (null es)
+    (values nil fmap (reverse order))
+    (let* ((e (car es))
+           (txt (format-sexp e))
+           (ok (and (pairp e) (fx= (xat-list-len e) 2) (xat-sl-canon-path-p (car e)) (xat-sl-limit-p (nth 1 e) 0))))
+      (cond
+        ((not ok) (values (cat "bad (files ...) entry " txt " (want (\"<canonical path>\" <positive ceiling>))") fmap order))
+        ((has fmap (car e)) (values (cat "duplicate (files ...) entry " txt) fmap order))
+        ((<= (nth 1 e) (xat-sl-file-cap (car e)))
+         (values (cat "(files ...) entry " txt " is within the " (str (xat-sl-file-cap (car e)))
+                      "-LOC cap; remove it") fmap order))
+        (t (xat-sl-parse-files (cdr es) (put fmap (car e) (nth 1 e)) (cons (car e) order)))))))
+
+;; Validate `(funcs ...)` entries `("path" scope "name" ceiling)` into `(values err fnmap order)`, rejecting bad scopes,
+;; non-lowercase names, duplicate keys and ceilings that do not exceed the 150-LOC fn cap.
+(def- xat-sl-parse-funcs (es fnmap order)
+  (if (null es)
+    (values nil fnmap (reverse order))
+    (let* ((e (car es))
+           (txt (format-sexp e))
+           (ok (and (pairp e) (fx= (xat-list-len e) 4) (xat-sl-canon-path-p (car e))
+                    (not (null (xat-sl-scope-text (nth 1 e)))) (stringp (nth 2 e)) (fx> (len (nth 2 e)) 0)
+                    (equal (nth 2 e) (string-downcase (nth 2 e))) (xat-sl-limit-p (nth 3 e) 0)))
+           (key (if ok (xat-sl-key (car e) (xat-sl-scope-text (nth 1 e)) (nth 2 e)) "")))
+      (cond
+        ((not ok)
+         (values (cat "bad (funcs ...) entry " txt " (want (\"<canonical path>\" <scope> \"<lowercase name>\" <ceiling>))")
+                 fnmap order))
+        ((has fnmap key) (values (cat "duplicate (funcs ...) entry " txt) fnmap order))
+        ((<= (nth 3 e) 150) (values (cat "(funcs ...) entry " txt " is within the 150-LOC fn cap; remove it") fnmap order))
+        (t (xat-sl-parse-funcs (cdr es) (put fnmap key (nth 3 e)) (cons (vec key txt (nth 3 e) (car e)) order)))))))
+
+;; Report whether form f is a list headed by the symbol named h.
+(def- xat-sl-head-p (f h)
+  (and (pairp f) (symbolp (car f)) (equal (str (car f)) h)))
+
+;; Parse and validate tools/size_ratchet.sexp text into a state map (`max-waivers`, `fmap`, `forder`, `fnmap`,
+;; `fnorder`) or an error string, enforcing the exact `(size-ratchet (caps ...) (max-waivers N) (files ...) (funcs ...))`
+;; shape with the fixed caps.
+(def xat-sl-parse-ratchet (txt)
+  (let ((r (xa-std-parse-lisp-try txt)))
+    (if (not (eq (vec-ref r 0) 'ok))
+      (cat "tools/size_ratchet.sexp: unreadable: " (vec-ref r 1))
+      (let* ((forms (vec-ref r 1))
+             (f (if (and (pairp forms) (null (cdr forms))) (car forms) nil))
+             (ok (and (xat-sl-head-p f "size-ratchet") (fx= (xat-list-len f) 5)
+                      (xat-sl-head-p (nth 1 f) "caps") (xat-sl-head-p (nth 2 f) "max-waivers")
+                      (xat-sl-head-p (nth 3 f) "files") (xat-sl-head-p (nth 4 f) "funcs")))
+             (mw (if ok (nth 2 f) nil)))
+        (cond
+          ((not ok)
+           "tools/size_ratchet.sexp: want exactly one (size-ratchet (caps ...) (max-waivers N) (files ...) (funcs ...)) form")
+          ((not (equal (format-sexp (nth 1 f)) "(caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))"))
+           "tools/size_ratchet.sexp: (caps ...) must stay exactly (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))")
+          ((not (and (fx= (xat-list-len mw) 2) (xat-sl-limit-p (nth 1 mw) -1)))
+           "tools/size_ratchet.sexp: want (max-waivers <non-negative integer>)")
+          (t
+           (bind (e1 fmap forder) (xat-sl-parse-files (cdr (nth 3 f)) (map) nil)
+             (bind (e2 fnmap fnorder) (if (null e1) (xat-sl-parse-funcs (cdr (nth 4 f)) (map) nil) (values nil nil nil))
+               (cond
+                 ((not (null e1)) (cat "tools/size_ratchet.sexp: " e1))
+                 ((not (null e2)) (cat "tools/size_ratchet.sexp: " e2))
+                 (t
+                  (let* ((m (put (map) "max-waivers" (nth 1 mw)))
+                         (m (put m "fmap" fmap))
+                         (m (put m "forder" forder))
+                         (m (put m "fnmap" fnmap)))
+                    (put m "fnorder" fnorder))))))))))))
+
+;; Push one violation onto the lint state's error list.
+(def- xat-sl-err (st msg)
+  (put st "errs" (cons msg (get st "errs"))))
+
+;; Check one definition: waiver accounting, ratcheted keys (max span recorded for the final pass, looked up only in
+;; files with funcs entries) and the fn cap.
+(def- xat-sl-check-def (st path d rat)
+  (let* ((scope (vec-ref d 0))
+         (nm (vec-ref d 1))
+         (span (vec-ref d 3))
+         (wr (vec-ref d 4))
+         (w (if (stringp wr) 0 wr))
+         (key (if rat (xat-sl-key path scope nm) ""))
+         (st (if (fx= w 1) (put st "waivers" (fx+ (get st "waivers") 1)) st)))
+    (cond
+      ((stringp wr) (xat-sl-err st (cat path ":" (str (vec-ref d 2)) " " scope " \"" nm "\": " wr)))
+      ((and rat (has (get st "fnmap") key))
+       (let ((fs (get st "fspan")))
+         (put st
+           "fspan"
+           (put fs
+             key
+             (cond
+               ((fx= w 1) -1)
+               ((has fs key) (xat-sl-max-span (get fs key) span))
+               (t span))))))
+      ((and (fx> span 150) (fx= w 0))
+       (xat-sl-err st (cat path ":" (str (vec-ref d 2)) " " scope " \"" nm "\": " (str span)
+                           " LOC exceeds the 150-LOC fn cap (decompose it into named helpers;"
+                           " tools/size_ratchet.sexp admits no new exemptions)")))
+      (t st))))
+
+;; Combine two recorded spans for a duplicated key, keeping the waiver sentinel -1 sticky.
+(def- xat-sl-max-span (a b)
+  (cond
+    ((fx< a 0) a)
+    ((fx> a b) a)
+    (t b)))
+
+;; Fold xat-sl-check-def over a file's definitions.
+(def- xat-sl-check-defs (st path ds rat)
+  (if (null ds)
+    st
+    (xat-sl-check-defs (xat-sl-check-def st path (car ds) rat) path (cdr ds) rat)))
+
+;; Fold one file's facts: record ratcheted file LOC, flag new over-cap files and scan errors, then check definitions.
+(def- xat-sl-check-file (st f)
+  (let* ((path (vec-ref f 0))
+         (loc (vec-ref f 1))
+         (cap (xat-sl-file-cap path))
+         (st (put st "nfiles" (fx+ (get st "nfiles") 1)))
+         (st (cond
+               ((has (get st "fmap") path) (put st "floc" (put (get st "floc") path loc)))
+               ((fx> loc cap)
+                (xat-sl-err st (cat path ": " (str loc) " LOC exceeds the " (str cap)
+                                    "-LOC file cap (split it; tools/size_ratchet.sexp admits no new exemptions)")))
+               (t st))))
+    (if (not (null (vec-ref f 2)))
+      (xat-sl-err st (cat path ": size-lint scanner: " (vec-ref f 2)))
+      (xat-sl-check-defs (put st "ndefs" (fx+ (get st "ndefs") (xat-list-len (vec-ref f 3))))
+                         path (vec-ref f 3) (has (get st "fnpaths") path)))))
+
+;; Final pass over `(files ...)` entries in ratchet order: stale, now-under-cap, and over-ceiling checks.
+(def- xat-sl-final-files (st ps)
+  (if (null ps)
+    st
+    (let* ((p (car ps))
+           (c (get (get st "fmap") p))
+           (cap (xat-sl-file-cap p))
+           (fl (get st "floc"))
+           (st (cond
+                 ((not (has fl p))
+                  (xat-sl-err st (cat "stale tools/size_ratchet.sexp (files ...) entry " p ": file not found; remove it")))
+                 ((<= (get fl p) cap)
+                  (xat-sl-err st (cat p ": " (str (get fl p)) " LOC is now within the " (str cap)
+                                      "-LOC cap; remove its (files ...) entry from tools/size_ratchet.sexp")))
+                 ((> (get fl p) c)
+                  (xat-sl-err st (cat p ": " (str (get fl p)) " LOC exceeds its tools/size_ratchet.sexp ceiling "
+                                      (str c) " (ceilings only ratchet down)")))
+                 (t st))))
+      (xat-sl-final-files st (cdr ps)))))
+
+;; Final pass over `(funcs ...)` entries in ratchet order: stale, waived, now-under-cap, and over-ceiling checks.
+(def- xat-sl-final-funcs (st es)
+  (if (null es)
+    st
+    (let* ((e (car es))
+           (key (vec-ref e 0))
+           (txt (vec-ref e 1))
+           (c (vec-ref e 2))
+           (fs (get st "fspan"))
+           (sp (if (has fs key) (get fs key) 0))
+           (st (cond
+                 ((not (has fs key))
+                  (xat-sl-err st (cat "stale tools/size_ratchet.sexp (funcs ...) entry " txt
+                                      ": definition not found; remove it")))
+                 ((fx< sp 0) (xat-sl-err st (cat txt ": waived definition must not also have a (funcs ...) entry")))
+                 ((<= sp 150)
+                  (xat-sl-err st (cat txt ": " (str sp) " LOC is now within the 150-LOC fn cap;"
+                                      " remove its (funcs ...) entry from tools/size_ratchet.sexp")))
+                 ((> sp c)
+                  (xat-sl-err st (cat txt ": " (str sp) " LOC exceeds its tools/size_ratchet.sexp ceiling " (str c)
+                                      " (ceilings only ratchet down)")))
+                 (t st))))
+      (xat-sl-final-funcs st (cdr es)))))
+
+;; Fold xat-sl-check-file over the facts list in source order.
+(def- xat-sl-check-files (st fs)
+  (if (null fs) st (xat-sl-check-files (xat-sl-check-file st (car fs)) (cdr fs))))
+
+;; Insert an `(idx size . src)` item into a list kept in descending size order.
+(def- xat-sl-ins-desc (x xs acc)
+  (cond
+    ((or (null xs) (fx>= (car (cdr x)) (car (cdr (car xs))))) (xat-rev-prepend acc (cons x xs)))
+    (t (xat-sl-ins-desc x (cdr xs) (cons (car xs) acc)))))
+
+;; Tag each source with its index and byte size, sorted largest first for longest-processing-time packing.
+(def- xat-sl-by-size (srcs i acc)
+  (if (null srcs)
+    acc
+    (xat-sl-by-size (cdr srcs) (fx+ i 1) (xat-sl-ins-desc (cons i (cons (len (cdr (car srcs))) (car srcs))) acc nil))))
+
+;; Add item x to the least-loaded `(load . items)` group (first on ties), rebuilding the group list.
+(def- xat-sl-add-min (gs x)
+  (let ((lo (xat-sl-min-load gs (car (car gs)))))
+    (xat-sl-add-at gs x lo nil)))
+
+;; Return the smallest group load.
+(def- xat-sl-min-load (gs m)
+  (if (null gs) m (xat-sl-min-load (cdr gs) (xat-sl-min m (car (car gs))))))
+
+;; Put x into the first group whose load equals lo.
+(def- xat-sl-add-at (gs x lo acc)
+  (let ((g (car gs)))
+    (if (fx= (car g) lo)
+      (xat-rev-prepend acc (cons (cons (fx+ lo (car (cdr x))) (cons x (cdr g))) (cdr gs)))
+      (xat-sl-add-at (cdr gs) x lo (cons g acc)))))
+
+;; Pack size-sorted items greedily into the least-loaded group.
+(def- xat-sl-pack (items gs)
+  (if (null items) gs (xat-sl-pack (cdr items) (xat-sl-add-min gs (car items)))))
+
+;; Pure worker: facts for one packed group as `(idx . facts)` pairs.
+(def- xat-sl-group-facts (g)
+  (xat-sl-group-facts-loop (cdr g) nil))
+
+;; Accumulate `(idx . facts)` for each `(idx size . src)` item of a group.
+(def- xat-sl-group-facts-loop (items acc)
+  (if (null items)
+    acc
+    (let ((x (car items)))
+      (xat-sl-group-facts-loop (cdr items) (cons (cons (car x) (xat-sl-file-facts (cdr (cdr x)))) acc)))))
+
+;; Index every `(idx . facts)` pair of every group result into one map.
+(def- xat-sl-index-facts (rs i m)
+  (if (fx>= i (vec-len rs)) m (xat-sl-index-facts rs (fx+ i 1) (xat-sl-index-pairs (vec-ref rs i) m))))
+
+;; Insert a group's `(idx . facts)` pairs into the index map.
+(def- xat-sl-index-pairs (ps m)
+  (if (null ps) m (xat-sl-index-pairs (cdr ps) (put m (car (car ps)) (cdr (car ps))))))
+
+;; Rebuild the facts list in source order from the index map.
+(def- xat-sl-facts-in-order (m i acc)
+  (if (fx< i 0) acc (xat-sl-facts-in-order m (fx- i 1) (cons (get m i) acc))))
+
+;; Compute per-file facts in parallel: files are packed largest first into 32 byte-balanced groups (pmap-vec splits
+;; its input into contiguous chunks, so one group per chunk keeps the critical path near the largest file).
+(def- xat-sl-facts-par (srcs)
+  (let* ((n (xat-list-len srcs))
+         (gs (xat-sl-pack (xat-sl-by-size srcs 0 nil) (xat-sl-rep-list (cons 0 nil) 32 nil)))
+         (rs (pmap-vec xat-sl-group-facts (apply vec gs))))
+    (xat-sl-facts-in-order (xat-sl-index-facts rs 0 (map)) (fx- n 1) nil)))
+
+;; Build a list of k copies of x.
+(def- xat-sl-rep-list (x k acc)
+  (if (fx<= k 0) acc (xat-sl-rep-list x (fx- k 1) (cons x acc))))
+
+;; Collect the set of paths that own at least one `(funcs ...)` entry.
+(def- xat-sl-fn-paths (es m)
+  (if (null es) m (xat-sl-fn-paths (cdr es) (put m (vec-ref (car es) 3) t))))
+
+;; Pure size-lint core over ratchet text and `(path . text)` sources: returns the final state map whose "errs" holds
+;; every violation in order (empty when the tree conforms), or a ratchet schema error string.
+(def xat-sl-check (rtxt srcs)
+  (let ((st0 (xat-sl-parse-ratchet rtxt)))
+    (if (stringp st0)
+      st0
+      (let* ((st (put (put (put st0 "errs" nil) "floc" (map)) "fspan" (map)))
+             (st (put (put (put st "waivers" 0) "nfiles" 0) "ndefs" 0))
+             (st (put st "fnpaths" (xat-sl-fn-paths (get st "fnorder") (map))))
+             (st (xat-sl-check-files st (xat-sl-facts-par srcs)))
+             (st (xat-sl-final-files st (get st "forder")))
+             (st (xat-sl-final-funcs st (get st "fnorder")))
+             (st (if (> (get st "waivers") (get st "max-waivers"))
+                   (xat-sl-err st (cat (str (get st "waivers")) " `;; lint:allow-long-fn` waivers exceed (max-waivers "
+                                       (str (get st "max-waivers")) ") in tools/size_ratchet.sexp"))
+                   st)))
+        (put st "errs" (reverse (get st "errs")))))))
+
+;; Return the violation list of a lint result (a schema error string becomes a one-element list).
+(def xat-sl-errs (res)
+  (if (stringp res) (list res) (get res "errs")))
+
+;; Take at most k leading elements of a list.
+(def- xat-sl-take (xs k acc)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (xat-sl-take (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Report whether a path names a generated compiler source exempt from the size policy.
+(def- xat-sl-generated-p (p)
+  (or (equal p "src/xa_compiler_all.aln") (xat-startswith p "src/xa_air_rt_x64_tmpl_")))
+
+;; Split entries into `prefix/name` `.aln` files (minus generated ones) and visible subdirectories that are not symlinks.
+(def- xat-sl-ls (dir prefix ents files dirs) !fs-ro
+  (if (null ents)
+    (values files dirs)
+    (let* ((e (car ents))
+           (st (if (xat-startswith e ".") nil (sys-stat (xat-path-join dir e)))))
+      (cond
+        ((null st) (xat-sl-ls dir prefix (cdr ents) files dirs))
+        ((nth 3 st) (xat-sl-ls dir prefix (cdr ents) files (if (nth 3 (sys-lstat (xat-path-join dir e))) (cons e dirs) dirs)))
+        ((and (xat-endswith e ".aln") (not (xat-sl-generated-p (cat prefix e))))
+         (xat-sl-ls dir prefix (cdr ents) (cons (cat prefix e) files) dirs))
+        (t (xat-sl-ls dir prefix (cdr ents) files dirs))))))
+
+;; Prefix each name with `pfx`.
+(def- xat-sl-prefix-all (pfx names acc)
+  (if (null names) acc (xat-sl-prefix-all pfx (cdr names) (cons (cat pfx (car names)) acc))))
+
+;; Collect `.aln` files of each pending repo-relative directory, recursing into every subdirectory when deep.
+(def- xat-sl-walk (root pend deep acc) !fs-ro
+  (let ((abs (if (null pend) "" (xat-path-join root (car pend)))))
+    (cond
+      ((null pend) acc)
+      ((not (xat-stat-exists abs)) (xat-sl-walk root (cdr pend) deep acc))
+      (t (bind (fs ds) (xat-sl-ls abs (cat (car pend) "/") (sys-readdir abs) nil nil)
+           (xat-sl-walk root (xat-append-list (if deep (xat-sl-prefix-all (cat (car pend) "/") ds nil) nil) (cdr pend))
+                        deep (xat-append-list fs acc)))))))
+
+;; Discover every policy-scoped hand-written `.aln` file (src/*.aln, tools/** and lib/** at any depth), sorted.
+(def xat-sl-discover (root) !fs-ro
+  (xat-sort-strs (xat-append-list (xat-sl-walk root (list "src") nil nil) (xat-sl-walk root (list "tools" "lib") t nil))))
+
+;; Read each repo-relative path into a `(path . text)` pair, preserving order.
+(def- xat-sl-read-all (root rels acc) !fs-ro
+  (if (null rels)
+    (reverse acc)
+    (xat-sl-read-all root (cdr rels) (cons (cons (car rels) (read-file (xat-path-join root (car rels)))) acc))))
+
+;; Phase 0 size ratchet lint (docs/REFACTORING-PLAN.md sections 2.1 and 2.2): nil when every policy-scoped file and
+;; definition conforms to tools/size_ratchet.sexp, else a summary; a missing ratchet fails closed if a Makefile exists.
+(def xat-phase0-size-lint (root) !fs-ro
+  (let ((rp (xat-path-join root "tools/size_ratchet.sexp")))
+    (if (not (xat-stat-exists rp))
+      (if (xat-stat-exists (xat-path-join root "Makefile")) (cat rp " is missing from a checkout (fail closed)") nil)
+      (let ((errs (xat-sl-errs (xat-sl-check (read-file rp) (xat-sl-read-all root (xat-sl-discover root) nil)))))
+        (if (null errs)
+          nil
+          (cat (str (xat-list-len errs)) " violation(s): " (string-join (xat-sl-take errs 8 nil) "; ")
+               (if (fx> (xat-list-len errs) 8) "; ..." "")))))))
+
+;; Strip an optional `src/` prefix and `.aln` suffix from a module path, yielding its bare `xa_*` stem.
+(def- xat-ms-stem (p)
+  (let* ((a (if (xat-startswith p "src/") (sub p 4 (len p)) p)))
+    (if (xat-endswith a ".aln") (sub a 0 (fx- (len a) 4)) a)))
+
+;; Map module paths to stems, adding an `xa_` prefix to bare Makefile names.
+(def- xat-ms-stems (ps pfx acc)
+  (if (null ps)
+    (reverse acc)
+    (xat-ms-stems (cdr ps) pfx (if (equal (car ps) "") acc (cons (cat pfx (xat-ms-stem (car ps))) acc)))))
+
+;; Return the index of the first ASCII whitespace byte (space, tab, LF, VT, FF, CR) in s[i, n), or n.
+(def- xat-ms-word-end (s i n)
+  (if (or (fx>= i n) (fx= (at s i) 32) (and (fx>= (at s i) 9) (fx<= (at s i) 13))) i (xat-ms-word-end s (fx+ i 1) n)))
+
+;; Split s[i, n) on runs of ASCII whitespace into non-empty words.
+(def- xat-ms-words (s i n acc)
+  (let ((e (xat-ms-word-end s i n)))
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((fx= e i) (xat-ms-words s (fx+ i 1) n acc))
+      (t (xat-ms-words s e n (cons (sub s i e) acc))))))
+
+;; Extract the ordered `COMPILER_MODULES` stems from the Makefile's single-line `$(addprefix src/xa_,...)`, or nil.
+(def- xat-ms-makefile-mods (txt)
+  (let* ((pat "\nCOMPILER_MODULES := $(addprefix src/xa_,")
+         (p (string-find txt pat 0)))
+    (if (fx< p 0)
+      nil
+      (let* ((st (fx+ p (len pat)))
+             (en (bytes-find-byte txt st 41))
+             (nl (bytes-find-byte txt st 10)))
+        (if (or (fx< en 0) (and (fx>= nl 0) (fx< nl en)))
+          nil
+          (xat-ms-stems (xat-ms-words txt st en nil) "xa_" nil))))))
+
+;; Return the module stems of the first top-level definition named name among a text's scanned defs, or nil.
+(def- xat-ms-def-mods-in (txt defs name)
+  (cond
+    ((null defs) nil)
+    ((not (and (equal (vec-ref (car defs) 0) "top") (equal (vec-ref (car defs) 1) name))) (xat-ms-def-mods-in txt (cdr defs) name))
+    (t (let ((r (xa-std-parse-lisp-try (sub txt (vec-ref (car defs) 2) (vec-ref (car defs) 3)))))
+         (if (eq (vec-ref r 0) 'ok) (xat-ms-stems (reverse (xat-collect-strs (car (vec-ref r 1)) nil)) "" nil) nil)))))
+
+;; Return the ordered module stems listed by the top-level `(def name ...)` in a source text (any line, head case or
+;; spacing, via the size lint's scanner), or nil when absent.
+(def- xat-ms-def-mods (txt name)
+  (bind (defs err) (xat-sl-scan-defs txt) (if (null err) (xat-ms-def-mods-in txt defs name) nil)))
+
+;; Describe the first ordered difference between two module lists, or nil when equal.
+(def- xat-ms-diff (a b k)
+  (cond
+    ((and (null a) (null b)) nil)
+    ((null a) (cat "extra module " (car b) " at position " (str k)))
+    ((null b) (cat "missing module " (car a) " at position " (str k)))
+    ((equal (car a) (car b)) (xat-ms-diff (cdr a) (cdr b) (fx+ k 1)))
+    (t (cat "position " (str k) ": Makefile has " (car a) " but found " (car b)))))
+
+;; Check each `(rel-path . def-name)` list source against the Makefile order, returning the first mismatch.
+(def- xat-ms-check-all (root want srcs) !fs-ro
+  (if (null srcs)
+    nil
+    (let* ((rel (car (car srcs)))
+           (p (xat-path-join root rel))
+           (got (if (xat-stat-exists p) (xat-ms-def-mods (read-file p) (cdr (car srcs))) nil))
+           (d (if (null got) "list not found" (xat-ms-diff want got 0))))
+      (if (null d)
+        (xat-ms-check-all root want (cdr srcs))
+        (cat rel " (" (cdr (car srcs)) "): " d)))))
+
+;; Phase 0 module-list parity (docs/REFACTORING-PLAN.md section 3.1): Makefile COMPILER_MODULES must equal, in order,
+;; xat-compiler-modules and every hardcoded copy; nil on success or when the checkout has no Makefile.
+(def xat-phase0-modlist-sync (root) !fs-ro
+  (let ((mk (xat-path-join root "Makefile")))
+    (if (not (xat-stat-exists mk))
+      nil
+      (let* ((want (xat-ms-makefile-mods (read-file mk)))
+             (self (if (null want) nil (xat-ms-diff want (xat-compiler-modules) 0))))
+        (cond
+          ((null want) "Makefile: single-line COMPILER_MODULES := $(addprefix src/xa_,...) not found")
+          ((not (null self)) (cat "tools/xa_self_test.aln (xat-compiler-modules): " self))
+          (t
+           (xat-ms-check-all root want
+             (list (cons "tools/xa_cli.aln" "xac-compiler-modules")
+                   (cons "tools/xa_run_tests.aln" "xrt-compiler-modules")
+                   (cons "tests/run_air_m5b_selftest.aln" "compiler-module-paths")
+                   (cons "tests/run_alien_s_num_selftest.aln" "compiler-modules")))))))))
+
+;; Wave-T18 Stage-0 source guard: compiler modules may not use record or type patterns, the four optional binding
+;; forms, `pack-dyn` or a borrow type (exact symbols, so `&rest` / `&open` never trip it). Returns nil or a message.
+(def xat-phase0-t18-selfcheck (root) !fs-ro
+  (if (not (xat-stat-exists (xat-path-join root "Makefile")))
+    nil
+    (xat-t18-mods-loop root (xat-compiler-modules))))
+
+;; Scans each compiler module in turn for a Wave-T18 form.
+(def- xat-t18-mods-loop (root mods) !fs-ro
+  (if (null mods)
+    nil
+    (let* ((rel (cat "src/" (car mods) ".aln"))
+           (hit (xat-t18-scan (xa-std-parse-lisp (read-file (xat-path-join root rel))) 0)))
+      (if (null hit) (xat-t18-mods-loop root (cdr mods)) (cat rel ": " hit)))))
+
+;; True for a symbol spelling one of the Wave-T18 forms or borrow types a compiler module may not use.
+(def- xat-t18-bad-sym-p ((s str)) -> bool
+  (xat-member-str-p s (list "if-some" "when-some" "if-match" "when-match" "pack-dyn" "&vec" "&map" "&record"
+                            "&strbuf" "&i64-vec" "&f64-vec" "&f32-vec" "&i32-vec" "&u8-vec")))
+
+;; True when `s` is `equal` to an element of `xs`.
+(def- xat-member-str-p ((s str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal s (car xs)) t) (t (xat-member-str-p s (cdr xs)))))
+
+;; Lowercased head name of a list form, or "".
+(def- xat-t18-head (x)
+  (if (and (pairp x) (symbolp (car x)) (not (null (car x)))) (string-downcase (str (car x))) ""))
+
+;; True when a `match` clause list holds a record or type pattern at any depth of a clause pattern.
+(def- xat-t18-cls-rich-p (cls)
+  (cond
+    ((null (pairp cls)) nil)
+    ((and (pairp (car cls)) (xat-t18-pat-rich-p (list (car (car cls))))) t)
+    (t (xat-t18-cls-rich-p (cdr cls)))))
+
+;; Explicit-stack scan of patterns for a `record` or `:` head (quoted data skipped).
+(def- xat-t18-pat-rich-p (stk)
+  (cond
+    ((null stk) nil)
+    ((null (pairp (car stk))) (xat-t18-pat-rich-p (cdr stk)))
+    ((xat-member-str-p (xat-t18-head (car stk)) (list "record" ":")) t)
+    ((xat-member-str-p (xat-t18-head (car stk)) (list "quote" "__xa_vec_lit")) (xat-t18-pat-rich-p (cdr stk)))
+    (t (xat-t18-pat-rich-p (xat-t18-push (cdr (car stk)) (cdr stk))))))
+
+;; Pushes the elements of a (possibly dotted) list.
+(def- xat-t18-push (xs stk)
+  (cond ((pairp xs) (xat-t18-push (cdr xs) (cons (car xs) stk))) ((null xs) stk) (t (cons xs stk))))
+
+;; Explicit-stack scan of forms: a banned symbol anywhere outside quoted data, or a rich `match` clause pattern.
+(def- xat-t18-scan (stk n)
+  (cond
+    ((null stk) nil)
+    ((symbolp (car stk))
+     (if (and (not (null (car stk))) (xat-t18-bad-sym-p (string-downcase (str (car stk)))))
+       (cat "Wave-T18 form " (str (car stk)) " is not allowed in a Stage-0 compiler module")
+       (xat-t18-scan (cdr stk) n)))
+    ((null (pairp (car stk))) (xat-t18-scan (cdr stk) n))
+    ((xat-member-str-p (xat-t18-head (car stk)) (list "quote" "__xa_vec_lit")) (xat-t18-scan (cdr stk) n))
+    ((and (equal (xat-t18-head (car stk)) "match") (pairp (cdr (car stk))) (xat-t18-cls-rich-p (cdr (cdr (car stk)))))
+     "a record or type pattern is not allowed in a Stage-0 compiler module")
+    (t (xat-t18-scan (xat-t18-push (car stk) (cdr stk)) (+ n 1)))))
+
+;; Build size-ratchet text with the fixed caps, a waiver budget, and raw `(files ...)` / `(funcs ...)` entry text.
+(def- xat-sl-rt (maxw files funcs)
+  (cat "(size-ratchet\n  (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))\n  (max-waivers " (str maxw)
+       ")\n  (files" files ")\n  (funcs" funcs "))\n"))
+
+;; Repeat a string k times.
+(def- xat-sl-rep (s k acc)
+  (if (fx<= k 0) (string-join acc "") (xat-sl-rep s (fx- k 1) (cons s acc))))
+
+;; Build an n-line (n >= 2) `(head name () ...)` definition ending in a newline, as a lint fixture.
+(def- xat-sl-fake-fn (head name n)
+  (cat "(" head " " name " ()\n" (xat-sl-rep "  1\n" (fx- n 2) nil) "  0)\n"))
+
+;; Report whether any string in xs contains needle.
+(def- xat-sl-any-has (xs needle)
+  (cond
+    ((null xs) nil)
+    ((xat-contains (car xs) needle) t)
+    (t (xat-sl-any-has (cdr xs) needle))))
+
+;; Run one lint fixture: a nil needle demands zero violations, otherwise some violation must contain needle.
+(def- xat-sl-expect (label rtxt srcs needle)
+  (let ((errs (xat-sl-errs (xat-sl-check rtxt srcs))))
+    (cond
+      ((null needle) (if (null errs) nil (cat label ": unexpected violation: " (car errs))))
+      ((xat-sl-any-has errs needle) nil)
+      (t (cat label ": expected a violation containing '" needle "', got " (if (null errs) "none" (car errs)))))))
+
+;; Ratchet schema fixtures: modified caps, unknown forms, duplicates, non-canonical paths, bad limits and scopes.
+(def- xat-sl-selfcheck-schema ()
+  (let* ((ok (list (cons "src/a.aln" "(def a () 1)\n")))
+         (caps "(caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 150))"))
+    (xat-first-err
+      (list
+        (xat-sl-expect "schema-clean" (xat-sl-rt 0 "" "") ok nil)
+        (xat-sl-expect "caps-modified"
+          "(size-ratchet (caps (lib-file 2000) (src-file 3000) (tools-file 3000) (fn 200)) (max-waivers 0) (files) (funcs))"
+          ok "(caps ...) must stay")
+        (xat-sl-expect "unknown-form"
+          (cat "(size-ratchet " caps " (max-waivers 0) (files) (funcs) (extra 1))") ok "want exactly one")
+        (xat-sl-expect "second-top-form" (cat (xat-sl-rt 0 "" "") "(files)") ok "want exactly one")
+        (xat-sl-expect "bad-max-waivers" (cat "(size-ratchet " caps " (max-waivers -1) (files) (funcs))") ok
+          "max-waivers <non-negative")
+        (xat-sl-expect "unreadable" "(size-ratchet" ok "unreadable")
+        (xat-sl-expect "dup-file" (xat-sl-rt 0 " (\"src/b.aln\" 3100) (\"src/b.aln\" 3200)" "") ok "duplicate (files")
+        (xat-sl-expect "dup-func" (xat-sl-rt 0 "" " (\"src/b.aln\" top \"f\" 170) (\"src/b.aln\" top \"f\" 180)") ok
+          "duplicate (funcs")
+        (xat-sl-expect "path-dot" (xat-sl-rt 0 " (\"./src/b.aln\" 3100)" "") ok "bad (files")
+        (xat-sl-expect "path-abs" (xat-sl-rt 0 " (\"/src/b.aln\" 3100)" "") ok "bad (files")
+        (xat-sl-expect "path-dslash" (xat-sl-rt 0 " (\"src//b.aln\" 3100)" "") ok "bad (files")
+        (xat-sl-expect "path-dotdot" (xat-sl-rt 0 " (\"src/../b.aln\" 3100)" "") ok "bad (files")
+        (xat-sl-expect "path-func" (xat-sl-rt 0 "" " (\"tools/./x.aln\" top \"f\" 170)") ok "bad (funcs")
+        (xat-sl-expect "limit-zero" (xat-sl-rt 0 " (\"src/b.aln\" 0)" "") ok "bad (files")
+        (xat-sl-expect "limit-neg" (xat-sl-rt 0 "" " (\"src/b.aln\" top \"f\" -3)") ok "bad (funcs")
+        (xat-sl-expect "limit-float" (xat-sl-rt 0 " (\"src/b.aln\" 3100.5)" "") ok "bad (files")
+        (xat-sl-expect "file-ceiling-at-cap" (xat-sl-rt 0 " (\"src/b.aln\" 3000)" "") ok "-LOC cap; remove it")
+        (xat-sl-expect "lib-ceiling-at-cap" (xat-sl-rt 0 " (\"lib/b.aln\" 2000)" "") ok "2000-LOC cap; remove it")
+        (xat-sl-expect "fn-ceiling-at-cap" (xat-sl-rt 0 "" " (\"src/b.aln\" top \"f\" 150)") ok "fn cap; remove it")
+        (xat-sl-expect "bad-scope" (xat-sl-rt 0 "" " (\"src/b.aln\" (mod) \"f\" 170)") ok "bad (funcs")
+        (xat-sl-expect "bad-scope-sym" (xat-sl-rt 0 "" " (\"src/b.aln\" module \"f\" 170)") ok "bad (funcs")
+        (xat-sl-expect "upper-name" (xat-sl-rt 0 "" " (\"src/b.aln\" top \"F\" 170)") ok "bad (funcs")
+        (xat-sl-expect "short-entry" (xat-sl-rt 0 "" " (\"src/b.aln\" top 170)") ok "bad (funcs")))))
+
+;; Cap, ceiling, stale, under-cap and waiver fixtures over synthetic sources.
+(def- xat-sl-selfcheck-caps ()
+  (let* ((big (xat-sl-fake-fn "def" "xa-big" 155))
+         (one (list (cons "src/a.aln" (cat "(def a () 1)\n" big))))
+         (rt0 (xat-sl-rt 0 "" ""))
+         (doc ";; Declarative opcode table.\n")
+         (w-ok (cat doc ";; lint:allow-long-fn declarative opcode table\n" big)))
+    (xat-first-err
+      (list
+        (xat-sl-expect "new-long-fn" rt0 one "\"xa-big\": 155 LOC exceeds the 150-LOC fn cap")
+        (xat-sl-expect "fn-150-ok" rt0 (list (cons "src/a.aln" (xat-sl-fake-fn "def-" "xa-ok" 150))) nil)
+        (xat-sl-expect "fn-ratcheted" (xat-sl-rt 0 "" " (\"src/a.aln\" top \"xa-big\" 165)") one nil)
+        (xat-sl-expect "fn-over-ceiling" (xat-sl-rt 0 "" " (\"src/a.aln\" top \"xa-big\" 154)") one "ceiling 154")
+        (xat-sl-expect "fn-under-cap" (xat-sl-rt 0 "" " (\"src/a.aln\" top \"xa-big\" 165) (\"src/a.aln\" top \"a\" 160)")
+          one "now within the 150-LOC fn cap")
+        (xat-sl-expect "fn-stale" (xat-sl-rt 0 "" " (\"src/a.aln\" top \"xa-big\" 165) (\"src/a.aln\" top \"gone\" 160)")
+          one "definition not found")
+        (xat-sl-expect "fn-wrong-scope" (xat-sl-rt 0 "" " (\"src/a.aln\" (mod \"m\") \"xa-big\" 165)") one
+          "definition not found")
+        (xat-sl-expect "file-stale" (xat-sl-rt 0 " (\"src/gone.aln\" 3100)" "") (list (cons "src/a.aln" "1\n"))
+          "file not found")
+        (xat-sl-expect "file-under-cap" (xat-sl-rt 0 " (\"src/a.aln\" 3100)" "") (list (cons "src/a.aln" "1\n"))
+          "now within the 3000-LOC cap")
+        (xat-sl-expect "lib-over-cap" rt0 (list (cons "lib/x.aln" (xat-sl-rep "1\n" 2001 nil))) "2001 LOC exceeds the 2000-LOC")
+        (xat-sl-expect "lib-at-cap" rt0 (list (cons "lib/x.aln" (xat-sl-rep "1\n" 2000 nil))) nil)
+        (xat-sl-expect "lib-ratcheted" (xat-sl-rt 0 " (\"lib/x.aln\" 2100)" "")
+          (list (cons "lib/x.aln" (xat-sl-rep "1\n" 2001 nil))) nil)
+        (xat-sl-expect "tools-over-cap" rt0 (list (cons "tools/x/y.aln" (cat (xat-sl-rep "1\n" 3000 nil) "2"))) "3001 LOC exceeds")
+        (xat-sl-expect "file-over-ceiling" (xat-sl-rt 0 " (\"src/a.aln\" 3050)" "")
+          (list (cons "src/a.aln" (xat-sl-rep "1\n" 3100 nil))) "ceiling 3050")
+        (xat-sl-expect "waiver-ok" (xat-sl-rt 1 "" "") (list (cons "src/a.aln" w-ok)) nil)
+        (xat-sl-expect "waiver-budget" rt0 (list (cons "src/a.aln" w-ok)) "exceed (max-waivers 0)")
+        (xat-sl-expect "waiver-blank-line" (xat-sl-rt 1 "" "")
+          (list (cons "src/a.aln" (cat doc ";; lint:allow-long-fn declarative table\n\n" big))) "150-LOC fn cap")
+        (xat-sl-expect "waiver-empty-reason" (xat-sl-rt 1 "" "")
+          (list (cons "src/a.aln" (cat doc ";; lint:allow-long-fn   \n" big))) "non-empty reason")
+        (xat-sl-expect "waiver-glued" (xat-sl-rt 1 "" "")
+          (list (cons "src/a.aln" (cat ";; lint:allow-long-fnx reason\n" big))) "non-empty reason")
+        (xat-sl-expect "waiver-and-entry" (xat-sl-rt 1 "" " (\"src/a.aln\" top \"xa-big\" 165)")
+          (list (cons "src/a.aln" w-ok)) "must not also have")))))
+
+;; Render scanned definitions as `scope name line span` strings for exact scanner assertions.
+(def- xat-sl-def-strs (s)
+  (bind (defs err) (xat-sl-scan-defs s)
+    (if (not (null err))
+      (list (cat "ERR " err))
+      (xat-sl-def-strs-loop (xat-sl-spans s defs 0 0 nil nil) nil))))
+
+;; Accumulate the rendering of each spanned definition in order.
+(def- xat-sl-def-strs-loop (ds acc)
+  (if (null ds)
+    (reverse acc)
+    (let ((d (car ds)))
+      (xat-sl-def-strs-loop (cdr ds)
+        (cons (cat (vec-ref d 0) " " (vec-ref d 1) " " (str (vec-ref d 2)) " " (str (vec-ref d 3))) acc)))))
+
+;; Compare a fixture's scanned definitions with the expected renderings.
+(def- xat-sl-expect-defs (label s want)
+  (let ((got (xat-sl-def-strs s)))
+    (if (equal got want) nil (cat label ": scanned " (format-sexp got) " want " (format-sexp want)))))
+
+;; Reader-compatibility and scope fixtures: strings, comments, `|sym|`, mid-atom bars, `#(`, quote prefixes, macro
+;; templates, generic headers, and module / impl / module-impl nesting.
+(def- xat-sl-selfcheck-scan ()
+  (let* ((big (xat-sl-fake-fn "def" "xa-big" 155))
+         (tricky (cat "#!/usr/bin/env alien-run\n(def a () \"(def x) \\\" ) (\")\n; (def y (\n"
+                      "(def b () '|odd ) \\| sym| x|y #(1 2 \")\") `(def w ,@(list 1)) ,@|p)|)\n"
+                      "'(def q () 1)\n`(def r () 1)\n,(def u () 1)\n#((def v))\n\"(def s)\"\n|(def t|\n"
+                      "(defmacro c (x)\n  `(def ,x ()\n     (def inner () 1)))\n(DEF-  Up () 1)\n"
+                      "(def (xa-gen a !e) (x) 1)\n(defun-local |Bar Name| () 1)\n(foo (def nested () 1))\n"))
+         (nest (cat "(module m (export xa-big)\n  (def- f () 1)\n  (impl (Ord str)\n    (def cmp (x y) 0))\n"
+                    "  (foo (def no () 1)))\n(impl (Show (list i64))\n  (def show (x) \"s\"))\n(defun g () 2)\n"))
+         (rt0 (xat-sl-rt 0 "" "")))
+    (xat-first-err
+      (list
+        (xat-sl-expect-defs "scan-tricky" tricky
+          (list "top a 2 1" "top b 4 1" "top c 11 3" "top up 14 1" "top xa-gen 15 1" "top bar name 16 1"))
+        (xat-sl-expect-defs "scan-nest" nest
+          (list "(mod \"m\") f 2 1" "(mod-impl \"m\" \"Ord\" \"str\") cmp 4 1"
+                "(impl \"Show\" \"(list i64)\") show 7 1" "top g 8 1"))
+        (xat-sl-expect-defs "scan-unterminated" "(def a ()\n  \"oops)\n"
+          (list "ERR unterminated definition near line 1"))
+        (xat-sl-expect-defs "scan-stray-close" "(def a () 1))\n" (list "ERR unbalanced ')' near line 1"))
+        (xat-sl-expect "macro-template" rt0
+          (list (cons "src/a.aln" (cat "(defmacro xa-m (x)\n  `(def ,x ()\n" (xat-sl-rep "  1\n" 100 nil) "  0))\n'"
+                                       big "`" big "\"" big "\"\n")))
+          nil)
+        (xat-sl-expect "module-long" rt0 (list (cons "src/a.aln" (cat "(module m\n" big ")\n")))
+          "(mod \"m\") \"xa-big\": 155 LOC")
+        (xat-sl-expect "module-ratcheted" (xat-sl-rt 0 "" " (\"src/a.aln\" (mod \"m\") \"xa-big\" 170)")
+          (list (cons "src/a.aln" (cat "(module m\n" big ")\n"))) nil)
+        (xat-sl-expect "impl-long" rt0 (list (cons "src/a.aln" (cat "(impl (Show i64)\n" big ")\n")))
+          "(impl \"Show\" \"i64\") \"xa-big\": 155 LOC")
+        (xat-sl-expect "impl-nary-long" rt0 (list (cons "src/a.aln" (cat "(impl (Convert i64 str)\n" big ")\n")))
+          "(impl \"Convert\" \"i64 str\") \"xa-big\": 155 LOC")
+        (xat-sl-expect "impl-param-151" rt0
+          (list (cons "src/a.aln" (cat "(impl ((a Show) b) (Convert (pair a b) str)\n" (xat-sl-fake-fn "def" "xa-p" 151) ")\n")))
+          "(impl \"Convert\" \"(pair a b) str\") \"xa-p\": 151 LOC")
+        (xat-sl-expect "impl-param-150-ok" rt0
+          (list (cons "src/a.aln" (cat "(impl (a) (Seq (list a))\n  (:type Elem a)\n" (xat-sl-fake-fn "def" "xa-p" 150) ")\n")))
+          nil)
+        (xat-sl-expect "impl-defminus-151" rt0
+          (list (cons "src/a.aln" (cat "(impl (T i64)\n" (xat-sl-fake-fn "def-" "xa-q" 151) ")\n")))
+          "(impl \"T\" \"i64\") \"xa-q\": 151 LOC")
+        (xat-sl-expect "mod-impl-long" rt0 (list (cons "lib/a.aln" (cat "(module m\n  (impl (Ord str)\n" big "))\n")))
+          "(mod-impl \"m\" \"Ord\" \"str\") \"xa-big\": 155 LOC")
+        (xat-sl-expect "generic-long" rt0 (list (cons "tools/t.aln" (xat-sl-fake-fn "def" "(xa-gen a !e)" 155)))
+          "top \"xa-gen\": 155 LOC")
+        (xat-sl-expect "defmacro-long" rt0 (list (cons "tools/t.aln" (xat-sl-fake-fn "defmacro" "xa-mac" 151)))
+          "top \"xa-mac\": 151 LOC")))))
+
+;; Phase 0 unit self-test for the size ratchet lint and module-list parity helpers (positive and negative fixtures).
+(def xat-phase0-size-lint-selfcheck ()
+  (let ((mk "all:\nCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln)\nX := 1\n")
+        (src "x\n(def xx-mods ()\n  (list \"src/xa_ir_asm.aln\" ;; first\n        \"xa_obj_elf\"))\n"))
+    (xat-first-err
+      (list
+        (if (equal (list (xat-sl-loc "") (xat-sl-loc "a") (xat-sl-loc "a\n") (xat-sl-loc "a\n\nb")) (list 0 1 1 3))
+          nil
+          "xat-sl-loc disagrees with wc -l semantics")
+        (if (equal (list (xat-sl-root "src") (xat-sl-root "/r/x/src/") (xat-sl-root "./src")) (list "." "/r/x" "."))
+          nil
+          "xat-sl-root mis-derived the checkout root")
+        (if (equal (xat-ms-makefile-mods mk) (list "xa_ir_asm" "xa_obj_elf")) nil "Makefile COMPILER_MODULES parse")
+        (if (equal (xat-ms-def-mods src "xx-mods") (list "xa_ir_asm" "xa_obj_elf")) nil "def module-list parse")
+        (if (and (equal (xat-ms-makefile-mods "\nCOMPILER_MODULES := $(addprefix src/xa_,a\tb \t\r c)\n") (list "xa_a" "xa_b" "xa_c"))
+                 (equal (xat-ms-def-mods "(DEF xx-mods\t()\n (list \"xa_a\"))\n(def xx-mods-b () (list \"xa_b\"))" "xx-mods") (list "xa_a")))
+          nil
+          "COMPILER_MODULES tab/CR split or line-1 DEF module-list parse")
+        (if (null (xat-ms-diff (list "a" "b") (list "a" "b") 0)) nil "modlist diff false positive")
+        (if (null (xat-ms-diff (list "a" "b") (list "b" "a") 0)) "modlist diff missed a reorder" nil)
+        (if (null (xat-ms-diff (list "a" "b") (list "a") 0)) "modlist diff missed a dropped module" nil)
+        (xat-sl-selfcheck-schema)
+        (xat-sl-selfcheck-caps)
+        (xat-sl-selfcheck-scan)))))
+
+;; Init-prefix budget in bytes: the heap `xa_init_program` builds before any `--call` code runs (interned symbols and
+;; the quotes below `xa-qs-min-cells`), read as ALLOC_BYTES of an allocation-free call. 0.80 MiB when this gate landed;
+;; quotes split under the old 1,024-cell static-image bound had grown it to 8.1 MiB (docs/internals.md).
+(def xat-phase0-init-prefix-budget () 1572864)
+
+;; True on host OS/arch combinations whose native ELF `_start` prints `ALLOC_BYTES=` under `--gc-stats`
+;; and whose compiler emits global static-quote DAG images.
+(def xat-phase0-init-prefix-host-p (sm)
+  (or (equal sm "Linux x86_64\n")
+      (equal sm "Linux aarch64\n")))
+
+;; Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
+;; ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
+;; outside Linux x86_64 / Linux aarch64), or a failure string.
+(def xat-phase0-init-prefix (comp) (!fs-ro !exec)
+  (if (or (not (xat-stat-exists comp)) (not (xat-phase0-init-prefix-host-p (cadr (sys-exec (list "uname" "-sm") "")))))
+    -1
+    (let* ((res (sys-exec (list comp "--gc-stats" "--call" "xa-qs-min-cells") ""))
+           (ab (xat-extract-int-after (nth 2 res) "ALLOC_BYTES=")))
+      (cond
+        ((or (not (fx= (car res) 0)) (fx< ab 0))
+         (cat "probe `" comp " --gc-stats --call xa-qs-min-cells` failed (rc " (str (car res)) "): "
+              (xat-trunc (xat-trim (nth 2 res)) 200)))
+        ((fx> ab (xat-phase0-init-prefix-budget))
+         (cat "compiler init prefix " (str ab) " B exceeds the " (str (xat-phase0-init-prefix-budget))
+              " B budget; quoted data or symbols built at startup grew (see xa-qs-min-cells in src/xa_comp_mod_m4b.aln)"))
+        (t ab)))))
+
+;; Phase 0: verify module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools
+;; collisions (tools/<subdir> shards included), tests/regress headers, the size ratchet lint, module-list parity, and the
+;; compiler init-prefix budget.
+(def xat-run-phase0 (cfg) (!io !fs-ro !exec)
+  (let* ((t0 (sys-time-ns))
+         (dir (get cfg "dir"))
+         (comp (get cfg "compiler"))
+         (parent-dir (xat-dirname dir))
+         (all-path (xat-path-join dir "xa_compiler_all.aln"))
+         (assembled (xat-read-mods-loop dir (xat-compiler-modules) nil))
+         (existing (if (xat-stat-exists all-path) (read-file all-path) "")))
+    (if (and (not (equal existing "")) (not (equal assembled existing)))
+      (cat "Phase 0: " (str (xat-list-len (xat-compiler-modules))) "-module concat != xa_compiler_all.aln ("
+                     (str (len assembled)) " vs "
+                     (str (len existing)) ")")
+      (let* ((raw-forms (xa-std-parse-lisp assembled))
+             (has-mac (xat-forms-has-defmacro raw-forms))
+             (bad-mns (if has-mac (xat-check-defmacro-ns raw-forms) nil)))
+        (if (not (null bad-mns))
+          (cat "Phase 0 defmacro namespace violation: " bad-mns)
+          (let ((exp-res
+                  (if has-mac
+                    (if (equal existing "")
+                      (cons nil (cat "Phase 0: missing " all-path " (run make assemble first)"))
+                      (let* ((ex (sys-exec (list comp "--call" "xa-expand-program" "--aln-file-arg" all-path "--format-program") ""))
+                             (rc (nth 0 ex)))
+                        (if (fx= rc 0)
+                          (cons t (xa-std-parse-lisp (nth 1 ex)))
+                          (cons nil (cat "Phase 0 defmacro expansion failed: " (xat-trim (nth 2 ex)))))))
+                    (cons t raw-forms))))
+            (if (null (car exp-res))
+              (cdr exp-res)
+              (let* ((forms (cdr exp-res))
+                     (tnames (xat-collect-type-names-loop forms nil))
+                     (tdecls (xat-map-put-list (map) tnames)))
+        (bind (arities names) (xat-collect-arities-loop forms (map) nil tdecls)
+          (let* ((ndefs (xat-list-len names))
+                 (dup-defs (xat-find-dup-names-loop names (map) nil))
+                 (dup-types (xat-find-dup-names-loop tnames (map) nil))
+                 (issues (xat-static-audit forms arities))
+                 (bad-tr (xat-audit-tail-rec forms))
+                 (bad-ns (xat-append-list (xat-check-ns-loop names nil)
+                                          (xat-check-type-ns-loop tnames nil)))
+                 (bor-g (xat-phase0-t21-selfcheck raw-forms))
+                 (t18g (or (xat-phase0-t18c-guard-selfcheck) (xat-phase0-t18c-borrow-guard raw-forms)
+                           (xat-phase0-t21a-guard raw-forms))))
+            (cond
+              (bor-g (cat "Phase 0 linear length source guard: " bor-g))
+              (t18g (cat "Phase 0 Wave-T18 borrow source guard: " t18g))
+              ((not (null dup-defs))
+               (cat "Phase 0 duplicate def: " (car dup-defs)))
+              ((not (null dup-types))
+               (cat "Phase 0 duplicate type alias: " (car dup-types)))
+              ((not (null issues))
+               (cat "Phase 0 static issues (" (str (xat-list-len issues))
+                              "): " (string-join issues ", ")))
+              ((not (null bad-tr))
+               (cat "Phase 0 non-tail self-rec: " (car bad-tr)))
+              ((not (null bad-ns))
+               (cat "Phase 0 namespace violation: " (car bad-ns)))
+              (t
+               (let* ((tools-dir (if (xat-contains dir "/") (xat-path-join parent-dir "tools") "tools"))
+                      (entries (sys-readdir tools-dir)))
+                 (bind (sib-map0 fcnt0)
+                   (xat-scan-siblings-loop tools-dir entries (map) 0)
+                 (bind (sib-map fcnt)
+                   (xat-scan-tool-subdirs-loop tools-dir entries sib-map0 fcnt0)
+                   (let* ((dups (xat-find-collisions-loop names sib-map nil))
+                          (w12-sc (xat-phase0-wave12-selfcheck))
+                          (t7-sc (xat-phase0-t7-selfcheck))
+                          (t9a-sc (xat-phase0-t9a-selfcheck))
+                          (t9b-sc (xat-phase0-t9b-selfcheck))
+                          (t9c-sc (xat-phase0-t9c-selfcheck))
+                          (t11-sc (xat-phase0-t11-selfcheck))
+                          (sl-sc (xat-phase0-size-lint-selfcheck))
+                          (obj-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc) nil (xat-objdump-selfcheck)))
+                          (embed-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err) nil (xat-check-std-embed-parity dir)))
+                          (rg-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err)
+                                    nil
+                                    (xat-phase0-regress-lint (get cfg "regress-dir"))))
+                          (root (xat-sl-root dir))
+                          (t-sl (sys-time-ns))
+                          (ml-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err)
+                                    nil
+                                    (xat-phase0-modlist-sync root)))
+                          (t18-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err)
+                                     nil
+                                     (xat-phase0-t18-selfcheck root)))
+                          (size-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err)
+                                      nil
+                                      (xat-phase0-size-lint root)))
+                          (sl-ms (xat-ms-since t-sl))
+                          (ip (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err size-err)
+                                nil
+                                (xat-phase0-init-prefix comp)))
+                          (ms (xat-ms-since t0)))
+                     (cond
+                       ((not (null dups))
+                        (cat "Phase 0 tools/src name collision: " (car dups)))
+                       ((not (null w12-sc))
+                        (cat "Phase 0 Wave 1+2 auditor self-check: " w12-sc))
+                       ((not (null t7-sc))
+                        (cat "Phase 0 Wave T7 auditor self-check: " t7-sc))
+                       ((not (null t9a-sc))
+                        (cat "Phase 0 Wave T9A auditor self-check: " t9a-sc))
+                       ((not (null t9b-sc))
+                        (cat "Phase 0 Wave T9B auditor self-check: " t9b-sc))
+                       ((not (null t9c-sc))
+                        (cat "Phase 0 Wave T9C auditor self-check: " t9c-sc))
+                       ((not (null t11-sc))
+                        (cat "Phase 0 Wave T11 auditor self-check: " t11-sc))
+                       ((not (null sl-sc))
+                        (cat "Phase 0 size-lint self-check: " sl-sc))
+                       (obj-err
+                        (cat "Phase 0 objdump sanity self-check: " obj-err))
+                       (embed-err embed-err)
+                       (rg-err (cat "Phase 0 regress corpus lint: " rg-err))
+                       (ml-err (cat "Phase 0 compiler module-list parity: " ml-err))
+                       (t18-err (cat "Phase 0 Wave-T18 Stage-0 source guard: " t18-err))
+                       (size-err (cat "Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " size-err))
+                       ((stringp ip) (cat "Phase 0 init-prefix budget (docs/internals.md): " ip))
+                       ((fx< fcnt 8)
+                        (cat "Phase 0 tools scan found only " (str fcnt)
+                             " tools/*.aln files (expected >= 8) in " tools-dir))
+                       (t
+                        (progn
+                          (print (cat "  [PASS] Phase 0 (" (str ms) " ms): "
+                                                (str ndefs) " defuns ("
+                                                (str (len assembled)) " B), "
+                                                (str (xat-list-len (xat-compiler-modules)))
+                                                "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
+                                                (str (len sib-map)) " tool defuns ("
+                                                (str fcnt) " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, "
+                                                (if (fx< ip 0) "init prefix skipped (unsupported host), "
+                                                  (cat "init prefix " (str ip) " B <= " (str (xat-phase0-init-prefix-budget)) " B, "))
+                                                (if (xat-stat-exists (xat-path-join root "tools/size_ratchet.sexp"))
+                                                  "module lists in sync + size ratchet OK ("
+                                                  "module lists + size ratchet skipped (scratch --dir without a Makefile) (")
+                                                (str sl-ms) " ms)"))
+                          nil)))))))))))))))))))
+
+;;; ============================================================================
+;;; Section 4: Phase 1 -- Direct IR Opcodes (0..75), GAS & Direct ELF64 Encoders,
+;;;            objdump, ldd, Full Parity, 1M TCO, BigInt & 64KB Cheney GC
+;;; ============================================================================
+
+;; Build the serialized IR/data/BSS program exercising x86-64 IR opcodes 0..75 (RIP-rel, SIB, rep-movsq, popcnt, lock atomics, pause).
+(def xat-ir-test-args-str ()
+  (format-sexp
+    (list
+      '(("label" "_start") ("push" 5) ("mov-rr" 5 4) ("sub-ri" 4 64) ("lea-rip" 12 "xa_bss_base") ("mov-ri" 8 100) ("mov-ripr" "g_slot" 8) ("mov-rrip" 9 "g_slot") ("cmp-ri" 9 100) ("jcc" "ne" "fail_exit")
+         ("mov-mr" 12 0 9) ("mov-rm" 10 12 0) ("mov-rr" 13 12) ("mov-mr" 13 0 10) ("mov-rm" 11 13 0) ("mov-mr" 5 -8 11) ("mov-rm" 14 5 -8) ("mov-mr" 4 16 14) ("mov-rm" 15 4 16) ("cmp-rr" 15 8) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 1 3) ("mov-ri" 0 305419896) ("mov-xr32" 12 1 0) ("mov-rx32" 2 12 1) ("cmp-rr" 2 0) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 0 18838586676582) ("mov-xr64" 12 1 0) ("mov-rx64" 2 12 1) ("cmp-rr" 2 0) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 0 0) ("mov-ri" 8 0) ("mov-ri" 15 0) ("cmp-rr" 0 15) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 3 7) ("test-ri" 3 7) ("jcc" "e" "fail_exit")
+         ("mov-ri" 7 8) ("test-ri" 7 7) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 15 16) ("test-ri" 15 7) ("jcc" "ne" "fail_exit")
+         ("push-i" 7) ("pop" 0) ("cmp-ri" 0 7) ("jcc" "ne" "fail_exit")
+         ("push-i" 1000) ("pop" 0) ("cmp-ri" 0 1000) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 0 18838586676582) ("mov-mr" 12 64 0) ("mov-mr" 12 72 0) ("lea-rm" 6 12 64) ("lea-rm" 7 12 96) ("mov-ri" 1 2) ("rep-movsq")
+         ("mov-rm" 2 12 104) ("cmp-rr" 2 0) ("jcc" "ne" "fail_exit")
+         ("align16")
+         ("lea-rip" 3 "sum_sq") ("mov-ri" 7 10) ("call-r" 3)
+         ("cmp-ri" 0 385) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 0 -17) ("cqo") ("mov-ri" 1 5) ("idiv-r" 1) ("cmp-ri" 0 -3) ("jcc" "ne" "fail_exit")
+         ("cmp-ri" 2 -2) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 0 7) ("shl-ri" 0 3) ("sar-ri" 0 1) ("neg-r" 0) ("cmp-ri" 0 -28) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 8 21930) ("popcnt-rr" 9 8) ("cmp-ri" 9 8) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 0 10) ("mov-mr" 12 128 0) ("mov-ri" 1 5) ("lock-xadd-mr" 12 128 1) ("cmp-ri" 1 10) ("jcc" "ne" "fail_exit")
+         ("mov-rm" 0 12 128) ("cmp-ri" 0 15) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 1 20) ("lock-xchg-mr" 12 128 1) ("cmp-ri" 1 15) ("jcc" "ne" "fail_exit")
+         ("mov-ri" 0 20) ("mov-ri" 1 33) ("lock-cmpxchg-mr" 12 128 1) ("jcc" "ne" "fail_exit")
+         ("mov-rm" 0 12 128) ("cmp-ri" 0 33) ("jcc" "ne" "fail_exit")
+         ("pause")
+         ("lea-rip" 6 "msg_ok") ("mov-ri" 1 0)
+         ("label" "cp_loop") ("cmp-ri" 1 7) ("jcc" "ge" "cp_done")
+         ("movzx-rx8" 0 6 1) ("mov-xr8" 12 1 0) ("add-ri" 1 1) ("jmp" "cp_loop")
+         ("label" "cp_done") ("mov-ri" 0 1) ("mov-ri" 7 1) ("mov-rr" 6 12) ("mov-ri" 2 7) ("syscall")
+         ("mov-ri" 0 60) ("mov-ri" 7 42) ("syscall")
+         ("label" "fail_exit") ("mov-ri" 0 60) ("mov-ri" 7 1) ("syscall")
+         ("label" "sum_sq") ("mov-ri" 0 0)
+         ("label" "sq_loop") ("cmp-ri" 7 0) ("jcc" "le" "sq_done")
+         ("mov-rr" 1 7) ("imul-rr" 1 7) ("add-rr" 0 1) ("sub-ri" 7 1) ("jmp" "sq_loop")
+         ("label" "sq_done") ("ret"))
+      '(("label" "g_slot") ("quad-data" 0) ("label" "msg_ok") ("ascii" "OK:385\n") ("align8"))
+      256)))
+
+;; True for an exact Wave-T18 borrow head name (lowercased): never a prefix match, so `&rest` and `&open` are not.
+(def xat-t18c-bor-head-p ((s str)) -> bool
+  (or (equal s "&vec") (equal s "&map") (equal s "&record") (equal s "&strbuf") (equal s "&i64-vec")
+      (equal s "&f64-vec") (equal s "&f32-vec") (equal s "&i32-vec") (equal s "&u8-vec")))
+
+;; Wave-T18 Stage-0 source guard (docs/WAVE-T18-DESIGN.md Section 11.5, borrow part): no compiler module may use a
+;; `&` borrow type, so the cold bootstrap never needs to understand one. String literals naming the heads (the
+;; compiler's own tables) are not symbols and pass. Returns an error string or nil.
+(def xat-phase0-t18c-borrow-guard (forms)
+  (xat-t18c-guard-loop (list forms)))
+
+;; Explicit-stack worker of `xat-phase0-t18c-borrow-guard`: a message naming the offending symbol, or nil.
+(def xat-t18c-guard-loop (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk)))
+      (cond
+        ((pairp x) (xat-t18c-guard-loop (cons (car x) (cons (cdr x) (cdr stk)))))
+        ((and (symbolp x) (not (null x)) (xat-t18c-bor-head-p (string-downcase (str x))))
+         (cat "borrow type " (cat (str x) " used in a compiler module")))
+        (t (xat-t18c-guard-loop (cdr stk)))))))
+
+;; Self-check of the borrow guard: a `(&vec i64)` parameter is caught, while `&rest`, `&open` and a string are not.
+(def xat-phase0-t18c-guard-selfcheck ()
+  (cond
+    ((null (xat-phase0-t18c-borrow-guard (xa-std-parse-lisp "(def xa-f ((v (&vec i64))) 0)")))
+     "auditor self-check: a (&vec i64) parameter was not caught")
+    ((xat-phase0-t18c-borrow-guard (xa-std-parse-lisp "(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))
+     "auditor self-check: &rest, &open or a string literal was taken for a borrow type")
+    (t nil)))

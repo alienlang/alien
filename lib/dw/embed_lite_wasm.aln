@@ -1,0 +1,175 @@
+;;; lib/dw/embed_lite_wasm.aln -- Pay-for-What-You-Use Featherweight AlienDW-Lite (wasm32 & AArch64 C-ABI)
+;;; 100% pure (--target wasm32 --caps none --strict-types -O2, zero heavy module imports: NO parquet/iceberg/gpu/
+;;; sql_render/storage/format/aql_exec_* bloat!). Targets <90 KiB raw / <40 KiB gzip wasm32 (~400x smaller than DuckDB-Wasm!).
+;;; Single f64-vec runtime (zero extra i32/i64/u8/arena/pair runtime bloat) exposing 6 C-ABI endpoints via export-c:
+;;;   - alndw_lite_ping          : ABI version & health handshake
+;;;   - alndw_lite_q6_rev        : Materialized ep f64-vec column + filtered revenue dot product (TPC-H Q6)
+;;;   - alndw_lite_q1_cnt        : Fused synthetic Q1 bucket-0 (rf=0, ls=0) summary (TPC-H Q1)
+;;;   - alndw_lite_star_join     : Materialized 1,000-row direct-indexed dim hash-table build & probe (Q4/StarJoin)
+;;;   - alndw_lite_topn_sum      : High-card 1,000-group Direct1 f64-vec GROUP BY + Top-K selection
+;;;   - alndw_lite_hll_distinct  : HyperLogLog p=10 (1,024 f64-vec registers + LinearCounting) COUNT(DISTINCT)
+
+(module dw.embed_lite_wasm
+  (export
+    alndw-lite-ping
+    alndw-lite-q6-rev
+    alndw-lite-q1-cnt
+    alndw-lite-star-join
+    alndw-lite-topn-sum
+    alndw-lite-hll-distinct)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Zero-Bloat Columnar & Direct-Indexed Kernels (single f64-vec runtime)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Materialize extended-price column ep[i] = qty(i) * (10 + (i % 100)) in f64-vec for columnar Q6 scan.
+  (def- fill-ep ((i i64) (n i64) (ep !f64-vec)) -> f64-vec
+    (if (fx>= i n) ep
+      (let ((e (f64* (f64 (fx+ 1 (fxmod (fx* i 7) 50))) (f64+ 10.0 (f64 (fxmod i 100))))))
+        (fill-ep (fx+ i 1) n (f64-vec-set ep i e)))))
+
+  ;; Q6: Filtered range scan reading materialized ep f64-vec column (sd/qty/dc computed inline).
+  (def- q6-loop ((i i64) (n i64) (ep f64-vec) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (let* ((sd (fxmod (fx* i 17) 2500))
+             (q (fx+ 1 (fxmod (fx* i 7) 50)))
+             (d (f64* (f64 (fxmod (fx* i 3) 11)) 0.01)))
+        (if (and (fx>= sd 730) (fx< sd 1095) (fx< q 24)
+                 (not (f64< d 0.05)) (not (f64> d 0.07)))
+          (q6-loop (fx+ i 1) n ep (f64+ acc (f64* (f64-vec-ref ep i) d)))
+          (q6-loop (fx+ i 1) n ep acc)))))
+
+  ;; Q1: Fused bucket-0 (i % 6 == 0, i.e. rf=0, ls=0) COUNT(*) & SUM(ep*(1-dc)) for sd <= 2400.
+  (def- q1-loop ((i i64) (n i64) (c0 i64) (r0 f64)) -> i64
+    (cond
+      ((fx>= i n) (fx+ c0 (f64->int r0)))
+      ((and (fx<= (fxmod (fx* i 17) 2500) 2400) (fx= (fxmod i 6) 0))
+       (let* ((q (fx+ 1 (fxmod (fx* i 7) 50)))
+              (e (f64* (f64 q) (f64+ 10.0 (f64 (fxmod i 100)))))
+              (d (f64* (f64 (fxmod (fx* i 3) 11)) 0.01)))
+         (q1-loop (fx+ i 1) n (fx+ c0 1) (f64+ r0 (f64* e (f64- 1.0 d))))))
+      (t (q1-loop (fx+ i 1) n c0 r0))))
+
+  ;; Star-Join: Build direct-indexed 1,000-row supplier dim table (region < 4 else -1) in f64-vec.
+  (def- build-dim ((i i64) (ht !f64-vec)) -> f64-vec
+    (if (fx>= i 1000) ht
+      (let ((rg (fxmod i 8)))
+        (build-dim (fx+ i 1) (f64-vec-set ht i (if (fx< rg 4) (f64 rg) -1.0))))))
+
+  ;; Star-Join: Probe materialized 1,000-row dim hash table ht[sk] and accumulate 4 region sums.
+  (def- join-loop ((i i64) (n i64) (ht f64-vec) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> i64
+    (if (fx>= i n) (f64->int (f64+ (f64+ s0 s1) (f64+ s2 s3)))
+      (let ((g (f64->int (f64-vec-ref ht (fxmod (fx* i 13) 1000)))))
+        (if (fx>= g 0)
+          (let* ((q (fx+ 1 (fxmod (fx* i 7) 50)))
+                 (e (f64* (f64 q) (f64+ 10.0 (f64 (fxmod i 100)))))
+                 (d (f64* (f64 (fxmod (fx* i 3) 11)) 0.01))
+                 (rv (f64* e (f64- 1.0 d))))
+            (cond ((fx= g 0) (join-loop (fx+ i 1) n ht (f64+ s0 rv) s1 s2 s3))
+                  ((fx= g 1) (join-loop (fx+ i 1) n ht s0 (f64+ s1 rv) s2 s3))
+                  ((fx= g 2) (join-loop (fx+ i 1) n ht s0 s1 (f64+ s2 rv) s3))
+                  (t         (join-loop (fx+ i 1) n ht s0 s1 s2 (f64+ s3 rv)))))
+          (join-loop (fx+ i 1) n ht s0 s1 s2 s3)))))
+
+  ;; High-card Direct1 GROUP BY (1,000 groups) + Top-5 sum using a single f64-vec (in-place -1.0 tombstone).
+  (def- grp1k-loop ((i i64) (n i64) (sums !f64-vec)) -> !f64-vec
+    (if (fx>= i n) sums
+      (let* ((k (fxmod (fx* i 13) 1000))
+             (q (fx+ 1 (fxmod (fx* i 7) 50)))
+             (e (f64* (f64 q) (f64+ 10.0 (f64 (fxmod i 100))))))
+        (grp1k-loop (fx+ i 1) n (f64-vec-set sums k (f64+ (f64-vec-ref sums k) e))))))
+
+  ;; Select and sum the top-k non-negative bucket totals in-place using -1.0 tombstones.
+  (def- topk-loop ((sums !f64-vec) (k i64) (i i64) (bi i64) (bv f64) (acc f64)) -> f64
+    (cond
+      ((fx<= k 0) acc)
+      ((fx>= i 1000)
+       (if (fx< bi 0) acc
+         (topk-loop (f64-vec-set sums bi -1.0) (fx- k 1) 0 -1 -1.0 (f64+ acc bv))))
+      (t
+       (let ((v (f64-vec-ref sums i)))
+         (if (and (not (f64< v 0.0)) (or (fx< bi 0) (f64> v bv)))
+           (topk-loop sums k (fx+ i 1) i v acc)
+           (topk-loop sums k (fx+ i 1) bi bv acc))))))
+
+  ;; Pure HyperLogLog p=10 (m = 1024 registers stored in f64-vec) trailing-zero rank helper (1..52).
+  (def- hll-rho ((w i64) (r i64)) -> i64
+    (cond ((fx>= r 52) 52) ((fx= (fxand w 1) 1) r) (t (hll-rho (fxshr w 1) (fx+ r 1)))))
+
+  ;; Hash n keys mod card with a 61-bit SplitMix finalizer and update the 1,024 HLL registers in-place.
+  (def- hll-fill ((i i64) (n i64) (card i64) (regs !f64-vec)) -> f64-vec
+    (if (fx>= i n) regs
+      (let* ((k (fxmod (fx* i 2654435761) card))
+             (z0 (fx+ k 713576298739424705))
+             (z1 (fx* (fxxor z0 (fxand (fxshr z0 30) 2147483647)) 569049704352757941))
+             (z2 (fx* (fxxor z1 (fxand (fxshr z1 27) 17179869183)) 415805975177315693))
+             (h (fxxor z2 (fxand (fxshr z2 31) 1073741823)))
+             (b (fxand h 1023))
+             (w (fxand (fxshr h 10) 2251799813685247))
+             (rho (f64 (hll-rho w 1))))
+        (hll-fill (fx+ i 1) n card (if (f64> rho (f64-vec-ref regs b)) (f64-vec-set regs b rho) regs)))))
+
+  ;; Compute a * 2^(-k) by repeated halving for HLL harmonic mean terms.
+  (def- pow2-neg ((k i64) (a f64)) -> f64 (if (fx<= k 0) a (pow2-neg (fx- k 1) (f64* a 0.5))))
+
+  ;; Evaluate odd-power atanh series for natural log without pulling libm.
+  (def- ln-ser ((i i64) (r2 f64) (term f64) (sum f64)) -> f64
+    (if (fx> i 21) (f64* 2.0 sum) (ln-ser (fx+ i 2) r2 (f64* term r2) (f64+ sum (f64/ term (f64 i))))))
+
+  ;; Pure range-reduced natural logarithm used for HLL LinearCounting.
+  (def- pure-ln ((x f64) (e i64)) -> f64
+    (cond ((not (f64< x 2.0)) (pure-ln (f64* x 0.5) (fx+ e 1)))
+          ((f64< x 1.0) (pure-ln (f64* x 2.0) (fx- e 1)))
+          (t (let ((r (f64/ (f64- x 1.0) (f64+ x 1.0))))
+               (f64+ (ln-ser 1 (f64* r r) r 0.0) (f64* (f64 e) 0.6931471805599453))))))
+
+  ;; Finalize HLL estimate from 1,024 registers with LinearCounting small-range correction.
+  (def- hll-finish ((regs f64-vec) (i i64) (z f64) (zeros i64)) -> i64
+    (if (fx>= i 1024)
+      (let* ((raw (f64/ (f64* 0.72054 1048576.0) z))
+             ;; Standard HLL LinearCounting small-range correction (exact for small cardinalities like card=1!).
+             (est (if (and (not (f64> raw 2560.0)) (fx> zeros 0))
+                    (f64* 1024.0 (pure-ln (f64/ 1024.0 (f64 zeros)) 0))
+                    raw)))
+        (f64->int (f64+ est 0.5)))
+      (let ((r (f64->int (f64-vec-ref regs i))))
+        (hll-finish regs (fx+ i 1) (f64+ z (pow2-neg r 1.0)) (if (fx= r 0) (fx+ zeros 1) zeros)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Exported C-ABI / WebAssembly Endpoints (zero retained heap!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; ABI version & health handshake returning x * 1000 + 904.
+  (def alndw-lite-ping ((x i64)) -> i64
+    (fx+ (fx* x 1000) 904))
+  (export-c "alndw_lite_ping" alndw-lite-ping ((x i64)) -> i64)
+
+  ;; Filtered columnar range scan + revenue dot product scaled by 100 (TPC-H Q6).
+  (def alndw-lite-q6-rev ((nrows i64)) -> i64
+    (if (or (fx<= nrows 0) (fx> nrows 200000)) -1
+      (f64->int (f64* (q6-loop 0 nrows (fill-ep 0 nrows (f64-vec-make nrows 0.0)) 0.0) 100.0))))
+  (export-c "alndw_lite_q6_rev" alndw-lite-q6-rev ((nrows i64)) -> i64)
+
+  ;; Fused Q1 bucket-0 (rf=0, ls=0) summary checksum (TPC-H Q1).
+  (def alndw-lite-q1-cnt ((nrows i64)) -> i64
+    (if (or (fx<= nrows 0) (fx> nrows 200000)) -1
+      (q1-loop 0 nrows 0 0.0)))
+  (export-c "alndw_lite_q1_cnt" alndw-lite-q1-cnt ((nrows i64)) -> i64)
+
+  ;; Direct-indexed star hash-join (materialized 1,000-row dim table probe) + grouped revenue.
+  (def alndw-lite-star-join ((nrows i64)) -> i64
+    (if (or (fx<= nrows 0) (fx> nrows 200000)) -1
+      (join-loop 0 nrows (build-dim 0 (f64-vec-make 1000 -1.0)) 0.0 0.0 0.0 0.0)))
+  (export-c "alndw_lite_star_join" alndw-lite-star-join ((nrows i64)) -> i64)
+
+  ;; High-card Direct1 GROUP BY (1,000 groups) + Top-5 revenue sum.
+  (def alndw-lite-topn-sum ((nrows i64)) -> i64
+    (if (or (fx<= nrows 0) (fx> nrows 200000)) -1
+      (f64->int (topk-loop (grp1k-loop 0 nrows (f64-vec-make 1000 0.0)) 5 0 -1 -1.0 0.0))))
+  (export-c "alndw_lite_topn_sum" alndw-lite-topn-sum ((nrows i64)) -> i64)
+
+  ;; HyperLogLog p=10 approximate COUNT(DISTINCT) with LinearCounting small-range correction.
+  (def alndw-lite-hll-distinct ((nrows i64) (card i64)) -> i64
+    (if (or (fx<= nrows 0) (fx> nrows 200000) (fx<= card 0) (fx> card 1000000)) -1
+      (hll-finish (hll-fill 0 nrows card (f64-vec-make 1024 0.0)) 0 0.0 0)))
+  (export-c "alndw_lite_hll_distinct" alndw-lite-hll-distinct ((nrows i64) (card i64)) -> i64))

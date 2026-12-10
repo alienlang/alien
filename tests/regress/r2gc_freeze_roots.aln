@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R2-3 (review): top-level forms run before rt_freeze_const_globals, and a top-level parse-lisp caches the reader symbols
+;; (quote, quasiquote, ...) in TC root slots. Freezing constants such as 'quote forwarded those symbols while the cache
+;; kept naming the dead nursery copies: (eq 'quote (car (car (parse-lisp "'x")))) was nil until a GC, and capturing such
+;; a symbol in spawn copied a forwarding header as an object (portable runtime SIGSEGV). The freeze now repoints every root.
+(parse-lisp "1")
+(def mk (n acc) (if (<= n 0) acc (mk (- n 1) (cons n acc))))
+(def keep () (list '(t) 'quote 'quasiquote 'unquote 'unquote-splicing '|.| '__xa_vec_lit))
+(def probe ()
+  (let* ((p (car (parse-lisp "'x"))) (qsym (car p)))
+    (list (eq qsym 'quote) (equal p '(quote x)) (map-get (map-put (map) 'quote 42) qsym))))
+(def main () !actors
+  (let* ((ks (keep))
+         (before (probe))
+         (q (caar (parse-lisp "'t")))
+         (me (self))
+         (_p (spawn (lambda () (send me (list (length ks) (eq q 'quote) q))) nil))
+         (got (recv))
+         (_ (mk 20000 nil))
+         (after (probe)))
+    (list before got after)))

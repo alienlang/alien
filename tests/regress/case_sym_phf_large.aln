@@ -1,0 +1,116 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Verify O(1) symbol PHF case dispatch across bm-eval shape (31 arms), >=40 arms,
+;; length/byte collisions, 3-byte selectors, runtime (sym ...), and non-symbol scrutinees.
+
+;; Dispatch the 31-symbol bm-eval opcode set plus default.
+(def bm-op-id (op)
+  (case op
+    (if 1)
+    (+ 2)
+    (* 3)
+    (- 4)
+    (cond 5)
+    (car 6)
+    (cdr 7)
+    (eq 8)
+    (mod 9)
+    (>= 10)
+    (<= 11)
+    (= 12)
+    (< 13)
+    (> 14)
+    (numberp 15)
+    (symbolp 16)
+    (equal 17)
+    (quote 18)
+    (cadr 19)
+    (nth 20)
+    (null 21)
+    (cons 22)
+    (and 23)
+    (or 24)
+    (let 25)
+    (let* 26)
+    (funcall 27)
+    (list 28)
+    (reverse 29)
+    (map-get 30)
+    (map-put 31)
+    (else 0)))
+
+;; Dispatch 44 distinct symbol keys to exercise larger power-of-two PHF tables.
+(def big44-id (k)
+  (case k
+    (op01 1) (op02 2) (op03 3) (op04 4) (op05 5) (op06 6) (op07 7) (op08 8)
+    (op09 9) (op10 10) (op11 11) (op12 12) (op13 13) (op14 14) (op15 15) (op16 16)
+    (op17 17) (op18 18) (op19 19) (op20 20) (op21 21) (op22 22) (op23 23) (op24 24)
+    (op25 25) (op26 26) (op27 27) (op28 28) (op29 29) (op30 30) (op31 31) (op32 32)
+    (op33 33) (op34 34) (op35 35) (op36 36) (op37 37) (op38 38) (op39 39) (op40 40)
+    (op41 41) (op42 42) (op43 43) (op44 44)
+    (else -1)))
+
+;; Dispatch symbols with distinct lengths (0-byte PHF selector path).
+(def len-only-id (k)
+  (case k
+    (a 1)
+    (ab 2)
+    (abc 3)
+    (abcd 4)
+    (abcde 5)
+    (else 0)))
+
+;; Dispatch equal-length symbols sharing prefix and suffix bytes (3-byte selector path).
+(def collide3-id (k)
+  (case k
+    (aaaaa 1)
+    (aabaa 2)
+    (aacaa 3)
+    (abaaa 4)
+    (abbaa 5)
+    (abcaa 6)
+    (acaaa 7)
+    (acbaa 8)
+    (accaa 9)
+    (else 0)))
+
+;; Sum `bm-op-id` across a list of symbols to confirm every arm matches.
+(def sum-bm (xs acc)
+  (if (null xs) acc (sum-bm (cdr xs) (+ acc (bm-op-id (car xs))))))
+
+;; Sum `big44-id` across a list of symbols.
+(def sum-big44 (xs acc)
+  (if (null xs) acc (sum-big44 (cdr xs) (+ acc (big44-id (car xs))))))
+
+;; Run all symbol PHF dispatch checks and return one summary list.
+(def main ()
+  (let* ((bm-all '(if + * - cond car cdr eq mod >= <= = < > numberp symbolp equal quote cadr nth
+                   null cons and or let let* funcall list reverse map-get map-put))
+         (b44-all '(op01 op02 op03 op04 op05 op06 op07 op08 op09 op10 op11
+                    op12 op13 op14 op15 op16 op17 op18 op19 op20 op21 op22
+                    op23 op24 op25 op26 op27 op28 op29 op30 op31 op32 op33
+                    op34 op35 op36 op37 op38 op39 op40 op41 op42 op43 op44))
+         (big (* 1000000000000 1000000000000))
+         (clo (lambda (x) (+ x 1)))
+         (non-syms (list (bm-op-id 42)
+                         (bm-op-id big)
+                         (bm-op-id "if")
+                         (bm-op-id nil)
+                         (bm-op-id t)
+                         (bm-op-id (cons 1 2))
+                         (bm-op-id (vec 1 2))
+                         (bm-op-id 1.5)
+                         (bm-op-id clo)))
+         (rt-syms (list (bm-op-id (sym "map-get"))
+                        (bm-op-id (sym "MAP-PUT"))
+                        (bm-op-id (sym "IF"))
+                        (bm-op-id (sym "let*"))
+                        (bm-op-id (sym "nope"))
+                        (bm-op-id (sym "T"))
+                        (bm-op-id (sym "nil"))))
+         (len-res (list (len-only-id 'a) (len-only-id 'abc) (len-only-id 'abcde) (len-only-id 'xx)))
+         (c3-res (list (collide3-id 'aaaaa)
+                       (collide3-id 'abbaa)
+                       (collide3-id 'accaa)
+                       (collide3-id (sym "ABCAA"))
+                       (collide3-id 'abdaa))))
+    (list (sum-bm bm-all 0) (sum-big44 b44-all 0) (big44-id 'op99) non-syms rt-syms len-res c3-res)))

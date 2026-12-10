@@ -1,0 +1,54 @@
+#!/usr/bin/env alien-run
+;;; bench/arrow_ipc/bench_arrow_ipc.aln -- arrow_ipc side of the Arrow IPC head-to-head with pyarrow
+;;; (bench/arrow_ipc/bench_arrow_ipc.py). Modes: read-file (load the file with mmap-file, then read every batch),
+;;; read-bytes (read every batch from bytes already in memory), write and write-lz4 (write the table loaded from
+;;; the file to an in-memory IPC file, UNCOMPRESSED or LZ4_FRAME). Prints one RESULT line: median and minimum wall
+;;; time per iteration, CPU time per iteration (from /proc/self/stat) and the peak RSS (VmHWM).
+;;; Usage: build/alien-run bench/arrow_ipc/bench_arrow_ipc.aln <mode> <file.arrow> [iterations]
+
+(import arrow_ipc :as a)
+(import arrow_ipc_meta :as m)
+(import arrow_ipc_write :as w)
+(import str :as s)
+(import result :as r)
+
+;; Total rows of a table, so the work cannot be skipped.
+(def- rows ((bs (list m/Batch)) (acc i64)) -> i64 (if (null bs) acc (rows (cdr bs) (fx+ acc (m/batch-length (car bs))))))
+
+;; Total bytes of output parts.
+(def- parts-len ((ps (list str)) (acc i64)) -> i64 (if (null ps) acc (parts-len (cdr ps) (fx+ acc (len (car ps))))))
+
+;; Process CPU time (user + system) in milliseconds, from /proc/self/stat (clock ticks of 10 ms).
+(def- cpu-ms () -> i64 !fs-ro
+  (let* ((st (read-file "/proc/self/stat")) (close (string-find st ")" 0)) (fs (s/split-ws (sub st (fx+ close 2) (len st)))))
+    (fx* 10 (fx+ (int (nth 11 fs)) (int (nth 12 fs))))))
+
+;; Peak resident set size in KiB, from /proc/self/status.
+(def- peak-kb () -> i64 !fs-ro
+  (let* ((st (read-file "/proc/self/status")) (p (string-find st "VmHWM:" 0)))
+    (if (fx< p 0) 0 (int (s/trim (sub st (fx+ p 6) (string-find st "kB" p)))))))
+
+;; One iteration of a mode; returns a checksum (rows read or bytes written), or -1 on error.
+(def- once ((mode str) (path str) (data str) (tb (? a/Table))) -> i64 (!io !fs-ro)
+  (cond ((equal mode "read-file") (match (a/read-ipc (mmap-file path)) ((r/Ok t0) (rows (a/table-batches t0) 0)) ((r/Err e) (progn (print e) -1))))
+        ((equal mode "read-bytes") (match (a/read-ipc data) ((r/Ok t0) (rows (a/table-batches t0) 0)) ((r/Err e) (progn (print e) -1))))
+        ((null tb) -1)
+        (t (match (w/write-file-parts (a/table-schema tb) (a/table-batches tb) (w/make-options (if (equal mode "write-lz4") 0 -1) 8 nil 4294967296))
+             ((r/Ok ps) (parts-len ps 0)) ((r/Err e) (progn (print e) -1))))))
+
+;; Runs k iterations, collecting wall times in nanoseconds.
+(def- loop ((mode str) (path str) (data str) (tb (? a/Table)) (k i64) (acc (list i64)) (check i64)) -> (pair (list i64) i64) (!io !fs-ro)
+  (if (fx<= k 0) (cons acc check)
+    (let* ((t0 (sys-time-ns)) (c (once mode path data tb)) (dt (fx- (sys-time-ns) t0)))
+      (loop mode path data tb (fx- k 1) (cons dt acc) c))))
+
+;; Entry point: loads inputs outside the timed loop (except read-file), then times the iterations.
+(def xa-cli-main () (!io !fs-ro)
+  (let* ((args (cdr (sys-argv))) (mode (car args)) (path (car (cdr args))) (k (if (pairp (cdr (cdr args))) (int (car (cdr (cdr args)))) 7))
+         (data (if (equal mode "read-file") "" (mmap-file path)))
+         (tb (if (or (equal mode "write") (equal mode "write-lz4")) (match (a/read-ipc data) ((r/Ok t0) t0) (_ nil)) nil))
+         (c0 (cpu-ms)) (res (loop mode path data tb k nil 0)) (c1 (cpu-ms)) (ts (s/sort-ints (car res))))
+    (print (cat "RESULT impl=alien mode=" mode " file=" path " iters=" (str k) " check=" (str (cdr res))
+                " median_ms=" (s/fmt-ms-from-ns (nth (fxshr k 1) ts)) " min_ms=" (s/fmt-ms-from-ns (car ts))
+                " cpu_ms=" (str (fx/ (fx- c1 c0) k)) " rss_kb=" (str (peak-kb))))
+    0))

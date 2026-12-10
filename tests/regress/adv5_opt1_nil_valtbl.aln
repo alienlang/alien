@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+(def g () 5)
+(def h () (g))
+(def main () (list (h) (g) 1))

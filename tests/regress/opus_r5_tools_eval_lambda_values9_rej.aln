@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; alien-eval parity: a lambda's (values ...) return type (also through an alias) is limited to 8 slots at compile
+;; time, even in code that never runs.
+(type V9 (values i64 i64 i64 i64 i64 i64 i64 i64 i64))
+(def unused () !dyn (lambda ((f any)) -> V9 (funcall f)))
+(def main () 1)

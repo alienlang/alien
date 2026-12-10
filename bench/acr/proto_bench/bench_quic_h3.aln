@@ -1,0 +1,121 @@
+;;; Live HTTP/3 over UDP loopback and a separate QUIC ACK SentTree microbenchmark.
+(import acr_quic :as q)
+(import acr_h3 :as h3)
+(import str :as strings)
+
+;; Carry the checked reply values and timings from concurrent request actors.
+(data Done (Replies (sum i64) (latencies (list i64)) (bytes i64)))
+
+;; Require the supplied result so a failed connection or stats query cannot produce a row.
+(def- (need v) ((label str) (value (? v))) -> v
+  (if (null value) (error (cat "h3: " label)) value))
+
+;; Return the ID carried by a GET path, or echo the full POST payload.
+(def- response ((r h3/H3Request)) -> h3/H3Response
+  (let ((path (h3/h3request-path r)))
+    (cond
+      ((and (equal (h3/h3request-method r) "GET") (fx> (len path) 1))
+       (h3/make-h3response 200 nil (sub path 1 (len path))))
+      ((and (equal (h3/h3request-method r) "POST") (equal path "/echo"))
+       (h3/make-h3response 200 nil (h3/h3request-body r)))
+      (t (h3/make-h3response 404 nil "not found")))))
+
+;; Build the constant suffix before measurement by doubling a single byte 13 times.
+(def- padding ((n i64) (s str)) -> str
+  (if (fx= n 0) s (padding (fx- n 1) (cat s s))))
+
+;; Time real H3 requests, checking every response body and summing its decoded request ID.
+(def- round-trips ((cl h3/H3Client) (id i64) (left i64) (pad str) (sum i64) (lats (list i64)) (bytes i64))
+    -> Done (!io !actors)
+  (if (fx= left 0) (Replies sum lats bytes)
+    (let* ((prefix (str id))
+           (large (fx> (len pad) 0))
+           (payload (if large (cat prefix (sub pad (len prefix) (len pad))) ""))
+           (path (if large "/echo" (cat "/" prefix)))
+           (t0 (sys-time-ns))
+           (r (h3/acr-h3-request cl (if large "POST" "GET") path nil payload 5000))
+           (t1 (sys-time-ns))
+           (body (if (null r) "" (h3/h3response-body r))))
+      (if (and (not (null r)) (fx= (h3/h3response-status r) 200) (equal body (if large payload prefix)))
+        (round-trips cl (fx+ id 1) (fx- left 1) pad (fx+ sum (int (sub body 0 (len prefix))))
+          (cons (fx- t1 t0) lats) (fx+ bytes (len body)))
+        (error (cat "h3: wrong response for " prefix))))))
+
+;; Each concurrent actor uses a disjoint ID range on the same QUIC connection.
+(def- spawn-clients ((cl h3/H3Client) (per i64) (i i64) (pad str) (parent (pid Done))) -> bool (!io !actors)
+  (if (fx= i 4) t
+    (progn
+      (spawn (lambda () (send parent (round-trips cl (fx+ (fx* i per) 1) per pad 0 nil 0))) nil)
+      (spawn-clients cl per (fx+ i 1) pad parent))))
+
+;; Gather a fixed number of request actors' completion reports or fail on timeout.
+(def- collect ((left i64) (sum i64) (lats (list i64)) (bytes i64)) -> Done !actors
+  (if (fx= left 0) (Replies sum lats bytes)
+    (recv-match
+      ((Replies s ls bs) (collect (fx- left 1) (fx+ sum s) (append ls lats) (fx+ bytes bs)))
+      ((:after 15000) (error "h3: client timeout")))))
+
+;; Check the total, then report HTTP/3 stream timings and client-side packet counter deltas.
+(def- report ((name str) (n i64) (ns i64) (result Done) (tx i64) (rx i64)) -> bool !io
+  (match result
+    ((Replies sum lats bytes)
+     (if (and (fx= (len lats) n) (fx= sum (fx/ (fx* n (fx+ n 1)) 2)) (fx> tx 0) (fx> rx 0))
+       (let ((sorted (strings/sort-ints lats)))
+         (print (cat "RESULT workload=" name " n=" (str n) " elapsed_ns=" (str ns) " checksum=" (str sum)
+                     " p50_ns=" (str (nth (fx- (fx/ (fx+ (fx* n 50) 99) 100) 1) sorted))
+                     " p99_ns=" (str (nth (fx- (fx/ (fx+ (fx* n 99) 99) 100) 1) sorted))
+                     " response_bytes=" (str bytes) " client_tx_packets=" (str tx) " client_rx_packets=" (str rx)))
+         t)
+       (error "h3: checksum, count or packet counter mismatch")))))
+
+;; Sample QUIC counters around the timed request phase, excluding setup and shutdown.
+(def- transfer ((name str) (cl h3/H3Client) (per i64) (large bool)) -> bool (!io !actors)
+  (let* ((conn (h3/h3client-conn cl))
+         (pad (if large (padding 13 "x") ""))
+         (before (need "initial stats" (q/quic-stats conn)))
+         (t0 (sys-time-ns))
+         (_spawn (spawn-clients cl per 0 pad (self)))
+         (result (collect 4 0 nil 0))
+         (t1 (sys-time-ns))
+         (after (need "final stats" (q/quic-stats conn))))
+    (report name (fx* 4 per) (fx- t1 t0) result
+      (fx- (q/quicstats-sent after) (q/quicstats-sent before))
+      (fx- (q/quicstats-recv after) (q/quicstats-recv before)))))
+
+;; Use pinned loopback QUIC with an ephemeral UDP port and no simulated loss.
+(def- run-h3 ((name str) (per i64) (large bool)) -> bool (!io !actors !fs-ro !dyn)
+  (let* ((id (q/quic-new-identity))
+         (srv (need "server bind" (h3/acr-h3-start "127.0.0.1" 0 (q/quic-server-config id "h3") response)))
+         (cl (need "connect" (h3/acr-h3-connect "127.0.0.1" (h3/acr-h3-port srv)
+                               (q/quic-client-config (q/quicidentity-pub id) "h3") 5000))))
+    (transfer name cl per large)
+    (if (and (h3/acr-h3-close cl) (h3/acr-h3-stop srv)) t (error "h3: shutdown failed"))))
+
+;; Build a SentTree of n packets and ACK its oldest half in one contiguous range.
+;; With no loss, the surviving packet numbers are [n/2, n), so verify their sum and count.
+(def- run-ack ((n i64)) -> bool !io
+  (let* ((half (fx/ n 2))
+         (largest (fx- half 1))
+         (cfg (q/make-quicconfig "" "" "bench-quic" 0 30000 1048576 262144 100))
+         (frames (list (q/FAck 0 (list (cons largest 0)))))
+         (t0 (sys-time-ns))
+         (r (q/quic-debug-acks cfg n 1 frames (fx+ n 100) 0))
+         (elapsed (fx- (sys-time-ns) t0))
+         (sum (nth 7 r)))
+    (if (and (fx= (nth 0 r) -1) (fx= (nth 1 r) half) (fx= (nth 3 r) largest)
+             (fx= (nth 5 r) 0) (fx= sum (fx/ (fx* half (fx+ half (fx- n 1))) 2)))
+      (progn
+        (print (cat "RESULT workload=quic_ack_senttree n=" (str n) " elapsed_ns=" (str elapsed)
+                    " checksum=" (str sum) " acked_packets=" (str half) " bytes_in_flight=" (str (nth 2 r))))
+        t)
+      (error (cat "quic ACK: unexpected SentTree state at depth " (str n))))))
+
+;; Separate network results from the in-memory debug-hook timings at four tree depths.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !dyn)
+  (run-h3 "h3_get" 400 nil)
+  (run-h3 "h3_echo_8k" 100 t)
+  (run-ack 128)
+  (run-ack 512)
+  (run-ack 2048)
+  (run-ack 8192)
+  0)

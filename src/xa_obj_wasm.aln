@@ -1,0 +1,1256 @@
+;;; src/xa_obj_wasm.aln -- WebAssembly Binary (.wasm) Module Encoder
+;;;
+;;; Pure Stage-0 encoder for the WebAssembly 1.0 binary format plus the post-MVP features the wasm32 backend
+;;; emits (multi-value results, sign-extension ops, saturating truncation, bulk memory, tail calls, legacy
+;;; exception handling). Every emitter threads a REVERSED byte accumulator (`acc`, newest byte first) so
+;;; instruction streams are built in O(1) per byte; `xa-obj-wasm-emit` returns the forward byte list.
+;;;
+;;; Module spec (built by src/xa_be_wasm.aln): an alist with keys
+;;;   types   list of (params results), each a list of valtype bytes (127 i32, 126 i64, 125 f32, 124 f64)
+;;;   imports list of (module field typeidx) function imports
+;;;   funcs   list of (typeidx locals body) with locals a list of valtype bytes and body the forward
+;;;           instruction byte list WITHOUT the final `end`
+;;;   table      nil or (min max) funcref table 0
+;;;   memory     nil or (min max) memory 0 (page counts)
+;;;   mem-import nil or (module field min max) non-shared imported memory 0 (mutually exclusive with memory)
+;;;   tags       list of typeidx exception tags (legacy EH)
+;;;   globals list of (valtype mutable-p init-bytes) with init-bytes a forward constant expression without `end`
+;;;   exports list of (name kind index) with kind 0 func, 1 table, 2 memory, 3 global
+;;;   start   nil or a function index
+;;;   elems   list of (offset funcidx-list) active segments for table 0
+;;;   datas   list of (offset byte-list) active segments for memory 0
+;;;   names   nil or list of function names in function-index order (custom "name" section)
+;;   customs list of (name payload-string) extra custom sections (appended last)
+
+;;; ============================================================================
+;;; 1. Value-type and opcode constants
+;;; ============================================================================
+
+;; Valtype byte for i32 values.
+(def xa-obj-wasm-i32 () 127)
+
+;; Valtype byte for i64 values.
+(def xa-obj-wasm-i64 () 126)
+
+;; Valtype byte for f32 values.
+(def xa-obj-wasm-f32 () 125)
+
+;; Valtype byte for f64 values.
+(def xa-obj-wasm-f64 () 124)
+
+;; Block type byte for an empty (void) structured block.
+(def xa-obj-wasm-bt-void () 64)
+
+;;; ============================================================================
+;;; 2. LEB128 and primitive byte emitters (reversed accumulators)
+;;; ============================================================================
+
+;; Prepend one byte (masked to 0..255) onto a reversed accumulator.
+(def xa-obj-wasm-b (x acc) (cons (fxand x 255) acc))
+
+;; Prepend a list of literal bytes (in forward order) onto a reversed accumulator.
+(def xa-obj-wasm-bs (xs acc)
+  (if (null xs) acc (xa-obj-wasm-bs (cdr xs) (cons (car xs) acc))))
+
+;; Prepend an unsigned LEB128 integer (any non-negative magnitude, BigInt-safe) onto a reversed accumulator.
+(def xa-obj-wasm-uleb (v acc)
+  (if (< v 0)
+    (error "xa-obj-wasm: negative unsigned LEB128 immediate")
+    (xa-obj-wasm-uleb-loop v acc)))
+
+;; Emit the remaining groups after checking the unsigned LEB128 input.
+(def xa-obj-wasm-uleb-loop (v acc)
+  (let* ((byte (mod v 128))
+         (rest (/ (- v byte) 128)))
+    (if (= rest 0)
+      (cons byte acc)
+      (xa-obj-wasm-uleb-loop rest (cons (+ byte 128) acc)))))
+
+;; Prepend a signed LEB128 integer (BigInt-safe, floored arithmetic) onto a reversed accumulator.
+(def xa-obj-wasm-sleb (v acc)
+  (let* ((byte (mod v 128))
+         (rest (/ (- v byte) 128))
+         (sign (fxand byte 64)))
+    (if (or (and (= rest 0) (fx= sign 0)) (and (= rest -1) (fx= sign 64)))
+      (cons byte acc)
+      (xa-obj-wasm-sleb rest (cons (+ byte 128) acc)))))
+
+;; Normalize a raw 64-bit bit pattern for the signed LEB128 representation.
+(def xa-obj-wasm-norm-i64 (v)
+  (cond
+    ((and (>= v -9223372036854775808) (< v 9223372036854775808)) v)
+    (t (let ((m (mod v 18446744073709551616)))
+         (if (>= m 9223372036854775808) (- m 18446744073709551616) m)))))
+
+;; Normalize an integer into the signed 32-bit range.
+(def xa-obj-wasm-norm-i32 (v)
+  (let ((m (mod v 4294967296)))
+    (if (>= m 2147483648) (- m 4294967296) m)))
+
+;; Prepend a little-endian fixed-width unsigned integer of `n` bytes onto a reversed accumulator.
+(def xa-obj-wasm-le (v n acc)
+  (if (fx<= n 0)
+    acc
+    (let ((byte (mod v 256)))
+      (xa-obj-wasm-le (/ (- v byte) 256) (fx- n 1) (cons byte acc)))))
+
+;; Prepend the raw bytes of a string (length-prefixed as a wasm `name`) onto a reversed accumulator.
+(def xa-obj-wasm-name (s acc)
+  (xa-obj-wasm-str-bytes s 0 (len s) (xa-obj-wasm-uleb (len s) acc)))
+
+;; Prepend the bytes of `s[i..n)` onto a reversed accumulator.
+(def xa-obj-wasm-str-bytes (s i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-obj-wasm-str-bytes s (fx+ i 1) n (cons (char-code-at s i) acc))))
+
+;; Prepend a forward byte list onto a reversed accumulator (alias of xa-obj-wasm-bs for clarity at call sites).
+(def xa-obj-wasm-fwd (xs acc) (xa-obj-wasm-bs xs acc))
+
+;; Return the length of a list without Stage-0 recursion.
+(def xa-obj-wasm-len (xs) (xa-obj-wasm-len-loop xs 0))
+
+;; Tail-recursive list length counter.
+(def xa-obj-wasm-len-loop (xs n)
+  (if (null xs) n (xa-obj-wasm-len-loop (cdr xs) (fx+ n 1))))
+
+;; Reverse a list (forward bytes from a reversed accumulator).
+(def xa-obj-wasm-rev (xs) (reverse xs))
+
+;;; ============================================================================
+;;; 3. Instruction emitters (reversed accumulators)
+;;; ============================================================================
+
+;; Emit a one-byte opcode.
+(def xa-obj-wasm-op (code acc) (cons code acc))
+
+;; Emit an opcode followed by one unsigned LEB immediate (local/global/func/label indices).
+(def xa-obj-wasm-op-u (code x acc) (xa-obj-wasm-uleb x (cons code acc)))
+
+;; Emit an opcode followed by two unsigned LEB immediates (call_indirect, memarg).
+(def xa-obj-wasm-op-uu (code x y acc) (xa-obj-wasm-uleb y (xa-obj-wasm-uleb x (cons code acc))))
+
+;; Emit `i32.const v`.
+(def xa-obj-wasm-i32-const (v acc) (xa-obj-wasm-sleb (xa-obj-wasm-norm-i32 v) (cons 65 acc)))
+
+;; Emit `i64.const v`.
+(def xa-obj-wasm-i64-const (v acc) (xa-obj-wasm-sleb (xa-obj-wasm-norm-i64 v) (cons 66 acc)))
+
+;; Emit `f64.const` from a raw 64-bit IEEE bit pattern (any integer; normalized to u64 little-endian).
+(def xa-obj-wasm-f64-const-bits (bits acc)
+  (xa-obj-wasm-le (mod bits 18446744073709551616) 8 (cons 68 acc)))
+
+;; Emit `f32.const` from a raw 32-bit IEEE bit pattern.
+(def xa-obj-wasm-f32-const-bits (bits acc)
+  (xa-obj-wasm-le (mod bits 4294967296) 4 (cons 67 acc)))
+
+;; Emit `local.get i`.
+(def xa-obj-wasm-local-get (i acc) (xa-obj-wasm-uleb i (cons 32 acc)))
+
+;; Emit `local.set i`.
+(def xa-obj-wasm-local-set (i acc) (xa-obj-wasm-uleb i (cons 33 acc)))
+
+;; Emit `local.tee i`.
+(def xa-obj-wasm-local-tee (i acc) (xa-obj-wasm-uleb i (cons 34 acc)))
+
+;; Emit `global.get i`.
+(def xa-obj-wasm-global-get (i acc) (xa-obj-wasm-uleb i (cons 35 acc)))
+
+;; Emit `global.set i`.
+(def xa-obj-wasm-global-set (i acc) (xa-obj-wasm-uleb i (cons 36 acc)))
+
+;; Emit `call f`.
+(def xa-obj-wasm-call (f acc) (xa-obj-wasm-uleb f (cons 16 acc)))
+
+;; Emit `return_call f` (tail-call proposal).
+(def xa-obj-wasm-return-call (f acc) (xa-obj-wasm-uleb f (cons 18 acc)))
+
+;; Emit `call_indirect type table0`.
+(def xa-obj-wasm-call-indirect (ty acc) (cons 0 (xa-obj-wasm-uleb ty (cons 17 acc))))
+
+;; Emit `return_call_indirect type table0` (tail-call proposal).
+(def xa-obj-wasm-return-call-indirect (ty acc) (cons 0 (xa-obj-wasm-uleb ty (cons 19 acc))))
+
+;; Emit `br depth`.
+(def xa-obj-wasm-br (d acc) (xa-obj-wasm-uleb d (cons 12 acc)))
+
+;; Emit `br_if depth`.
+(def xa-obj-wasm-br-if (d acc) (xa-obj-wasm-uleb d (cons 13 acc)))
+
+;; Emit `br_table` with a forward list of label depths and a default depth.
+(def xa-obj-wasm-br-table (depths dflt acc)
+  (xa-obj-wasm-uleb dflt (xa-obj-wasm-br-table-loop depths (xa-obj-wasm-uleb (xa-obj-wasm-len depths) (cons 14 acc)))))
+
+;; Emit each br_table target depth.
+(def xa-obj-wasm-br-table-loop (ds acc)
+  (if (null ds) acc (xa-obj-wasm-br-table-loop (cdr ds) (xa-obj-wasm-uleb (car ds) acc))))
+
+;; Emit `block` with a block type byte (64 = void, or a valtype byte).
+(def xa-obj-wasm-block (bt acc) (cons bt (cons 2 acc)))
+
+;; Emit `loop` with a block type byte.
+(def xa-obj-wasm-loop (bt acc) (cons bt (cons 3 acc)))
+
+;; Emit `if` with a block type byte.
+(def xa-obj-wasm-if (bt acc) (cons bt (cons 4 acc)))
+
+;; Emit `else`.
+(def xa-obj-wasm-else (acc) (cons 5 acc))
+
+;; Emit `end`.
+(def xa-obj-wasm-end (acc) (cons 11 acc))
+
+;; Emit `return`.
+(def xa-obj-wasm-return (acc) (cons 15 acc))
+
+;; Emit `unreachable`.
+(def xa-obj-wasm-unreachable (acc) (cons 0 acc))
+
+;; Emit `drop`.
+(def xa-obj-wasm-drop (acc) (cons 26 acc))
+
+;; Emit `select` (numeric operands).
+(def xa-obj-wasm-select (acc) (cons 27 acc))
+
+;; Emit a load/store opcode with memarg (align log2, offset).
+(def xa-obj-wasm-mem (code align off acc) (xa-obj-wasm-uleb off (xa-obj-wasm-uleb align (cons code acc))))
+
+;; Emit `memory.size 0`.
+(def xa-obj-wasm-memory-size (acc) (cons 0 (cons 63 acc)))
+
+;; Emit `memory.grow 0`.
+(def xa-obj-wasm-memory-grow (acc) (cons 0 (cons 64 acc)))
+
+;; Emit a 0xFC-prefixed opcode (saturating truncation and bulk memory) with sub-opcode `sub`.
+(def xa-obj-wasm-fc (sub acc) (xa-obj-wasm-uleb sub (cons 252 acc)))
+
+;; Emit a 0xFD-prefixed SIMD128 opcode with sub-opcode `sub` (ULEB-encoded, so sub-opcodes >= 128 take two bytes).
+(def xa-obj-wasm-simd (sub acc) (xa-obj-wasm-uleb sub (cons 253 acc)))
+
+;; Emit a SIMD128 lane instruction (`extract_lane` / `replace_lane`) with its one-byte lane index.
+(def xa-obj-wasm-simd-lane (sub lane acc) (cons (fxand lane 255) (xa-obj-wasm-simd sub acc)))
+
+;; Emit `v128.const` (or `i8x16.shuffle` when sub is 13) followed by the 16 raw immediate bytes of list bs.
+(def xa-obj-wasm-simd-bytes (sub bs acc) (xa-obj-wasm-bs bs (xa-obj-wasm-simd sub acc)))
+
+;; Emit `memory.copy 0 0`.
+(def xa-obj-wasm-memory-copy (acc) (cons 0 (cons 0 (xa-obj-wasm-fc 10 acc))))
+
+;; Emit `memory.fill 0`.
+(def xa-obj-wasm-memory-fill (acc) (cons 0 (xa-obj-wasm-fc 11 acc)))
+
+;; Emit legacy-EH `try` with a block type.
+(def xa-obj-wasm-try (bt acc) (cons bt (cons 6 acc)))
+
+;; Emit legacy-EH `catch tag`.
+(def xa-obj-wasm-catch (tag acc) (xa-obj-wasm-uleb tag (cons 7 acc)))
+
+;; Emit legacy-EH `catch_all`.
+(def xa-obj-wasm-catch-all (acc) (cons 25 acc))
+
+;; Emit legacy-EH `throw tag`.
+(def xa-obj-wasm-throw (tag acc) (xa-obj-wasm-uleb tag (cons 8 acc)))
+
+;; Emit legacy-EH `rethrow depth`.
+(def xa-obj-wasm-rethrow (d acc) (xa-obj-wasm-uleb d (cons 9 acc)))
+
+;;; ============================================================================
+;;; 4. Section encoders
+;;; ============================================================================
+
+;; Fetch an alist entry value from a module spec, or nil.
+(def xa-obj-wasm-spec-get (spec k)
+  (cond
+    ((null spec) nil)
+    ((eq (car (car spec)) k) (cdr (car spec)))
+    (t (xa-obj-wasm-spec-get (cdr spec) k))))
+
+;; Prepend a vector of valtypes (length-prefixed) onto a reversed accumulator.
+(def xa-obj-wasm-valtypes (vs acc)
+  (xa-obj-wasm-bs vs (xa-obj-wasm-uleb (xa-obj-wasm-len vs) acc)))
+
+;; Encode the type section entries.
+(def xa-obj-wasm-enc-types (ts acc)
+  (if (null ts)
+    acc
+    (let ((t0 (car ts)))
+      (xa-obj-wasm-enc-types (cdr ts)
+        (xa-obj-wasm-valtypes (nth 1 t0) (xa-obj-wasm-valtypes (nth 0 t0) (cons 96 acc)))))))
+
+;; Encode function import entries.
+(def xa-obj-wasm-enc-imports (is acc)
+  (if (null is)
+    acc
+    (let ((i0 (car is)))
+      (xa-obj-wasm-enc-imports (cdr is)
+        (xa-obj-wasm-uleb (nth 2 i0) (cons 0 (xa-obj-wasm-name (nth 1 i0) (xa-obj-wasm-name (nth 0 i0) acc))))))))
+
+;; Validate non-shared linear memory limits (1 <= mn <= mx <= 65536).
+(def xa-obj-wasm-check-mem-limits (mn mx)
+  (cond
+    ((or (not (numberp mn)) (fx< mn 1))
+     (error (cat "xa-obj-wasm: invalid memory min pages " (str mn))))
+    ((or (not (numberp mx)) (fx< mx mn) (fx> mx 65536))
+     (error (cat "xa-obj-wasm: invalid memory max pages " (str mx) " (min " (str mn) ")")))
+    (t t)))
+
+;; Encode one non-shared linear memory import `(module field min max)` (kind 0x02, limits flag 0x01 = min+max).
+(def xa-obj-wasm-enc-mem-import (mi acc)
+  (let ((md (nth 0 mi))
+        (fl (nth 1 mi))
+        (mn (nth 2 mi))
+        (mx (nth 3 mi)))
+    (cond
+      ((or (not (stringp md)) (fx= (len md) 0))
+       (error "xa-obj-wasm: mem-import module must be a non-empty string"))
+      ((or (not (stringp fl)) (fx= (len fl) 0))
+       (error "xa-obj-wasm: mem-import field must be a non-empty string"))
+      (t
+       (progn
+         (xa-obj-wasm-check-mem-limits mn mx)
+         (xa-obj-wasm-limits mn mx (cons 2 (xa-obj-wasm-name fl (xa-obj-wasm-name md acc)))))))))
+
+;; Encode the function section (type index per defined function).
+(def xa-obj-wasm-enc-funcsec (fs acc)
+  (if (null fs)
+    acc
+    (xa-obj-wasm-enc-funcsec (cdr fs) (xa-obj-wasm-uleb (nth 0 (car fs)) acc))))
+
+;; Encode resizable limits (min, optional max).
+(def xa-obj-wasm-limits (mn mx acc)
+  (if (null mx)
+    (xa-obj-wasm-uleb mn (cons 0 acc))
+    (xa-obj-wasm-uleb mx (xa-obj-wasm-uleb mn (cons 1 acc)))))
+
+;; Encode global entries.
+(def xa-obj-wasm-enc-globals (gs acc)
+  (if (null gs)
+    acc
+    (let ((g (car gs)))
+      (xa-obj-wasm-enc-globals (cdr gs)
+        (cons 11 (xa-obj-wasm-bs (nth 2 g) (cons (if (nth 1 g) 1 0) (cons (nth 0 g) acc))))))))
+
+;; Reject duplicate names across all export kinds before producing an invalid module.
+(def xa-obj-wasm-check-exports (es seen)
+  (if (null es) t
+    (let ((name (nth 0 (car es))))
+      (if (has seen name)
+        (error (cat "unsupported on wasm32: duplicate export name " name))
+        (xa-obj-wasm-check-exports (cdr es) (put seen name t))))))
+
+;; Encode export entries.
+(def xa-obj-wasm-enc-exports (es acc)
+  (if (null es)
+    acc
+    (let ((e (car es)))
+      (xa-obj-wasm-enc-exports (cdr es)
+        (xa-obj-wasm-uleb (nth 2 e) (cons (nth 1 e) (xa-obj-wasm-name (nth 0 e) acc)))))))
+
+;; Encode a list of unsigned indices (length-prefixed).
+(def xa-obj-wasm-idx-vec (xs acc)
+  (xa-obj-wasm-idx-loop xs (xa-obj-wasm-uleb (xa-obj-wasm-len xs) acc)))
+
+;; Encode each index of an index vector.
+(def xa-obj-wasm-idx-loop (xs acc)
+  (if (null xs) acc (xa-obj-wasm-idx-loop (cdr xs) (xa-obj-wasm-uleb (car xs) acc))))
+
+;; Encode active element segments for table 0 (flags 0, i32.const offset).
+(def xa-obj-wasm-enc-elems (es acc)
+  (if (null es)
+    acc
+    (let ((e (car es)))
+      (xa-obj-wasm-enc-elems (cdr es)
+        (xa-obj-wasm-idx-vec (nth 1 e) (cons 11 (xa-obj-wasm-i32-const (nth 0 e) (cons 0 acc))))))))
+
+;; Encode active data segments for memory 0 (flags 0, i32.const offset).
+(def xa-obj-wasm-enc-datas (ds acc)
+  (if (null ds)
+    acc
+    (let* ((d (car ds))
+           (bs (nth 1 d)))
+      (xa-obj-wasm-enc-datas (cdr ds)
+        (xa-obj-wasm-bs bs (xa-obj-wasm-uleb (xa-obj-wasm-len bs) (cons 11 (xa-obj-wasm-i32-const (nth 0 d) (cons 0 acc)))))))))
+
+;; Compress a list of local valtypes into (count type) runs (reversed run list).
+(def xa-obj-wasm-local-runs (ls cur cnt acc)
+  (cond
+    ((null ls) (if (fx> cnt 0) (cons (list cnt cur) acc) acc))
+    ((and (fx> cnt 0) (equal (car ls) cur)) (xa-obj-wasm-local-runs (cdr ls) cur (fx+ cnt 1) acc))
+    (t (xa-obj-wasm-local-runs (cdr ls) (car ls) 1 (if (fx> cnt 0) (cons (list cnt cur) acc) acc)))))
+
+;; Encode local declaration runs (already in forward order).
+(def xa-obj-wasm-enc-local-runs (rs acc)
+  (if (null rs)
+    acc
+    (xa-obj-wasm-enc-local-runs (cdr rs) (cons (nth 1 (car rs)) (xa-obj-wasm-uleb (nth 0 (car rs)) acc)))))
+
+;; Encode one function body (locals + instructions + end) as a size-prefixed entry.
+(def xa-obj-wasm-enc-body (f acc)
+  (let* ((runs (reverse (xa-obj-wasm-local-runs (nth 1 f) 0 0 nil)))
+         (hdr (xa-obj-wasm-enc-local-runs runs (xa-obj-wasm-uleb (xa-obj-wasm-len runs) nil)))
+         (body (nth 2 f))
+         (sz (fx+ (fx+ (xa-obj-wasm-len hdr) (xa-obj-wasm-len body)) 1)))
+    (cons 11 (xa-obj-wasm-bs body (xa-obj-wasm-bs (reverse hdr) (xa-obj-wasm-uleb sz acc))))))
+
+;; Encode all function bodies of the code section.
+(def xa-obj-wasm-enc-code (fs acc)
+  (if (null fs) acc (xa-obj-wasm-enc-code (cdr fs) (xa-obj-wasm-enc-body (car fs) acc))))
+
+;; Encode the function-name subsection entries (index, name); a nil name leaves that function unnamed.
+(def xa-obj-wasm-enc-fnames (ns i acc)
+  (cond
+    ((null ns) acc)
+    ((null (car ns)) (xa-obj-wasm-enc-fnames (cdr ns) (fx+ i 1) acc))
+    (t (xa-obj-wasm-enc-fnames (cdr ns) (fx+ i 1) (xa-obj-wasm-name (car ns) (xa-obj-wasm-uleb i acc))))))
+
+;; Number of non-nil names in ns.
+(def xa-obj-wasm-named-count (ns n)
+  (cond ((null ns) n) ((null (car ns)) (xa-obj-wasm-named-count (cdr ns) n)) (t (xa-obj-wasm-named-count (cdr ns) (fx+ n 1)))))
+
+;; Append a section `(id size content)` given its REVERSED content accumulator; skipped when `emit-p` is nil.
+(def xa-obj-wasm-section (id content-rev emit-p acc)
+  (if (not emit-p)
+    acc
+    (xa-obj-wasm-bs (reverse content-rev) (xa-obj-wasm-uleb (xa-obj-wasm-len content-rev) (cons id acc)))))
+
+;; Encode a module spec alist into the forward byte list of a binary .wasm module.
+(def xa-obj-wasm-emit (spec)
+  (let* ((types (xa-obj-wasm-spec-get spec 'types))
+         (imports (xa-obj-wasm-spec-get spec 'imports))
+         (funcs (xa-obj-wasm-spec-get spec 'funcs))
+         (table (xa-obj-wasm-spec-get spec 'table))
+         (memory (xa-obj-wasm-spec-get spec 'memory))
+         (mem-import (xa-obj-wasm-spec-get spec 'mem-import))
+         (_ (if (and (not (null memory)) (not (null mem-import)))
+              (error "xa-obj-wasm: cannot both import and define linear memory") t))
+         (_ (if (null memory) t (xa-obj-wasm-check-mem-limits (nth 0 memory) (nth 1 memory))))
+         (imp-cnt (fx+ (xa-obj-wasm-len imports) (if (null mem-import) 0 1)))
+         (imp-body (if (fx= imp-cnt 0)
+                     nil
+                     (let ((b0 (xa-obj-wasm-enc-imports imports (xa-obj-wasm-uleb imp-cnt nil))))
+                       (if (null mem-import) b0 (xa-obj-wasm-enc-mem-import mem-import b0)))))
+         (tags (xa-obj-wasm-spec-get spec 'tags))
+         (globals (xa-obj-wasm-spec-get spec 'globals))
+         (exports (xa-obj-wasm-spec-get spec 'exports))
+         (_ (xa-obj-wasm-check-exports exports (map)))
+         (start (xa-obj-wasm-spec-get spec 'start))
+         (elems (xa-obj-wasm-spec-get spec 'elems))
+         (datas (xa-obj-wasm-spec-get spec 'datas))
+         (names (xa-obj-wasm-spec-get spec 'names))
+         (_ (if (fx> (xa-obj-wasm-len names) (fx+ (xa-obj-wasm-len imports) (xa-obj-wasm-len funcs)))
+              (error "wasm name section: function index out of range") t))
+         (customs (xa-obj-wasm-spec-get spec 'customs))
+         (a0 (xa-obj-wasm-bs (list 0 97 115 109 1 0 0 0) nil))
+         (a1 (xa-obj-wasm-section 1 (xa-obj-wasm-enc-types types (xa-obj-wasm-uleb (xa-obj-wasm-len types) nil))
+               (not (null types)) a0))
+         (a2 (xa-obj-wasm-section 2 imp-body (fx> imp-cnt 0) a1))
+         (a3 (xa-obj-wasm-section 3 (xa-obj-wasm-enc-funcsec funcs (xa-obj-wasm-uleb (xa-obj-wasm-len funcs) nil))
+               (not (null funcs)) a2))
+         (a4 (xa-obj-wasm-section 4
+               (if (null table) nil (xa-obj-wasm-limits (nth 0 table) (nth 1 table) (list 112 1)))
+               (not (null table)) a3))
+         (a5 (xa-obj-wasm-section 5
+               (if (null memory) nil (xa-obj-wasm-limits (nth 0 memory) (nth 1 memory) (list 1)))
+               (not (null memory)) a4))
+         (a5t (xa-obj-wasm-section 13 (xa-obj-wasm-enc-tags tags (xa-obj-wasm-uleb (xa-obj-wasm-len tags) nil))
+                (not (null tags)) a5))
+         (a6 (xa-obj-wasm-section 6 (xa-obj-wasm-enc-globals globals (xa-obj-wasm-uleb (xa-obj-wasm-len globals) nil))
+               (not (null globals)) a5t))
+         (a7 (xa-obj-wasm-section 7 (xa-obj-wasm-enc-exports exports (xa-obj-wasm-uleb (xa-obj-wasm-len exports) nil))
+               (not (null exports)) a6))
+         (a8 (xa-obj-wasm-section 8 (if (null start) nil (xa-obj-wasm-uleb start nil)) (not (null start)) a7))
+         (a9 (xa-obj-wasm-section 9 (xa-obj-wasm-enc-elems elems (xa-obj-wasm-uleb (xa-obj-wasm-len elems) nil))
+               (not (null elems)) a8))
+         (a10 (xa-obj-wasm-section 10 (xa-obj-wasm-enc-code funcs (xa-obj-wasm-uleb (xa-obj-wasm-len funcs) nil))
+                (not (null funcs)) a9))
+         (a11 (xa-obj-wasm-section 11 (xa-obj-wasm-enc-datas datas (xa-obj-wasm-uleb (xa-obj-wasm-len datas) nil))
+                (not (null datas)) a10)))
+    (->>
+      (if (null names)
+        a11
+        (let* ((sub (xa-obj-wasm-enc-fnames names 0 (xa-obj-wasm-uleb (xa-obj-wasm-named-count names 0) nil)))
+               (sub1 (xa-obj-wasm-bs (reverse sub) (xa-obj-wasm-uleb (xa-obj-wasm-len sub) (list 1))))
+               (content (xa-obj-wasm-name "name" nil)))
+          (xa-obj-wasm-section 0 (xa-obj-wasm-bs (reverse sub1) content) t a11)))
+      (xa-obj-wasm-enc-customs customs)
+      reverse)))
+
+;; Append custom sections (name, raw string payload).
+(def xa-obj-wasm-enc-customs (cs acc)
+  (if (null cs)
+    acc
+    (let ((c (car cs)))
+      (xa-obj-wasm-enc-customs (cdr cs)
+        (xa-obj-wasm-section 0 (xa-obj-wasm-str-bytes (nth 1 c) 0 (len (nth 1 c)) (xa-obj-wasm-name (nth 0 c) nil)) t acc)))))
+
+;; Encode exception tag entries (attribute 0 = exception, function type index).
+(def xa-obj-wasm-enc-tags (ts acc)
+  (if (null ts) acc (xa-obj-wasm-enc-tags (cdr ts) (xa-obj-wasm-uleb (car ts) (cons 0 acc)))))
+
+;;; ============================================================================
+;;; 5. Function-body post-pass: decoding peephole, trap block and dead-function shaking
+;;; ============================================================================
+;;; The backend hands each body over as a forward list of instruction bytes plus `(tbr)` placeholders (one
+;;; `br_if` to a shared per-function trap block). The pass decodes every instruction exactly (an opcode it does
+;;; not know is a compile error, never a silent skip), so immediates are never mistaken for opcodes:
+;;; - a local copy with one use is propagated within its straight-line region if its source is unchanged;
+;;; - `local.set x; local.get x` becomes `local.tee x`, or nothing when that get is the only read of x;
+;;; - `(tbr)` becomes `br_if` to a trap block wrapped around the body that calls the trap function, and branch
+;;;   labels that leave the body are shifted past the wrapper blocks;
+;;; - direct call targets are collected so `xa-obj-wasm-pp-shake` can drop functions no export, table slot or
+;;;   start function reaches, renumbering every call.
+
+;; Immediate shape of an opcode: 0 none, 1 one LEB, 2 two LEBs, 3 one raw byte, 4 and 8 raw bytes, 9 br_table,
+;; 10 the 0xFC prefix, 11 the 0xFD prefix, -1 unknown.
+(def xa-obj-wasm-pp-shape (op)
+  (cond
+    ((or (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 25) (fx= op 26) (fx= op 27)) 0)
+    ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) 1)
+    ((or (and (fx>= op 7) (fx<= op 9)) (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18)) 1)
+    ((fx= op 14) 9)
+    ((or (fx= op 17) (fx= op 19)) 2)
+    ((and (fx>= op 32) (fx<= op 38)) 1)
+    ((and (fx>= op 40) (fx<= op 62)) 2)
+    ((or (fx= op 63) (fx= op 64)) 3)
+    ((or (fx= op 65) (fx= op 66)) 1)
+    ((fx= op 67) 4)
+    ((fx= op 68) 8)
+    ((and (fx>= op 69) (fx<= op 196)) 0)
+    ((fx= op 208) 3)
+    ((fx= op 209) 0)
+    ((fx= op 210) 1)
+    ((fx= op 252) 10)
+    ((fx= op 253) 11)
+    (t -1)))
+
+;; Read one unsigned LEB128 from a forward byte list, returning (value . rest).
+(def xa-obj-wasm-pp-uleb (xs v sh)
+  (let ((b (car xs)))
+    (if (fx= (fxand b 128) 0)
+      (cons (+ v (* b sh)) (cdr xs))
+      (xa-obj-wasm-pp-uleb (cdr xs) (+ v (* (fxand b 127) sh)) (* sh 128)))))
+
+;; Copy one LEB128 (signed or unsigned) from xs onto the reversed accumulator, returning (rest . acc).
+(def xa-obj-wasm-pp-copy-leb (xs acc)
+  (if (fx= (fxand (car xs) 128) 0)
+    (cons (cdr xs) (cons (car xs) acc))
+    (xa-obj-wasm-pp-copy-leb (cdr xs) (cons (car xs) acc))))
+
+;; Copy n raw bytes from xs onto the reversed accumulator, returning (rest . acc).
+(def xa-obj-wasm-pp-copy-n (xs n acc)
+  (if (fx<= n 0) (cons xs acc) (xa-obj-wasm-pp-copy-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Copy k LEB128 values from xs onto the reversed accumulator, returning (rest . acc).
+(def xa-obj-wasm-pp-copy-lebs (xs k acc)
+  (if (fx<= k 0)
+    (cons xs acc)
+    (let ((r (xa-obj-wasm-pp-copy-leb xs acc))) (xa-obj-wasm-pp-copy-lebs (car r) (fx- k 1) (cdr r)))))
+
+;; Copy the immediates after the sub-opcode of a 0xFD SIMD128 instruction: a memarg (2 LEBs) for the loads and
+;; stores 0..11 and 92..93, a memarg plus a lane byte for the lane loads/stores 84..91, 16 raw bytes for `v128.const`
+;; (12) and `i8x16.shuffle` (13), a lane byte for `extract_lane`/`replace_lane` (21..34), and none for the rest.
+(def xa-obj-wasm-pp-copy-simd (sub xs acc)
+  (cond
+    ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93)) (xa-obj-wasm-pp-copy-lebs xs 2 acc))
+    ((or (fx= sub 12) (fx= sub 13)) (xa-obj-wasm-pp-copy-n xs 16 acc))
+    ((and (fx>= sub 21) (fx<= sub 34)) (xa-obj-wasm-pp-copy-n xs 1 acc))
+    ((and (fx>= sub 84) (fx<= sub 91))
+     (let ((r (xa-obj-wasm-pp-copy-lebs xs 2 acc))) (xa-obj-wasm-pp-copy-n (car r) 1 (cdr r))))
+    ((fx<= sub 255) (cons xs acc))
+    (t (error (cat "xa-obj-wasm: undecodable SIMD128 opcode " (str sub))))))
+
+;; Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (SIMD128) instruction.
+(def xa-obj-wasm-pp-copy-prefixed (op xs acc)
+  (let* ((sv (xa-obj-wasm-pp-uleb xs 0 1))
+         (sub (car sv))
+         (r (xa-obj-wasm-pp-copy-leb xs acc)))
+    (cond
+      ((and (fx= op 252) (fx<= sub 7)) r)
+      ((and (fx= op 252) (fx= sub 8))
+       (let ((r2 (xa-obj-wasm-pp-copy-leb (car r) (cdr r)))) (xa-obj-wasm-pp-copy-n (car r2) 1 (cdr r2))))
+      ((and (fx= op 252) (fx= sub 9)) (xa-obj-wasm-pp-copy-leb (car r) (cdr r)))
+      ((and (fx= op 252) (fx= sub 10)) (xa-obj-wasm-pp-copy-n (car r) 2 (cdr r)))
+      ((and (fx= op 252) (fx= sub 11)) (xa-obj-wasm-pp-copy-n (car r) 1 (cdr r)))
+      ((fx= op 253) (xa-obj-wasm-pp-copy-simd sub (car r) (cdr r)))
+      (t (error (cat "xa-obj-wasm: undecodable prefixed opcode " (str op) " " (str sub)))))))
+
+;; Copy the immediates of opcode op (already consumed) from xs onto acc by its shape, returning (rest . acc).
+(def xa-obj-wasm-pp-copy-imm (op xs acc)
+  (let ((sh (xa-obj-wasm-pp-shape op)))
+    (cond
+      ((fx= sh 0) (cons xs acc))
+      ((fx= sh 1) (xa-obj-wasm-pp-copy-leb xs acc))
+      ((fx= sh 2) (xa-obj-wasm-pp-copy-lebs xs 2 acc))
+      ((fx= sh 3) (xa-obj-wasm-pp-copy-n xs 1 acc))
+      ((or (fx= sh 4) (fx= sh 8)) (xa-obj-wasm-pp-copy-n xs sh acc))
+      ((fx= sh 9) (xa-obj-wasm-pp-copy-lebs xs (fx+ (car (xa-obj-wasm-pp-uleb xs 0 1)) 2) acc))
+      ((fx>= sh 10) (xa-obj-wasm-pp-copy-prefixed op xs acc))
+      (t (error (cat "xa-obj-wasm: undecodable opcode " (str op)))))))
+
+;; Increment the integer count of key k in map m.
+(def xa-obj-wasm-pp-inc (m k)
+  (let ((c (get m k))) (put m k (if (null c) 1 (fx+ c 1)))))
+
+;; Scan local reads and writes, trap branches, and the last opcode before rewriting a forward body.
+(def xa-obj-wasm-pp-scan (xs gets writes ntbr last)
+  (cond
+    ((null xs) (list gets writes ntbr last))
+    ((pairp (car xs))
+     (if (eq (car (car xs)) 'tbr)
+       (xa-obj-wasm-pp-scan (cdr xs) gets writes (fx+ ntbr 1) -1)
+       (error (cat "xa-obj-wasm: unexpected body placeholder " (str (car xs))))))
+    ((and (fx>= (car xs) 32) (fx<= (car xs) 34))
+     (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+       (if (fx= (car xs) 32)
+         (xa-obj-wasm-pp-scan (cdr r) (xa-obj-wasm-pp-inc gets (car r)) writes ntbr 32)
+         (xa-obj-wasm-pp-scan (cdr r) gets (xa-obj-wasm-pp-inc writes (car r)) ntbr (car xs)))))
+    (t (xa-obj-wasm-pp-scan (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil)) gets writes ntbr (car xs)))))
+
+;; End of a straight-line region. Trap placeholders only side-exit; they cannot enter another region in this body.
+(def xa-obj-wasm-pp-copy-barrier-p (op)
+  (or (fx= op 0) (and (fx>= op 2) (fx<= op 15)) (fx= op 18) (fx= op 19) (fx= op 25)))
+
+;; Recognize the second instruction of a local copy, keeping immediates out of the opcode stream.
+(def xa-obj-wasm-pp-copy-dst (xs)
+  (if (and (pairp xs) (not (pairp (car xs))) (fx= (car xs) 33))
+    (xa-obj-wasm-pp-uleb (cdr xs) 0 1)
+    nil))
+
+;; Find single-read, single-write copies whose use is in the same region and sees the original source version.
+;; A write token changes even for a GC reload. This deliberately does not coalesce overlapping copy chains.
+(def xa-obj-wasm-pp-copies (xs np gets writes versions pending copies)
+  (cond
+    ((null xs) copies)
+    ((pairp (car xs)) (xa-obj-wasm-pp-copies (cdr xs) np gets writes versions pending copies))
+    ((fx= (car xs) 32)
+     (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
+            (v (car r))
+            (p (get pending v))
+            (dst (if (null p) (xa-obj-wasm-pp-copy-dst (cdr r)) nil)))
+       (cond
+         ((and (not (null p)) (eq (cdr p) (get versions (car p))))
+          (xa-obj-wasm-pp-copies (cdr r) np gets writes versions pending (put copies v (car p))))
+         ((and (not (null dst)) (fx>= (car dst) np) (not (fx= v (car dst)))
+               (eq (get gets (car dst)) 1) (eq (get writes (car dst)) 1))
+          (xa-obj-wasm-pp-copies (cdr dst) np gets writes (xa-obj-wasm-pp-inc versions (car dst))
+            (put pending (car dst) (cons v (get versions v))) copies))
+         (t (xa-obj-wasm-pp-copies (cdr r) np gets writes versions pending copies)))))
+    ((or (fx= (car xs) 33) (fx= (car xs) 34))
+     (let ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)))
+       (xa-obj-wasm-pp-copies (cdr r) np gets writes (xa-obj-wasm-pp-inc versions (car r)) pending copies)))
+    (t
+     (let ((rest (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil))))
+       (if (xa-obj-wasm-pp-copy-barrier-p (car xs))
+         (xa-obj-wasm-pp-copies rest np gets writes (map) (map) copies)
+         (xa-obj-wasm-pp-copies rest np gets writes versions pending copies))))))
+
+;; Emit a pending `local.set` (pend >= 0) onto the reversed accumulator.
+(def xa-obj-wasm-pp-flush (pend acc)
+  (if (fx< pend 0) acc (xa-obj-wasm-pp-lop 33 pend acc)))
+
+;; Push a local.get/set/tee (op 32/33/34) of local v as a (loc op v) placeholder, renumbered by xa-obj-wasm-pp-fix.
+(def xa-obj-wasm-pp-lop (op v acc) (cons (list 'loc op v) acc))
+
+;; Shift a branch label that leaves the body (label >= depth d) past the w wrapper blocks.
+(def xa-obj-wasm-pp-lbl (v d w) (if (fx>= v d) (fx+ v w) v))
+
+;; Copy br_table's k remaining labels, shifted by xa-obj-wasm-pp-lbl, returning (rest . acc).
+(def xa-obj-wasm-pp-brt (xs k d w acc)
+  (if (fx<= k 0)
+    (cons xs acc)
+    (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
+      (xa-obj-wasm-pp-brt (cdr r) (fx- k 1) d w (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl (car r) d w) acc)))))
+
+;; Inverse of an integer comparison opcode (i32 and i64 eq/ne/lt/gt/le/ge, signed and unsigned), or -1.
+(def xa-obj-wasm-pp-inv-cmp (op)
+  (cond
+    ((or (fx= op 70) (fx= op 81)) (fx+ op 1))
+    ((or (fx= op 71) (fx= op 82)) (fx- op 1))
+    ((or (and (fx>= op 72) (fx<= op 75)) (and (fx>= op 83) (fx<= op 86))) (xa-obj-wasm-pp-inv-cmp-lo op))
+    ((or (and (fx>= op 76) (fx<= op 79)) (and (fx>= op 87) (fx<= op 90))) (xa-obj-wasm-pp-inv-cmp-hi op))
+    (t -1)))
+
+;; lt_s lt_u gt_s gt_u -> ge_s ge_u le_s le_u (i32 72..75 -> 78 79 76 77, i64 83..86 -> 89 90 87 88).
+(def xa-obj-wasm-pp-inv-cmp-lo (op)
+  (let ((k (if (fx< op 80) (fx- op 72) (fx- op 83)))
+        (base (if (fx< op 80) 76 87)))
+    (fx+ base (cond ((fx= k 0) 2) ((fx= k 1) 3) ((fx= k 2) 0) (t 1)))))
+
+;; le_s le_u ge_s ge_u -> gt_s gt_u lt_s lt_u (i32 76..79 -> 74 75 72 73, i64 87..90 -> 85 86 83 84).
+(def xa-obj-wasm-pp-inv-cmp-hi (op)
+  (let ((k (if (fx< op 80) (fx- op 76) (fx- op 87)))
+        (base (if (fx< op 80) 72 83)))
+    (fx+ base (cond ((fx= k 0) 2) ((fx= k 1) 3) ((fx= k 2) 0) (t 1)))))
+
+;; Swapped-operand equivalent of a commutative or flippable integer binary opcode (`op(b, a) == swap(op)(a, b)`), or -1.
+(def xa-obj-wasm-pp-swap-binop (op)
+  (cond
+    ((or (fx= op 70) (fx= op 71) (fx= op 81) (fx= op 82)
+         (fx= op 106) (fx= op 108) (fx= op 113) (fx= op 114) (fx= op 115)
+         (fx= op 124) (fx= op 126) (fx= op 131) (fx= op 132) (fx= op 133))
+     op)
+    ((or (fx= op 72) (fx= op 73) (fx= op 76) (fx= op 77)
+         (fx= op 83) (fx= op 84) (fx= op 87) (fx= op 88))
+     (fx+ op 2))
+    ((or (fx= op 74) (fx= op 75) (fx= op 78) (fx= op 79)
+         (fx= op 85) (fx= op 86) (fx= op 89) (fx= op 90))
+     (fx- op 2))
+    (t -1)))
+
+;; Collect the set of copy-source locals that have at least one copy alias in `copies`.
+(def xa-obj-wasm-pp-aliased-srcs (ks copies m)
+  (if (null ks) m (xa-obj-wasm-pp-aliased-srcs (cdr ks) copies (put m (get copies (car ks)) t))))
+
+;; Parse one pure push instruction (`i32.const`, `i64.const`, `global.get`, or `local.get != pend`) for set-push-get fusion.
+;; Returns `(rest-after-push . emitted-rev-bytes)` or nil.
+(def xa-obj-wasm-pp-simple-push (xs pend lp)
+  (if (or (null xs) (pairp (car xs)))
+    nil
+    (let ((op (car xs)))
+      (cond
+        ((or (fx= op 65) (fx= op 66) (fx= op 35))
+         (let ((r (xa-obj-wasm-pp-copy-imm op (cdr xs) (cons op nil))))
+           (cons (car r) (cdr r))))
+        ((fx= op 32)
+         (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
+                (src (get (nth 1 lp) (car r)))
+                (u (if (null src) (car r) src)))
+           (if (or (fx= (car r) pend) (fx= u pend) (not (null (xa-obj-wasm-pp-copy-dst (cdr r)))))
+             nil
+             (cons (cdr r) (xa-obj-wasm-pp-lop 32 u nil)))))
+        (t nil)))))
+
+;; Match `pend` (unaliased 1-use `local.set pend`) followed by `simple-push; local.get pend; comm/flip-binop`.
+;; Rejects any `pend` with copy aliases (`nth 2 lp`) so eliding `local.set pend` can never break alias reads.
+(def xa-obj-wasm-pp-match-spg (xs pend lp)
+  (if (or (fx< pend 0) (not (eq (get (nth 0 lp) pend) 1)) (not (null (get (nth 2 lp) pend))))
+    nil
+    (let ((p (xa-obj-wasm-pp-simple-push xs pend lp)))
+      (if (null p)
+        nil
+        (let ((r1 (car p)))
+          (if (and (pairp r1) (not (pairp (car r1))) (fx= (car r1) 32))
+            (let* ((g (xa-obj-wasm-pp-uleb (cdr r1) 0 1))
+                   (r2 (cdr g)))
+              (if (and (fx= (car g) pend) (pairp r2) (not (pairp (car r2))))
+                (let ((sw (xa-obj-wasm-pp-swap-binop (car r2))))
+                  (if (fx>= sw 0) (list (cdr r2) sw (cdr p)) nil))
+                nil))
+            nil))))))
+
+;; Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
+(def xa-obj-wasm-pp-rw (xs lp d w pend lc cs acc)
+  (cond
+    ((null xs) (cons (xa-obj-wasm-pp-flush pend acc) cs))
+    ((pairp (car xs))
+     (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 nil cs (xa-obj-wasm-br-if (fx+ d (fx- w 1)) (xa-obj-wasm-pp-flush pend acc))))
+    (t
+     (let ((spg (xa-obj-wasm-pp-match-spg xs pend lp)))
+       (if (not (null spg))
+         (let ((sw (nth 1 spg)))
+           (xa-obj-wasm-pp-rw (nth 0 spg) lp d w -1 (fx>= (xa-obj-wasm-pp-inv-cmp sw) 0) cs
+             (cons sw (xa-obj-wasm-pp-revcat (reverse (nth 2 spg)) acc))))
+         (let ((op (car xs)))
+           (cond
+             ((fx= op 32)
+              (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
+                     (dst (xa-obj-wasm-pp-copy-dst (cdr r)))
+                     (src (get (nth 1 lp) (car r))))
+                (if (and (not (null dst)) (eq (get (nth 1 lp) (car dst)) (car r)))
+                  (xa-obj-wasm-pp-rw (cdr dst) lp d w pend lc cs acc)
+                  (xa-obj-wasm-pp-rw-get (cdr r) (if (null src) (car r) src) lp d w pend lc cs acc))))
+             ((or (fx= op 33) (fx= op 34))
+              (xa-obj-wasm-pp-rw-set op (xa-obj-wasm-pp-uleb (cdr xs) 0 1) lp d w pend lc cs acc))
+             ((and (fx= op 69) lc (fx< pend 0))
+              (xa-obj-wasm-pp-rw (cdr xs) lp d w -1 nil cs (cons (xa-obj-wasm-pp-inv-cmp (car acc)) (cdr acc))))
+             (t (xa-obj-wasm-pp-rw-op op (cdr xs) lp d w cs (xa-obj-wasm-pp-flush pend acc))))))))))
+
+;; Elide write-only locals while preserving the producer and its stack effect.
+(def xa-obj-wasm-pp-rw-set (op r lp d w pend lc cs acc)
+  (let* ((v (car r)) (a (xa-obj-wasm-pp-flush pend acc)))
+    (cond
+      ((and (null (get (nth 0 lp) v)) (null (get (nth 2 lp) v)))
+       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil cs (if (fx= op 33) (xa-obj-wasm-drop a) a)))
+      ((fx= op 33) (xa-obj-wasm-pp-rw (cdr r) lp d w v (and lc (fx< pend 0)) cs a))
+      (t (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil cs (xa-obj-wasm-pp-lop 34 v a))))))
+
+;; Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
+(def xa-obj-wasm-pp-rw-get (xs v lp d w pend lc cs acc)
+  (cond
+    ((not (fx= v pend))
+     (xa-obj-wasm-pp-rw xs lp d w -1 nil cs (xa-obj-wasm-pp-lop 32 v (xa-obj-wasm-pp-flush pend acc))))
+    ((and (eq (get (nth 0 lp) v) 1) (null (get (nth 2 lp) v))) (xa-obj-wasm-pp-rw xs lp d w -1 lc cs acc))
+    (t (xa-obj-wasm-pp-rw xs lp d w -1 nil cs (xa-obj-wasm-pp-lop 34 v acc)))))
+
+;; Rewrite one non-local instruction op (immediates in xs) for xa-obj-wasm-pp-rw.
+(def xa-obj-wasm-pp-rw-op (op xs lp d w cs acc)
+  (cond
+    ((or (fx= op 12) (fx= op 13))
+     (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
+       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil cs (xa-obj-wasm-uleb (xa-obj-wasm-pp-lbl (car r) d w) (cons op acc)))))
+    ((fx= op 14)
+     (let* ((r (xa-obj-wasm-pp-uleb xs 0 1))
+            (b (xa-obj-wasm-pp-brt (cdr r) (fx+ (car r) 1) d w (xa-obj-wasm-uleb (car r) (cons op acc)))))
+       (xa-obj-wasm-pp-rw (car b) lp d w -1 nil cs (cdr b))))
+    ((or (fx= op 16) (fx= op 18) (fx= op 210))
+     (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
+       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 nil (cons (car r) cs) (cons (list 'call op (car r)) acc))))
+    (t
+     (let ((r (xa-obj-wasm-pp-copy-imm op xs (cons op acc)))
+           (d2 (cond ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) (fx+ d 1)) ((fx= op 11) (fx- d 1)) (t d))))
+       (xa-obj-wasm-pp-rw (car r) lp d2 w -1 (fx>= (xa-obj-wasm-pp-inv-cmp op) 0) cs (cdr r))))))
+
+;; Opcodes after which the operand stack is polymorphic (unreachable, br, br_table, return, the tail calls, throw).
+(def xa-obj-wasm-pp-noreturn-p (op)
+  (or (fx= op 0) (fx= op 8) (fx= op 9) (fx= op 12) (fx= op 14) (fx= op 15) (fx= op 18) (fx= op 19)))
+
+;; Post-process one forward body of a function with np parameters, declared locals (valtypes of indices np, np+1,
+;; ...), result valtypes rv and trap function index trap-fn. Returns (list body-rev call-targets locals local-remap):
+;; unused locals are dropped and the most used ones take the indices below 128 (one-byte LEB). A body that ends
+;; reachable gets an inner result block plus `return` inside the trap block.
+(def xa-obj-wasm-pp-body (body np locals rv trap-fn)
+  (let* ((r (xa-obj-wasm-pp-body-rw body np locals rv trap-fn))
+         (lr (xa-obj-wasm-pp-relocal (car r) np locals)))
+    (list (car r) (cdr r) (car lr) (cdr lr))))
+
+;; Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, returning (body-rev . call-targets).
+(def xa-obj-wasm-pp-body-rw (body np locals rv trap-fn)
+  (let* ((sc (xa-obj-wasm-pp-scan body (map) (map) 0 -1))
+         (copies (if (null locals) (map) (xa-obj-wasm-pp-copies body np (nth 0 sc) (nth 1 sc) (map) (map) (map))))
+         (ntbr (nth 2 sc))
+         (w (cond ((fx= ntbr 0) 0) ((xa-obj-wasm-pp-noreturn-p (nth 3 sc)) 1) (t 2)))
+         (mv-chk (if (and (fx= w 2) (not (null rv)) (not (null (cdr rv))))
+                   (error "wasm-pp: multi-value return unsupported in trap wrapper") t))
+         (pre (cond ((fx= w 0) nil)
+                    ((fx= w 1) (xa-obj-wasm-block 64 nil))
+                    (t (xa-obj-wasm-block (if (null rv) 64 (car rv)) (xa-obj-wasm-block 64 nil)))))
+         (aliased (xa-obj-wasm-pp-aliased-srcs (map-keys copies) copies (map)))
+         (r (xa-obj-wasm-pp-rw body (list (nth 0 sc) copies aliased) 0 w -1 nil nil pre)))
+    (cond
+      ((fx= w 0) r)
+      (t (let ((tail (if (fx= w 2) (xa-obj-wasm-end (xa-obj-wasm-return (xa-obj-wasm-end (car r)))) (xa-obj-wasm-end (car r)))))
+           (cons (xa-obj-wasm-unreachable (cons (list 'call 16 trap-fn) tail)) (cons trap-fn (cdr r))))))))
+
+;; Use counts of the (loc op v) placeholders of a reversed body.
+(def xa-obj-wasm-pp-lcount (rev m)
+  (cond
+    ((null rev) m)
+    ((and (pairp (car rev)) (eq (car (car rev)) 'loc)) (xa-obj-wasm-pp-lcount (cdr rev) (xa-obj-wasm-pp-inc m (nth 2 (car rev)))))
+    (t (xa-obj-wasm-pp-lcount (cdr rev) m))))
+
+;; Sort entries (negated-count index valtype) of the used declared locals from index i.
+(def xa-obj-wasm-pp-lents (ls i cnt acc)
+  (if (null ls)
+    (reverse acc)
+    (let ((c (get cnt i)))
+      (xa-obj-wasm-pp-lents (cdr ls) (fx+ i 1) cnt (if (null c) acc (cons (list (fx- 0 c) i (car ls)) acc))))))
+
+;; Re-key entries (k index valtype) by valtype for grouping same-typed locals into one declaration run.
+(def xa-obj-wasm-pp-bytype (es acc)
+  (if (null es) (reverse acc) (xa-obj-wasm-pp-bytype (cdr es) (cons (cons (nth 2 (car es)) (car es)) acc))))
+
+;; Split a list after its first n elements: (prefix . rest).
+(def xa-obj-wasm-pp-split (xs n acc)
+  (if (or (null xs) (fx<= n 0)) (cons (reverse acc) xs) (xa-obj-wasm-pp-split (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Assign indices from next to (type . (k index valtype)) entries: (locals-rev . remap).
+(def xa-obj-wasm-pp-lassign (es next lacc m)
+  (if (null es)
+    (cons lacc m)
+    (let ((e (cdr (car es))))
+      (xa-obj-wasm-pp-lassign (cdr es) (fx+ next 1) (cons (nth 2 e) lacc) (put m (nth 1 e) next)))))
+
+;; New local declarations and old -> new local index map: used locals only, the (128 - np) most used first (each
+;; group sorted by valtype so declarations stay a few runs), parameters unchanged.
+(def xa-obj-wasm-pp-relocal (rev np locals)
+  (let* ((es (xa-air-ra-sort-car (xa-obj-wasm-pp-lents locals np (xa-obj-wasm-pp-lcount rev (map)) nil)))
+         (sp (xa-obj-wasm-pp-split es (fx- 128 np) nil))
+         (hot (xa-air-ra-sort-car (xa-obj-wasm-pp-bytype (car sp) nil)))
+         (cold (xa-air-ra-sort-car (xa-obj-wasm-pp-bytype (cdr sp) nil)))
+         (a1 (xa-obj-wasm-pp-lassign hot np nil (map)))
+         (a2 (xa-obj-wasm-pp-lassign cold (fx+ np (xa-obj-wasm-len hot)) (car a1) (cdr a1))))
+    (cons (reverse (car a2)) (cdr a2))))
+
+;; Turn a post-processed reversed body into forward bytes, renumbering (call op idx) placeholders through remap and
+;; (loc op idx) placeholders through the local map lmap (indices it does not hold, the parameters, stay).
+(def xa-obj-wasm-pp-fix (rev remap lmap out)
+  (cond
+    ((null rev) out)
+    ((pairp (car rev))
+     (let* ((x (car rev))
+            (v (nth 2 x))
+            (n (if (eq (car x) 'loc) (let ((l (get lmap v))) (if (null l) v l)) (get remap v))))
+       (xa-obj-wasm-pp-fix (cdr rev) remap lmap (cons (nth 1 x) (xa-obj-wasm-pp-revcat (xa-obj-wasm-uleb n nil) out)))))
+    (t (xa-obj-wasm-pp-fix (cdr rev) remap lmap (cons (car rev) out)))))
+
+;; Prepend the reverse of xs onto acc.
+(def xa-obj-wasm-pp-revcat (xs acc)
+  (if (null xs) acc (xa-obj-wasm-pp-revcat (cdr xs) (cons (car xs) acc))))
+
+;; Map function index -> call targets of post-processed funcs (typeidx locals body-rev targets) starting at nimp.
+(def xa-obj-wasm-pp-callmap (fs i m)
+  (if (null fs) m (xa-obj-wasm-pp-callmap (cdr fs) (fx+ i 1) (put m i (nth 3 (car fs))))))
+
+;; Mark every function index reachable from the worklist through the call map.
+(def xa-obj-wasm-pp-reach (work cm seen)
+  (cond
+    ((null work) seen)
+    ((not (null (get seen (car work)))) (xa-obj-wasm-pp-reach (cdr work) cm seen))
+    (t (xa-obj-wasm-pp-reach (xa-append-fast (get cm (car work)) (cdr work)) cm (put seen (car work) t)))))
+
+;; Identity index map for the nimp imported functions.
+(def xa-obj-wasm-pp-imp-map (i n m) (if (fx>= i n) m (xa-obj-wasm-pp-imp-map (fx+ i 1) n (put m i i))))
+
+;; Assign consecutive new indices (from next) to the reachable functions, returning the old -> new map.
+(def xa-obj-wasm-pp-renum (fs i next seen m)
+  (cond
+    ((null fs) m)
+    ((null (get seen i)) (xa-obj-wasm-pp-renum (cdr fs) (fx+ i 1) next seen m))
+    (t (xa-obj-wasm-pp-renum (cdr fs) (fx+ i 1) (fx+ next 1) seen (put m i next)))))
+
+;; Final encoder funcs (typeidx locals body) of the reachable functions (typeidx locals body-rev targets local-map),
+;; in index order.
+(def xa-obj-wasm-pp-keep (fs i seen remap acc)
+  (cond
+    ((null fs) (reverse acc))
+    ((null (get seen i)) (xa-obj-wasm-pp-keep (cdr fs) (fx+ i 1) seen remap acc))
+    (t (let ((f (car fs)))
+         (xa-obj-wasm-pp-keep (cdr fs) (fx+ i 1) seen remap
+           (cons (list (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-fix (nth 2 f) remap (nth 4 f) nil)) acc))))))
+
+;; Accumulate call-site counts of targets `ts` into `m`.
+(def xa-obj-wasm-pp-add-calls (ts m)
+  (if (null ts) m (xa-obj-wasm-pp-add-calls (cdr ts) (xa-obj-wasm-pp-inc m (car ts)))))
+
+;; Count total call occurrences to every function across all reachable bodies in `fs`.
+(def xa-obj-wasm-pp-call-counts (fs i seen m)
+  (cond
+    ((null fs) m)
+    ((null (get seen i)) (xa-obj-wasm-pp-call-counts (cdr fs) (fx+ i 1) seen m))
+    (t (xa-obj-wasm-pp-call-counts (cdr fs) (fx+ i 1) seen (xa-obj-wasm-pp-add-calls (nth 3 (car fs)) m)))))
+
+;; Collect `(neg-call-count . (old-idx . fn-rec))` pairs for reachable functions so hot callees get 1-byte indices.
+(def xa-obj-wasm-pp-hot-ents (fs i seen cnts acc)
+  (cond
+    ((null fs) (reverse acc))
+    ((null (get seen i)) (xa-obj-wasm-pp-hot-ents (cdr fs) (fx+ i 1) seen cnts acc))
+    (t (let ((c (let ((v (get cnts i))) (if (null v) 0 v))))
+         (xa-obj-wasm-pp-hot-ents (cdr fs) (fx+ i 1) seen cnts (cons (cons (fx- 0 c) (cons i (car fs))) acc))))))
+
+;; Assign consecutive new indices from `next` to sorted `(neg-cnt . (old-idx . fn-rec))` entries.
+(def xa-obj-wasm-pp-hot-renum (es next m)
+  (if (null es)
+    m
+    (xa-obj-wasm-pp-hot-renum (cdr es) (fx+ next 1) (put m (car (cdr (car es))) next))))
+
+;; Materialize sorted surviving functions in their final index order, renumbering calls and locals.
+(def xa-obj-wasm-pp-hot-keep (es remap acc)
+  (if (null es)
+    (reverse acc)
+    (let ((f (cdr (cdr (car es)))))
+      (xa-obj-wasm-pp-hot-keep (cdr es) remap
+        (cons (list (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-fix (nth 2 f) remap (nth 4 f) nil)) acc)))))
+
+;; Compare two `(neg-cnt . (old-idx . fn-rec))` entries deterministically by `(neg-cnt, old-idx)` ascending.
+(def xa-obj-wasm-pp-hot-lt (a b)
+  (or (fx< (car a) (car b))
+      (and (fx= (car a) (car b)) (fx< (car (cdr a)) (car (cdr b))))))
+
+;; Merge two sorted hot-entry lists preserving `(neg-cnt, old-idx)` order.
+(def xa-obj-wasm-pp-hot-merge (a b acc)
+  (cond
+    ((null a) (xa-obj-wasm-pp-revcat b acc))
+    ((null b) (xa-obj-wasm-pp-revcat a acc))
+    ((xa-obj-wasm-pp-hot-lt (car a) (car b))
+     (xa-obj-wasm-pp-hot-merge (cdr a) b (cons (car a) acc)))
+    (t (xa-obj-wasm-pp-hot-merge a (cdr b) (cons (car b) acc)))))
+
+;; Wrap each entry as a 1-element sorted run for tail-recursive bottom-up merge sort.
+(def xa-obj-wasm-pp-hot-runs (es acc)
+  (if (null es) acc (xa-obj-wasm-pp-hot-runs (cdr es) (cons (list (car es)) acc))))
+
+;; Merge adjacent sorted run pairs in one tail-recursive pass.
+(def xa-obj-wasm-pp-hot-pass (runs acc)
+  (cond
+    ((null runs) acc)
+    ((null (cdr runs)) (cons (car runs) acc))
+    (t (xa-obj-wasm-pp-hot-pass (cdr (cdr runs))
+         (cons (reverse (xa-obj-wasm-pp-hot-merge (car runs) (car (cdr runs)) nil)) acc)))))
+
+;; Repeatedly merge sorted runs until one sorted list remains (100% tail-recursive, Stage-0 safe).
+(def xa-obj-wasm-pp-hot-fold (runs)
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xa-obj-wasm-pp-hot-fold (xa-obj-wasm-pp-hot-pass runs nil)))))
+
+;; Deterministic tail-recursive merge sort of `(neg-cnt . (old-idx . fn-rec))` by `(neg-cnt, old-idx)` ascending.
+(def xa-obj-wasm-pp-sort-hot (es)
+  (xa-obj-wasm-pp-hot-fold (xa-obj-wasm-pp-hot-runs es nil)))
+
+;; Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
+;; (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices). When more
+;; than 128 functions survive, sort by `(neg-call-count, old-index)` so hot callees take 1-byte LEB indices.
+(def xa-obj-wasm-pp-shake (fs nimp roots)
+  (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
+         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
+    (if (fx<= (fx+ nimp (map-len seen)) 128)
+      (let ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m)))
+        (cons (xa-obj-wasm-pp-keep fs nimp seen remap nil) remap))
+      (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
+             (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
+             (remap (xa-obj-wasm-pp-hot-renum sorted nimp imp-m)))
+        (cons (xa-obj-wasm-pp-hot-keep sorted remap nil) remap)))))
+
+;; Mark signature indices referenced by surviving functions or imports.
+(def xa-obj-wasm-pp-type-uses (recs col m)
+  (if (null recs) m
+    (xa-obj-wasm-pp-type-uses (cdr recs) col (put m (nth col (car recs)) t))))
+
+;; Retain live signatures, recording the old-to-new index map in declaration order.
+(def xa-obj-wasm-pp-type-plan (types uses i j m acc)
+  (cond
+    ((null types) (cons (reverse acc) m))
+    ((not (has uses i)) (xa-obj-wasm-pp-type-plan (cdr types) uses (fx+ i 1) j m acc))
+    (t (xa-obj-wasm-pp-type-plan (cdr types) uses (fx+ i 1) (fx+ j 1) (put m i j) (cons (car types) acc)))))
+
+;; Rewrite imports or defined functions, preserving all non-signature fields.
+(def xa-obj-wasm-pp-type-recs (recs imports-p m acc)
+  (if (null recs) (reverse acc)
+    (let ((r (car recs)))
+      (xa-obj-wasm-pp-type-recs (cdr recs) imports-p m
+        (cons (if imports-p (list (car r) (nth 1 r) (get m (nth 2 r)))
+                (cons (get m (car r)) (cdr r))) acc)))))
+
+;; Compact backend signatures after shaking; call_indirect and tags reserve indices 0 and 1.
+(def xa-obj-wasm-pp-types (types imports funcs)
+  (let* ((uses (xa-obj-wasm-pp-type-uses imports 2
+                 (xa-obj-wasm-pp-type-uses funcs 0 (put (put (map) 0 t) 1 t))))
+         (plan (xa-obj-wasm-pp-type-plan types uses 0 0 (map) nil)))
+    (list (car plan) (xa-obj-wasm-pp-type-recs imports t (cdr plan) nil)
+      (xa-obj-wasm-pp-type-recs funcs nil (cdr plan) nil))))
+
+;; Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
+(def xa-obj-wasm-pp-run (body rv)
+  (let ((r (xa-obj-wasm-pp-body body 64 nil rv 7)))
+    (xa-obj-wasm-pp-fix (nth 0 r) (xa-obj-wasm-pp-imp-map 0 16 (map)) (nth 3 r) nil)))
+
+;; Post-processed (typeidx locals body-rev targets local-map) record of a parameterless body for the shake cases.
+(def xa-obj-wasm-pp-rec (body)
+  (let ((r (xa-obj-wasm-pp-body body 0 nil nil 0))) (list 0 nil (nth 0 r) (nth 1 r) (nth 3 r))))
+
+;; Name of each failing post-pass case among (name got want) triples.
+(def xa-obj-wasm-pp-check (cases acc)
+  (cond
+    ((null cases) (reverse acc))
+    ((equal (nth 1 (car cases)) (nth 2 (car cases))) (xa-obj-wasm-pp-check (cdr cases) acc))
+    (t (xa-obj-wasm-pp-check (cdr cases) (cons (nth 0 (car cases)) acc)))))
+
+;; Post-pass regression cases: tee/elision, immediates that look like local ops, compare inversion, trap branch
+;; depths with label shifting (one and two wrapper blocks) and dead-function shaking with call renumbering.
+(def xa-obj-wasm-pp-selftest ()
+  (let* ((tbr (list 'tbr))
+         (sh (xa-obj-wasm-pp-shake
+               (list (xa-obj-wasm-pp-rec (list 16 3)) (xa-obj-wasm-pp-rec (list 16 1)) (xa-obj-wasm-pp-rec (list 16 0)))
+               1 (list 1)))
+         (rl (xa-obj-wasm-pp-body (list 32 3 32 3 124 32 2 26 34 0 26) 1 (list 126 127 126 126) nil 0))
+         (ts (xa-obj-wasm-pp-types (list 'closure 'tag 'dead 'live) (list (list "env" "f" 3)) (list (list 3 nil nil)))))
+    (xa-obj-wasm-pp-check
+      (list (list "tee-and-elide" (xa-obj-wasm-pp-run (list 32 0 33 1 32 1 32 1 124 33 2 32 2 26) nil)
+                  (list 32 0 34 1 32 1 124 26))
+            (list "immediates" (xa-obj-wasm-pp-run (list 66 33 32 33 33 33 32 5 65 161 33 26) nil)
+                  (list 66 33 32 33 33 33 32 5 65 161 33 26))
+            (list "cmp-invert" (xa-obj-wasm-pp-run (list 32 0 32 1 81 33 2 32 2 69 13 0) nil) (list 32 0 32 1 82 13 0))
+            (list "cmp-keep" (xa-obj-wasm-pp-run (list 32 0 32 1 81 33 2 32 2 69 32 2 26) nil)
+                  (list 32 0 32 1 81 34 2 69 32 2 26))
+            (list "trap-depth" (xa-obj-wasm-pp-run (list 2 64 65 1 tbr 12 1 65 0 14 1 0 1 11 0) nil)
+                  (list 2 64 2 64 65 1 13 1 12 2 65 0 14 1 0 2 11 0 11 16 7 0))
+            (list "trap-result" (xa-obj-wasm-pp-run (list 65 1 tbr 66 5) (list 126))
+                  (list 2 64 2 126 65 1 13 1 66 5 11 15 11 16 7 0))
+            (list "shake-funcs" (xa-list-len (car sh)) 2)
+            (list "shake-calls" (nth 2 (car (car sh))) (list 16 2))
+            (list "shake-import" (nth 2 (nth 1 (car sh))) (list 16 0))
+            (list "shake-dead" (get (cdr sh) 2) nil)
+            (list "compact-types-keeps-implicit-indices" ts
+              (list (list 'closure 'tag 'live) (list (list "env" "f" 2)) (list (list 2 nil nil))))
+            (list "relocal-decls" (nth 2 rl) (list 126 127))
+            (list "relocal-body" (xa-obj-wasm-pp-fix (nth 0 rl) (map) (nth 3 rl) nil) (list 32 1 32 1 124 32 2 26 26))
+            ;; set v; const/get; get v; comm/flip-cmp -> const/get; swapped-op (and chains with eqz inversion)
+            (list "spg-add" (xa-obj-wasm-pp-run (list 32 0 33 1 66 5 32 1 124 26) nil) (list 32 0 66 5 124 26))
+            (list "spg-lt-flip" (xa-obj-wasm-pp-run (list 32 0 33 1 32 2 32 1 83 69 26) nil) (list 32 0 32 2 87 26))
+            (list "spg-i32-add" (xa-obj-wasm-pp-run (list 32 0 33 1 65 5 32 1 106 26) nil) (list 32 0 65 5 106 26))
+            (list "spg-i32-lt-flip" (xa-obj-wasm-pp-run (list 32 0 33 1 32 2 32 1 72 69 26) nil) (list 32 0 32 2 76 26))
+            ;; negative guards: 2 reads, pushing pend, non-commutative sub, intervening tee, ref.func remapping
+            (list "spg-neg-two-reads" (xa-obj-wasm-pp-run (list 32 0 33 1 66 5 32 1 124 32 1 124 26) nil)
+                  (list 32 0 33 1 66 5 32 1 124 32 1 124 26))
+            (list "spg-neg-push-pend" (xa-obj-wasm-pp-run (list 32 0 33 1 32 1 32 1 124 26) nil)
+                  (list 32 0 34 1 32 1 124 26))
+            (list "spg-neg-sub" (xa-obj-wasm-pp-run (list 32 0 33 1 66 5 32 1 125 26) nil)
+                  (list 32 0 33 1 66 5 32 1 125 26))
+            (list "spg-neg-tee" (xa-obj-wasm-pp-run (list 32 0 33 1 66 5 34 2 32 1 124 32 2 124 26) nil)
+                  (list 32 0 33 1 66 5 34 2 32 1 124 32 2 124 26))
+            ;; SIMD128 immediates: v128.const raw bytes, lane byte, two-byte sub-opcode, memarg, lane-load memarg + lane
+            (list "simd-const" (xa-obj-wasm-pp-run (list 253 12 33 0 32 0 34 1 33 1 32 1 33 2 32 2 34 3 26) nil)
+                  (list 253 12 33 0 32 0 34 1 33 1 32 1 33 2 32 2 34 3 26))
+            (list "simd-lane" (xa-obj-wasm-pp-run (list 32 0 253 27 32 33 1 32 1 26) nil) (list 32 0 253 27 32 26))
+            (list "simd-wide-sub" (xa-obj-wasm-pp-run (list 32 0 32 1 253 174 1 33 2 32 2 26) nil)
+                  (list 32 0 32 1 253 174 1 26))
+            (list "simd-memarg" (xa-obj-wasm-pp-run (list 32 0 253 0 4 33 33 1 32 1 26) nil) (list 32 0 253 0 4 33 26))
+            (list "simd-load-lane" (xa-obj-wasm-pp-run (list 32 0 32 1 253 84 0 0 32 33 2 32 2 26) nil)
+                  (list 32 0 32 1 253 84 0 0 32 26))
+            (list "shake-ref-func"
+                  (nth 2 (car (car (xa-obj-wasm-pp-shake
+                                     (list (xa-obj-wasm-pp-rec (list 210 3 26)) (xa-obj-wasm-pp-rec (list 16 1))
+                                           (xa-obj-wasm-pp-rec (list 16 0)))
+                                     1 (list 1)))))
+                  (list 210 2 26)))
+      nil)))
+
+;; Inspect copy rewrites before local renumbering so test bodies can refer to stable local indices.
+(def xa-obj-wasm-pp-copy-test (body)
+  (let ((r (xa-obj-wasm-pp-body-rw body 1 (list 126 126) nil 7)))
+    (xa-obj-wasm-pp-fix (car r) (xa-obj-wasm-pp-imp-map 0 16 (map)) (map) nil)))
+
+;; Pin the single-use optimization and its guards against changed sources, branch joins, GC reloads and chains.
+(def xa-obj-wasm-pp-copy-selftest ()
+  (let* ((modified (list 32 0 33 1 66 5 34 0 26 32 1 26))
+         (branch (list 32 0 33 1 65 1 4 64 66 5 33 0 11 32 1 26))
+         (reload (list 32 0 33 1 16 3 65 0 41 3 0 33 1 32 1 26))
+         (twice (list 32 0 33 1 1 32 1 32 1 124 26))
+         ;; local 1 = (p0 + 1), copied to alias local 2 (`copies[2] = 1`, so 1 is in `aliased`); must NOT spg-elide set 1.
+         (spg-alias (list 32 0 66 1 124 33 1 32 1 33 2 66 5 32 2 124 26))
+         ;; local 1 = (p0 + 1), copied to alias local 2 AND read again later via local 1; must preserve local.set 1.
+         (spg-alias2 (list 32 0 66 1 124 33 1 32 1 33 2 66 5 32 2 124 32 1 124 26)))
+    (xa-obj-wasm-pp-check
+      (list (list "copy-single" (xa-obj-wasm-pp-copy-test (list 32 0 33 1 1 32 1 26)) (list 1 32 0 26))
+            (list "copy-tee-modified" (xa-obj-wasm-pp-copy-test modified) modified)
+            (list "copy-branch-boundary" (xa-obj-wasm-pp-copy-test branch) branch)
+            (list "copy-gc-reload" (xa-obj-wasm-pp-copy-test reload) (list 32 0 33 1 16 3 65 0 41 3 0 26))
+            (list "copy-two-reads" (xa-obj-wasm-pp-copy-test twice) twice)
+            (list "copy-chain" (xa-obj-wasm-pp-copy-test (list 32 0 33 1 1 32 1 33 2 1 66 5 33 0 32 2 26))
+                  (list 1 32 0 33 2 1 66 5 33 0 32 2 26))
+            (list "spg-neg-aliased" (xa-obj-wasm-pp-copy-test spg-alias)
+                  (list 32 0 66 1 124 33 1 66 5 32 1 124 26))
+            (list "spg-neg-aliased-extra" (xa-obj-wasm-pp-copy-test spg-alias2)
+                  (list 32 0 66 1 124 33 1 66 5 32 1 124 32 1 124 26)))
+      nil)))
+
+;; Verify memory-import binary encoding (alone, alongside function imports, and >256 MiB max pages).
+(def xa-obj-wasm-mem-import-selftest ()
+  (let* ((only-mem (xa-obj-wasm-emit
+                     (list (cons 'mem-import (list "env" "memory" 16 4096)))))
+         (with-fn (xa-obj-wasm-emit
+                    (list (cons 'types (list (list nil nil)))
+                          (cons 'imports (list (list "env" "p" 0)))
+                          (cons 'mem-import (list "env" "memory" 64 32768)))))
+         (big-def (xa-obj-wasm-emit
+                    (list (cons 'memory (list 16 65536))))))
+    (xa-obj-wasm-pp-check
+      (list (list "mem-import-only" only-mem
+                  (list 0 97 115 109 1 0 0 0 2 17 1 3 101 110 118 6 109 101 109 111 114 121 2 1 16 128 32))
+            (list "mem-import-with-fn" with-fn
+                  (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 2 26 2
+                        3 101 110 118 1 112 0 0
+                        3 101 110 118 6 109 101 109 111 114 121 2 1 64 128 128 2))
+            (list "mem-def-65536" big-def
+                  (list 0 97 115 109 1 0 0 0 5 6 1 1 16 128 128 4)))
+      nil)))
+
+;; CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
+(def xa-obj-wasm-pp-selftest-cli () !io
+  (let ((bad (xa-append-fast (xa-obj-wasm-pp-selftest)
+               (xa-append-fast (xa-obj-wasm-pp-copy-selftest) (xa-obj-wasm-mem-import-selftest)))))
+    (if (null bad)
+      (progn (print "[PASS] wasm body post-pass self-test (38 cases)") 0)
+      (error (cat "wasm body post-pass self-test failed: " (format-sexp bad))))))
+
+;;; ============================================================================
+;;; 6. Self-test fixture
+;;; ============================================================================
+
+;; Build a small module exercising every section and the tail-call, br_table, memory and EH encoders.
+(def xa-obj-wasm-selftest-spec ()
+  (let* ((i64 (xa-obj-wasm-i64))
+         (i32 (xa-obj-wasm-i32))
+         ;; f0: (i64) -> i64: block/loop summing n..1 with br_if exit, a br_table dispatch, then return_call f1
+         (b0 (->> nil
+               (xa-obj-wasm-i64-const 0)
+               (xa-obj-wasm-local-set 1)
+               (xa-obj-wasm-block 64)
+               (xa-obj-wasm-loop 64)
+               (xa-obj-wasm-local-get 0)
+               (xa-obj-wasm-op 80)
+               (xa-obj-wasm-br-if 1)
+               (xa-obj-wasm-block 64)
+               (xa-obj-wasm-i32-const 0)
+               (xa-obj-wasm-br-table (list 0 0) 0)
+               (xa-obj-wasm-end)
+               (xa-obj-wasm-local-get 1)
+               (xa-obj-wasm-local-get 0)
+               (xa-obj-wasm-op 124)
+               (xa-obj-wasm-local-set 1)
+               (xa-obj-wasm-local-get 0)
+               (xa-obj-wasm-i64-const 1)
+               (xa-obj-wasm-op 125)
+               (xa-obj-wasm-local-set 0)
+               (xa-obj-wasm-br 0)
+               (xa-obj-wasm-end)
+               (xa-obj-wasm-end)
+               (xa-obj-wasm-local-get 1)
+               (xa-obj-wasm-return-call 2)))
+         ;; f1: (i64) -> i64: store/load round trip through linear memory plus memory.size
+         (b1 (->> nil
+               (xa-obj-wasm-i32-const 4096)
+               (xa-obj-wasm-local-get 0)
+               (xa-obj-wasm-mem 55 3 0)
+               (xa-obj-wasm-i32-const 4096)
+               (xa-obj-wasm-mem 41 3 0)
+               (xa-obj-wasm-memory-size)
+               (xa-obj-wasm-drop)))
+         ;; f2: () -> i64: throw/catch tag 0 then tail-call through table slot 0.
+         (b2 (->> nil
+               (xa-obj-wasm-try 64)
+               (xa-obj-wasm-throw 0)
+               (xa-obj-wasm-catch 0)
+               (xa-obj-wasm-end)
+               (xa-obj-wasm-i64-const -7046029254386353131)
+               (xa-obj-wasm-drop)
+               (xa-obj-wasm-i64-const 5)
+               (xa-obj-wasm-i32-const 0)
+               (xa-obj-wasm-return-call-indirect 0)))
+         ;; Start calls the import at index 0, writes a signed i64 boundary, and grows memory.
+         (b3 (->> nil
+               (xa-obj-wasm-call 0)
+               (xa-obj-wasm-i64-const 9223372036854775808)
+               (xa-obj-wasm-op 133)
+               (xa-obj-wasm-global-set 0)
+               (xa-obj-wasm-i32-const 1)
+               (xa-obj-wasm-memory-grow)
+               (xa-obj-wasm-drop))))
+    (list (cons 'types (list (list (list i64) (list i64)) (list nil (list i64)) (list nil nil)))
+          (cons 'imports (list (list "fixture" "init" 1)))
+          (cons 'funcs (list (list 0 (list i64) (reverse b0))
+                             (list 0 nil (reverse b1))
+                             (list 1 nil (reverse b2))
+                             (list 2 nil (reverse b3))))
+          (cons 'table (list 1 1))
+          (cons 'memory (list 1 16))
+          (cons 'tags (list 2))
+          (cons 'globals (list (list i64 t (reverse (xa-obj-wasm-i64-const 0 nil)))))
+          (cons 'exports (list (list "sum" 0 1) (list "eh" 0 3) (list "memory" 2 0) (list "g0" 3 0)))
+          (cons 'start 4)
+          (cons 'elems (list (list 0 (list 2))))
+          (cons 'datas (list (list 8192 (list 104 105))))
+          (cons 'names (list "fixture_init" "sum" "mem_rt" "eh" "fixture_start"))
+          (cons 'customs (list (list "alien.fixture" "encoder"))))))
+
+;; Encode the self-test module (validated live by tests/multi_target/wasm32_e2e_test.aln under node/bun).
+(def xa-obj-wasm-selftest-bytes ()
+  (xa-obj-wasm-emit (xa-obj-wasm-selftest-spec)))
+
+;; CLI entry (`alien-compiler --call xa-obj-wasm-selftest-cli -- <out.wasm>`) writing the encoder self-test module.
+(def xa-obj-wasm-selftest-cli () (!io !fs)
+  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+         (out (if (pairp av) (car av) "selftest.wasm")))
+    (xa-obj-write-file out (xa-obj-wasm-selftest-bytes))
+    0))

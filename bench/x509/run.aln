@@ -1,0 +1,195 @@
+#!/usr/bin/env alien-run
+;;; bench/x509/run.aln -- Head-to-head X.509 CA-bundle parse & 1,000-chain verify benchmark
+;;;
+;;; Usage: ./bench/x509/run.aln <scratch-dir> [cpu-id]
+;;; Compares pure Alien -O2 (x509) against Go crypto/x509, Node.js X509Certificate,
+;;; and C OpenSSL libcrypto (-O3), pinned to one CPU via taskset, interleaved across
+;;; 5 rounds with rotating arm order, SHA-256 verified across every arm, and uptime logged.
+
+(import sh :as sh)
+(import str :as s)
+(import bench :as stat)
+
+;; Locate a required or optional host tool from env override, preferred path, or PATH.
+(def- lookup ((env str) (abs-pref str) (name str)) -> (? str) (!fs-ro !exec)
+  (let ((ov (sh/getenv env)))
+    (cond
+      ((and (stringp ov) (fx> (len ov) 0) (sh/exec-p ov)) ov)
+      ((and (fx> (len abs-pref) 0) (sh/file-p abs-pref) (sh/exec-p abs-pref)) abs-pref)
+      (t (sh/which name)))))
+
+;; Run one checked command and return trimmed stdout, raising on failure.
+(def- step ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (s/trim (at r 1))
+      (error (cat "bench command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Resolved benchmark executable paths.
+(struct Arms (alien str) (go str) (node str) (ossl-bin str) (taskset str) (sha str) (uptime str))
+
+;; Build the command line for one benchmark arm and action ("verify" or "time").
+(def- arm-argv ((arms Arms) (name str) (dir str) (action str)) -> (list str)
+  (cond
+    ((equal name "alien") (list (arms-alien arms) "--call" "main" "--args" (format-sexp (list dir action))))
+    ((equal name "go") (list (arms-go arms) dir action))
+    ((equal name "node") (list (arms-node arms) "bench/x509/node_arm.mjs" dir action))
+    (t (list (arms-ossl-bin arms) dir action))))
+
+;; Run one arm pinned to cpu via taskset.
+(def- run-arm ((arms Arms) (name str) (dir str) (cpu str) (action str)) -> str !exec
+  (step (append (list (arms-taskset arms) "-c" cpu) (arm-argv arms name dir action))))
+
+;; Verify exact SHA-256 parity across every arm's verification file before timing.
+(def- verify-all ((arms Arms) (names (list str)) (dir str) (cpu str) (known str)) -> str !exec
+  (if (null names)
+    known
+    (let* ((nm (car names))
+           (_ (run-arm arms nm dir cpu "verify"))
+           (vf (sh/path-join dir (cat nm ".verify")))
+           (sum (sub (step (list (arms-sha arms) vf)) 0 64)))
+      (if (or (equal known "") (equal known sum))
+        (verify-all arms (cdr names) dir cpu sum)
+        (error (cat "SHA-256 mismatch on " nm ": " sum " vs " known))))))
+
+;; Parse 4 whitespace-separated floating-point millisecond timings from an arm's stdout line.
+(def- parse-4f64 ((line str)) -> (vec f64)
+  (let* ((toks (s/split-char (s/trim line) " "))
+         (f0 (car (parse-lisp (nth 0 toks))))
+         (f1 (car (parse-lisp (nth 1 toks))))
+         (f2 (car (parse-lisp (nth 2 toks))))
+         (f3 (car (parse-lisp (nth 3 toks)))))
+    (vec (f64 f0) (f64 f1) (f64 f2) (f64 f3))))
+
+;; Rotate the first arm to the end so every round starts on a different implementation.
+(def- rotate ((xs (list str))) -> (list str)
+  (append (cdr xs) (list (car xs))))
+
+;; Sample map storing lists of per-round millisecond measurements keyed by "<arm>-<metric>".
+(type SampleMap (map str (list f64)))
+
+;; Run one interleaved round across all arms in order.
+(def- run-round ((arms Arms) (order (list str)) (dir str) (cpu str) (rno i64) (acc SampleMap)) -> SampleMap (!io !exec)
+  (if (null order)
+    acc
+    (let* ((nm (car order))
+           (ln (run-arm arms nm dir cpu "time"))
+           (vs (parse-4f64 ln))
+           (m0 (put acc (cat nm "-bundle") (cons (at vs 0) (get-or acc (cat nm "-bundle") nil))))
+           (m1 (put m0 (cat nm "-ed") (cons (at vs 1) (get-or m0 (cat nm "-ed") nil))))
+           (m2 (put m1 (cat nm "-ec") (cons (at vs 2) (get-or m1 (cat nm "-ec") nil))))
+           (m3 (put m2 (cat nm "-rsa") (cons (at vs 3) (get-or m2 (cat nm "-rsa") nil)))))
+      (print (cat "round " (str rno) " " nm ": bundle=" (str (at vs 0)) "ms ed=" (str (at vs 1))
+                  "ms ec=" (str (at vs 2)) "ms rsa=" (str (at vs 3)) "ms"))
+      (run-round arms (cdr order) dir cpu rno m3))))
+
+;; Run total-rounds interleaved rounds rotating start order each round.
+(def- run-rounds ((arms Arms) (order (list str)) (dir str) (cpu str) (rno i64) (total i64)
+                  (acc SampleMap)) -> SampleMap (!io !exec)
+  (if (fx> rno total)
+    acc
+    (let ((next (run-round arms order dir cpu rno acc)))
+      (run-rounds arms (rotate order) dir cpu (fx+ rno 1) total next))))
+
+;; Format one f64 with 2 decimal digits.
+(def- fmt2 ((x f64)) -> str
+  (let* ((scaled (f64->int (f64+ (f64* x 100.0) 0.5)))
+         (whole (fx/ scaled 100))
+         (frac (fxmod scaled 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Print median Markdown table rows for all arms.
+(def- print-rows ((names (list str)) (samples SampleMap)) -> bool !io
+  (if (null names)
+    t
+    (let* ((nm (car names))
+           (mb (stat/median-f64 (get-or samples (cat nm "-bundle") nil)))
+           (med (stat/median-f64 (get-or samples (cat nm "-ed") nil)))
+           (mec (stat/median-f64 (get-or samples (cat nm "-ec") nil)))
+           (mrs (stat/median-f64 (get-or samples (cat nm "-rsa") nil))))
+      (print (cat "| " nm " | " (fmt2 mb) " | " (fmt2 med) " | " (fmt2 mec) " | " (fmt2 mrs) " |"))
+      (print-rows (cdr names) samples))))
+
+;; Generate shared CA-bundle copy and fresh 3-level Ed25519, ECDSA P-256, and RSA-2048 chains in dir.
+(def- gen-fixtures ((ossl str) (bundle str) (dir str)) -> i64 !exec
+  (let* ((script
+           (cat "set -e; D=\"" dir "\"; O=\"" ossl "\"; mkdir -p \"$D\"; rm -f \"$D/ca-bundle.crt\"; cp \"" bundle "\" \"$D/ca-bundle.crt\"; "
+                "cat > \"$D/ext.cnf\" <<'EOF'\n"
+                "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=Root\n"
+                "[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n"
+                "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:api.example.com\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n"
+                "EOF\n"
+                "\"$O\" genpkey -algorithm ED25519 -out \"$D/ed_r.key\" 2>/dev/null; "
+                "\"$O\" genpkey -algorithm ED25519 -out \"$D/ed_i.key\" 2>/dev/null; "
+                "\"$O\" genpkey -algorithm ED25519 -out \"$D/ed_l.key\" 2>/dev/null; "
+                "\"$O\" req -x509 -new -key \"$D/ed_r.key\" -subj '/CN=Bench Ed Root' -days 365 -config \"$D/ext.cnf\" -extensions v3_ca -out \"$D/ed_root.pem\" 2>/dev/null; "
+                "\"$O\" req -new -key \"$D/ed_i.key\" -subj '/CN=Bench Ed Inter' -out \"$D/ed_i.csr\" 2>/dev/null; "
+                "\"$O\" x509 -req -in \"$D/ed_i.csr\" -CA \"$D/ed_root.pem\" -CAkey \"$D/ed_r.key\" -CAcreateserial -days 365 -extfile \"$D/ext.cnf\" -extensions v3_ca -out \"$D/ed_inter.pem\" 2>/dev/null; "
+                "\"$O\" req -new -key \"$D/ed_l.key\" -subj '/CN=api.example.com' -out \"$D/ed_l.csr\" 2>/dev/null; "
+                "\"$O\" x509 -req -in \"$D/ed_l.csr\" -CA \"$D/ed_inter.pem\" -CAkey \"$D/ed_i.key\" -CAcreateserial -days 365 -extfile \"$D/ext.cnf\" -extensions v3_leaf -out \"$D/ed_leaf.pem\" 2>/dev/null; "
+                "\"$O\" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out \"$D/ec_r.key\" 2>/dev/null; "
+                "\"$O\" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out \"$D/ec_i.key\" 2>/dev/null; "
+                "\"$O\" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out \"$D/ec_l.key\" 2>/dev/null; "
+                "\"$O\" req -x509 -new -key \"$D/ec_r.key\" -sha256 -subj '/CN=Bench EC Root' -days 365 -config \"$D/ext.cnf\" -extensions v3_ca -out \"$D/ec_root.pem\" 2>/dev/null; "
+                "\"$O\" req -new -key \"$D/ec_i.key\" -sha256 -subj '/CN=Bench EC Inter' -out \"$D/ec_i.csr\" 2>/dev/null; "
+                "\"$O\" x509 -req -in \"$D/ec_i.csr\" -CA \"$D/ec_root.pem\" -CAkey \"$D/ec_r.key\" -CAcreateserial -sha256 -days 365 -extfile \"$D/ext.cnf\" -extensions v3_ca -out \"$D/ec_inter.pem\" 2>/dev/null; "
+                "\"$O\" req -new -key \"$D/ec_l.key\" -sha256 -subj '/CN=api.example.com' -out \"$D/ec_l.csr\" 2>/dev/null; "
+                "\"$O\" x509 -req -in \"$D/ec_l.csr\" -CA \"$D/ec_inter.pem\" -CAkey \"$D/ec_i.key\" -CAcreateserial -sha256 -days 365 -extfile \"$D/ext.cnf\" -extensions v3_leaf -out \"$D/ec_leaf.pem\" 2>/dev/null; "
+                "\"$O\" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out \"$D/rsa_r.key\" 2>/dev/null; "
+                "\"$O\" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out \"$D/rsa_i.key\" 2>/dev/null; "
+                "\"$O\" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out \"$D/rsa_l.key\" 2>/dev/null; "
+                "\"$O\" req -x509 -new -key \"$D/rsa_r.key\" -sha256 -subj '/CN=Bench RSA Root' -days 365 -config \"$D/ext.cnf\" -extensions v3_ca -out \"$D/rsa_root.pem\" 2>/dev/null; "
+                "\"$O\" req -new -key \"$D/rsa_i.key\" -sha256 -subj '/CN=Bench RSA Inter' -out \"$D/rsa_i.csr\" 2>/dev/null; "
+                "\"$O\" x509 -req -in \"$D/rsa_i.csr\" -CA \"$D/rsa_root.pem\" -CAkey \"$D/rsa_r.key\" -CAcreateserial -sha256 -days 365 -extfile \"$D/ext.cnf\" -extensions v3_ca -out \"$D/rsa_inter.pem\" 2>/dev/null; "
+                "\"$O\" req -new -key \"$D/rsa_l.key\" -sha256 -subj '/CN=api.example.com' -out \"$D/rsa_l.csr\" 2>/dev/null; "
+                "\"$O\" x509 -req -in \"$D/rsa_l.csr\" -CA \"$D/rsa_inter.pem\" -CAkey \"$D/rsa_i.key\" -CAcreateserial -sha256 -days 365 -extfile \"$D/ext.cnf\" -extensions v3_leaf -out \"$D/rsa_leaf.pem\" 2>/dev/null; "
+                "date +%s > \"$D/now.txt\"; grep -c 'BEGIN CERTIFICATE' \"$D/ca-bundle.crt\""))
+         (cnt (s/parse-uint (step (list "/bin/sh" "-c" script)))))
+    (if (null cnt) 0 cnt)))
+
+;; Entry point: preflight tools, build all arms, verify SHA-256 parity, and run 5 interleaved rounds.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (dir (if (pairp args) (car args) (error "usage: bench/x509/run.aln <scratch-dir> [cpu]")))
+         (cpu (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) "0"))
+         (alien (lookup "ALIEN_BIN" "build/alien" "alien"))
+         (ossl (lookup "OPENSSL_BIN" "/usr/bin/openssl" "openssl"))
+         (go-bin (lookup "ALIEN_GO_BIN" "/usr/bin/go" "go"))
+         (node-bin (lookup "ALIEN_NODE_BIN" "/usr/bin/node" "node"))
+         (cc-bin (lookup "CC" "/usr/bin/gcc" "gcc"))
+         (taskset (lookup "TASKSET_BIN" "/usr/bin/taskset" "taskset"))
+         (sha (lookup "SHA256SUM_BIN" "/usr/bin/sha256sum" "sha256sum"))
+         (uptime (lookup "UPTIME_BIN" "/usr/bin/uptime" "uptime"))
+         (bundle (cond
+                   ((sh/file-p "/etc/ssl/certs/ca-bundle.crt") "/etc/ssl/certs/ca-bundle.crt")
+                   ((sh/file-p "/etc/ssl/certs/ca-certificates.crt") "/etc/ssl/certs/ca-certificates.crt")
+                   (t nil))))
+    (cond
+      ((or (null alien) (null ossl) (null taskset) (null sha) (null uptime) (null bundle))
+       (progn (print "[SKIP] bench/x509: missing alien, openssl, taskset, sha256sum, uptime, or system CA bundle") 0))
+      (t
+       (let* ((ncerts (gen-fixtures ossl bundle dir))
+              (alien-bin (sh/path-join dir "alien_arm"))
+              (_ba (step (list alien "-O2" "--strict-types" "--caps" "io,fs" "--lib-dir" "lib"
+                               "--file" "bench/x509/alien_arm.aln" "--bin" alien-bin)))
+              (go-out (if (null go-bin) "" (let ((p (sh/path-join dir "go_arm")))
+                                             (step (list go-bin "build" "-o" p "bench/x509/go_arm.go")) p)))
+              (cc-out (if (or (null cc-bin) (not (sh/file-p "/usr/include/openssl/x509.h"))) ""
+                        (let ((p (sh/path-join dir "openssl_arm")))
+                          (step (list cc-bin "-O3" "-Wall" "-Wextra" "bench/x509/openssl_arm.c" "-lcrypto" "-o" p)) p)))
+              (arm-names (append (list "alien")
+                           (append (if (fx> (len go-out) 0) (list "go") nil)
+                             (append (if (not (null node-bin)) (list "node") nil)
+                               (if (fx> (len cc-out) 0) (list "openssl") nil)))))
+              (arms (make-arms alien-bin go-out (if (null node-bin) "" node-bin) cc-out taskset sha uptime))
+              (u-start (step (list uptime)))
+              (sha-hex (verify-all arms arm-names dir cpu "")))
+         (print (cat "Start: " u-start))
+         (print (cat "CPU affinity: " cpu " | CA bundle certs: " (str ncerts) " | SHA-256 parity: " sha-hex))
+         (let ((samples (run-rounds arms arm-names dir cpu 1 5 (map))))
+           (print "")
+           (print "| Arm | CA Bundle Parse (ms) | 1000x Ed25519 Chain (ms) | 1000x P-256 Chain (ms) | 1000x RSA-2048 Chain (ms) |")
+           (print "| --- | ---: | ---: | ---: | ---: |")
+           (print-rows arm-names samples)
+           (print (cat "End: " (step (list uptime))))
+           0))))))

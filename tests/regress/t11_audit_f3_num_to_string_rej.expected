@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to number-to-string expected int, got f64

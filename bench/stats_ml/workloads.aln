@@ -1,0 +1,130 @@
+;;; Alien arm of the pinned classical ML benchmark. Data generation is outside measured regions.
+(import result :as res)
+(import stats_num :as n)
+(import trees_num :as geo)
+(import trees :as tml)
+(import trees_kmeans :as km)
+(import optim :as o)
+
+;; Turns an algorithm failure into a failed arm rather than a misleading time.
+(def (unwrap a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; Uses the identical integer stream in every language arm.
+(def- rng ((s i64)) -> i64 (fxmod (fx* s 48271) 2147483647))
+
+;; Makes 16 well-separated, reproducible 32-dimensional planted clusters.
+(def- center ((group i64) (j i64)) -> i64
+  (fx* 2 (fx- (fxmod (fxxor (fx* 37 (fx* (fx+ group 1) (fx+ j 3)))
+                           (fx* 11 (fx* (fx+ group 3) (fx+ group 7)))) 19) 9)))
+
+;; Populates data using exactly representable dyadic noise or coordinates.
+(def- features ((v !f64-vec) (i i64) (end i64) (dim i64) (s i64) (planted bool)) -> f64-vec
+  (if (fx= i end) v
+    (let* ((p (rng s)) (a (if planted
+                    (f64+ (f64 (center (fxmod (fx/ i dim) 16) (fxmod i dim)))
+                      (f64/ (f64 (fx- (fxand p 1023) 512)) 512.0))
+                    (f64/ (f64 (fx- (fxand p 65535) 32768)) 32768.0))))
+      (features (f64-vec-set v i a) (fx+ i 1) end dim p planted))))
+
+;; Allocates one flat, row-major benchmark input.
+(def- matrix ((rows i64) (dim i64) (seed i64) (p bool)) -> f64-vec
+  (let* ((size (fx* rows dim)) ((v !f64-vec) (n/fresh-f64 size))) (features v 0 size dim seed p)))
+
+;; Appends packed scalar results into the common verification wire format.
+(def- floats ((v f64-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (floats v (fx- i 1) (cons (f64-vec-ref v i) acc))))
+
+;; Encodes exact row/label IDs as numeric values without a text rounding step.
+(def- ints ((v i32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (ints v (fx- i 1) (cons (f64 (i32-vec-ref v i)) acc))))
+
+;; Trains K-Means++ for exactly 20 Lloyd updates and verifies every label and center.
+(def- kmeans ((verify bool)) -> (list f64) !io
+  (let* ((x (matrix 50000 32 57621 t)) (start (sys-time-ns))
+         (z (unwrap (km/kmeans-fit-fixed x 50000 32 16 20 42 nil))) (stop (sys-time-ns)))
+    (if verify
+      (ints (tml/kmeans-labels z) 49999 (floats (tml/kmeans-centers z) 511 (list (tml/kmeans-inertia z))))
+      (list (f64 (fx- stop start)) 0.0))))
+
+;; Collects query results in reverse query order, without serializing inside the timer.
+(def- query ((tree tml/KDTree) (xs f64-vec) (i i64) (acc (list tml/Neighbors))) -> (list tml/Neighbors)
+  (if (fx= i 2000) acc
+    (query tree xs (fx+ i 1) (cons (unwrap (tml/kdtree-knn tree (geo/row-vector xs i 8) 10)) acc))))
+
+;; Serializes all exact 10-neighbor IDs and distances in original query order.
+(def- neighbors ((xs (list tml/Neighbors)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc
+    (let ((x (car xs)))
+      (neighbors (cdr xs) (ints (tml/neighbors-indices x) 9 (floats (tml/neighbors-distance2 x) 9 acc))))))
+
+;; Measures both construction and all 2,000 exact queries.
+(def- kd ((verify bool)) -> (list f64) !io
+  (let* ((x (matrix 50000 8 57621 nil)) (q (matrix 2000 8 8675309 nil))
+         (start (sys-time-ns)) (model (unwrap (tml/kdtree-build x 50000 8))) (mid (sys-time-ns))
+         (v (query model q 0 nil)) (stop (sys-time-ns)))
+    (if verify (neighbors v nil) (list (f64 (fx- mid start)) (f64 (fx- stop mid))))))
+
+;; Produces a nonlinear target with two interacting coordinates and a step feature.
+(def- targets ((x f64-vec) (i i64) (v !f64-vec)) -> f64-vec
+  (if (fx= i 20000) v
+    (let* ((p (fx* i 16)) (a (f64-vec-ref x p)) (b (f64-vec-ref x (fx+ p 1)))
+           (c (if (f64> (f64-vec-ref x (fx+ p 2)) 0.0) 0.5 0.0))
+           (y (f64+ (f64+ (f64+ (f64* a a) (f64* a b)) (f64* b b)) c)))
+      (targets x (fx+ i 1) (f64-vec-set v i y)))))
+
+;; Fits and scores exactly 50 histogram trees; verifies every prediction and loss.
+(def- gbdt ((verify bool)) -> (list f64) !io
+  (let* ((x (matrix 20000 16 57621 nil)) ((v !f64-vec) (n/fresh-f64 20000)) (y (targets x 0 v))
+         (opts (tml/make-gbdtoptions 50 6 64 8 0.2 1.0 1e-7)) (start (sys-time-ns))
+         (z (unwrap (tml/gbdt-fit-reg x y 20000 16 opts))) (mid (sys-time-ns))
+         (p (unwrap (tml/gbdt-predict z x 20000))) (stop (sys-time-ns)))
+    (cond ((not (fx= (tml/gbdt-tree-count z) 50)) (error "GBDT benchmark must fit all 50 trees"))
+      (verify (floats (tml/gbdt-train-loss z) 50 (floats p 19999 nil)))
+      (t (list (f64 (fx- mid start)) (f64 (fx- stop mid)))))))
+
+;; Evaluates the Rosenbrock objective and analytic gradient in the same scan.
+(def- rosen-loop ((x f64-vec) (i i64) (a f64) (last f64) (sum f64) (g !f64-vec)) -> o/Evaluation
+  (if (fx= i 99) (o/make-evaluation sum (f64-vec-set g i last))
+    (let* ((b (f64-vec-ref x (fx+ i 1))) (r (f64- b (f64* a a)))
+           (u (f64- a 1.0)) (f (f64+ (f64* u u) (f64* 100.0 (f64* r r))))
+           (d (f64+ last (f64- (f64* 2.0 u) (f64* (f64* 400.0 a) r)))))
+      (rosen-loop x (fx+ i 1) b (f64* 200.0 r) (f64+ sum f) (f64-vec-set g i d)))))
+
+;; Starts with a fresh packed gradient workspace for each valid line-search evaluation.
+(def- rosen ((x f64-vec)) -> o/Evaluation
+  (rosen-loop x 0 (f64-vec-ref x 0) 0.0 0.0 (f64-vec-make 100 0.0)))
+
+;; Generates all 500 starts before timing; all are in the global minimum's basin.
+(def- starts ((i i64) (xs (list f64-vec))) -> (list f64-vec)
+  (if (fx< i 0) xs
+    (let* ((x (matrix 1 100 (fx+ 5001 (fx* 977 i)) nil)) ((v !f64-vec) (n/fresh-f64 100)))
+      (starts (fx- i 1) (cons (shift-start x v 0) xs)))))
+
+;; Rescales a random start into the same fixed basin without losing seed diversity.
+(def- shift-start ((x f64-vec) (v !f64-vec) (i i64)) -> f64-vec
+  (if (fx= i 100) v
+    (shift-start x (f64-vec-set v i (f64+ 0.75 (f64* 0.0625 (f64-vec-ref x i)))) (fx+ i 1))))
+
+;; Runs each optimization with the same history length, Wolfe parameters and gradient tolerance.
+(def- solve-all ((xs (list f64-vec)) (acc (list o/Solution))) -> (list o/Solution)
+  (if (null xs) acc
+    (solve-all (cdr xs) (cons (unwrap (o/lbfgs-minimize rosen (car xs) 12 1e-7 5000)) acc))))
+
+;; Serializes every fitted point and objective, rather than comparing only their average.
+(def- solutions ((xs (list o/Solution)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc
+    (let ((v (car xs)))
+      (solutions (cdr xs) (cons (o/solution-value v) (floats (o/solution-x v) 99 acc))))))
+
+;; Times convergence from 500 deterministic 100-dimensional starts.
+(def- lbfgs ((verify bool)) -> (list f64) !io
+  (let* ((xs (starts 499 nil)) (start (sys-time-ns)) (v (solve-all xs nil)) (stop (sys-time-ns)))
+    (if verify (solutions v nil) (list (f64 (fx- stop start)) 0.0))))
+
+;; Uses a uniform S-expression output protocol in all arms.
+(def main ((work str) (mode str)) -> (list f64) !io
+  (let ((verify (equal mode "verify")))
+    (cond ((equal work "kmeans") (kmeans verify)) ((equal work "kd") (kd verify))
+      ((equal work "gbdt") (gbdt verify)) ((equal work "lbfgs") (lbfgs verify))
+      (t (error "unknown classical ML benchmark")))))

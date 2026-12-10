@@ -1,0 +1,469 @@
+;;; lib/xlsx_formula_parse.aln -- Tokenizer and recursive-descent parser for Excel spreadsheet formulas
+;;; Pure `--caps none --strict-types`. Supports arithmetic, comparisons, string concat, unary +/-, postfix %,
+;;; A1/$A$1/Sheet!A1/'My Sheet'!A1 references, ranges, and function calls with strict depth and token limits.
+
+(module xlsx_formula_parse
+  (export FRef make-fref fref-p fref-sheet fref-row fref-col
+          FExpr FLit FRefExpr FRangeExpr FUnary FPostfixPct FBin FCall FEmptyArg
+          fexpr-p
+          xlsx-parse-formula-ast)
+
+  (import result :as r)
+  (import xlsx_types :as t)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Formula AST and token types
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resolved cell coordinate reference with optional target sheet name (nil means current sheet).
+  (struct FRef (sheet (? str)) (row i64) (col i64))
+
+  ;; Recursive-descent expression AST for Excel formulas.
+  (data FExpr
+    (FLit (val t/XlsxCellVal))
+    (FRefExpr (ref FRef))
+    (FRangeExpr (sheet (? str)) (r1 i64) (c1 i64) (r2 i64) (c2 i64))
+    (FUnary (op sym) (arg FExpr))
+    (FPostfixPct (arg FExpr))
+    (FBin (op sym) (lhs FExpr) (rhs FExpr))
+    (FCall (name str) (args (list FExpr)))
+    (FEmptyArg))
+
+  ;; Lexical token stream element produced by the formula tokenizer.
+  (data FTok
+    (TNum (val f64))
+    (TStr (val str))
+    (TBool (val bool))
+    (TErr (code str))
+    (TIdent (raw str))
+    (TQuoted (raw str))
+    (TOp (op sym))
+    (TLParen)
+    (TRParen)
+    (TComma)
+    (TColon)
+    (TBang)
+    (TEof))
+
+  ;; Maximum accepted formula text length (32 KiB) and token count (8,192).
+  (def- max-formula-bytes () -> i64 32768)
+
+  ;; Maximum token count per formula to bound hostile token streams.
+  (def- max-formula-tokens () -> i64 8192)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Formula tokenizer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return byte at i or -1 at EOF.
+  (def- peek ((s str) (i i64) (n i64)) -> i64
+    (if (fx< i n) (byte s i) -1))
+
+  ;; True iff byte b is ASCII whitespace.
+  (def- ws? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; True iff byte b is an ASCII digit '0'..'9'.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True iff byte b can start an unquoted identifier, non-ASCII sheet name, or cell ref.
+  (def- ident-start? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 36) (fx>= b 128)))
+
+  ;; True iff byte b can continue an unquoted identifier, function name, sheet name, or cell ref.
+  (def- ident-char? ((b i64)) -> bool
+    (or (ident-start? b) (digit? b) (fx= b 46)))
+
+  ;; Skip ASCII whitespace in s[i .. n).
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (ws? (peek s i n)) (skip-ws s (fx+ i 1) n) i))
+
+  ;; Scan a double-quoted string literal ("..." with "" escape), starting after opening '"'.
+  (def- scan-str ((s str) (i i64) (n i64) (out !strbuf)) -> (r/Result (pair str i64) str)
+    (cond
+      ((fx>= i n) (r/Err "xlsx: unterminated string literal in formula"))
+      ((fx= (byte s i) 34)
+       (if (fx= (peek s (fx+ i 1) n) 34)
+         (scan-str s (fx+ i 2) n (strbuf-push-byte! out 34))
+         (r/Ok (cons (strbuf-to-str out) (fx+ i 1)))))
+      (t (scan-str s (fx+ i 1) n (strbuf-push-byte! out (byte s i))))))
+
+  ;; Scan a single-quoted sheet name ('...' with '' escape), starting after opening '\''.
+  (def- scan-quoted-sheet ((s str) (i i64) (n i64) (out !strbuf)) -> (r/Result (pair str i64) str)
+    (cond
+      ((fx>= i n) (r/Err "xlsx: unterminated quoted sheet name in formula"))
+      ((fx= (byte s i) 39)
+       (if (fx= (peek s (fx+ i 1) n) 39)
+         (scan-quoted-sheet s (fx+ i 2) n (strbuf-push-byte! out 39))
+         (r/Ok (cons (strbuf-to-str out) (fx+ i 1)))))
+      (t (scan-quoted-sheet s (fx+ i 1) n (strbuf-push-byte! out (byte s i))))))
+
+  ;; Advance past ASCII digits in s[i .. n).
+  (def- scan-digits ((s str) (i i64) (n i64)) -> i64
+    (if (digit? (peek s i n)) (scan-digits s (fx+ i 1) n) i))
+
+  ;; Scan a numeric literal (digits, optional fraction, optional [eE][+-]?digits).
+  (def- scan-number ((s str) (i i64) (n i64)) -> (r/Result (pair f64 i64) str)
+    (let* ((i1 (scan-digits s i n))
+           (i2 (if (fx= (peek s i1 n) 46) (scan-digits s (fx+ i1 1) n) i1))
+           (eb (peek s i2 n))
+           (i3 (if (or (fx= eb 101) (fx= eb 69))
+                 (let* ((e0 (fx+ i2 1))
+                        (sb (peek s e0 n))
+                        (e1 (if (or (fx= sb 43) (fx= sb 45)) (fx+ e0 1) e0)))
+                   (scan-digits s e1 n))
+                 i2)))
+      (bind (v ok) (t/xlsx-parse-f64-slice s i i3)
+        (if ok (r/Ok (cons v i3)) (r/Err "xlsx: invalid number literal in formula")))))
+
+  ;; Scan an Excel error literal starting at '#' (#DIV/0!, #N/A, #VALUE!, #REF!, #NAME?, #NUM!, #NULL!).
+  (def- scan-err-lit ((s str) (i i64) (n i64)) -> (r/Result (pair str i64) str)
+    (cond
+      ((string-eq-at s i "#DIV/0!") (r/Ok (cons "#DIV/0!" (fx+ i 7))))
+      ((string-eq-at s i "#VALUE!") (r/Ok (cons "#VALUE!" (fx+ i 7))))
+      ((string-eq-at s i "#NAME?") (r/Ok (cons "#NAME?" (fx+ i 6))))
+      ((string-eq-at s i "#NULL!") (r/Ok (cons "#NULL!" (fx+ i 6))))
+      ((string-eq-at s i "#REF!") (r/Ok (cons "#REF!" (fx+ i 5))))
+      ((string-eq-at s i "#NUM!") (r/Ok (cons "#NUM!" (fx+ i 5))))
+      ((string-eq-at s i "#N/A") (r/Ok (cons "#N/A" (fx+ i 4))))
+      (t (r/Err "xlsx: unknown error literal in formula"))))
+
+  ;; Advance past identifier characters in s[i .. n).
+  (def- scan-ident ((s str) (i i64) (n i64)) -> i64
+    (if (ident-char? (peek s i n)) (scan-ident s (fx+ i 1) n) i))
+
+  ;; Tokenize one operator or punctuation byte at i, returning (values tok next-i ok).
+  (def- scan-punct ((s str) (i i64) (n i64) (b i64)) -> (values FTok i64 bool)
+    (let ((b2 (peek s (fx+ i 1) n)))
+      (cond
+        ((fx= b 40) (values (TLParen) (fx+ i 1) t))
+        ((fx= b 41) (values (TRParen) (fx+ i 1) t))
+        ((fx= b 44) (values (TComma) (fx+ i 1) t))
+        ((fx= b 58) (values (TColon) (fx+ i 1) t))
+        ((fx= b 33) (values (TBang) (fx+ i 1) t))
+        ((fx= b 43) (values (TOp '+) (fx+ i 1) t))
+        ((fx= b 45) (values (TOp '-) (fx+ i 1) t))
+        ((fx= b 42) (values (TOp '*) (fx+ i 1) t))
+        ((fx= b 47) (values (TOp '/) (fx+ i 1) t))
+        ((fx= b 94) (values (TOp '^) (fx+ i 1) t))
+        ((fx= b 37) (values (TOp '%) (fx+ i 1) t))
+        ((fx= b 38) (values (TOp '&) (fx+ i 1) t))
+        ((fx= b 61) (values (TOp '=) (fx+ i 1) t))
+        ((and (fx= b 60) (fx= b2 62)) (values (TOp '<>) (fx+ i 2) t))
+        ((and (fx= b 60) (fx= b2 61)) (values (TOp '<=) (fx+ i 2) t))
+        ((and (fx= b 62) (fx= b2 61)) (values (TOp '>=) (fx+ i 2) t))
+        ((fx= b 60) (values (TOp '<) (fx+ i 1) t))
+        ((fx= b 62) (values (TOp '>) (fx+ i 1) t))
+        (t (values (TEof) i nil)))))
+
+  ;; Tokenize formula string s[i .. n) into a vector of FTok ending in TEof, bounded by max-formula-tokens.
+  (def- tokenize-loop ((s str) (i i64) (n i64) (cnt i64) (acc (list FTok))) -> (r/Result (vec FTok) str)
+    (let ((j (skip-ws s i n)))
+      (cond
+        ((fx>= j n) (r/Ok (apply vec (reverse (cons (TEof) acc)))))
+        ((fx>= cnt (max-formula-tokens)) (r/Err "xlsx: formula exceeds max token count"))
+        (t (let ((b (byte s j)))
+             (cond
+               ((fx= b 34)
+                (match (scan-str s (fx+ j 1) n (strbuf-new 32))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok res) (tokenize-loop s (cdr res) n (fx+ cnt 1) (cons (TStr (car res)) acc)))))
+               ((fx= b 39)
+                (match (scan-quoted-sheet s (fx+ j 1) n (strbuf-new 16))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok res) (tokenize-loop s (cdr res) n (fx+ cnt 1) (cons (TQuoted (car res)) acc)))))
+               ((fx= b 35)
+                (match (scan-err-lit s j n)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok res) (tokenize-loop s (cdr res) n (fx+ cnt 1) (cons (TErr (car res)) acc)))))
+               ((or (digit? b) (and (fx= b 46) (digit? (peek s (fx+ j 1) n))))
+                (match (scan-number s j n)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok res) (tokenize-loop s (cdr res) n (fx+ cnt 1) (cons (TNum (car res)) acc)))))
+               ((ident-start? b)
+                (let* ((e (scan-ident s (fx+ j 1) n))
+                       (raw (sub s j e))
+                       (nxt-b (peek s (skip-ws s e n) n))
+                       (tok (cond
+                              ((and (not (fx= nxt-b 40)) (not (fx= nxt-b 33)) (t/xlsx-ci-equal? raw "TRUE")) (TBool t))
+                              ((and (not (fx= nxt-b 40)) (not (fx= nxt-b 33)) (t/xlsx-ci-equal? raw "FALSE")) (TBool nil))
+                              (t (TIdent raw)))))
+                  (tokenize-loop s e n (fx+ cnt 1) (cons tok acc))))
+               (t (bind (tk nxt ok) (scan-punct s j n b)
+                    (if ok
+                      (tokenize-loop s nxt n (fx+ cnt 1) (cons tk acc))
+                      (r/Err (cat "xlsx: unexpected character in formula at offset " (str j))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Recursive-descent parser (Excel operator precedence + bounded depth)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse result pair carrying the parsed FExpr and next token index.
+  (data PRes (POk (expr FExpr) (pos i64)) (PErr (msg str)))
+
+  ;; Safe token read with TEof sentinel past the end.
+  (def- tok-at ((toks (vec FTok)) (pos i64)) -> FTok
+    (if (and (fx>= pos 0) (fx< pos (len toks))) (at toks pos) (TEof)))
+
+  ;; True iff token is an operator matching any symbol in ops.
+  (def- op-is? ((tk FTok) (target sym)) -> bool
+    (match tk ((TOp op) (eq op target)) (_ nil)))
+
+  ;; Extract operator symbol from TOp, or 'none otherwise.
+  (def- tok-op ((tk FTok)) -> sym
+    (match tk ((TOp op) op) (_ 'none)))
+
+  ;; Normalize Excel function name: uppercase and strip optional _XLFN. / _XLFN._XLWS. future-function prefix.
+  (def- normalize-fn-name ((raw str)) -> str
+    (let ((u (t/xlsx-ascii-upper raw)))
+      (cond
+        ((and (fx> (len u) 12) (string-eq-at u 0 "_XLFN._XLWS.")) (sub u 12 (len u)))
+        ((and (fx> (len u) 6) (string-eq-at u 0 "_XLFN.")) (sub u 6 (len u)))
+        (t u))))
+
+  ;; Parse a column-only token ("A", "$A", "XFD", "$XFD") for whole-column ranges like A:A, returning 1..16384 or -1.
+  (def- parse-col-only ((raw str)) -> i64
+    (let ((n (len raw)))
+      (if (fx= n 0) -1
+        (let ((s0 (if (fx= (byte raw 0) 36) 1 0)))
+          (t/xlsx-name-to-col-slice raw s0 n)))))
+
+  ;; Complete a whole-column range (e.g. A:A or $B:$D -> rows 1..1048576).
+  (def- finish-col-range ((sheet (? str)) (c1 i64) (raw2 str) (nxt i64)) -> PRes
+    (let ((c2 (parse-col-only raw2)))
+      (if (fx< c2 1)
+        (POk (FLit (t/XErr "#NAME?")) nxt)
+        (POk (FRangeExpr sheet 1 (if (fx<= c1 c2) c1 c2) 1048576 (if (fx>= c1 c2) c1 c2)) nxt))))
+
+  ;; Parse a cell ref or whole-column ref token (TIdent), optionally followed by ':ref' into FRefExpr / FRangeExpr.
+  (def- parse-cell-or-range ((toks (vec FTok)) (pos i64) (sheet (? str)) (raw str)) -> PRes
+    (bind (r1 c1 ok1) (t/xlsx-parse-formula-ref raw)
+      (if (not ok1)
+        (let ((col1 (parse-col-only raw)))
+          (if (fx< col1 1)
+            (POk (FLit (t/XErr "#NAME?")) pos)
+            (match (tok-at toks pos)
+              ((TColon)
+               (let ((p1 (fx+ pos 1)))
+                 (match (tok-at toks p1)
+                   ((TIdent raw2) (finish-col-range sheet col1 raw2 (fx+ p1 1)))
+                   (_ (PErr "xlsx: expected column reference after ':'")))))
+              (_ (POk (FLit (t/XErr "#NAME?")) pos)))))
+        (match (tok-at toks pos)
+          ((TColon)
+           (let ((p1 (fx+ pos 1)))
+             (match (tok-at toks p1)
+               ((TIdent raw2)
+                (match (tok-at toks (fx+ p1 1))
+                  ((TBang)
+                   (match (tok-at toks (fx+ p1 2))
+                     ((TIdent raw3) (finish-range sheet r1 c1 raw3 (fx+ p1 3)))
+                     (_ (PErr "xlsx: expected cell reference after '!' in range"))))
+                  (_ (finish-range sheet r1 c1 raw2 (fx+ p1 1)))))
+               ((TQuoted _sh2)
+                (match (tok-at toks (fx+ p1 1))
+                  ((TBang)
+                   (match (tok-at toks (fx+ p1 2))
+                     ((TIdent raw3) (finish-range sheet r1 c1 raw3 (fx+ p1 3)))
+                     (_ (PErr "xlsx: expected cell reference after '!' in range"))))
+                  (_ (PErr "xlsx: expected '!' after quoted sheet name in range"))))
+               (_ (PErr "xlsx: expected cell reference after ':'")))))
+          (_ (POk (FRefExpr (make-fref sheet r1 c1)) pos))))))
+
+  ;; Complete parsing the right endpoint of a range expression, normalizing r1<=r2 and c1<=c2.
+  (def- finish-range ((sheet (? str)) (r1 i64) (c1 i64) (raw2 str) (nxt i64)) -> PRes
+    (bind (r2 c2 ok2) (t/xlsx-parse-formula-ref raw2)
+      (if (not ok2)
+        (POk (FLit (t/XErr "#NAME?")) nxt)
+        (POk (FRangeExpr sheet
+               (if (fx<= r1 r2) r1 r2) (if (fx<= c1 c2) c1 c2)
+               (if (fx>= r1 r2) r1 r2) (if (fx>= c1 c2) c1 c2))
+             nxt))))
+
+  ;; Parse function argument list after '(' until ')', supporting empty arguments like IF(A1,,0).
+  (def- parse-call-args ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64) (acc (list FExpr)))
+    -> (r/Result (pair (list FExpr) i64) str)
+    (match (tok-at toks pos)
+      ((TRParen) (r/Ok (cons (reverse acc) (fx+ pos 1))))
+      (_ (parse-call-arg-item toks pos depth max-d acc))))
+
+  ;; Parse one argument item in a comma-separated function argument list.
+  (def- parse-call-arg-item ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64) (acc (list FExpr)))
+    -> (r/Result (pair (list FExpr) i64) str)
+    (match (tok-at toks pos)
+      ((TComma) (parse-call-arg-item toks (fx+ pos 1) depth max-d (cons (FEmptyArg) acc)))
+      ((TRParen) (r/Ok (cons (reverse (cons (FEmptyArg) acc)) (fx+ pos 1))))
+      (_ (match (parse-cmp toks pos depth max-d)
+           ((PErr e) (r/Err e))
+           ((POk arg nxt)
+            (match (tok-at toks nxt)
+              ((TComma) (parse-call-arg-item toks (fx+ nxt 1) depth max-d (cons arg acc)))
+              ((TRParen) (r/Ok (cons (reverse (cons arg acc)) (fx+ nxt 1))))
+              (_ (r/Err "xlsx: expected ',' or ')' in function call"))))))))
+
+  ;; Parse primary expression: literal, parenthesized expression, function call, or sheet/cell/range ref.
+  (def- parse-primary ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (if (fx> depth max-d)
+      (PErr "xlsx: formula nesting exceeds max-formula-depth")
+      (match (tok-at toks pos)
+        ((TNum v) (POk (FLit (t/XNum v)) (fx+ pos 1)))
+        ((TStr s) (POk (FLit (t/XStr s)) (fx+ pos 1)))
+        ((TBool b) (POk (FLit (t/XBool b)) (fx+ pos 1)))
+        ((TErr ec) (POk (FLit (t/XErr ec)) (fx+ pos 1)))
+        ((TLParen)
+         (match (parse-cmp toks (fx+ pos 1) (fx+ depth 1) max-d)
+           ((PErr e) (PErr e))
+           ((POk inner nxt)
+            (match (tok-at toks nxt)
+              ((TRParen) (POk inner (fx+ nxt 1)))
+              (_ (PErr "xlsx: missing closing ')' in formula"))))))
+        ((TQuoted sh-name)
+         (match (tok-at toks (fx+ pos 1))
+           ((TBang)
+            (match (tok-at toks (fx+ pos 2))
+              ((TIdent raw) (parse-cell-or-range toks (fx+ pos 3) sh-name raw))
+              (_ (PErr "xlsx: expected cell reference after '!'"))))
+           (_ (PErr "xlsx: expected '!' after quoted sheet name"))))
+        ((TIdent raw)
+         (match (tok-at toks (fx+ pos 1))
+           ((TLParen)
+            (match (parse-call-args toks (fx+ pos 2) (fx+ depth 1) max-d nil)
+              ((r/Err e) (PErr e))
+              ((r/Ok res) (POk (FCall (normalize-fn-name raw) (car res)) (cdr res)))))
+           ((TBang)
+            (match (tok-at toks (fx+ pos 2))
+              ((TIdent cell-raw) (parse-cell-or-range toks (fx+ pos 3) raw cell-raw))
+              (_ (PErr "xlsx: expected cell reference after '!'"))))
+           (_ (parse-cell-or-range toks (fx+ pos 1) nil raw))))
+        (_ (PErr "xlsx: unexpected token in formula")))))
+
+  ;; Parse zero or more postfix '%' operators, enforcing max-d to prevent deep AST stack overflow.
+  (def- parse-pct-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (if (op-is? (tok-at toks pos) '%)
+      (if (fx>= depth max-d)
+        (PErr "xlsx: formula nesting exceeds max-formula-depth")
+        (parse-pct-tail toks (FPostfixPct lhs) (fx+ pos 1) (fx+ depth 1) max-d))
+      (POk lhs pos)))
+
+  ;; Parse postfix percent expression.
+  (def- parse-postfix ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (match (parse-primary toks pos depth max-d)
+      ((PErr e) (PErr e))
+      ((POk e1 nxt) (parse-pct-tail toks e1 nxt depth max-d))))
+
+  ;; Parse unary prefix '+' and '-' (in Excel unary binds tighter than '^').
+  (def- parse-unary ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (if (fx> depth max-d)
+      (PErr "xlsx: formula nesting exceeds max-formula-depth")
+      (let ((op (tok-op (tok-at toks pos))))
+        (if (or (eq op '+) (eq op '-))
+          (match (parse-unary toks (fx+ pos 1) (fx+ depth 1) max-d)
+            ((PErr e) (PErr e))
+            ((POk arg nxt) (POk (FUnary op arg) nxt)))
+          (parse-postfix toks pos depth max-d)))))
+
+  ;; Parse left-associative '^' exponentiation chain, bounding AST depth against max-d.
+  (def- parse-pow-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (if (op-is? (tok-at toks pos) '^)
+      (if (fx>= depth max-d)
+        (PErr "xlsx: formula nesting exceeds max-formula-depth")
+        (match (parse-unary toks (fx+ pos 1) (fx+ depth 1) max-d)
+          ((PErr e) (PErr e))
+          ((POk rhs nxt) (parse-pow-tail toks (FBin '^ lhs rhs) nxt (fx+ depth 1) max-d))))
+      (POk lhs pos)))
+
+  ;; Parse '^' exponentiation expression.
+  (def- parse-pow ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (match (parse-unary toks pos depth max-d)
+      ((PErr e) (PErr e))
+      ((POk lhs nxt) (parse-pow-tail toks lhs nxt depth max-d))))
+
+  ;; Parse left-associative '*' and '/' chain, bounding AST depth against max-d.
+  (def- parse-mul-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (let ((op (tok-op (tok-at toks pos))))
+      (if (or (eq op '*) (eq op '/))
+        (if (fx>= depth max-d)
+          (PErr "xlsx: formula nesting exceeds max-formula-depth")
+          (match (parse-pow toks (fx+ pos 1) (fx+ depth 1) max-d)
+            ((PErr e) (PErr e))
+            ((POk rhs nxt) (parse-mul-tail toks (FBin op lhs rhs) nxt (fx+ depth 1) max-d))))
+        (POk lhs pos))))
+
+  ;; Parse '*' and '/' multiplicative expression.
+  (def- parse-mul ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (match (parse-pow toks pos depth max-d)
+      ((PErr e) (PErr e))
+      ((POk lhs nxt) (parse-mul-tail toks lhs nxt depth max-d))))
+
+  ;; Parse left-associative '+' and '-' chain, bounding AST depth against max-d.
+  (def- parse-add-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (let ((op (tok-op (tok-at toks pos))))
+      (if (or (eq op '+) (eq op '-))
+        (if (fx>= depth max-d)
+          (PErr "xlsx: formula nesting exceeds max-formula-depth")
+          (match (parse-mul toks (fx+ pos 1) (fx+ depth 1) max-d)
+            ((PErr e) (PErr e))
+            ((POk rhs nxt) (parse-add-tail toks (FBin op lhs rhs) nxt (fx+ depth 1) max-d))))
+        (POk lhs pos))))
+
+  ;; Parse '+' and '-' additive expression.
+  (def- parse-add ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (match (parse-mul toks pos depth max-d)
+      ((PErr e) (PErr e))
+      ((POk lhs nxt) (parse-add-tail toks lhs nxt depth max-d))))
+
+  ;; Parse left-associative '&' string concatenation chain, bounding AST depth against max-d.
+  (def- parse-cat-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (if (op-is? (tok-at toks pos) '&)
+      (if (fx>= depth max-d)
+        (PErr "xlsx: formula nesting exceeds max-formula-depth")
+        (match (parse-add toks (fx+ pos 1) (fx+ depth 1) max-d)
+          ((PErr e) (PErr e))
+          ((POk rhs nxt) (parse-cat-tail toks (FBin '& lhs rhs) nxt (fx+ depth 1) max-d))))
+      (POk lhs pos)))
+
+  ;; Parse '&' string concatenation expression.
+  (def- parse-cat ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (match (parse-add toks pos depth max-d)
+      ((PErr e) (PErr e))
+      ((POk lhs nxt) (parse-cat-tail toks lhs nxt depth max-d))))
+
+  ;; True iff symbol op is an Excel comparison operator (=, <>, <, <=, >, >=).
+  (def- cmp-op? ((op sym)) -> bool
+    (or (eq op '=) (eq op '<>) (eq op '<) (eq op '<=) (eq op '>) (eq op '>=)))
+
+  ;; Parse left-associative comparison chain, bounding AST depth against max-d.
+  (def- parse-cmp-tail ((toks (vec FTok)) (lhs FExpr) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (let ((op (tok-op (tok-at toks pos))))
+      (if (cmp-op? op)
+        (if (fx>= depth max-d)
+          (PErr "xlsx: formula nesting exceeds max-formula-depth")
+          (match (parse-cat toks (fx+ pos 1) (fx+ depth 1) max-d)
+            ((PErr e) (PErr e))
+            ((POk rhs nxt) (parse-cmp-tail toks (FBin op lhs rhs) nxt (fx+ depth 1) max-d))))
+        (POk lhs pos))))
+
+  ;; Parse comparison expression (top-level expression entry point).
+  (def- parse-cmp ((toks (vec FTok)) (pos i64) (depth i64) (max-d i64)) -> PRes
+    (match (parse-cat toks pos depth max-d)
+      ((PErr e) (PErr e))
+      ((POk lhs nxt) (parse-cmp-tail toks lhs nxt depth max-d))))
+
+  ;; Parse an Excel formula string (with or without leading '=') into FExpr under max-depth.
+  (def xlsx-parse-formula-ast ((src str) (max-depth i64)) -> (r/Result FExpr str)
+    (let* ((n (len src))
+           (md (cond ((fx< max-depth 1) 1) ((fx> max-depth 512) 512) (t max-depth))))
+      (if (fx> n (max-formula-bytes))
+        (r/Err "xlsx: formula exceeds maximum byte length")
+        (let* ((start0 (skip-ws src 0 n))
+               (start (if (fx= (peek src start0 n) 61) (fx+ start0 1) start0)))
+          (match (tokenize-loop src start n 0 nil)
+            ((r/Err e) (r/Err e))
+            ((r/Ok toks)
+             (match (parse-cmp toks 0 0 md)
+               ((PErr e) (r/Err e))
+               ((POk expr nxt)
+                (match (tok-at toks nxt)
+                  ((TEof) (r/Ok expr))
+                  (_ (r/Err "xlsx: unexpected trailing token in formula"))))))))))))

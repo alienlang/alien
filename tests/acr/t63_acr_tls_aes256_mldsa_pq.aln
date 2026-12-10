@@ -1,0 +1,501 @@
+;;; tests/acr/t63_acr_tls_aes256_mldsa_pq.aln -- TLS_AES_256_GCM_SHA384, ML-DSA CertificateVerify, default PQ groups
+;;; Verifies, pure Alien and against live OpenSSL 3.5+ in both directions:
+;;;   1. TLS_AES_256_GCM_SHA384 (0x1302): full handshake, bidirectional KeyUpdate, PSK resumption, and strict
+;;;      ticket cipher binding (a 0x1302 ticket never resumes a 0x1303 or 0x1301 handshake, a forged suite field
+;;;      falls back to a full handshake).
+;;;   2. ML-DSA-44/65/87 server certificates and CertificateVerify (0x0904/0x0905/0x0906, empty ML-DSA context),
+;;;      CA path validation of ML-DSA-signed certificates, an untrusted ML-DSA CA rejected, and ML-DSA mTLS.
+;;;   3. Default clients offer X25519MLKEM768 then X25519 shares: they negotiate the hybrid with PQ-only servers and
+;;;      fall back to X25519-only servers (Alien and openssl s_server -groups X25519) with no HelloRetryRequest.
+;;;   4. SecretBuf handshake lifecycle (lib/acr_tls_vault.aln): a single-use vaulted ephemeral seed drives the
+;;;      X25519MLKEM768 / X25519 shares of an AES-256-GCM + ML-DSA-65 handshake and is wiped before connecting, the
+;;;      SHA-384 traffic and resumption secrets are vaulted, and acr-tls-scrub-conn! unmaps every vault and returns
+;;;      a scrubbed handle; a malformed 'ephemeral-seed is refused before connecting.
+;;; Run: build/alien --acr --strict-types -O1 --lib-dir lib --file tests/acr/t63_acr_tls_aes256_mldsa_pq.aln --bin /tmp/t && /tmp/t
+
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import result :as r)
+(import x509_pqc :as pqc)
+(import pem :as pem)
+(import acr_tls_vault :as tv)
+(import crypto_secret :as cs)
+
+;; Abort with a diagnostic when ok is false, printing each passing check.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "  [ok] " label)) t) (error (cat "t63_acr_tls_aes256_mldsa_pq FAIL: " label))))
+
+;; Unwrap a required value or fail with label.
+(def- (need v) ((label str) (value (? v))) -> v
+  (if (null value) (error (cat "t63_acr_tls_aes256_mldsa_pq FAIL: " label)) value))
+
+;; Unwrap an Ok result or fail with its error.
+(def- ok-str ((label str) (res (r/Result str str))) -> str
+  (match res
+    ((r/Ok v) v)
+    ((r/Err e) (error (cat "t63_acr_tls_aes256_mldsa_pq FAIL: " label ": " e)))))
+
+;; True when needle occurs in hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; ---------------------------------------------------------------------------
+;; ML-DSA self-signed certificates (DER builders)
+;; ---------------------------------------------------------------------------
+
+;; Canonical DER length octets for lengths below 64 KiB.
+(def- der-len ((n i64)) -> str
+  (cond
+    ((fx< n 128) (bytes-byte n))
+    ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
+    (t (cat (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255))))))
+
+;; One DER TLV with a single identifier octet.
+(def- tlv ((tag i64) (body str)) -> str
+  (cat (bytes-byte tag) (der-len (len body)) body))
+
+;; Three-byte OID body 2.5.x.y.
+(def- oid3 ((a i64) (b i64) (c i64)) -> str
+  (tlv 6 (cat (bytes-byte a) (bytes-byte b) (bytes-byte c))))
+
+;; X.509 extensions: SAN DNS:cn + IP:127.0.0.1, and critical basicConstraints CA:TRUE (a self-signed anchor).
+(def- cert-exts ((cn str)) -> str
+  (let ((san (tlv 48 (cat (oid3 85 29 17)
+                          (tlv 4 (tlv 48 (cat (tlv 130 cn) (tlv 135 (cat (bytes-byte 127) (bytes-byte 0) (bytes-byte 0)
+                                                                       (bytes-byte 1)))))))))
+        (bc (tlv 48 (cat (oid3 85 29 19) (tlv 1 (bytes-byte 255)) (tlv 4 (tlv 48 (tlv 1 (bytes-byte 255))))))))
+    (tlv 163 (tlv 48 (cat san bc)))))
+
+;; Self-signed ML-DSA-level certificate for cn from a 32-byte seed, as (cert-der . seed), signed with x509_pqc.
+(def- mldsa-cert ((level i64) (cn str) (seed str)) -> (pair str str)
+  (let* ((k (match (pqc/mldsa-key-from-seed level seed)
+              ((r/Ok k) k)
+              ((r/Err e) (error (cat "t63 FAIL: ML-DSA keygen: " e)))))
+         (alg (pqc/mldsa-alg-id-der level))
+         (spki (ok-str "spki" (pqc/mldsa-spki-encode level (pqc/mldsaprivkey-pk k))))
+         (name (tlv 48 (tlv 49 (tlv 48 (cat (oid3 85 4 3) (tlv 12 cn))))))
+         (validity (tlv 48 (cat (tlv 23 "240101000000Z") (tlv 23 "340101000000Z"))))
+         (tbs (tlv 48 (cat (tlv 160 (tlv 2 (bytes-byte 2))) (tlv 2 (bytes-byte level)) alg name validity name spki
+                           (cert-exts cn))))
+         (sig (ok-str "sign tbs" (pqc/mldsa-sign-tbs k tbs ""))))
+    (cons (tlv 48 (cat tbs alg (tlv 3 (cat (bytes-byte 0) sig)))) seed)))
+
+;; PEM text of a certificate DER.
+(def- cert-pem ((der str)) -> str
+  (ok-str "pem" (pem/pem-encode "CERTIFICATE" der)))
+
+;; ---------------------------------------------------------------------------
+;; In-process echo server and client round trips
+;; ---------------------------------------------------------------------------
+
+;; Echo every application record of one connection as "echo:" + data until close_notify or failure.
+(def- echo-conn ((c tls/TLSConnection)) -> bool !io
+  (let ((rd (tls/acr-tls-read c 20000)))
+    (cond
+      ((null rd) nil)
+      ((not (stringp (cdr rd))) (tls/acr-tls-close (car rd)))
+      (t
+       (let ((c2 (tls/acr-tls-write (car rd) (cat "echo:" (cdr rd)))))
+         (if (null c2) nil (echo-conn c2)))))))
+
+;; Serve n handshakes with cfg, echoing each, then send parent one tag per connection: "F<suite>" for a full
+;; handshake, "R<suite>" for a resumed one, "fail" when the handshake failed.
+(def- echo-server ((lfd i64) (cfg tls/TLSServerCfg) (n i64) (acc (list str)) (parent (pid (list str))))
+  -> bool (!io !fs-ro !actors)
+  (if (fx<= n 0) (progn (send parent (reverse acc)) t)
+    (let* ((fd (net/acr-tcp-accept lfd 60000))
+           (c (if (null fd) nil (tls/acr-tls-accept-fd-opts fd cfg 60000)))
+           (tag (if (null c) "fail" (cat (if (tls/acr-tls-resumed c) "R" "F") (str (tls/acr-tls-cipher c))))))
+      (if (null c) nil (echo-conn c))
+      (echo-server lfd cfg (fx- n 1) (cons tag acc) parent))))
+
+;; Spawn an echo server for n connections on a fresh listener; returns (listener fd . port).
+(def- start-echo ((cfg tls/TLSServerCfg) (n i64)) -> (pair i64 i64) (!io !fs-ro !actors)
+  (let* ((lr (need "listen" (net/acr-tcp-listen 0))) (lfd (car lr)) (parent (self)))
+    (spawn (lambda () (echo-server lfd cfg n nil parent)) nil)
+    lr))
+
+;; Collect the server's connection tags and close its listener.
+(def- finish-echo ((lfd i64)) -> (list str) (!io !actors)
+  (let (((tags (list str)) (recv)))
+    (net/acr-tcp-close lfd)
+    tags))
+
+;; One client session: write "m1", optionally a KeyUpdate requesting the peer's, then "m2"; returns
+;; #(cipher resumed replies ticket), cipher 0 when the handshake failed and replies "" when any I/O failed.
+(def- client-rt ((port i64) (opts (map sym str)) (ku bool)) -> (tuple i64 bool str str) (!io !fs-ro)
+  (let ((c0 (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" opts)))
+    (if (null c0) (vec 0 nil "" "")
+      (let* ((cipher (tls/acr-tls-cipher c0)) (resumed (tls/acr-tls-resumed c0))
+             (c1 (tls/acr-tls-write c0 "m1"))
+             (r1 (if (null c1) nil (tls/acr-tls-read c1 20000)))
+             (c2 (cond ((null r1) nil) (ku (tls/acr-tls-key-update (car r1) t)) (t (car r1))))
+             (c3 (if (null c2) nil (tls/acr-tls-write c2 "m2")))
+             (r2 (if (null c3) nil (tls/acr-tls-read c3 20000)))
+             (t1 (if (or (null r1) (not (stringp (cdr r1)))) "" (cdr r1)))
+             (t2 (if (or (null r2) (not (stringp (cdr r2)))) "" (cdr r2)))
+             (ok (and (not (equal t1 "")) (not (equal t2 "")))))
+        (if (null r2) (vec cipher resumed "" "")
+          (let ((tkt (tls/acr-tls-take-ticket (car r2))))
+            (tls/acr-tls-close (car r2))
+            (vec cipher resumed (if ok (cat t1 "|" t2) "") tkt)))))))
+
+;; Flip one byte of s at idx.
+(def- flip-at ((s str) (idx i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte (fxxor (byte s idx) 1)) (sub s (fx+ idx 1) (len s))))
+
+;; Overwrite the u16 suite field of a client ticket blob (32-byte scope, then "ACT1", then the suite).
+(def- forge-suite ((tkt str) (suite i64)) -> str
+  (cat (sub tkt 0 36) (bytes-byte (fxshr suite 8)) (bytes-byte (fxand suite 255)) (sub tkt 38 (len tkt))))
+
+;; ---------------------------------------------------------------------------
+;; 1. TLS_AES_256_GCM_SHA384 (pure Alien)
+;; ---------------------------------------------------------------------------
+
+;; Full, KeyUpdate and resumed AES-256-GCM sessions plus ticket suite binding against an Alien server that follows the
+;; client's suite order.
+(def- test-aes256-alien () -> bool (!io !fs-ro !actors)
+  (let* ((cs (tls/acr-tls-self-signed-cert))
+         (cfg (need "server cfg" (tls/acr-tls-server-cfg-opts (car cs) (cdr cs)
+                                   (map 'ticket-key "t63-aes256-ticket-key" 'ticket-lifetime "3600"))))
+         (lr (start-echo cfg 8)) (port (cdr lr))
+         (o256 (map 'cipher-pref "aes256gcm" 'insecure-skip-verify "true"))
+         (r1 (client-rt port o256 t))
+         (t256 (at r1 3))
+         (r2 (client-rt port (put o256 'session-ticket t256) t))
+         ;; Client blob: scope 32, "ACT1", suite, received-at, lifetime, age-add, 48-byte PSK (bytes 54..102),
+         ;; ALPN and ticket lengths, then the sealed server ticket from byte 108.
+         (r3 (client-rt port (put o256 'session-ticket (flip-at t256 120)) nil))
+         (r3b (client-rt port (put o256 'session-ticket (flip-at t256 97)) nil))
+         (r4 (client-rt port (map 'insecure-skip-verify "true" 'session-ticket t256) nil))
+         (r5 (client-rt port (map 'cipher-pref "aes128gcm" 'insecure-skip-verify "true") nil))
+         (r6 (client-rt port (put o256 'session-ticket (at r5 3)) nil))
+         (r7 (client-rt port (map 'cipher-pref "aes128gcm" 'insecure-skip-verify "true"
+                                  'session-ticket (forge-suite t256 4865)) nil))
+         (tags (finish-echo (car lr))))
+    (check "AES-256-GCM full handshake negotiates 0x1302" (and (fx= (at r1 0) 4866) (not (at r1 1))))
+    (check "AES-256-GCM echo across a bidirectional KeyUpdate" (equal (at r1 2) "echo:m1|echo:m2"))
+    (check "AES-256-GCM server issued a SHA-384 ticket" (fx> (len t256) 100))
+    (check "AES-256-GCM PSK resumption (48-byte PSK and binder)" (and (fx= (at r2 0) 4866) (at r2 1)))
+    (check "AES-256-GCM resumed echo across a KeyUpdate" (equal (at r2 2) "echo:m1|echo:m2"))
+    (check "tampered AES-256-GCM ticket falls back to a full handshake" (and (fx= (at r3 0) 4866) (not (at r3 1))))
+    (check "wrong 48-byte PSK (bad binder) aborts the handshake" (fx= (at r3b 0) 0))
+    (check "0x1302 ticket never resumes a ChaCha20-Poly1305 handshake" (and (fx= (at r4 0) 4867) (not (at r4 1))))
+    (check "0x1301 ticket is not offered to an AES-256-GCM-only client" (and (fx= (at r6 0) 4866) (not (at r6 1))))
+    (check "ticket with a forged 0x1301 suite field falls back" (and (fx= (at r7 0) 4865) (not (at r7 1))))
+    (check "server saw resumption only for the matching ticket"
+      (equal tags (list "F4866" "R4866" "F4866" "fail" "F4867" "F4865" "F4866" "F4865")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. ML-DSA certificates and CertificateVerify (pure Alien)
+;; ---------------------------------------------------------------------------
+
+;; One ML-DSA-level server: a client trusting its certificate authenticates it (path, SAN and CertificateVerify),
+;; a client trusting a different ML-DSA key with the same name is refused.
+(def- test-mldsa-level ((level i64) (pref str)) -> bool (!io !fs-ro !actors)
+  (let* ((lv (str level))
+         (leaf (mldsa-cert level "localhost" (sha256 (cat "t63-server-" lv))))
+         (other (mldsa-cert level "localhost" (sha256 (cat "t63-other-" lv))))
+         (cfg (need "mldsa cfg" (tls/acr-tls-server-cfg-opts (car leaf) (cdr leaf)
+                                  (map 'key-kind (cat "mldsa" lv) 'cipher-pref pref))))
+         (lr (start-echo cfg 2)) (port (cdr lr))
+         (good (client-rt port (map 'ca-pem (cert-pem (car leaf))) nil))
+         (bad (client-rt port (map 'ca-pem (cert-pem (car other))) nil))
+         (tags (finish-echo (car lr))))
+    (check (cat "ML-DSA-" lv " server certificate + CertificateVerify authenticate")
+      (and (fx> (at good 0) 0) (equal (at good 2) "echo:m1|echo:m2")))
+    (check (cat "ML-DSA-" lv " certificate from an untrusted ML-DSA key is rejected") (fx= (at bad 0) 0))
+    (check (cat "ML-DSA-" lv " server tags") (equal (car tags) (cat "F" (str (at good 0)))))
+    t))
+
+;; ML-DSA-44 mutual TLS: a client ML-DSA certificate is verified for clientAuth; a client without one is refused.
+(def- test-mldsa-mtls () -> bool (!io !fs-ro !actors)
+  (let* ((srv (mldsa-cert 65 "localhost" (sha256 "t63-mtls-server")))
+         (cli (mldsa-cert 44 "client" (sha256 "t63-mtls-client")))
+         (cfg (need "mtls cfg" (tls/acr-tls-server-cfg-opts (car srv) (cdr srv)
+                                 (map 'key-kind "mldsa65" 'client-ca-pem (cert-pem (car cli)) 'require-client-cert "true"))))
+         (lr (start-echo cfg 2)) (port (cdr lr))
+         (base (map 'ca-pem (cert-pem (car srv)) 'cipher-pref "aes256gcm"))
+         (with-id (client-rt port (put (put (put base 'client-cert-der (car cli)) 'client-key (cdr cli))
+                                    'client-key-kind "mldsa44") nil))
+         (no-id (client-rt port base nil))
+         (tags (finish-echo (car lr))))
+    (check "ML-DSA-44 client certificate authenticates to an ML-DSA-65 server" (equal (at with-id 2) "echo:m1|echo:m2"))
+    (check "client without a certificate is refused when one is required" (equal (at no-id 2) ""))
+    (check "mTLS server tags" (equal tags (list "F4866" "fail")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Default X25519MLKEM768 key exchange (pure Alien)
+;; ---------------------------------------------------------------------------
+
+;; A default client reaches an X25519MLKEM768-only server and an X25519-only server alike.
+(def- test-default-groups () -> bool (!io !fs-ro !actors)
+  (let* ((cs (tls/acr-tls-self-signed-cert))
+         (pq (need "pq cfg" (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'groups "x25519mlkem768"))))
+         (cl (need "x25519 cfg" (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'groups "x25519"))))
+         (opts (map 'insecure-skip-verify "true"))
+         (l1 (start-echo pq 2))
+         (d1 (client-rt (cdr l1) opts nil))
+         (x1 (client-rt (cdr l1) (put opts 'groups "x25519") nil))
+         (g1 (finish-echo (car l1)))
+         (l2 (start-echo cl 1))
+         (d2 (client-rt (cdr l2) opts nil))
+         (g2 (finish-echo (car l2))))
+    (check "default client negotiates X25519MLKEM768 with a PQ-only Alien server" (equal (at d1 2) "echo:m1|echo:m2"))
+    (check "explicit X25519-only client still cannot reach the PQ-only server" (fx= (at x1 0) 0))
+    (check "default client falls back to an X25519-only Alien server" (equal (at d2 2) "echo:m1|echo:m2"))
+    (check "default-group server tags" (and (equal (car g1) "F4867") (equal g2 (list "F4867"))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 4. Live OpenSSL 3.5+ interop
+;; ---------------------------------------------------------------------------
+
+;; Run a /bin/sh command line, returning (exit . stdout).
+(def- sh-run ((cmd str)) -> (pair i64 str) (!io !exec)
+  (let ((rr (sys-exec (list "/bin/sh" "-c" cmd) "")))
+    (cons (car rr) (car (cdr rr)))))
+
+;; Shell steps that print each line to s_client's stdin, then poll out (up to 60 s) until its expected reply
+;; appears, so slow handshakes (ML-DSA signing under qemu) never race a fixed sleep.
+(def- feed-steps ((out str) (steps (list (pair str str)))) -> str
+  (if (null steps) ""
+    (cat "printf '" (car (car steps)) "\\n'; i=0; while [ $i -lt 600 ] && ! grep -q '" (cdr (car steps)) "' " out
+         " 2>/dev/null; do sleep 0.1; i=$((i+1)); done; " (feed-steps out (cdr steps)))))
+
+;; Run s_client command sc, feeding steps through feed-steps; returns (rc . combined output).
+(def- sc-run ((sc str) (out str) (steps (list (pair str str)))) -> (pair i64 str) (!io !exec)
+  (sh-run (cat "rm -f " out "; (" (feed-steps out steps) ") | " sc " > " out " 2>&1; rc=$?; cat " out "; exit $rc")))
+
+;; Read OpenSSL's "ACCEPT 127.0.0.1:<port>" readiness line.
+(def- server-port ((proc i64) (remaining i64)) -> i64 !exec
+  (if (fx= remaining 0) (error "t63_acr_tls_aes256_mldsa_pq FAIL: openssl readiness timeout")
+    (let ((line (proc-read-line proc)) (prefix "ACCEPT 127.0.0.1:"))
+      (cond
+        ((null line) (error "t63_acr_tls_aes256_mldsa_pq FAIL: openssl s_server exited"))
+        ((fx= (string-find line prefix 0) 0) (int (sub line (len prefix) (len line))))
+        (t (server-port proc (fx- remaining 1)))))))
+
+;; Read application data until close_notify, EOF or failure, accumulating at most n records.
+(def- read-all ((c tls/TLSConnection) (acc str) (n i64)) -> (pair tls/TLSConnection str) !io
+  (if (fx<= n 0) (cons c acc)
+    (let ((rd (tls/acr-tls-read c 20000)))
+      (cond
+        ((null rd) (cons c acc))
+        ((not (stringp (cdr rd))) (cons (car rd) acc))
+        (t (read-all (car rd) (cat acc (cdr rd)) (fx- n 1)))))))
+
+;; One HTTP GET to an openssl s_server -www page, optionally after a KeyUpdate requesting the server's; returns
+;; #(cipher resumed page ticket), cipher 0 when the handshake failed.
+(def- www-get ((port i64) (opts (map sym str)) (ku bool)) -> (tuple i64 bool str str) (!io !fs-ro)
+  (let ((c0 (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" opts)))
+    (if (null c0)
+      (vec 0 nil "" "")
+      (let* ((c1 (if ku (need "www key update" (tls/acr-tls-key-update c0 t)) c0))
+             (c2 (need "www write" (tls/acr-tls-write c1 "GET / HTTP/1.0\r\n\r\n")))
+             (got (read-all c2 "" 64))
+             (tkt (tls/acr-tls-take-ticket (car got))))
+        ;; Close our side too: the single-threaded s_server accepts the next connection only after this one ends.
+        (tls/acr-tls-close (car got))
+        (vec (tls/acr-tls-cipher c0) (tls/acr-tls-resumed c0) (cdr got) tkt)))))
+
+;; Start openssl s_server -www for naccept connections with extra arguments; returns (proc . port).
+(def- start-s-server ((cert str) (key str) (extra (list str)) (naccept i64)) -> (pair i64 i64) !exec
+  (let ((srv (proc-spawn (append (list "/usr/bin/timeout" "120" "/usr/bin/openssl" "s_server" "-accept" "127.0.0.1:0"
+                                       "-cert" cert "-key" key "-tls1_3" "-naccept" (str naccept) "-www")
+                                 extra))))
+    (cons srv (server-port srv 20))))
+
+;; Alien client against openssl s_server restricted to TLS_AES_256_GCM_SHA384: full handshake with a KeyUpdate, then
+;; PSK resumption with the captured ticket.
+(def- ossl-server-aes256 ((dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((s (start-s-server (cat dir "/ed.pem") (cat dir "/ed.key") (list "-ciphersuites" "TLS_AES_256_GCM_SHA384") 2))
+         (opts (map 'ca-pem (cat dir "/ed.pem") 'cipher-pref "aes256gcm"))
+         (g1 (www-get (cdr s) opts t))
+         (g2 (www-get (cdr s) (put opts 'session-ticket (at g1 3)) nil)))
+    (proc-wait (car s))
+    (check "Alien -> s_server TLS_AES_256_GCM_SHA384 full handshake + KeyUpdate"
+      (and (fx= (at g1 0) 4866) (not (at g1 1)) (has-sub (at g1 2) "HTTP/1.0 200")
+           (has-sub (at g1 2) "Cipher is TLS_AES_256_GCM_SHA384")))
+    (check "Alien -> s_server captured a SHA-384 ticket" (fx> (len (at g1 3)) 100))
+    (check "Alien -> s_server TLS_AES_256_GCM_SHA384 PSK resumption"
+      (and (fx= (at g2 0) 4866) (at g2 1) (has-sub (at g2 2) "Reused, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384")))
+    t))
+
+;; openssl s_client restricted to TLS_AES_256_GCM_SHA384 against an Alien echo server: data around a "K" KeyUpdate
+;; (update requested), then -sess_in resumption.
+(def- ossl-client-aes256 ((dir str)) -> bool (!io !fs-ro !exec !actors)
+  (let* ((cs (tls/acr-tls-self-signed-cert))
+         (cfg (need "ossl cfg" (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'ticket-key "t63-ossl-ticket-key"))))
+         (lr (start-echo cfg 2))
+         (sc (cat "/usr/bin/timeout 90 /usr/bin/openssl s_client -connect 127.0.0.1:" (str (cdr lr))
+                  " -tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384 -servername localhost"))
+         (o1 (sc-run (cat sc " -sess_out " dir "/sess256.pem") (cat dir "/o1.txt")
+               (list (cons "hello1" "echo:hello1") (cons "K" "KEYUPDATE") (cons "hello2" "echo:hello2"))))
+         (o2 (sc-run (cat sc " -sess_in " dir "/sess256.pem") (cat dir "/o2.txt") (list (cons "hello3" "echo:hello3"))))
+         (tags (finish-echo (car lr))))
+    (check "s_client -> Alien TLS_AES_256_GCM_SHA384 full handshake"
+      (and (has-sub (cdr o1) "Cipher is TLS_AES_256_GCM_SHA384") (has-sub (cdr o1) "echo:hello1")))
+    (check "s_client -> Alien KeyUpdate (update_requested) and echo under the new keys"
+      (and (has-sub (cdr o1) "KEYUPDATE") (has-sub (cdr o1) "echo:hello2")))
+    (check "s_client -> Alien TLS_AES_256_GCM_SHA384 PSK resumption"
+      (and (has-sub (cdr o2) "Reused, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384") (has-sub (cdr o2) "echo:hello3")))
+    (check "Alien server saw full then resumed 0x1302" (equal tags (list "F4866" "R4866")))
+    t))
+
+;; Alien client against openssl s_server presenting an OpenSSL-generated ML-DSA-level certificate, trusted as its CA.
+;; Pass -sigalgs explicitly so system OpenSSL crypto-policies that omit ML-DSA from default SignatureAlgorithms still negotiate it.
+(def- ossl-server-mldsa ((dir str) (lv str) (pref str)) -> bool (!io !fs-ro !exec)
+  (let* ((s (start-s-server (cat dir "/ml" lv ".pem") (cat dir "/ml" lv ".key") (list "-sigalgs" (cat "mldsa" lv)) 1))
+         (g (www-get (cdr s) (map 'ca-pem (cat dir "/ml" lv ".pem") 'cipher-pref pref) nil)))
+    (proc-wait (car s))
+    (check (cat "Alien -> s_server ML-DSA-" lv " certificate + CertificateVerify" (if (equal pref "") "" (cat " (" pref ")")))
+      (and (fx> (at g 0) 0) (has-sub (at g 2) "HTTP/1.0 200")))
+    t))
+
+;; openssl s_client verifying an Alien server that signs with the OpenSSL-generated ML-DSA-level PKCS #8 key.
+(def- ossl-client-mldsa ((dir str) (lv str)) -> bool (!io !fs-ro !exec !actors)
+  (let* ((pemf (cat dir "/ml" lv ".pem"))
+         (cert (car (need "ml cert" (let ((l (tls/acr-tls-parse-pem (read-file pemf)))) (if (null l) nil l)))))
+         (key (need "ml key" (tls/acr-tls-parse-ec-key (read-file (cat dir "/ml" lv ".key")))))
+         (cfg (need "ml cfg" (tls/acr-tls-server-cfg-opts cert (cdr key) (map 'key-kind (cat "mldsa" lv)))))
+         (lr (start-echo cfg 1))
+         (o (sc-run (cat "/usr/bin/timeout 90 /usr/bin/openssl s_client -connect 127.0.0.1:" (str (cdr lr))
+                         " -tls1_3 -sigalgs mldsa" lv " -CAfile " pemf " -verify_return_error -servername localhost")
+              (cat dir "/oml" lv ".txt") (list (cons "hello-mldsa" "echo:hello-mldsa"))))
+         (tags (finish-echo (car lr))))
+    (check (cat "PKCS #8 ML-DSA-" lv " key parses as mldsa" lv)
+      (eq (car key)
+        (cond
+          ((equal lv "44") 'mldsa44)
+          ((equal lv "65") 'mldsa65)
+          (t 'mldsa87))))
+    (check (cat "s_client -> Alien ML-DSA-" lv " CertificateVerify verified")
+      (and (has-sub (cdr o) (cat "Peer signature type: mldsa" lv)) (has-sub (cdr o) "Verification: OK")
+           (has-sub (cdr o) "echo:hello-mldsa")))
+    (check (cat "Alien ML-DSA-" lv " server tags") (fx= (len tags) 1))
+    t))
+
+;; Default Alien clients against openssl s_server limited to X25519MLKEM768, to X25519, and with OpenSSL's defaults.
+(def- ossl-default-groups ((dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((cert (cat dir "/ed.pem")) (key (cat dir "/ed.key")) (opts (map 'ca-pem cert))
+         (s1 (start-s-server cert key (list "-groups" "X25519MLKEM768") 1))
+         (g1 (www-get (cdr s1) opts nil))
+         (_w1 (proc-wait (car s1)))
+         (s2 (start-s-server cert key (list "-groups" "X25519") 1))
+         (g2 (www-get (cdr s2) opts nil))
+         (_w2 (proc-wait (car s2)))
+         (s3 (start-s-server cert key nil 1))
+         (g3 (www-get (cdr s3) opts nil)))
+    (proc-wait (car s3))
+    (check "default client negotiates with openssl s_server -groups X25519MLKEM768" (has-sub (at g1 2) "HTTP/1.0 200"))
+    (check "default client falls back to openssl s_server -groups X25519" (has-sub (at g2 2) "HTTP/1.0 200"))
+    (check "default client against openssl s_server defaults" (has-sub (at g3 2) "HTTP/1.0 200"))
+    (check "default client advertises supported_groups X25519MLKEM768 then X25519"
+      (has-sub (at g3 2) "Supported groups: X25519MLKEM768:x25519\n"))
+    (check "client signature_algorithms advertise ML-DSA-44/65/87"
+      (has-sub (at g3 2) "id-ml-dsa-44:id-ml-dsa-65:id-ml-dsa-87"))
+    t))
+
+;; Generate the OpenSSL Ed25519 and ML-DSA-44/65/87 self-signed certificates into dir (notBefore backdated 1h).
+(def- gen-script ((dir str)) -> str
+  (cat "set -e; cd " dir "; "
+       "NB=$(date -u -d '1 hour ago' +%Y%m%d%H%M%SZ 2>/dev/null || date -u -v-1H +%Y%m%d%H%M%SZ 2>/dev/null || true); "
+       "NA=$(date -u -d '+2 days' +%Y%m%d%H%M%SZ 2>/dev/null || date -u -v+2d +%Y%m%d%H%M%SZ 2>/dev/null || true); "
+       "if [ -n \"$NB\" ] && [ -n \"$NA\" ]; then WIN=\"-not_before $NB -not_after $NA\"; else WIN='-days 2'; fi; "
+       "openssl req -x509 -newkey ed25519 -nodes -subj /CN=localhost -addext subjectAltName=DNS:localhost,IP:127.0.0.1 "
+       "-keyout ed.key -out ed.pem $WIN 2>/dev/null; "
+       "for l in 44 65 87; do openssl req -x509 -newkey mldsa$l -nodes -subj /CN=localhost "
+       "-addext subjectAltName=DNS:localhost,IP:127.0.0.1 -keyout ml$l.key -out ml$l.pem $WIN 2>/dev/null; done"))
+
+;; Run the OpenSSL checks when openssl 3.5+ with ML-DSA and ML-KEM, timeout and mktemp exist, else report [SKIP].
+(def- run-openssl () -> bool (!io !fs !fs-ro !exec !actors)
+  (let ((avail (sh-run (cat "test -x /usr/bin/openssl && test -x /usr/bin/timeout && test -x /usr/bin/mktemp && "
+                            "openssl list -kem-algorithms | grep -qi mlkem768 && "
+                            "openssl list -signature-algorithms | grep -qi mldsa65"))))
+    (if (not (fx= (car avail) 0))
+      (progn (print "[SKIP] t63_acr_tls_aes256_mldsa_pq OpenSSL interop: openssl 3.5+ with ML-DSA/ML-KEM not found") t)
+      (let* ((mk (sh-run "/usr/bin/mktemp -d /tmp/acr-t63-tls.XXXXXXXX"))
+             (dir (sub (cdr mk) 0 (fx- (len (cdr mk)) 1))))
+        (check "generate OpenSSL Ed25519 and ML-DSA-44/65/87 certificates" (fx= (car (sh-run (gen-script dir))) 0))
+        (ossl-server-aes256 dir)
+        (ossl-client-aes256 dir)
+        (ossl-server-mldsa dir "44" "")
+        (ossl-server-mldsa dir "65" "aes256gcm")
+        (ossl-server-mldsa dir "87" "")
+        (ossl-client-mldsa dir "44")
+        (ossl-client-mldsa dir "65")
+        (ossl-client-mldsa dir "87")
+        (ossl-default-groups dir)
+        (sh-run (cat "rm -rf " dir))
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; 4. SecretBuf handshake lifecycle (pure Alien)
+;; ---------------------------------------------------------------------------
+
+;; True when /proc/self/maps lists a mapping starting at addr (lowercase hex without leading zeros).
+(def- mapped-p ((addr i64)) -> bool !fs-ro
+  (has-sub (cat "\n" (read-file "/proc/self/maps")) (cat "\n" (addr-hex addr "") "-")))
+
+;; Lowercase hex digits of a positive address.
+(def- addr-hex ((a i64) (acc str)) -> str
+  (if (fx= a 0) (if (equal acc "") "0" acc)
+    (addr-hex (fxshr a 4) (cat (sub "0123456789abcdef" (fxand a 15) (fx+ (fxand a 15) 1)) acc))))
+
+;; Vaulted ephemeral seed, vaulted session secrets and acr-tls-scrub-conn! against an AES-256 + ML-DSA-65 server.
+(def- test-secret-vault () -> bool (!io !fs-ro !actors !ffi)
+  (let* ((leaf (mldsa-cert 65 "localhost" (sha256 "t63-vault-server")))
+         (cfg (need "vault cfg" (tls/acr-tls-server-cfg-opts (car leaf) (cdr leaf)
+                                  (map 'key-kind "mldsa65" 'cipher-pref "aes256gcm" 'ticket-key "t63-vault-ticket-key"))))
+         (lr (start-echo cfg 2)) (port (cdr lr))
+         (opts (map 'ca-pem (cert-pem (car leaf))))
+         (bad (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (put opts 'ephemeral-seed "short")))
+         (ev (tv/acr-tls-ephemeral-vault-new))
+         (ev-addr (cs/secret-addr ev))
+         (c0 (need "vault connect" (tv/acr-tls-connect-vault "127.0.0.1" port "localhost" opts ev)))
+         (retired (and (cs/secret-retired-p ev) (fx= (cs/secret-retired-residue ev) 0)))
+         (c1 (need "vault write" (tls/acr-tls-write c0 "vault")))
+         (r1 (need "vault read" (tls/acr-tls-read c1 20000)))
+         (echo-ok (and (stringp (cdr r1)) (equal (cdr r1) "echo:vault")))
+         (sv (tv/acr-tls-secrets-vault (car r1)))
+         (sv-addr (cs/secret-addr sv))
+         (sv-ok (and (fx>= (cs/secret-len sv) 96) (not (cs/secret-all-zero-p sv))))
+         (cipher (tls/acr-tls-cipher (car r1)))
+         (_cl (tls/acr-tls-close (car r1)))
+         (sc (tv/acr-tls-scrub-conn! (car r1) (list ev sv)))
+         (gone (and (not (mapped-p ev-addr)) (not (mapped-p sv-addr))))
+         (plain (client-rt port opts nil))
+         (tags (finish-echo (car lr))))
+    (check "malformed 'ephemeral-seed refused before connecting" (null bad))
+    (check "vaulted-seed handshake negotiates AES-256-GCM with ML-DSA-65" (fx= cipher 4866))
+    (check "ephemeral seed vault retired (wiped) once the handshake started" retired)
+    (check "vaulted-seed connection echoes" echo-ok)
+    (check "SHA-384 traffic + resumption secrets vaulted (>= 2 x 48 bytes)" sv-ok)
+    (check "acr-tls-scrub-conn! unmaps the seed and secrets vaults" gone)
+    (check "acr-tls-scrub-conn! returns a handle without session secrets" (equal (tls/acr-tls-session-secrets sc) ""))
+    (check "a plain handshake still follows" (equal (at plain 2) "echo:m1|echo:m2"))
+    (check "server saw two full AES-256-GCM handshakes" (equal tags (list "F4866" "F4866")))
+    t))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !ffi)
+  (print "[Self-check: SHA-384, HMAC-SHA384, AES-256-GCM, KeyUpdate, ML-DSA schemes]")
+  (check "acr-tls-self-check" (tls/acr-tls-self-check))
+  (print "[TLS_AES_256_GCM_SHA384]")
+  (test-aes256-alien)
+  (print "[ML-DSA CertificateVerify]")
+  (test-mldsa-level 44 "")
+  (test-mldsa-level 65 "aes256gcm")
+  (test-mldsa-level 87 "")
+  (test-mldsa-mtls)
+  (print "[Default X25519MLKEM768]")
+  (test-default-groups)
+  (print "[SecretBuf handshake lifecycle]")
+  (test-secret-vault)
+  (print "[OpenSSL 3.5 interop]")
+  (run-openssl)
+  (print "PASS t63_acr_tls_aes256_mldsa_pq")
+  0)

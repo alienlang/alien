@@ -1,0 +1,745 @@
+;;; lib/web/h3_server.aln -- AlienWeb HTTP/3 (RFC 9114) server over pure-Alien QUIC (ALPN "h3")
+;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
+;;; Wires the AlienWeb stack (web.types WebReq/WebResp, web.router, web.mw security headers,
+;;; web.html SafeHtml) onto lib/acr_h3.aln + lib/acr_quic.aln (Ed25519 raw-key TLS 1.3 style handshake).
+;;; Guarantees (all fail closed):
+;;;   - RFC 9114 request fields: lowercase token names, no connection-specific fields, TE only "trailers",
+;;;     no CR/LF/NUL/CTL in values, pseudo-headers unique, known and first (400 on violation).
+;;;   - :path (path and query) is visible ASCII with well-formed percent-encoding, the HTTP/1.1 server's
+;;;     request-target rule (RFC 3986 2.1), else 400, so both transports admit the same targets.
+;;;   - RFC 8470 replay gate: early data (transport flag or any Early-Data field) is served only for
+;;;     GET/HEAD/OPTIONS when allow-0rtt-idempotent is set; everything else gets 425 Too Early.
+;;;   - Response status outside 200..599, invalid header bytes or RespAssetId never reach the wire (500/501).
+;;;   - Body above max-body-bytes is 413, :authority outside strict-host-allowlist is 421, TRACE is 405.
+;;;   - Each request runs under xa-try: a crashing handler yields 500 on its own stream only.
+;;;   - A gate actor bounds in-flight handler calls (max-conns x max-streams-per-conn, else 503) and keeps stats.
+;;; Note: lib/acr_quic.aln does not implement 0-RTT, so every request arrives as 1-RTT data today; the gate
+;;; still enforces RFC 8470 for Early-Data fields forwarded by intermediaries and future 0-RTT transports.
+
+(module web.h3_server
+  (export
+    H3ServerCfg make-h3servercfg h3servercfg-host h3servercfg-port h3servercfg-cert-der h3servercfg-key-seed
+    h3servercfg-max-conns h3servercfg-max-streams-per-conn h3servercfg-idle-timeout-ms h3servercfg-max-body-bytes
+    h3servercfg-allow-0rtt-idempotent h3servercfg-alt-svc-max-age h3servercfg-sec-headers h3servercfg-csp-cfg
+    h3servercfg-strict-host-allowlist
+    h3servercfg-with-host h3servercfg-with-port h3servercfg-with-cert-der h3servercfg-with-key-seed
+    h3servercfg-with-max-conns h3servercfg-with-max-streams-per-conn h3servercfg-with-idle-timeout-ms
+    h3servercfg-with-max-body-bytes h3servercfg-with-allow-0rtt-idempotent h3servercfg-with-alt-svc-max-age
+    h3servercfg-with-sec-headers h3servercfg-with-csp-cfg h3servercfg-with-strict-host-allowlist
+    H3Stats h3stats-requests h3stats-inflight h3stats-peak-inflight h3stats-s2xx h3stats-s3xx h3stats-s4xx
+    h3stats-s5xx h3stats-panics h3stats-too-early h3stats-too-large h3stats-busy h3stats-misdirected h3stats-bad
+    H3wMsg H3wSetAlt H3wAcquire H3wDone H3wQuery H3wStop H3wAck H3wGrant H3wSnap h3-gate-start
+    H3WebServer h3webserver-port h3webserver-pub
+    h3-default-cfg h3-validate-cfg h3-alt-svc-header h3-mw-alt-svc
+    h3-0rtt-safe-p h3-check-early-data h3-forbidden-header-p h3-validate-fields h3-final-status
+    h3-host-allowed-p h3-admit-request h3-to-webreq h3-finalize-resp h3-finalize-resp-for h3-routed
+    h3-server-start h3-server-port h3-server-pub h3-server-stop h3-server-stop-deadline h3-server-stats
+    h3-client-connect h3-client-with-authority h3-client-req h3-client-get h3-client-close)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (import acr_tls :as tls)
+  (import acr_quic :as q)
+  (import acr_h3 :as h3)
+  (import web.html :as html)
+  (import web.types :as wt)
+  (import web.router :as wr)
+  (import web.mw :as mw)
+  (import web.server :as srv)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Server configuration. key-seed is a 32-byte Ed25519 seed ("" mints a fresh identity at start);
+  ;; cert-der, when set, must carry the matching public key. alt-svc-max-age < 0 disables Alt-Svc.
+  (struct H3ServerCfg
+    (host str)
+    (port i64)
+    (cert-der str)
+    (key-seed str)
+    (max-conns i64)
+    (max-streams-per-conn i64)
+    (idle-timeout-ms i64)
+    (max-body-bytes i64)
+    (allow-0rtt-idempotent bool)
+    (alt-svc-max-age i64)
+    (sec-headers bool)
+    (csp-cfg mw/CspCfg)
+    (strict-host-allowlist (list str)))
+
+  ;; Loopback defaults: ephemeral port, fresh identity, 64 conns x 100 streams, 30 s idle, 1 MiB bodies,
+  ;; idempotent early data allowed, Alt-Svc ma=86400, security headers with the default CSP, any host.
+  (def h3-default-cfg () -> H3ServerCfg
+    (make-h3servercfg "127.0.0.1" 0 "" "" 64 100 30000 (wt/WEB-DEFAULT-BODY-BYTES) t 86400 t (mw/default-csp-cfg) nil))
+
+  ;; Largest Alt-Svc ma accepted (2^31 - 1 seconds, the RFC 9111 delta-seconds ceiling).
+  (def- max-alt-svc-age () -> i64 2147483647)
+
+  ;; Validate every numeric bound of cfg, returning the first violation as Err.
+  (def h3-validate-cfg ((c H3ServerCfg)) -> (res/Result bool str)
+    (cond
+      ((or (fx< (h3servercfg-port c) 0) (fx> (h3servercfg-port c) 65535)) (res/Err "h3: port outside 0..65535"))
+      ((or (fx< (h3servercfg-max-conns c) 1) (fx> (h3servercfg-max-conns c) 4096)) (res/Err "h3: max-conns outside 1..4096"))
+      ((or (fx< (h3servercfg-max-streams-per-conn c) 1) (fx> (h3servercfg-max-streams-per-conn c) 1024))
+       (res/Err "h3: max-streams-per-conn outside 1..1024"))
+      ((or (fx< (h3servercfg-idle-timeout-ms c) 100) (fx> (h3servercfg-idle-timeout-ms c) 600000))
+       (res/Err "h3: idle-timeout-ms outside 100..600000"))
+      ((or (fx< (h3servercfg-max-body-bytes c) 0) (fx> (h3servercfg-max-body-bytes c) (wt/WEB-HARD-BODY-BYTES)))
+       (res/Err "h3: max-body-bytes outside 0..WEB-HARD-BODY-BYTES"))
+      ((fx> (h3servercfg-alt-svc-max-age c) (max-alt-svc-age)) (res/Err "h3: alt-svc-max-age too large"))
+      ((not (or (equal (h3servercfg-key-seed c) "") (fx= (len (h3servercfg-key-seed c)) 32)))
+       (res/Err "h3: key-seed must be empty or 32 bytes"))
+      (t (res/Ok t))))
+
+  ;; RFC 7838 Alt-Svc field value advertising HTTP/3 on port: h3=":PORT"; ma=MAX_AGE, always with an explicit
+  ;; lifetime. Err for a port outside 1..65535 or ma outside 0..2^31-1.
+  (def h3-alt-svc-header ((port i64) (max-age i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< port 1) (fx> port 65535)) (res/Err "alt-svc: port outside 1..65535"))
+      ((or (fx< max-age 0) (fx> max-age (max-alt-svc-age))) (res/Err "alt-svc: ma outside 0..2147483647"))
+      (t (res/Ok (cat "h3=\":" (str port) "\"; ma=" (str max-age))))))
+
+  ;; Middleware attaching Alt-Svc for an HTTP/3 listener to any AlienWeb handler (tls_split, server);
+  ;; an invalid port or ma advertises nothing rather than a malformed field.
+  (def (h3-mw-alt-svc !e) ((port i64) (max-age i64)) -> (mw/PureMiddleware !e) !e
+    (let ((v (match (h3-alt-svc-header port max-age) ((res/Ok s) s) ((res/Err _) ""))))
+      (lambda ((next (mw/WebHandler !e))) -> (mw/WebHandler !e)
+        (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+          (let ((r (funcall next req env)))
+            (if (equal v "") r (wt/resp-with-header r "alt-svc" v)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure RFC 8470 / RFC 9114 validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; True only for the methods RFC 8470 lets a server answer from replayable early data.
+  (def h3-0rtt-safe-p ((method str)) -> bool
+    (or (equal method "GET") (equal method "HEAD") (equal method "OPTIONS")))
+
+  ;; True when any field is named early-data (any case, any value: fail closed on smuggled variants).
+  (def- has-early-data ((hs (list (pair str str)))) -> bool
+    (cond
+      ((null hs) nil)
+      ((equal (wt/ascii-lower (car (car hs))) "early-data") t)
+      (t (has-early-data (cdr hs)))))
+
+  ;; Status for the early-data gate: 0 to serve, 425 when the request is (or claims to be) early data and
+  ;; either early data is disabled or the method is not GET/HEAD/OPTIONS.
+  (def h3-check-early-data ((allow bool) (method str) (headers (list (pair str str))) (early bool)) -> i64
+    (cond
+      ((and (not early) (not (has-early-data headers))) 0)
+      ((and allow (h3-0rtt-safe-p method)) 0)
+      (t 425)))
+
+  ;; True for field names that make an HTTP/3 message malformed (RFC 9114 Section 4.2); te only as "trailers".
+  (def h3-forbidden-header-p ((name str) (value str)) -> bool
+    (let ((n (wt/ascii-lower name)))
+      (or (equal n "connection") (equal n "keep-alive") (equal n "proxy-connection")
+          (equal n "transfer-encoding") (equal n "upgrade")
+          (and (equal n "te") (not (equal (wt/ascii-lower (wt/trim-ows value)) "trailers"))))))
+
+  ;; True when s[i..] holds only lowercase RFC 9110 tchar bytes.
+  (def- lower-token-from ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) t)
+      ((and (fx>= (byte s i) 65) (fx<= (byte s i) 90)) nil)
+      ((wt/ascii-tchar-p (byte s i)) (lower-token-from s (fx+ i 1)))
+      (t nil)))
+
+  ;; True when s is a non-empty lowercase token, optionally behind a single ':' for pseudo-headers.
+  (def- field-name-ok ((s str)) -> bool
+    (let ((st (if (and (fx> (len s) 0) (fx= (byte s 0) 58)) 1 0)))
+      (and (fx> (len s) st) (lower-token-from s st))))
+
+  ;; True when v is valid field-content: VCHAR/obs-text/SP/HTAB only and no leading or trailing whitespace.
+  (def- field-value-ok ((v str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len v))
+       (or (fx= (len v) 0)
+           (let ((a (byte v 0)) (z (byte v (fx- (len v) 1))))
+             (not (or (fx= a 32) (fx= a 9) (fx= z 32) (fx= z 9))))))
+      ((let ((b (byte v i))) (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))) (field-value-ok v (fx+ i 1)))
+      (t nil)))
+
+  ;; True for a pseudo-header name allowed in a request (request t) or response field section.
+  (def- pseudo-allowed ((n str) (request bool)) -> bool
+    (if request
+      (or (equal n ":method") (equal n ":scheme") (equal n ":authority") (equal n ":path"))
+      (equal n ":status")))
+
+  ;; Walk fields enforcing names, values, forbidden fields and pseudo-header uniqueness/order.
+  (def- fields-loop ((fs (list (pair str str))) (request bool) (seen (list str)) (regular bool)) -> (res/Result bool str)
+    (if (null fs) (res/Ok t)
+      (let* ((n (car (car fs)))
+             (v (cdr (car fs)))
+             (pseudo (and (fx> (len n) 0) (fx= (byte n 0) 58))))
+        (cond
+          ((not (field-name-ok n)) (res/Err (cat "h3: invalid field name: " n)))
+          ((not (field-value-ok v 0)) (res/Err (cat "h3: invalid field value for: " n)))
+          ((h3-forbidden-header-p n v) (res/Err (cat "h3: connection-specific field: " n)))
+          ((and pseudo regular) (res/Err (cat "h3: pseudo-header after regular field: " n)))
+          ((and pseudo (not (pseudo-allowed n request))) (res/Err (cat "h3: unknown pseudo-header: " n)))
+          ((and pseudo (not (null (member n seen)))) (res/Err (cat "h3: duplicate pseudo-header: " n)))
+          (t (fields-loop (cdr fs) request (if pseudo (cons n seen) seen) (or regular (not pseudo))))))))
+
+  ;; Validate an HTTP/3 field section (request t: request pseudo-headers; else :status) per RFC 9114 4.2/4.3.
+  (def h3-validate-fields ((fs (list (pair str str))) (request bool)) -> (res/Result bool str)
+    (fields-loop fs request nil nil))
+
+  ;; Final status a handler may put on the wire: 200..599 pass through, anything else fails closed to 500.
+  (def h3-final-status ((st i64)) -> i64 (if (wt/resp-status-final-p st) st 500))
+
+  ;; True when s[i..] is all ASCII digits.
+  (def- digits-from ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) t)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-from s (fx+ i 1)))
+      (t nil)))
+
+  ;; True when s[i..] is a decimal port 1..65535 (1 to 5 digits).
+  (def- port-suffix-ok ((s str) (i i64)) -> bool
+    (let ((n (fx- (len s) i)))
+      (and (fx> n 0) (fx<= n 5) (digits-from s i)
+           (let ((p (wt/parse-nonneg-i64-strict (sub s i (len s)))))
+             (and (not (null p)) (fx>= p 1) (fx<= p 65535))))))
+
+  ;; Host part of an authority, lowercased: IPv6 brackets and a trailing ":<port 1..65535>" are stripped only
+  ;; when the suffix is exactly that; any other suffix keeps the full string so allowlist matching fails closed.
+  (def- authority-host ((a str)) -> str
+    (let ((l (wt/ascii-lower a)))
+      (if (and (fx> (len l) 0) (fx= (byte l 0) 91))
+        (let ((e (bytes-find-byte l 0 93)))
+          (cond
+            ((fx< e 0) l)
+            ((fx= (fx+ e 1) (len l)) (sub l 1 e))
+            ((and (fx= (byte l (fx+ e 1)) 58) (port-suffix-ok l (fx+ e 2))) (sub l 1 e))
+            (t l)))
+        (let ((c (bytes-find-byte l 0 58)))
+          (if (and (fx> c 0) (port-suffix-ok l (fx+ c 1))) (sub l 0 c) l)))))
+
+  ;; True when allow is empty or authority (exactly, or by host part) matches an allowlisted entry.
+  (def h3-host-allowed-p ((allow (list str)) (authority str)) -> bool
+    (if (null allow) t (host-in allow (wt/ascii-lower authority) (authority-host authority))))
+
+  ;; Allowlist scan for h3-host-allowed-p.
+  (def- host-in ((xs (list str)) (full str) (host str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((let ((e (wt/ascii-lower (car xs)))) (or (equal e full) (equal e host))) t)
+      (t (host-in (cdr xs) full host))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Request / response mapping
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert an acr_h3 request into a WebReq (ProtoH3, :authority falling back to host). Only an origin-form :path
+  ;; (starting with '/') is split into path and query at '?'; any other :path stays whole in path, so admission
+  ;; judges "*?x=1" or "?x=1" as sent rather than as "*" or "". Peer-addr stays "" (fail-closed) because
+  ;; acr_h3/H3Request does not yet expose the QUIC peer socket address.
+  (def h3-to-webreq ((r h3/H3Request)) -> wt/WebReq
+    (let* ((raw (h3/h3request-path r))
+           (qp (if (and (fx> (len raw) 0) (fx= (byte raw 0) 47)) (bytes-find-byte raw 0 63) -1))
+           (body (h3/h3request-body r))
+           (hs (h3/h3request-headers r))
+           (au (h3/h3request-authority r)))
+      (wt/make-webreq (wt/ProtoH3) (h3/h3request-method r)
+        (if (fx< qp 0) raw (sub raw 0 qp)) (if (fx< qp 0) "" (sub raw (fx+ qp 1) (len raw)))
+        (if (equal au "") (h3/h3-header-get hs "host") au) hs #()
+        (if (fx= (len body) 0) (wt/ReqEmpty) (wt/ReqBytes body)) "" "" 0 "")))
+
+  ;; Length of a request body.
+  (def- body-len ((b wt/ReqBody)) -> i64 (match b ((wt/ReqEmpty) 0) ((wt/ReqBytes d) (len d))))
+
+  ;; True for an ASCII hex digit.
+  (def- hex-digit-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+
+  ;; Fast 7-byte SWAR predicate: true iff all 7 bytes in w are visible ASCII [33..126] and none is '%' (37).
+  (def- target-word-ok-p ((w i64)) -> bool
+    (let ((high 36170086419038336)
+          (one 282578800148737))
+      (and (fx= (fxand w high) 0)
+           (fx= (fxand (fx- (fxor w high) 9325100404908321) high) high)
+           (fx= (fxand (fx+ w one) high) 0)
+           (fx= (fxand (fx- (fxxor w 10455415605503269) one) high) 0))))
+
+  ;; True when s[i..] holds only visible ASCII with every '%' followed by two hex digits: the byte rule the HTTP/1.1
+  ;; server applies to request targets (RFC 3986 Section 2.1), so a target it refuses for its bytes is not served over
+  ;; HTTP/3 either. Scans 7 bytes per step via bytes-u56-at before bytewise fallback on '%' or flagged blocks.
+  (def- target-ok-loop ((s str) (i i64) (n i64) (stop i64)) -> bool
+    (cond
+      ((fx< i stop)
+       (let ((b (byte s i)))
+         (cond
+           ((fx= b 37)
+            (and (fx< (fx+ i 2) n) (hex-digit-p (byte s (fx+ i 1))) (hex-digit-p (byte s (fx+ i 2)))
+                 (target-ok-loop s (fx+ i 3) n stop)))
+           ((and (fx>= b 33) (fx<= b 126)) (target-ok-loop s (fx+ i 1) n stop))
+           (t nil))))
+      ((fx<= (fx+ i 7) n)
+       (if (target-word-ok-p (bytes-u56-at s i))
+         (target-ok-loop s (fx+ i 7) n stop)
+         (target-ok-loop s i n (fx+ i 7))))
+      ((fx>= i n) t)
+      ((and (fx>= n 7) (target-word-ok-p (bytes-u56-at s (fx- n 7)))) t)
+      (t (target-ok-loop s i n n))))
+
+  ;; Validate an HTTP/3 request path or query string starting at offset i.
+  (def- target-ok ((s str) (i i64)) -> bool
+    (let ((n (len s)))
+      (if (fx>= i n) t (target-ok-loop s i n 0))))
+
+  ;; True for the request-target forms served (RFC 9114 Section 4.3.1): origin-form, a path starting with '/', or
+  ;; the asterisk-form "*" of an OPTIONS request with no query. acr_h3 checks this only for the http and https
+  ;; schemes, so an empty, relative, absolute- or authority-form :path under another :scheme is refused here.
+  (def- path-form-ok ((m str) (p str) (q str)) -> bool
+    (or (and (fx> (len p) 0) (fx= (byte p 0) 47))
+        (and (equal m "OPTIONS") (equal p "*") (fx= (len q) 0))))
+
+  ;; Number of fields in hs named exactly name (h3-validate-fields has already required lowercase names).
+  (def- field-count ((hs (list (pair str str))) (name str) (acc i64)) -> i64
+    (cond
+      ((null hs) acc)
+      ((equal (car (car hs)) name) (field-count (cdr hs) name (fx+ acc 1)))
+      (t (field-count (cdr hs) name acc))))
+
+  ;; True when the request's framing fields agree with what the handler will see (RFC 9114 Sections 4.1.2 and 4.3.1):
+  ;; at most one host field and, when present, equal (ASCII case-insensitively) to the authority, and at most one
+  ;; content-length field whose strict decimal value equals the body length. acr_h3 enforces both on the wire; the
+  ;; pure gate repeats them so a WebReq from any other transport cannot carry a host or length the gate never checked.
+  (def- framing-consistent-p ((req wt/WebReq)) -> bool
+    (let* ((hs (wt/webreq-headers req))
+           (hc (field-count hs "host" 0))
+           (lc (field-count hs "content-length" 0))
+           (ho (wt/req-header-get req "host"))
+           (cl (wt/req-header-get req "content-length")))
+      (and (fx<= hc 1) (fx<= lc 1)
+           (or (null ho) (equal (wt/ascii-lower ho) (wt/ascii-lower (wt/webreq-authority req))))
+           (or (null cl)
+               (let ((v (wt/parse-nonneg-i64-strict cl)))
+                 (and (not (null v)) (fx= v (body-len (wt/webreq-body req)))))))))
+
+  ;; Admission status before the handler runs (0 = serve): 405 TRACE, 501 CONNECT, 400 a request target that is
+  ;; neither origin-form nor OPTIONS "*" or is malformed (path or query), malformed fields, a host field that disagrees
+  ;; with the authority, or a content-length that disagrees with the body, 425 unsafe early
+  ;; data, 421 host outside the allowlist, 413 body above max-body-bytes.
+  (def h3-admit-request ((c H3ServerCfg) (req wt/WebReq) (early bool)) -> i64
+    (let ((m (wt/webreq-method req))
+          (p (wt/webreq-path req))
+          (q (wt/webreq-raw-query req))
+          (hs (wt/webreq-headers req)))
+      (cond
+        ((equal m "TRACE") 405)
+        ((equal m "CONNECT") 501)
+        ((not (and (path-form-ok m p q) (target-ok p 0) (or (fx= (len q) 0) (target-ok q 0)))) 400)
+        ((and (not (null hs)) (res/err-p (h3-validate-fields hs t))) 400)
+        ((and (not (null hs)) (not (framing-consistent-p req))) 400)
+        ((and (or early (not (null hs))) (fx> (h3-check-early-data (h3servercfg-allow-0rtt-idempotent c) m hs early) 0)) 425)
+        ((and (not (null (h3servercfg-strict-host-allowlist c)))
+              (not (h3-host-allowed-p (h3servercfg-strict-host-allowlist c) (wt/webreq-authority req)))) 421)
+        ((fx> (body-len (wt/webreq-body req)) (h3servercfg-max-body-bytes c)) 413)
+        (t 0))))
+
+  ;; Plain-text error response with nosniff (and Allow for 405).
+  (def- err-resp ((st i64)) -> h3/H3Response
+    (h3/make-h3response st
+      (append (list (cons "content-type" "text/plain; charset=utf-8") (cons "x-content-type-options" "nosniff"))
+              (if (fx= st 405) (list (cons "allow" "GET, HEAD, OPTIONS")) nil))
+      (wt/http-status-reason st)))
+
+  ;; Lowercase response fields, dropping hop-by-hop, content-length, :early-hint and handler nosniff overrides
+  ;; (acr_h3 recomputes content-length; nosniff is re-added canonically). Handler alt-svc is dropped only
+  ;; when strip-alt is set (the server injects its own).
+  (def- resp-fields ((hs (list (pair str str))) (strip-alt bool) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hs) (reverse acc)
+      (let ((n (wt/ascii-lower (car (car hs)))))
+        (resp-fields (cdr hs) strip-alt
+          (if (or (h3-forbidden-header-p n (cdr (car hs))) (equal n "te") (equal n "content-length") (wt/early-hint-field-p n)
+                  (equal n "x-content-type-options") (and strip-alt (equal n "alt-svc")))
+            acc
+            (cons (cons n (cdr (car hs))) acc))))))
+
+  ;; True when every value in fs is valid HTTP/3 field-content (no leading/trailing SP/HTAB, no CTL).
+  (def- resp-values-ok ((fs (list (pair str str)))) -> bool
+    (cond
+      ((null fs) t)
+      ((field-value-ok (cdr (car fs)) 0) (resp-values-ok (cdr fs)))
+      (t nil)))
+
+  ;; Body bytes for a validated response (RespAssetId is rejected earlier).
+  (def- resp-bytes ((b wt/RespBody)) -> str
+    (match b
+      ((wt/RespEmpty) "")
+      ((wt/RespBytes d) d)
+      ((wt/RespHtml doc) (html/safehtml-bytes doc))
+      ((wt/RespAssetId _) "")
+      ((wt/RespHeadLen _) "")))
+
+  ;; Prebuilt canonical JSON / plain-text header lists with nosniff (avoids per-request header revalidation).
+  (def- fast-json-hdrs () -> (list (pair str str))
+    '(("x-content-type-options" . "nosniff") ("content-type" . "application/json; charset=utf-8")))
+
+  ;; Prebuilt canonical plain-text header list with nosniff.
+  (def- fast-text-hdrs () -> (list (pair str str))
+    '(("x-content-type-options" . "nosniff") ("content-type" . "text/plain; charset=utf-8")))
+
+  ;; Fast-path canonical single-header JSON/text RespBytes when alt-svc is empty.
+  (def- fast-h3-hdrs ((hs (list (pair str str)))) -> (? (list (pair str str)))
+    (if (and (not (null hs)) (null (cdr hs)))
+      (let ((kv (car hs)))
+        (if (equal (car kv) "content-type")
+          (let ((v (cdr kv)))
+            (cond
+              ((equal v "application/json; charset=utf-8") (fast-json-hdrs))
+              ((equal v "text/plain; charset=utf-8") (fast-text-hdrs))
+              (t nil)))
+          nil))
+      nil))
+
+  ;; Map a handler WebResp to the wire: 501 for RespAssetId, 500 for a non-final status, invalid header
+  ;; bytes or values with leading/trailing whitespace (RFC 9114 10.3), else lowercase sanitized fields
+  ;; plus nosniff and (when alt-svc is non-empty) Alt-Svc. Method-agnostic, so a RespHeadLen body is 500.
+  (def h3-finalize-resp ((resp wt/WebResp) (alt-svc str)) -> h3/H3Response
+    (h3-finalize-resp-for resp alt-svc nil))
+
+  ;; HEAD length of a GET body (RFC 9110 8.6): exact for bytes and HTML (a deferred page is rendered once to measure
+  ;; it), the declared RespHeadLen value, or -1 to omit content-length.
+  (def- head-body-len ((b wt/RespBody)) -> i64
+    (match b
+      ((wt/RespEmpty) 0)
+      ((wt/RespBytes d) (len d))
+      ((wt/RespHtml doc) (let ((n (html/safehtml-byte-len doc))) (if (fx>= n 0) n (len (html/safehtml-bytes doc)))))
+      ((wt/RespHeadLen n) (if (fx< n 0) -1 n))
+      ((wt/RespAssetId _) -1)))
+
+  ;; h3-finalize-resp for a request whose method is HEAD when head is set: the reply carries no content and an
+  ;; explicit content-length equal to the GET length (omitted when unknown); RespHeadLen on any other method is 500.
+  (def h3-finalize-resp-for ((resp wt/WebResp) (alt-svc str) (head bool)) -> h3/H3Response
+    (match (wt/webresp-body resp)
+      ((wt/RespAssetId _) (err-resp 501))
+      ((wt/RespHeadLen _) (if head (finalize-validated resp alt-svc t) (err-resp 500)))
+      ((wt/RespBytes d)
+       (let* ((st (wt/webresp-status resp))
+              (fast (if (and (not head) (wt/resp-status-final-p st) (equal alt-svc ""))
+                      (fast-h3-hdrs (wt/webresp-headers resp))
+                      nil)))
+         (if (not (null fast))
+           (h3/make-h3response st fast (if (fx= st 200) d (if (or (fx= st 204) (fx= st 304)) "" d)))
+           (finalize-validated resp alt-svc head))))
+      (_ (finalize-validated resp alt-svc head))))
+
+  ;; Validated slow path of h3-finalize-resp-for: sanitized fields, nosniff, optional Alt-Svc, empty body on
+  ;; HEAD/204/304, and on HEAD the GET content-length (never on a 204 or 304).
+  (def- finalize-validated ((resp wt/WebResp) (alt-svc str) (head bool)) -> h3/H3Response
+    (match (wt/validate-resp-headers resp)
+      ((res/Err _) (err-resp 500))
+      ((res/Ok _)
+       (let* ((strip (not (equal alt-svc "")))
+              (fs (cons (cons "x-content-type-options" "nosniff") (resp-fields (wt/webresp-headers resp) strip nil)))
+              (st (wt/webresp-status resp))
+              (bodyless (wt/resp-status-bodyless-p st))
+              (hl (if (and head (not bodyless)) (head-body-len (wt/webresp-body resp)) -1))
+              (fs1 (if strip (append fs (list (cons "alt-svc" alt-svc))) fs)))
+         (if (not (resp-values-ok fs)) (err-resp 500)
+           (h3/make-h3response st
+             (if (fx>= hl 0) (append fs1 (list (cons "content-length" (str hl)))) fs1)
+             (if (or head bodyless) "" (resp-bytes (wt/webresp-body resp)))))))))
+
+  ;; Copy req with captured route params.
+  (def- with-params ((r wt/WebReq) (ps (vec (pair str str)))) -> wt/WebReq
+    (wt/make-webreq (wt/webreq-proto r) (wt/webreq-method r) (wt/webreq-path r) (wt/webreq-raw-query r)
+      (wt/webreq-authority r) (wt/webreq-headers r) ps (wt/webreq-body r) (wt/webreq-peer-addr r)
+      (wt/webreq-tls-peer-cert r) (wt/webreq-deadline-ns r) (wt/webreq-req-id r)))
+
+  ;; Router dispatch for a handler body: dispatch gets the route id and a request carrying the captured
+  ;; params; unknown paths are 404 and known paths with another method 405 with Allow (HEAD falls back to GET).
+  (def (h3-routed !e) ((r wr/Router) (dispatch (fn (i64 wt/WebReq wt/ReqEnv) wt/WebResp !e)) (req wt/WebReq) (env wt/ReqEnv))
+    -> wt/WebResp !e
+    (match (wr/router-match-with-head r (wt/webreq-method req) (wt/webreq-path req))
+      ((wr/RouteHit m) (funcall dispatch (wr/routematch-id m) (with-params req (wr/routematch-params m)) env))
+      ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))
+      ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Admission gate and statistics actor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Server counters snapshot.
+  (struct H3Stats
+    (requests i64) (inflight i64) (peak-inflight i64) (s2xx i64) (s3xx i64) (s4xx i64) (s5xx i64)
+    (panics i64) (too-early i64) (too-large i64) (busy i64) (misdirected i64) (bad i64))
+
+  ;; Gate replies: admission grant (carrying the Alt-Svc value to attach, "" for none) and stats snapshot,
+  ;; correlated by tag.
+  (data H3wAck
+    (H3wGrant (tag i64) (ok bool) (alt str))
+    (H3wSnap (tag i64) (s H3Stats)))
+
+  ;; Gate protocol: acquire a slot, report a finished request (held = it owned a slot), publish the Alt-Svc
+  ;; value once the port is bound, query, stop.
+  (data H3wMsg
+    (H3wSetAlt (alt str))
+    (H3wAcquire (who (pid H3wAck)) (tag i64))
+    (H3wDone (who (pid H3wAck)) (status i64) (panic bool) (held bool))
+    (H3wQuery (who (pid H3wAck)) (tag i64))
+    (H3wStop (who (pid H3wAck)) (tag i64)))
+
+  ;; Counter slot of the total finished requests in the gate's i64 vector.
+  (def- c-req () -> i64 0)
+
+  ;; Counter slot of the requests currently holding a gate slot.
+  (def- c-in () -> i64 1)
+
+  ;; Counter slot of the highest concurrent slot count seen.
+  (def- c-peak () -> i64 2)
+
+  ;; Index of the per-class status counter (3 = 2xx .. 6 = 5xx) and special statuses (8 425, 9 413, 10 503,
+  ;; 11 421, 12 400), or -1 for none.
+  (def- special-slot ((st i64)) -> i64
+    (cond ((fx= st 425) 8) ((fx= st 413) 9) ((fx= st 503) 10) ((fx= st 421) 11) ((fx= st 400) 12) (t -1)))
+
+  ;; Add d to slot i of unique counter vector v in place (FBIP).
+  (def- bump! ((v !i64-vec) (i i64) (d i64)) -> !i64-vec
+    (if (fx< i 0) v (i64-vec-set v i (fx+ (i64-vec-ref v i) d))))
+
+  ;; Record one finished request in place: totals, class counter, special status and panic counters, and slot release.
+  (def- record! ((v !i64-vec) (st i64) (panic bool) (held bool)) -> !i64-vec
+    (let* ((cls (fx/ st 100))
+           ((v1 !i64-vec) (bump! (bump! v (c-req) 1) (if (and (fx>= cls 2) (fx<= cls 5)) (fx+ cls 1) -1) 1))
+           ((v2 !i64-vec) (bump! (bump! v1 (special-slot st) 1) (if panic 7 -1) 1)))
+      (if held (bump! v2 (c-in) -1) v2)))
+
+  ;; Send a snapshot of unique counter vector v to who and return v unchanged for continued FBIP updates.
+  (def- send-snap ((who (pid H3wAck)) (tag i64) (v !i64-vec)) -> !i64-vec !actors
+    (send who (H3wSnap tag
+                (make-h3stats (i64-vec-ref v 0) (i64-vec-ref v 1) (i64-vec-ref v 2) (i64-vec-ref v 3)
+                  (i64-vec-ref v 4) (i64-vec-ref v 5) (i64-vec-ref v 6) (i64-vec-ref v 7) (i64-vec-ref v 8)
+                  (i64-vec-ref v 9) (i64-vec-ref v 10) (i64-vec-ref v 11) (i64-vec-ref v 12))))
+    v)
+
+  ;; Gate actor loop; monitors each distinct worker PID once and updates counters in place until H3wStop.
+  ;; Always releases any slot held by who on H3wDone (even when hd is nil after an acquire timeout) so a
+  ;; delayed H3wAcquire processed before H3wDone never leaks a slot.
+  (def- gate-loop ((cap i64) (alt str) (v !i64-vec) (held (map (pid H3wAck) bool))
+                   (mon (map (pid H3wAck) bool))) -> sym !actors
+    (recv-match
+      ((H3wAcquire who tag)
+       (cond
+         ((has held who)
+          (progn (send who (H3wGrant tag t alt)) (gate-loop cap alt v held mon)))
+         ((fx>= (i64-vec-ref v (c-in)) cap)
+          (progn (send who (H3wGrant tag nil "")) (gate-loop cap alt v held mon)))
+         (t
+          (let* (((v1 !i64-vec) (bump! v (c-in) 1))
+                 (n (i64-vec-ref v1 (c-in)))
+                 ((v2 !i64-vec) (if (fx> n (i64-vec-ref v1 (c-peak))) (i64-vec-set v1 (c-peak) n) v1))
+                 (mon1 (if (has mon who) mon (progn (monitor who) (put mon who t)))))
+            (send who (H3wGrant tag t alt))
+            (gate-loop cap alt v2 (put held who t) mon1)))))
+      ((H3wDone who st panic _hd)
+       (let* ((own (has held who))
+              ((v1 !i64-vec) (record! v st panic own)))
+         (gate-loop cap alt v1 (if own (del held who) held) mon)))
+      ((list 'down p _)
+       (let ((mon1 (if (has mon p) (del mon p) mon)))
+         (if (has held p)
+           (gate-loop cap alt (bump! (bump! v (c-in) -1) 7 1) (del held p) mon1)
+           (gate-loop cap alt v held mon1))))
+      ((H3wSetAlt a) (gate-loop cap a v held mon))
+      ((H3wQuery who tag) (gate-loop cap alt (send-snap who tag v) held mon))
+      ((H3wStop who tag) (send-snap who tag v) 'stopped)))
+
+  ;; Spawn a concurrency gate actor bounding in-flight requests to cap.
+  (def h3-gate-start ((cap i64)) -> (pid H3wMsg) !actors
+    (spawn (lambda () (gate-loop cap "" (i64-vec-make 13 0) (map) (map))) nil))
+
+  ;; Ask the gate for an in-flight slot using monotonic timestamp tag: returns the Alt-Svc value ("" for none),
+  ;; or nil when full or the gate does not answer within 5 s.
+  (def- acquire ((g (pid H3wMsg)) (tag i64)) -> (? str) !actors
+    (let (((me (pid H3wAck)) (self)))
+      (send g (H3wAcquire me tag))
+      (recv-match
+        ((H3wGrant tg ok alt) :when (fx= tg tag) (if ok alt nil))
+        ((:after 5000) nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Per-stream dispatch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fresh per-request environment anchored at monotonic timestamp now-ns (procfs wall clock, 0 when unknown)
+  ;; with a 128-bit CSPRNG CSP nonce.
+  (def- req-env ((wall-off-s i64) (now-ns i64)) -> wt/ReqEnv !fs-ro
+    (let* ((mono-ms (fx/ now-ns 1000000))
+           (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0)))
+      (wt/make-reqenv now-u mono-ms (crypto/base64url-nopad-encode (sys-random-bytes 16)) nil "" "")))
+
+  ;; The web.mw security header set (nosniff, DENY framing, referrer policy, nonce CSP under cfg, HSTS since
+  ;; HTTP/3 always runs over TLS), applied to the handler result exactly as mw-security-headers-opt does.
+  (def- sec-headers ((r0 wt/WebResp) (env wt/ReqEnv) (cfg mw/CspCfg)) -> wt/WebResp
+    (let* ((r1 (wt/resp-with-header r0 "x-frame-options" "DENY"))
+           (r2 (wt/resp-with-header r1 "referrer-policy" "strict-origin-when-cross-origin"))
+           (r3 (wt/resp-with-header r2 "content-security-policy" (mw/csp-policy-str-opt (wt/reqenv-nonce env) cfg))))
+      (wt/resp-with-header r3 "strict-transport-security" "max-age=63072000; includeSubDomains")))
+
+  ;; Run the handler and response finalization under xa-try (adding security headers when sec is set) so
+  ;; crashes in either the handler or deferred SafeHtml materialization become nil -> 500 on this stream only.
+  (def- (run-guarded !e) ((handler (mw/WebHandler !e)) (req wt/WebReq) (env wt/ReqEnv) (sec bool) (cfg mw/CspCfg)
+                          (alt str)) -> (? h3/H3Response) (!try !e)
+    (let ((r (xa-try (lambda () -> h3/H3Response
+                       (let* ((w0 (funcall handler req env))
+                              (w1 (if sec (sec-headers w0 env cfg) w0)))
+                         (h3-finalize-resp-for w1 alt (equal (wt/webreq-method req) "HEAD")))))))
+      (if (and (vecp r) (eq (at r 0) 'ok))
+        (at r 1)
+        nil)))
+
+  ;; Serve one HTTP/3 request stream: admission checks, gate slot, guarded handler, response finalization
+  ;; and one gate report. Every exit path reports exactly once so in-flight accounting never drifts.
+  (def- (serve-one !e) ((c H3ServerCfg) (g (pid H3wMsg)) (wall-off-s i64) (handler (mw/WebHandler !e))
+                        (hr h3/H3Request)) -> h3/H3Response (!io !actors !fs-ro !try !e)
+    (let* ((req (h3-to-webreq hr))
+           (pre (h3-admit-request c req nil))
+           ((me (pid H3wAck)) (self)))
+      (if (fx> pre 0)
+        (progn (send g (H3wDone me pre nil nil)) (err-resp pre))
+        (let* ((now-ns (net/acr-monotonic-ns))
+               (alt (acquire g now-ns)))
+          (if (null alt)
+            (progn (send g (H3wDone me 503 nil nil)) (err-resp 503))
+            (let* ((out (run-guarded handler req (req-env wall-off-s now-ns)
+                          (h3servercfg-sec-headers c) (h3servercfg-csp-cfg c) alt))
+                   (resp (if (null out) (err-resp 500) out))
+                   (st (h3/h3response-status resp)))
+              (send g (H3wDone me st (null out) t))
+              resp))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Running server: acr_h3 listener handle, gate actor, bound UDP port and the raw Ed25519 public key
+  ;; clients pin.
+  (struct H3WebServer (inner h3/H3Server) (gate (pid H3wMsg)) (port i64) (pub str))
+
+  ;; Server identity (seed . pub): fresh when key-seed is empty, else derived from the seed and checked
+  ;; against cert-der when one is supplied.
+  (def- identity ((c H3ServerCfg)) -> (res/Result (pair str str) str) !fs-ro
+    (if (equal (h3servercfg-key-seed c) "")
+      (let ((id (q/quic-new-identity))) (res/Ok (cons (q/quicidentity-seed id) (q/quicidentity-pub id))))
+      (match (crypto/ed25519-public-key (h3servercfg-key-seed c))
+        ((res/Err e) (res/Err e))
+        ((res/Ok pub)
+         (if (or (equal (h3servercfg-cert-der c) "") (equal (tls/acr-tls-cert-pubkey (h3servercfg-cert-der c)) pub))
+           (res/Ok (cons (h3servercfg-key-seed c) pub))
+           (res/Err "h3: cert-der public key does not match key-seed"))))))
+
+  ;; Per-connection request-body budget handed to acr_h3: room for two maximal bodies plus the free quantum,
+  ;; so a body just above max-body-bytes still arrives and gets a clean 413 instead of a stream reset.
+  (def- conn-budget ((c H3ServerCfg)) -> i64 (fx+ (fx* 2 (h3servercfg-max-body-bytes c)) 65536))
+
+  ;; Start the gate and the acr_h3 listener with the per-stream dispatch wrapper around handler.
+  (def- (start-with !e) ((c H3ServerCfg) (id (pair str str)) (handler (mw/WebHandler !e)))
+    -> (res/Result H3WebServer str) (!io !actors !fs-ro !try !e)
+    (let* ((qc (q/make-quicconfig (car id) (cdr id) "h3" 0 (h3servercfg-idle-timeout-ms c) 4194304 262144
+                 (h3servercfg-max-streams-per-conn c)))
+           (cap (fx* (h3servercfg-max-conns c) (h3servercfg-max-streams-per-conn c)))
+           ((g (pid H3wMsg)) (h3-gate-start cap))
+           (wall (srv/web-wall-clock-offset-s))
+           (s (h3/acr-h3-start-opts (h3servercfg-host c) (h3servercfg-port c) qc
+                (lambda ((hr h3/H3Request)) -> h3/H3Response
+                  (serve-one c g wall handler hr))
+                (conn-budget c))))
+      (if (null s)
+        (progn
+          (gate-call g t)
+          (res/Err "h3: UDP bind failed"))
+        (progn
+          (if (fx>= (h3servercfg-alt-svc-max-age c) 0)
+            (match (h3-alt-svc-header (h3/acr-h3-port s) (h3servercfg-alt-svc-max-age c))
+              ((res/Ok v) (send g (H3wSetAlt v)))
+              ((res/Err _) nil))
+            nil)
+          (res/Ok (make-h3webserver s g (h3/acr-h3-port s) (cdr id)))))))
+
+  ;; Start a supervised HTTP/3 server for an AlienWeb handler after validating cfg and the identity.
+  (def (h3-server-start !e) ((c H3ServerCfg) (handler (mw/WebHandler !e))) -> (res/Result H3WebServer str)
+    (!io !actors !fs-ro !try !e)
+    (match (h3-validate-cfg c)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (identity c)
+         ((res/Err e) (res/Err e))
+         ((res/Ok id) (start-with c id handler))))))
+
+  ;; Bound UDP port.
+  (def h3-server-port ((s H3WebServer)) -> i64 (h3webserver-port s))
+
+  ;; Raw Ed25519 public key a client pins (h3-client-connect).
+  (def h3-server-pub ((s H3WebServer)) -> str (h3webserver-pub s))
+
+  ;; Ask the gate for a stats snapshot (nil when it does not answer).
+  (def- gate-call ((g (pid H3wMsg)) (stop bool)) -> (? H3Stats) (!io !actors)
+    (let ((tag (net/acr-monotonic-ns))
+          ((me (pid H3wAck)) (self)))
+      (send g (if stop (H3wStop me tag) (H3wQuery me tag)))
+      (recv-match
+        ((H3wSnap tg s) :when (fx= tg tag) s)
+        ((:after 5000) nil))))
+
+  ;; Current counters, or nil when the server is stopped.
+  (def h3-server-stats ((s H3WebServer)) -> (? H3Stats) (!io !actors) (gate-call (h3webserver-gate s) nil))
+
+  ;; Ask the gate for a stats snapshot or stop clipped to monotonic deadline dl-ns (killing gate on timeout).
+  (def- gate-call-deadline ((g (pid H3wMsg)) (stop bool) (dl-ns i64)) -> (? H3Stats) (!io !actors)
+    (let* ((now (net/acr-monotonic-ns))
+           (rem-ms (fx/ (fx- dl-ns now) 1000000))
+           (wait-ms (cond ((fx<= rem-ms 0) 0) ((fx< rem-ms 5000) rem-ms) (t 5000)))
+           ((me (pid H3wAck)) (self)))
+      (send g (if stop (H3wStop me now) (H3wQuery me now)))
+      (if (fx<= wait-ms 0)
+        (progn (if stop (sup/exit-actor g 'kill) nil) nil)
+        (recv-match
+          ((H3wSnap tg s) :when (fx= tg now) s)
+          ((:after wait-ms)
+           (if stop (sup/exit-actor g 'kill) nil)
+           nil)))))
+
+  ;; Graceful stop: GOAWAY + drain + H3_NO_ERROR close on every connection, UDP socket closed, gate stopped.
+  ;; True only when acr_h3 confirmed the shutdown.
+  (def h3-server-stop ((s H3WebServer)) -> bool (!io !actors)
+    (let ((ok (h3/acr-h3-stop (h3webserver-inner s))))
+      (gate-call (h3webserver-gate s) t)
+      ok))
+
+  ;; Bounded deadline stop: runs acr-h3-stop-deadline and stops the gate actor clipped to dl-ns.
+  (def h3-server-stop-deadline ((s H3WebServer) (dl-ns i64)) -> bool (!io !actors)
+    (let* ((ok (h3/acr-h3-stop-deadline (h3webserver-inner s) dl-ns))
+           (gok (not (null (gate-call-deadline (h3webserver-gate s) t dl-ns)))))
+      (and ok gok)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Client helpers (self-tests and benchmarks)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Connect to an HTTP/3 server pinning its raw Ed25519 public key ("" accepts any authenticated key).
+  (def h3-client-connect ((host str) (port i64) (pin str) (tmo-ms i64)) -> (? h3/H3Client) (!io !actors !fs-ro)
+    (h3/acr-h3-connect host port (q/quic-client-config pin "h3") tmo-ms))
+
+  ;; Return a copy of cl sending explicit RFC 9114 :authority (e.g. "127.0.0.1:8443") on requests.
+  (def h3-client-with-authority ((cl h3/H3Client) (authority str)) -> h3/H3Client
+    (h3/acr-h3-client-with-authority cl authority))
+
+  ;; One request on a fresh bidirectional stream of cl; nil on stream errors, GOAWAY or timeout.
+  (def h3-client-req ((cl h3/H3Client) (method str) (path str) (headers (list (pair str str))) (body str) (tmo-ms i64))
+    -> (? h3/H3Response) (!io !actors)
+    (h3/acr-h3-request cl method path headers body tmo-ms))
+
+  ;; GET path on cl.
+  (def h3-client-get ((cl h3/H3Client) (path str) (tmo-ms i64)) -> (? h3/H3Response) (!io !actors)
+    (h3/acr-h3-request cl "GET" path nil "" tmo-ms))
+
+  ;; Close cl with GOAWAY and H3_NO_ERROR.
+  (def h3-client-close ((cl h3/H3Client)) -> bool (!io !actors) (h3/acr-h3-close cl)))

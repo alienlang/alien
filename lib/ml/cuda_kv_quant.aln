@@ -1,0 +1,214 @@
+;;; lib/ml/cuda_kv_quant.aln -- INT8 & OCP FP8-E4M3FN quantized PagedAttention KV-cache client
+;;;
+;;; Client wrappers for the built-in PTX 7.1 quantized PagedAttention engine (ext/ml/rt_cuda_kv_quant.h):
+;;;   PAGED_KV_WRITE_INT8     fused dynamic per-token/per-head INT8 quantization + paged scatter
+;;;   PAGED_KV_WRITE_FP8      fused dynamic per-token/per-head OCP FP8-E4M3FN quantization + paged scatter
+;;;   PAGED_ATTN_DECODE_INT8  FlashDecoding split-KV decode with on-the-fly INT8 dequantization (causal / sliding-window)
+;;;   PAGED_ATTN_DECODE_FP8   FlashDecoding split-KV decode with on-the-fly FP8-E4M3FN dequantization (causal / sliding-window)
+;;;   PAGED_KV_QUANT_PLAN     static launch plan (gc nc part-blocks num-parts ws-bytes ctas)
+
+(module ml.cuda_kv_quant
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (export kvq-write-int8! kvq-write-fp8!
+          kvq-decode-int8! kvq-decode-int8-ex!
+          kvq-decode-fp8! kvq-decode-fp8-ex!
+          kvq-plan!
+          kvq-alloc-pool! kvq-free-pool!
+          kvq-pool-bytes kvq-bf16-pool-bytes)
+
+  ;; Generate a positive request id for raw runtime RPC calls.
+  (def- next-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Send one V1 runtime RPC command and unwrap OK <id> [payload] or return (err . msg).
+  (def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (next-id)))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "OK ")
+             (let* ((rest (sub resp 3 (len resp)))
+                    (sp (s/index-of rest " "))
+                    (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
+                    (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+               (if (not (equal resp-id rid))
+                 (cons 'err (cat "kv-quant rpc id mismatch: " rid " vs " resp-id))
+                 (cons 'ok payload))))
+            (t (cons 'err resp)))))))
+
+  ;; Send one RPC command expected to return a single integer handle or value.
+  (def- rpc-i64! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let ((r (rpc! sess cmd)))
+      (if (eq (car r) 'err)
+        r
+        (let ((v (s/parse-int-strict (s/trim (cdr r)))))
+          (if (null v) (cons 'err (cat "kv-quant expected int, got: " (cdr r))) (cons 'ok v))))))
+
+  ;; Convert a list of integers to their decimal string representations.
+  (def- strs ((xs (list i64))) -> (list str)
+    (if (null xs) nil (cons (str (car xs)) (strs (cdr xs)))))
+
+  ;; Parse a list of whitespace-delimited tokens into strict integers (or nil on failure).
+  (def- parse-ints ((toks (list str))) -> (list any)
+    (if (null toks) nil (cons (s/parse-int-strict (car toks)) (parse-ints (cdr toks)))))
+
+  ;; Return t if any element of xs is nil.
+  (def- any-null ((xs (list any))) -> bool
+    (cond ((null xs) nil) ((null (car xs)) t) (t (any-null (cdr xs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure VRAM footprint helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute total KV-cache pool bytes (K+V u8 data + K+V scales) for quantized storage.
+  (def kvq-pool-bytes ((num-blocks i64) (h-kv i64) (block-size i64) (d i64) (scale-dt str)) -> i64
+    (let* ((sc-es (cond
+                    ((equal scale-dt "f16") 2)
+                    ((equal scale-dt "f32") 4)
+                    (t (error (cat "kvq-pool-bytes: scale-dt must be f16 or f32, got " scale-dt)))))
+           (toks (fx* num-blocks (fx* h-kv block-size))))
+      (fx* 2 (fx+ (fx* toks d) (fx* toks sc-es)))))
+
+  ;; Compute total KV-cache pool bytes (K+V bf16 data) for unquantized BF16 storage.
+  (def kvq-bf16-pool-bytes ((num-blocks i64) (h-kv i64) (block-size i64) (d i64)) -> i64
+    (fx* 2 (fx* num-blocks (fx* h-kv (fx* block-size (fx* d 2))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Quantized KV pool allocation / release helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocate a 4-handle quantized KV pool (k-cache v-cache k-scales v-scales) on device.
+  (def kvq-alloc-pool! ((sess rt/RtSession) (num-blocks i64) (h-kv i64) (block-size i64) (d i64) (scale-dt str))
+    -> (pair sym any) (!io !net !try)
+    (cond
+      ((and (not (equal scale-dt "f16")) (not (equal scale-dt "f32")))
+       (cons 'err (cat "kvq-alloc-pool!: scale-dt must be f16 or f32, got " scale-dt)))
+      ((or (fx<= num-blocks 0) (fx<= h-kv 0) (fx<= block-size 0) (and (not (fx= d 64)) (not (fx= d 128))))
+       (cons 'err "kvq-alloc-pool!: invalid dimensions (require positive num-blocks/h-kv/block-size and d in {64,128})"))
+      (t
+       (let* ((data-n (fx* num-blocks (fx* h-kv (fx* block-size d))))
+              (sc-n (fx* num-blocks (fx* h-kv block-size)))
+              (rk (rpc-i64! sess (cat "ALLOC u8 " (str data-n)))))
+         (if (eq (car rk) 'err)
+           rk
+           (let ((rv (rpc-i64! sess (cat "ALLOC u8 " (str data-n)))))
+             (if (eq (car rv) 'err)
+               (progn (rt/rt-free sess (cdr rk)) rv)
+               (let ((rks (rpc-i64! sess (cat "ALLOC " scale-dt " " (str sc-n)))))
+                 (if (eq (car rks) 'err)
+                   (progn (rt/rt-free sess (cdr rk)) (rt/rt-free sess (cdr rv)) rks)
+                   (let ((rvs (rpc-i64! sess (cat "ALLOC " scale-dt " " (str sc-n)))))
+                     (if (eq (car rvs) 'err)
+                       (progn
+                         (rt/rt-free sess (cdr rk))
+                         (rt/rt-free sess (cdr rv))
+                         (rt/rt-free sess (cdr rks))
+                         rvs)
+                       (cons 'ok (list (cdr rk) (cdr rv) (cdr rks) (cdr rvs))))))))))))))
+
+  ;; Free all four handles of a pool returned by kvq-alloc-pool!, propagating any free error.
+  (def kvq-free-pool! ((sess rt/RtSession) (pool (list i64))) -> (pair sym any) (!io !net !try)
+    (if (not (fx= (length pool) 4))
+      (cons 'err "kvq-free-pool!: expected 4 handles")
+      (let ((r0 (rt/rt-free sess (at pool 0)))
+            (r1 (rt/rt-free sess (at pool 1)))
+            (r2 (rt/rt-free sess (at pool 2)))
+            (r3 (rt/rt-free sess (at pool 3))))
+        (cond
+          ((eq (car r0) 'err) r0)
+          ((eq (car r1) 'err) r1)
+          ((eq (car r2) 'err) r2)
+          ((eq (car r3) 'err) r3)
+          (t (cons 'ok ""))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused quantized paged KV write RPCs (CUDA-Graph-capturable after warmup)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Quantize K_new/V_new [T, H_kv, D] (bf16/f32) to INT8 + f16/f32 scales directly into paged pools.
+  (def kvq-write-int8! ((sess rt/RtSession) (k-new i64) (v-new i64)
+                        (k-cache i64) (v-cache i64) (k-scales i64) (v-scales i64)
+                        (slot-mapping i64) (h-kv i64) (d i64) (block-size i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (cons "PAGED_KV_WRITE_INT8"
+                                  (strs (list k-new v-new k-cache v-cache k-scales v-scales
+                                              slot-mapping h-kv d block-size))) " ")))
+
+  ;; Quantize K_new/V_new [T, H_kv, D] (bf16/f32) to OCP FP8-E4M3FN + f16/f32 scales directly into paged pools.
+  (def kvq-write-fp8! ((sess rt/RtSession) (k-new i64) (v-new i64)
+                       (k-cache i64) (v-cache i64) (k-scales i64) (v-scales i64)
+                       (slot-mapping i64) (h-kv i64) (d i64) (block-size i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (cons "PAGED_KV_WRITE_FP8"
+                                  (strs (list k-new v-new k-cache v-cache k-scales v-scales
+                                              slot-mapping h-kv d block-size))) " ")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused quantized PagedAttention decode RPCs (CUDA-Graph-capturable)
+  ;; ---------------------------------------------------------------------------
+
+  ;; INT8 PagedAttention decode with automatic split-KV planning and full causal context.
+  (def kvq-decode-int8! ((sess rt/RtSession) (out i64) (q i64)
+                         (k-cache i64) (v-cache i64) (k-scales i64) (v-scales i64)
+                         (block-tables i64) (context-lens i64)
+                         (b i64) (h-q i64) (h-kv i64) (d i64) (block-size i64) (max-blocks i64) (scale f64))
+    -> (pair sym any) (!io !net !try)
+    (kvq-decode-int8-ex! sess out q k-cache v-cache k-scales v-scales block-tables context-lens
+                         b h-q h-kv d block-size max-blocks scale 0 0))
+
+  ;; INT8 PagedAttention decode with explicit split-KV part-blocks (0=auto) and sliding window (0=causal).
+  (def kvq-decode-int8-ex! ((sess rt/RtSession) (out i64) (q i64)
+                            (k-cache i64) (v-cache i64) (k-scales i64) (v-scales i64)
+                            (block-tables i64) (context-lens i64)
+                            (b i64) (h-q i64) (h-kv i64) (d i64) (block-size i64) (max-blocks i64) (scale f64)
+                            (part-blocks i64) (window-size i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (append (cons "PAGED_ATTN_DECODE_INT8"
+                                          (strs (list out q k-cache v-cache k-scales v-scales
+                                                      block-tables context-lens
+                                                      b h-q h-kv d block-size max-blocks)))
+                                    (list (str scale) (str part-blocks) (str window-size))) " ")))
+
+  ;; FP8-E4M3FN PagedAttention decode with automatic split-KV planning and full causal context.
+  (def kvq-decode-fp8! ((sess rt/RtSession) (out i64) (q i64)
+                        (k-cache i64) (v-cache i64) (k-scales i64) (v-scales i64)
+                        (block-tables i64) (context-lens i64)
+                        (b i64) (h-q i64) (h-kv i64) (d i64) (block-size i64) (max-blocks i64) (scale f64))
+    -> (pair sym any) (!io !net !try)
+    (kvq-decode-fp8-ex! sess out q k-cache v-cache k-scales v-scales block-tables context-lens
+                        b h-q h-kv d block-size max-blocks scale 0 0))
+
+  ;; FP8-E4M3FN PagedAttention decode with explicit split-KV part-blocks (0=auto) and sliding window (0=causal).
+  (def kvq-decode-fp8-ex! ((sess rt/RtSession) (out i64) (q i64)
+                           (k-cache i64) (v-cache i64) (k-scales i64) (v-scales i64)
+                           (block-tables i64) (context-lens i64)
+                           (b i64) (h-q i64) (h-kv i64) (d i64) (block-size i64) (max-blocks i64) (scale f64)
+                           (part-blocks i64) (window-size i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (append (cons "PAGED_ATTN_DECODE_FP8"
+                                          (strs (list out q k-cache v-cache k-scales v-scales
+                                                      block-tables context-lens
+                                                      b h-q h-kv d block-size max-blocks)))
+                                    (list (str scale) (str part-blocks) (str window-size))) " ")))
+
+  ;; Query static split-KV plan: returns (ok . (gc nc part-blocks num-parts ws-bytes ctas)).
+  (def kvq-plan! ((sess rt/RtSession) (qmode str) (dt str) (b i64) (h-q i64) (h-kv i64) (d i64)
+                  (max-blocks i64) (part-blocks i64))
+    -> (pair sym any) (!io !net !try)
+    (cond
+      ((and (not (equal qmode "int8")) (not (equal qmode "fp8")))
+       (cons 'err (cat "PAGED_KV_QUANT_PLAN: qmode must be int8 or fp8, got " qmode)))
+      ((and (not (equal dt "f32")) (not (equal dt "bf16")))
+       (cons 'err (cat "PAGED_KV_QUANT_PLAN: dt must be f32 or bf16, got " dt)))
+      (t
+       (let ((r (rpc! sess (string-join (cons "PAGED_KV_QUANT_PLAN"
+                                              (cons qmode (cons dt (strs (list b h-q h-kv d max-blocks part-blocks))))) " "))))
+         (if (eq (car r) 'err)
+           r
+           (let ((vals (parse-ints (s/split-ws (s/trim (cdr r))))))
+             (if (or (not (fx= (length vals) 6)) (any-null vals))
+               (cons 'err (cat "PAGED_KV_QUANT_PLAN: bad payload: " (cdr r)))
+               (cons 'ok vals)))))))))

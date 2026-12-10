@@ -1,0 +1,105 @@
+;;; tests/multi_target/fixtures/mobile_ml_sampler.aln -- Pure-Alien C-ABI token sampler & parallel reducer for mobile ML E2E.
+;;; Compiled via --lib for host, Android (arm64-v8a / x86_64 .aar), and Apple (macos-arm64 / ios-arm64 / ios-arm64-simulator .xcframework).
+
+;; Scan v[i..hi) for the largest logit and return (best-idx . best-val), keeping the lowest index on ties.
+;; NaN logits never win; best-idx stays -1 while every logit seen so far is NaN.
+(def- argmax-range-loop ((v f64-vec) (i i64) (hi i64) (best-idx i64) (best-val f64)) -> (pair i64 f64)
+  (if (fx>= i hi)
+    (cons best-idx best-val)
+    (let ((val (at v i)))
+      (if (and (f64= val val) (or (fx< best-idx 0) (f64> val best-val)))
+        (argmax-range-loop v (fx+ i 1) hi i val)
+        (argmax-range-loop v (fx+ i 1) hi best-idx best-val)))))
+
+;; Return (best-idx . best-val) over v[lo..hi); best-idx is -1 when every logit there is NaN.
+(def- argmax-range ((v f64-vec) (lo i64) (hi i64)) -> (pair i64 f64)
+  (argmax-range-loop v lo hi -1 0.0))
+
+;; Pick the better of two (idx . val) candidates: an empty (-1) side loses and ties keep the lower index.
+(def- pick-better ((a (pair i64 f64)) (b (pair i64 f64))) -> (pair i64 f64)
+  (cond
+    ((fx< (car b) 0) a)
+    ((fx< (car a) 0) b)
+    ((f64> (cdr b) (cdr a)) b)
+    (t a)))
+
+;; Greedy parallel argmax over a C double[vocab-size] logits buffer; -1 when vocab-size <= 0 or every logit is NaN.
+;; A positive temperature divides every logit by the same factor, which cannot change the winner, so temp is
+;; accepted but the logits are compared unscaled: scaling by 1/temp overflowed to inf (or underflowed to 0) at
+;; extreme temperatures and turned distinct logits into ties that index 0 won. NaN logits never win.
+(def ml-sample-argmax ((logits int) (vocab-size i64) (temp f64)) -> i64 !ffi
+  (if (fx<= vocab-size 0)
+    -1
+    (let ((v (ffi-read-f64-vec logits vocab-size)))
+      (if (fx< vocab-size 64)
+        (car (argmax-range v 0 vocab-size))
+        (let ((mid (fx/ vocab-size 2)))
+          (par-let ((left (argmax-range v 0 mid))
+                    (right (argmax-range v mid vocab-size)))
+            (car (pick-better left right))))))))
+
+;; Return t when idx is already present in the selected index list.
+(def- idx-picked-p ((idx i64) (picked (list i64))) -> bool
+  (cond
+    ((null picked) nil)
+    ((fx= idx (car picked)) t)
+    (t (idx-picked-p idx (cdr picked)))))
+
+;; Find the highest-scoring index in v[0..n) not present in picked; returns (idx . val).
+(def- find-next-max ((v f64-vec) (i i64) (n i64) (picked (list i64)) (found bool) (best-idx i64) (best-val f64)) -> (pair i64 f64)
+  (cond
+    ((fx>= i n) (cons best-idx best-val))
+    ((idx-picked-p i picked)
+     (find-next-max v (fx+ i 1) n picked found best-idx best-val))
+    (t
+     (let ((val (at v i)))
+       (if (or (not found) (f64> val best-val))
+         (find-next-max v (fx+ i 1) n picked t i val)
+         (find-next-max v (fx+ i 1) n picked found best-idx best-val))))))
+
+;; Sum the top-k values of v[0..n) deterministically by repeated selection.
+(def- topk-sum-loop ((v f64-vec) (n i64) (rem i64) (picked (list i64)) (acc f64)) -> f64
+  (if (fx<= rem 0)
+    acc
+    (let ((best (find-next-max v 0 n picked nil -1 0.0)))
+      (if (fx< (car best) 0)
+        acc
+        (topk-sum-loop v n (fx- rem 1) (cons (car best) picked) (f64+ acc (cdr best)))))))
+
+;; Compute index-weighted checksum sum((i + 1) * v[i]) over v[i..n).
+(def- weighted-sum-loop ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (weighted-sum-loop v (fx+ i 1) n (f64+ acc (f64* (f64 (fx+ i 1)) (at v i))))))
+
+;; Compute top-k logit sum (when 0 < top-k < vocab-size) or weighted checksum over C double[vocab-size].
+(def ml-score-checksum ((logits int) (vocab-size i64) (top-k i64)) -> f64 !ffi
+  (if (fx<= vocab-size 0)
+    0.0
+    (let ((v (ffi-read-f64-vec logits vocab-size)))
+      (if (and (fx> top-k 0) (fx< top-k vocab-size))
+        (let ((k (if (fx> top-k 16) 16 top-k)))
+          (topk-sum-loop v vocab-size k nil 0.0))
+        (weighted-sum-loop v 0 vocab-size 0.0)))))
+
+;; Sum v[i..hi) into acc.
+(def- sum-range-loop ((v f64-vec) (i i64) (hi i64) (acc f64)) -> f64
+  (if (fx>= i hi)
+    acc
+    (sum-range-loop v (fx+ i 1) hi (f64+ acc (at v i)))))
+
+;; Parallel sum reduction over a C double[vocab-size] buffer via par-let.
+(def ml-par-reduce ((logits int) (vocab-size i64)) -> f64 !ffi
+  (if (fx<= vocab-size 0)
+    0.0
+    (let ((v (ffi-read-f64-vec logits vocab-size)))
+      (if (fx< vocab-size 64)
+        (sum-range-loop v 0 vocab-size 0.0)
+        (let ((mid (fx/ vocab-size 2)))
+          (par-let ((left (sum-range-loop v 0 mid 0.0))
+                    (right (sum-range-loop v mid vocab-size 0.0)))
+            (f64+ left right)))))))
+
+(export-c "ml_sample_argmax" ml-sample-argmax ((logits c-ptr) (vocab-size i64) (temp f64)) -> i64)
+(export-c "ml_score_checksum" ml-score-checksum ((logits c-ptr) (vocab-size i64) (top-k i64)) -> f64)
+(export-c "ml_par_reduce" ml-par-reduce ((logits c-ptr) (vocab-size i64)) -> f64)

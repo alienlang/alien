@@ -1,0 +1,140 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for HAMT persistent and FBIP map lookups, inserts, updates, depth-0/depth-1
+;; single-bump leaf splits, mixed-key types, non-ASCII/long strings, persistence snapshots,
+;; and error parity under GC64K.
+
+;; Build a fresh non-interned string key of varied length (covers 0..64B and non-ASCII bytes).
+(def make-str-key (i)
+  (let ((s (number-to-string i)))
+    (cond
+      ((= (mod i 7) 0) s)
+      ((= (mod i 7) 1) (cat "k" s))
+      ((= (mod i 7) 2) (cat "key-" s "-mid"))
+      ((= (mod i 7) 3) (cat "medium-str-key-0123-" s))
+      ((= (mod i 7) 4) (cat "long-hamt-string-key-crossing-32-bytes-" s "-tail"))
+      ((= (mod i 7) 5) (cat (bytes-byte 195) (bytes-byte 169) "-utf8-" s))
+      (t (cat "exact-16-byte-" (if (< i 10) (cat "0" s) s))))))
+
+;; Insert n fresh string keys (0..n-1) into m, returning the final map plus snapshots at sizes 1, 10, 40, 150.
+(def build-str-map (i n m snaps)
+  (if (>= i n)
+    (cons m snaps)
+    (let* ((k (make-str-key i))
+           (m2 (map-put m k (* i 3)))
+           (snaps2 (if (or (= i 0) (= i 9) (= i 39) (= i 149))
+                     (cons (cons (+ i 1) m2) snaps)
+                     snaps)))
+      (build-str-map (+ i 1) n m2 snaps2))))
+
+;; Verify all keys [0..n-1] are present with expected values (using fresh non-pointer-equal strings) and misses return nil.
+(def verify-str-map (m i n mult)
+  (if (>= i n)
+    (and (= (map-len m) n)
+         (not (map-has m (make-str-key (+ n 10))))
+         (null (map-get m (make-str-key (+ n 11)))))
+    (let ((k (make-str-key i)))
+      (if (and (map-has m k)
+               (= (map-get m k) (* i mult)))
+        (verify-str-map m (+ i 1) n mult)
+        nil))))
+
+;; Overwrite every key in [0..n-1] first with identical value (no-op fast path) then with updated value.
+(def update-str-map (m i n)
+  (if (>= i n)
+    m
+    (let* ((k (make-str-key i))
+           (m-same (map-put m k (* i 3)))
+           (m-upd (map-put m-same k (* i 5))))
+      (update-str-map m-upd (+ i 1) n))))
+
+;; Verify every saved persistence snapshot still has its exact original contents after later splits and updates.
+(def check-snaps (snaps)
+  (if (null snaps)
+    t
+    (let ((cnt (car (car snaps)))
+          (sm (cdr (car snaps))))
+      (if (verify-str-map sm 0 cnt 3)
+        (check-snaps (cdr snaps))
+        nil))))
+
+;; Insert integer, symbol, string, nil, and pair keys into one mixed map to stress mixed-tag leaf splits.
+(def build-mixed-map (i n m)
+  (if (>= i n)
+    m
+    (let* ((m1 (map-put m i (+ i 1000)))
+           (m2 (map-put m1 (- 0 (+ i 1)) (- 0 i)))
+           (m3 (map-put m2 (string-to-symbol (cat "sym_" (number-to-string i))) (* i 7)))
+           (m4 (map-put m3 (cat "str_" (number-to-string i)) (* i 11)))
+           (m5 (map-put m4 (cons i (+ i 1)) (* i 13))))
+      (build-mixed-map (+ i 1) n m5))))
+
+;; Verify all 5 key kinds in the mixed map plus empty-string and nil keys.
+(def verify-mixed-map (m i n)
+  (cond
+    ((>= i n) t)
+    ((and (= (map-get m i) (+ i 1000))
+          (= (map-get m (- 0 (+ i 1))) (- 0 i))
+          (= (map-get m (string-to-symbol (cat "sym_" (number-to-string i)))) (* i 7))
+          (= (map-get m (cat "str_" (number-to-string i))) (* i 11))
+          (= (map-get m (cons i (+ i 1))) (* i 13))
+          (map-has m i)
+          (map-has m (string-to-symbol (cat "sym_" (number-to-string i))))
+          (map-has m (cat "str_" (number-to-string i))))
+     (verify-mixed-map m (+ i 1) n))
+    (t nil)))
+
+;; Test empty string, 1/2/3/4/7/8/15/16/17/31/32/33B strings, and nil key in a single map.
+(def check-edge-keys ()
+  (let* ((ks (list "" "a" "ab" "abc" "abcd" "1234567" "12345678"
+                   "0123456789abcde" "0123456789abcdef" "0123456789abcdefg"
+                   "0123456789abcdef0123456789abcde"
+                   "0123456789abcdef0123456789abcdef"
+                   "0123456789abcdef0123456789abcdefg"
+                   nil))
+         (m0 (make-map))
+         (m1 (put-list m0 ks 1)))
+    (and (= (map-len m1) (length ks))
+         (check-list m1 ks 1))))
+
+;; Helper inserting list of keys with sequential values.
+(def put-list (m ks idx)
+  (if (null ks)
+    m
+    (put-list (map-put m (car ks) idx) (cdr ks) (+ idx 1))))
+
+;; Helper verifying fresh copies of keys exist with expected sequential values.
+(def check-list (m ks idx)
+  (if (null ks)
+    t
+    (let* ((k (car ks))
+           (k2 (if (stringp k) (cat k "") k)))
+      (if (and (map-has m k2) (= (map-get m k2) idx))
+        (check-list m (cdr ks) (+ idx 1))
+        nil))))
+
+;; Opaque identity to prevent compile-time constant-folding of intentional runtime error arguments.
+(def hide ((x any)) -> any
+  x)
+
+;; Verify error parity on non-map arguments to map-get and map-put.
+(def check-errors () (!try)
+  (let ((e1 (xa-try (lambda () (map-get (hide 42) "a"))))
+        (e2 (xa-try (lambda () (map-put (hide 42) "a" 1)))))
+    (and (eq (at e1 0) 'err)
+         (eq (at e2 0) 'err)
+         (equal (at e1 1) (at e2 1)))))
+
+;; Run all HAMT tests (350 string keys -> full 32-slot root + deep depth-1/depth-2 splits, plus 120x5 mixed keys).
+(def main () (!try)
+  (let* ((res (build-str-map 0 350 (make-map) nil))
+         (m-str (car res))
+         (snaps (cdr res))
+         (m-upd (update-str-map m-str 0 350))
+         (m-mix (build-mixed-map 0 120 (make-map))))
+    (list
+      (verify-str-map m-str 0 350 3)
+      (verify-str-map m-upd 0 350 5)
+      (check-snaps snaps)
+      (and (= (map-len m-mix) 600) (verify-mixed-map m-mix 0 120))
+      (check-edge-keys)
+      (check-errors))))

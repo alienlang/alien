@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Neon 3e4e1e6c MEDIUM-5): a top-level trait a macro emits is checked against the unqualified imports like a
+;; written one, so a generated `(trait (Ord a) ...)` cannot shadow the imported Ord either.
+(module s
+  (export Ord cmp)
+  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
+  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y))))
+(import s)
+(defmacro mk-trait () '(trait (Ord a) (rank ((x a)) -> i64)))
+(mk-trait)
+(def main () -> i64 (cmp 1 2))

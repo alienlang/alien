@@ -1,0 +1,165 @@
+;;; tests/ml/m10_sdpa_inf_scale_trap_test.aln -- AVX-512 SDPA padding lanes raise no FP exception
+;;; The AVX-512 CPU_SDPA_FWD and CPU_SDPA_BWD_Q score 16 keys per reduction tree (ext/ml/rt_cpu_fused_verbs.h).
+;;; Lanes past a row's last visible key must stay zero without evaluating 0 * scale: with an infinite scale
+;;; that product raised FE_INVALID, so a daemon trapping FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO (the
+;;; m10_fused_cpu_perf_test Gate 8 build) died with SIGFPE on rows the per-key scoring loop answered without
+;;; any exception (all-NaN rows, since a +-Inf row max is nonfinite). Builds that trapping daemon with gcc
+;;; (else clang, else [SKIP]), runs +-Inf scales over 3 keys (register path) and 70 keys (> 64-key path),
+;;; causal and not, plus a finite-scale control, and requires each output to equal the normal daemon's bytes;
+;;; a sqrt(-1) control proves the traps are live. Finishes with zero leaked handles.
+;;;
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_sdpa_inf_scale_trap_test.aln --run main
+
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+
+;; Raises a descriptive error unless cond-val holds.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Returns the payload of an (ok . val) result, raising otherwise.
+(def- assert-ok ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; The daemon with FE_INVALID, FE_OVERFLOW and FE_DIVBYZERO trapping (SIGFPE) before its own main runs.
+(def- trap-wrapper-src () -> str
+  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
+       "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
+       "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
+       "    return rt_daemon_main(argc, argv);\n}\n"))
+
+;; Builds the trapping daemon with cc into dir using the release daemon's flags and returns its path.
+(def- build-trap-daemon! ((cc str) (dir str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "rt_fptrap.c"))
+         (out (sh/path-join dir "alien-ml-rt-fptrap"))
+         (_w (write-file src (trap-wrapper-src)))
+         (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src "-o" out
+                                "-pthread" "-ldl" "-lm")
+                          "")))
+    (assert-true (cat "trapping daemon build (" cc ") failed: " (at rc 2)) (fx= (at rc 0) 0))
+    out))
+
+;; n strictly positive f32-exact values (every q . k dot is nonzero, so 0 * Inf never arises from real keys).
+(def- pos-vals ((n i64) (seed i64)) -> (list f64)
+  (pos-vals-loop (fx- n 1) seed nil))
+
+;; Accumulates value i = 0.25 + 0.125 * ((7i + 3seed) mod 5) from the top index down.
+(def- pos-vals-loop ((i i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0)
+    acc
+    (pos-vals-loop (fx- i 1) seed
+                   (cons (f64+ 0.25 (f64* 0.125 (f64 (fxmod (fx+ (fx* i 7) (fx* seed 3)) 5)))) acc))))
+
+;; Uploads values as an f32 tensor and returns the handle.
+(def- up! ((sess rt/RtSession) (vals (list f64))) -> i64 (!io !fs !net !try)
+  (assert-ok "upload f32" (rt/rt-upload-f32 sess (f32-vec-from-list vals))))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (let ((_f (assert-ok "free" (rt/rt-free sess (car hs)))))
+      (free-all! sess (cdr hs)))))
+
+;; Runs one SDPA verb (FWD, or BWD_Q with dout/out operands) on fresh uploads in sess and returns its output
+;; as raw f32 bytes, freeing every handle it created.
+(def- sdpa-bytes! ((sess rt/RtSession) (verb str) (bh i64) (sq i64) (sk i64) (d i64) (causal i64) (scale str))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((nq (fx* (fx* bh sq) d))
+         (nk (fx* (fx* bh sk) d))
+         (hq (up! sess (pos-vals nq 1)))
+         (hk (up! sess (pos-vals nk 2)))
+         (hv (up! sess (pos-vals nk 3)))
+         (hd (up! sess (pos-vals nq 4)))
+         (ho (up! sess (pos-vals nq 5)))
+         (dims (cat " " (str bh) " " (str sq) " " (str sk) " " (str d) " " (str causal) " " scale))
+         (line (if (equal verb "CPU_SDPA_FWD")
+                 (cat verb " h:" (str hq) " h:" (str hk) " h:" (str hv) dims)
+                 (cat verb " h:" (str hd) " h:" (str hq) " h:" (str hk) " h:" (str hv) " h:" (str ho) dims)))
+         (hs (assert-ok line (rt/rt-batch-run sess nil (list 0) (list line))))
+         (b (assert-ok "download raw f32" (rt/rt-download-bytes sess (car hs)))))
+    (free-all! sess (append hs (list hq hk hv hd ho)))
+    b))
+
+;; One case in both daemons: the trapping daemon must answer, with the normal daemon's exact bytes.
+(def- check-case! ((ns rt/RtSession) (ts rt/RtSession) (tag str) (verb str) (bh i64) (sq i64) (sk i64) (d i64)
+                   (causal i64) (scale str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((name (cat tag " " verb " BH=" (str bh) " Sq=" (str sq) " Sk=" (str sk) " D=" (str d)
+                    (if (fx= causal 1) " causal" "") " scale=" scale))
+         (want (sdpa-bytes! ns verb bh sq sk d causal scale))
+         (got (sdpa-bytes! ts verb bh sq sk d causal scale)))
+    (assert-true (cat name ": trapping daemon bytes == normal daemon bytes") (equal want got))))
+
+;; Every verb, shape, causal flag and scale of the matrix, in both daemons.
+(def- check-matrix! ((ns rt/RtSession) (ts rt/RtSession) (tag str) (verbs (list str)) (shapes (list any))
+                     (scales (list str))) -> i64 (!io !fs !fs-ro !net !try)
+  (check-matrix-loop! ns ts tag verbs shapes scales verbs shapes 0))
+
+;; Walks scales x shapes x verbs (shapes are (BH Sq Sk D causal)), returning the number of cases checked.
+(def- check-matrix-loop! ((ns rt/RtSession) (ts rt/RtSession) (tag str) (verbs (list str)) (shapes (list any))
+                          (scales (list str)) (all-verbs (list str)) (all-shapes (list any)) (n i64))
+  -> i64 (!io !fs !fs-ro !net !try)
+  (cond
+    ((null scales) n)
+    ((null shapes) (check-matrix-loop! ns ts tag all-verbs all-shapes (cdr scales) all-verbs all-shapes n))
+    ((null verbs) (check-matrix-loop! ns ts tag all-verbs (cdr shapes) scales all-verbs all-shapes n))
+    (t
+     (let ((sh (car shapes)))
+       (check-case! ns ts tag (car verbs) (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) (nth 4 sh) (car scales))
+       (check-matrix-loop! ns ts tag (cdr verbs) shapes scales all-verbs all-shapes (fx+ n 1))))))
+
+;; Reads active_handles from INFO.
+(def- active-handles! ((sess rt/RtSession)) -> str (!io !net !try)
+  (get-or (assert-ok "rt-info" (rt/rt-info sess)) "active_handles" "-1"))
+
+;; Runs the matrix against one trapping build, then proves its traps are live.
+(def- run-trapping! ((ns rt/RtSession) (rt-bin str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((ts (assert-ok (cat "start " tag " trapping daemon") (rt/rt-start rt-bin "cpu")))
+         ;; 3 keys: one padded 16-key block (register path); 70 keys: four full blocks and a padded fifth
+         ;; (> 64 keys); causal rows see 2..3 and 68..70 keys.
+         (shapes (list (list 2 2 3 5 0) (list 2 2 3 5 1) (list 1 3 70 17 0) (list 1 3 70 17 1)))
+         (verbs (list "CPU_SDPA_FWD" "CPU_SDPA_BWD_Q"))
+         (n-inf (check-matrix! ns ts tag verbs shapes (list "inf" "-inf" "0x7ff0000000000000")))
+         (n-fin (check-matrix! ns ts tag verbs shapes (list "0.25"))))
+    (assert-true (cat tag " trapping daemon: zero leaked handles") (equal (active-handles! ts) "0"))
+    (print (cat "  [PASS] " tag " trapping daemon: " (str n-inf) " +-Inf-scale and " (str n-fin)
+                " finite-scale SDPA cases raise no FP exception and equal the normal daemon bitwise"))
+    (let* ((h (assert-ok "upload -1" (rt/rt-upload-f32 ts (f32-vec-from-list (list -1.0)))))
+           (ctl (xa-try (lambda () (rt/rt-ew-unary ts "sqrt" h))))
+           (_st (xa-try (lambda () (rt/rt-stop ts)))))
+      (assert-true (cat "control: sqrt(-1) kills the " tag " trapping daemon (traps are live)")
+                   (not (and (vecp ctl) (eq (at ctl 0) 'ok) (pairp (at ctl 1)) (eq (car (at ctl 1)) 'ok))))
+      (print (cat "  [PASS] control: sqrt(-1) kills the " tag " trapping daemon (traps are live)"))
+      t)))
+
+;; Entry point: builds the normal and trapping daemons, runs every case, and cleans up the temp dir; a host without gcc
+;; or clang runs nothing and declares a whole-suite skip (tk/skip-suite!) instead of printing the pass marker.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((gcc (sh/sys-which "gcc"))
+         (cc (if (null gcc) (sh/sys-which "clang") gcc)))
+    (print "=== M10 AVX-512 SDPA padding lanes: +-Inf scale under FP traps ===")
+    (if (null cc)
+      (tk/skip-suite! "SDPA inf-scale FP-trap checks" "gcc/clang not found")
+      (let* ((tmpdir (sh/mktemp-dir "m10-sdpa-inf-trap"))
+             (res (xa-try
+                    (lambda ()
+                      (let* ((rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+                             (ns (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu")))
+                             (trap-bin (build-trap-daemon! cc tmpdir)))
+                        (run-trapping! ns trap-bin (if (null gcc) "clang" "gcc"))
+                        (assert-true "normal daemon: zero leaked handles" (equal (active-handles! ns) "0"))
+                        (assert-ok "rt-stop" (rt/rt-stop ns))
+                        t)))))
+        (sh/rm-rf tmpdir)
+        (if (and (vecp res) (eq (at res 0) 'ok))
+          t
+          (error (cat "M10_SDPA_INF_SCALE_TRAP FAILED: " (format-sexp res))))
+        (print "M10_SDPA_INF_SCALE_TRAP_PASSED")))
+    0))

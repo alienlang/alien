@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 C3 review: joins, appends and an any sibling keep closed and unobligated lists usable as before.
+;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+(def io-cb ((x i64)) -> i64 !io (print "ESCAPED!") (+ x 1))
+
+;; A plain increment owing nothing.
+(def inc ((x i64)) -> i64 (+ x 1))
+
+;; An any sibling beside a function owing nothing.
+(def f ((x any)) -> any (let ((xs (list x inc))) (funcall (cadr xs) 1)))
+
+;; Closed nested lists, an obligated literal only measured, appends and nested vectors.
+(def main () -> any
+  (list (f 1) (cadr (cadr (list (list 1 2) (list 3 4)))) (len (list (list 1) (list pure-g))) (append (list 1 2) (list 3))
+        (vec-ref (vec (vec 1 2) (vec 3)) 1)))

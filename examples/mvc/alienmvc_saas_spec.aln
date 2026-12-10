@@ -1,0 +1,75 @@
+;;; examples/mvc/alienmvc_saas_spec.aln -- Pure (--caps none) shared OpenAPI 3.1 metadata builder for AlienMVC SaaS
+;;; Imported by BOTH examples/mvc/alienmvc_saas_api.aln (CLI artifact generation) and examples/mvc/alienmvc_saas.aln
+;;; (runtime /openapi.json serving) so the checked-in spec and live server stay byte-for-byte identical.
+
+(module alienmvc_saas_spec
+  (export saas-openapi-cfg)
+
+  (import mvc.core :as core)
+  (import mvc.openapi :as api)
+  (import web.openapi :as oa)
+
+  ;; Return s typed as (? str) for strict OpenAPI binding definitions.
+  (def- opt-str ((s str)) -> (? str) s)
+
+  ;; Build canonical OpenAPI 3.1 metadata shared by CLI generation and runtime ApiServeDevLoopback /openapi.json.
+  ;; Uses fixed canonical server URL while binding MvcApiCfg.origin to the caller's post-bind effective origin.
+  (def saas-openapi-cfg ((origin str) (routes (list core/RouteDoc)) (ws-name str) (ws-fields (list core/ApiFieldMeta))
+                         (ws-secrets (list str)) (doc-name str) (doc-fields (list core/ApiFieldMeta))
+                         (doc-secrets (list str)) (att-name str) (att-fields (list core/ApiFieldMeta))
+                         (att-secrets (list str))) -> api/MvcApiCfg
+    (let ((peer-s (oa/make-oaschema "PeerInfo" "Verified socket peer and trusted proxy attribution"
+                    (list (oa/make-oafield "peer" (oa/OaString) nil t "Kernel TCP peer address")
+                          (oa/make-oafield "client_ip" (oa/OaString) nil t "Effective client IP")
+                          (oa/make-oafield "trusted" (oa/OaBoolean) nil t "Whether peer matched trusted proxy CIDR"))))
+          (plan-s (oa/make-oaschema "PlanTier" "Public SaaS subscription tier metadata"
+                    (list (oa/make-oafield "id" (oa/OaString) nil t "Tier identifier")
+                          (oa/make-oafield "name" (oa/OaString) nil t "Display name")
+                          (oa/make-oafield "monthly_cents" (oa/OaInteger) nil t "Monthly price in USD cents")
+                          (oa/make-oafield "max_docs" (oa/OaInteger) nil t "Document quota")
+                          (oa/make-oafield "max_storage_mb" (oa/OaInteger) nil t "Blob storage quota in MiB")
+                          (oa/make-oafield "sse_streams" (oa/OaBoolean) nil t "Live SSE enabled")
+                          (oa/make-oafield "audit_log" (oa/OaBoolean) nil t "Audit log enabled")
+                          (oa/make-oafield "summary" (oa/OaString) nil t "Tier description"))))
+          (sum-s (oa/make-oaschema "WorkspaceSummary" "Tenant-isolated cached workspace summary"
+                   (list (oa/make-oafield "workspace_id" (oa/OaInteger) nil t "Workspace ID")
+                         (oa/make-oafield "slug" (oa/OaString) nil t "Workspace slug")
+                         (oa/make-oafield "name" (oa/OaString) nil t "Workspace display name")
+                         (oa/make-oafield "doc_count" (oa/OaInteger) nil t "Document count")
+                         (oa/make-oafield "attachment_count" (oa/OaInteger) nil t "Attachment count"))))
+          (inm-p (oa/make-oaparam "if-none-match" (oa/InHeader) (oa/OaString) nil
+                   "Optional strong ETag from a prior response for 304 Not Modified revalidation"))
+          (im-p (oa/make-oaparam "if-match" (oa/InHeader) (oa/OaString) t
+                  "Strong ETag from GET /api/v1/docs/{id} (required; missing returns 428, stale returns 412)")))
+      (api/make-mvcapicfg "AlienMVC SaaS API" "1.0.0"
+        (cat "Multi-tenant SaaS API exercising Wave 1-7 batteries end-to-end. "
+             "Binary attachments use multipart/form-data on POST /api/v1/attachments (identity Content-Encoding required, "
+             "415 on encoded bodies, 429 rate-limited) and binary download on GET /api/v1/attachments/{id}.")
+        (list "https://saas.example.com") origin t routes
+        (list (api/api-model ws-name ws-fields ws-secrets)
+              (api/api-model doc-name doc-fields doc-secrets)
+              (api/api-model att-name att-fields att-secrets))
+        nil
+        (list (api/make-apibinding "saasctrl-peer" nil nil (oa/ShapeJsonObject "PeerInfo") 200 "application/json"
+                "Inspect socket peer")
+              (api/make-apibinding-ex "saasctrl-list-plans" nil nil (oa/ShapeJsonArray "PlanTier") 200 "application/json"
+                "List public SaaS plans"
+                "CompressPublic cached response with Vary: Accept-Encoding, strong ETag, 304 Not Modified, and 429 rate limiting."
+                (list inm-p))
+              (api/make-apibinding "saasctrl-list-workspaces" nil nil (oa/ShapeJsonArray ws-name) 200 "application/json"
+                "List tenant workspaces")
+              (api/make-apibinding "saasctrl-workspace-summary" nil nil (oa/ShapeJsonObject "WorkspaceSummary") 200
+                "application/json" "Cached tenant workspace summary")
+              (api/make-apibinding "saasctrl-list-docs" nil nil (oa/ShapeJsonArray doc-name) 200 "application/json"
+                "List tenant documents")
+              (api/make-apibinding-ex "saasctrl-show-doc" nil nil (oa/ShapeJsonObject doc-name) 200 "application/json"
+                "Get tenant document with strong ETag"
+                "Returns the tenant document with a strong ETag header for optimistic PUT updates; cross-tenant IDs return 404 without ETag."
+                nil)
+              (api/apibinding-with-statuses
+                (api/make-apibinding-ex "saasctrl-update-doc" (opt-str "put") (cat doc-name "Update")
+                  (oa/ShapeJsonObject doc-name) 200 "application/json" "Optimistically update document with If-Match"
+                  "Requires If-Match from GET /api/v1/docs/{id}: 428 if absent, 412 if stale/mismatched, 404 if missing/cross-tenant, 200 with bumped ETag on match."
+                  (list im-p))
+                (list 412 428)))
+        (list "saasctrl-peer" "saasctrl-list-plans") nil t (list peer-s plan-s sum-s)))))
