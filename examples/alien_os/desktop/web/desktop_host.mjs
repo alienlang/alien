@@ -392,7 +392,9 @@ export class InputNormalizer {
   measureView(view) {
     const bw = view.backingW !== undefined ? view.backingW : view.w;
     const bh = view.backingH !== undefined ? view.backingH : view.h;
-    const sig = `${view.visible ? 1 : 0}|${view.w}x${view.h}|${bw}x${bh}|${view.dpr}|${view.ox},${view.oy}|${view.top ? 1 : 0}|${view.inViewport ? 1 : 0}|${view.inStage !== false ? 1 : 0}|${view.identityTransform ? 1 : 0}`;
+    const cw = view.cssW !== undefined ? view.cssW : bw;
+    const ch = view.cssH !== undefined ? view.cssH : bh;
+    const sig = `${view.visible ? 1 : 0}|${view.w}x${view.h}|${bw}x${bh}|${cw}x${ch}|${view.dpr}|${view.ox},${view.oy}|${view.top ? 1 : 0}|${view.opener ? 1 : 0}|${view.inViewport ? 1 : 0}|${view.inStage !== false ? 1 : 0}|${view.identityTransform ? 1 : 0}`;
     if (this.lastViewSig && sig !== this.lastViewSig) this.viewEpoch++;
     this.lastViewSig = sig;
     return { viewEpoch: this.viewEpoch, sig, qualified: qualifyView(view) };
@@ -402,12 +404,16 @@ export class InputNormalizer {
     if (!allowTestInject && ev.isTrusted !== true) { this.droppedUntrusted++; return []; }
     const vm = this.measureView(view);
     const out = [];
-    const t = typeof ev.timeStamp === 'number' ? ev.timeStamp : 0;
+    const t = typeof ev.timeStamp === 'number' && Number.isFinite(ev.timeStamp) ? ev.timeStamp : 0;
     const ptype = ev.pointerType || 'mouse';
     const pid = isSafeInt(ev.pointerId) ? ev.pointerId : 1;
     const dpr = typeof view.dpr === 'number' && Number.isFinite(view.dpr) && view.dpr > 0 ? view.dpr : 1;
-    const localX = Math.floor(((ev.clientX || 0) - (Number.isFinite(view.ox) ? view.ox : 0)) * dpr);
-    const localY = Math.floor(((ev.clientY || 0) - (Number.isFinite(view.oy) ? view.oy : 0)) * dpr);
+    const ox = typeof view.ox === 'number' && Number.isFinite(view.ox) ? view.ox : 0;
+    const oy = typeof view.oy === 'number' && Number.isFinite(view.oy) ? view.oy : 0;
+    const rawX = typeof ev.clientX === 'number' && Number.isFinite(ev.clientX) ? ev.clientX : 0;
+    const rawY = typeof ev.clientY === 'number' && Number.isFinite(ev.clientY) ? ev.clientY : 0;
+    const localX = Math.floor((rawX - ox) * dpr);
+    const localY = Math.floor((rawY - oy) * dpr);
 
     if (ev.type === 'pointercancel' || ev.type === 'lostpointercapture') {
       this.activeContacts.delete(pid);
@@ -783,9 +789,14 @@ export class DesktopHostShim {
 
   _finishSettledDraw(wr, frameClass, submissionId, authorityGen, snap1) {
     const sr = this.gate.settleDraw(wr.drawId, wr.written ? 'report' : 'cancelled', snap1);
+    if (this.halted || this.framedRo || authorityGen < this.gate.authorityGen) {
+      return sr;
+    }
     const needOverlayReport = this._overlayOpenSubId > 0 && submissionId >= this._overlayOpenSubId;
     if (sr.settledNow && (frameClass === 'lock' || frameClass === 'neutral' || needOverlayReport)) {
-      const reportNow = (frameClass === 'lock' || frameClass === 'neutral') ? this._lastHostNowMs
+      const lockOrNeutral = frameClass === 'lock' || frameClass === 'neutral';
+      if (lockOrNeutral) this._lastHostNowMs = Math.max(this._lastHostNowMs, this.kernel && isSafeInt(this.kernel._lastNowMs) ? this.kernel._lastNowMs : 0);
+      const reportNow = lockOrNeutral ? this._lastHostNowMs
         : (typeof requestAnimationFrame === 'function' ? this._nextHostNowMs() : this._lastHostNowMs);
       const rep = this.kernel.execHostCtrl({
         op: 'host_report_present', sub_id: submissionId, auth_gen: authorityGen,
@@ -793,15 +804,19 @@ export class DesktopHostShim {
         view_epoch: isSafeInt(snap1?.viewEpoch) ? snap1.viewEpoch : this.input.viewEpoch,
         now_ms: reportNow,
       });
-      if (frameClass === 'lock' || frameClass === 'neutral') this.lastHandoff = rep;
+      if (lockOrNeutral) this.lastHandoff = rep;
       if (needOverlayReport) this.lastOverlayPresent = rep;
-      if (rep && rep.ok) {
-        this.locked = rep.lock_state !== 1;
+      if (rep && rep.ok && !this.halted && !this.framedRo && authorityGen === this.gate.authorityGen) {
         if (frameClass === 'neutral' && rep.latched === true && rep.lock_state === 1) {
-          this.gate.installAuthority(authorityGen, 'ordinary', [...this.gate.requiredIndicators]);
-          this._notifyStatus('Unlocked');
-        } else if (frameClass === 'lock' && rep.latched === true && rep.lock_state === 2) {
-          this._notifyStatus('Locked');
+          if (this.gate.installAuthority(authorityGen, 'ordinary', [...this.gate.requiredIndicators])) {
+            this.locked = false;
+            this._notifyStatus('Unlocked');
+          }
+        } else {
+          this.locked = rep.lock_state !== 1;
+          if (frameClass === 'lock' && rep.latched === true && rep.lock_state === 2) {
+            this._notifyStatus('Locked');
+          }
         }
       }
     }
@@ -1320,6 +1335,7 @@ export class DesktopHostShim {
 
   haltTrap(reason = 'kernel trap') {
     this.halted = true;
+    this.stopTickTimer();
     this.deferredRender = null;
     this.gate.installAuthority(this.gate.authorityGen + 100, 'emergency', []);
     this.teardownMediaAndWorkers();
@@ -1439,7 +1455,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       canvas.addEventListener('keydown', onKey);
       canvas.addEventListener('keyup', onKey);
       window.addEventListener('keydown', (ev) => {
-        if (ev.target === canvas || ev.isTrusted !== true || !ev.ctrlKey || !ev.altKey) return;
+        if (ev.target === canvas || ev.isTrusted !== true || ev.repeat || !ev.ctrlKey || !ev.altKey) return;
         const isSakKey = ev.code === 'KeyL' || ev.key === 'l' || ev.key === 'L' || ev.code === 'Delete' || ev.key === 'Delete' ||
           (ev.shiftKey && (ev.code === 'Escape' || ev.key === 'Escape'));
         const isSakMenuKey = !ev.shiftKey && (ev.code === 'KeyS' || ev.key === 's' || ev.key === 'S');
