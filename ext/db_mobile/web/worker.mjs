@@ -761,9 +761,7 @@ export class AlienDBWorkerHost {
             activeLogName = newLogName;
 
             if (Array.isArray(newlyObsolete)) {
-              for (const obs of newlyObsolete) {
-                try { await session.deleteFile(obs); } catch { /* best-effort */ }
-              }
+              await this._deleteObsoleteFiles(session, activeLogName, newlyObsolete);
             }
           }
         }
@@ -786,6 +784,7 @@ export class AlienDBWorkerHost {
         reservation: rsv,
         activeLogName,
         nextCkptId: (openOut.maxCkptId ?? 0n) + 1n,
+        hasMoreObsolete: Boolean(openOut.hasMoreObsolete),
         logLedger: new Map([[activeLogName, { appendedLsn: finalLsn, flushedLsn: finalLsn }]]),
         inFlightStorageOps: new Set(),
         pendingQueue: [],
@@ -861,7 +860,7 @@ export class AlienDBWorkerHost {
     );
 
     let inspRes = bridge.exec(OP.INSPECT, [engineFiles, [], 64n], { throwOnError: true });
-    let [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects] = inspRes.body;
+    let [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects, hasMoreObsolete] = inspRes.body;
 
     while (Array.isArray(suspects) && suspects.length > 0) {
       const samples = [];
@@ -877,7 +876,7 @@ export class AlienDBWorkerHost {
         samples.push([seq, rv.bytes]);
       }
       inspRes = bridge.exec(OP.INSPECT, [null, samples, 64n], { throwOnError: true });
-      [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects] = inspRes.body;
+      [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects, hasMoreObsolete] = inspRes.body;
     }
 
     for (const seg of segs) {
@@ -919,7 +918,63 @@ export class AlienDBWorkerHost {
       finalLsn,
       beginBody: begRes.body,
       endBody: endRes.body,
+      hasMoreObsolete: Boolean(hasMoreObsolete),
     };
+  }
+
+  _isTrapError(db, err) {
+    return (err instanceof AlienDBError && Boolean(err.details?.trapped)) || Boolean(db?.bridge?.trapped);
+  }
+
+  _isProtectedFile(fname, activeLogName) {
+    return (
+      typeof fname !== 'string' ||
+      fname.length === 0 ||
+      fname === 'manifest.0' ||
+      fname === 'manifest.1' ||
+      fname === 'genesis.adms' ||
+      fname === '.lock' ||
+      fname === '.stable' ||
+      fname === '.destroying' ||
+      fname.startsWith('.') ||
+      (activeLogName && fname === activeLogName)
+    );
+  }
+
+  async _deleteObsoleteFiles(session, activeLogName, files) {
+    let deletedBytes = 0n;
+    if (!Array.isArray(files)) return deletedBytes;
+    for (const obs of files) {
+      if (this._isProtectedFile(obs, activeLogName)) {
+        continue;
+      }
+      let fsz = 0n;
+      try {
+        const rv = await this.adapter._readFileVal(session.edDir, obs);
+        if (rv.kind === 'ok') fsz = BigInt(rv.bytes.length);
+      } catch {
+        // Best-effort size probe.
+      }
+      try {
+        await session.deleteFile(obs);
+        deletedBytes += fsz;
+      } catch {
+        // Best-effort obsolete deletion.
+      }
+    }
+    return deletedBytes;
+  }
+
+  _emitDurabilityLost(db, logName, fromLsn, toLsn) {
+    const ledger = db.logLedger.get(logName);
+    const prevReported = ledger?.lostReportedLsn ?? 0n;
+    const effFrom = prevReported >= fromLsn ? prevReported + 1n : fromLsn;
+    if (effFrom > toLsn) return;
+    if (ledger) ledger.lostReportedLsn = toLsn;
+    const ev = { type: 'durability-lost', logName, fromLsn: effFrom, toLsn };
+    for (const sub of db.subscriptions.values()) {
+      try { sub.emit(ev); } catch { /* ignore */ }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1053,15 +1108,7 @@ export class AlienDBWorkerHost {
                 await db.session.flushFile(logName, { allowDuringDrain: true });
                 ledger.flushedLsn = ledger.appendedLsn;
               } catch {
-                const ev = {
-                  type: 'durability-lost',
-                  logName,
-                  fromLsn: ledger.flushedLsn + 1n,
-                  toLsn: ledger.appendedLsn,
-                };
-                for (const sub of db.subscriptions.values()) {
-                  try { sub.emit(ev); } catch { /* ignore observer error */ }
-                }
+                this._emitDurabilityLost(db, logName, ledger.flushedLsn + 1n, ledger.appendedLsn);
               }
             }
           }
@@ -1136,6 +1183,10 @@ export class AlienDBWorkerHost {
         db.logLedger.set(logName, ledger);
       } catch (err) {
         this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+        const ledger = db.logLedger.get(logName);
+        if (db.durMode !== DUR_MODE_NONE && ledger && ledger.flushedLsn < ledger.appendedLsn) {
+          this._emitDurabilityLost(db, logName, ledger.flushedLsn + 1n, ledger.appendedLsn);
+        }
         throw err;
       }
 
@@ -1149,18 +1200,22 @@ export class AlienDBWorkerHost {
         (db.durMode === DUR_MODE_FULL || Boolean(flushBeforePublish) || explicitFlush === true);
 
       if (shouldFlush) {
+        const ledger = db.logLedger.get(logName);
+        const prevFlushed = ledger ? ledger.flushedLsn : 0n;
         try {
           await this.trackStorageOp(dbId, db.session.flushFile(logName));
-          const ledger = db.logLedger.get(logName);
-          if (ledger && lsn > ledger.flushedLsn) ledger.flushedLsn = lsn;
         } catch (err) {
           this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+          if (ledger && prevFlushed < ledger.appendedLsn) {
+            this._emitDurabilityLost(db, logName, prevFlushed + 1n, ledger.appendedLsn);
+          }
           throw err;
         }
         pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [lsn]);
         if (!pubBody) {
           throw new AlienDBError('unknown-outcome', 'handle retired before flush publication');
         }
+        if (ledger && lsn > ledger.flushedLsn) ledger.flushedLsn = lsn;
       }
 
       const [publishedLsn, durableFrontier, dirtyIds] = pubBody;
@@ -1185,19 +1240,23 @@ export class AlienDBWorkerHost {
       if (!ledger || ledger.appendedLsn <= ledger.flushedLsn) {
         return { flushedLsn: ledger ? ledger.flushedLsn : 0n };
       }
+      const prevFlushed = ledger.flushedLsn;
       const targetLsn = ledger.appendedLsn;
       try {
         await this.trackStorageOp(dbId, db.session.flushFile(logName));
-        ledger.flushedLsn = targetLsn;
       } catch (err) {
         this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+        if (prevFlushed < targetLsn) {
+          this._emitDurabilityLost(db, logName, prevFlushed + 1n, targetLsn);
+        }
         throw err;
       }
       const pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [targetLsn]);
       if (pubBody) {
+        if (targetLsn > ledger.flushedLsn) ledger.flushedLsn = targetLsn;
         await this._notifyDirtySubscriptions(db, pubBody[2]);
       }
-      return { flushedLsn: targetLsn };
+      return { flushedLsn: ledger.flushedLsn };
     });
   }
 
@@ -1265,6 +1324,9 @@ export class AlienDBWorkerHost {
   }
 
   async maintain(dbId, args) {
+    if (Array.isArray(args) && args.length > 0 && (args[0] === 1n || args[0] === 2n || args[0] === 1 || args[0] === 2)) {
+      throw new AlienDBError('bad-arg', 'raw checkpoint/rotate maintain actions are disallowed; use maintainCheckpoint()');
+    }
     return await this._enqueue(dbId, async (db) => {
       return this._execEngine(db, OP.MAINTAIN, args);
     });
@@ -1279,6 +1341,10 @@ export class AlienDBWorkerHost {
       db.logLedger.set(logName, ledger);
     } catch (err) {
       this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+      const ledger = db.logLedger.get(logName);
+      if (db.durMode !== DUR_MODE_NONE && ledger && ledger.flushedLsn < ledger.appendedLsn) {
+        this._emitDurabilityLost(db, logName, ledger.flushedLsn + 1n, ledger.appendedLsn);
+      }
       throw err;
     }
 
@@ -1292,22 +1358,44 @@ export class AlienDBWorkerHost {
       (db.durMode === DUR_MODE_FULL || Boolean(flushBeforePublish) || explicitFlush === true);
 
     if (shouldFlush) {
+      const ledger = db.logLedger.get(logName);
+      const prevFlushed = ledger ? ledger.flushedLsn : 0n;
       try {
         await this.trackStorageOp(dbId, db.session.flushFile(logName));
-        const ledger = db.logLedger.get(logName);
-        if (ledger && stageLsn > ledger.flushedLsn) ledger.flushedLsn = stageLsn;
       } catch (err) {
         this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+        if (ledger && prevFlushed < ledger.appendedLsn) {
+          this._emitDurabilityLost(db, logName, prevFlushed + 1n, ledger.appendedLsn);
+        }
         throw err;
       }
       pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [stageLsn]);
       if (!pubBody) {
         throw new AlienDBError('unknown-outcome', 'handle retired before flush publication');
       }
+      if (ledger && stageLsn > ledger.flushedLsn) ledger.flushedLsn = stageLsn;
     }
 
     await this._notifyDirtySubscriptions(db, pubBody[2]);
     return pubBody;
+  }
+
+  /** Abandon a pre-manifest checkpoint (actions 3 + 4); never called after manifest write. */
+  async _abandonCheckpoint(db, dbId, capIncarnation, segName, regSegName) {
+    try {
+      this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [3n]);
+    } catch (abErr) {
+      if (this._isTrapError(db, abErr)) throw abErr;
+    }
+    const filesToDrop = [];
+    if (segName) filesToDrop.push(segName);
+    if (regSegName) filesToDrop.push(regSegName);
+    const reclaimed = await this._deleteObsoleteFiles(db.session, db.activeLogName, filesToDrop);
+    try {
+      this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [4n, reclaimed]);
+    } catch (doneErr) {
+      if (this._isTrapError(db, doneErr)) throw doneErr;
+    }
   }
 
   /** Execute complete durable checkpoint protocol (OP-MAINTAIN -> OPFS segments -> OP-WRITTEN -> manifest -> cleanup). */
@@ -1321,16 +1409,20 @@ export class AlienDBWorkerHost {
         const logName = db.activeLogName;
         const ledger = db.logLedger.get(logName);
         if (ledger && ledger.appendedLsn > ledger.flushedLsn) {
+          const prevFlushed = ledger.flushedLsn;
           const targetLsn = ledger.appendedLsn;
           try {
             await this.trackStorageOp(dbId, db.session.flushFile(logName));
-            ledger.flushedLsn = targetLsn;
           } catch (err) {
             this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+            if (prevFlushed < targetLsn) {
+              this._emitDurabilityLost(db, logName, prevFlushed + 1n, targetLsn);
+            }
             throw err;
           }
           const flBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [targetLsn]);
           if (flBody) {
+            if (targetLsn > ledger.flushedLsn) ledger.flushedLsn = targetLsn;
             await this._notifyDirtySubscriptions(db, flBody[2]);
           }
         }
@@ -1354,29 +1446,33 @@ export class AlienDBWorkerHost {
           }
         }
       } catch (err) {
-        try { this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [3n]); } catch { /* ignore */ }
-        try { await db.session.deleteFile(segName); } catch { /* ignore */ }
-        if (hasRegSeg) {
-          try { await db.session.deleteFile(regSegName); } catch { /* ignore */ }
-        }
+        await this._abandonCheckpoint(db, dbId, capIncarnation, segName, hasRegSeg ? regSegName : null);
         throw err;
       }
 
-      const writtenBody = this.deliverStorageReport(dbId, capIncarnation, OP.WRITTEN, null);
+      let writtenBody;
+      try {
+        writtenBody = this.deliverStorageReport(dbId, capIncarnation, OP.WRITTEN, null);
+      } catch (err) {
+        if (this._isTrapError(db, err)) throw err;
+        await this._abandonCheckpoint(db, dbId, capIncarnation, segName, hasRegSeg ? regSegName : null);
+        throw err;
+      }
       if (!writtenBody) {
         throw new AlienDBError('unknown-outcome', 'handle retired before OP-WRITTEN');
       }
 
+      // Publish manifest slot. NEVER delete segments on failure: manifest outcome is ambiguous!
       try {
         await this.trackStorageOp(
           dbId,
           db.session.writeManifestSlot(Number(targetSlotBg), manifestBytes, doFlush),
         );
       } catch (err) {
-        try { this.deliverStorageReport(dbId, capIncarnation, OP.MANIFEST_FAILED, [manifestGen]); } catch { /* ignore */ }
-        try { await db.session.deleteFile(segName); } catch { /* ignore */ }
-        if (hasRegSeg) {
-          try { await db.session.deleteFile(regSegName); } catch { /* ignore */ }
+        try {
+          this.deliverStorageReport(dbId, capIncarnation, OP.MANIFEST_FAILED, [manifestGen]);
+        } catch (mfErr) {
+          if (this._isTrapError(db, mfErr)) throw mfErr;
         }
         throw err;
       }
@@ -1388,25 +1484,12 @@ export class AlienDBWorkerHost {
       db.nextCkptId = ckptId + 1n;
 
       const obsoleteFiles = Array.isArray(pubRes[0]) ? pubRes[0] : [];
-      let deletedBytes = 0n;
-      for (const obs of obsoleteFiles) {
+      const deletedBytes = await this._deleteObsoleteFiles(db.session, db.activeLogName, obsoleteFiles);
+      if (obsoleteFiles.length > 0 || db.hasMoreObsolete) {
         try {
-          const rv = await this.adapter._readFileVal(db.session.edDir, obs);
-          if (rv.kind === 'ok') deletedBytes += BigInt(rv.bytes.length);
-        } catch {
-          // Best-effort size probe.
-        }
-        try {
-          await db.session.deleteFile(obs);
-        } catch {
-          // Best-effort obsolete deletion.
-        }
-      }
-      if (obsoleteFiles.length > 0) {
-        try {
-          this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [5n, deletedBytes, false]);
-        } catch {
-          // Best-effort obsolete-deleted accounting.
+          this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [5n, deletedBytes, Boolean(db.hasMoreObsolete)]);
+        } catch (obsErr) {
+          if (this._isTrapError(db, obsErr)) throw obsErr;
         }
       }
 
@@ -1623,25 +1706,27 @@ export class AlienDBWorkerHost {
     if (db.closed) return;
 
     // Wait for currently running op before closing cleanly.
+    let closeDurabilityLostErr = null;
     try {
       await this._enqueue(dbId, async (d) => {
         // Flush any unflushed frames in normal/full mode on clean close.
         if (d.durMode !== DUR_MODE_NONE && !d.readOnly && !d.session.poisoned) {
           for (const [logName, ledger] of d.logLedger.entries()) {
             if (ledger.appendedLsn > ledger.flushedLsn) {
+              const fromLsn = ledger.flushedLsn + 1n;
+              const toLsn = ledger.appendedLsn;
               try {
                 await d.session.flushFile(logName);
                 ledger.flushedLsn = ledger.appendedLsn;
-              } catch {
-                // On close flush failure, emit durability-lost to still-open observers.
-                const ev = {
-                  type: 'durability-lost',
-                  logName,
-                  fromLsn: ledger.flushedLsn + 1n,
-                  toLsn: ledger.appendedLsn,
-                };
-                for (const sub of d.subscriptions.values()) {
-                  try { sub.emit(ev); } catch { /* ignore */ }
+              } catch (err) {
+                // On close flush failure, emit durability-lost to observers AND reject close().
+                this._emitDurabilityLost(d, logName, fromLsn, toLsn);
+                if (!closeDurabilityLostErr) {
+                  closeDurabilityLostErr = new AlienDBError(
+                    'durability-lost',
+                    `close flush failed for ${logName} (LSNs ${fromLsn}..${toLsn}): ${err?.message || err}`,
+                    { details: { logName, fromLsn, toLsn } },
+                  );
                 }
               }
             }
@@ -1651,7 +1736,7 @@ export class AlienDBWorkerHost {
           this._execEngine(d, OP.MAINTAIN, [6n]);
           this._execEngine(d, OP.MAINTAIN, [7n]);
         } catch (err) {
-          if ((err instanceof AlienDBError && err.details?.trapped) || d.bridge?.trapped) {
+          if (this._isTrapError(d, err)) {
             throw err;
           }
           // Ignore non-trap close-live failures on already-poisoned handles.
@@ -1684,6 +1769,10 @@ export class AlienDBWorkerHost {
     }
     this._openDbs.delete(dbId);
     db.reservation.release();
+
+    if (closeDurabilityLostErr) {
+      throw closeDurabilityLostErr;
+    }
   }
 
   // -------------------------------------------------------------------------

@@ -347,13 +347,6 @@ export interface PlatformSupportResult {
   };
 }
 
-export const I61_MIN: bigint;
-export const I61_MAX: bigint;
-export const U60_MAX: bigint;
-export const ADMP_WASM_TOTAL_CAP: number;
-
-export function assertI61(value: bigint, label?: string): bigint;
-export function assertU60(value: bigint, label?: string): bigint;
 export function checkPlatformSupport(
   env?: Record<string, unknown>,
   options?: PlatformSupportOptions,
