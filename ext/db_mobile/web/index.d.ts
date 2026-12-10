@@ -29,7 +29,9 @@ export type DbErrorCode =
   | 'schema-too-new'
   | 'schema-older'
   | 'read-only'
-  | 'protocol-error';
+  | 'protocol-error'
+  | 'wrong-key'
+  | 'auth-failed';
 
 export class AlienDBError extends Error {
   readonly code: DbErrorCode;
@@ -116,6 +118,14 @@ export interface PlatformSupportOptions {
   allowInsecureTestHost?: boolean;
 }
 
+export interface SealConfig {
+  dbId: Uint8Array;
+  dekAtRest: Uint8Array;
+  groupId?: bigint;
+  dekSync?: Uint8Array | null;
+  minGeneration?: bigint;
+}
+
 export interface CreateOptions {
   name: string;
   tables: TableSchema[];
@@ -128,6 +138,9 @@ export interface CreateOptions {
   profile?: ProfileName;
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array;
+  seal?: SealConfig;
+  sealWasmUrl?: string | URL;
+  sealWasmBytes?: Uint8Array;
   workerUrl?: string | URL;
   dedicatedWorker?: boolean;
   allowInsecureTestHost?: boolean;
@@ -144,6 +157,9 @@ export interface OpenOptions {
   profile?: ProfileName;
   wasmUrl?: string | URL;
   wasmBytes?: Uint8Array;
+  seal?: SealConfig;
+  sealWasmUrl?: string | URL;
+  sealWasmBytes?: Uint8Array;
   workerUrl?: string | URL;
   dedicatedWorker?: boolean;
   allowInsecureTestHost?: boolean;

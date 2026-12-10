@@ -33,8 +33,30 @@ typedef enum AdmStatus {
     ADM_ERR_POISONED = -13,
     ADM_ERR_UNKNOWN_OUTCOME = -14,
     ADM_ERR_DURABILITY_LOST = -15,
-    ADM_ERR_IO = -16
+    ADM_ERR_IO = -16,
+    ADM_ERR_UNSUPPORTED_PROFILE = -17,
+    ADM_ERR_AUTH_FAILED = -18,
+    ADM_ERR_WRONG_KEY = -19
 } AdmStatus;
+
+/* ADME v1 sealing constants (mirroring lib/db_mobile/seal.aln). */
+#define ADM_SEAL_KEY_BYTES          32u
+#define ADM_SEAL_DB_ID_BYTES        32u
+#define ADM_SEAL_SALT_BYTES         24u
+#define ADM_ADME_LOG_HEADER_BYTES   100u
+#define ADM_ADME_SYNC_DIR_REQ       1
+#define ADM_ADME_SYNC_DIR_RESP      2
+
+/* DSE-immune volatile byte zeroization for key material and salts. */
+static inline void adm_seal_wipe_bytes(void *ptr, size_t len) {
+    if (ptr == NULL || len == 0u) {
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t i = 0u; i < len; i++) {
+        p[i] = 0u;
+    }
+}
 
 /* Format versions and fixed limits (mirroring lib/db_mobile/{store,segment,log,proto}.aln). */
 #define ADM_REC_VERSION             1u
