@@ -571,6 +571,19 @@
   (def- fill-mcfg-vec ((v (!vec AcpiMcfgEntry)) (xs (list AcpiMcfgEntry)) (i i64)) -> (vec AcpiMcfgEntry)
     (if (null xs) v (fill-mcfg-vec (put v i (car xs)) (cdr xs) (fx- i 1))))
 
+  ;; True when validated MCFG entry e (physical range [eb1, ee1), read once by the caller) conflicts in physical range
+  ;; or (segment, bus) range with validated prefix es[0..j].
+  (def- mcfg-conflicts-prefix-p ((e AcpiMcfgEntry) (eb1 i64) (ee1 i64) (es (vec AcpiMcfgEntry)) (j i64)) -> bool
+    (if (fx< j 0)
+      nil
+      (let* ((o (at es j)) (eb2 (acpimcfgentry-eff-base o)))
+        (if (or (not (ranges-disjoint-p eb1 ee1 eb2 (fx+ eb2 (acpimcfgentry-eff-size o))))
+                (and (fx= (acpimcfgentry-segment e) (acpimcfgentry-segment o))
+                     (fx<= (acpimcfgentry-start-bus e) (acpimcfgentry-end-bus o))
+                     (fx<= (acpimcfgentry-start-bus o) (acpimcfgentry-end-bus e))))
+          t
+          (mcfg-conflicts-prefix-p e eb1 ee1 es (fx- j 1))))))
+
   ;; True when MCFG entry e conflicts in physical range or (segment, bus) range with es[j..).
   (def- mcfg-conflicts-p ((e AcpiMcfgEntry) (es (vec AcpiMcfgEntry)) (j i64)) -> bool
     (if (fx>= j (len es))
@@ -588,15 +601,20 @@
   (def acpi-mcfg-check-apertures ((mcfg AcpiMcfg) (apertures (vec AcpiAperture))) -> (res/Result bool str)
     (mcfg-ap-loop (acpimcfg-entries mcfg) apertures 0))
 
-  ;; Loop checking MCFG entry apertures and conflicts.
+  ;; Loop checking MCFG entry 52-bit/bus bounds, apertures, and conflicts against validated prefix es[0..i).
   (def- mcfg-ap-loop ((es (vec AcpiMcfgEntry)) (aps (vec AcpiAperture)) (i i64)) -> (res/Result bool str)
     (if (fx>= i (len es))
       (res/Ok t)
-      (let ((e (at es i)))
+      (let* ((e (at es i))
+             (eb (acpimcfgentry-eff-base e)) (esize (acpimcfgentry-eff-size e))
+             (sb (acpimcfgentry-start-bus e)) (ebus (acpimcfgentry-end-bus e)))
         (cond
-          ((not (range-in-apertures-p (ACPI-SPACE-MEM) (acpimcfgentry-eff-base e) (acpimcfgentry-eff-size e) aps 0))
+          ;; eb > MAX-PHYS is implied: esize >= 1 and eb + esize <= 2^52.
+          ((or (fx< sb 0) (fx> ebus 255) (fx> sb ebus) (fx<= eb 0) (fx<= esize 0) (fx> esize (fx- 4503599627370496 eb)))
+           (res/Err "ERR_CORRUPT: acpi: MCFG effective range or bus range invalid"))
+          ((not (range-in-apertures-p 0 eb esize aps 0))
            (res/Err "ERR_ARG: acpi: MCFG effective range outside permitted apertures"))
-          ((mcfg-conflicts-p e es (fx+ i 1))
+          ((and (fx> i 0) (mcfg-conflicts-prefix-p e eb (fx+ eb esize) es (fx- i 1)))
            (res/Err "ERR_CORRUPT: acpi: overlapping or duplicate MCFG entry"))
           (t (mcfg-ap-loop es aps (fx+ i 1)))))))
 
@@ -808,38 +826,33 @@
                         (res/Ok (make-acpifadt h pm1a pm1b pm1-len flags hw-red rst-sup
                                   rst-reg rst-val x-pm1a x-pm1b slp-ctrl))))))))))))))))
 
-  ;; Check an optional FADT GAS against permitted apertures.
-  (def- check-opt-gas-ap ((og (res/Option AcpiGas)) (aps (vec AcpiAperture)) (label str)) -> (res/Result bool str)
-    (match og
-      ((res/None) (res/Ok t))
-      ((res/Some g)
-       (if (acpi-gas-in-apertures-p g aps)
-         (res/Ok t)
-         (res/Err (cat "ERR_ARG: acpi: " label " outside permitted apertures"))))))
-
   ;; Validate all populated FADT control registers against the permitted apertures.
   (def acpi-fadt-check-apertures ((fadt AcpiFadt) (apertures (vec AcpiAperture))) -> (res/Result bool str)
-    (match (check-opt-gas-ap (acpifadt-reset-reg fadt) apertures "FADT RESET_REG")
-      ((res/Err e) (res/Err e))
-      ((res/Ok _1)
-       (match (check-opt-gas-ap (acpifadt-x-pm1a-cnt-blk fadt) apertures "FADT X_PM1a_CNT_BLK")
-         ((res/Err e) (res/Err e))
-         ((res/Ok _2)
-          (match (check-opt-gas-ap (acpifadt-x-pm1b-cnt-blk fadt) apertures "FADT X_PM1b_CNT_BLK")
-            ((res/Err e) (res/Err e))
-            ((res/Ok _3)
-             (match (check-opt-gas-ap (acpifadt-sleep-control-reg fadt) apertures "FADT SLEEP_CONTROL_REG")
-               ((res/Err e) (res/Err e))
-               ((res/Ok _4)
-                (let ((pm1a (acpifadt-pm1a-cnt-blk fadt))
-                      (pm1b (acpifadt-pm1b-cnt-blk fadt))
-                      (plen (acpifadt-pm1-cnt-len fadt)))
-                  (cond
-                    ((and (fx> pm1a 0) (not (range-in-apertures-p (ACPI-SPACE-IO) pm1a plen apertures 0)))
-                     (res/Err "ERR_ARG: acpi: FADT PM1a_CNT_BLK outside permitted apertures"))
-                    ((and (fx> pm1b 0) (not (range-in-apertures-p (ACPI-SPACE-IO) pm1b plen apertures 0)))
-                     (res/Err "ERR_ARG: acpi: FADT PM1b_CNT_BLK outside permitted apertures"))
-                    (t (res/Ok t)))))))))))))
+    (cond
+      ((match (acpifadt-reset-reg fadt) ((res/Some g) (not (acpi-gas-in-apertures-p g apertures))) (_ nil))
+       (res/Err "ERR_ARG: acpi: FADT RESET_REG outside permitted apertures"))
+      ((match (acpifadt-x-pm1a-cnt-blk fadt) ((res/Some g) (not (acpi-gas-in-apertures-p g apertures))) (_ nil))
+       (res/Err "ERR_ARG: acpi: FADT X_PM1a_CNT_BLK outside permitted apertures"))
+      ((match (acpifadt-x-pm1b-cnt-blk fadt) ((res/Some g) (not (acpi-gas-in-apertures-p g apertures))) (_ nil))
+       (res/Err "ERR_ARG: acpi: FADT X_PM1b_CNT_BLK outside permitted apertures"))
+      ((match (acpifadt-sleep-control-reg fadt) ((res/Some g) (not (acpi-gas-in-apertures-p g apertures))) (_ nil))
+       (res/Err "ERR_ARG: acpi: FADT SLEEP_CONTROL_REG outside permitted apertures"))
+      (t
+       (let ((pm1a (acpifadt-pm1a-cnt-blk fadt))
+             (pm1b (acpifadt-pm1b-cnt-blk fadt))
+             (plen (acpifadt-pm1-cnt-len fadt)))
+         (cond
+           ((and (not (fx= pm1a 0))
+                 (or (fx< pm1a 0) (fx< plen 2) (fx> pm1a 65535) (fx> plen (fx- 65536 pm1a))))
+            (res/Err "ERR_CORRUPT: acpi: legacy PM1 control block exceeds 16-bit I/O space"))
+           ((and (not (fx= pm1b 0))
+                 (or (fx< pm1b 0) (fx< plen 2) (fx> pm1b 65535) (fx> plen (fx- 65536 pm1b))))
+            (res/Err "ERR_CORRUPT: acpi: legacy PM1 control block exceeds 16-bit I/O space"))
+           ((and (fx> pm1a 0) (not (range-in-apertures-p 1 pm1a plen apertures 0)))
+            (res/Err "ERR_ARG: acpi: FADT PM1a_CNT_BLK outside permitted apertures"))
+           ((and (fx> pm1b 0) (not (range-in-apertures-p 1 pm1b plen apertures 0)))
+            (res/Err "ERR_ARG: acpi: FADT PM1b_CNT_BLK outside permitted apertures"))
+           (t (res/Ok t)))))))
 
   ;; Parse and validate an HPET table, requiring a valid System Memory GAS.
   (def acpi-parse-hpet ((buf str)) -> (res/Result AcpiHpet str)
