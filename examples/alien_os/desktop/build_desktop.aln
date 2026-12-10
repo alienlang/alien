@@ -133,6 +133,23 @@
          (gzb (int (s/trim (at gz 1)))))
     (map "file" (cat name ".wasm") "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" max-pages)))
 
+;; Compile the opt-in lazy-loaded AlienBrowser V16 slim Wasm32 engine (0 imports, 1 defined memory).
+(def- build-browser-v16 ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join out-dir "alien_browser_v16.wasm"))
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                               "--wasm-strip" "--wasm-no-eh" "--lib-dir" "lib"
+                               "--file" "examples/alien_browser/browser_wasm_slim.aln" "--out-obj" out) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "compile failed for alien_browser_v16.wasm: " (at r 2))))
+         (wb (read-file out))
+         (sc (check-wasm-magic wb))
+         (_sc (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
+                    "alien_browser_v16.wasm must have 0 imports and 1 defined memory"))
+         (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
+         (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" out) ""))
+         (_gzok (need (fx= (at gz 0) 0) "gzip failed for alien_browser_v16.wasm"))
+         (gzb (int (s/trim (at gz 1)))))
+    (map "file" "alien_browser_v16.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "lazy" t)))
+
 ;; Copy one static web asset into dist/ and return its SHA-256 hex digest.
 (def- copy-web-asset ((src-dir str) (dst-dir str) (name str)) -> str (!fs !fs-ro)
   (let* ((raw (read-file (sh/path-join src-dir name)))
@@ -173,12 +190,15 @@
                  "alien_pic" (build-worker tdir out-dir "alien_pic" "examples/alien_os/desktop/apps" "app_ui" 6 512)
                  "sec_inspector" (build-worker tdir out-dir "sec_inspector" "examples/alien_os/desktop/apps" "app_ui" 11 512)
                  "ui_decode" (build-worker tdir out-dir "ui_decode" "lib" "os_ui_decode" 17 512)))))
+         (v16-map (build-browser-v16 out-dir))
          (h-idx (copy-web-asset web-dir out-dir "index.html"))
          (h-css (copy-web-asset web-dir out-dir "desktop.css"))
          (h-host (copy-web-asset web-dir out-dir "desktop_host.mjs"))
          (h-wm (copy-web-asset web-dir out-dir "desktop_wm_input.mjs"))
          (h-med (copy-web-asset web-dir out-dir "desktop_media_bridge.mjs"))
          (h-core (copy-web-asset web-dir out-dir "desktop_core.mjs"))
+         (h-lab (copy-web-asset web-dir out-dir "desktop_attack_lab.mjs"))
+         (h-v16 (copy-web-asset web-dir out-dir "desktop_browser_v16_bridge.mjs"))
          (h-wrk (copy-web-asset web-dir out-dir "desktop_worker.mjs"))
          (h-wkl (copy-web-asset web-dir out-dir "desktop_worklet.mjs"))
          (h-pers (copy-web-asset "examples/alien_os" out-dir "web_fs_persist.mjs"))
@@ -189,6 +209,7 @@
                       "desktop_wm_input.mjs" h-wm "desktop_media_bridge.mjs" h-med
                       "desktop_core.mjs" h-core "desktop_fs_bridge.mjs" h-br
                       "web_fs_persist.mjs" h-pers
+                      "desktop_attack_lab.mjs" h-lab "desktop_browser_v16_bridge.mjs" h-v16
                       "desktop_worker.mjs" h-wrk "desktop_worklet.mjs" h-wkl))
          (aosd1-dg (prof/os-ui-prof-bytes-to-hex
                      (sha256 (res/ok-val (prof/os-ui-aosd1-bytes
@@ -200,6 +221,7 @@
                                  "min_pages" 128 "max_pages" 4096 "exports" k-exports
                                  "peak_linear_memory_bytes" (if (fx< k-peak 0) (json/json-null) k-peak)
                                  "peak_probe" "1 MiB seed + persist, unlock, 40 KiB durable put (null when node is unavailable)")
+                   "browser_v16" v16-map
                    "workers" w-map
                    "assets_sha256" assets
                    "web_digests" assets))
@@ -209,9 +231,12 @@
     (print (cat "[OK] Built zero-server T3-Wasm AlienOS Desktop in " out-dir))
     (print (cat "  kernel alien_os_desktop.wasm: " (str (len kb)) " B raw / " (str kgz) " B gzip (AOSD1=" aosd1-dg ")"))
     (print (cat "  kernel exports: " (str (vec-len k-exports)) ", peak linear memory: " (if (fx< k-peak 0) "[SKIP] node not found" (cat (str k-peak) " B"))))
+    (print (cat "  lazy alien_browser_v16.wasm:  " (str (get v16-map "bytes")) " B raw / " (str (get v16-map "gzip_bytes")) " B gzip (0 imports)"))
     (print (cat "  desktop_host.mjs sha256:      " h-host))
     (print (cat "  desktop_wm_input.mjs sha256:  " h-wm))
     (print (cat "  desktop_media_bridge sha256:  " h-med))
+    (print (cat "  desktop_attack_lab sha256:    " h-lab))
+    (print (cat "  desktop_browser_v16 sha256:   " h-v16))
     (print (cat "  desktop_worker.mjs sha256:    " h-wrk))
     (print (cat "  desktop_worklet.mjs sha256:   " h-wkl))
     0))

@@ -20,7 +20,9 @@
         <button id="btn-launch-files" class="ctrl-btn" type="button">AlienFiles</button>
         <button id="btn-launch-pic" class="ctrl-btn" type="button">AlienPic</button>
         <button id="btn-launch-inspector" class="ctrl-btn" type="button">Inspector</button>
+        <button id="btn-attack-lab" class="ctrl-btn ctrl-btn-accent" type="button" aria-expanded="false">Attack Lab</button>
         <button id="btn-launch-browser" class="ctrl-btn" type="button">AlienBrowser</button>
+        <button id="btn-browser-v16" class="ctrl-btn" type="button" aria-expanded="false">V16 HTML5</button>
         <button id="btn-photo-picker" class="ctrl-btn" type="button">Photo Picker</button>
         <button id="btn-camera" class="ctrl-btn" type="button">Camera</button>
         <button id="btn-audio-chime" class="ctrl-btn" type="button">Chime</button>
@@ -34,6 +36,8 @@
     <div id="canvas-stage" class="canvas-stage">
       <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="AlienOS Shell Display"></canvas>
     </div>
+    <section id="attack-lab-panel" class="lab-panel" aria-label="SecInspector Security Attack Lab" hidden></section>
+    <section id="browser-v16-panel" class="lab-panel" aria-label="AlienBrowser V16 Sandboxed HTML5 Engine" hidden></section>
     <input id="ime-proxy" class="ime-proxy" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-hidden="true" tabindex="-1" />
   </main>
   <script type="module" src="./desktop_host.mjs"></script>
