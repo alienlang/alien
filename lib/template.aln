@@ -54,7 +54,7 @@
   ;; Filter arguments are validated once at compile time.
   (struct Filter (kind sym) (arg str) (count i64))
   ;; Blocks have one lookup and up to two flat instruction vectors; simple single-key tags use fast opcodes.
-  (data Instr (Literal (s str)) (EmitFast (key str) (raw bool))
+  (data Instr (Literal (s str)) (EmitFast (key str) (filters (list Filter)) (raw bool))
     (Emit (path Path) (filters (list Filter)) (raw bool))
     (Include (name str))
     (IfFast (key str) (yes (vec Instr)) (no (vec Instr)))
@@ -75,6 +75,20 @@
   (def- min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   ;; Keeps peak depth while visiting siblings.
   (def- max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Decimal digit count of a non-negative fixnum (zero allocation).
+  (def- udec-len ((u i64)) -> i64
+    (cond
+      ((fx< u 10) 1) ((fx< u 100) 2) ((fx< u 1000) 3) ((fx< u 10000) 4) ((fx< u 100000) 5)
+      ((fx< u 1000000) 6) ((fx< u 10000000) 7) ((fx< u 100000000) 8) ((fx< u 1000000000) 9)
+      (t (fx+ 9 (udec-len (fx/ u 1000000000))))))
+
+  ;; Decimal byte length of a signed 61-bit fixnum (zero allocation).
+  (def- i64-dec-len ((n i64)) -> i64
+    (cond
+      ((fx>= n 0) (udec-len n))
+      ((fx= n -1152921504606846976) 20)
+      (t (fx+ 1 (udec-len (fx- 0 n))))))
 
   ;; ASCII whitespace trimmed by delimiter markers and the trim filter.
   (def- ws? ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
@@ -107,8 +121,8 @@
 
   ;; Token components are bounded, so repeated map probes cannot hash arbitrarily long keys.
   (def- ident-byte? ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122)) (fx= b 45) (fx= b 95) (fx= b 64) (fx>= b 128)))
+    (or (fx>= b 128)
+        (fx= (byte "00000000000000000000000000000000000000000000010011111111110000001111111111111111111111111110000101111111111111111111111111100000" b) 49)))
   ;; Checks the name grammar without allocating substrings.
   (def- ident-run? ((s str) (i i64) (end i64)) -> bool
     (or (fx= i end) (and (ident-byte? (byte s i)) (ident-run? s (fx+ i 1) end))))
@@ -117,14 +131,14 @@
     (and (fx> hi lo) (fx<= (fx- hi lo) 256) (ident-run? s lo hi)))
   ;; Splits a dotted path, rejecting empty components and oversized names.
   (def- split-path-keys ((s str) (i i64) (acc (list str))) -> (list str)
-    (let* ((dot (string-find s "." i)) (end (if (fx< dot 0) (len s) dot)))
+    (let* ((dot (bytes-find-byte s i 46)) (end (if (fx< dot 0) (len s) dot)))
       (cond ((not (ident? s i end)) nil)
             ((fx< dot 0) (reverse (cons (sub s i end) acc)))
             (t (split-path-keys s (fx+ dot 1) (cons (sub s i end) acc))))))
   ;; A leading ../ selects a precise scope; a single dot selects that scope's value.
   (def- read-path ((s str) (i i64) (up i64) (where i64)) -> (res/Result Path str)
     (cond ((string-eq-at s i "../") (read-path s (fx+ i 3) (fx+ up 1) where))
-          ((and (fx= (fx+ i 1) (len s)) (string-eq-at s i ".")) (res/Ok (make-path up nil)))
+          ((and (fx= (fx+ i 1) (len s)) (fx= (byte s i) 46)) (res/Ok (make-path up nil)))
           (t (let ((keys (split-path-keys s i nil)))
                (if (null keys) (syntax-error "invalid path" where) (res/Ok (make-path up keys)))))))
 
@@ -142,7 +156,7 @@
           (t 'invalid)))
   ;; Separates literal filter arguments from opcodes and rejects invalid arguments eagerly.
   (def- read-filter ((s str) (where i64)) -> (res/Result Filter str)
-    (let ((colon (string-find s ":" 0)))
+    (let ((colon (bytes-find-byte s 0 58)))
       (if (fx< colon 0)
         (let ((kind (filter-opcode s)))
           (if (eq kind 'invalid) (syntax-error "unknown filter or missing filter argument" where)
@@ -156,7 +170,7 @@
                 (t (syntax-error "unexpected filter argument" where)))))))
   ;; Compiles the ordered filter pipeline, including errors in unreachable blocks.
   (def- read-filters ((s str) (i i64) (where i64) (acc (list Filter))) -> (res/Result (list Filter) str)
-    (let* ((pipe (string-find s "|" i)) (end (if (fx< pipe 0) (len s) pipe)))
+    (let* ((pipe (bytes-find-byte s i 124)) (end (if (fx< pipe 0) (len s) pipe)))
       (match (read-filter (trim (sub s i end)) where)
         ((res/Err e) (res/Err e))
         ((res/Ok f) (if (fx< pipe 0) (res/Ok (reverse (cons f acc)))
@@ -166,21 +180,22 @@
     (let ((ks (path-keys p)))
       (and (fx= (path-up p) 0) (not (null ks)) (null (cdr ks)) (not (fx= (byte (car ks) 0) 64)))))
 
-  ;; Convert a reversed instruction list into a flat forward vector.
+  ;; Converts a reversed instruction list into a flat forward vector.
   (def- code-vec ((xs (list Instr))) -> (vec Instr)
     (apply vec (reverse xs)))
 
   ;; Splits an interpolation into a checked path and optional compiled filters.
   (def- read-emit ((s str) (raw bool) (where i64)) -> (res/Result Instr str)
-    (let* ((pipe (string-find s "|" 0)) (path (if (fx< pipe 0) s (trim (sub s 0 pipe)))))
+    (let* ((pipe (bytes-find-byte s 0 124)) (path (if (fx< pipe 0) s (trim (sub s 0 pipe)))))
       (match (read-path path 0 0 where)
         ((res/Err e) (res/Err e))
         ((res/Ok p)
          (if (fx< pipe 0)
-           (res/Ok (if (fast-key? p) (EmitFast (car (path-keys p)) raw) (Emit p nil raw)))
+           (res/Ok (if (fast-key? p) (EmitFast (car (path-keys p)) nil raw) (Emit p nil raw)))
            (match (read-filters s (fx+ pipe 1) where nil)
              ((res/Err e) (res/Err e))
-             ((res/Ok fs) (res/Ok (Emit p fs raw)))))))))
+             ((res/Ok fs)
+              (res/Ok (if (fast-key? p) (EmitFast (car (path-keys p)) fs raw) (Emit p fs raw))))))))))
 
   ;; Accounts for a literal/emit/block that is unconditionally visited at the template root.
   (def- parse-root ((p Parse) (bytes i64)) -> Parse
@@ -278,6 +293,10 @@
   (struct Graph (memo (map str Summary)) (budget i64) (source-left i64))
   ;; The root's limits apply even to partials compiled with more permissive options.
   (struct Config (opts TplOpts) (partials (map str Template)))
+  ;; Invariant render environment passed as one handle across the VM loop.
+  (struct REnv (opts TplOpts) (partials (map str Template)) (memo (map str Summary)))
+  ;; Active nesting depth and partial include chain (updated only on block/partial transitions).
+  (struct Nest (depth i64) (chain (list str)) (pdepth i64))
 
   ;; Walks references in source order, memoizing even those behind untaken blocks.
   (def- plan-refs ((cfg Config) (refs (list Ref)) (active (map str bool)) (level i64)
@@ -303,32 +322,32 @@
   ;; Validates missing files, nesting and aggregate source work before entering a new graph vertex.
   (def- plan-part ((cfg Config) (name str) (active (map str bool)) (level i64) (g Graph))
       -> (res/Result (pair Graph Summary) str)
-    (match (res/map-get-opt (graph-memo g) name)
-      ((res/Some info) (res/Ok (cons g info)))
-      ((res/None)
-       (match (res/map-get-opt (config-partials cfg) name)
-         ((res/None) (res/Err (cat "template: missing partial: " name)))
-         ((res/Some part)
-          (let* ((steps (fx- (graph-budget g) (template-tokens part)))
-                 (remaining (fx- (graph-source-left g) (template-source-bytes part))))
-            (cond ((fx< remaining 0) (res/Err "template: source byte budget exceeded"))
-                  ((fx< steps 0) (res/Err "template: compile step budget exceeded"))
-                  ((fx> (template-depth part) (tplopts-max-depth (config-opts cfg)))
-                   (res/Err "template: nesting depth exceeded"))
-                  (t (match (plan-refs cfg (template-refs part) (put active name t) level
-                              (make-graph (graph-memo g) steps remaining)
-                              (make-summary 0 (template-bytes part) (template-steps part)))
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok p)
-                        (res/Ok (cons (graph-with-memo (car p) (put (graph-memo (car p)) name (cdr p))) (cdr p)))))))))))))
+    (let (((info (? Summary)) (get (graph-memo g) name)))
+      (if (not (null info))
+        (res/Ok (cons g info))
+        (let (((part (? Template)) (get (config-partials cfg) name)))
+          (if (null part)
+            (res/Err (cat "template: missing partial: " name))
+            (let* ((steps (fx- (graph-budget g) (template-tokens part)))
+                   (remaining (fx- (graph-source-left g) (template-source-bytes part))))
+              (cond ((fx< remaining 0) (res/Err "template: source byte budget exceeded"))
+                    ((fx< steps 0) (res/Err "template: compile step budget exceeded"))
+                    ((fx> (template-depth part) (tplopts-max-depth (config-opts cfg)))
+                     (res/Err "template: nesting depth exceeded"))
+                    (t (match (plan-refs cfg (template-refs part) (put active name t) level
+                                (make-graph (graph-memo g) steps remaining)
+                                (make-summary 0 (template-bytes part) (template-steps part)))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok p)
+                          (res/Ok (cons (graph-with-memo (car p) (put (graph-memo (car p)) name (cdr p))) (cdr p)))))))))))))
 
   ;; Scope boundaries and list metadata are different from plain conditional blocks.
   (struct Scope (value TplVal) (index i64) (last bool))
   ;; Explicit VM continuation frames keep rendering tail-recursive with one affine !strbuf.
   (data RFrame
-    (FCode (code (vec Instr)) (pc i64) (scopes (list Scope)) (depth i64) (chain (list str)) (pdepth i64))
+    (FCode (code (vec Instr)) (pc i64) (scopes (list Scope)) (nest Nest))
     (FList (body (vec Instr)) (xs (list TplVal)) (idx i64) (outer (list Scope))
-           (pcode (vec Instr)) (ppc i64) (depth i64) (chain (list str)) (pdepth i64)))
+           (pcode (vec Instr)) (ppc i64) (nest Nest) (parent-nest Nest)))
   ;; Explicit JSON serializer continuation frames keep JSON encoding in a single affine !strbuf.
   (data JFrame
     (JArr (xs (list TplVal)) (depth i64))
@@ -350,19 +369,19 @@
     (match v ((TBool b) (if b "true" "false")) ((TInt n) (str n)) ((TFloat n) (f64->str n))
       ((TStr s) s) (_ "")))
 
-  ;; Dotted lookup commits to the first scope that supplied the head; null shadows ancestors.
-  (def- field ((v TplVal) (key str)) -> (res/Option TplVal)
-    (match v ((TMap m) (res/map-get-opt m key)) (_ (res/None))))
+  ;; Direct single-lookup map field fetch (TplVal is always non-nil, avoiding has+get and Option allocation).
+  (def- field-raw ((v TplVal) (key str)) -> (? TplVal)
+    (match v ((TMap m) (get m key)) (_ nil)))
 
   ;; Treat list metadata as synthetic keys of a list item, not of the user's map value.
-  (def- scoped-field ((sc Scope) (key str)) -> (res/Option TplVal)
+  (def- scoped-field ((sc Scope) (key str)) -> (? TplVal)
     (let ((i (scope-index sc)))
       (if (and (fx>= i 0) (fx= (byte key 0) 64))
-        (cond ((equal key "@index") (res/Some (TInt i)))
-              ((equal key "@first") (res/Some (TBool (fx= i 0))))
-              ((equal key "@last") (res/Some (TBool (scope-last sc))))
-              (t (field (scope-value sc) key)))
-        (field (scope-value sc) key))))
+        (cond ((equal key "@index") (TInt i))
+              ((equal key "@first") (TBool (fx= i 0)))
+              ((equal key "@last") (TBool (scope-last sc)))
+              (t (field-raw (scope-value sc) key)))
+        (field-raw (scope-value sc) key))))
 
   ;; Fast unqualified single-key scope lookup returning (status, val, steps): 1=found, 0=missing, -1=step-err.
   (def- lookup-fast ((scopes (list Scope)) (key str) (steps i64)) -> (values i64 TplVal i64)
@@ -371,9 +390,8 @@
         (if (fx< s1 0) (values -1 (TNull) 0)
           (match (scope-value (car scopes))
             ((TMap m)
-             (match (res/map-get-opt m key)
-               ((res/Some v) (values 1 v s1))
-               ((res/None) (lookup-fast (cdr scopes) key s1))))
+             (let (((v (? TplVal)) (get m key)))
+               (if (not (null v)) (values 1 v s1) (lookup-fast (cdr scopes) key s1))))
             (_ (lookup-fast (cdr scopes) key s1)))))))
 
   ;; Resolves dotted path suffix within maps, charging one step per component.
@@ -381,64 +399,39 @@
     (if (null keys) (values 1 v steps)
       (let ((s1 (fx- steps 1)))
         (if (fx< s1 0) (values -1 (TNull) 0)
-          (match (field v (car keys))
-            ((res/None) (values 0 (TNull) s1))
-            ((res/Some child) (lookup-tail-v child (cdr keys) s1)))))))
+          (let ((child (field-raw v (car keys))))
+            (if (null child) (values 0 (TNull) s1) (lookup-tail-v child (cdr keys) s1)))))))
 
   ;; General path lookup across scopes returning (status, val, steps): 1=found, 0=missing, -1=step-err.
   (def- lookup-v ((scopes (list Scope)) (up i64) (exact bool) (keys (list str)) (steps i64)) -> (values i64 TplVal i64)
-    (if (null scopes) (values 0 (TNull) steps)
+    (if (null scopes)
+      (values 0 (TNull) steps)
       (let ((s1 (fx- steps 1)))
-        (cond ((fx< s1 0) (values -1 (TNull) 0))
-              ((fx> up 0) (lookup-v (cdr scopes) (fx- up 1) exact keys s1))
-              ((null keys) (values 1 (scope-value (car scopes)) s1))
-              (t (match (scoped-field (car scopes) (car keys))
-                   ((res/Some v) (lookup-tail-v v (cdr keys) s1))
-                   ((res/None) (if exact (values 0 (TNull) s1)
-                                 (lookup-v (cdr scopes) 0 exact keys s1)))))))))
+        (cond
+          ((fx< s1 0) (values -1 (TNull) 0))
+          ((fx> up 0) (lookup-v (cdr scopes) (fx- up 1) exact keys s1))
+          ((null keys) (values 1 (scope-value (car scopes)) s1))
+          (t
+           (let ((v (scoped-field (car scopes) (car keys))))
+             (cond
+               ((not (null v)) (lookup-tail-v v (cdr keys) s1))
+               (exact (values 0 (TNull) s1))
+               (t (lookup-v (cdr scopes) 0 exact keys s1)))))))))
 
-  ;; RFC 3986 unreserved bytes need no percent encoding.
-  (def- unreserved? ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
-
-  ;; Lowercase a scheme/case-filter byte with no locale dependence.
-  (def- ascii-lower ((b i64)) -> i64
-    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-
-  ;; Appends a 2-digit hex escape with prefix bytes directly into out.
+  ;; Appends a 2-digit hex escape directly into out using one 16-bit word store.
   (def- push-hex2! ((out !strbuf) (digits str) (b i64)) -> !strbuf
     (let ((d0 (byte digits (fxshr b 4))) (d1 (byte digits (fxand b 15))))
       (strbuf-push-u16! out (fxor d0 (fxshl d1 8)))))
 
-  ;; True when byte b requires HTML entity escaping (& < > " ').
-  (def- html-special? ((b i64)) -> bool
-    (or (fx= b 38) (fx= b 60) (fx= b 62) (fx= b 34) (fx= b 39)))
-
-  ;; Tail byte scan for HTML special characters after 7-byte SWAR finds a hit or < 7 bytes remain.
-  (def- html-scan-tail ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (html-special? (byte s i))) i (html-scan-tail s (fx+ i 1) n)))
-
-  ;; 3-mask 7-byte SWAR scan finding the first HTML special byte (& ' < > ") in s[i..n), or n if clean.
-  (def- html-scan ((s str) (i i64) (n i64)) -> i64
-    (if (fx<= (fx+ i 7) n)
-      (let* ((w (bytes-u56-at s i))
-             (x0 (fxxor w 9607679205057058)) (h0 (fxand (fx- x0 282578800148737) (fxxor x0 -1)))
-             (x1 (fxxor (fxand w 71775015237779198) 10737994405652006)) (h1 (fxand (fx- x1 282578800148737) (fxxor x1 -1)))
-             (x2 (fxxor (fxand w 71492436437630461) 16954728008924220)) (h2 (fxand (fx- x2 282578800148737) (fxxor x2 -1))))
-        (if (fx= (fxand (fxor (fxor h0 h1) h2) 36170086419038336) 0)
-          (html-scan s (fx+ i 7) n)
-          (html-scan-tail s i n)))
-      (html-scan-tail s i n)))
-
-  ;; True when byte b needs escaping in unquoted HTML attribute context.
-  (def- attr-special? ((b i64)) -> bool
-    (or (fx<= b 32) (fx= b 34) (fx= b 38) (fx= b 39) (fx= b 47)
-        (fx= b 60) (fx= b 61) (fx= b 62) (fx= b 96) (fx= b 127)))
-
-  ;; Scan s[i..n) for the next attribute-special byte, or n when clean.
+  ;; Scan s[i..n) for the next attribute-special byte via a 128-byte ASCII lookup table, or n when clean.
   (def- attr-scan ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (attr-special? (byte s i))) i (attr-scan s (fx+ i 1) n)))
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (if (and (fx< b 128)
+                 (fx= (byte "11111111111111111111111111111111101000110000000100000000000011100000000000000000000000000000000010000000000000000000000000000001" b) 49))
+          i
+          (attr-scan s (fx+ i 1) n)))))
 
   ;; Exact HTML entity length for one special byte.
   (def- html-rep-len ((b i64)) -> i64
@@ -455,57 +448,63 @@
       (else (if (fx= b 0) (strbuf-push-str! out "&#xfffd;")
               (strbuf-push-byte! (push-hex2! (strbuf-push-str! out "&#x") "0123456789abcdef" b) 59)))))
 
-  ;; Native scans accelerate large HTML strings that need no replacements at all.
-  (def- html-plain? ((s str)) -> bool
-    (and (fx< (bytes-find-byte s 0 60) 0) (fx< (bytes-find-byte s 0 38) 0)
-         (fx< (bytes-find-byte s 0 62) 0) (fx< (bytes-find-byte s 0 34) 0) (fx< (bytes-find-byte s 0 39) 0)))
-
-  ;; Tail-recursive HTML/attr encoder writing directly into the VM's affine !strbuf, then resuming exec-vm.
-  (def- emit-esc-loop ((s str) (i i64) (n i64) (attr? bool)
-                       (cfg Config) (g Graph) (code (vec Instr)) (pc i64) (scopes (list Scope))
-                       (depth i64) (chain (list str)) (pdepth i64) (frames (list RFrame))
-                       (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
-    (let* ((j (if attr? (attr-scan s i n) (html-scan s i n)))
-           (width (fx- j i)))
+  ;; Tail-recursive HTML/attr encoder starting at already-found special byte j, then resuming exec-vm.
+  (def- emit-esc-loop ((s str) (i i64) (j i64) (n i64) (attr? bool)
+                       (env REnv) (code (vec Instr)) (pc i64) (scopes (list Scope)) (nest Nest)
+                       (frames (list RFrame)) (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
+    (let* ((end (if (fx< j 0) n j))
+           (width (fx- end i)))
       (if (fx> width bytes)
         (res/Err "template: output byte budget exceeded")
         (let* ((b1 (fx- bytes width))
-               ((o1 !strbuf) (cond ((fx= width 0) out)
-                                   ((fx= width n) (strbuf-push-str! out s))
-                                   (t (strbuf-push-slice! out s i j)))))
-          (if (fx= j n)
-            (exec-vm cfg g code pc scopes depth chain pdepth frames b1 steps o1)
+               ((o1 !strbuf) (if (fx= width 0) out (strbuf-push-slice! out s i end))))
+          (if (fx>= end n)
+            (exec-vm env code pc scopes nest frames b1 steps o1)
             (let ((s1 (fx- steps 1)))
               (if (fx< s1 0)
                 (res/Err "template: render step budget exceeded")
-                (let* ((ch (byte s j)) (rl (html-rep-len ch)))
+                (let* ((ch (byte s end)) (rl (html-rep-len ch)))
                   (if (fx> rl b1)
                     (res/Err "template: output byte budget exceeded")
-                    (emit-esc-loop s (fx+ j 1) n attr? cfg g code pc scopes depth chain pdepth frames
-                      (fx- b1 rl) s1 (push-html-ent! o1 ch)))))))))))
+                    (let* ((nx (fx+ end 1))
+                           (j2 (if attr? (attr-scan s nx n) (bytes-find-html-special s nx))))
+                      (emit-esc-loop s nx j2 n attr? env code pc scopes nest frames
+                        (fx- b1 rl) s1 (push-html-ent! o1 ch))))))))))))
 
-  ;; Emits a string under sink mode ('raw, 'html, or 'attr) directly into out and resumes exec-vm at pc.
-  (def- emit-sink ((s str) (mode sym) (cfg Config) (g Graph) (code (vec Instr)) (pc i64) (scopes (list Scope))
-                   (depth i64) (chain (list str)) (pdepth i64) (frames (list RFrame))
-                   (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
+  ;; Emits a string under sink mode ('raw, 'html, or 'attr) directly into out, bypassing loops on clean strings.
+  (def- emit-sink ((s str) (mode sym) (env REnv) (code (vec Instr)) (pc i64) (scopes (list Scope)) (nest Nest)
+                   (frames (list RFrame)) (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
     (let ((n (len s)))
       (cond
-        ((fx= n 0) (exec-vm cfg g code pc scopes depth chain pdepth frames bytes steps out))
+        ((fx= n 0) (exec-vm env code pc scopes nest frames bytes steps out))
         ((fx> n bytes) (res/Err "template: output byte budget exceeded"))
         ((eq mode 'raw)
-         (exec-vm cfg g code pc scopes depth chain pdepth frames (fx- bytes n) steps (strbuf-push-str! out s)))
+         (exec-vm env code pc scopes nest frames (fx- bytes n) steps (strbuf-push-str! out s)))
         (t (let ((s1 (fx- steps (scan-cost n))))
-             (cond
-               ((fx< s1 0) (res/Err "template: render step budget exceeded"))
-               ((and (eq mode 'html) (fx>= n 4096) (html-plain? s))
-                (exec-vm cfg g code pc scopes depth chain pdepth frames (fx- bytes n) s1 (strbuf-push-str! out s)))
-               (t (emit-esc-loop s 0 n (eq mode 'attr) cfg g code pc scopes depth chain pdepth frames bytes s1 out))))))))
+             (if (fx< s1 0)
+               (res/Err "template: render step budget exceeded")
+               (let* ((attr? (eq mode 'attr))
+                      (j (if attr? (attr-scan s 0 n) (bytes-find-html-special s 0))))
+                 (if (or (fx< j 0) (fx= j n))
+                   (exec-vm env code pc scopes nest frames (fx- bytes n) s1 (strbuf-push-str! out s))
+                   (emit-esc-loop s 0 j n attr? env code pc scopes nest frames bytes s1 out)))))))))
 
-  ;; Exact case-insensitive ASCII prefix matching never allocates a normalized URL.
-  (def- prefix-ci? ((s str) (prefix str) (i i64)) -> bool
-    (or (fx= i (len prefix))
-        (and (fx< i (len s)) (fx= (ascii-lower (byte s i)) (byte prefix i))
-             (prefix-ci? s prefix (fx+ i 1)))))
+  ;; Emits a raw or HTML-escaped TplVal directly, avoiding temporary string allocation for ints and empty scalars.
+  (def- emit-val-fast ((v TplVal) (raw bool) (env REnv) (code (vec Instr)) (pc i64) (scopes (list Scope)) (nest Nest)
+                       (frames (list RFrame)) (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
+    (match v
+      ((TStr s) (emit-sink s (if raw 'raw 'html) env code pc scopes nest frames bytes steps out))
+      ((TInt n)
+       (let ((dlen (i64-dec-len n))
+             (s1 (if raw steps (fx- steps 1))))
+         (cond
+           ((fx> dlen bytes) (res/Err "template: output byte budget exceeded"))
+           ((fx< s1 0) (res/Err "template: render step budget exceeded"))
+           (t (exec-vm env code pc scopes nest frames (fx- bytes dlen) s1 (strbuf-push-i64! out n))))))
+      ((TNull) (exec-vm env code pc scopes nest frames bytes steps out))
+      ((TList _) (exec-vm env code pc scopes nest frames bytes steps out))
+      ((TMap _) (exec-vm env code pc scopes nest frames bytes steps out))
+      (_ (emit-sink (scalar v) (if raw 'raw 'html) env code pc scopes nest frames bytes steps out))))
 
   ;; No browser whitespace normalization or special-scheme backslash rewriting is allowed.
   (def- url-bytes? ((s str) (i i64) (n i64)) -> bool
@@ -514,17 +513,32 @@
           (and (fx> b 32) (not (fx= b 127)) (not (fx= b 92)) (url-bytes? s (fx+ i 1) n)))))
 
   ;; HTTP(S) URLs need a nonempty authority; protocol-relative paths are deliberately excluded.
-  (def- authority? ((s str) (i i64)) -> bool
-    (and (fx< i (len s)) (let ((b (byte s i))) (not (or (fx= b 47) (fx= b 63) (fx= b 35))))))
+  (def- authority? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< i n) (let ((b (byte s i))) (not (or (fx= b 47) (fx= b 63) (fx= b 35))))))
 
-  ;; Relative destinations start with one slash, a fragment, or a query; other schemes fail closed.
+  ;; Relative destinations start with one slash, a fragment, or a query; schemes checked via inline word loads.
   (def- url-shape? ((s str)) -> bool
-    (and (fx> (len s) 0)
-         (case (byte s 0)
-           (47 (not (string-eq-at s 0 "//"))) (35 t) (63 t)
-           (else (or (and (prefix-ci? s "https://" 0) (authority? s 8))
-                     (and (prefix-ci? s "http://" 0) (authority? s 7))
-                     (and (prefix-ci? s "mailto:" 0) (fx> (len s) 7)))))))
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (case (byte s 0)
+             (47 (not (and (fx>= n 2) (fx= (byte s 1) 47))))
+             (35 t)
+             (63 t)
+             (else
+              (and (fx> n 7)
+                   (let ((w0 (fxor (bytes-u32-at s 0) 538976288)))
+                     (cond
+                       ;; 1886680168 is "http", 12079 is "//".
+                       ((fx= w0 1886680168)
+                        (let ((b4 (byte s 4)))
+                          (cond
+                            ((and (fx= b4 58) (fx= (bytes-u16-at s 5) 12079)) (authority? s 7 n))
+                            ((and (fx> n 8) (fx= (fxor b4 32) 115) (fx= (byte s 5) 58) (fx= (bytes-u16-at s 6) 12079))
+                             (authority? s 8 n))
+                            (t nil))))
+                       ;; 1818845549 is "mail", 28532 is "to".
+                       ((and (fx= w0 1818845549) (fx= (fxor (bytes-u16-at s 4) 8224) 28532) (fx= (byte s 6) 58)) t)
+                       (t nil)))))))))
 
   ;; Returns the last complete UTF-8 boundary at or before the requested byte cutoff.
   (def- truncate-end ((s str) (end i64) (left i64)) -> i64
@@ -541,16 +555,19 @@
       (let ((b (byte s i)))
         (if (and (fx>= b lo) (fx<= b hi)) i (find-range s (fx+ i 1) n lo hi)))))
 
-  ;; Single-pass ASCII case fold (delta -32 for upper, +32 for lower) into one strbuf with exact step accounting.
-  (def- case-fold-loop ((s str) (i i64) (n i64) (lo i64) (hi i64) (delta i64)
-                        (steps i64) (out !strbuf)) -> (values bool str i64)
-    (if (fx>= i n) (values t (strbuf-to-str out) steps)
-      (let ((b (byte s i)))
-        (if (and (fx>= b lo) (fx<= b hi))
-          (let ((s1 (fx- steps 1)))
-            (if (fx< s1 0) (values nil "template: render step budget exceeded" 0)
-              (case-fold-loop s (fx+ i 1) n lo hi delta s1 (strbuf-push-byte! out (fx+ b delta)))))
-          (case-fold-loop s (fx+ i 1) n lo hi delta steps (strbuf-push-byte! out b))))))
+  ;; Single-pass ASCII case fold copying unchanged runs via strbuf-push-slice! with exact step accounting.
+  (def- case-fold-at ((s str) (j i64) (n i64) (lo i64) (hi i64) (delta i64)
+                      (steps i64) (out !strbuf)) -> (values bool str i64)
+    (let ((s1 (fx- steps 1)))
+      (if (fx< s1 0)
+        (values nil "template: render step budget exceeded" 0)
+        (let* (((o1 !strbuf) (strbuf-push-byte! out (fx+ (byte s j) delta)))
+               (nx (fx+ j 1))
+               (j2 (find-range s nx n lo hi))
+               ((o2 !strbuf) (if (fx> j2 nx) (strbuf-push-slice! o1 s nx j2) o1)))
+          (if (fx>= j2 n)
+            (values t (strbuf-to-str o2) s1)
+            (case-fold-at s j2 n lo hi delta s1 o2))))))
 
   ;; Zero-alloc when unchanged, else single-strbuf ASCII upper/lower filter preserving exact step/byte caps.
   (def- filter-case ((s str) (upper? bool) (max-out i64) (steps i64)) -> (values bool str i64)
@@ -563,26 +580,37 @@
                (let* ((lo (if upper? 97 65)) (hi (if upper? 122 90))
                       (j (find-range s 0 n lo hi)))
                  (if (fx= j n) (values t s s1)
-                   (case-fold-loop s j n lo hi (if upper? -32 32) s1
+                   (case-fold-at s j n lo hi (if upper? -32 32) s1
                      (if (fx= j 0) (strbuf-new n) (strbuf-push-slice! (strbuf-new n) s 0 j)))))))))))
 
-  ;; Scan s[i..n) for the next byte requiring percent-encoding.
+  ;; Scan s[i..n) for the next byte requiring percent-encoding via a 128-byte ASCII lookup table.
   (def- urlenc-scan ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (not (unreserved? (byte s i)))) i (urlenc-scan s (fx+ i 1) n)))
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (if (or (fx>= b 128)
+                (fx= (byte "00000000000000000000000000000000000000000000011011111111110000000111111111111111111111111110000101111111111111111111111111100010" b) 48))
+          i
+          (urlenc-scan s (fx+ i 1) n)))))
 
-  ;; Single-strbuf RFC 3986 percent-encoder with exact step and byte bounds.
-  (def- filter-urlenc-loop ((s str) (i i64) (n i64) (bytes i64) (steps i64) (out !strbuf)) -> (values bool str i64)
-    (let* ((j (urlenc-scan s i n)) (w (fx- j i)))
-      (if (fx> w bytes) (values nil "template: output byte budget exceeded" 0)
-        (let* ((b1 (fx- bytes w))
-               ((o1 !strbuf) (if (fx= w 0) out (strbuf-push-slice! out s i j))))
-          (if (fx= j n) (values t (strbuf-to-str o1) steps)
-            (let ((s1 (fx- steps 1)))
-              (cond
-                ((fx< s1 0) (values nil "template: render step budget exceeded" 0))
-                ((fx> 3 b1) (values nil "template: output byte budget exceeded" 0))
-                (t (filter-urlenc-loop s (fx+ j 1) n (fx- b1 3) s1
-                     (push-hex2! (strbuf-push-byte! o1 37) "0123456789ABCDEF" (byte s j)))))))))))
+  ;; Single-strbuf RFC 3986 percent-encoder starting directly at already-found byte j with exact bounds.
+  (def- filter-urlenc-at ((s str) (j i64) (n i64) (bytes i64) (steps i64) (out !strbuf)) -> (values bool str i64)
+    (let ((s1 (fx- steps 1)))
+      (cond
+        ((fx< s1 0) (values nil "template: render step budget exceeded" 0))
+        ((fx> 3 bytes) (values nil "template: output byte budget exceeded" 0))
+        (t
+         (let* (((o1 !strbuf) (push-hex2! (strbuf-push-byte! out 37) "0123456789ABCDEF" (byte s j)))
+                (b1 (fx- bytes 3))
+                (nx (fx+ j 1))
+                (j2 (urlenc-scan s nx n))
+                (w (fx- j2 nx)))
+           (if (fx> w b1)
+             (values nil "template: output byte budget exceeded" 0)
+             (let (((o2 !strbuf) (if (fx= w 0) o1 (strbuf-push-slice! o1 s nx j2))))
+               (if (fx= j2 n)
+                 (values t (strbuf-to-str o2) s1)
+                 (filter-urlenc-at s j2 n (fx- b1 w) s1 o2)))))))))
 
   ;; Entry for the urlencode filter, returning the original string unchanged when all bytes are unreserved.
   (def- filter-urlenc ((s str) (max-out i64) (steps i64)) -> (values bool str i64)
@@ -594,7 +622,7 @@
              (if (fx< s1 0) (values nil "template: render step budget exceeded" 0)
                (let ((j (urlenc-scan s 0 n)))
                  (if (fx= j n) (values t s s1)
-                   (filter-urlenc-loop s j n (fx- max-out j) s1
+                   (filter-urlenc-at s j n (fx- max-out j) s1
                      (if (fx= j 0) (strbuf-new (fx+ n 16))
                        (strbuf-push-slice! (strbuf-new (fx+ n 16)) s 0 j)))))))))))
 
@@ -626,14 +654,12 @@
   (def- json-rep-len ((b i64)) -> i64
     (case b ((34 92 8 9 10 12 13) 2) (else 6)))
 
-  ;; Appends one JSON-escaped byte directly into out.
+  ;; Appends one JSON-escaped byte directly into out using a shared u16 store.
   (def- push-json-esc! ((out !strbuf) (b i64)) -> !strbuf
-    (case b
-      (34 (strbuf-push-str! out "\\\"")) (92 (strbuf-push-str! out "\\\\"))
-      (8 (strbuf-push-str! out "\\b")) (9 (strbuf-push-str! out "\\t"))
-      (10 (strbuf-push-str! out "\\n")) (12 (strbuf-push-str! out "\\f"))
-      (13 (strbuf-push-str! out "\\r"))
-      (else (push-hex2! (strbuf-push-str! out "\\u00") "0123456789abcdef" b))))
+    (let ((w (case b (34 8796) (92 23644) (8 25180) (9 29788) (10 28252) (12 26204) (13 29276) (else 0))))
+      (if (fx> w 0)
+        (strbuf-push-u16! out w)
+        (push-hex2! (strbuf-push-str! out "\\u00") "0123456789abcdef" b))))
 
   ;; Finds the next JSON-escapable byte (< 32, '"' or '\') while passing valid UTF-8 (>= 128) through unchanged.
   (def- json-find-esc ((s str) (i i64) (n i64)) -> i64
@@ -656,23 +682,87 @@
                   (if (fx> rl b1) (values nil "template: output byte budget exceeded" 0)
                     (json-str-loop s (fx+ j 1) n max-d frames (fx- b1 rl) s1 (push-json-esc! o1 ch)))))))))))
 
-  ;; Validates UTF-8 and quotes a JSON string into out, resuming json-next (after-key? appends ':' and emits val).
+  ;; Validates UTF-8 and quotes a JSON string into out with a single-scan fast path for clean ASCII strings.
   (def- json-str-start ((s str) (max-d i64) (frames (list JFrame)) (bytes i64) (steps i64)
                         (out !strbuf)) -> (values bool str i64)
     (let ((n (len s)))
-      (cond
-        ((fx> 1 bytes) (values nil "template: output byte budget exceeded" 0))
-        (t (let ((b1 (fx- bytes 1)) (s1 (fx- steps (scan-cost n))))
-             (cond
-               ((fx< s1 0) (values nil "template: render step budget exceeded" 0))
-               ((fx>= n b1) (values nil "template: output byte budget exceeded" 0))
-               ((not (valid-utf8? s 0 n)) (values nil "template: invalid UTF-8 in JSON value" 0))
-               ((fx= n 0)
-                (if (fx> 1 b1) (values nil "template: output byte budget exceeded" 0)
-                  (json-next max-d frames (fx- b1 1) s1 (strbuf-push-u16! out 8738))))
-               (t (let ((s2 (fx- s1 (scan-cost n))))
-                    (if (fx< s2 0) (values nil "template: render step budget exceeded" 0)
-                      (json-str-loop s 0 n max-d frames b1 s2 (strbuf-push-byte! out 34)))))))))))
+      (if (fx> 1 bytes)
+        (values nil "template: output byte budget exceeded" 0)
+        (let* ((b1 (fx- bytes 1))
+               (sc (scan-cost n))
+               (s1 (fx- steps sc)))
+          (cond
+            ((fx< s1 0) (values nil "template: render step budget exceeded" 0))
+            ((fx>= n b1) (values nil "template: output byte budget exceeded" 0))
+            ((fx= n 0) (json-next max-d frames (fx- b1 1) s1 (strbuf-push-u16! out 8738)))
+            (t
+             (let ((j (bytes-find-json-special s 0 n)))
+               (cond
+                 ((fx= j n)
+                  (let ((s2 (fx- s1 sc)))
+                    (if (fx< s2 0)
+                      (values nil "template: render step budget exceeded" 0)
+                      (json-next max-d frames (fx- (fx- b1 n) 1) s2
+                        (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 34) s) 34)))))
+                 ((not (valid-utf8? s j n))
+                  (values nil "template: invalid UTF-8 in JSON value" 0))
+                 (t
+                  (let ((s2 (fx- s1 sc)))
+                    (if (fx< s2 0)
+                      (values nil "template: render step budget exceeded" 0)
+                      (json-str-loop s 0 n max-d frames b1 s2 (strbuf-push-byte! out 34)))))))))))))
+
+  ;; Fast inline JSON object member loop for clean ASCII keys and scalar values; falls back to JObj frames otherwise.
+  (def- json-obj-loop ((m (map str TplVal)) (ks (list str)) (first bool) (depth i64) (max-d i64)
+                       (frames (list JFrame)) (bytes i64) (steps i64) (out !strbuf)) -> (values bool str i64)
+    (if (null ks)
+      (if (fx> 1 bytes)
+        (values nil "template: output byte budget exceeded" 0)
+        (json-next max-d frames (fx- bytes 1) steps (strbuf-push-byte! out 125)))
+      (let* ((k (car ks))
+             (kn (len k))
+             (sep (if first 0 1))
+             (b0 (fx- bytes sep)))
+        (cond
+          ((and (fx> kn 0) (fx<= (fx+ kn 3) b0) (fx= (bytes-find-json-special k 0 kn) kn))
+           (let ((s2 (fx- steps (fx* 2 (scan-cost kn)))))
+             (if (fx< s2 0)
+               (values nil "template: render step budget exceeded" 0)
+               (let* (((o0 !strbuf) (if first (strbuf-push-byte! out 34) (strbuf-push-u16! out 8748)))
+                      ((o1 !strbuf) (strbuf-push-u16! (strbuf-push-str! o0 k) 14882))
+                      (b3 (fx- b0 (fx+ kn 3)))
+                      (v (get-or m k (TNull)))
+                      (s4 (fx- s2 1)))
+                 (cond
+                   ((fx< s4 0) (values nil "template: render step budget exceeded" 0))
+                   ((fx> depth max-d) (values nil "template: JSON nesting depth exceeded" 0))
+                   (t
+                    (match v
+                      ((TNull)
+                       (if (fx> 4 b3) (values nil "template: output byte budget exceeded" 0)
+                         (json-obj-loop m (cdr ks) nil depth max-d frames (fx- b3 4) s4 (strbuf-push-str! o1 "null"))))
+                      ((TBool bv)
+                       (let ((txt (if bv "true" "false")) (ln (if bv 4 5)))
+                         (if (fx> ln b3) (values nil "template: output byte budget exceeded" 0)
+                           (json-obj-loop m (cdr ks) nil depth max-d frames (fx- b3 ln) s4 (strbuf-push-str! o1 txt)))))
+                      ((TInt nv)
+                       (let ((dlen (i64-dec-len nv)))
+                         (if (fx> dlen b3) (values nil "template: output byte budget exceeded" 0)
+                           (json-obj-loop m (cdr ks) nil depth max-d frames (fx- b3 dlen) s4 (strbuf-push-i64! o1 nv)))))
+                      ((TStr sv)
+                       (let ((sn (len sv)))
+                         (if (and (fx> sn 0) (fx<= (fx+ sn 2) b3) (fx= (bytes-find-json-special sv 0 sn) sn))
+                           (let ((s5 (fx- s4 (fx* 2 (scan-cost sn)))))
+                             (if (fx< s5 0)
+                               (values nil "template: render step budget exceeded" 0)
+                               (json-obj-loop m (cdr ks) nil depth max-d frames (fx- b3 (fx+ sn 2)) s5
+                                 (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! o1 34) sv) 34))))
+                           (json-str-start sv max-d (cons (JObj m (cdr ks) depth) frames) b3 s4 o1))))
+                      (_ (json-emit v depth max-d (cons (JObj m (cdr ks) depth) frames) b3 s2 o1)))))))))
+          ((fx< b0 0) (values nil "template: output byte budget exceeded" 0))
+          (t
+           (json-str-start k max-d (cons (JObj m ks (fx- -1 depth)) frames) b0 steps
+             (if first out (strbuf-push-byte! out 44))))))))
 
   ;; Advances explicit JSON serialization frames after completing a value or object key.
   (def- json-next ((max-d i64) (frames (list JFrame)) (bytes i64) (steps i64) (out !strbuf)) -> (values bool str i64)
@@ -689,19 +779,12 @@
              (t (json-emit (car xs) depth max-d (cons (JArr (cdr xs) depth) rest)
                   (fx- bytes 1) steps (strbuf-push-byte! out 44)))))
           ((JObj m ks depth)
-            (cond
-              ((fx< depth 0)
-               ;; Negative depth signals we just finished encoding the key at (car ks); emit ':' then value.
-               (let ((d (fx- -1 depth)))
-                 (if (fx> 1 bytes) (values nil "template: output byte budget exceeded" 0)
-                   (json-emit (get-or m (car ks) (TNull)) d max-d (cons (JObj m (cdr ks) d) rest)
-                     (fx- bytes 1) steps (strbuf-push-byte! out 58)))))
-              ((null ks)
+           (if (fx< depth 0)
+             (let ((d (fx- -1 depth)))
                (if (fx> 1 bytes) (values nil "template: output byte budget exceeded" 0)
-                 (json-next max-d rest (fx- bytes 1) steps (strbuf-push-byte! out 125))))
-              ((fx> 1 bytes) (values nil "template: output byte budget exceeded" 0))
-              (t (json-str-start (car ks) max-d (cons (JObj m ks (fx- -1 depth)) rest)
-                   (fx- bytes 1) steps (strbuf-push-byte! out 44)))))))))
+                 (json-emit (get-or m (car ks) (TNull)) d max-d (cons (JObj m (cdr ks) d) rest)
+                   (fx- bytes 1) steps (strbuf-push-byte! out 58))))
+             (json-obj-loop m ks nil depth max-d rest bytes steps out)))))))
 
   ;; Serializes one TplVal to JSON directly into one affine !strbuf under exact byte, step, and depth budgets.
   (def- json-emit ((v TplVal) (depth i64) (max-d i64) (frames (list JFrame)) (bytes i64) (steps i64)
@@ -716,13 +799,13 @@
             (if (fx> 4 bytes) (values nil "template: output byte budget exceeded" 0)
               (json-next max-d frames (fx- bytes 4) s1 (strbuf-push-str! out "null"))))
            ((TBool b)
-            (let ((txt (if b "true" "false")))
-              (if (fx> (len txt) bytes) (values nil "template: output byte budget exceeded" 0)
-                (json-next max-d frames (fx- bytes (len txt)) s1 (strbuf-push-str! out txt)))))
+            (let ((txt (if b "true" "false")) (ln (if b 4 5)))
+              (if (fx> ln bytes) (values nil "template: output byte budget exceeded" 0)
+                (json-next max-d frames (fx- bytes ln) s1 (strbuf-push-str! out txt)))))
            ((TInt n)
-            (let ((txt (str n)))
-              (if (fx> (len txt) bytes) (values nil "template: output byte budget exceeded" 0)
-                (json-next max-d frames (fx- bytes (len txt)) s1 (strbuf-push-str! out txt)))))
+            (let ((dlen (i64-dec-len n)))
+              (if (fx> dlen bytes) (values nil "template: output byte budget exceeded" 0)
+                (json-next max-d frames (fx- bytes dlen) s1 (strbuf-push-i64! out n)))))
            ((TFloat n)
             (let ((d (f64- n n)))
               (if (not (f64= d d)) (values nil "template: non-finite JSON number" 0)
@@ -731,15 +814,13 @@
                     (json-next max-d frames (fx- bytes (len txt)) s1 (strbuf-push-str! out txt)))))))
            ((TStr s) (json-str-start s max-d frames bytes s1 out))
            ((TList ls)
-             (cond
-               ((fx> 1 bytes)
-                (values nil "template: output byte budget exceeded" 0))
-               ((null ls)
-                (if (fx> 2 bytes) (values nil "template: output byte budget exceeded" 0)
-                  (json-next max-d frames (fx- bytes 2) s1 (strbuf-push-str! out "[]"))))
-               (t
-                (json-emit (car ls) (fx+ depth 1) max-d (cons (JArr (cdr ls) (fx+ depth 1)) frames)
-                  (fx- bytes 1) s1 (strbuf-push-byte! out 91)))))
+            (cond
+              ((fx> 1 bytes) (values nil "template: output byte budget exceeded" 0))
+              ((null ls)
+               (if (fx> 2 bytes) (values nil "template: output byte budget exceeded" 0)
+                 (json-next max-d frames (fx- bytes 2) s1 (strbuf-push-str! out "[]"))))
+              (t (json-emit (car ls) (fx+ depth 1) max-d (cons (JArr (cdr ls) (fx+ depth 1)) frames)
+                   (fx- bytes 1) s1 (strbuf-push-byte! out 91)))))
            ((TMap m)
             (let* ((cnt (map-len m)) (b1 (fx- bytes 1)) (s2 (fx- s1 (fx* 16 cnt))))
               (cond
@@ -749,9 +830,7 @@
                 ((fx= cnt 0)
                  (if (fx> 1 b1) (values nil "template: output byte budget exceeded" 0)
                    (json-next max-d frames (fx- b1 1) s2 (strbuf-push-str! out "{}"))))
-                (t (let ((ks (map-keys m)))
-                     (json-str-start (car ks) max-d (cons (JObj m ks (fx- -1 (fx+ depth 1))) frames)
-                       b1 s2 (strbuf-push-byte! out 123))))))))))))
+                (t (json-obj-loop m (map-keys m) t (fx+ depth 1) max-d frames b1 s2 (strbuf-push-byte! out 123)))))))))))
 
   ;; Evaluates a compiled filter pipeline without allocating Filtered or Out structs; status=t on ok.
   (def- run-filters ((fs (list Filter)) (v TplVal) (opts TplOpts) (mode sym) (url bool) (steps i64))
@@ -800,51 +879,49 @@
                    (if ok (run-filters rest (TStr res-s) opts mode url s2) (values nil v mode url 0 res-s))))))))))
 
   ;; Pop the next continuation frame when the current instruction vector reaches its end.
-  (def- vm-pop ((cfg Config) (g Graph) (frames (list RFrame)) (bytes i64) (steps i64)
+  (def- vm-pop ((env REnv) (frames (list RFrame)) (bytes i64) (steps i64)
                 (out !strbuf)) -> (res/Result str str)
     (if (null frames)
       (res/Ok (strbuf-to-str out))
       (let ((rest (cdr frames)))
         (match (car frames)
-          ((FCode c1 p1 sc1 d1 ch1 pd1)
-           (exec-vm cfg g c1 p1 sc1 d1 ch1 pd1 rest bytes steps out))
-          ((FList body xs idx outer pcode ppc d ch pd)
+          ((FCode c1 p1 sc1 n1)
+           (exec-vm env c1 p1 sc1 n1 rest bytes steps out))
+          ((FList body xs idx outer pcode ppc nest pnest)
            (if (null xs)
-             (exec-vm cfg g pcode ppc outer (fx- d 1) ch pd rest bytes steps out)
+             (exec-vm env pcode ppc outer pnest rest bytes steps out)
              (let ((s1 (fx- steps 1)))
                (cond
                  ((fx< s1 0) (res/Err "template: render step budget exceeded"))
-                 ((fx> d (tplopts-max-depth (config-opts cfg))) (res/Err "template: render nesting depth exceeded"))
+                 ((fx> (nest-depth nest) (tplopts-max-depth (renv-opts env)))
+                  (res/Err "template: render nesting depth exceeded"))
                  (t (let* ((tail (cdr xs))
                            (sc1 (cons (make-scope (car xs) idx (null tail)) outer))
-                           (fr1 (cons (FList body tail (fx+ idx 1) outer pcode ppc d ch pd) rest)))
-                      (exec-vm cfg g body 0 sc1 d ch pd fr1 bytes s1 out)))))))))))
+                           (fr1 (cons (FList body tail (fx+ idx 1) outer pcode ppc nest pnest) rest)))
+                      (exec-vm env body 0 sc1 nest fr1 bytes s1 out)))))))))))
 
   ;; Enter a nested block body (if/not/section) while enforcing combined nesting depth and reusing tail frames.
-  (def- vm-block ((cfg Config) (g Graph) (code (vec Instr)) (next-pc i64) (scopes (list Scope))
-                  (depth i64) (chain (list str)) (pdepth i64) (frames (list RFrame))
-                  (mode sym) (v TplVal) (yes (vec Instr)) (no (vec Instr))
+  (def- vm-block ((env REnv) (code (vec Instr)) (next-pc i64) (scopes (list Scope)) (nest Nest)
+                  (frames (list RFrame)) (mode sym) (v TplVal) (yes (vec Instr)) (no (vec Instr))
                   (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
-    (let* ((d1 (fx+ depth 1))
-           (max-d (tplopts-max-depth (config-opts cfg)))
+    (let* ((d1 (fx+ (nest-depth nest) 1))
+           (max-d (tplopts-max-depth (renv-opts env)))
            (ok (truthy? v)))
       (cond
         ((eq mode 'if)
          (if (fx> d1 max-d) (res/Err "template: render nesting depth exceeded")
            (let ((br (if ok yes no))
-                 (fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes depth chain pdepth) frames) frames)))
-             (exec-vm cfg g br 0 scopes d1 chain pdepth fr bytes steps out))))
+                 (n1 (nest-with-depth nest d1))
+                 (fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes nest) frames) frames)))
+             (exec-vm env br 0 scopes n1 fr bytes steps out))))
         ((eq mode 'not)
          (cond
-           (ok
-            (exec-vm cfg g code next-pc scopes depth chain pdepth frames bytes steps out))
-           ((fx> d1 max-d)
-            (res/Err "template: render nesting depth exceeded"))
-           (t
-            (let ((fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes depth chain pdepth) frames) frames)))
-              (exec-vm cfg g yes 0 scopes d1 chain pdepth fr bytes steps out)))))
-        ((not ok)
-         (exec-vm cfg g code next-pc scopes depth chain pdepth frames bytes steps out))
+           (ok (exec-vm env code next-pc scopes nest frames bytes steps out))
+           ((fx> d1 max-d) (res/Err "template: render nesting depth exceeded"))
+           (t (let ((n1 (nest-with-depth nest d1))
+                    (fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes nest) frames) frames)))
+                (exec-vm env yes 0 scopes n1 fr bytes steps out)))))
+        ((not ok) (exec-vm env code next-pc scopes nest frames bytes steps out))
         (t (match v
              ((TList xs)
               (let ((s1 (fx- steps 1)))
@@ -852,70 +929,76 @@
                   ((fx< s1 0) (res/Err "template: render step budget exceeded"))
                   ((fx> d1 max-d) (res/Err "template: render nesting depth exceeded"))
                   (t (let* ((tail (cdr xs))
+                            (n1 (nest-with-depth nest d1))
                             (sc1 (cons (make-scope (car xs) 0 (null tail)) scopes))
-                            (fr (cons (FList yes tail 1 scopes code next-pc d1 chain pdepth) frames)))
-                       (exec-vm cfg g yes 0 sc1 d1 chain pdepth fr bytes s1 out))))))
+                            (fr (cons (FList yes tail 1 scopes code next-pc n1 nest) frames)))
+                       (exec-vm env yes 0 sc1 n1 fr bytes s1 out))))))
              ((TBool _)
               (if (fx> d1 max-d) (res/Err "template: render nesting depth exceeded")
-                (let ((fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes depth chain pdepth) frames) frames)))
-                  (exec-vm cfg g yes 0 scopes d1 chain pdepth fr bytes steps out))))
+                (let ((n1 (nest-with-depth nest d1))
+                      (fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes nest) frames) frames)))
+                  (exec-vm env yes 0 scopes n1 fr bytes steps out))))
              (_
               (if (fx> d1 max-d) (res/Err "template: render nesting depth exceeded")
-                (let ((fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes depth chain pdepth) frames) frames)))
-                  (exec-vm cfg g yes 0 (cons (make-scope v -1 nil) scopes) d1 chain pdepth fr bytes steps out)))))))))
+                (let ((n1 (nest-with-depth nest d1))
+                      (fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes nest) frames) frames)))
+                  (exec-vm env yes 0 (cons (make-scope v -1 nil) scopes) n1 fr bytes steps out)))))))))
 
   ;; Enter a checked partial template include using its memoized DAG summary bounds.
-  (def- vm-include ((cfg Config) (g Graph) (code (vec Instr)) (next-pc i64) (scopes (list Scope))
-                    (depth i64) (chain (list str)) (pdepth i64) (frames (list RFrame))
-                    (name str) (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
-    (let* ((opts (config-opts cfg)) (level (fx+ pdepth 1)) (d1 (fx+ depth 1)))
+  (def- vm-include ((env REnv) (code (vec Instr)) (next-pc i64) (scopes (list Scope)) (nest Nest)
+                    (frames (list RFrame)) (name str) (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
+    (let* ((opts (renv-opts env)) (level (fx+ (nest-pdepth nest) 1)) (d1 (fx+ (nest-depth nest) 1)))
       (cond
         ((fx> level (tplopts-max-partial-depth opts)) (res/Err "template: partial depth exceeded"))
-        ((member name chain) (res/Err (cat "template: partial cycle: " name)))
-        (t (match (res/map-get-opt (graph-memo g) name)
-             ((res/None) (res/Err (cat "template: missing partial: " name)))
-             ((res/Some info)
-              (match (res/map-get-opt (config-partials cfg) name)
-                ((res/None) (res/Err (cat "template: missing partial: " name)))
-                ((res/Some part)
+        ((member name (nest-chain nest)) (res/Err (cat "template: partial cycle: " name)))
+        (t (let (((info (? Summary)) (get (renv-memo env) name)))
+             (if (null info)
+               (res/Err (cat "template: missing partial: " name))
+               (let (((part (? Template)) (get (renv-partials env) name)))
                  (cond
+                   ((null part) (res/Err (cat "template: missing partial: " name)))
                    ((fx> (summary-bytes info) bytes) (res/Err "template: output byte budget exceeded"))
                    ((fx> (summary-steps info) steps) (res/Err "template: render step budget exceeded"))
                    ((fx> d1 (tplopts-max-depth opts)) (res/Err "template: render nesting depth exceeded"))
-                   (t (let ((fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes depth chain pdepth) frames) frames)))
-                        (exec-vm cfg g (template-code part) 0 scopes d1 (cons name chain) level fr bytes steps out))))))))))))
+                   (t (let ((n1 (make-nest d1 (cons name (nest-chain nest)) level))
+                            (fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes nest) frames) frames)))
+                        (exec-vm env (template-code part) 0 scopes n1 fr bytes steps out)))))))))))
+
+  ;; Applies filters and optional URL validation to an already-resolved value, then emits into out.
+  (def- vm-emit-filtered ((env REnv) (code (vec Instr)) (next-pc i64) (scopes (list Scope)) (nest Nest)
+                          (frames (list RFrame)) (val TplVal) (fs (list Filter)) (raw bool)
+                          (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
+    (bind ((ok bool) (fv TplVal) (mode sym) (url bool) (s2 i64) (err str))
+      (run-filters fs val (renv-opts env) (if raw 'raw 'html) nil steps)
+      (if (not ok) (res/Err err)
+        (let ((txt (scalar fv)))
+          (if (not url)
+            (emit-sink txt mode env code next-pc scopes nest frames bytes s2 out)
+            (let ((s3 (fx- s2 (scan-cost (len txt)))))
+              (cond
+                ((fx< s3 0) (res/Err "template: render step budget exceeded"))
+                ((fx> (len txt) bytes) (res/Err "template: output byte budget exceeded"))
+                ((and (url-shape? txt) (url-bytes? txt 0 (len txt)))
+                 (emit-sink txt mode env code next-pc scopes nest frames bytes s3 out))
+                (t (res/Err "template: unsafe URL")))))))))
 
   ;; General Emit handler: resolves path, runs filter pipeline, enforces URL safety, then emits into out.
-  (def- vm-emit ((cfg Config) (g Graph) (code (vec Instr)) (next-pc i64) (scopes (list Scope))
-                 (depth i64) (chain (list str)) (pdepth i64) (frames (list RFrame))
-                 (p Path) (fs (list Filter)) (raw bool) (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
-    (let ((opts (config-opts cfg)) (up (path-up p)))
+  (def- vm-emit ((env REnv) (code (vec Instr)) (next-pc i64) (scopes (list Scope)) (nest Nest)
+                 (frames (list RFrame)) (p Path) (fs (list Filter)) (raw bool)
+                 (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
+    (let ((opts (renv-opts env)) (up (path-up p)))
       (bind ((st i64) (val TplVal) (s1 i64)) (lookup-v scopes up (fx> up 0) (path-keys p) steps)
         (cond
           ((fx< st 0) (res/Err "template: render step budget exceeded"))
           ((and (fx= st 0) (tplopts-strict-vars? opts)) (res/Err "template: missing variable"))
-          ((null fs)
-           (emit-sink (scalar val) (if raw 'raw 'html) cfg g code next-pc scopes depth chain pdepth frames bytes s1 out))
-          (t (bind ((ok bool) (fv TplVal) (mode sym) (url bool) (s2 i64) (err str))
-               (run-filters fs val opts (if raw 'raw 'html) nil s1)
-               (if (not ok) (res/Err err)
-                 (let ((txt (scalar fv)))
-                   (if (not url)
-                     (emit-sink txt mode cfg g code next-pc scopes depth chain pdepth frames bytes s2 out)
-                     (let ((s3 (fx- s2 (scan-cost (len txt)))))
-                       (cond
-                         ((fx< s3 0) (res/Err "template: render step budget exceeded"))
-                         ((fx> (len txt) bytes) (res/Err "template: output byte budget exceeded"))
-                         ((and (url-shape? txt) (url-bytes? txt 0 (len txt)))
-                          (emit-sink txt mode cfg g code next-pc scopes depth chain pdepth frames bytes s3 out))
-                         (t (res/Err "template: unsafe URL")))))))))))))
+          ((null fs) (emit-val-fast val raw env code next-pc scopes nest frames bytes s1 out))
+          (t (vm-emit-filtered env code next-pc scopes nest frames val fs raw bytes s1 out))))))
 
   ;; Main tail-recursive template VM executing flat instruction vectors into one affine !strbuf.
-  (def- exec-vm ((cfg Config) (g Graph) (code (vec Instr)) (pc i64) (scopes (list Scope))
-                 (depth i64) (chain (list str)) (pdepth i64) (frames (list RFrame))
-                 (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
+  (def- exec-vm ((env REnv) (code (vec Instr)) (pc i64) (scopes (list Scope)) (nest Nest)
+                 (frames (list RFrame)) (bytes i64) (steps i64) (out !strbuf)) -> (res/Result str str)
     (if (fx>= pc (len code))
-      (vm-pop cfg g frames bytes steps out)
+      (vm-pop env frames bytes steps out)
       (let ((s1 (fx- steps 1)))
         (if (fx< s1 0) (res/Err "template: render step budget exceeded")
           (let ((next-pc (fx+ pc 1)))
@@ -923,61 +1006,63 @@
               ((Literal lit)
                (let ((n (len lit)))
                  (cond
-                   ((fx= n 0) (exec-vm cfg g code next-pc scopes depth chain pdepth frames bytes s1 out))
+                   ((fx= n 0) (exec-vm env code next-pc scopes nest frames bytes s1 out))
                    ((fx> n bytes) (res/Err "template: output byte budget exceeded"))
-                   (t (exec-vm cfg g code next-pc scopes depth chain pdepth frames
-                        (fx- bytes n) s1 (strbuf-push-str! out lit))))))
-              ((EmitFast key raw)
+                   (t (exec-vm env code next-pc scopes nest frames (fx- bytes n) s1 (strbuf-push-str! out lit))))))
+              ((EmitFast key fs raw)
                (bind ((st i64) (val TplVal) (s2 i64)) (lookup-fast scopes key s1)
                  (cond
                    ((fx< st 0) (res/Err "template: render step budget exceeded"))
-                   ((and (fx= st 0) (tplopts-strict-vars? (config-opts cfg))) (res/Err "template: missing variable"))
-                   (t (emit-sink (scalar val) (if raw 'raw 'html)
-                        cfg g code next-pc scopes depth chain pdepth frames bytes s2 out)))))
+                   ((and (fx= st 0) (tplopts-strict-vars? (renv-opts env))) (res/Err "template: missing variable"))
+                   ((null fs) (emit-val-fast val raw env code next-pc scopes nest frames bytes s2 out))
+                   (t (vm-emit-filtered env code next-pc scopes nest frames val fs raw bytes s2 out)))))
               ((IfFast key yes no)
                (bind ((st i64) (val TplVal) (s2 i64)) (lookup-fast scopes key s1)
                  (cond
                    ((fx< st 0) (res/Err "template: render step budget exceeded"))
-                   ((and (fx= st 0) (tplopts-strict-vars? (config-opts cfg))) (res/Err "template: missing variable"))
-                   (t (let ((d1 (fx+ depth 1)))
-                        (if (fx> d1 (tplopts-max-depth (config-opts cfg)))
+                   ((and (fx= st 0) (tplopts-strict-vars? (renv-opts env))) (res/Err "template: missing variable"))
+                   (t (let ((d1 (fx+ (nest-depth nest) 1)))
+                        (if (fx> d1 (tplopts-max-depth (renv-opts env)))
                           (res/Err "template: render nesting depth exceeded")
                           (let ((br (if (truthy? val) yes no))
-                                (fr (if (fx< next-pc (len code))
-                                      (cons (FCode code next-pc scopes depth chain pdepth) frames)
-                                      frames)))
-                            (exec-vm cfg g br 0 scopes d1 chain pdepth fr bytes s2 out))))))))
+                                (n1 (nest-with-depth nest d1))
+                                (fr (if (fx< next-pc (len code)) (cons (FCode code next-pc scopes nest) frames) frames)))
+                            (exec-vm env br 0 scopes n1 fr bytes s2 out))))))))
               ((Emit p fs raw)
-               (vm-emit cfg g code next-pc scopes depth chain pdepth frames p fs raw bytes s1 out))
+               (vm-emit env code next-pc scopes nest frames p fs raw bytes s1 out))
               ((Include name)
-               (vm-include cfg g code next-pc scopes depth chain pdepth frames name bytes s1 out))
+               (vm-include env code next-pc scopes nest frames name bytes s1 out))
               ((Block mode p yes no)
                (let ((up (path-up p)))
                  (bind ((st i64) (val TplVal) (s2 i64)) (lookup-v scopes up (fx> up 0) (path-keys p) s1)
                    (cond
                      ((fx< st 0) (res/Err "template: render step budget exceeded"))
-                     ((and (fx= st 0) (tplopts-strict-vars? (config-opts cfg))) (res/Err "template: missing variable"))
-                     (t (vm-block cfg g code next-pc scopes depth chain pdepth frames mode val yes no bytes s2 out))))))))))))
+                     ((and (fx= st 0) (tplopts-strict-vars? (renv-opts env))) (res/Err "template: missing variable"))
+                     (t (vm-block env code next-pc scopes nest frames mode val yes no bytes s2 out))))))))))))
 
   ;; Validates reachable compiled partials and renders under the root's options without I/O.
   (def tpl-render-with-partials ((tpl Template) (context TplVal) (partials (map str Template))) -> (res/Result str str)
-    (let* ((opts (template-opts tpl)) (cfg (make-config opts partials))
-           (g (make-graph (make-map) (fx- (tplopts-max-steps opts) (template-tokens tpl))
-                (fx- (tplopts-max-template-bytes opts) (template-source-bytes tpl))))
-           (base (make-summary 0 (template-bytes tpl) (template-steps tpl))))
-      (match (plan-refs cfg (template-refs tpl) (make-map) 0 g base)
+    (let* ((opts (template-opts tpl))
+           (max-b (tplopts-max-output-bytes opts))
+           (max-s (tplopts-max-steps opts))
+           (refs (template-refs tpl))
+           (plan (if (null refs)
+                   (res/Ok (cons (make-graph (make-map) 0 0) (make-summary 0 (template-bytes tpl) (template-steps tpl))))
+                   (plan-refs (make-config opts partials) refs (make-map) 0
+                     (make-graph (make-map) (fx- max-s (template-tokens tpl))
+                       (fx- (tplopts-max-template-bytes opts) (template-source-bytes tpl)))
+                     (make-summary 0 (template-bytes tpl) (template-steps tpl))))))
+      (match plan
         ((res/Err e) (res/Err e))
         ((res/Ok p)
-         (let* ((sum (cdr p))
-                (max-b (tplopts-max-output-bytes opts))
-                (max-s (tplopts-max-steps opts)))
+         (let ((sum (cdr p)))
            (cond
              ((fx> (summary-bytes sum) max-b) (res/Err "template: output byte budget exceeded"))
              ((fx> (summary-steps sum) max-s) (res/Err "template: render step budget exceeded"))
-             (t (let* ((init0 (fx+ (template-bytes tpl) 256))
-                       (init-cap (min max-b (min 65536 init0))))
-                  (exec-vm cfg (car p) (template-code tpl) 0 (list (make-scope context -1 nil))
-                    0 nil 0 nil max-b max-s (strbuf-new init-cap))))))))))
+             (t (let ((init-cap (min max-b (min 65536 (fx+ (template-bytes tpl) 256)))))
+                  (exec-vm (make-renv opts partials (graph-memo (car p))) (template-code tpl) 0
+                    (list (make-scope context -1 nil)) (make-nest 0 nil 0) nil max-b max-s
+                    (strbuf-new init-cap))))))))))
 
   ;; Renders a compiled template without any registered partials.
   (def tpl-render ((tpl Template) (context TplVal)) -> (res/Result str str)

@@ -106,9 +106,10 @@
   ;; instance location (the cycle guard), the dynamic scope (innermost base first) and whether errors are collected.
   (struct Fr (ip (list str)) (refs (list i64)) (scope (list str)) (coll bool))
 
-  ;; Validation context: node table, format assertion, depth and error caps, dynamic anchors and shared empties.
-  (struct VCx (nodes (vec sc/Node)) (fmt bool) (max-depth i64) (max-errors i64) (dyn (map str i64)) (has-dyn bool)
-    (empty Ann))
+  ;; Validation context: node table, per-node precomputed property schema ids, format assertion, depth/steps/error caps,
+  ;; dynamic anchors and shared empties.
+  (struct VCx (nodes (vec sc/Node)) (pids (vec (? i64-vec))) (fmt bool) (max-depth i64) (max-steps i64) (max-errors i64)
+    (dyn (map str i64)) (has-dyn bool) (empty Ann))
 
   ;; Result of one keyword or subschema: verdict (1 valid, 0 invalid, -1 stopped), steps left, annotations, errors.
   (type VRes (values i64 i64 Ann Errs))
@@ -118,8 +119,8 @@
   (struct FNode (kind i64) (nul (vec sc/Check)) (bool (vec sc/Check)) (num (vec sc/Check)) (strs (vec sc/Check))
     (arr (vec sc/Check)) (obj (vec sc/Check)))
 
-  ;; Fast validation context: the fast node table and the depth cap.
-  (struct FCx (nodes (vec FNode)) (max-depth i64))
+  ;; Fast validation context: the fast node table, shared per-node prop-id vectors, and clamped depth/step caps.
+  (struct FCx (nodes (vec FNode)) (pids (vec (? i64-vec))) (max-depth i64) (max-steps i64))
 
   ;; A compiled schema: the node table, its options, whether the fast flag-mode validator applies (no unevaluated*
   ;; keyword and no $dynamicRef anywhere) and both validation contexts, built once.
@@ -143,13 +144,13 @@
   (def- stop ((cx VCx) (fr Fr) (es Errs) (spath str) (kw str) (msg str) (steps i64)) -> VRes
     (values -1 steps (vcx-empty cx) (make-errs (fx+ (errs-n es) 1) (cons (make-schemaerror (ip-text (fr-ip fr)) spath kw msg) (errs-xs es)))))
 
-  ;; JSON Pointer text of a newest-first token list.
-  (def- ip-text ((ip (list str))) -> str
-    (if (null ip) "" (string-join (cons "" (reverse (esc-all ip nil))) "/")))
+  ;; Appends RFC 6901-escaped tokens xs (in order) separated by '/' directly into sb.
+  (def- push-ip-toks ((xs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (push-ip-toks (cdr xs) (strbuf-push-str! (strbuf-push-byte! sb 47) (esc-tok (car xs))))))
 
-  ;; RFC 6901-escaped tokens (order reversed).
-  (def- esc-all ((xs (list str)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc) (esc-all (cdr xs) (cons (esc-tok (car xs)) acc))))
+  ;; JSON Pointer text of a newest-first token list built directly into one affine !strbuf.
+  (def- ip-text ((ip (list str))) -> str
+    (if (null ip) "" (strbuf-to-str (push-ip-toks (reverse ip) (strbuf-new 32)))))
 
   ;; Escapes "~" and "/" in a token.
   (def- esc-tok ((t0 str)) -> str
@@ -207,18 +208,24 @@
                  (if (fx> (ann-upto a) (ann-upto b)) (ann-upto a) (ann-upto b))
                  (map-merge (ann-iset a) (ann-iset b)) (or (ann-alli a) (ann-alli b))))))
 
-  ;; Adds evaluated member names to a.
+  ;; Adds evaluated member names to a without copying when either map is empty.
   (def- ann-props-add ((a Ann) (names (map str bool)) (all bool)) -> Ann
-    (if (and (fx= (len names) 0) (not all))
-      a
-      (make-ann (map-merge (ann-props a) names) (or all (ann-allp a)) (ann-upto a) (ann-iset a) (ann-alli a))))
+    (let ((nn (len names)))
+      (if (and (fx= nn 0) (not all))
+        a
+        (let ((ap (ann-props a)))
+          (make-ann (cond ((fx= (len ap) 0) names) ((fx= nn 0) ap) (t (map-merge ap names)))
+                    (or all (ann-allp a)) (ann-upto a) (ann-iset a) (ann-alli a))))))
 
-  ;; Adds evaluated items to a (a prefix count, matched indices, or all).
+  ;; Adds evaluated items to a without copying when either index set is empty.
   (def- ann-items-add ((a Ann) (upto i64) (iset (map i64 bool)) (all bool)) -> Ann
-    (if (and (fx<= upto (ann-upto a)) (fx= (len iset) 0) (not all))
-      a
-      (make-ann (ann-props a) (ann-allp a) (if (fx> upto (ann-upto a)) upto (ann-upto a)) (map-merge (ann-iset a) iset)
-                (or all (ann-alli a)))))
+    (let ((ni (len iset)))
+      (if (and (fx<= upto (ann-upto a)) (fx= ni 0) (not all))
+        a
+        (let ((ai (ann-iset a)))
+          (make-ann (ann-props a) (ann-allp a) (if (fx> upto (ann-upto a)) upto (ann-upto a))
+                    (cond ((fx= (len ai) 0) iset) ((fx= ni 0) ai) (t (map-merge ai iset)))
+                    (or all (ann-alli a)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Nodes
@@ -234,7 +241,7 @@
         ((fx= (sc/node-kind nd) 0)
          (values 0 (fx- steps 1) (vcx-empty cx)
                  (if (fr-coll fr) (add-err-at cx fr es (sc/node-loc nd) (false-kw nd) (false-msg (sc/node-via nd))) es)))
-        (t (vobj cx nd inst (scope-fr cx fr nd) depth want (fx- steps 1) es)))))
+        (t (vobj cx id nd inst (scope-fr cx fr nd) depth want (fx- steps 1) es)))))
 
   ;; Keyword reported for a false schema: the keyword holding it.
   (def- false-kw ((nd sc/Node)) -> str
@@ -270,34 +277,34 @@
       (_ nil)))
 
   ;; Runs an object schema: type-independent keywords, the instance type's keywords, then unevaluated*.
-  (def- vobj ((cx VCx) (nd sc/Node) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs)) -> VRes
+  (def- vobj ((cx VCx) (nid i64) (nd sc/Node) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs)) -> VRes
     (let* ((post (sc/node-post nd))
            (w (or want (fx> (len post) 0)))
            (tcks (type-checks nd inst)))
-      (bind ((v1 i64) (s1 i64) (a1 Ann) (e1 Errs)) (vlist cx nd (sc/node-any nd) 0 inst fr depth w steps es (vcx-empty cx) 1)
+      (bind ((v1 i64) (s1 i64) (a1 Ann) (e1 Errs)) (vlist cx nid nd (sc/node-any nd) 0 inst fr depth w steps es (vcx-empty cx) 1)
         (cond
           ((or (fx< v1 0) (and (fx= v1 0) (not (fr-coll fr)))) (values v1 s1 (vcx-empty cx) e1))
           (t
-           (bind ((v2 i64) (s2 i64) (a2 Ann) (e2 Errs)) (if (null tcks) (values v1 s1 a1 e1) (vlist cx nd tcks 0 inst fr depth w s1 e1 a1 v1))
+           (bind ((v2 i64) (s2 i64) (a2 Ann) (e2 Errs)) (if (null tcks) (values v1 s1 a1 e1) (vlist cx nid nd tcks 0 inst fr depth w s1 e1 a1 v1))
              (cond
                ((or (fx< v2 0) (and (fx= v2 0) (not (fr-coll fr))) (fx= (len post) 0)) (values v2 s2 (if (fx= v2 1) a2 (vcx-empty cx)) e2))
                (t
-                (bind ((v3 i64) (s3 i64) (a3 Ann) (e3 Errs)) (vlist cx nd post 0 inst fr depth w s2 e2 a2 v2)
+                (bind ((v3 i64) (s3 i64) (a3 Ann) (e3 Errs)) (vlist cx nid nd post 0 inst fr depth w s2 e2 a2 v2)
                   (values v3 s3 (if (fx= v3 1) a3 (vcx-empty cx)) e3))))))))))
 
   ;; Runs the checks cks[i..] (stopping at the first failure unless collecting).
-  (def- vlist ((cx VCx) (nd sc/Node) (cks (vec sc/Check)) (i i64) (inst jp/JVal) (fr Fr) (depth i64) (want bool)
+  (def- vlist ((cx VCx) (nid i64) (nd sc/Node) (cks (vec sc/Check)) (i i64) (inst jp/JVal) (fr Fr) (depth i64) (want bool)
                (steps i64) (es Errs) (ann Ann) (ok i64)) -> VRes
     (if (fx>= i (len cks))
       (values ok steps ann es)
-      (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (vck cx nd (at cks i) inst fr depth want steps es ann)
+      (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (vck cx nid nd (at cks i) inst fr depth want steps es ann)
         (cond
           ((fx< v 0) (values -1 s1 a1 e1))
-          ((fx= v 0) (if (fr-coll fr) (vlist cx nd cks (fx+ i 1) inst fr depth want s1 e1 a1 0) (values 0 s1 a1 e1)))
-          (t (vlist cx nd cks (fx+ i 1) inst fr depth want s1 e1 a1 ok))))))
+          ((fx= v 0) (if (fr-coll fr) (vlist cx nid nd cks (fx+ i 1) inst fr depth want s1 e1 a1 0) (values 0 s1 a1 e1)))
+          (t (vlist cx nid nd cks (fx+ i 1) inst fr depth want s1 e1 a1 ok))))))
 
   ;; Dispatches one keyword check.
-  (def- vck ((cx VCx) (nd sc/Node) (ck sc/Check) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs)
+  (def- vck ((cx VCx) (nid i64) (nd sc/Node) (ck sc/Check) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs)
              (ann Ann)) -> VRes
     (match ck
       ((sc/KType mask) (if (type-ok? mask inst) (values 1 steps ann es) (fail-ck cx nd fr steps es ann "type" (type-msg mask inst))))
@@ -312,8 +319,8 @@
       ((sc/KUnique) (v-unique cx nd fr steps es ann inst))
       ((sc/KArr prefix rest pkw rkw) (v-arr cx nd prefix rest inst fr depth want steps es ann))
       ((sc/KContains id lo hi) (v-contains cx nd id lo hi inst fr depth want steps es ann))
-      ((sc/KObj props names pats addl) (v-obj cx nd props names pats addl inst fr depth want steps es ann))
-      ((sc/KObjReq props names pats addl _ req) (v-objreq cx nd props names pats addl req inst fr depth want steps es ann))
+      ((sc/KObj props names pats addl) (v-obj cx nid nd props names pats addl inst fr depth want steps es ann))
+      ((sc/KObjReq props names pats addl _ req) (v-objreq cx nid nd props names pats addl req inst fr depth want steps es ann))
       ((sc/KRequired names) (v-required cx nd names inst fr steps es ann))
       ((sc/KPropNames id) (v-propnames cx nd id inst fr depth steps es ann))
       ((sc/KDepReq keys reqs) (v-depreq cx nd keys reqs inst fr steps es ann))
@@ -466,10 +473,14 @@
                     (cat "string is " (if (fx= op 0) "shorter" "longer") " than " (str n) " characters")))))
       (_ (values 1 steps ann es))))
 
-  ;; True when s satisfies minLength (op 0) or maxLength n in code points (the byte length decides most cases).
+  ;; True when s satisfies minLength (op 0) or maxLength n in code points (SIMD ASCII fast path).
   (def- len-ok? ((op i64) (n i64) (s str)) -> bool
     (let* ((b (len s))
-           (cp (cond ((and (fx= op 0) (fx< b n)) b) ((and (fx= op 1) (fx<= b n)) b) (t (jpt/json-codepoints s)))))
+           (cp (cond
+                 ((and (fx= op 0) (fx< b n)) b)
+                 ((and (fx= op 1) (fx<= b n)) b)
+                 ((fx= (bytes-find-non-ascii s 0) b) b)
+                 (t (jpt/json-codepoints s)))))
       (if (fx= op 0) (fx>= cp n) (fx<= cp n))))
 
   ;; pattern: an unanchored search (a byte DFA for simple patterns, otherwise linear time in regex).
@@ -508,7 +519,18 @@
   (def- count-ok? ((op i64) (n i64) (k i64)) -> bool
     (if (fx= (fxand op 1) 0) (fx>= k n) (fx<= k n)))
 
-  ;; uniqueItems: pairwise equality for up to 8 items, else canonical keys in a hash map (O(N) in total size).
+  ;; Decimal digit count of a non-negative fixnum (zero allocation).
+  (def- udec-len ((u i64)) -> i64
+    (cond
+      ((fx< u 10) 1) ((fx< u 100) 2) ((fx< u 1000) 3) ((fx< u 10000) 4) ((fx< u 100000) 5)
+      ((fx< u 1000000) 6) ((fx< u 10000000) 7) ((fx< u 100000000) 8) ((fx< u 1000000000) 9)
+      (t (fx+ 9 (udec-len (fx/ u 1000000000))))))
+
+  ;; Canonical-key byte budget for a given step budget (matches jpt/json-canonical-key cap).
+  (def- ck-cap ((steps i64)) -> i64
+    (fx* (cond ((fx< steps 0) 0) ((fx> steps 1048576) 1048576) (t steps)) 16))
+
+  ;; uniqueItems: pairwise equality for up to 8 items, else zero-strbuf string set + canonical-key fallback.
   (def- v-unique ((cx VCx) (nd sc/Node) (fr Fr) (steps i64) (es Errs) (ann Ann) (inst jp/JVal)) -> VRes
     (match inst
       ((jp/JArr xs)
@@ -519,30 +541,76 @@
             (if (pairs-unique? xs 0 1 n) (values 1 (fx- steps (fx* n n)) ann es)
               (fail-ck cx nd fr (fx- steps (fx* n n)) es ann "uniqueItems" "array items are not unique")))
            (t
-            (bind ((r i64) (s1 i64)) (keys-unique xs 0 n (map) steps)
-              (cond
-                ((fx< r 0) (stop cx fr es (cat (sc/node-loc nd) "/uniqueItems") "maxSteps" "validation exceeds max-steps" 0))
-                ((fx= r 1) (values 1 s1 ann es))
-                (t (fail-ck cx nd fr s1 es ann "uniqueItems" "array items are not unique"))))))))
+            (let (((s0 (!map str bool)) (make-map)))
+              (bind ((r i64) (s1 i64)) (keys-unique-strs xs 0 n s0 steps)
+                (cond
+                  ((fx< r 0) (stop cx fr es (cat (sc/node-loc nd) "/uniqueItems") "maxSteps" "validation exceeds max-steps" 0))
+                  ((fx= r 1) (values 1 s1 ann es))
+                  (t (fail-ck cx nd fr s1 es ann "uniqueItems" "array items are not unique")))))))))
       (_ (values 1 steps ann es))))
+
+  ;; Fast equality for small uniqueItems arrays: direct string/int checks before falling back to json-equal?.
+  (def- item-eq? ((a jp/JVal) (b jp/JVal)) -> bool
+    (match a
+      ((jp/JStr s1) (match b ((jp/JStr s2) (equal s1 s2)) (_ nil)))
+      ((jp/JInt x1) (match b ((jp/JInt x2) (fx= x1 x2)) (_ (jpt/json-equal? a b))))
+      (_ (jpt/json-equal? a b))))
 
   ;; True when no two of xs[0, n) are equal.
   (def- pairs-unique? ((xs (vec jp/JVal)) (i i64) (j i64) (n i64)) -> bool
     (cond
       ((fx>= i (fx- n 1)) t)
       ((fx>= j n) (pairs-unique? xs (fx+ i 1) (fx+ i 2) n))
-      ((jpt/json-equal? (at xs i) (at xs j)) nil)
+      ((item-eq? (at xs i) (at xs j)) nil)
       (t (pairs-unique? xs i (fx+ j 1) n))))
 
-  ;; Inserts canonical keys of xs[i, n) into seen: (values 1 steps) when unique, 0 on a duplicate, -1 out of budget.
-  (def- keys-unique ((xs (vec jp/JVal)) (i i64) (n i64) (seen (map str bool)) (steps i64)) -> (values i64 i64)
+  ;; Fast all-string uniqueItems pass using one affine (!map str bool) with zero strbuf/canonical-key allocations;
+  ;; hands off to keys-unique-mixed on the first non-string item.
+  (def- keys-unique-strs ((xs (vec jp/JVal)) (i i64) (n i64) (seen (!map str bool)) (steps i64)) -> (values i64 i64)
     (if (fx>= i n)
       (values 1 steps)
-      (let ((k (jpt/json-canonical-key (at xs i) (fx* (if (fx> steps 1048576) 1048576 steps) 16))))
-        (cond
-          ((null k) (values -1 0))
-          ((has seen k) (values 0 (fx- steps (fx+ 1 (fxshr (len k) 6)))))
-          (t (keys-unique xs (fx+ i 1) n (put seen k t) (fx- steps (fx+ 1 (fxshr (len k) 6)))))))))
+      (match (at xs i)
+        ((jp/JStr s)
+         (let ((sn (len s)))
+           (if (fx> (fx+ sn 24) (ck-cap steps))
+             (values -1 0)
+             (let* ((klen (fx+ 2 (fx+ (udec-len sn) sn)))
+                    (s1 (fx- steps (fx+ 1 (fxshr klen 6))))
+                    ((m2 (!map str bool)) (put seen s t)))
+               (if (fx= (len m2) i)
+                 (values 0 s1)
+                 (keys-unique-strs xs (fx+ i 1) n m2 s1))))))
+        (_
+         (let (((so (!map str bool)) (make-map)))
+           (keys-unique-mixed xs i n seen i so 0 steps))))))
+
+  ;; Mixed-type uniqueItems pass: direct string set for JStr (disjoint from all other JSON types), affine canonical-key
+  ;; map for all other values (preserving exact 1 == 1.0 equality and step/byte limits).
+  (def- keys-unique-mixed ((xs (vec jp/JVal)) (i i64) (n i64) (ss (!map str bool)) (ns i64)
+                           (so (!map str bool)) (no i64) (steps i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values 1 steps)
+      (let ((v (at xs i)) (cap (ck-cap steps)))
+        (match v
+          ((jp/JStr s)
+           (let ((sn (len s)))
+             (if (fx> (fx+ sn 24) cap)
+               (values -1 0)
+               (let* ((klen (fx+ 2 (fx+ (udec-len sn) sn)))
+                      (s1 (fx- steps (fx+ 1 (fxshr klen 6))))
+                      ((ss2 (!map str bool)) (put ss s t)))
+                 (if (fx= (len ss2) ns)
+                   (values 0 s1)
+                   (keys-unique-mixed xs (fx+ i 1) n ss2 (fx+ ns 1) so no s1))))))
+          (_
+           (let ((k (jpt/json-canonical-key v cap)))
+             (if (null k)
+               (values -1 0)
+               (let* ((s1 (fx- steps (fx+ 1 (fxshr (len k) 6))))
+                      ((so2 (!map str bool)) (put so k t)))
+                 (if (fx= (len so2) no)
+                   (values 0 s1)
+                   (keys-unique-mixed xs (fx+ i 1) n ss ns so2 (fx+ no 1) s1))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Array and object applicators
@@ -577,81 +645,85 @@
                     (steps i64) (es Errs) (ann Ann)) -> VRes
     (match inst
       ((jp/JArr xs)
-       (bind ((v i64) (cnt i64) (s1 i64) (hits (map i64 bool)) (e1 Errs))
-             (contains-loop cx id lo hi xs 0 (len xs) (spec-fr fr) depth want steps es 0 (map))
-         (cond
-           ((fx< v 0) (values -1 s1 (vcx-empty cx) e1))
-           ((fx< cnt lo)
-            (fail-ck cx nd fr s1 e1 ann (if (fx= lo 1) "contains" "minContains")
-                     (cat "array has " (str cnt) " items matching contains, fewer than " (str lo))))
-           ((and (fx>= hi 0) (fx> cnt hi))
-            (fail-ck cx nd fr s1 e1 ann "maxContains" (cat "array has more than " (str hi) " items matching contains")))
-           (t (values 1 s1 (if want (ann-items-add ann 0 hits nil) ann) e1)))))
+       (let (((h0 (!map i64 bool)) (make-map)))
+         (bind ((v i64) (cnt i64) (s1 i64) (hits (map i64 bool)) (e1 Errs))
+               (contains-loop cx id lo hi xs 0 (len xs) (spec-fr fr) depth want steps es 0 h0)
+           (cond
+             ((fx< v 0) (values -1 s1 (vcx-empty cx) e1))
+             ((fx< cnt lo)
+              (fail-ck cx nd fr s1 e1 ann (if (fx= lo 1) "contains" "minContains")
+                       (cat "array has " (str cnt) " items matching contains, fewer than " (str lo))))
+             ((and (fx>= hi 0) (fx> cnt hi))
+              (fail-ck cx nd fr s1 e1 ann "maxContains" (cat "array has more than " (str hi) " items matching contains")))
+             (t (values 1 s1 (if want (ann-items-add ann 0 hits nil) ann) e1))))))
       (_ (values 1 steps ann es))))
 
   ;; Counts the items matching the contains schema (all of them when annotations are wanted or maxContains is set).
   (def- contains-loop ((cx VCx) (id i64) (lo i64) (hi i64) (xs (vec jp/JVal)) (i i64) (n i64) (fr Fr) (depth i64) (want bool)
-                       (steps i64) (es Errs) (cnt i64) (hits (map i64 bool))) -> (values i64 i64 i64 (map i64 bool) Errs)
+                       (steps i64) (es Errs) (cnt i64) (hits (!map i64 bool))) -> (values i64 i64 i64 (map i64 bool) Errs)
     (if (or (fx>= i n) (and (not want) (fx< hi 0) (fx>= cnt lo)) (and (fx>= hi 0) (fx> cnt hi) (not want)))
-      (values 1 cnt steps hits es)
+      (let (((done (map i64 bool)) hits)) (values 1 cnt steps done es))
       (bind ((v i64) (s1 i64) (_a Ann) (e1 Errs)) (vnode cx id (at xs i) (index-fr fr i) (fx+ depth 1) nil steps es)
         (cond
-          ((fx< v 0) (values -1 cnt s1 hits e1))
+          ((fx< v 0) (let (((done (map i64 bool)) hits)) (values -1 cnt s1 done e1)))
           ((fx= v 1) (contains-loop cx id lo hi xs (fx+ i 1) n fr depth want s1 e1 (fx+ cnt 1) (if want (put hits i t) hits)))
           (t (contains-loop cx id lo hi xs (fx+ i 1) n fr depth want s1 e1 cnt hits))))))
 
-  ;; properties, patternProperties and additionalProperties over the instance members. Without patternProperties and
-  ;; with not too many declared names, the sorted declared names are walked and the instance keys are only listed (and
-  ;; sorted) when members beyond the declared ones exist and additionalProperties applies to them.
-  (def- v-obj ((cx VCx) (nd sc/Node) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64)
+  ;; properties, patternProperties and additionalProperties over the instance members using precomputed prop ids.
+  (def- v-obj ((cx VCx) (nid i64) (nd sc/Node) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64)
                (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs) (ann Ann)) -> VRes
     (match inst
       ((jp/JObj m)
        (if (and (fx= (len pats) 0) (fx<= (len names) (fx+ (fx* 2 (len m)) 8)))
-         (bind ((v i64) (s1 i64) (e1 Errs) (seen (map str bool)) (found i64)) (decl-loop cx props names 0 m fr depth want steps es 1 (map) 0)
-           (cond
-             ((or (fx< v 0) (fx< addl 0) (fx= found (len m)) (and (fx= v 0) (not (fr-coll fr))))
-              (values v s1 (if (and want (fx= v 1)) (ann-props-add ann seen (fx>= addl 0)) ann) e1))
-             (t
-              (bind ((v2 i64) (s2 i64) (e2 Errs)) (extra-loop cx props addl m (map-keys m) fr depth s1 e1 v)
-                (values v2 s2 (if (and want (fx= v2 1)) (ann-props-add ann seen t) ann) e2)))))
-         (bind ((v i64) (s1 i64) (e1 Errs) (seen (map str bool)))
-               (members cx props pats addl m (map-keys m) fr depth want steps es 1 (map))
-           (values v s1 (if (and want (fx= v 1)) (ann-props-add ann seen (fx>= addl 0)) ann) e1))))
+         (let ((pids (at (vcx-pids cx) nid))
+               ((s0 (!map str bool)) (make-map)))
+           (bind ((v i64) (s1 i64) (e1 Errs) (seen (map str bool)) (found i64))
+                 (decl-loop cx props pids names 0 m fr depth want steps es 1 s0 0)
+             (cond
+               ((or (fx< v 0) (fx< addl 0) (fx= found (len m)) (and (fx= v 0) (not (fr-coll fr))))
+                (values v s1 (if (and want (fx= v 1)) (ann-props-add ann seen (fx>= addl 0)) ann) e1))
+               (t
+                (bind ((v2 i64) (s2 i64) (e2 Errs)) (extra-loop cx props addl m (map-keys m) fr depth s1 e1 v)
+                  (values v2 s2 (if (and want (fx= v2 1)) (ann-props-add ann seen t) ann) e2))))))
+         (let (((s0 (!map str bool)) (make-map)))
+           (bind ((v i64) (s1 i64) (e1 Errs) (seen (map str bool)))
+                 (members cx props pats addl m (map-keys m) fr depth want steps es 1 s0)
+             (values v s1 (if (and want (fx= v 1)) (ann-props-add ann seen (fx>= addl 0)) ann) e1)))))
       (_ (values 1 steps ann es))))
 
   ;; A fused KObjReq run as its two keywords in order (the fast validator's tables are its only source).
-  (def- v-objreq ((cx VCx) (nd sc/Node) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64)
+  (def- v-objreq ((cx VCx) (nid i64) (nd sc/Node) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64)
                   (req (vec str)) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs) (ann Ann)) -> VRes
-    (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-obj cx nd props names pats addl inst fr depth want steps es ann)
+    (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs)) (v-obj cx nid nd props names pats addl inst fr depth want steps es ann)
       (if (or (fx< v 0) (and (fx= v 0) (not (fr-coll fr))))
         (values v s1 a1 e1)
         (bind ((v2 i64) (s2 i64) (a2 Ann) (e2 Errs)) (v-required cx nd req inst fr s1 e1 a1)
           (values (if (fx= v 0) (if (fx< v2 0) v2 0) v2) s2 a2 e2)))))
 
   ;; Validates the declared names[i..] present in m: (values result steps errors seen found), found counting them.
-  (def- decl-loop ((cx VCx) (props (map str i64)) (names (vec str)) (i i64) (m (map str jp/JVal)) (fr Fr) (depth i64)
-                   (want bool) (steps i64) (es Errs) (ok i64) (seen (map str bool)) (found i64))
+  (def- decl-loop ((cx VCx) (props (map str i64)) (pids (? i64-vec)) (names (vec str)) (i i64) (m (map str jp/JVal))
+                   (fr Fr) (depth i64) (want bool) (steps i64) (es Errs) (ok i64) (seen (!map str bool)) (found i64))
     -> (values i64 i64 Errs (map str bool) i64)
-    (cond
-      ((fx>= i (len names)) (values ok steps es seen found))
-      (t
-       (let* ((k (at names i))
-              (x (obj-member m k)))
-         (if (null x)
-           (decl-loop cx props names (fx+ i 1) m fr depth want (fx- steps 1) es ok seen found)
-           (decl-hit cx props names i m fr depth want steps es ok seen found k x))))))
+    (if (fx>= i (len names))
+      (let (((done (map str bool)) seen)) (values ok steps es done found))
+      (let* ((k (at names i))
+             (x (obj-member m k)))
+        (if (null x)
+          (decl-loop cx props pids names (fx+ i 1) m fr depth want (fx- steps 1) es ok seen found)
+          (decl-hit cx props pids names i m fr depth want steps es ok seen found k x)))))
 
-  ;; decl-loop step for a declared name k present with value x.
-  (def- decl-hit ((cx VCx) (props (map str i64)) (names (vec str)) (i i64) (m (map str jp/JVal)) (fr Fr) (depth i64)
-                  (want bool) (steps i64) (es Errs) (ok i64) (seen (map str bool)) (found i64) (k str) (x jp/JVal))
+  ;; decl-loop step for a declared name k present with value x, using precomputed i64-vec pids when available.
+  (def- decl-hit ((cx VCx) (props (map str i64)) (pids (? i64-vec)) (names (vec str)) (i i64) (m (map str jp/JVal))
+                  (fr Fr) (depth i64) (want bool) (steps i64) (es Errs) (ok i64) (seen (!map str bool)) (found i64)
+                  (k str) (x jp/JVal))
     -> (values i64 i64 Errs (map str bool) i64)
-    (bind ((v i64) (s1 i64) (_a Ann) (e1 Errs)) (vnode cx (get props k) x (child-fr fr k) (fx+ depth 1) nil steps es)
-      (cond
-        ((fx< v 0) (values -1 s1 e1 seen found))
-        ((and (fx= v 0) (not (fr-coll fr))) (values 0 s1 e1 seen (fx+ found 1)))
-        (t (decl-loop cx props names (fx+ i 1) m fr depth want s1 e1 (if (fx= v 0) 0 ok) (if want (put seen k t) seen)
-                      (fx+ found 1))))))
+    (let ((pid (if (null pids) (get props k) (i64-vec-ref pids i))))
+      (bind ((v i64) (s1 i64) (_a Ann) (e1 Errs)) (vnode cx pid x (child-fr fr k) (fx+ depth 1) nil steps es)
+        (cond
+          ((fx< v 0) (let (((done (map str bool)) seen)) (values -1 s1 e1 done found)))
+          ((and (fx= v 0) (not (fr-coll fr))) (let (((done (map str bool)) seen)) (values 0 s1 e1 done (fx+ found 1))))
+          (t (decl-loop cx props pids names (fx+ i 1) m fr depth want s1 e1 (if (fx= v 0) 0 ok) (if want (put seen k t) seen)
+                        (fx+ found 1)))))))
 
   ;; The member k of m, or nil (one lookup; member values are never nil).
   (def- obj-member ((m (map str jp/JVal)) (k str)) -> (? jp/JVal)
@@ -673,27 +745,28 @@
 
   ;; Validates each member against its property schema, every matching pattern schema, or additionalProperties.
   (def- members ((cx VCx) (props (map str i64)) (pats (vec sc/PatProp)) (addl i64) (m (map str jp/JVal)) (ks (list str))
-                 (fr Fr) (depth i64) (want bool) (steps i64) (es Errs) (ok i64) (seen (map str bool)))
+                 (fr Fr) (depth i64) (want bool) (steps i64) (es Errs) (ok i64) (seen (!map str bool)))
     -> (values i64 i64 Errs (map str bool))
     (if (null ks)
-      (values ok steps es seen)
+      (let (((done (map str bool)) seen)) (values ok steps es done))
       (let* ((k (car ks))
              (v (get m k))
-             (cf (child-fr fr k)))
+             (cf (child-fr fr k))
+             (pid (get-or props k -1)))
         (bind ((v1 i64) (s1 i64) (e1 Errs) (hit bool))
-              (if (has props k)
-                (bind ((r i64) (s i64) (_a Ann) (e Errs)) (vnode cx (get props k) v cf (fx+ depth 1) nil steps es) (values r s e t))
+              (if (fx>= pid 0)
+                (bind ((r i64) (s i64) (_a Ann) (e Errs)) (vnode cx pid v cf (fx+ depth 1) nil steps es) (values r s e t))
                 (values 1 steps es nil))
           (if (or (fx< v1 0) (and (fx= v1 0) (not (fr-coll fr))))
-            (values v1 s1 e1 seen)
+            (let (((done (map str bool)) seen)) (values v1 s1 e1 done))
             (bind ((v2 i64) (s2 i64) (e2 Errs) (hit2 bool)) (pat-members cx pats 0 k v cf depth s1 e1 v1 hit)
               (bind ((v3 i64) (s3 i64) (e3 Errs))
                     (if (or hit2 (fx< addl 0) (fx< v2 0))
                       (values v2 s2 e2)
                       (bind ((r i64) (s i64) (_a Ann) (e Errs)) (vnode cx addl v cf (fx+ depth 1) nil s2 e2) (values (if (fx= v2 0) (if (fx< r 0) r 0) r) s e)))
                 (cond
-                  ((fx< v3 0) (values -1 s3 e3 seen))
-                  ((and (fx= v3 0) (not (fr-coll fr))) (values 0 s3 e3 seen))
+                  ((fx< v3 0) (let (((done (map str bool)) seen)) (values -1 s3 e3 done)))
+                  ((and (fx= v3 0) (not (fr-coll fr))) (let (((done (map str bool)) seen)) (values 0 s3 e3 done)))
                   (t (members cx props pats addl m (cdr ks) fr depth want s3 e3 (if (fx= v3 0) 0 ok)
                               (if (and want hit2) (put seen k t) seen)))))))))))
 
@@ -868,14 +941,22 @@
       (let ((k (cat (car scope) "#" anchor)))
         (dyn-scan dyn (cdr scope) anchor (if (has dyn k) (get dyn k) best)))))
 
-  ;; unevaluatedProperties: members no adjacent keyword evaluated must match the schema.
+  ;; unevaluatedProperties: skips map-keys sorting in O(1) when all properties of m are already evaluated, or in flag
+  ;; mode when an unevaluated property hits a false schema within step/depth budgets.
   (def- v-uneval-props ((cx VCx) (id i64) (inst jp/JVal) (fr Fr) (depth i64) (steps i64) (es Errs) (ann Ann)) -> VRes
     (match inst
       ((jp/JObj m)
-       (if (ann-allp ann)
-         (values 1 steps ann es)
-         (bind ((v i64) (s1 i64) (e1 Errs)) (uneval-members cx id m (map-keys m) (ann-props ann) fr depth steps es 1)
-           (values v s1 (if (fx= v 1) (ann-props-add ann (map) t) ann) e1))))
+       (cond
+         ((ann-allp ann) (values 1 steps ann es))
+         ((fx= (len (ann-props ann)) (len m)) (values 1 steps (ann-props-add ann (map) t) es))
+         ((and (not (fr-coll fr))
+               (fx= (sc/node-kind (at (vcx-nodes cx) id)) 0)
+               (fx> steps 0)
+               (fx<= (fx+ depth 1) (vcx-max-depth cx)))
+          (values 0 (fx- steps 1) ann es))
+         (t
+          (bind ((v i64) (s1 i64) (e1 Errs)) (uneval-members cx id m (map-keys m) (ann-props ann) fr depth steps es 1)
+            (values v s1 (if (fx= v 1) (ann-props-add ann (map) t) ann) e1)))))
       (_ (values 1 steps ann es))))
 
   ;; Validates the members of ks not in seen.
@@ -958,7 +1039,14 @@
         ((or (fx<= steps 0) (fx> depth (fcx-max-depth cx))) 2)
         ((fx= (fnode-kind nd) 1) (pk (fx- steps 1) 0))
         ((fx= (fnode-kind nd) 0) (pk (fx- steps 1) 1))
-        (t (fv-list cx (fnode-for nd inst) 0 inst depth refs (fx- steps 1))))))
+        (t
+         (let* ((cks (fnode-for nd inst))
+                (nc (len cks))
+                (s1 (fx- steps 1)))
+           (cond
+             ((fx= nc 0) (pk s1 0))
+             ((fx= nc 1) (fv-ck cx id (at cks 0) inst depth refs s1))
+             (t (fv-list cx id cks 0 inst depth refs s1))))))))
 
   ;; The checks a fast node runs for inst's type.
   (def- fnode-for ((nd FNode) (inst jp/JVal)) -> (vec sc/Check)
@@ -972,19 +1060,21 @@
       ((jp/JBool _) (fnode-bool nd))
       (_ (fnode-nul nd))))
 
-  ;; Fast twin of vlist and vck: runs cks[i..] until the first failure (the keywords fast-ok? excludes stop).
-  (def- fv-list ((cx FCx) (cks (vec sc/Check)) (i i64) (inst jp/JVal) (depth i64) (refs (list i64)) (steps i64)) -> i64
+  ;; Fast twin of vlist: runs cks[i..] until the first failure.
+  (def- fv-list ((cx FCx) (nid i64) (cks (vec sc/Check)) (i i64) (inst jp/JVal) (depth i64) (refs (list i64)) (steps i64)) -> i64
     (if (fx>= i (len cks))
       (pk steps 0)
-      (let ((r (fv-ck cx (at cks i) inst depth refs steps)))
-        (if (fx> (pk-code r) 0) r (fv-list cx cks (fx+ i 1) inst depth refs (pk-steps r))))))
+      (let ((r (fv-ck cx nid (at cks i) inst depth refs steps)))
+        (if (fx> (pk-code r) 0) r (fv-list cx nid cks (fx+ i 1) inst depth refs (pk-steps r))))))
 
-  ;; One check of the fast validator.
-  (def- fv-ck ((cx FCx) (ck sc/Check) (inst jp/JVal) (depth i64) (refs (list i64)) (steps i64)) -> i64
+  ;; One check of the fast validator using shared precomputed i64-vec property ids on nid.
+  (def- fv-ck ((cx FCx) (nid i64) (ck sc/Check) (inst jp/JVal) (depth i64) (refs (list i64)) (steps i64)) -> i64
     (match ck
       ((sc/KType mask) (pk steps (if (type-ok? mask inst) 0 1)))
-      ((sc/KObjReq props names pats addl reqm req) (match inst ((jp/JObj m) (fv-objreq cx props names pats addl reqm req m depth steps)) (_ (pk steps 0))))
-      ((sc/KObj props names pats addl) (match inst ((jp/JObj m) (fv-obj cx props names pats addl m depth steps)) (_ (pk steps 0))))
+      ((sc/KObjReq props names pats addl reqm req)
+       (match inst ((jp/JObj m) (fv-objreq cx (at (fcx-pids cx) nid) props names pats addl reqm req m depth steps)) (_ (pk steps 0))))
+      ((sc/KObj props names pats addl)
+       (match inst ((jp/JObj m) (fv-obj cx (at (fcx-pids cx) nid) props names pats addl m depth steps)) (_ (pk steps 0))))
       ((sc/KRequired names) (match inst ((jp/JObj m) (fv-req names 0 m (fx- steps (len names)))) (_ (pk steps 0))))
       ((sc/KPattern _ re) (match inst ((jp/JStr x) (pk (fx- steps (fx+ 1 (fxshr (len x) 4))) (if (pd/pat-search re x) 0 1))) (_ (pk steps 0))))
       ((sc/KLen op n) (match inst ((jp/JStr x) (pk (fx- steps (fx+ 1 (fxshr (len x) 6))) (if (len-ok? op n x) 0 1))) (_ (pk steps 0))))
@@ -995,7 +1085,13 @@
       ((sc/KFormat name) (match inst ((jp/JStr x) (pk (fx- steps (fx+ 1 (fxshr (len x) 4))) (if (fmt/format-check name x) 0 1))) (_ (pk steps 0))))
       ((sc/KCount op n) (pk steps (if (count-ok? op n (count-of inst)) 0 1)))
       ((sc/KUnique) (fv-unique inst steps))
-      ((sc/KArr prefix rest _ _) (match inst ((jp/JArr xs) (fv-items cx prefix rest xs 0 depth steps)) (_ (pk steps 0))))
+      ((sc/KArr prefix rest _ _)
+       (match inst
+         ((jp/JArr xs)
+          (if (fx= (len prefix) 0)
+            (if (fx< rest 0) (pk steps 0) (fv-items-rest cx rest xs 0 (len xs) (fx+ depth 1) steps))
+            (fv-items cx prefix rest xs 0 depth steps)))
+         (_ (pk steps 0))))
       ((sc/KContains id lo hi) (match inst ((jp/JArr xs) (fv-contains cx id lo hi xs 0 depth steps 0)) (_ (pk steps 0))))
       ((sc/KPropNames id) (match inst ((jp/JObj m) (fv-names cx id (map-keys m) depth steps)) (_ (pk steps 0))))
       ((sc/KDepReq keys reqs) (match inst ((jp/JObj m) (fv-depreq keys reqs 0 m steps)) (_ (pk steps 0))))
@@ -1017,12 +1113,20 @@
            ((fx<= n 1) (pk steps 0))
            ((fx<= n 8) (pk (fx- steps (fx* n n)) (if (pairs-unique? xs 0 1 n) 0 1)))
            (t
-            (bind ((r i64) (s1 i64)) (keys-unique xs 0 n (map) steps)
-              (cond
-                ((fx< r 0) 2)
-                ((fx= r 1) (pk s1 0))
-                (t (pk s1 1))))))))
+            (let (((s0 (!map str bool)) (make-map)))
+              (bind ((r i64) (s1 i64)) (keys-unique-strs xs 0 n s0 steps)
+                (cond
+                  ((fx< r 0) 2)
+                  ((fx= r 1) (pk s1 0))
+                  (t (pk s1 1)))))))))
       (_ (pk steps 0))))
+
+  ;; Fast homogeneous array item validator when prefixItems is empty (zero prefix length check per item).
+  (def- fv-items-rest ((cx FCx) (id i64) (xs (vec jp/JVal)) (i i64) (n i64) (d1 i64) (steps i64)) -> i64
+    (if (fx>= i n)
+      (pk steps 0)
+      (let ((r (fv cx id (at xs i) d1 nil steps)))
+        (if (fx> (pk-code r) 0) r (fv-items-rest cx id xs (fx+ i 1) n d1 (pk-steps r))))))
 
   ;; arr-items twin.
   (def- fv-items ((cx FCx) (prefix (vec i64)) (rest i64) (xs (vec jp/JVal)) (i i64) (depth i64) (steps i64)) -> i64
@@ -1042,30 +1146,45 @@
           ((0) (fv-contains cx id lo hi xs (fx+ i 1) depth (pk-steps r) (fx+ cnt 1)))
           (else (fv-contains cx id lo hi xs (fx+ i 1) depth (pk-steps r) cnt))))))
 
-  ;; v-obj twin.
-  (def- fv-obj ((cx FCx) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64) (m (map str jp/JVal))
-                (depth i64) (steps i64)) -> i64
+  ;; Handles undeclared extra properties in O(1) when additionalProperties is a boolean schema (kind 0 or 1).
+  (def- fv-finish-extra ((cx FCx) (props (map str i64)) (addl i64) (m (map str jp/JVal))
+                         (found i64) (depth i64) (steps i64)) -> i64
+    (let ((extra (fx- (len m) found)))
+      (if (or (fx< addl 0) (fx<= extra 0))
+        (pk steps 0)
+        (let ((akind (fnode-kind (at (fcx-nodes cx) addl))))
+          (cond
+            ((fx= akind 0)
+             (if (or (fx<= steps 0) (fx> (fx+ depth 1) (fcx-max-depth cx))) 2 (pk (fx- steps 1) 1)))
+            ((fx= akind 1)
+             (if (or (fx< steps extra) (fx> (fx+ depth 1) (fcx-max-depth cx))) 2 (pk (fx- steps extra) 0)))
+            (t (fv-extra cx props addl m (map-keys m) depth steps)))))))
+
+  ;; v-obj twin using precomputed i64-vec property schema ids.
+  (def- fv-obj ((cx FCx) (pids (? i64-vec)) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64)
+                (m (map str jp/JVal)) (depth i64) (steps i64)) -> i64
     (if (and (fx= (len pats) 0) (fx<= (len names) (fx+ (fx* 2 (len m)) 8)))
-      (fv-decl cx props names addl m 0 depth steps 0)
+      (fv-decl cx pids props names addl m 0 depth steps 0)
       (fv-members cx props pats addl m (map-keys m) depth steps)))
 
-  ;; decl-loop twin, then the undeclared members against additionalProperties.
-  (def- fv-decl ((cx FCx) (props (map str i64)) (names (vec str)) (addl i64) (m (map str jp/JVal)) (i i64) (depth i64)
-                 (steps i64) (found i64)) -> i64
+  ;; decl-loop twin using O(1) i64-vec-ref pids instead of HAMT lookups on props.
+  (def- fv-decl ((cx FCx) (pids (? i64-vec)) (props (map str i64)) (names (vec str)) (addl i64)
+                 (m (map str jp/JVal)) (i i64) (depth i64) (steps i64) (found i64)) -> i64
     (if (fx>= i (len names))
-      (if (or (fx< addl 0) (fx= found (len m))) (pk steps 0) (fv-extra cx props addl m (map-keys m) depth steps))
+      (fv-finish-extra cx props addl m found depth steps)
       (let* ((k (at names i))
              (x (obj-member m k)))
         (if (null x)
-          (fv-decl cx props names addl m (fx+ i 1) depth (fx- steps 1) found)
-          (let ((r (fv cx (get props k) x (fx+ depth 1) nil steps)))
-            (if (fx> (pk-code r) 0) r (fv-decl cx props names addl m (fx+ i 1) depth (pk-steps r) (fx+ found 1))))))))
+          (fv-decl cx pids props names addl m (fx+ i 1) depth (fx- steps 1) found)
+          (let* ((pid (if (null pids) (get props k) (i64-vec-ref pids i)))
+                 (r (fv cx pid x (fx+ depth 1) nil steps)))
+            (if (fx> (pk-code r) 0) r (fv-decl cx pids props names addl m (fx+ i 1) depth (pk-steps r) (fx+ found 1))))))))
 
-  ;; KObjReq: the declared walk also counts required members (one lookup per declared name in total).
-  (def- fv-objreq ((cx FCx) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64) (reqm str) (req (vec str))
-                   (m (map str jp/JVal)) (depth i64) (steps i64)) -> i64
+  ;; Fused KObjReq twin using shared precomputed i64-vec pids.
+  (def- fv-objreq ((cx FCx) (pids (? i64-vec)) (props (map str i64)) (names (vec str)) (pats (vec sc/PatProp)) (addl i64)
+                   (reqm str) (req (vec str)) (m (map str jp/JVal)) (depth i64) (steps i64)) -> i64
     (if (fx<= (len names) (fx+ (fx* 2 (len m)) 8))
-      (fv-decl-req cx props names addl reqm (fxor (fxshl (len req) 32) (ones reqm 0 0)) m 0 depth steps 0)
+      (fv-decl-req cx pids props names addl reqm (fxor (fxshl (len req) 32) (ones reqm 0 0)) m 0 depth steps 0)
       (let ((r (fv-members cx props pats addl m (map-keys m) depth steps)))
         (if (fx> (pk-code r) 0) r (fv-req req 0 m (fx- (pk-steps r) (len req)))))))
 
@@ -1073,21 +1192,21 @@
   (def- ones ((s str) (i i64) (acc i64)) -> i64
     (if (fx>= i (len s)) acc (ones s (fx+ i 1) (fx+ acc (byte s i)))))
 
-  ;; fv-decl counting found members (low 32 bits of cnt) and required ones (high bits), then the required verdict;
-  ;; nreq packs the step charge of required (its length, high bits) and the distinct required names (low bits).
-  (def- fv-decl-req ((cx FCx) (props (map str i64)) (names (vec str)) (addl i64) (reqm str) (nreq i64) (m (map str jp/JVal))
-                     (i i64) (depth i64) (steps i64) (cnt i64)) -> i64
+  ;; fv-decl counting found members (low 32 bits of cnt) and required ones (high bits), using O(1) i64-vec-ref pids.
+  (def- fv-decl-req ((cx FCx) (pids (? i64-vec)) (props (map str i64)) (names (vec str)) (addl i64)
+                     (reqm str) (nreq i64) (m (map str jp/JVal)) (i i64) (depth i64) (steps i64) (cnt i64)) -> i64
     (if (fx>= i (len names))
-      (let ((r (if (or (fx< addl 0) (fx= (fxand cnt 4294967295) (len m))) (pk steps 0) (fv-extra cx props addl m (map-keys m) depth steps))))
+      (let ((r (fv-finish-extra cx props addl m (fxand cnt 4294967295) depth steps)))
         (if (fx> (pk-code r) 0) r (pk (fx- (pk-steps r) (fxshr nreq 32)) (if (fx= (fxshr cnt 32) (fxand nreq 4294967295)) 0 1))))
       (let* ((k (at names i))
              (x (obj-member m k)))
         (if (null x)
-          (fv-decl-req cx props names addl reqm nreq m (fx+ i 1) depth (fx- steps 1) cnt)
-          (let ((r (fv cx (get props k) x (fx+ depth 1) nil steps)))
+          (fv-decl-req cx pids props names addl reqm nreq m (fx+ i 1) depth (fx- steps 1) cnt)
+          (let* ((pid (if (null pids) (get props k) (i64-vec-ref pids i)))
+                 (r (fv cx pid x (fx+ depth 1) nil steps)))
             (if (fx> (pk-code r) 0)
               r
-              (fv-decl-req cx props names addl reqm nreq m (fx+ i 1) depth (pk-steps r)
+              (fv-decl-req cx pids props names addl reqm nreq m (fx+ i 1) depth (pk-steps r)
                            (fx+ cnt (fx+ 1 (fxshl (byte reqm i) 32))))))))))
 
   ;; extra-loop twin.
@@ -1099,15 +1218,16 @@
        (let ((r (fv cx addl (get m (car ks)) (fx+ depth 1) nil steps)))
          (if (fx> (pk-code r) 0) r (fv-extra cx props addl m (cdr ks) depth (pk-steps r)))))))
 
-  ;; members twin over the sorted keys ks.
+  ;; members twin over the sorted keys ks with single get-or lookup on props.
   (def- fv-members ((cx FCx) (props (map str i64)) (pats (vec sc/PatProp)) (addl i64) (m (map str jp/JVal)) (ks (list str))
                     (depth i64) (steps i64)) -> i64
     (if (null ks)
       (pk steps 0)
       (let* ((k (car ks))
              (x (get m k))
-             (decl (has props k))
-             (r1 (if decl (fv cx (get props k) x (fx+ depth 1) nil steps) (pk steps 0))))
+             (pid (get-or props k -1))
+             (decl (fx>= pid 0))
+             (r1 (if decl (fv cx pid x (fx+ depth 1) nil steps) (pk steps 0))))
         (if (fx> (pk-code r1) 0)
           r1
           (let* ((r2 (fv-pats cx pats 0 k x depth (pk-steps r1) decl))
@@ -1208,34 +1328,65 @@
         ((> v hi) hi)
         (t v))))
 
-  ;; Wraps a compiled node table with its options and both validation contexts.
-  (def- schema-of ((c sc/CSchema) (o JsOpts)) -> JsSchema
-    (let ((fast (fast-ok? (sc/cschema-nodes c) 0)))
-      (make-jsschema c o fast (vcx-new c o) (make-fcx (if fast (fnodes (sc/cschema-nodes c) 0 nil) (vec)) (clamp (jsopts-max-depth o) 4000)))))
+  ;; Fills fresh unique dst[idx..0] backwards from reversed list acc in one zero-alloc pass.
+  (def- (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
+    (if (fx< idx 0) (let ((done dst)) done) (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
 
-  ;; Fast nodes of nodes[i..], in order.
-  (def- fnodes ((nodes (vec sc/Node)) (i i64) (acc (list FNode))) -> (vec FNode)
-    (if (fx>= i (len nodes))
-      (apply vec (reverse acc))
+  ;; Builds a packed i64-vec of schema node ids aligned with declared property names.
+  (def- build-prop-ids ((props (map str i64)) (names (vec str)) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i n) (let ((done dst)) done)
+      (build-prop-ids props names (fx+ i 1) n (i64-vec-set dst i (get props (at names i))))))
+
+  ;; Finds the KObj check inside a node's object checks and precomputes its aligned i64-vec property ids, or nil.
+  (def- node-prop-ids ((cks (vec sc/Check)) (i i64)) -> (? i64-vec)
+    (if (fx>= i (len cks)) nil
+      (match (at cks i)
+        ((sc/KObj props names _ _) (build-prop-ids props names 0 (len names) (i64-vec-make (len names) 0)))
+        ((sc/KObjReq props names _ _ _ _) (build-prop-ids props names 0 (len names) (i64-vec-make (len names) 0)))
+        (_ (node-prop-ids cks (fx+ i 1))))))
+
+  ;; Builds the per-node aligned property-id table for VCx once at compile time.
+  (def- build-vcx-pids ((nodes (vec sc/Node)) (i i64) (n i64) (dst (!vec (? i64-vec)))) -> (vec (? i64-vec))
+    (if (fx>= i n) (let ((done dst)) done)
+      (build-vcx-pids nodes (fx+ i 1) n (put dst i (node-prop-ids (sc/node-objs (at nodes i)) 0)))))
+
+  ;; Wraps a compiled node table with its options and both validation contexts sharing one prop-id table.
+  (def- schema-of ((c sc/CSchema) (o JsOpts)) -> JsSchema
+    (let* ((nodes (sc/cschema-nodes c))
+           (nn (len nodes))
+           (pids (if (fx= nn 0) (vec) (build-vcx-pids nodes 0 nn (vec-make nn nil))))
+           (fast (fast-ok? nodes 0))
+           (md (clamp (jsopts-max-depth o) 4000))
+           (ms (clamp (jsopts-max-steps o) (fxshl 1 56))))
+      (make-jsschema c o fast (vcx-new c pids o md ms)
+        (make-fcx (if fast (fnodes nodes 0 nn nil) (vec)) pids md ms))))
+
+  ;; Fast nodes of nodes[i..n), in order, filled via counted fill-rev-vec.
+  (def- fnodes ((nodes (vec sc/Node)) (i i64) (n i64) (acc (list FNode))) -> (vec FNode)
+    (if (fx>= i n)
+      (if (fx= n 0) (vec) (fill-rev-vec (cdr acc) (vec-make n (car acc)) (fx- n 2)))
       (let* ((nd (at nodes i))
              (a (sc/node-any nd)))
-        (fnodes nodes (fx+ i 1) (cons (make-fnode (sc/node-kind nd) (strip a 1) (strip a 2) (strip (vcat a (sc/node-nums nd)) 8)
-                                                  (strip (vcat a (sc/node-strs nd)) 16) (strip (vcat a (sc/node-arrs nd)) 32)
-                                                  (fuse (strip (vcat a (sc/node-objs nd)) 64)))
-                                      acc)))))
+        (fnodes nodes (fx+ i 1) n
+          (cons (make-fnode (sc/node-kind nd) (strip a 1) (strip a 2) (strip (vcat a (sc/node-nums nd)) 8)
+                            (strip (vcat a (sc/node-strs nd)) 16) (strip (vcat a (sc/node-arrs nd)) 32)
+                            (fuse (strip (vcat a (sc/node-objs nd)) 64)))
+                acc)))))
 
   ;; cks with each KObj (no patternProperties) directly followed by a KRequired of declared names fused into KObjReq.
   (def- fuse ((cks (vec sc/Check))) -> (vec sc/Check)
-    (apply vec (fuse-loop cks 0 nil)))
+    (fuse-loop cks 0 (len cks) nil 0))
 
-  ;; Fuses from index i, newest first in acc.
-  (def- fuse-loop ((cks (vec sc/Check)) (i i64) (acc (list sc/Check))) -> (list sc/Check)
+  ;; Fuses from index i, newest first in counted acc, finishing via fill-rev-vec.
+  (def- fuse-loop ((cks (vec sc/Check)) (i i64) (n i64) (acc (list sc/Check)) (cnt i64)) -> (vec sc/Check)
     (cond
-      ((fx>= i (len cks)) (reverse acc))
-      ((fx>= (fx+ i 1) (len cks)) (reverse (cons (at cks i) acc)))
+      ((fx>= i n) (if (fx= cnt 0) (vec) (fill-rev-vec (cdr acc) (vec-make cnt (car acc)) (fx- cnt 2))))
+      ((fx>= (fx+ i 1) n) (fill-rev-vec acc (vec-make (fx+ cnt 1) (at cks i)) (fx- cnt 1)))
       (t
        (let ((f (fused (at cks i) (at cks (fx+ i 1)))))
-         (if (null f) (fuse-loop cks (fx+ i 1) (cons (at cks i) acc)) (fuse-loop cks (fx+ i 2) (cons f acc)))))))
+         (if (null f)
+           (fuse-loop cks (fx+ i 1) n (cons (at cks i) acc) (fx+ cnt 1))
+           (fuse-loop cks (fx+ i 2) n (cons f acc) (fx+ cnt 1)))))))
 
   ;; The KObjReq for the pair a, b, or nil when they do not qualify.
   (def- fused ((a sc/Check) (b sc/Check)) -> (? sc/Check)
@@ -1244,7 +1395,8 @@
        (match b
          ((sc/KRequired req)
           (if (and (fx= (len pats) 0) (all-declared? props req 0))
-            (sc/KObjReq props names pats addl (req-mask names (set-of req 0 (map)) 0 (strbuf-new (len names))) req)
+            (let (((s0 (!map str bool)) (make-map)))
+              (sc/KObjReq props names pats addl (req-mask names (set-of req 0 s0) 0 (strbuf-new (len names))) req))
             nil))
          (_ nil)))
       (_ nil)))
@@ -1256,9 +1408,9 @@
       ((has props (at req i)) (all-declared? props req (fx+ i 1)))
       (t nil)))
 
-  ;; The names of req as a set (duplicates collapse, as in the required check).
-  (def- set-of ((req (vec str)) (i i64) (acc (map str bool))) -> (map str bool)
-    (if (fx>= i (len req)) acc (set-of req (fx+ i 1) (put acc (at req i) t))))
+  ;; The names of req as a set built in place in an affine !map.
+  (def- set-of ((req (vec str)) (i i64) (acc (!map str bool))) -> (map str bool)
+    (if (fx>= i (len req)) (let ((done acc)) done) (set-of req (fx+ i 1) (put acc (at req i) t))))
 
   ;; One byte per declared name: 1 when it is required.
   (def- req-mask ((names (vec str)) (rs (map str bool)) (i i64) (out !strbuf)) -> str
@@ -1266,10 +1418,9 @@
       (strbuf-to-str out)
       (req-mask names rs (fx+ i 1) (strbuf-push-byte! out (if (has rs (at names i)) 1 0)))))
 
-  ;; cks without the type checks whose mask holds bit (they always pass for that instance type; costing no steps,
-  ;; dropping them keeps the step accounting).
+  ;; cks without the type checks whose mask holds bit (they always pass for that instance type).
   (def- strip ((cks (vec sc/Check)) (bit i64)) -> (vec sc/Check)
-    (if (strip-none? cks 0 bit) cks (apply vec (strip-loop cks (fx- (len cks) 1) bit nil))))
+    (if (strip-none? cks 0 bit) cks (strip-loop cks 0 (len cks) bit nil 0)))
 
   ;; True when no type check in cks holds bit.
   (def- strip-none? ((cks (vec sc/Check)) (i i64) (bit i64)) -> bool
@@ -1278,47 +1429,54 @@
       ((match (at cks i) ((sc/KType mask) (fx> (fxand mask bit) 0)) (_ nil)) nil)
       (t (strip-none? cks (fx+ i 1) bit))))
 
-  ;; Keeps cks[0..i] except the type checks holding bit.
-  (def- strip-loop ((cks (vec sc/Check)) (i i64) (bit i64) (acc (list sc/Check))) -> (list sc/Check)
-    (if (fx< i 0)
-      acc
-      (strip-loop cks (fx- i 1) bit (if (match (at cks i) ((sc/KType mask) (fx> (fxand mask bit) 0)) (_ nil)) acc (cons (at cks i) acc)))))
+  ;; Collects kept checks of cks[i..n) onto counted acc and fills the flat vector via fill-rev-vec.
+  (def- strip-loop ((cks (vec sc/Check)) (i i64) (n i64) (bit i64) (acc (list sc/Check)) (cnt i64)) -> (vec sc/Check)
+    (if (fx>= i n)
+      (if (fx= cnt 0) (vec) (fill-rev-vec (cdr acc) (vec-make cnt (car acc)) (fx- cnt 2)))
+      (let ((ck (at cks i)))
+        (if (match ck ((sc/KType mask) (fx> (fxand mask bit) 0)) (_ nil))
+          (strip-loop cks (fx+ i 1) n bit acc cnt)
+          (strip-loop cks (fx+ i 1) n bit (cons ck acc) (fx+ cnt 1))))))
 
-  ;; a followed by b (sharing either one when the other is empty).
+  ;; Copies src[i..n) into dst[off..) in place.
+  (def- blit-checks ((src (vec sc/Check)) (i i64) (n i64) (dst (!vec sc/Check)) (off i64)) -> (!vec sc/Check)
+    (if (fx>= i n) dst (blit-checks src (fx+ i 1) n (put dst off (at src i)) (fx+ off 1))))
+
+  ;; a followed by b (sharing either one when the other is empty) in one flat vector allocation.
   (def- vcat ((a (vec sc/Check)) (b (vec sc/Check))) -> (vec sc/Check)
-    (cond
-      ((fx= (len b) 0) a)
-      ((fx= (len a) 0) b)
-      (t (apply vec (append (check-list a (fx- (len a) 1) nil) (check-list b (fx- (len b) 1) nil))))))
+    (let ((na (len a)) (nb (len b)))
+      (cond
+        ((fx= nb 0) a)
+        ((fx= na 0) b)
+        (t (let* (((d0 (!vec sc/Check)) (vec-make (fx+ na nb) (at a 0)))
+                  ((d1 (!vec sc/Check)) (blit-checks a 1 na d0 1))
+                  ((d2 (!vec sc/Check)) (blit-checks b 0 nb d1 na)))
+             d2)))))
 
-  ;; Elements xs[0..i] as a list.
-  (def- check-list ((xs (vec sc/Check)) (i i64) (acc (list sc/Check))) -> (list sc/Check)
-    (if (fx< i 0) acc (check-list xs (fx- i 1) (cons (at xs i) acc))))
-
-  ;; Validation context of a compiled node table under options o.
-  (def- vcx-new ((c sc/CSchema) (o JsOpts)) -> VCx
-    (make-vcx (sc/cschema-nodes c) (jsopts-format-assert o) (clamp (jsopts-max-depth o) 4000) (clamp (jsopts-max-errors o) 1000000)
+  ;; Validation context of a compiled node table under options o with shared property-id table.
+  (def- vcx-new ((c sc/CSchema) (pids (vec (? i64-vec))) (o JsOpts) (md i64) (ms i64)) -> VCx
+    (make-vcx (sc/cschema-nodes c) pids (jsopts-format-assert o) md ms (clamp (jsopts-max-errors o) 1000000)
               (sc/cschema-dyn c) (sc/cschema-has-dyn c) (make-ann (map) nil 0 (map) nil)))
 
-  ;; Runs the root node: (values verdict errors-in-order).
-  (def- run ((s JsSchema) (coll bool)) -> (fn (jp/JVal) (values i64 (list SchemaError)))
+  ;; Runs the root node directly without allocating a closure: (values verdict errors-in-order).
+  (def- run ((s JsSchema) (coll bool) (inst jp/JVal)) -> (values i64 (list SchemaError))
     (let* ((cx (jsschema-cx s))
-           (c (jsschema-c s))
-           (steps (clamp (jsopts-max-steps (jsschema-opts s)) (fxshl 1 56))))
-      (lambda ((inst jp/JVal)) -> (values i64 (list SchemaError))
-        (bind ((v i64) (_s i64) (_a Ann) (e Errs))
-              (vnode cx (sc/cschema-root c) inst (make-fr nil nil (list (sc/cschema-root-base c)) coll) 0 nil steps (make-errs 0 nil))
-          (values v (reverse (errs-xs e)))))))
+           (c (jsschema-c s)))
+      (bind ((v i64) (_s i64) (_a Ann) (e Errs))
+            (vnode cx (sc/cschema-root c) inst (make-fr nil nil (list (sc/cschema-root-base c)) coll)
+                   0 nil (vcx-max-steps cx) (make-errs 0 nil))
+        (values v (reverse (errs-xs e))))))
 
   ;; Fast flag-mode verdict code of inst: 0 valid, 1 invalid, 2 stopped by a limit.
   (def- fast-code ((s JsSchema) (inst jp/JVal)) -> i64
-    (pk-code (fv (jsschema-fx s) (sc/cschema-root (jsschema-c s)) inst 0 nil (clamp (jsopts-max-steps (jsschema-opts s)) (fxshl 1 56)))))
+    (let ((fx (jsschema-fx s)))
+      (pk-code (fv fx (sc/cschema-root (jsschema-c s)) inst 0 nil (fcx-max-steps fx)))))
 
   ;; True when inst is valid (a limit that stops validation counts as invalid).
   (def js-valid? ((s JsSchema) (inst jp/JVal)) -> bool
     (if (jsschema-fast s)
       (fx= (fast-code s inst) 0)
-      (bind ((v i64) (_e (list SchemaError))) (funcall (run s nil) inst)
+      (bind ((v i64) (_e (list SchemaError))) (run s nil inst)
         (fx= v 1))))
 
   ;; Validates inst: (res/Ok nil) when valid, else (res/Err errors) with at least one SchemaError (a stopped
@@ -1329,7 +1487,7 @@
         ((fx= code 0) (res/Ok nil))
         ((fx= code 1) (collect s inst))
         (t
-         (bind ((v i64) (e0 (list SchemaError))) (funcall (run s nil) inst)
+         (bind ((v i64) (e0 (list SchemaError))) (run s nil inst)
            (cond
              ((fx= v 1) (res/Ok nil))
              ((fx< v 0) (res/Err e0))
@@ -1337,7 +1495,7 @@
 
   ;; The collecting pass for an invalid instance: every error up to max-errors.
   (def- collect ((s JsSchema) (inst jp/JVal)) -> (res/Result (? bool) (list SchemaError))
-    (bind ((_v i64) (e1 (list SchemaError))) (funcall (run s t) inst)
+    (bind ((_v i64) (e1 (list SchemaError))) (run s t inst)
       (res/Err (if (null e1) (list (make-schemaerror "" "" "schema" "value is invalid")) e1))))
 
   ;; Parses instance JSON text and validates it; malformed JSON is one error with keyword "json".
