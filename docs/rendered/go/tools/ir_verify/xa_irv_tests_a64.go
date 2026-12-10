@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 66 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 68 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -9772,6 +9772,301 @@ func xavA64RunCtSimdLoop(cases []any, rtA []any, cnt int64) (bool, int64, *strin
 	}
 }
 
+// Positive A64-W2 D4a fixtures: fixed-op TTBR0_EL1, TLBI ASIDE1IS/VAE1IS, DAIFSet/Clr #2, SGI, CNTVCT in non-strict mode.
+// local
+func xavA64W2D4aPosCases() []any {
+	return []any{
+		[]any{
+			"a64-pos-d4a-ttbr0",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2p1",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2p1"},
+					[]any{alSym("mrs-sysreg"), 1, 16640},
+					[]any{alSym("msr-sysreg"), 0, 16640},
+					[]any{alSym("isb")},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-d4a-tlbi-asid",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2p2",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2p2"},
+					[]any{alSym("dsb-ishst")},
+					[]any{alSym("tlbi-aside1is"), 0},
+					[]any{alSym("dsb-ish")},
+					[]any{alSym("isb")},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-d4a-tlbi-va",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2p3",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2p3"},
+					[]any{alSym("dsb-ishst")},
+					[]any{alSym("tlbi-vae1is"), 0},
+					[]any{alSym("dsb-ish")},
+					[]any{alSym("isb")},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-d4a-daif-irq",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2p4",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2p4"},
+					[]any{alSym("msr-daifset"), 2},
+					[]any{alSym("msr-daifclr"), 2},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-d4a-sgi-cntvct",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2p5",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2p5"},
+					[]any{alSym("mrs-sysreg"), 0, 24322},
+					[]any{alSym("dsb-ishst")},
+					[]any{alSym("msr-sysreg"), 1, 18013},
+					[]any{alSym("isb")},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+	}
+}
+
+// Negative A64-W2 D4a fixtures: operand/allowlist checks in non-strict mode and strict rejection (reachable + dead).
+// local
+func xavA64W2D4aNegCases() []any {
+	sp := "forbidden privileged/system instruction under --strict-unpriv: "
+	return []any{
+		[]any{
+			"a64-neg-d4a-strict-tlbi-asid",
+			true,
+			xavA64Dump(
+				"xfn_a64w2n1",
+				[]any{[]any{alSym("lbl"), "xfn_a64w2n1"}, []any{alSym("tlbi-aside1is"), 0}, []any{alSym("ret")}},
+			),
+			alCat("xfn_a64w2n1@1: ", sp, "tlbi-aside1is"),
+		},
+		[]any{
+			"a64-neg-d4a-strict-tlbi-va",
+			true,
+			xavA64Dump(
+				"xfn_a64w2n2",
+				[]any{[]any{alSym("lbl"), "xfn_a64w2n2"}, []any{alSym("tlbi-vae1is"), 0}, []any{alSym("ret")}},
+			),
+			alCat("xfn_a64w2n2@1: ", sp, "tlbi-vae1is"),
+		},
+		[]any{
+			"a64-neg-d4a-strict-daifset",
+			true,
+			xavA64Dump(
+				"xfn_a64w2n3",
+				[]any{[]any{alSym("lbl"), "xfn_a64w2n3"}, []any{alSym("msr-daifset"), 2}, []any{alSym("ret")}},
+			),
+			alCat("xfn_a64w2n3@1: ", sp, "msr-daifset"),
+		},
+		[]any{
+			"a64-neg-d4a-strict-daifclr",
+			true,
+			xavA64Dump(
+				"xfn_a64w2n4",
+				[]any{[]any{alSym("lbl"), "xfn_a64w2n4"}, []any{alSym("msr-daifclr"), 2}, []any{alSym("ret")}},
+			),
+			alCat("xfn_a64w2n4@1: ", sp, "msr-daifclr"),
+		},
+		[]any{
+			"a64-neg-d4a-strict-dead-tlbi",
+			true,
+			xavA64Dump(
+				"xfn_a64w2n5",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2n5"},
+					[]any{alSym("movz"), 0, 1, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("tlbi-aside1is"), 0},
+				},
+			),
+			alCat("xfn_a64w2n5@3: ", sp, "tlbi-aside1is"),
+		},
+		[]any{
+			"a64-neg-d4a-strict-dead-daif",
+			true,
+			xavA64Dump(
+				"xfn_a64w2n6",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2n6"},
+					[]any{alSym("movz"), 0, 1, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("msr-daifclr"), 2},
+				},
+			),
+			alCat("xfn_a64w2n6@3: ", sp, "msr-daifclr"),
+		},
+		[]any{
+			"a64-neg-d4a-strict-ttbr0",
+			true,
+			xavA64Dump(
+				"xfn_a64w2n7",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2n7"},
+					[]any{alSym("msr-sysreg"), 0, 16640},
+					[]any{alSym("ret")},
+				},
+			),
+			alCat("xfn_a64w2n7@1: ", sp, "msr-sysreg"),
+		},
+		[]any{
+			"a64-neg-d4a-tlbi-asid-x28",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n8",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2n8"},
+					[]any{alSym("tlbi-aside1is"), 28},
+					[]any{alSym("ret")},
+				},
+			),
+			"forbidden tlbi-aside1is from x28",
+		},
+		[]any{
+			"a64-neg-d4a-tlbi-asid-badreg",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n9",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2n9"},
+					[]any{alSym("tlbi-aside1is"), 31},
+					[]any{alSym("ret")},
+				},
+			),
+			"invalid tlbi-aside1is register operand",
+		},
+		[]any{
+			"a64-neg-d4a-tlbi-va-x28",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n10",
+				[]any{[]any{alSym("lbl"), "xfn_a64w2n10"}, []any{alSym("tlbi-vae1is"), 28}, []any{alSym("ret")}},
+			),
+			"forbidden tlbi-vae1is from x28",
+		},
+		[]any{
+			"a64-neg-d4a-daifset-imm15",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n11",
+				[]any{[]any{alSym("lbl"), "xfn_a64w2n11"}, []any{alSym("msr-daifset"), 15}, []any{alSym("ret")}},
+			),
+			"disallowed msr-daifset immediate (only #2 IRQ mask allowed): 15",
+		},
+		[]any{
+			"a64-neg-d4a-daifclr-imm0",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n12",
+				[]any{[]any{alSym("lbl"), "xfn_a64w2n12"}, []any{alSym("msr-daifclr"), 0}, []any{alSym("ret")}},
+			),
+			"disallowed msr-daifclr immediate (only #2 IRQ mask allowed): 0",
+		},
+		[]any{
+			"a64-neg-d4a-daifset-oob",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n13",
+				[]any{[]any{alSym("lbl"), "xfn_a64w2n13"}, []any{alSym("msr-daifset"), 16}, []any{alSym("ret")}},
+			),
+			"invalid msr-daifset immediate",
+		},
+		[]any{
+			"a64-neg-d4a-ttbr0-x28",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n14",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2n14"},
+					[]any{alSym("msr-sysreg"), 28, 16640},
+					[]any{alSym("ret")},
+				},
+			),
+			"forbidden msr-sysreg from x28",
+		},
+		[]any{
+			"a64-neg-d4a-tlbi-asid-tc-derived",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n15",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2n15"},
+					[]any{alSym("mov-rr"), 0, 28},
+					[]any{alSym("tlbi-aside1is"), 0},
+					[]any{alSym("ret")},
+				},
+			),
+			"forbidden tlbi-aside1is from TC/unknown pointer x0",
+		},
+		[]any{
+			"a64-neg-d4a-tlbi-va-tc-derived",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n16",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2n16"},
+					[]any{alSym("add-i"), 0, 28, 16},
+					[]any{alSym("tlbi-vae1is"), 0},
+					[]any{alSym("ret")},
+				},
+			),
+			"forbidden tlbi-vae1is from TC/unknown pointer x0",
+		},
+		[]any{
+			"a64-neg-d4a-ttbr0-tc-derived",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n17",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2n17"},
+					[]any{alSym("mov-rr"), 0, 28},
+					[]any{alSym("msr-sysreg"), 0, 16640},
+					[]any{alSym("ret")},
+				},
+			),
+			"forbidden msr-sysreg from TC/unknown pointer x0",
+		},
+		[]any{
+			"a64-neg-d4a-ttbr0-unk-derived",
+			nil,
+			xavA64Dump(
+				"xfn_a64w2n18",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64w2n18"},
+					[]any{alSym("add-r"), 0, 28, 1},
+					[]any{alSym("msr-sysreg"), 0, 16640},
+					[]any{alSym("ret")},
+				},
+			),
+			"forbidden msr-sysreg from TC/unknown pointer x0",
+		},
+	}
+}
+
 // Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
 // local
 func xavA64R181bPosCases() []any {
@@ -10103,7 +10398,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 																																	xavA64NegR159bCasesB(),
 																																	append(
 																																		xavA64NegR159cCases(),
-																																		append(xavA64NegR159cCasesB(), append(xavA64NegR181bCases(), xavA64NegCspCases())),
+																																		append(
+																																			xavA64NegR159cCasesB(),
+																																			append(xavA64NegR181bCases(), append(xavA64W2D4aNegCases(), xavA64NegCspCases())),
+																																		),
 																																	),
 																																),
 																															),
@@ -10165,7 +10463,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 														xavA64R159PosCases(),
 														append(
 															xavA64R159bPosCases(),
-															append(xavA64R159cPosCases(), append(xavA64R181bPosCases(), xavA64CspPosCases())),
+															append(
+																xavA64R159cPosCases(),
+																append(xavA64R181bPosCases(), append(xavA64W2D4aPosCases(), xavA64CspPosCases())),
+															),
 														),
 													),
 												),

@@ -35,6 +35,9 @@
 ;; Default path to the Capstone V2.1 C8/C9/C10a/C10b decision leaves source.
 (def- default-capstone-v21-src () -> str "examples/alien_os/unified_x64/capstone_v21_leaves.aln")
 
+;; Default path to the Class (c) AArch64 platform leaves source.
+(def- default-a64-platform-src () -> str "examples/alien_os/unified_a64/a64_platform_leaves.aln")
+
 ;; Default path to the S1 kernel source providing shared layouts and helper leaves.
 (def- default-s1-src () -> str "tests/alien_s_os_selftest.aln")
 
@@ -74,6 +77,10 @@
 (def- capstone-v21-section-defs () -> (list str)
   (list "xa-cap-v21-leaves-src"))
 
+;; Quoted leaf section definitions extracted from a64_platform_leaves.aln.
+(def- a64-platform-section-defs () -> (list str)
+  (list "xa-a64-platform-mod-src"))
+
 ;; Required security-critical leaves; extraction fails closed if any is absent.
 (def- required-leaves () -> (list str)
   (list "pte_encode" "pte_phys" "obj_get_epoch" "upt_map" "upt_lookup" "upt_tomb"
@@ -87,7 +94,8 @@
         "cap_egress_allowed" "ipc_ring_push32" "ipc_take32" "ipc_retire32"
         "os_net_zone_v4" "os_net_zone_ok" "os_net_prov_ok" "os_net_dial_allowed_core"
         "os_net_tx_chunk_ok" "os_net_rx_chunk_ok" "capstone_export_tx_ok" "capstone_export_admit"
-        "cap_ks_op_admit" "cap_aosk_fresh_admit" "cap_hybrid_sig_count" "cap_classical_sig_count"))
+        "cap_ks_op_admit" "cap_aosk_fresh_admit" "cap_hybrid_sig_count" "cap_classical_sig_count"
+        "elf_hdr_check_a64" "a64_pte_encode" "a64_pte_tombstone" "a64_pte_classify"))
 
 ;;; --- Lean prelude: Typed Alien-S + MMIO operational semantics ---
 
@@ -1037,9 +1045,9 @@
     ((null (assoc (car req) leaves)) (car req))
     (t (missing-leaf (cdr req) leaves))))
 
-;; Pure core: translates unified_x64 kernel + GPU/Input/Cap32 + Capstone C6a/AlienNet/C6b/V2.1 sources into Lean text.
+;; Pure core: translates unified_x64 kernel + GPU/Input/Cap32 + Capstone C6a/AlienNet/C6b/V2.1 + A64 Class (c) sources into Lean text.
 (def extract-unified-lean ((kern-src str) (gpu-src str) (s1-src str) (smp-src str)
-                           (cap-src str) (cap-net-src str) (cap-v21-src str))
+                           (cap-src str) (cap-net-src str) (cap-v21-src str) (a64-plat-src str))
   -> str
   (let* ((kforms (parse-lisp kern-src))
          (gforms (parse-lisp gpu-src))
@@ -1048,14 +1056,16 @@
          (cforms (parse-lisp cap-src))
          (cnforms (parse-lisp cap-net-src))
          (cv21forms (parse-lisp cap-v21-src))
+         (a64forms (parse-lisp a64-plat-src))
          (consts (append (quoted-def-list snforms "xa-sn-consts") (quoted-def-list kforms "xa-uk-consts")))
          (s1-base (filter-s1-forms (quoted-def-list s1forms "xa-os-s-kernel-mod-src") (shared-s1-names) nil))
          (cap-base (filter-s1-forms (collect-sections cforms (capstone-section-defs)) (capstone-leaf-names) nil))
          (cap-net-base (collect-sections cnforms (capstone-net-section-defs)))
          (cap-v21-base (collect-sections cv21forms (capstone-v21-section-defs)))
+         (a64-plat-base (collect-sections a64forms (a64-platform-section-defs)))
          (uk-raw (append (collect-sections kforms (kernel-section-defs))
                          (append (collect-sections gforms (gpu-section-defs))
-                                 (append cap-base (append cap-net-base cap-v21-base)))))
+                                 (append cap-base (append cap-net-base (append cap-v21-base a64-plat-base))))))
          (all-forms (subst-consts-list (append s1-base uk-raw) consts nil))
          (w (walk-module all-forms nil nil nil))
          (miss (missing-leaf (required-leaves) (at w 1))))
@@ -1067,11 +1077,12 @@
            "  - " (default-capstone-src) " (C6a capstone_consent_mint_admit leaf)\n"
            "  - " (default-capstone-net-src) " (Wave-3 AlienNet + C6b export leaves)\n"
            "  - " (default-capstone-v21-src) " (Capstone V2.1 C8/C9/C10a/C10b decision leaves)\n"
+           "  - " (default-a64-platform-src) " (Class (c) AArch64 platform leaves)\n"
            "  - " (default-s1-src) " (shared S1 layouts + helper leaves)\n"
            "  - " (default-smp-src) " (shared K-* scheduler constants)\n"
            "DO NOT EDIT: regenerate with `build/alien-run --lib-dir lib tools/os_unified_extract.aln`;\n"
            "`--check` fails closed on any byte of drift. Init-only Lean 4 shallow embedding of the\n"
-           "AlienOS unified_x64 Typed Alien-S leaves (" (str (length (at w 1))) " leaves, "
+           "AlienOS unified_x64 + unified_a64 Typed Alien-S leaves (" (str (length (at w 1))) " leaves, "
            (str (length (at w 0))) " struct layouts).\n-/\n\n"
            (string-join (lean-prelude-lines) "\n") "\n"
            (string-join (at w 2) "\n")
@@ -1102,6 +1113,7 @@
          (c-path (flag-val args "--capstone-src" (default-capstone-src)))
          (cn-path (flag-val args "--capstone-net-src" (default-capstone-net-src)))
          (cv21-path (flag-val args "--capstone-v21-src" (default-capstone-v21-src)))
+         (a64-path (flag-val args "--a64-platform-src" (default-a64-platform-src)))
          (s1-path (flag-val args "--s1-src" (default-s1-src)))
          (sn-path (flag-val args "--smp-src" (default-smp-src)))
          (out-path (flag-val args "--out" (default-out-path)))
@@ -1110,6 +1122,7 @@
          (c-src (sh/read-file-or c-path ""))
          (cn-src (sh/read-file-or cn-path ""))
          (cv21-src (sh/read-file-or cv21-path ""))
+         (a64-src (sh/read-file-or a64-path ""))
          (s1-src (sh/read-file-or s1-path ""))
          (sn-src (sh/read-file-or sn-path ""))
          (res (cond
@@ -1118,9 +1131,10 @@
                 ((equal c-src "") (vec 'err (cat "cannot read " c-path)))
                 ((equal cn-src "") (vec 'err (cat "cannot read " cn-path)))
                 ((equal cv21-src "") (vec 'err (cat "cannot read " cv21-path)))
+                ((equal a64-src "") (vec 'err (cat "cannot read " a64-path)))
                 ((equal s1-src "") (vec 'err (cat "cannot read " s1-path)))
                 ((equal sn-src "") (vec 'err (cat "cannot read " sn-path)))
-                (t (xa-try (lambda () (extract-unified-lean k-src g-src s1-src sn-src c-src cn-src cv21-src)))))))
+                (t (xa-try (lambda () (extract-unified-lean k-src g-src s1-src sn-src c-src cn-src cv21-src a64-src)))))))
     (cond
       ((not (eq (at res 0) 'ok)) (progn (print-err (cat "[FAIL] os_unified_extract: " (str (at res 1)))) 1))
       ((not (null (member "--stdout" args))) (progn (print (at res 1)) 0))

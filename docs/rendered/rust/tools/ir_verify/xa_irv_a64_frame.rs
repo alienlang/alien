@@ -222,18 +222,18 @@ fn xav_a64_fp_load_op_p(op: Val) -> bool {
 /// Return true when `op` is a D4a privileged AArch64 ISA instruction allowed in non-strict MIR and rejected under `--strict-unpriv`.
 pub fn xav_a64_d4a_priv_op_p(op: Val) -> bool {
     let __xar_case_k = op;
-    if __xar_case_k == sym("mrs-sysreg") || __xar_case_k == sym("msr-sysreg") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("wfi") || __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-ivac") || __xar_case_k == sym("ic-ivau") {
+    if __xar_case_k == sym("mrs-sysreg") || __xar_case_k == sym("msr-sysreg") || __xar_case_k == sym("hvc") || __xar_case_k == sym("smc") || __xar_case_k == sym("wfi") || __xar_case_k == sym("dc-cvac") || __xar_case_k == sym("dc-civac") || __xar_case_k == sym("dc-ivac") || __xar_case_k == sym("ic-ivau") || __xar_case_k == sym("tlbi-aside1is") || __xar_case_k == sym("tlbi-vae1is") || __xar_case_k == sym("msr-daifset") || __xar_case_k == sym("msr-daifclr") {
         true
     } else {
         None
     }
 }
 
-/// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access.
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
 // local
 fn xav_a64_sysreg_readable_p(enc: i64) -> bool {
     match enc {
-        16389 | 16432 | 16944 | 17984 | 17986 | 17987 | 18011 | 18016 | 18018 | 18019 | 18020 | 18021 | 18022 | 18023 | 22816 | 22817 | 24320 | 24322 | 24344 | 24345 | 24346 => {
+        16389 | 16432 | 16640 | 16944 | 17984 | 17986 | 17987 | 18011 | 18016 | 18018 | 18019 | 18020 | 18021 | 18022 | 18023 | 22816 | 22817 | 24320 | 24322 | 24344 | 24345 | 24346 => {
             true
         }
         _ => {
@@ -242,11 +242,11 @@ fn xav_a64_sysreg_readable_p(enc: i64) -> bool {
     }
 }
 
-/// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access.
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
 // local
 fn xav_a64_sysreg_writable_p(enc: i64) -> bool {
     match enc {
-        16944 | 17985 | 17987 | 18009 | 18013 | 18014 | 18015 | 18017 | 18019 | 18020 | 18021 | 18022 | 18023 | 24344 | 24345 | 24346 => {
+        16640 | 16944 | 17985 | 17987 | 18009 | 18013 | 18014 | 18015 | 18017 | 18019 | 18020 | 18021 | 18022 | 18023 | 24344 | 24345 | 24346 => {
             true
         }
         _ => {
@@ -310,6 +310,25 @@ pub fn xav_a64_chk_d4a_op(ins: Vec<Val>, fn_name: String, idx: i64, strict_p: bo
                 ""
             } else {
                 concat(fn_name, "@", idx.to_string(), ": invalid ", op.to_string(), " register operand")
+            }
+        } else if __xar_case_k == sym("tlbi-aside1is") || __xar_case_k == sym("tlbi-vae1is") {
+            if (!((n == 2) && al_truthy(&(xav_a64_gpr30_p(xav_i1(ins)))))) {
+                concat(fn_name, "@", idx.to_string(), ": invalid ", op.to_string(), " register operand")
+            } else if (xav_i1(ins) == 28) {
+                concat(fn_name, "@", idx.to_string(), ": forbidden ", op.to_string(), " from x28")
+            } else {
+                ""
+            }
+        } else if __xar_case_k == sym("msr-daifset") || __xar_case_k == sym("msr-daifclr") {
+            if (!((n == 2) &&
+                al_truthy(&(xav_a64_fx_p(xav_i1(ins)))) &&
+                (xav_i1(ins) >= 0) &&
+                (xav_i1(ins) <= 15))) {
+                concat(fn_name, "@", idx.to_string(), ": invalid ", op.to_string(), " immediate")
+            } else if (!(xav_i1(ins) == 2)) {
+                concat(fn_name, "@", idx.to_string(), ": disallowed ", op.to_string(), " immediate (only #2 IRQ mask allowed): ", xav_i1(ins).to_string())
+            } else {
+                ""
             }
         } else {
             concat(fn_name, "@", idx.to_string(), ": unknown D4a privileged opcode: ", op.to_string())
@@ -461,8 +480,9 @@ fn xav_a64_check_reserved_writes(ins: Vec<Val>, st: Vec<Val>, wmask: i64, strict
     }
 }
 
-/// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
-/// load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
+/// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, reject TC/frame-derived
+/// pointers passed to `msr-sysreg`/`tlbi-*`, refuse any FP/SIMD load that may read a saved frame link or a private TC word,
+/// then run `xav-a64-check-inst-policy`. "" or why.
 pub fn xav_a64_inst_policy_err(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: String, idx: i64, t2_in_b: i64) -> String {
     let k = if al_truthy(&(xav_a64_fp_load_op_p(head(ins)))) {
         xav_a64_link_load_kind(ins, st, t2_in_b)
@@ -471,6 +491,12 @@ pub fn xav_a64_inst_policy_err(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSe
     };
     if (al_truthy(&(strict_p)) && al_truthy(&(xav_a64_d4a_priv_op_p(head(ins))))) {
         concat(fn_name, "@", idx.to_string(), ": forbidden privileged/system instruction under --strict-unpriv: ", head(ins).to_string())
+    } else if ((al_eq(head(ins), sym("msr-sysreg")) ||
+            al_eq(head(ins), sym("tlbi-aside1is")) ||
+            al_eq(head(ins), sym("tlbi-vae1is"))) &&
+        (al_truthy(&(xav_a64_tc_reg_p(xav_i1(ins), st))) ||
+            al_truthy(&(xav_a64_unk_ptr_reg_p(xav_i1(ins), st))))) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden ", head(ins).to_string(), " from TC/unknown pointer x", xav_i1(ins).to_string())
     } else if (k == 1) {
         concat(fn_name, "@", idx.to_string(), ": saved frame link escapes into an FP/SIMD register")
     } else if (k == 2) {
