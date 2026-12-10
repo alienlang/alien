@@ -1723,7 +1723,7 @@ fun xaAirM4bInlineBlock(ins: Any?, i: Any?, n: Any?, curName: Any?, params: Any?
                 blocks,
                 bmap,
                 post.first,
-                src,
+                xaDwsInlCtx(src, xaAirFnName(cand), post.first),
                 nth(0L, bp),
                 nth(1L, bp),
                 nth(2L, bp),
@@ -2667,7 +2667,9 @@ fun xaAirM4bParFusedChunk(task: Any?): Any? {
             _quos,
             null,
             _data,
-            xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, null)
+            xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, null),
+            _dbg,
+            xaDwsDbgWorker(xaCmodXcmdbg(cmodp), baseId)
         )
         val bcloTbl = run {
             when {
@@ -2731,7 +2733,8 @@ fun xaAirM4bParFusedChunk(task: Any?): Any? {
             xaCmodXcmstrord(mf),
             xaCmodXcmbigord(mf),
             mfq,
-            mfd
+            mfd,
+            xaCmodXcmdbg(mf)
         )
         return listOf(pchunk, jitF, bclos, if (jitF != null) null else rtRefs)
     }
@@ -3624,8 +3627,27 @@ fun xaAirM4bParFusedHfuncChunk(task: Any?): Any? {
     val hoistBclo = if (pairp(wt2)) wt2.first else null
     val hoistTgt = if (pairp(wt2) && pairp(wt2.second)) wt2.second.first else null
     val m0 = xaCmodUpd(
-        cmodw, _code, null, _cold, null, _id, baseId, _lams, null, _symord, null,
-        _strord, null, _bigord, null, _quos, null, _data, null
+        cmodw,
+        _code,
+        null,
+        _cold,
+        null,
+        _id,
+        baseId,
+        _lams,
+        null,
+        _symord,
+        null,
+        _strord,
+        null,
+        _bigord,
+        null,
+        _quos,
+        null,
+        _data,
+        null,
+        _dbg,
+        xaDwsDbgWorker(xaCmodXcmdbg(cmodw), baseId)
     )
     val bcloTbl = run {
         when {
@@ -3688,7 +3710,8 @@ fun xaAirM4bParFusedHfuncChunk(task: Any?): Any? {
         xaCmodXcmstrord(mf),
         xaCmodXcmbigord(mf),
         mfq,
-        mfd
+        mfd,
+        xaCmodXcmdbg(mf)
     )
     return listOf(pchunk, jitF, bclos, if (jitF != null) null else rtRefs)
 }

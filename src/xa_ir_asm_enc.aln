@@ -2370,7 +2370,9 @@
 
 ;; Return true when label string starts with '.' (compiler-internal basic-block label).
 (def xa-obj-dot-lbl-p (s)
-  (and (stringp s) (fx> (len s) 0) (fx= (char-code-at s 0) 46)))
+  (and (stringp s) (fx> (len s) 0)
+       (or (fx= (char-code-at s 0) 46)
+           (and (fx>= (len s) 5) (string-eq-at s 0 "xdbg_")))))
 
 ;; Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;
 ;; a label defined twice is a hard error (it would silently alias two symbols, e.g. an export and a trampoline).

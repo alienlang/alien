@@ -2176,7 +2176,8 @@
 ;; Bind a lexical variable in the environment, allocating a threaded `(mut key)` slot when the name is
 ;; mutated by `__xa_setq`.
 (def xa-air-l-bind-lex (nm ssa-var env st0)
-  (let* ((st (if (null (xa-air-l-st-fbip st0)) st0 (xa-air-l-uniq-bind st0 nm ssa-var)))
+  (let* ((st-d (if (null (xa-air-l-st-dbg st0)) st0 (xa-dws-l-record-local st0 nm ssa-var)))
+         (st (if (null (xa-air-l-st-fbip st-d)) st-d (xa-air-l-uniq-bind st-d nm ssa-var)))
          (sq (xa-air-l-st-setqnames st)))
     (if (or (null sq) (null (xa-sb-has-p nm sq)))
       (cons (xa-sb-put nm ssa-var env) st)

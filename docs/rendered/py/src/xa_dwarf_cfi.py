@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 109 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 110 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
@@ -756,6 +756,16 @@ def xa_dwc_st_pair_pop(sp, fp, sv, n):
     else:
         return xa_dwc_st(sp2, -1, (-1 if al_num_eq(sv, 0) else sv))
 
+# AArch64 nested call-bracket pop `ldp x29, x30, [sp], #n` closing a verified `stp x29, x30, [sp, #-n]!; bl; ldp`:
+# when it closes the outermost frame push (`sv == sp`), restore as a normal epilogue pop; inside an existing frame
+# (`sv != sp`), pop `sp` back by `n` while preserving `fp` and `sv` (the pushed `x29` was restored unchanged).
+def xa_dwc_st_pair_pop_nested(sp, fp, sv, n):
+    sp2 = (-1 if (sp < n) else al_wrap((sp - n)))
+    if ((sp >= n) and al_num_eq(sv, sp)):
+        return xa_dwc_st(sp2, -1, 0)
+    else:
+        return xa_dwc_st(sp2, fp, sv)
+
 # Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
 # instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 def xa_dwc_step_strong(st, pk, a64):
@@ -768,6 +778,7 @@ def xa_dwc_step_strong(st, pk, a64):
         al_num_eq(k, 14) or
         al_num_eq(k, 15) or
         al_num_eq(k, 20) or
+        (al_num_eq(k, 22) and al_num_eq(xa_dwc_st_sv(r), 0)) or
         (al_num_eq(k, 2) and al_num_eq(xa_dwc_pk_arg(pk), 5))):
         return xa_dwc_st_with_cs(r, None)
     else:
@@ -820,6 +831,8 @@ def xa_dwc_step_frame(st, pk, a64):
         return xa_dwc_st_pair_push(sp, fp, sv, a)
     elif al_equal(__xar_case_k, 20):
         return xa_dwc_st_pair_pop(sp, fp, sv, a)
+    elif al_equal(__xar_case_k, 22):
+        return xa_dwc_st_pair_pop_nested(sp, fp, sv, a)
     else:
         return st
 
@@ -1168,8 +1181,13 @@ def xa_dwc_fn_rows(s, off, fnlen, seed, a64):
         if al_truthy(head(dec))
         else None
     )
-    csr = (None if (not al_truthy(head(dec))) else ((xa_dwa_cs_scan(s, off, fnlen, evs0, tgts) if al_num_eq(seed, xa_dwc_st_entry_a64()) else None) if al_truthy(a64) else xa_dwc_cs_scan(evs0, 0, 0, -1, None, tgts)))
-    evs = (evs0 if (csr is None) else (xa_dwa_cs_mark(evs0, tail(csr), None) if al_truthy(a64) else xa_dwc_cs_mark(evs0, tail(csr), None)))
+    evs1 = (
+        xa_dwa_mark_call_brackets(evs0, fnlen, tgts, None)
+        if (al_truthy(a64) and al_truthy(head(dec)))
+        else evs0
+    )
+    csr = (None if (not al_truthy(head(dec))) else ((xa_dwa_cs_scan(s, off, fnlen, evs1, tgts) if al_num_eq(seed, xa_dwc_st_entry_a64()) else None) if al_truthy(a64) else xa_dwc_cs_scan(evs1, 0, 0, -1, None, tgts)))
+    evs = (evs1 if (csr is None) else (xa_dwa_cs_mark(evs1, tail(csr), None) if al_truthy(a64) else xa_dwc_cs_mark(evs1, tail(csr), None)))
     if ((not al_truthy(head(dec))) or
         (not al_truthy(xa_dwc_fn_check_targets(s, off, al_wrap((off + fnlen)), off, tgts, a64)))):
         return None

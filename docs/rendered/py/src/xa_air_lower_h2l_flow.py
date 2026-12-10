@@ -3949,7 +3949,7 @@ def xa_air_h2l_fn_with_data(fn0, data_map):
             nth(1, bi),
             nth(2, bi),
             nth(3, bi),
-            xa_air_fn_attrs(fn)
+            xa_dws_h2l_remap_locals(xa_air_fn_attrs(fn), xa_air_h2l_st_f64map(st2))
         )
     )
 

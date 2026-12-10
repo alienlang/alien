@@ -960,6 +960,7 @@ def xa_be_wasm_may_grow_p(ins, ng):
         return True
     elif (al_equal(op, "call.ext.raw") or
         al_equal(op, "l.sys") or
+        al_equal(op, "l.store.wb") or
         al_equal(op, "call") or
         al_equal(op, "call.u") or
         al_equal(op, "call.clo")):

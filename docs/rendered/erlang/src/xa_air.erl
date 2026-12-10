@@ -2554,9 +2554,18 @@ xa_air_v_err_fmt(FnName, BlkName, Src, Msg) ->
         true -> P0;
         false -> xa_cat4(P0, " (", al_str(BlkName), ")")
     end,
-    P2 = case (Src =:= nil orelse Src =:= []) of
+    Spos = case is_number(Src) of
+        true -> Src;
+        false -> case ((is_tuple(Src) andalso element(1, Src) =:= al_vec) andalso
+            (al_len(Src) >= 2) andalso
+            (al_at(Src, 0) =:= inl)) of
+            true -> al_at(Src, 1);
+            false -> Src
+        end
+    end,
+    P2 = case (Spos =:= nil orelse Spos =:= []) of
         true -> P1;
-        false -> xa_cat4(P1, " (src ", al_str(Src), ")")
+        false -> xa_cat4(P1, " (src ", al_str(Spos), ")")
     end,
     xa_cat3(P2, ": ", Msg).
 

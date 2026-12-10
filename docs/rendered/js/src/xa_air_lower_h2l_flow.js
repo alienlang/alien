@@ -4628,7 +4628,7 @@ function xaAirH2lFnWithData(fn0, dataMap) {
       nth(1n, bi),
       nth(2n, bi),
       nth(3n, bi),
-      xaAirFnAttrs(fn)
+      xaDwsH2lRemapLocals(xaAirFnAttrs(fn), xaAirH2lStF64map(st2))
     )
   );
 }
