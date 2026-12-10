@@ -103867,7 +103867,8 @@ static const char RT_CUDA_FLASH_TC_GQA8_PTX[] =
     "  shl.b64 %rd_t0, %rd_bh, 8; cvt.u64.u32 %rd_t1, %r_tid; shl.b64 %rd_t1, %rd_t1, 1;\n"
     "  add.u64 %rd_t0, %rd_t0, %rd_t1; add.u64 %rd_t0, %rd_out, %rd_t0; st.global.b16 [%rd_t0], %h0;\n"
     "  setp.eq.u32 %p0, %r_tid, 0; setp.ne.u64 %p1, %rd_lse, 0; and.pred %p0, %p0, %p1;\n"
-    "  @%p0 lg2.approx.f32 %ft0, %f_gl; @%p0 add.f32 %ft0, %ft0, %f_gm; @%p0 mul.f32 %ft0, %ft0, 0f3F317218;\n"
+    "  mov.f32 %ft0, 0fFF800000; setp.gtu.f32 %p1, %f_gl, 0f00000000; and.pred %p1, %p0, %p1;\n"
+    "  @%p1 lg2.approx.f32 %ft0, %f_gl; @%p1 add.f32 %ft0, %ft0, %f_gm; @%p1 mul.f32 %ft0, %ft0, 0f3F317218;\n"
     "  @%p0 shl.b64 %rd_t0, %rd_bh, 2; @%p0 add.u64 %rd_t0, %rd_lse, %rd_t0; @%p0 st.global.f32 [%rd_t0], %ft0;\n"
     "  ret;\n"
     "}\n";
@@ -103983,7 +103984,8 @@ static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
         st->cu.splitk.force_gqa8_tc = (int8_t)(1 | ((fg && strcmp(fg, "1") == 0) ? 2 : 0) | ((sp && strcmp(sp, "1") == 0) ? 4 : 0));
     }
     bool gqa8_arch_ok = !(st->cu.splitk.force_gqa8_tc & 4) &&
-                        ((strtoul(st->sm_arch + 3, NULL, 10) >= 90UL) || (st->cu.splitk.force_gqa8_tc & 2));
+                        ((strncmp(st->sm_arch, "sm_", 3) == 0 && strtoul(st->sm_arch + 3, NULL, 10) >= 90UL) ||
+                         (st->cu.splitk.force_gqa8_tc & 2));
     if (decode && t && gqa8_arch_ok && shape.d == 128 && groups == 8 && !shape.bshd && !shape.causal &&
         shape.b * shape.hkv >= 16 && shape.sk >= 64 &&
         ((((uint64_t)s[RT_FLASH_Q]->dev_ptr | (uint64_t)s[RT_FLASH_K]->dev_ptr |
