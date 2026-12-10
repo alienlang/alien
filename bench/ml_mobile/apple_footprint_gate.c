@@ -1,13 +1,15 @@
 /* Section 7.11 Apple -dead_strip footprint gate executable (docs/ALIEN-ML-MOBILE-DESIGN.md).
  * Linked twice with `-Wl,-dead_strip` and stripped:
- *   1. `-DAMPK_GATE_EMPTY`: empty baseline binary without libampk.a or ampk_apple.o.
- *   2. Normal build: references every public ampk_* function in the profile plus ampk_apple.m.
+ *   1. `-DAMPK_GATE_EMPTY`: empty baseline binary without libampk.a, ampk_apple.o or ampk_metal.o.
+ *   2. Normal build: references every public ampk_* function in the profile plus ampk_apple.m and
+ *      ampk_metal.m (linked with -framework Foundation -framework Metal).
  * The gated footprint is `delta(sum of size -m sections) + delta(__LINKEDIT size from otool -l)`. */
 #include <stdint.h>
 #include <stdio.h>
 
 #if !defined(AMPK_GATE_EMPTY)
 #include "ampk.h"
+#include "ampk_metal.h"
 extern int ampk_apple_is_ios_on_mac(void);
 extern int ampk_apple_phys_footprint(uint64_t *out_cur, uint64_t *out_peak, int *out_peak_valid);
 #endif
@@ -38,6 +40,7 @@ int main(int argc, char **argv) {
     acc ^= (uintptr_t)&ampk_image_embed;
     acc ^= (uintptr_t)&ampk_apple_is_ios_on_mac;
     acc ^= (uintptr_t)&ampk_apple_phys_footprint;
+    acc ^= (uintptr_t)&ampk_metal_open_stats_get;
     if (argc > 99) {
         ampk_err e = {0, NULL};
         ampk_model *m = NULL;

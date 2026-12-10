@@ -1009,7 +1009,7 @@ endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
 MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tier_wasm ampk_tier_wasm_relaxed ampk_tiers ampk_cpu ampk_ops_text
 # The cold validation, open, pool, state, sampler and tokenizer units, built for size (Section 7.1).
-MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_sample ampk_tok ampk_pool ampk_open ampk_ffi ampk_wasm ampk_wasi
+MLM_COLD_UNITS := ampk_validate ampk_plan ampk_plan_ops ampk_run ampk_sample ampk_tok ampk_pool ampk_open ampk_ffi ampk_wasm ampk_wasi ampk_metal_meta
 MLM_COLD_FLAGS := -Os
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
@@ -1036,7 +1036,7 @@ test-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-fmt
 # Run the Lean 4 formal-verification gate for ml_mobile (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.1 & Appendix B):
 # checks pinned Lean 4.36.0 version + commit, byte-exact alien-lean extraction freshness on single-read snapshots,
 # run_verify.aln --verify-acr-file (0 sorry, standard axioms only, public theorem count equality), kernel-elaborated
-# SHA-256 obligation closures for all 32 obligations, and 16 self-tests. Fails closed (exit 1) if lean is missing.
+# SHA-256 obligation closures for all 34 obligations, and 16 self-tests. Fails closed (exit 1) if lean is missing.
 verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \

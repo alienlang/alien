@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -62,6 +62,12 @@
      (list (list "wasm artifacts") (list "wasm single memory.grow")
            (list "wasm protocol + e2e under node") (list "wasm protocol + e2e under bun")
            (list "wasm:")))
+    ((equal id "metal_emu")
+     (list (list "metal msl freshness") (list "metal emu clang") (list "metal emu gcc")
+           (list "metal emu trapping ubsan") (list "metal emu:")))
+    ((equal id "metal_host")
+     (list (list "metal host clang") (list "metal host gcc") (list "metal host trapping ubsan")
+           (list "metal host asan+ubsan") (list "metal host:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -105,6 +111,8 @@
     ((equal id "tokenizer") "tests/ml_mobile/test_tokenizer.aln")
     ((equal id "mobile") "tests/ml_mobile/test_mobile.aln")
     ((equal id "wasm") "tests/ml_mobile/test_wasm.aln")
+    ((equal id "metal_emu") "tests/ml_mobile/test_metal_emu.aln")
+    ((equal id "metal_host") "tests/ml_mobile/test_metal_host.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.
@@ -373,7 +381,8 @@
 (def- check-size ((path str)) -> i64 (!io !fs-ro)
   (let* ((text (read-file path))
          (lines (s/split-lines text))
-         (c (or (s/ends-with path ".c") (s/ends-with path ".h") (s/ends-with path ".m")))
+         (c (or (s/ends-with path ".c") (s/ends-with path ".h") (s/ends-with path ".m")
+                (s/ends-with path ".cpp") (s/ends-with path ".metal")))
          (fn-cap (or c (and (s/ends-with path ".aln") (not (s/starts-with path "lib/")))))
          (lf (cond
                ((not fn-cap) (cons 0 0))
@@ -442,7 +451,7 @@
   (let* ((canary-fails (size-canaries dir))
          (files (walk-dirs (owned-dirs)))
          (srcs (append (with-suffix files ".aln") (append (with-suffix files ".c") (append (with-suffix files ".h")
-                       (with-suffix files ".m")))))
+                       (append (with-suffix files ".m") (append (with-suffix files ".cpp") (with-suffix files ".metal")))))))
          (fails (fx+ canary-fails (size-loop srcs 0))))
     (if (fx= fails 0)
       (print (cat "[PASS] size: " (cat (str (len srcs)) " owned sources within 2,000 lines and 150-line functions")))
