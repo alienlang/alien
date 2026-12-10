@@ -4618,6 +4618,166 @@ static void st_bench(void) {
     st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "bench destroy");
 }
 
+static CUresult st_rl_noop_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
+                                  unsigned bx, unsigned by, unsigned bz, unsigned sh,
+                                  CUstream s, void **p, void **e) {
+    (void)f; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)sh; (void)s; (void)p; (void)e;
+    return 0;
+}
+
+/* Wave 19 host-validation guards: SHM_DMA_AR_ASYNC negative slice rejection, SHM_CP_* capture guard,
+ * and RL_RECORD_TOKS hb upper bound preventing signed (hb + 63) / 64 overflow. */
+static void st_dma_rl_guards(void) {
+    RtState *st = (RtState *)calloc(1, sizeof(RtState));
+    st_check(st != NULL, "dma_rl_guards alloc");
+    if (!st) return;
+    st->is_cuda = true;
+    st->cu.loaded = true;
+    st->cu.is_mock = false;
+    st->cu.cuLaunchKernel = st_rl_noop_launch;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    const void *prev_owner = g_rt_reg_owner;
+    g_rt_reg_owner = st;
+
+    st->slots[1].in_use = true; st->slots[1].gen = 1; st->slots[1].dtype = DT_F32;
+    st->slots[1].numel = 16; st->slots[1].nbytes = 64; st->slots[1].is_cuda = true; st->slots[1].dev_ptr = 0x10000;
+    st->slots[2].in_use = true; st->slots[2].gen = 1; st->slots[2].dtype = DT_F32;
+    st->slots[2].numel = 16; st->slots[2].nbytes = 64; st->slots[2].is_cuda = true; st->slots[2].dev_ptr = 0x20000;
+    RtDistGroup saved_pg = g_dist_groups[0];
+    memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));
+    g_dist_groups[0].active = true;
+    g_dist_groups[0].is_nccl = true;
+    g_dist_groups[0].owner = st;
+    g_dist_groups[0].world_size = 1;
+    g_dist_groups[0].rank = 0;
+    g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;
+
+    bool saved_nccl_loaded = g_nccl.loaded;
+    g_nccl.loaded = true;
+    char h1s[32], h2s[32], code[64], err[256], payload[64];
+    snprintf(h1s, sizeof(h1s), "%llu", (unsigned long long)rt_make_handle(1, 1));
+    snprintf(h2s, sizeof(h2s), "%llu", (unsigned long long)rt_make_handle(2, 1));
+    char *toks_ar[] = {"V1", "1", "SHM_DMA_AR_ASYNC", "0", h1s, h2s, "sum", "0", "0", "999", "-1"};
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc_ar = rt_dma_try_dispatch(st, "SHM_DMA_AR_ASYNC", toks_ar, 11, payload, sizeof(payload), code, err, sizeof(err));
+    g_nccl.loaded = saved_nccl_loaded;
+    st_check(rc_ar == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && strstr(err, "slice range out of bounds") != NULL,
+             "SHM_DMA_AR_ASYNC rejects negative slice_numel instead of overriding to full tensor");
+
+    st->cu.is_capturing = true;
+    char *toks_cp[] = {"V1", "2", "SHM_CP_KV_DONE", "0", "0"};
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc_cp = rt_dma_try_dispatch(st, "SHM_CP_KV_DONE", toks_cp, 5, payload, sizeof(payload), code, err, sizeof(err));
+    st_check(rc_cp == -1 && strcmp(code, "ERR_CAPTURE") == 0,
+             "SHM_CP_* verbs reject during CUDA Graph capture");
+    st->cu.is_capturing = false;
+
+    RtRlCtx cx;
+    memset(&cx, 0, sizeof(cx));
+    cx.mod = (CUmodule)(uintptr_t)0x1;
+    cx.fn[RL_FN_REC_TOKS] = (CUfunction)(uintptr_t)0x1;
+    st->slots[3].in_use = true; st->slots[3].gen = 1; st->slots[3].dtype = DT_I32;
+    st->slots[3].numel = 0x100000000LL; st->slots[3].is_cuda = true; st->slots[3].dev_ptr = 0x100000000ULL;
+    st->slots[4].in_use = true; st->slots[4].gen = 1; st->slots[4].dtype = DT_I32;
+    st->slots[4].numel = 0x100000000LL; st->slots[4].is_cuda = true; st->slots[4].dev_ptr = 0x500000000ULL;
+    st->slots[5].in_use = true; st->slots[5].gen = 1; st->slots[5].dtype = DT_I32;
+    st->slots[5].numel = 4; st->slots[5].is_cuda = true; st->slots[5].dev_ptr = 0x900000000ULL;
+    st->slots[6].in_use = true; st->slots[6].gen = 1; st->slots[6].dtype = DT_I32;
+    st->slots[6].numel = 4; st->slots[6].is_cuda = true; st->slots[6].dev_ptr = 0x900001000ULL;
+    char s3[32], s4[32], s5[32], s6[32];
+    snprintf(s3, sizeof(s3), "%llu", (unsigned long long)rt_make_handle(3, 1));
+    snprintf(s4, sizeof(s4), "%llu", (unsigned long long)rt_make_handle(4, 1));
+    snprintf(s5, sizeof(s5), "%llu", (unsigned long long)rt_make_handle(5, 1));
+    snprintf(s6, sizeof(s6), "%llu", (unsigned long long)rt_make_handle(6, 1));
+    char *args_rl[] = {s3, s4, s5, s6, "0", "2147483647", "2147483647", "1"};
+    memset(code, 0, sizeof(code)); memset(err, 0, sizeof(err));
+    int rc_rl = rt_rl_dispatch_rec_toks(st, &cx, args_rl, 8, code, err, sizeof(err));
+    st_check(rc_rl == -1 && strcmp(code, "ERR_PARSE") == 0,
+             "RL_RECORD_TOKS rejects hb > INT32_MAX - 64 before grid arithmetic");
+
+    g_dist_groups[0] = saved_pg;
+    g_rt_reg_owner = prev_owner;
+    free(st->streams_state); /* rt_streams_pool allocated it on the SHM_DMA_AR_ASYNC path */
+    free(st);
+}
+
+static uint8_t *g_st_cp_lo, *g_st_cp_hi;
+static bool st_cp_host(CUdeviceptr p, size_t n) {
+    uint8_t *q = (uint8_t *)(uintptr_t)p;
+    return q >= g_st_cp_lo && q + n <= g_st_cp_hi;
+}
+static CUresult st_cp_h2d(CUdeviceptr d, const void *s, size_t n, CUstream st) {
+    (void)st;
+    if (st_cp_host(d, n)) memcpy((void *)(uintptr_t)d, s, n);
+    return 0;
+}
+static CUresult st_cp_d2h(void *d, CUdeviceptr s, size_t n, CUstream st) {
+    (void)st;
+    if (st_cp_host(s, n)) memcpy(d, (const void *)(uintptr_t)s, n);
+    return 0;
+}
+static CUresult st_cp_sync(CUstream s) { (void)s; return 0; }
+static CUresult st_cp_reg(void *p, size_t n, unsigned f) { (void)p; (void)n; (void)f; return 0; }
+static CUresult st_cp_unreg(void *p) { (void)p; return 0; }
+static ncclResult_t st_cp_allgather(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclComm_t comm, CUstream s) {
+    (void)dt; (void)comm; (void)s;
+    memcpy(rb, sb, n);
+    memcpy((uint8_t *)rb + n, sb, n);
+    ((RtDmaRec *)((uint8_t *)rb + n))->rank = 1;
+    return ncclSuccess;
+}
+
+/* A healthy SHM_CP_PREPARE re-prepare (larger sizes) keeps the shared control page: it must not leave the CP wait
+ * semaphores pre-released (cp_dkv_rdy / cp_dkv_dn = UINT64_MAX / 2), or the next DKV_GET / DKV_PUT GPU waits pass at
+ * once and copy an unreduced accumulator or overwrite an unconsumed slot. Full teardown still releases them. */
+static void st_dma_cp_reprepare_keeps_waits(void) {
+    RtState *st = (RtState *)calloc(1, sizeof(RtState));
+    uint8_t *dev = (uint8_t *)calloc(1, 1u << 16);
+    void *ctl_mem = NULL;
+    st_check(st && dev && posix_memalign(&ctl_mem, 4096, RT_DMA_CTL_BYTES) == 0, "cp_reprepare alloc");
+    if (!st || !dev || !ctl_mem) return;
+    memset(ctl_mem, 0, RT_DMA_CTL_BYTES);
+    st->is_cuda = true; st->cu.loaded = true;
+    st->cu.cuMemcpyHtoDAsync_v2 = st_cp_h2d; st->cu.cuMemcpyDtoHAsync_v2 = st_cp_d2h; st->cu.cuStreamSynchronize = st_cp_sync;
+    g_st_cp_lo = dev; g_st_cp_hi = dev + (1u << 16);
+    __typeof__(g_nccl) saved_nccl = g_nccl;
+    __typeof__(g_osg) saved_osg = g_osg;
+    RtDistGroup saved_pg = g_dist_groups[0];
+    RtDmaChan saved_c = g_dma[0];
+    const void *prev_owner = g_rt_reg_owner;
+    g_rt_reg_owner = st;
+    g_nccl.loaded = true; g_nccl.ncclAllGather = st_cp_allgather;
+    g_osg.cuMemHostRegister = st_cp_reg; g_osg.cuMemHostUnregister = st_cp_unreg;
+    RtDistGroup *pg = &g_dist_groups[0];
+    memset(pg, 0, sizeof(*pg));
+    pg->active = true; pg->is_nccl = true; pg->owner = st; pg->world_size = 2; pg->rank = 0; pg->pg_id = 0;
+    pg->timeout_ms = 100; pg->nccl_comm = (ncclComm_t)(uintptr_t)0x1;
+    RtDmaChan *c = &g_dma[0];
+    memset(c, 0, sizeof(*c));
+    c->map = (uint8_t *)ctl_mem; c->dev = (CUdeviceptr)(uintptr_t)ctl_mem; c->scratch = (CUdeviceptr)(uintptr_t)dev;
+    c->stage = dev + (1u << 15);
+    c->state = RT_DMA_READY; c->gen = g_dist_close_gen[0]; c->st = st; c->W = 2; c->rank = 0; c->node = -1;
+    char code[64] = {0}, err[256] = {0};
+    int ready = 0;
+    bool ok1 = rt_dma_cp_prepare(st, 0, 4096, 4096, &ready, code, err, sizeof(err)) && ready == 1;
+    RtDmaCtl *ctl = rt_dma_ctl(c);
+    ctl->cp_dkv_rdy[0] = 3; ctl->cp_dkv_dn[0][0] = 2; ctl->cp_dkv_dn[1][0] = 3;
+    bool ok2 = rt_dma_cp_prepare(st, 0, 65536, 65536, &ready, code, err, sizeof(err)) && ready == 1;
+    st_check(ok1 && ok2 && ctl->cp_dkv_rdy[0] == 3 && ctl->cp_dkv_dn[0][0] == 2 && ctl->cp_dkv_dn[1][0] == 3 &&
+             !atomic_load(&c->cp_fault), "SHM_CP_PREPARE re-prepare keeps the CP wait semaphores armed");
+    rt_dma_cp_free(st, c, true);
+    st_check(ctl->cp_dkv_rdy[0] == UINT64_MAX / 2u && ctl->cp_dkv_dn[1][0] == UINT64_MAX / 2u,
+             "CP teardown releases the CP wait semaphores");
+    g_dma[0] = saved_c;
+    g_dist_groups[0] = saved_pg;
+    g_rt_reg_owner = prev_owner;
+    g_osg = saved_osg;
+    g_nccl = saved_nccl;
+    free(ctl_mem);
+    free(dev);
+    free(st);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--dlopen") == 0) return st_dlopen_host(argv[2]);
     st_check(alien_ml_ffi_abi_version() == RT_FFI_ABI_VERSION, "ABI version");
@@ -4635,6 +4795,8 @@ int main(int argc, char **argv) {
     st_dlpack_edges();
     st_dlpack_race();
     st_shm_verbs();
+    st_dma_rl_guards();
+    st_dma_cp_reprepare_keeps_waits();
     st_aba();
     st_session_id_limit();
     st_sigbus();
