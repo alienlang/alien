@@ -626,17 +626,24 @@
          (_ (type-err cx fid 1 "a string"))))
       (_ (type-err cx fid 0 "a string"))))
 
-  ;; join: glue between the strings of an array.
+  ;; join: glue between the strings of an array, checking output size and step budget before joining.
   (def- fn-join ((cx Cx) (g jp/JVal) (a jp/JVal) (s i64)) -> ER
     (match g
       ((jp/JStr glue)
        (match a
          ((jp/JArr xs)
           (bind ((parts (list str)) (bytes i64) (ok bool)) (str-parts xs 0 nil 0)
-            (cond
-              ((not ok) (type-err cx 6 1 "an array of strings"))
-              ((fx> (fx+ bytes (fx* (len glue) (len xs))) 67108864) (err cx "jmespath: invalid-value: join result exceeds 64 MiB"))
-              (t (values (jp/JStr (string-join parts glue)) (fx- s (fx+ (len xs) (fxshr bytes 6))) "")))))
+            (let* ((seps (if (fx> (len xs) 1) (fx- (len xs) 1) 0))
+                   (total (if (or (fx> bytes 67108864)
+                                  (and (fx> seps 0) (fx> (len glue) (fx/ (fx- 67108864 bytes) seps))))
+                            67108865
+                            (fx+ bytes (fx* (len glue) seps))))
+                   (cost (fx+ (len xs) (fxshr total 6))))
+              (cond
+                ((not ok) (type-err cx 6 1 "an array of strings"))
+                ((fx> total 67108864) (err cx "jmespath: invalid-value: join result exceeds 64 MiB"))
+                ((fx> cost s) (out-of-steps cx))
+                (t (values (jp/JStr (string-join parts glue)) (fx- s cost) ""))))))
          (_ (type-err cx 6 1 "an array of strings"))))
       (_ (type-err cx 6 0 "a string"))))
 
