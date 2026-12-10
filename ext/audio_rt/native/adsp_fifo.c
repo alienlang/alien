@@ -5,7 +5,7 @@
 
 int adsp_fifo_init(struct adsp_spsc_fifo *f, float *backing, uint32_t cap_frames, uint32_t chans) {
   if (!f || !backing || cap_frames < 2u || (cap_frames & (cap_frames - 1u)) != 0u ||
-      chans == 0u || chans > 32u) {
+      chans == 0u || chans > 32u || (size_t)cap_frames > (SIZE_MAX / sizeof(float)) / (size_t)chans) {
     return -1;
   }
   f->buf = backing;
@@ -24,12 +24,14 @@ void adsp_fifo_reset(struct adsp_spsc_fifo *f) {
 }
 
 uint32_t adsp_fifo_avail_read(const struct adsp_spsc_fifo *f) {
+  if (!f) return 0u;
   uint32_t wr = __atomic_load_n(&f->wr_idx, __ATOMIC_ACQUIRE);
   uint32_t rd = __atomic_load_n(&f->rd_idx, __ATOMIC_RELAXED);
   return wr - rd;
 }
 
 uint32_t adsp_fifo_avail_write(const struct adsp_spsc_fifo *f) {
+  if (!f) return 0u;
   uint32_t wr = __atomic_load_n(&f->wr_idx, __ATOMIC_RELAXED);
   uint32_t rd = __atomic_load_n(&f->rd_idx, __ATOMIC_ACQUIRE);
   uint32_t used = wr - rd;
@@ -37,7 +39,7 @@ uint32_t adsp_fifo_avail_write(const struct adsp_spsc_fifo *f) {
 }
 
 uint32_t adsp_fifo_push(struct adsp_spsc_fifo *f, const float *src, uint32_t n_frames) {
-  if (!f || !src || n_frames == 0u) return 0u;
+  if (!f || !f->buf || !src || n_frames == 0u) return 0u;
   uint32_t wr = __atomic_load_n(&f->wr_idx, __ATOMIC_RELAXED);
   uint32_t rd = __atomic_load_n(&f->rd_idx, __ATOMIC_ACQUIRE);
   uint32_t used = wr - rd;
@@ -58,7 +60,7 @@ uint32_t adsp_fifo_push(struct adsp_spsc_fifo *f, const float *src, uint32_t n_f
 }
 
 uint32_t adsp_fifo_pop(struct adsp_spsc_fifo *f, float *dst, uint32_t n_frames) {
-  if (!f || n_frames == 0u) return 0u;
+  if (!f || !f->buf || n_frames == 0u) return 0u;
   uint32_t wr = __atomic_load_n(&f->wr_idx, __ATOMIC_ACQUIRE);
   uint32_t rd = __atomic_load_n(&f->rd_idx, __ATOMIC_RELAXED);
   uint32_t avail = wr - rd;
