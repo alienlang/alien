@@ -4003,7 +4003,10 @@ fn xa_rt_adler32_x64_ir() -> Val {
 
 /// Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 pub fn xa_x64_media_leaf_ir(fname: Val) -> Val {
-    if (fname == "rt_media_hw_probe") {
+    let r4 = xa_x64_r4_media_leaf_ir(fname);
+    if (!r4.is_none()) {
+        r4
+    } else if (fname == "rt_media_hw_probe") {
         xa_rt_media_probe_x64_ir()
     } else if (fname == "rt_crc32_ieee_hw") {
         xa_rt_crc32_ieee_x64_ir()
@@ -4029,7 +4032,7 @@ fn xa_md_rebase_lbls(ir: Val, base: Val, acc: Val) -> Val {
 
 /// Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 pub fn xa_x64_compile_media_leaf(fname: Val, cmod: Val) -> Val {
-    let bl = xa_be_x64_reserve_blk_lbls(16, cmod);
+    let bl = xa_be_x64_reserve_blk_lbls(32, cmod);
     let base = head(bl);
     let cmod2 = tail(bl);
     let ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, None);

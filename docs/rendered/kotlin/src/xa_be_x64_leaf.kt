@@ -4801,7 +4801,11 @@ private fun xaRtAdler32X64Ir(): Any? {
 
 // Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 fun xaX64MediaLeafIr(fname: Any?): Any? {
+    val r4 = xaX64R4MediaLeafIr(fname)
     when {
+        r4 != null -> {
+            return r4
+        }
         fname == "rt_media_hw_probe" -> {
             return xaRtMediaProbeX64Ir()
         }
@@ -4843,7 +4847,7 @@ private fun xaMdRebaseLbls(ir: Any?, base: Any?, acc: Any?): Any? {
 
 // Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 fun xaX64CompileMediaLeaf(fname: Any?, cmod: Any?): Any? {
-    val bl = xaBeX64ReserveBlkLbls(16L, cmod)
+    val bl = xaBeX64ReserveBlkLbls(32L, cmod)
     val base = bl.first
     val cmod2 = bl.second
     val ir = xaMdRebaseLbls(xaX64MediaLeafIr(fname), base, null)

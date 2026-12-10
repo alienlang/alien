@@ -4097,7 +4097,10 @@ function xaRtAdler32X64Ir() {
 
 /** Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name. */
 function xaX64MediaLeafIr(fname) {
-  if (al_equal(fname, "rt_media_hw_probe")) {
+  const r4 = xaX64R4MediaLeafIr(fname);
+  if ((!(r4 === null))) {
+    return r4;
+  } else if (al_equal(fname, "rt_media_hw_probe")) {
     return xaRtMediaProbeX64Ir();
   } else if (al_equal(fname, "rt_crc32_ieee_hw")) {
     return xaRtCrc32IeeeX64Ir();
@@ -4123,7 +4126,7 @@ function xaMdRebaseLbls(ir, base, acc) {
 
 /** Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide. */
 function xaX64CompileMediaLeaf(fname, cmod) {
-  const bl = xaBeX64ReserveBlkLbls(16n, cmod);
+  const bl = xaBeX64ReserveBlkLbls(32n, cmod);
   const base = head(bl);
   const cmod2 = tail(bl);
   const ir = xaMdRebaseLbls(xaX64MediaLeafIr(fname), base, null);

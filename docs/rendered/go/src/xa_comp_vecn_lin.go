@@ -1275,7 +1275,10 @@ func xaVlinSvSetSubtag(rtn any) any {
 		return 136
 	} else if (alEqual(rtn, "rt_b_f32_vec_set") || alEqual(rtn, "rt_fbip_f32_vec_set")) {
 		return 88
-	} else if (alEqual(rtn, "rt_b_i32_vec_set") || alEqual(rtn, "rt_fbip_i32_vec_set")) {
+	} else if (alEqual(rtn, "rt_b_i32_vec_set") ||
+		alEqual(rtn, "rt_fbip_i32_vec_set") ||
+		alEqual(rtn, "rt_b_u8_vec_resample_h") ||
+		alEqual(rtn, "rt_fbip_u8_vec_resample_h")) {
 		return 184
 	} else if (alEqual(rtn, "rt_b_u8_vec_set") ||
 		alEqual(rtn, "rt_fbip_u8_vec_set") ||
@@ -1290,7 +1293,19 @@ func xaVlinSvSetSubtag(rtn any) any {
 		alEqual(rtn, "rt_b_u8_vec_fill") ||
 		alEqual(rtn, "rt_fbip_u8_vec_fill") ||
 		alEqual(rtn, "rt_b_secret_slot_aead_seal_into") ||
-		alEqual(rtn, "rt_fbip_secret_slot_aead_seal_into")) {
+		alEqual(rtn, "rt_fbip_secret_slot_aead_seal_into") ||
+		alEqual(rtn, "rt_b_u8_vec_lut256") ||
+		alEqual(rtn, "rt_fbip_u8_vec_lut256") ||
+		alEqual(rtn, "rt_b_u8_vec_swizzle4") ||
+		alEqual(rtn, "rt_fbip_u8_vec_swizzle4") ||
+		alEqual(rtn, "rt_b_u8_vec_deinterleave") ||
+		alEqual(rtn, "rt_fbip_u8_vec_deinterleave") ||
+		alEqual(rtn, "rt_b_u8_vec_interleave") ||
+		alEqual(rtn, "rt_fbip_u8_vec_interleave") ||
+		alEqual(rtn, "rt_b_u8_vec_macc_u8") ||
+		alEqual(rtn, "rt_fbip_u8_vec_macc_u8") ||
+		alEqual(rtn, "rt_b_u8_vec_resample_v16") ||
+		alEqual(rtn, "rt_fbip_u8_vec_resample_v16")) {
 		return 248
 	} else if (alEqual(rtn, "rt_b_vec_set") || alEqual(rtn, "rt_fbip_vec_set")) {
 		return 104

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 75 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -580,9 +580,25 @@ def xa_word_rt_kind(rtn):
         "rt_b_u8_vec_fill",
         "rt_fbip_u8_vec_fill",
         "rt_b_secret_slot_aead_seal_into",
-        "rt_fbip_secret_slot_aead_seal_into"
+        "rt_fbip_secret_slot_aead_seal_into",
+        "rt_b_u8_vec_byte_op",
+        "rt_fbip_u8_vec_byte_op",
+        "rt_b_u8_vec_lut256",
+        "rt_fbip_u8_vec_lut256",
+        "rt_b_u8_vec_swizzle4",
+        "rt_fbip_u8_vec_swizzle4",
+        "rt_b_u8_vec_deinterleave",
+        "rt_fbip_u8_vec_deinterleave",
+        "rt_b_u8_vec_interleave",
+        "rt_fbip_u8_vec_interleave",
+        "rt_b_u8_vec_macc_u8",
+        "rt_fbip_u8_vec_macc_u8",
+        "rt_b_u8_vec_resample_v16",
+        "rt_fbip_u8_vec_resample_v16"
     )):
         return "u8-vec"
+    elif al_truthy(xa_str_in(rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h")):
+        return "i32-vec"
     elif al_truthy(xa_word_strbuf_rt_p(rtn)):
         return "strbuf"
     else:
@@ -607,7 +623,7 @@ def xa_word_strbuf_rt_p(rtn):
 # fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 def xa_word_rt_kind_fact(rtn):
     k = xa_word_rt_kind(rtn)
-    if (al_equal(k, "vec") or al_equal(k, "strbuf") or al_equal(k, "u8-vec")):
+    if (al_equal(k, "vec") or al_equal(k, "strbuf") or al_equal(k, "u8-vec") or al_equal(k, "i32-vec")):
         return ["kind", k]
     else:
         return None
@@ -655,6 +671,13 @@ def xa_word_rt_nogc_p(rtn):
                     "rt_media_hw_probe",
                     "rt_crc32_ieee_hw",
                     "rt_adler32_hw",
+                    "rt_r4_byte_op_hw",
+                    "rt_r4_swizzle4_hw",
+                    "rt_r4_deinterleave_hw",
+                    "rt_r4_interleave_hw",
+                    "rt_r4_macc_u8_hw",
+                    "rt_r4_resample_h_hw",
+                    "rt_r4_resample_v16_hw",
                     "rt_b_crc32_ieee_str",
                     "rt_b_crc32_ieee_u8_vec",
                     "rt_b_adler32_update",
@@ -776,7 +799,7 @@ def xa_word_rt_arity3_p(rtn):
     )
 
 # Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
-# and u8-vec-copy.
+# u8-vec-copy, and R4 5-arg hardware leaves.
 def xa_word_rt_arity5_p(rtn):
     return xa_str_in(
         rtn,
@@ -786,7 +809,48 @@ def xa_word_rt_arity5_p(rtn):
         "rt_b_u8_vec_copy",
         "rt_fbip_u8_vec_copy",
         "rt_b_u8_vec_eq_range",
-        "rt_keccak1x_absorb_avx512"
+        "rt_keccak1x_absorb_avx512",
+        "rt_r4_swizzle4_hw",
+        "rt_r4_macc_u8_hw"
+    )
+
+# Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves.
+def xa_word_rt_arity6_p(rtn):
+    return xa_str_in(
+        rtn,
+        "rt_b_u8_vec_lut256",
+        "rt_fbip_u8_vec_lut256",
+        "rt_b_u8_vec_swizzle4",
+        "rt_fbip_u8_vec_swizzle4",
+        "rt_r4_byte_op_hw",
+        "rt_r4_deinterleave_hw",
+        "rt_r4_interleave_hw",
+        "rt_r4_resample_h_hw",
+        "rt_r4_resample_v16_hw"
+    )
+
+# Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave.
+def xa_word_rt_arity7_p(rtn):
+    return xa_str_in(
+        rtn,
+        "rt_b_u8_vec_deinterleave",
+        "rt_fbip_u8_vec_deinterleave",
+        "rt_b_u8_vec_interleave",
+        "rt_fbip_u8_vec_interleave"
+    )
+
+# Runtime labels taking exactly eight arguments for the backend ABI descriptors: R4 8-arg builtins.
+def xa_word_rt_arity8_p(rtn):
+    return xa_str_in(
+        rtn,
+        "rt_b_u8_vec_byte_op",
+        "rt_fbip_u8_vec_byte_op",
+        "rt_b_u8_vec_macc_u8",
+        "rt_fbip_u8_vec_macc_u8",
+        "rt_b_u8_vec_resample_h",
+        "rt_fbip_u8_vec_resample_h",
+        "rt_b_u8_vec_resample_v16",
+        "rt_fbip_u8_vec_resample_v16"
     )
 
 # Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the

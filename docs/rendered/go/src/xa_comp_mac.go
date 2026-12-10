@@ -1954,6 +1954,22 @@ func xaBuiltinInfoU8(name any) any {
 		return []any{4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"}
 	} else if alEqual(name, "u8-vec-eq-range") {
 		return []any{5, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range"}
+	} else if alEqual(name, "u8-vec-byte-op") {
+		return []any{8, "rt_b_u8_vec_byte_op", "rt_clo_u8_vec_byte_op"}
+	} else if alEqual(name, "u8-vec-lut256") {
+		return []any{6, "rt_b_u8_vec_lut256", "rt_clo_u8_vec_lut256"}
+	} else if alEqual(name, "u8-vec-swizzle4") {
+		return []any{6, "rt_b_u8_vec_swizzle4", "rt_clo_u8_vec_swizzle4"}
+	} else if alEqual(name, "u8-vec-deinterleave") {
+		return []any{7, "rt_b_u8_vec_deinterleave", "rt_clo_u8_vec_deinterleave"}
+	} else if alEqual(name, "u8-vec-interleave") {
+		return []any{7, "rt_b_u8_vec_interleave", "rt_clo_u8_vec_interleave"}
+	} else if alEqual(name, "u8-vec-macc-u8") {
+		return []any{8, "rt_b_u8_vec_macc_u8", "rt_clo_u8_vec_macc_u8"}
+	} else if alEqual(name, "u8-vec-resample-h") {
+		return []any{8, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h"}
+	} else if alEqual(name, "u8-vec-resample-v16") {
+		return []any{8, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16"}
 	} else if alEqual(name, "u8-vec-find") {
 		return []any{3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"}
 	} else if alEqual(name, "u8-vec-sum") {
@@ -4539,6 +4555,7 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 4) && alEqual(hname, "i32-vec-filter-sel")) ||
 				(alEqual(argc, 5) && alTruthy(xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) ||
 				(alEqual(argc, 7) && alEqual(hname, "i32-vec-pack-cond")) ||
+				(alEqual(argc, 8) && alEqual(hname, "u8-vec-resample-h")) ||
 				(alEqual(argc, 10) && alEqual(hname, "f32-vec-rng-select"))) {
 				return "i32-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "u8-vec-from-list")) ||
@@ -4556,8 +4573,11 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 4) && alEqual(hname, "u8-vec-fill")) ||
 				(alEqual(argc, 5) &&
 					alTruthy(xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) ||
-				(alEqual(argc, 8) && alEqual(hname, "u8-vec-blit-2d")) ||
-				(alEqual(argc, 6) && alEqual(hname, "f64-vec-mask-filter"))) {
+				(alEqual(argc, 6) &&
+					alTruthy(xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4"))) ||
+				(alEqual(argc, 7) && alTruthy(xaStrIn(hname, "u8-vec-deinterleave", "u8-vec-interleave"))) ||
+				(alEqual(argc, 8) &&
+					alTruthy(xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16")))) {
 				return "u8-vec"
 			} else if (alEqual(argc, 2) && alEqual(hname, "ffi-read-cstr")) {
 				return "opt:str"

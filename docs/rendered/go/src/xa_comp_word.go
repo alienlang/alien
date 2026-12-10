@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 75 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -653,8 +653,24 @@ func xaWordRtKind(rtn any) any {
 		"rt_fbip_u8_vec_fill",
 		"rt_b_secret_slot_aead_seal_into",
 		"rt_fbip_secret_slot_aead_seal_into",
+		"rt_b_u8_vec_byte_op",
+		"rt_fbip_u8_vec_byte_op",
+		"rt_b_u8_vec_lut256",
+		"rt_fbip_u8_vec_lut256",
+		"rt_b_u8_vec_swizzle4",
+		"rt_fbip_u8_vec_swizzle4",
+		"rt_b_u8_vec_deinterleave",
+		"rt_fbip_u8_vec_deinterleave",
+		"rt_b_u8_vec_interleave",
+		"rt_fbip_u8_vec_interleave",
+		"rt_b_u8_vec_macc_u8",
+		"rt_fbip_u8_vec_macc_u8",
+		"rt_b_u8_vec_resample_v16",
+		"rt_fbip_u8_vec_resample_v16",
 	)) {
 		return "u8-vec"
+	} else if alTruthy(xaStrIn(rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h")) {
+		return "i32-vec"
 	} else if alTruthy(xaWordStrbufRtP(rtn)) {
 		return "strbuf"
 	} else {
@@ -687,7 +703,7 @@ func xaWordStrbufRtP(rtn any) any {
 // fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 func xaWordRtKindFact(rtn any) any {
 	k := xaWordRtKind(rtn)
-	if (alEqual(k, "vec") || alEqual(k, "strbuf") || alEqual(k, "u8-vec")) {
+	if (alEqual(k, "vec") || alEqual(k, "strbuf") || alEqual(k, "u8-vec") || alEqual(k, "i32-vec")) {
 		return []any{"kind", k}
 	} else {
 		return nil
@@ -741,6 +757,13 @@ func xaWordRtNogcP(rtn any) any {
 								"rt_media_hw_probe",
 								"rt_crc32_ieee_hw",
 								"rt_adler32_hw",
+								"rt_r4_byte_op_hw",
+								"rt_r4_swizzle4_hw",
+								"rt_r4_deinterleave_hw",
+								"rt_r4_interleave_hw",
+								"rt_r4_macc_u8_hw",
+								"rt_r4_resample_h_hw",
+								"rt_r4_resample_v16_hw",
 								"rt_b_crc32_ieee_str",
 								"rt_b_crc32_ieee_u8_vec",
 								"rt_b_adler32_update",
@@ -882,7 +905,7 @@ func xaWordRtArity3P(rtn any) any {
 }
 
 // Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
-// and u8-vec-copy.
+// u8-vec-copy, and R4 5-arg hardware leaves.
 func xaWordRtArity5P(rtn any) any {
 	return xaStrIn(
 		rtn,
@@ -893,6 +916,50 @@ func xaWordRtArity5P(rtn any) any {
 		"rt_fbip_u8_vec_copy",
 		"rt_b_u8_vec_eq_range",
 		"rt_keccak1x_absorb_avx512",
+		"rt_r4_swizzle4_hw",
+		"rt_r4_macc_u8_hw",
+	)
+}
+
+// Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves.
+func xaWordRtArity6P(rtn any) any {
+	return xaStrIn(
+		rtn,
+		"rt_b_u8_vec_lut256",
+		"rt_fbip_u8_vec_lut256",
+		"rt_b_u8_vec_swizzle4",
+		"rt_fbip_u8_vec_swizzle4",
+		"rt_r4_byte_op_hw",
+		"rt_r4_deinterleave_hw",
+		"rt_r4_interleave_hw",
+		"rt_r4_resample_h_hw",
+		"rt_r4_resample_v16_hw",
+	)
+}
+
+// Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave.
+func xaWordRtArity7P(rtn any) any {
+	return xaStrIn(
+		rtn,
+		"rt_b_u8_vec_deinterleave",
+		"rt_fbip_u8_vec_deinterleave",
+		"rt_b_u8_vec_interleave",
+		"rt_fbip_u8_vec_interleave",
+	)
+}
+
+// Runtime labels taking exactly eight arguments for the backend ABI descriptors: R4 8-arg builtins.
+func xaWordRtArity8P(rtn any) any {
+	return xaStrIn(
+		rtn,
+		"rt_b_u8_vec_byte_op",
+		"rt_fbip_u8_vec_byte_op",
+		"rt_b_u8_vec_macc_u8",
+		"rt_fbip_u8_vec_macc_u8",
+		"rt_b_u8_vec_resample_h",
+		"rt_fbip_u8_vec_resample_h",
+		"rt_b_u8_vec_resample_v16",
+		"rt_fbip_u8_vec_resample_v16",
 	)
 }
 

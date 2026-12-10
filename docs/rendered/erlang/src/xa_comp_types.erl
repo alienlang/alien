@@ -1897,12 +1897,78 @@ xa_typ_builtin_vec3_arg(Hn, Argc, Idx) ->
                                                             true -> "u8-vec";
                                                             false -> 1
                                                         end;
-                                                        false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-blit-2d")) of
-                                                            true -> case ((Idx =:= 0) orelse (Idx =:= 3)) of
+                                                        false -> case ((Argc =:= 6) andalso (Hn =:= "u8-vec-lut256")) of
+                                                            true -> case ((Idx =:= 0) orelse (Idx =:= 2) orelse (Idx =:= 4)) of
                                                                 true -> "u8-vec";
                                                                 false -> 1
                                                             end;
-                                                            false -> nil
+                                                            false -> case ((Argc =:= 6) andalso (Hn =:= "u8-vec-swizzle4")) of
+                                                                true -> case ((Idx =:= 0) orelse (Idx =:= 2)) of
+                                                                    true -> "u8-vec";
+                                                                    false -> 1
+                                                                end;
+                                                                false -> case ((Argc =:= 7) andalso (Hn =:= "u8-vec-deinterleave")) of
+                                                                    true -> case ((Idx =:= 0) orelse (Idx =:= 3)) of
+                                                                        true -> "u8-vec";
+                                                                        false -> 1
+                                                                    end;
+                                                                    false -> case ((Argc =:= 7) andalso (Hn =:= "u8-vec-interleave")) of
+                                                                        true -> case ((Idx =:= 0) orelse (Idx =:= 2)) of
+                                                                            true -> "u8-vec";
+                                                                            false -> 1
+                                                                        end;
+                                                                        false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-blit-2d")) of
+                                                                            true -> case ((Idx =:= 0) orelse (Idx =:= 3)) of
+                                                                                true -> "u8-vec";
+                                                                                false -> 1
+                                                                            end;
+                                                                            false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-byte-op")) of
+                                                                                true -> case (Idx =:= 1) of
+                                                                                    true -> "u8-vec";
+                                                                                    false -> case ((Idx =:= 3) orelse (Idx =:= 5)) of
+                                                                                        true -> 0;
+                                                                                        false -> 1
+                                                                                    end
+                                                                                end;
+                                                                                false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-macc-u8")) of
+                                                                                    true -> case (Idx =:= 1) of
+                                                                                        true -> 1;
+                                                                                        false -> case ((Idx =:= 6) orelse (Idx =:= 7)) of
+                                                                                            true -> "i64-vec";
+                                                                                            false -> "u8-vec"
+                                                                                        end
+                                                                                    end;
+                                                                                    false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-resample-h")) of
+                                                                                        true -> case (Idx =:= 0) of
+                                                                                            true -> "i32-vec";
+                                                                                            false -> case (Idx =:= 2) of
+                                                                                                true -> "u8-vec";
+                                                                                                false -> case ((Idx =:= 1) orelse (Idx =:= 3)) of
+                                                                                                    true -> 1;
+                                                                                                    false -> "i64-vec"
+                                                                                                end
+                                                                                            end
+                                                                                        end;
+                                                                                        false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-resample-v16")) of
+                                                                                            true -> case (Idx =:= 0) of
+                                                                                                true -> "u8-vec";
+                                                                                                false -> case (Idx =:= 2) of
+                                                                                                    true -> "i32-vec";
+                                                                                                    false -> case ((Idx =:= 1) orelse (Idx =:= 3)) of
+                                                                                                        true -> 1;
+                                                                                                        false -> "i64-vec"
+                                                                                                    end
+                                                                                                end
+                                                                                            end;
+                                                                                            false -> nil
+                                                                                        end
+                                                                                    end
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
