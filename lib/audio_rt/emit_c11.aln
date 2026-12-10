@@ -17,6 +17,7 @@
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.xfade :as xf)
+  (import audio_rt.opt_licm :as opt)
   (import audio_rt.emit_c11_rt :as rt)
 
   ;; Format a signed 32-bit integer safely as a C11 int32_t literal (avoiding -2147483648 negation warnings).
@@ -382,16 +383,54 @@
   (def- emit-void-ins ((i i64) (n i64) (acc str)) -> str
     (if (fx>= i n) acc (emit-void-ins (fx+ i 1) n (cat acc "  (void)in_p" (str i) ";\n"))))
 
-  ;; Emit one static step function `_adsp_i_step_<si><suf>`.
+  ;; Return `(hoist . body)` for step `si` when it is a non-crossfaded `SKFrame` step, else `(nil . body)`.
+  (def- c11-step-licm ((p sc/Program) (st ir/Step) (si i64)) -> (pair (list ir/Stmt) (list ir/Stmt))
+    (if (and (equal (ir/step-kind st) (ir/SKFrame)) (null (sc/step-xf-bank p si)))
+      (opt/step-split-licm (sc/program-kernel p) st)
+      (cons nil (ir/step-body st))))
+
+  ;; Emit struct fields `<c-ty> <c-var>;` for hoisted `SLet` statements.
+  (def- emit-hoist-fields ((hs (list ir/Stmt)) (acc str)) -> str
+    (if (null hs) acc
+      (match (car hs)
+        ((ir/SLet nm ty _) (emit-hoist-fields (cdr hs) (cat acc "  " (c-ty ty) " " (c-var nm) ";\n")))
+        (_ (emit-hoist-fields (cdr hs) acc)))))
+
+  ;; Emit `_h-><var> = <var>;` assignments at end of `_adsp_i_hoist_<si>`.
+  (def- emit-hoist-stores ((hs (list ir/Stmt)) (acc str)) -> str
+    (if (null hs) acc
+      (match (car hs)
+        ((ir/SLet nm _ _) (emit-hoist-stores (cdr hs) (cat acc "  _h->" (c-var nm) " = " (c-var nm) ";\n")))
+        (_ (emit-hoist-stores (cdr hs) acc)))))
+
+  ;; Emit `<c-ty> <var> = _h-><var>;` reloads at top of `_adsp_i_step_<si>`.
+  (def- emit-hoist-loads ((hs (list ir/Stmt)) (acc str)) -> str
+    (if (null hs) acc
+      (match (car hs)
+        ((ir/SLet nm ty _)
+         (emit-hoist-loads (cdr hs) (cat acc "  " (c-ty ty) " " (c-var nm) " = _h->" (c-var nm) "; (void)" (c-var nm) ";\n")))
+        (_ (emit-hoist-loads (cdr hs) acc)))))
+
+  ;; Emit one static step function `_adsp_i_step_<si><suf>` (plus optional segment-level LICM struct/helper).
   (def- emit-one-step ((p sc/Program) (st ir/Step) (si i64) (suf str)) -> str
     (let* ((is-f (equal (ir/step-kind st) (ir/SKFrame)))
            (ins (if is-f (ir/step-ins st) 0))
            (outs (if is-f (ir/step-outs st) 0))
-           (sig (cat "static void _adsp_i_step_" (str si) suf "(uint8_t *slab"
+           (sp (if (equal suf "") (c11-step-licm p st si) (cons nil (ir/step-body st))))
+           (hs (car sp)) (bd (cdr sp))
+           (has-h (not (null hs)))
+           (hdef (if has-h
+                   (cat "typedef struct {\n" (emit-hoist-fields hs "") "} _adsp_h_" (str si) ";\n"
+                        "ADSP_FN void _adsp_i_hoist_" (str si) "(uint8_t *slab, _adsp_h_" (str si) " *_h) {\n"
+                        "  (void)slab;\n" (emit-stmts p si hs "  " "") (emit-hoist-stores hs "") "}\n\n")
+                   ""))
+           (hparam (if has-h (cat ", const _adsp_h_" (str si) " *_h") ""))
+           (squal (if has-h "ADSP_FN void" "static void"))
+           (sig (cat squal " _adsp_i_step_" (str si) suf "(uint8_t *slab" hparam
                      (emit-step-params 0 ins nil "") (emit-step-params 0 outs t "") ") {\n"))
-           (dls (emit-delay-locals p (used-delays-stmts (ir/step-body st) nil) "")))
-      (cat sig "  (void)slab;\n" (emit-void-ins 0 ins "") dls
-           (emit-stmts p si (ir/step-body st) "  " "") "}\n\n")))
+           (dls (emit-delay-locals p (used-delays-stmts bd nil) "")))
+      (cat hdef sig "  (void)slab;\n" (emit-void-ins 0 ins "") (emit-hoist-loads hs "") dls
+           (emit-stmts p si bd "  " "") "}\n\n")))
 
   ;; Emit all step functions in order (plus `_xf` Instance B clones for crossfading banks).
   (def- emit-all-steps ((p sc/Program) (sts (list ir/Step)) (si i64) (acc str)) -> str
@@ -969,6 +1008,14 @@
         (cat acc "        adsp_wr_f32(slab, " hoff "u + ((size_t)" (str (fx* c hw))
              "u + (size_t)_hp) * 4u, s" (str si) "_i" (str c) ");\n"))))
 
+  ;; Emit segment-start LICM struct initializations `_adsp_h_<si> _h_<si>; _adsp_i_hoist_<si>(slab, &_h_<si>);`.
+  (def- emit-seg-hoists ((p sc/Program) (sts (list ir/Step)) (si i64) (acc str)) -> str
+    (if (null sts) acc
+      (let ((hs (car (c11-step-licm p (car sts) si))))
+        (emit-seg-hoists p (cdr sts) (fx+ si 1)
+          (if (null hs) acc
+            (cat acc "    _adsp_h_" (str si) " _h_" (str si) "; _adsp_i_hoist_" (str si) "(slab, &_h_" (str si) ");\n"))))))
+
   ;; Emit frame-step calls inside the inner segment loop (including dual-instance crossfade mix & history write).
   (def- emit-frame-calls ((p sc/Program) (sts (list ir/Step)) (sws (list (list sc/Wire))) (si i64) (acc str)) -> str
     (if (null sts) acc
@@ -1004,10 +1051,11 @@
                       "        adsp_wr_i32(slab, " boff "u + 8u, (int32_t)(_pr + 1u));\n"
                       "      }\n"
                       hist-code)))
-             (emit-frame-calls p (cdr sts) (cdr sws) (fx+ si 1)
-               (cat acc (emit-out-decls si 0 (ir/step-outs st) "")
-                    "      _adsp_i_step_" (str si) "(slab" (emit-wire-args (car sws) "")
-                    (emit-out-ptrs si 0 (ir/step-outs st) "") ");\n"))))
+             (let ((harg (if (null (car (c11-step-licm p st si))) "" (cat ", &_h_" (str si)))))
+               (emit-frame-calls p (cdr sts) (cdr sws) (fx+ si 1)
+                 (cat acc (emit-out-decls si 0 (ir/step-outs st) "")
+                      "      _adsp_i_step_" (str si) "(slab" harg (emit-wire-args (car sws) "")
+                      (emit-out-ptrs si 0 (ir/step-outs st) "") ");\n")))))
           (_ (emit-frame-calls p (cdr sts) (cdr sws) (fx+ si 1) acc))))))
 
   ;; Emit canonicalized output writes to `_adsp_io_out` for `out-wires`.
@@ -1046,35 +1094,61 @@
                     (str (fx- per 1)) "); uint32_t _rem = " (str per) "u - _c; if (_rem < seg_len) seg_len = _rem; }\n"))))
           (_ (emit-seg-min p (cdr sts) bi ci acc))))))
 
-  ;; Emit per-frame block buffer fill and periodic counter increments inside the frame loop.
-  (def- emit-per-frame-periodic ((p sc/Program) (sts (list ir/Step)) (sws (list (list sc/Wire))) (si i64)
-                                 (bi i64) (ci i64) (acc str)) -> str
+  ;; Emit segment-start hoisted periodic counter loads `_bc_<bi>` / `_cc_<ci>` (clamped to `[0, B-1]`).
+  (def- emit-periodic-pre ((p sc/Program) (sts (list ir/Step)) (bi i64) (ci i64) (acc str)) -> str
     (if (null sts) acc
       (let* ((nd (len (sc/program-delays p)))
              (nb (cnt-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
              (sbase (slab-off p (sc/program-sched p))))
         (match (ir/step-kind (car sts))
           ((ir/SKBlock b)
-           (let* ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4)))
-                  (rns (blk-bufs-of (sc/program-block-bufs p) si))
-                  (fills (emit-blk-fills p rns (car sws) "")))
-             (emit-per-frame-periodic p (cdr sts) (cdr sws) (fx+ si 1) (fx+ bi 1) ci
-               (cat acc "      { uint32_t _bc = (uint32_t)adsp_clamp32(adsp_rd_i32(slab, " (str coff) "u), 0, "
-                    (str (fx- b 1)) ");\n"
-                    fills "        adsp_wr_i32(slab, " (str coff) "u, (int32_t)(_bc + 1u)); }\n"))))
+           (let ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4))))
+             (emit-periodic-pre p (cdr sts) (fx+ bi 1) ci
+               (cat acc "    uint32_t _bc_" (str bi) " = (uint32_t)adsp_clamp32(adsp_rd_i32(slab, " (str coff)
+                    "u), 0, " (str (fx- b 1)) ");\n"))))
           ((ir/SKControl per)
            (let ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4))))
-             (emit-per-frame-periodic p (cdr sts) (cdr sws) (fx+ si 1) bi (fx+ ci 1)
-               (cat acc "      { uint32_t _cc = (uint32_t)adsp_clamp32(adsp_rd_i32(slab, " (str coff) "u), 0, "
-                    (str (fx- per 1)) "); adsp_wr_i32(slab, " (str coff) "u, (int32_t)(_cc + 1u)); }\n"))))
-          (_ (emit-per-frame-periodic p (cdr sts) (cdr sws) (fx+ si 1) bi ci acc))))))
+             (emit-periodic-pre p (cdr sts) bi (fx+ ci 1)
+               (cat acc "    uint32_t _cc_" (str ci) " = (uint32_t)adsp_clamp32(adsp_rd_i32(slab, " (str coff)
+                    "u), 0, " (str (fx- per 1)) ");\n"))))
+          (_ (emit-periodic-pre p (cdr sts) bi ci acc))))))
 
-  ;; Emit buffer stores for one block step's input wires at slot `_bc`.
-  (def- emit-blk-fills ((p sc/Program) (rns (list str)) (ws (list sc/Wire)) (acc str)) -> str
+  ;; Emit segment-end periodic counter stores `_bc_<bi> + seg_len` / `_cc_<ci> + seg_len`.
+  (def- emit-periodic-post ((p sc/Program) (sts (list ir/Step)) (bi i64) (ci i64) (acc str)) -> str
+    (if (null sts) acc
+      (let* ((nd (len (sc/program-delays p)))
+             (nb (cnt-kind (ir/kernel-steps (sc/program-kernel p)) t 0))
+             (sbase (slab-off p (sc/program-sched p))))
+        (match (ir/step-kind (car sts))
+          ((ir/SKBlock _)
+           (let ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd bi)) 4))))
+             (emit-periodic-post p (cdr sts) (fx+ bi 1) ci
+               (cat acc "    adsp_wr_i32(slab, " (str coff) "u, (int32_t)(_bc_" (str bi) " + seg_len));\n"))))
+          ((ir/SKControl _)
+           (let ((coff (fx+ sbase (fx* (fx+ 1 (fx+ nd (fx+ nb ci))) 4))))
+             (emit-periodic-post p (cdr sts) bi (fx+ ci 1)
+               (cat acc "    adsp_wr_i32(slab, " (str coff) "u, (int32_t)(_cc_" (str ci) " + seg_len));\n"))))
+          (_ (emit-periodic-post p (cdr sts) bi ci acc))))))
+
+  ;; Emit per-frame block buffer fills inside the frame loop using hoisted `_bc_<bi> + f_off`.
+  (def- emit-per-frame-periodic ((p sc/Program) (sts (list ir/Step)) (sws (list (list sc/Wire))) (si i64)
+                                 (bi i64) (ci i64) (acc str)) -> str
+    (if (null sts) acc
+      (match (ir/step-kind (car sts))
+        ((ir/SKBlock _)
+         (let* ((rns (blk-bufs-of (sc/program-block-bufs p) si))
+                (fills (emit-blk-fills p bi rns (car sws) "")))
+           (emit-per-frame-periodic p (cdr sts) (cdr sws) (fx+ si 1) (fx+ bi 1) ci (cat acc fills))))
+        ((ir/SKControl _)
+         (emit-per-frame-periodic p (cdr sts) (cdr sws) (fx+ si 1) bi (fx+ ci 1) acc))
+        (_ (emit-per-frame-periodic p (cdr sts) (cdr sws) (fx+ si 1) bi ci acc)))))
+
+  ;; Emit buffer stores for one block step's input wires at hoisted slot `_bc_<bi> + f_off`.
+  (def- emit-blk-fills ((p sc/Program) (bi i64) (rns (list str)) (ws (list sc/Wire)) (acc str)) -> str
     (if (null rns) acc
-      (emit-blk-fills p (cdr rns) (cdr ws)
-        (cat acc "        adsp_wr_f32(slab, " (str (slab-off p (car rns))) "u + (size_t)_bc * 4u, "
-             (emit-wire-val (car ws)) ");\n"))))
+      (emit-blk-fills p bi (cdr rns) (cdr ws)
+        (cat acc "      adsp_wr_f32(slab, " (str (slab-off p (car rns))) "u + (size_t)(_bc_" (str bi)
+             " + f_off) * 4u, " (emit-wire-val (car ws)) ");\n"))))
 
   ;; Emit Phase 2 due block & control step invocations at segment end.
   (def- emit-phase2 ((p sc/Program) (sts (list ir/Step)) (si i64) (bi i64) (ci i64) (acc str)) -> str
@@ -1182,6 +1256,8 @@
         "    }\n"
         (emit-seg-min p sts 0 0 "")
         (emit-seg-min-xf p (sc/program-banks p) (bank-sched-base p) "")
+        (emit-seg-hoists p sts 0 "")
+        (emit-periodic-pre p sts 0 0 "")
         "    for (uint32_t f_off = 0u; f_off < seg_len; f_off++) {\n"
         "      uint32_t fr = seg_start + f_off; (void)fr;\n"
         (emit-frame-calls p sts (sc/program-step-wires p) 0 "")
@@ -1189,6 +1265,7 @@
         (emit-delay-adv p (sc/program-delays p) 0 "")
         (emit-per-frame-periodic p sts (sc/program-step-wires p) 0 0 0 "")
         "    }\n"
+        (emit-periodic-post p sts 0 0 "")
         (emit-phase2-xf p (sc/program-banks p) (bank-sched-base p) "")
         (emit-phase2 p sts 0 0 0 "")
         "    seg_start += seg_len;\n"
