@@ -4557,6 +4557,11 @@ def xa_air_rt_w2p_enc_val_piece_4():
         ],
         [
             sym("if"),
+            [sym("=="), sym("sub"), 64],
+            [sym("progn"), [sym("call-void"), "rt_w2p_enc_abort", sym("est"), 0], [sym("ret")]]
+        ],
+        [
+            sym("if"),
             [sym("=="), sym("sub"), 200],
             [
                 sym("let*"),
@@ -4835,6 +4840,11 @@ def xa_air_rt_w2p_lock_part_14():
             [sym("i64"), sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
+                sym("if"),
+                [sym("!="), [sym("call"), "rt_ext_bytes_prescan_no_host_chk", [sym("val->i64"), sym("v")]], 0],
+                [sym("ret"), 0, 1]
+            ],
+            [
                 sym("let"),
                 [[sym("msg"), sym("i64"), [sym("call"), "rt_w2p_msg_alloc", 0]]],
                 [sym("if"), [sym("=="), sym("msg"), 0], [sym("ret"), 0, 2]],
@@ -4912,7 +4922,7 @@ def xa_air_rt_w2p_lock_part_14():
                 [
                     sym("if"),
                     [sym("=="), sym("ek"), 1],
-                    [sym("call-void"), "rt_prim_oob"],
+                    [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_eb_escape"]],
                     [
                         sym("if"),
                         [sym("=="), sym("ek"), 2],

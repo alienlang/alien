@@ -488,6 +488,8 @@ function xaBeA64RetguardCode(attrs) {
       return 20n;
     } else if (al_equal(k, "raw-i64-struct")) {
       return 21n;
+    } else if (al_equal(k, "ext-bytes")) {
+      return 22n;
     } else {
       return null;
     }

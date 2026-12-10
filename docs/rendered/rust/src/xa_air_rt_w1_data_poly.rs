@@ -9093,6 +9093,16 @@ fn xa_air_rt_w1d_poly_part_18() -> Val {
                         ],
                         vec![
                             sym("if"),
+                            vec![sym("=="), sym("sub"), 64],
+                            vec![
+                                sym("tailcall"),
+                                "rt_w1d_fmt_tag_len",
+                                vec![sym("data"), "rt_d_fmt_eb_pfx"],
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("op_i")], 24]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
                             vec![sym("=="), sym("sub"), 72],
                             vec![
                                 sym("let*"),

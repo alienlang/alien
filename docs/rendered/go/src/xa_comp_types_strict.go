@@ -483,6 +483,7 @@ func xaGtypTpScalarRefP(rk any) any {
 					"sym",
 					"slice",
 					"strbuf",
+					"ext-bytes",
 					"i64-vec",
 					"f64-vec",
 					"f32-vec",
@@ -619,6 +620,7 @@ func xaGtypStructTpSafeLoop(stk any, st0 any, subst any, seen any, n any) any {
 				"sym",
 				"slice",
 				"strbuf",
+				"ext-bytes",
 				"nil",
 				"i64-vec",
 				"f64-vec",
@@ -719,6 +721,8 @@ func xaGtypTpPredKind(bn any) any {
 		return "slice"
 	} else if alEqual(bn, "strbufp") {
 		return "strbuf"
+	} else if alEqual(bn, "ext-bytes-p") {
+		return "ext-bytes"
 	} else if alEqual(bn, "i64-vecp") {
 		return "i64-vec"
 	} else if alEqual(bn, "f64-vecp") {

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 122 fns, 0 structs | 13 effectful]
+% [Alien pure view (erlang) | 130 fns, 0 structs | 18 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
--export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_modlist_sync/1, xat_phase0_t18_selfcheck/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix_host_p/1, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0, xat_t18c_bor_head_p/1, xat_phase0_t18c_borrow_guard/1, xat_t18c_guard_loop/1, xat_phase0_t18c_guard_selfcheck/0]).
+-export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_r2_lint/1, xat_phase0_modlist_sync/1, xat_phase0_t18_selfcheck/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix_host_p/1, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0, xat_t18c_bor_head_p/1, xat_phase0_t18c_borrow_guard/1, xat_t18c_guard_loop/1, xat_phase0_t18c_guard_selfcheck/0]).
 
 %% Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
 xat_phase0_t7_selfcheck() ->
@@ -1714,6 +1714,197 @@ xat_ms_check_all(Root, Want, Srcs) ->
             end
     end.
 
+%% Extract the substring of `txt` for `(routine "<rname>" ...` up to the next `(routine "` or EOF.
+% local
+xat_r2_routine_slice(Txt, Rname) ->
+    Needle = ("(routine \"" ++ (Rname ++ "\"")),
+    S = string_find(Txt, Needle, 0),
+    case (S < 0) of
+        true -> "";
+        false ->
+            E = string_find(Txt, "(routine \"", al_wrap((S + al_len(Needle)))),
+            case (E < 0) of
+                true -> al_sub(Txt, S, al_len(Txt));
+                false -> al_sub(Txt, S, E)
+            end
+    end.
+
+%% Parse a non-negative decimal integer starting at index `i` in `s`, returning `(val . next-i)` or `nil`.
+% local
+xat_r2_parse_nat(S, I, Acc, Any) ->
+    case (I >= al_len(S)) of
+        true ->
+            case al_truthy(Any) of
+                true -> al_cons(Acc, I);
+                false -> nil
+            end;
+        false ->
+            C = al_at(S, I),
+            case ((C >= 48) andalso (C =< 57)) of
+                true -> xat_r2_parse_nat(S, al_wrap((I + 1)), al_wrap((al_wrap((Acc * 10)) + al_wrap((C - 48)))), true);
+                false ->
+                    case al_truthy(Any) of
+                        true -> al_cons(Acc, I);
+                        false -> nil
+                    end
+            end
+    end.
+
+%% Scan all `(+ tc <N>)` raw offsets in `txt` and fail if any 8-byte access overlaps TC+73728..73759.
+% local
+xat_r2_scan_raw_tc_offs(Rel, Txt, Pos) ->
+    Hit = string_find(Txt, "(+ tc ", Pos),
+    case (Hit < 0) of
+        true -> nil;
+        false ->
+            P0 = al_wrap((Hit + 6)),
+            Pr = xat_r2_parse_nat(Txt, P0, 0, nil),
+            case ((not (Pr =:= nil orelse Pr =:= [])) andalso
+                (al_car(Pr) >= 73721) andalso
+                (al_car(Pr) =< 73759)) of
+                true -> (Rel ++ ": raw (+ tc " ++ (al_str(al_car(Pr)) ++ ") overlaps TC+73728..73759 (ext-bytes slots)"));
+                false -> xat_r2_scan_raw_tc_offs(Rel, Txt, P0)
+            end
+    end.
+
+%% Check one file for stale pre-R2 bitmasks and (optionally) forbidden raw `(+ tc N)` overlaps.
+% local
+% !caps: !fs-ro
+xat_r2_kind64_check_file(Root, Rel, ChkTc) ->
+    P = xat_path_join(Root, Rel),
+    Txt = case al_truthy(xat_stat_exists(P)) of
+        true -> read_file(P);
+        false -> ""
+    end,
+    case (al_len(Txt) =:= 0) of
+        true -> nil;
+        false -> case al_truthy(xat_contains(Txt, "38305832")) of
+            true -> (Rel ++ ": stale one-slot bitmask 38305832 (missing kind 64 -> 38306088)");
+            false -> case al_truthy(xat_contains(Txt, "577282104")) of
+                true -> (Rel ++ ": stale ptr-bearing bitmask 577282104 (missing kind 64 -> 577282360)");
+                false -> case al_truthy(xat_contains(Txt, "577282106")) of
+                    true -> (Rel ++ ": stale freeze bitmask 577282106 (missing kind 64 -> 577282362)");
+                    false -> case al_truthy(ChkTc) of
+                        true -> xat_r2_scan_raw_tc_offs(Rel, Txt, 0);
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Verify each `(rel rname token)` entry contains `token` inside that specific routine's body.
+% local
+% !caps: !fs-ro
+xat_r2_check_routines(Root, Specs) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> nil;
+        false ->
+            Sp = al_car(Specs),
+            Rel = al_nth(0, Sp),
+            Rname = al_nth(1, Sp),
+            Tok = al_nth(2, Sp),
+            P = xat_path_join(Root, Rel),
+            Txt = case al_truthy(xat_stat_exists(P)) of
+                true -> read_file(P);
+                false -> ""
+            end,
+            case (al_len(Txt) =:= 0) of
+                true -> xat_r2_check_routines(Root, al_cdr(Specs));
+                false ->
+                    Body = xat_r2_routine_slice(Txt, Rname),
+                    case (al_len(Body) =:= 0) of
+                        true -> (Rel ++ ": missing expected R2 scanner routine " ++ Rname);
+                        false -> case (not al_truthy(xat_contains(Body, Tok))) of
+                            true -> (Rel ++ ": routine " ++ (Rname ++ (" missing kind-64 marker " ++ Tok)));
+                            false -> xat_r2_check_routines(Root, al_cdr(Specs))
+                        end
+                    end
+            end
+    end.
+
+%% Scan the R2 kind-64 inventory files and return the first violation, or nil.
+% local
+% !caps: !fs-ro
+xat_r2_kind64_loop(Root, Files, ChkTc) ->
+    case (Files =:= nil orelse Files =:= []) of
+        true -> nil;
+        false ->
+            E = xat_r2_kind64_check_file(Root, al_car(Files), ChkTc),
+            case (E =:= nil orelse E =:= []) of
+                true -> xat_r2_kind64_loop(Root, al_cdr(Files), ChkTc);
+                false -> E
+            end
+    end.
+
+%% Verify TC+73728..73759 named slots exist in src/xa_air.aln and no other TC slot or raw (+ tc N) overlaps them.
+% local
+% !caps: !fs-ro
+xat_r2_tc_overlap_check(Root) ->
+    AirP = xat_path_join(Root, "src/xa_air.aln"),
+    AirS = case al_truthy(xat_stat_exists(AirP)) of
+        true -> read_file(AirP);
+        false -> ""
+    end,
+    case (al_len(AirS) =:= 0) of
+        true -> nil;
+        false -> case (not (al_truthy(xat_contains(AirS, "\"ext-bytes-owner-id\"")) andalso
+            al_truthy(xat_contains(AirS, "(73728 nil)")) andalso
+            al_truthy(xat_contains(AirS, "\"ext-bytes-tab-ptr\"")) andalso
+            al_truthy(xat_contains(AirS, "(73736 nil)")) andalso
+            al_truthy(xat_contains(AirS, "\"ext-bytes-tab-cap\"")) andalso
+            al_truthy(xat_contains(AirS, "(73744 nil)")) andalso
+            al_truthy(xat_contains(AirS, "\"ext-bytes-live-cnt\"")) andalso
+            al_truthy(xat_contains(AirS, "(73752 nil)")))) of
+            true -> "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions";
+            false -> xat_r2_kind64_loop(
+                Root,
+                [
+                    "src/xa_acr_runtime_core.aln",
+                    "src/xa_acr_runtime.aln",
+                    "src/xa_acr_par.aln",
+                    "src/xa_air_rt_core.aln",
+                    "src/xa_air_rt_w1_sys_gc.aln",
+                    "src/xa_air_rt_w1_sys_gc_b.aln",
+                    "src/xa_air_rt_w2_par.aln",
+                    "src/xa_air_rt_w2_par_lock.aln",
+                    "src/xa_air_rt_w2_par_pool.aln",
+                    "src/xa_air_rt_w2_par_tcp.aln",
+                    "src/xa_air_rt_w2_sb.aln",
+                    "src/xa_air_rt_w2_sb_iso.aln",
+                    "src/xa_air_rt_w1_data_hamt_a.aln",
+                    "src/xa_air_rt_w1_data_poly.aln"
+                ],
+                true
+            )
+        end
+    end.
+
+%% Combined Phase 0 R2 lint returning nil on success or an error message.
+% !caps: !fs-ro
+xat_phase0_r2_lint(Root) ->
+    Rerr = xat_r2_check_routines(
+        Root,
+        [
+            ["src/xa_air_rt_core.aln", "rt_gc_scan_obj", "38306088"],
+            ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_gc_scan_obj_2gen", "(== sub 64)"],
+            ["src/xa_air_rt_w1_sys_gc.aln", "rt_w1s_evac_slots", "(== sub 64)"],
+            ["src/xa_air_rt_w1_sys_gc.aln", "rt_w1s_remset_ptr_obj_p", "(== sub 64)"],
+            ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_gc_scan_obj_minor", "(== sub 64)"],
+            ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_freeze_copy_nolock", "577282362"],
+            ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_fwd_obj", "38306088"],
+            ["src/xa_air_rt_w2_par_tcp.aln", "rt_w2p_xf_fields", "(== sub 64)"],
+            ["src/xa_air_rt_w2_par_tcp.aln", "rt_w2p_xf_reloc_range", "(== sub 64)"],
+            ["src/xa_air_rt_w2_sb_iso.aln", "rt_w2s_jev_rec", "(== sub 64)"],
+            ["src/xa_air_rt_w2_sb.aln", "rt_w2s_iso_enc_val", "(== sub 64)"],
+            ["src/xa_air_rt_w1_data_siv.aln", "rt_ext_bytes_prescan_no_host_chk", "(== sub 64)"]
+        ]
+    ),
+    case (Rerr =:= nil orelse Rerr =:= []) of
+        true -> xat_r2_tc_overlap_check(Root);
+        false -> Rerr
+    end.
+
 %% Phase 0 module-list parity (docs/REFACTORING-PLAN.md section 3.1): Makefile COMPILER_MODULES must equal, in order,
 %% xat-compiler-modules and every hardcoded copy; nil on success or when the checkout has no Makefile.
 % !caps: !fs-ro
@@ -2492,6 +2683,23 @@ xat_run_phase0(Cfg) ->
                                                             true -> nil;
                                                             false -> xat_phase0_size_lint(Root)
                                                         end,
+                                                        R2Err = case (al_truthy(Dups) orelse
+                                                            al_truthy(W12Sc) orelse
+                                                            al_truthy(T7Sc) orelse
+                                                            al_truthy(T9aSc) orelse
+                                                            al_truthy(T9bSc) orelse
+                                                            al_truthy(T9cSc) orelse
+                                                            al_truthy(T11Sc) orelse
+                                                            al_truthy(SlSc) orelse
+                                                            al_truthy(ObjErr) orelse
+                                                            al_truthy(EmbedErr) orelse
+                                                            al_truthy(RgErr) orelse
+                                                            al_truthy(MlErr) orelse
+                                                            al_truthy(T18Err) orelse
+                                                            al_truthy(SizeErr)) of
+                                                            true -> nil;
+                                                            false -> xat_phase0_r2_lint(Root)
+                                                        end,
                                                         SlMs = xat_ms_since(TSl),
                                                         Ip = case (al_truthy(Dups) orelse
                                                             al_truthy(W12Sc) orelse
@@ -2506,7 +2714,8 @@ xat_run_phase0(Cfg) ->
                                                             al_truthy(RgErr) orelse
                                                             al_truthy(MlErr) orelse
                                                             al_truthy(T18Err) orelse
-                                                            al_truthy(SizeErr)) of
+                                                            al_truthy(SizeErr) orelse
+                                                            al_truthy(R2Err)) of
                                                             true -> nil;
                                                             false -> xat_phase0_init_prefix(Comp)
                                                         end,
@@ -2539,20 +2748,23 @@ xat_run_phase0(Cfg) ->
                                                                                                             true -> ("Phase 0 Wave-T18 Stage-0 source guard: " ++ T18Err);
                                                                                                             false -> case al_truthy(SizeErr) of
                                                                                                                 true -> ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " ++ SizeErr);
-                                                                                                                false -> case is_list(Ip) of
-                                                                                                                    true -> ("Phase 0 init-prefix budget (docs/internals.md): " ++ Ip);
-                                                                                                                    false -> case (Fcnt < 8) of
-                                                                                                                        true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
-                                                                                                                        false -> print(
-                                                                                                                            ("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ al_str(xat_list_len(xat_compiler_modules())) ++ "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " ++ case (Ip < 0) of
-                                                                                                                                true -> "init prefix skipped (unsupported host), ";
-                                                                                                                                false -> ("init prefix " ++ al_str(Ip) ++ " B <= " ++ al_str(xat_phase0_init_prefix_budget()) ++ " B, ")
-                                                                                                                            end ++ case al_truthy(xat_stat_exists(xat_path_join(Root, "tools/size_ratchet.sexp"))) of
-                                                                                                                                true -> "module lists in sync + size ratchet OK (";
-                                                                                                                                false -> "module lists + size ratchet skipped (scratch --dir without a Makefile) ("
-                                                                                                                            end ++ al_str(SlMs) ++ " ms)")
-                                                                                                                        ),
-                                                                                                                        nil
+                                                                                                                false -> case al_truthy(R2Err) of
+                                                                                                                    true -> ("Phase 0 R2 kind-64 / TC-offset lint: " ++ R2Err);
+                                                                                                                    false -> case is_list(Ip) of
+                                                                                                                        true -> ("Phase 0 init-prefix budget (docs/internals.md): " ++ Ip);
+                                                                                                                        false -> case (Fcnt < 8) of
+                                                                                                                            true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
+                                                                                                                            false -> print(
+                                                                                                                                ("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ al_str(xat_list_len(xat_compiler_modules())) ++ "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " ++ case (Ip < 0) of
+                                                                                                                                    true -> "init prefix skipped (unsupported host), ";
+                                                                                                                                    false -> ("init prefix " ++ al_str(Ip) ++ " B <= " ++ al_str(xat_phase0_init_prefix_budget()) ++ " B, ")
+                                                                                                                                end ++ case al_truthy(xat_stat_exists(xat_path_join(Root, "tools/size_ratchet.sexp"))) of
+                                                                                                                                    true -> "module lists in sync + size ratchet OK (";
+                                                                                                                                    false -> "module lists + size ratchet skipped (scratch --dir without a Makefile) ("
+                                                                                                                                end ++ al_str(SlMs) ++ " ms)")
+                                                                                                                            ),
+                                                                                                                            nil
+                                                                                                                        end
                                                                                                                     end
                                                                                                                 end
                                                                                                             end

@@ -1487,10 +1487,11 @@ function xaAcrCompileA64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nursery
       const exps = (pairp(ffi) ? tail(ffi) : null);
       const cbs = xaFfiCollectCallbacks(cmod0b);
       const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
+      const ebRoots = (al_truthy(libP1) ? xaFfiEbRtRoots() : null);
       const extraRoots = xaObjA64DarwinMainRoots(
         appleP,
         libP1,
-        xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls))
+        xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)))
       );
       const rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null);
       const rtMod = head(rtPr);
@@ -1557,7 +1558,11 @@ function xaAcrCompileA64ObjTdFpc(forms, td, o2P, preemptP, libP, libPfx, nursery
       );
       const dataAll = xaAppendFast(head(rtSplit), xaAppendFast(acrData, udata));
       const expCsyms = xaObjExportCSyms(exps, null);
-      const gdefs = (al_truthy(libP1) ? xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) : cons("main", expCsyms));
+      const gdefs = (
+        al_truthy(libP1)
+          ? xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms)
+          : cons("main", expCsyms)
+      );
       const opts = [
         cons(sym("lib-p"), libP1),
         cons(sym("lib-pfx"), pfx),

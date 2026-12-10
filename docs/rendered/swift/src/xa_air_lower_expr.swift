@@ -1231,6 +1231,10 @@ func xaAirLEval(_ expr: Any?, _ env: Any?, _ inTail: Any?, _ wantMv: Any?, _ kst
             } else {
                 return xaAirLReturn(["ok", lr.0.1], inTail, wantMv, kstk, lr.1)
             }
+        } else if (xaAirLBuiltinSymP(bnm) != nil &&
+            bnm == "ffi-ext-bytes-wrap" &&
+            xaSbHasP(" ?wasm", xaAirLStFnsigs(st)) != nil) {
+            return xaAirLCont(["err", "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st)
         } else if xaAirLBuiltinSymP(bnm) != nil {
             let bi = xaAirLRtBuiltin(bnm)
             let cap0 = (bi == nil ? xaOpRequiredCap(bnm) : nth(3, bi))

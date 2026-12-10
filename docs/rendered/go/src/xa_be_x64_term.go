@@ -774,6 +774,8 @@ func xaBeX64RetguardCode(attrs any) any {
 			return 20
 		case "raw-i64-struct":
 			return 21
+		case "ext-bytes":
+			return 22
 		default:
 			return nil
 		}

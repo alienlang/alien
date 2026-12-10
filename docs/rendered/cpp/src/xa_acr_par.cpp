@@ -1458,6 +1458,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       sexp(
+        al_sym("call-void"),
+        "rt_ext_bytes_prescan_no_host",
+        sexp(al_sym("val->i64"), al_sym("thunk"))
+      ),
+      sexp(
         al_sym("if"),
         sexp(al_sym("=="), sexp(al_sym("tc-load"), al_sym("sandbox")), int64_t{2}),
         sexp(
@@ -2191,6 +2196,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
           )
         ),
         sexp(
+          al_sym("call-void"),
+          "rt_ext_bytes_prescan_no_host",
+          sexp(al_sym("val->i64"), al_sym("fn"))
+        ),
+        sexp(al_sym("call-void"), "rt_ext_bytes_prescan_no_host", al_sym("wv")),
+        sexp(
           al_sym("let"),
           sexp(
             sexp(
@@ -2624,6 +2635,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
         )
       ),
       sexp(
+        al_sym("call-void"),
+        "rt_ext_bytes_prescan_no_host",
+        sexp(al_sym("val->i64"), al_sym("fn"))
+      ),
+      sexp(
+        al_sym("call-void"),
+        "rt_ext_bytes_prescan_no_host",
+        sexp(al_sym("val->i64"), al_sym("xs"))
+      ),
+      sexp(
         al_sym("if"),
         sexp(al_sym("=="), sexp(al_sym("val->i64"), al_sym("xs")), int64_t{7}),
         sexp(al_sym("ret"), sexp(nullptr))
@@ -2889,6 +2910,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
           sexp(al_sym("call-void"), "rt_err_notfn"),
           sexp(al_sym("ret"), sexp(nullptr))
         )
+      ),
+      sexp(
+        al_sym("call-void"),
+        "rt_ext_bytes_prescan_no_host",
+        sexp(al_sym("val->i64"), al_sym("map_fn"))
+      ),
+      sexp(
+        al_sym("call-void"),
+        "rt_ext_bytes_prescan_no_host",
+        sexp(al_sym("val->i64"), al_sym("combine"))
+      ),
+      sexp(
+        al_sym("call-void"),
+        "rt_ext_bytes_prescan_no_host",
+        sexp(al_sym("val->i64"), al_sym("init"))
+      ),
+      sexp(
+        al_sym("call-void"),
+        "rt_ext_bytes_prescan_no_host",
+        sexp(al_sym("val->i64"), al_sym("xs"))
       ),
       sexp(
         al_sym("if"),
@@ -4208,6 +4249,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             sexp(al_sym("ret"), sexp(nullptr))
           )
         ),
+        sexp(al_sym("call-void"), "rt_ext_bytes_prescan_no_host", al_sym("wt")),
         sexp(
           al_sym("let"),
           sexp(

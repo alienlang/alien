@@ -1487,6 +1487,11 @@ fun xaAirLEval(expr: Any?, env: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st
                         return xaAirLReturn(listOf("ok", lr.first.second), inTail, wantMv, kstk, lr.second)
                     }
                 }
+                (xaAirLBuiltinSymP(bnm) != null &&
+                    bnm == "ffi-ext-bytes-wrap" &&
+                    xaSbHasP(" ?wasm", xaAirLStFnsigs(st)) != null) -> {
+                    return xaAirLCont(listOf("err", "ffi-ext-bytes-wrap is not supported on wasm32"), kstk, st)
+                }
                 xaAirLBuiltinSymP(bnm) != null -> {
                     val bi = xaAirLRtBuiltin(bnm)
                     val cap0 = if (bi == null) xaOpRequiredCap(bnm) else nth(3L, bi)

@@ -974,6 +974,34 @@ func xaBuiltinInfoE(_ name: Any?) -> Any? {
         return [2, "rt_b_elt", "rt_clo_elt"]
     } else if name == "error" {
         return [-1, "rt_b_error", "rt_clo_error"]
+    } else if name == "ext-bytes-p" {
+        return [1, "rt_ext_bytes_p", "rt_clo_ext_bytes_p"]
+    } else if name == "ext-bytes-from-str" {
+        return [1, "rt_ext_bytes_from_str", "rt_clo_ext_bytes_from_str"]
+    } else if name == "ext-bytes-len" {
+        return [1, "rt_ext_bytes_len", "rt_clo_ext_bytes_len"]
+    } else if name == "ext-bytes-u8-at" {
+        return [2, "rt_ext_bytes_u8_at", "rt_clo_ext_bytes_u8_at"]
+    } else if name == "ext-bytes-u16-at" {
+        return [2, "rt_ext_bytes_u16_at", "rt_clo_ext_bytes_u16_at"]
+    } else if name == "ext-bytes-u32-at" {
+        return [2, "rt_ext_bytes_u32_at", "rt_clo_ext_bytes_u32_at"]
+    } else if name == "ext-bytes-i64-at" {
+        return [2, "rt_ext_bytes_i64_at", "rt_clo_ext_bytes_i64_at"]
+    } else if name == "ext-bytes-u64-at" {
+        return [2, "rt_ext_bytes_u64_at", "rt_clo_ext_bytes_u64_at"]
+    } else if name == "ext-bytes-slice" {
+        return [3, "rt_ext_bytes_slice", "rt_clo_ext_bytes_slice"]
+    } else if name == "ext-bytes-to-str" {
+        return [3, "rt_ext_bytes_to_str", "rt_clo_ext_bytes_to_str"]
+    } else if name == "ext-bytes-crc32c" {
+        return [4, "rt_ext_bytes_crc32c", "rt_clo_ext_bytes_crc32c"]
+    } else if name == "ext-bytes-eq" {
+        return [2, "rt_ext_bytes_eq", "rt_clo_ext_bytes_eq"]
+    } else if name == "ext-bytes-eq-str-at" {
+        return [3, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"]
+    } else if name == "ext-bytes-cmp-str-range" {
+        return [4, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"]
     } else {
         return nil
     }
@@ -1202,6 +1230,8 @@ func xaBuiltinInfoFfi(_ name: Any?) -> Any? {
         return [1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"]
     } else if name == "ffi-handle-valid-p" {
         return [1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"]
+    } else if name == "ffi-ext-bytes-wrap" {
+        return [1, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap"]
     } else if name == "ffi-secret-alloc" {
         return [1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
     } else if name == "ffi-zeroize!" {
@@ -2188,6 +2218,7 @@ func xaBuiltinTypeNameP(_ s: Any?) -> Any? {
         "symbol",
         "slice",
         "strbuf",
+        "ext-bytes",
         "f64-vec",
         "i64-vec",
         "f32-vec",
@@ -3637,6 +3668,8 @@ func xaNormSymType(_ s: Any?) -> Any? {
         return "slice"
     } else if s == "strbuf" {
         return "strbuf"
+    } else if s == "ext-bytes" {
+        return "ext-bytes"
     } else if (s == "f64-vec" || s == "i64-vec" || s == "f32-vec" || s == "i32-vec" || s == "u8-vec") {
         return s
     } else if (s == "vec" || s == "vector") {
@@ -3983,6 +4016,7 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "ffi-handle-poison",
             "ffi-handle-free",
             "ffi-handle-valid-p",
+            "ext-bytes-len",
             "i64-popcnt",
             "i64-ctz",
             "i64-clz"
@@ -4023,7 +4057,10 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
                 "ffi-read-u8",
                 "ffi-zeroize!",
                 "ffi-handle-set",
-                "ffi-handle-put"
+                "ffi-handle-put",
+                "ext-bytes-u8-at",
+                "ext-bytes-u16-at",
+                "ext-bytes-u32-at"
             ) != nil) {
             return 1
         } else {
@@ -4066,7 +4103,9 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "adler32-update",
             "ffi-write-leb128",
             "ffi-write-zigzag",
-            "ffi-write-i64-dec"
+            "ffi-write-i64-dec",
+            "ext-bytes-crc32c",
+            "ext-bytes-cmp-str-range"
         ) != nil {
             return 1
         } else {
@@ -4094,7 +4133,7 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
 
 /// Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 func xaTypBuiltinRetBool(_ hname: Any?, _ argc: Any?) -> Any? {
-    if (argc == 3 && xaStrIn(hname, "bytes-span-eq", "ffi-span-eq") != nil) {
+    if (argc == 3 && xaStrIn(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at") != nil) {
         return "bool"
     } else if (argc == 5 && hname == "ffi-memeq") {
         return "bool"
@@ -4121,6 +4160,7 @@ func xaTypBuiltinRetBool(_ hname: Any?, _ argc: Any?) -> Any? {
             "i32-vecp",
             "u8-vecp",
             "strbufp",
+            "ext-bytes-p",
             "functionp",
             "futurep",
             "unix-close",
@@ -4139,6 +4179,7 @@ func xaTypBuiltinRetBool(_ hname: Any?, _ argc: Any?) -> Any? {
             "map-has",
             "has",
             "slice-eq",
+            "ext-bytes-eq",
             "unix-write",
             "fx<",
             "fx>",
@@ -4194,7 +4235,7 @@ func xaTypBuiltinRetStr(_ hname: Any?, _ argc: Any?) -> Any? {
             return 0
         }
     } else if argc == 3 {
-        if xaStrIn(hname, "substring", "sub", "bytes-from-tvec") != nil {
+        if xaStrIn(hname, "substring", "sub", "bytes-from-tvec", "ext-bytes-to-str") != nil {
             return "str"
         } else {
             return 0
@@ -4217,8 +4258,11 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
             let sr = xaTypBuiltinRetStr(hname, argc)
             if !(sr == 0) {
                 return sr
-            } else if (argc == 2 && hname == "ffi-read-u64-be") {
+            } else if (argc == 2 && xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at") != nil) {
                 return "int"
+            } else if ((argc == 1 && xaStrIn(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap") != nil) ||
+                (argc == 3 && hname == "ext-bytes-slice")) {
+                return "ext-bytes"
             } else if ((argc == 1 && xaStrIn(hname, "strbuf-new", "strbuf-clear!") != nil) ||
                 xaStrbufUpdateP(hname, argc) != nil) {
                 return "strbuf"

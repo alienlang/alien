@@ -1668,10 +1668,11 @@ fun xaAcrCompileA64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                 val exps = if (pairp(ffi)) ffi.second else null
                 val cbs = xaFfiCollectCallbacks(cmod0b)
                 val hasFfi = (exps != null || exts != null || cbs != null)
+                val ebRoots = if (libP1 != null) xaFfiEbRtRoots() else null
                 val extraRoots = xaObjA64DarwinMainRoots(
                     appleP,
                     libP1,
-                    xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls))
+                    xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)))
                 )
                 val rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null)
                 val rtMod = rtPr.first
@@ -1759,7 +1760,7 @@ fun xaAcrCompileA64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                 )
                 val dataAll = xaAppendFast(rtSplit.first, xaAppendFast(acrData, udata))
                 val expCsyms = xaObjExportCSyms(exps, null)
-                val gdefs = if (libP1 != null) xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) else Pair("main", expCsyms)
+                val gdefs = if (libP1 != null) xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms) else Pair("main", expCsyms)
                 val opts = listOf(
                     Pair("lib-p", libP1),
                     Pair("lib-pfx", pfx),

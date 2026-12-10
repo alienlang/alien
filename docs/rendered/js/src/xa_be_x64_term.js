@@ -618,6 +618,10 @@ function xaBeX64RetguardCode(attrs) {
       {
         return 21n;
       }
+      case "ext-bytes":
+      {
+        return 22n;
+      }
       default:
       {
         return null;

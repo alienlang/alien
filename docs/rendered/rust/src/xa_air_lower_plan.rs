@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1699,6 +1699,22 @@ fn xa_air_l_finish_args_raw(tag: Val, data: Val, vnames: Val, kstk: Val, st: Val
     }
 }
 
+/// True when `rt-name` is a provably non-allocating `ext-bytes` runtime leaf eligible for `(attr nogc t)`.
+// local
+fn xa_air_l_ext_bytes_nogc_rt_p(rt_name: Val) -> Val {
+    xa_str_in(
+        rt_name,
+        "rt_ext_bytes_len",
+        "rt_ext_bytes_u8_at",
+        "rt_ext_bytes_u16_at",
+        "rt_ext_bytes_u32_at",
+        "rt_ext_bytes_eq",
+        "rt_ext_bytes_eq_str_at",
+        "rt_ext_bytes_cmp_str_range",
+        "rt_ext_bytes_crc32c"
+    )
+}
+
 /// Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.
 // local
 fn xa_air_l_finish_args_call_rt(data: Val, vnames: Val, kstk: Val, st: Val) -> Val {
@@ -1706,7 +1722,12 @@ fn xa_air_l_finish_args_call_rt(data: Val, vnames: Val, kstk: Val, st: Val) -> V
     let cap = nth(1, data);
     let in_tail = nth(2, data);
     let want_mv = nth(3, data);
-    let xattrs = xa_air_l_nth_or_nil(data, 4);
+    let xattrs0 = xa_air_l_nth_or_nil(data, 4);
+    let xattrs = if al_truthy(&(xa_air_l_ext_bytes_nogc_rt_p(rt_name))) {
+        cons(vec!["nogc", true], xattrs0)
+    } else {
+        xattrs0
+    };
     let attrs = (if cap.is_none() { xattrs } else { cons(vec!["cap", cap], xattrs) });
     let st1 = (if cap.is_none() { st } else { xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)) });
     let mv_rt_p = (
@@ -1723,7 +1744,10 @@ fn xa_air_l_finish_args_call_rt(data: Val, vnames: Val, kstk: Val, st: Val) -> V
     let call_args = cons(vec![sym("imm-sym"), rt_name], xa_air_l_map_vars(vnames, None));
     let tg = xa_air_l_tail_retguard_kind(st1);
     let tg_ok = (tg.is_none() || stringp(tg));
-    if ((rt_name == "rt_b_funcall") && pairp(vnames) && (xa_list_len(tail(vnames)) > 1030)) {
+    if ((rt_name == "rt_ffi_ext_bytes_wrap") &&
+        al_truthy(&(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st1))))) {
+        xa_air_l_cont(vec![sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st1)
+    } else if ((rt_name == "rt_b_funcall") && pairp(vnames) && (xa_list_len(tail(vnames)) > 1030)) {
         xa_air_l_cont(vec![sym("err"), "Too many call arguments (max 1030)"], kstk, st1)
     } else if ((rt_name == "rt_b_funcall") &&
         pairp(vnames) &&
