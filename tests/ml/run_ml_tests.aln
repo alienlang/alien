@@ -2055,6 +2055,8 @@
         nil "xa-cli-main" "M13_CR19_SERVE_POOL_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr19_listwise_loss_test" "tests/ml/m13_cr19_listwise_loss_test.aln"
         nil "xa-cli-main" "M13_CR19_LISTWISE_LOSS_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr19_dcn_quant_test" "tests/ml/m13_cr19_dcn_quant_test.aln"
+        nil "xa-cli-main" "M13_CR19_DCN_QUANT_PASS" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
