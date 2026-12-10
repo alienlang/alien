@@ -235,7 +235,7 @@ Every heap vector, string, or `strbuf` allocation of payload `n` bytes is charge
        - `B_inf = B_pack + B_pages + 131072` (Huffman `i64-vec` tables + 32 KiB active scratch page + `InfCDone`/`Cctx` state).
        - Retained inflated scanlines entering reconstruction: `B_inf_live = B_pages`.
    - **Reconstruction phase peak (`B_rec`, chosen independently of inflate route):**
-     - **Flat-to-page phase (`B_flat_to_page`):** when one-shot inflate (`S <= 64 MiB` and `tot-idat <= 64 MiB`) feeds strip reconstruction (`out-bytes > 256 MiB`), [`png-decode-pixels-str-with`](../lib/png_filter.aln#L1022) runs `str-to-chunks`, holding `raw`, the growing page list + `reverse` copy, the page `vec`, and one temporary `sub` string per page simultaneously:
+     - **Flat-to-page phase (`B_flat_to_page`):** when one-shot inflate (`S <= 64 MiB` and `tot-idat <= 64 MiB`) feeds strip reconstruction (`out-bytes > 256 MiB`), [`png-decode-pixels-str-with`](../lib/png_filter.aln#L1025) runs `str-to-chunks`, holding `raw`, the growing page list + `reverse` copy, the page `vec`, and one temporary `sub` string per page simultaneously:
        `B_flat_to_page = n_pages * cap_align(32768) + cap_align(8 * n_pages) + 96 * n_pages + cap_align(32768)`; otherwise `0`.
      - **Output pixel storage (`B_out`):**
        - Contiguous (`out-bytes <= 268,435,456`): `B_out = cap_align(out-bytes)`.
