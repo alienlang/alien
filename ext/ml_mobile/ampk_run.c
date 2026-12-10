@@ -311,6 +311,15 @@ int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *opts, 
     if (!mul48_ok(eff_t, lay->per_thread_scratch, &lay->r4_size)) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "region 4 overflow");
     }
+    if (kind == AMPK_KIND_VISION) {
+        ampk_vis_ws_layout vw;
+        ampk_vis_ws(ampk_meta32(pi, AMPK_M_IMAGE_SIZE), &vw);
+        if (!ampk_align_up_checked(lay->r4_size, 64u, &lay->vis_ws_off) ||
+            !ampk_add48(lay->vis_ws_off, vw.size, &lay->r4_size)) {
+            return ampk_set_err(e, AMPK_ERR_FORMAT, "region 4 vision workspace overflow");
+        }
+        lay->vis_ws_size = vw.size;
+    }
 #if defined(__wasm__)
     if (kind == AMPK_KIND_VISION) {
         uint32_t mi = (opts && opts->max_input > 0u) ? opts->max_input : 2048u;
@@ -366,6 +375,8 @@ int ampk_init_roles(ampk_model *m, ampk_err *e) {
     m->audio_op_count = 0u;
     m->vad_first_op = 0u;
     m->vad_op_count = 0u;
+    m->image_first_op = 0u;
+    m->image_op_count = 0u;
     m->enc_state = AMPK_ENC_NONE;
     for (uint32_t i = 0; i < np; i++) {
         uint32_t pk = ampk_le32(pgs + 16ull * i + AMPK_PG_KIND);
@@ -374,6 +385,7 @@ int ampk_init_roles(ampk_model *m, ampk_err *e) {
         if (pk == AMPK_PROG_STEP) { m->step_first_op = pf; m->step_op_count = pc; }
         else if (pk == AMPK_PROG_AUDIO_ENCODE) { m->audio_first_op = pf; m->audio_op_count = pc; }
         else if (pk == AMPK_PROG_VAD_STEP) { m->vad_first_op = pf; m->vad_op_count = pc; }
+        else if (pk == AMPK_PROG_IMAGE_ENCODE) { m->image_first_op = pf; m->image_op_count = pc; }
     }
     uint32_t kind = ampk_meta32(&m->pi, AMPK_M_MODEL_KIND);
     if ((kind == AMPK_KIND_TEXT || kind == AMPK_KIND_WHISPER) && m->step_op_count == 0u) {
@@ -384,6 +396,9 @@ int ampk_init_roles(ampk_model *m, ampk_err *e) {
     }
     if (kind == AMPK_KIND_VAD && m->vad_op_count == 0u) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "VAD model lacks VAD_STEP program");
+    }
+    if (kind == AMPK_KIND_VISION && m->image_op_count == 0u) {
+        return ampk_set_err(e, AMPK_ERR_FORMAT, "vision model lacks IMAGE_ENCODE program");
     }
     return AMPK_OK;
 }
@@ -445,6 +460,9 @@ int ampk_exec_vad_step(ampk_model *m) {
     return AMPK_ERR_UNSUPPORTED;
 }
 #endif
+/* ampk_full_attn (ampk_ops_full_attn.c) deliberately has no weak fallback: only ampk_ops_speech.c and
+ * ampk_ops_vision.c reference it, so the text profile links 0 bytes of it, and a build linking either without the
+ * shared unit fails at link time rather than reporting AMPK_ERR_UNSUPPORTED from every encoder. */
 
 /* ---- Text & Whisper decoder state machine (Section 7.2), wrapped in ampk_fenv_call ---- */
 
@@ -793,12 +811,31 @@ int ampk_vad_reset(ampk_model *m, ampk_err *e) {
     return AMPK_OK;
 }
 
+/* ---- Vision (Section 7.2): validation, resize and IMAGE_ENCODE live in ampk_ops_vision.c ---- */
+
 int ampk_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, int32_t h,
                      int32_t stride, const float **out_embedding, int32_t *out_dim, ampk_err *e) {
-    (void)rgb8; (void)len; (void)w; (void)h; (void)stride; (void)out_embedding; (void)out_dim;
     if (!m) return ampk_set_err(e, AMPK_ERR_ARG, "null model");
-    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "vision encoder lands in Wave 6");
+    return ampk_exec_image_embed(m, rgb8, len, w, h, stride, out_embedding, out_dim, e);
 }
+
+/* Weak fallbacks for builds that do not link ampk_ops_vision.c (the text and speech profiles). Builds linking it
+ * into a static archive define AMPK_VISION_STRONG=1 so archive extraction pulls the strong definitions. */
+#if !defined(AMPK_VISION_STRONG)
+__attribute__((weak, noinline))
+int ampk_exec_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, int32_t h, int32_t stride,
+                          const float **out_embedding, int32_t *out_dim, ampk_err *e) {
+    (void)m; (void)rgb8; (void)len; (void)w; (void)h; (void)stride; (void)out_embedding; (void)out_dim;
+    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "vision runtime not linked");
+}
+
+__attribute__((weak, noinline))
+int ampk_image_embed_rows(ampk_model *m, ampk_img_row_fn row, void *ctx, int32_t w, int32_t h,
+                          const float **out_embedding, int32_t *out_dim, ampk_err *e) {
+    (void)m; (void)row; (void)ctx; (void)w; (void)h; (void)out_embedding; (void)out_dim;
+    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "vision runtime not linked");
+}
+#endif
 
 /* Active Metal precision profile (AMPK_MTL_PROF_*): production non-Apple and WebAssembly
  * builds always return AMPK_MTL_PROF_NONE (metal_active stays 0); a non-NONE return off Apple

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 148 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -169,6 +169,7 @@ struct AlPair {
 using AlMap = std::unordered_map<AlVal, AlVal>;
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -446,9 +447,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
+inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 [[nodiscard]] AlVal xa_air_ipa_insts_clo_new_p(auto insts, int64_t i, int64_t n);
 [[nodiscard]] AlVal xa_air_opt_h_inline_insts_site_p(auto insts, int64_t i, int64_t n, auto cand_map, auto self);
+[[nodiscard]] AlVal xa_air_opt_par_any_loop_opt_p(auto fns);
 
 /// True when `fn` carries the `-O2` `loop-opt` attribute.
 [[nodiscard]] AlVal xa_air_ipa_loop_opt_p(auto fn) {
@@ -1968,25 +1971,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 [[nodiscard]] AlVal xa_air_ipa_spec_hof(auto funcs, [[maybe_unused]] auto data_kinds) {
-  const auto fm = xa_air_sroa_fn_map(funcs, AlMap{});
-  const auto st = al_list(fm, AlMap{}, AlMap{}, AlMap{}, int64_t{0}, int64_t{0}, nullptr);
-  const auto p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, nullptr, nullptr);
-  const auto r1 = al_head(p1);
-  const auto st1 = al_tail(p1);
-  if (al_eq(r1, funcs)) {
+  if (!al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))) {
     return funcs;
   } else {
-    const auto fm2 = xa_air_sroa_fn_map(r1, AlMap{});
-    const auto st2 = al_list(
-      fm2,
-      al_nth(int64_t{1}, st1),
-      al_nth(int64_t{2}, st1),
-      al_nth(int64_t{3}, st1),
-      al_nth(int64_t{4}, st1),
-      al_nth(int64_t{5}, st1),
-      nullptr
-    );
-    return al_head(xa_air_ipa_spec_hof_loop(r1, r1, st2, nullptr, nullptr));
+    const auto fm = xa_air_sroa_fn_map(funcs, AlMap{});
+    const auto st = al_list(fm, AlMap{}, AlMap{}, AlMap{}, int64_t{0}, int64_t{0}, nullptr);
+    const auto p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, nullptr, nullptr);
+    const auto r1 = al_head(p1);
+    const auto st1 = al_tail(p1);
+    if (al_eq(r1, funcs)) {
+      return funcs;
+    } else {
+      const auto fm2 = xa_air_sroa_fn_map(r1, AlMap{});
+      const auto st2 = al_list(
+        fm2,
+        al_nth(int64_t{1}, st1),
+        al_nth(int64_t{2}, st1),
+        al_nth(int64_t{3}, st1),
+        al_nth(int64_t{4}, st1),
+        al_nth(int64_t{5}, st1),
+        nullptr
+      );
+      return al_head(xa_air_ipa_spec_hof_loop(r1, r1, st2, nullptr, nullptr));
+    }
   }
 }
 
@@ -2043,14 +2050,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return nullptr;
   } else {
     const auto ins = al_vec_ref(insts, i);
-    const auto args = xa_air_inst_args(ins);
-    if (al_equal(al_str(xa_air_inst_op(ins)), "call") &&
-      al_is_pair(args) &&
-      al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")) &&
-      al_truthy([&]() -> AlVal {
-        const auto cn = al_str(xa_air_v_op_arg1(al_head(args)));
-        return (al_has(cand_map, cn) && (!(al_equal(cn, self))));
-      }())) {
+    const auto cn = al_if(al_equal(al_str(xa_air_inst_op(ins)), "call"), [&]() { return xa_air_v_callee_name(xa_air_inst_args(ins)); }, [&]() { return nullptr; });
+    if (al_is_str(cn) && al_has(cand_map, cn) && (!(al_equal(cn, self)))) {
       return true;
     } else {
       return xa_air_opt_h_inline_insts_site_p(insts, al_fx_add(i, int64_t{1}), n, cand_map, self);
@@ -3474,6 +3475,501 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       info,
       al_if(al_truthy(ok), [&]() { return al_cons(b, acc); }, [&]() { return acc; })
     );
+  }
+}
+
+/// Fast check whether any function carries `loop-opt` (avoids building whole-module maps on `-O1` modules).
+[[nodiscard]] AlVal xa_air_opt_par_any_loop_opt_p(auto fns) {
+  if (al_is_null(fns)) {
+    return nullptr;
+  } else if (al_truthy(xa_air_ipa_loop_opt_p(al_head(fns)))) {
+    return true;
+  } else {
+    return xa_air_opt_par_any_loop_opt_p(al_tail(fns));
+  }
+}
+
+/// Merge two `(idx . val)` lists sorted strictly ascending by fixnum `car`.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_merge_idx2(auto a, auto b, auto acc) {
+  if (al_is_null(a)) {
+    return xa_rev_prepend(acc, b);
+  } else if (al_is_null(b)) {
+    return xa_rev_prepend(acc, a);
+  } else if (al_head(al_head(a)) <= al_head(al_head(b))) {
+    return xa_air_opt_par_merge_idx2(al_tail(a), b, al_cons(al_head(a), acc));
+  } else {
+    return xa_air_opt_par_merge_idx2(a, al_tail(b), al_cons(al_head(b), acc));
+  }
+}
+
+/// Pairwise merge pass for bottom-up `idx`-ascending merge sort and k-way merge.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_pass_idx(auto runs, auto acc) {
+  if (al_is_null(runs)) {
+    return al_reverse(acc);
+  } else if (al_is_null(al_tail(runs))) {
+    return al_reverse(al_cons(al_head(runs), acc));
+  } else {
+    return xa_air_opt_par_pass_idx(
+      al_tail(al_tail(runs)),
+      al_cons(xa_air_opt_par_merge_idx2(al_head(runs), al_head(al_tail(runs)), nullptr), acc)
+    );
+  }
+}
+
+/// Reduce `idx`-ascending lists into one `idx`-ascending list in O(n log k).
+[[nodiscard]] AlVal xa_air_opt_par_merge_runs_idx(auto runs) {
+  if (al_is_null(runs)) {
+    return nullptr;
+  } else if (al_is_null(al_tail(runs))) {
+    return al_head(runs);
+  } else {
+    return xa_air_opt_par_merge_runs_idx(xa_air_opt_par_pass_idx(runs, nullptr));
+  }
+}
+
+/// Split list into singleton runs for bottom-up `idx`-ascending merge sort.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_singletons(auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_opt_par_singletons(al_tail(xs), al_cons(al_list(al_head(xs)), acc));
+  }
+}
+
+/// Stable deterministic sort of `(idx . payload)` pairs ascending by `idx`.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_isort_asc(auto xs) {
+  if (al_is_null(xs) || al_is_null(al_tail(xs))) {
+    return xs;
+  } else {
+    return xa_air_opt_par_merge_runs_idx(xa_air_opt_par_singletons(xs, nullptr));
+  }
+}
+
+/// Sort each LPT bucket of `(idx . item)` pairs ascending by `idx` for O(n log k) ordered merge.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_sort_buckets(auto buckets, auto acc) {
+  if (al_is_null(buckets)) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_opt_par_sort_buckets(
+      al_tail(buckets),
+      al_cons(xa_air_opt_par_isort_asc(al_head(buckets)), acc)
+    );
+  }
+}
+
+/// Partition `(weight . (idx . item))` into up to `nchunks` heaviest-first LPT buckets via `xa-air-lpt-partition`,
+/// with each bucket internally sorted ascending by `idx` for O(n log k) order restoration.
+[[nodiscard]] AlVal xa_air_opt_par_lpt_buckets(auto witems, int64_t nchunks) {
+  return xa_air_opt_par_sort_buckets(xa_air_lpt_partition(witems, nchunks), nullptr);
+}
+
+/// Collect `(chg . idx-sorted-pairs)` results from `pmap-vec` vector `res-vec` and return `(any-chg . runs)`.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_collect_res(auto res_vec, int64_t i, int64_t n, auto chg, auto runs) {
+  if (i >= n) {
+    return al_cons(chg, al_reverse(runs));
+  } else {
+    const auto r = al_vec_ref(res_vec, i);
+    const auto ps = al_tail(r);
+    return xa_air_opt_par_collect_res(
+      res_vec,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_or(chg, [&]() -> AlVal { return al_head(r); }),
+      al_if(al_is_null(ps), [&]() { return runs; }, [&]() { return al_cons(ps, runs); })
+    );
+  }
+}
+
+/// Merge `pmap-vec` results `res-vec` of `(chg . idx-sorted-pairs)` into `(any-chg . all-sorted-pairs)`.
+[[nodiscard]] AlVal xa_air_opt_par_merge_res(auto res_vec) {
+  const auto c = xa_air_opt_par_collect_res(res_vec, int64_t{0}, al_len(res_vec), nullptr, nullptr);
+  return al_cons(al_head(c), xa_air_opt_par_merge_runs_idx(al_tail(c)));
+}
+
+/// Strip `(idx . fn)` indices from a full `0..n-1` sorted list to recover module function order.
+[[nodiscard]] AlVal xa_air_opt_par_strip_idx(auto pairs, auto acc) {
+  if (al_is_null(pairs)) {
+    return al_reverse(acc);
+  } else {
+    return xa_air_opt_par_strip_idx(al_tail(pairs), al_cons(al_tail(al_head(pairs)), acc));
+  }
+}
+
+/// Tag every function in `fns` as `(weight . (idx . fn))` using `xa-air-hfn-weight` and return `(witems count total-weight)`.
+[[nodiscard]] AlVal xa_air_opt_par_tag_all(auto fns, int64_t idx, auto acc, int64_t tw) {
+  if (al_is_null(fns)) {
+    return al_list(al_reverse(acc), idx, tw);
+  } else {
+    const auto fn = al_head(fns);
+    const auto w = xa_air_hfn_weight(fn);
+    return xa_air_opt_par_tag_all(
+      al_tail(fns),
+      al_fx_add(idx, int64_t{1}),
+      al_cons(al_cons(w, al_cons(idx, fn)), acc),
+      al_fx_add(tw, w)
+    );
+  }
+}
+
+/// Pack buckets with shared payload `sh` into a vector of `(bucket . sh)` tasks for `pmap-vec`.
+[[nodiscard]] AlVal xa_air_opt_par_mk_tasks(auto buckets, auto sh, auto acc) {
+  if (al_is_null(buckets)) {
+    return xa_air_list_to_vec(al_reverse(acc));
+  } else {
+    return xa_air_opt_par_mk_tasks(
+      al_tail(buckets),
+      sh,
+      al_cons(al_cons(al_head(buckets), sh), acc)
+    );
+  }
+}
+
+/// Worker inner loop running `xa-air-opt-h-fn-dk-lit` on one LPT bucket of `(idx . fn)` pairs.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_h_loop(auto items, auto dk, auto literals, auto acc, auto chg) {
+  if (al_is_null(items)) {
+    return al_cons(chg, al_reverse(acc));
+  } else {
+    const auto it = al_head(items);
+    const auto fn = al_tail(it);
+    const auto nfn = xa_air_opt_h_fn_dk_lit(fn, dk, literals);
+    return xa_air_opt_par_h_loop(
+      al_tail(items),
+      dk,
+      literals,
+      al_cons(al_cons(al_head(it), nfn), acc),
+      al_or(chg, [&]() -> AlVal { return (!(al_eq(nfn, fn))); })
+    );
+  }
+}
+
+/// `pmap-vec` worker for per-function AIR-H optimization.
+[[nodiscard]] AlVal xa_air_opt_par_h_worker(auto task) {
+  const auto sh = al_tail(task);
+  return xa_air_opt_par_h_loop(al_head(task), al_head(sh), al_tail(sh), nullptr, nullptr);
+}
+
+/// Deterministic LPT parallel AIR-H function optimization with configurable threshold (`min-n`, `min-w`).
+[[nodiscard]] AlVal xa_air_opt_par_h_fns_opts(auto fns, auto literals, auto dk, int64_t min_n, int64_t min_w) {
+  if (al_is_null(fns)) {
+    return nullptr;
+  } else {
+    const auto tg = xa_air_opt_par_tag_all(fns, int64_t{0}, nullptr, int64_t{0});
+    const auto n = al_nth(int64_t{1}, tg);
+    const auto tw = al_nth(int64_t{2}, tg);
+    if ((n < min_n) || (tw < min_w)) {
+      return xa_air_opt_h_fns_loop(fns, literals, dk, nullptr);
+    } else {
+      const auto buckets = xa_air_opt_par_lpt_buckets(al_nth(int64_t{0}, tg), xa_air_choose_nchunks(n, nullptr));
+      const auto tasks = xa_air_opt_par_mk_tasks(buckets, al_cons(dk, literals), nullptr);
+      const auto m = xa_air_opt_par_merge_res(al_pmap(xa_air_opt_par_h_worker, tasks));
+      if (al_truthy(al_head(m))) {
+        return xa_air_opt_par_strip_idx(al_tail(m), nullptr);
+      } else {
+        return fns;
+      }
+    }
+  }
+}
+
+/// Deterministic LPT parallel AIR-H per-function pass (sequential below 24 functions or 200 inst weight).
+[[nodiscard]] AlVal xa_air_opt_par_h_fns(auto fns, auto literals, auto dk) {
+  return xa_air_opt_par_h_fns_opts(fns, literals, dk, int64_t{24}, int64_t{200});
+}
+
+/// Worker inner loop running `xa-air-opt-l-fn` on one LPT bucket of `(idx . fn)` pairs.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_l_loop(auto items, auto acc, auto chg) {
+  if (al_is_null(items)) {
+    return al_cons(chg, al_reverse(acc));
+  } else {
+    const auto it = al_head(items);
+    const auto fn = al_tail(it);
+    const auto nfn = xa_air_opt_l_fn(fn);
+    return xa_air_opt_par_l_loop(
+      al_tail(items),
+      al_cons(al_cons(al_head(it), nfn), acc),
+      al_or(chg, [&]() -> AlVal { return (!(al_eq(nfn, fn))); })
+    );
+  }
+}
+
+/// `pmap-vec` worker for per-function AIR-L optimization (zero shared IPC payload).
+[[nodiscard]] AlVal xa_air_opt_par_l_worker(auto bucket) {
+  return xa_air_opt_par_l_loop(bucket, nullptr, nullptr);
+}
+
+/// Deterministic LPT parallel AIR-L function optimization with configurable threshold (`min-n`, `min-w`).
+[[nodiscard]] AlVal xa_air_opt_par_l_fns_opts(auto fns, int64_t min_n, int64_t min_w) {
+  if (al_is_null(fns)) {
+    return nullptr;
+  } else {
+    const auto tg = xa_air_opt_par_tag_all(fns, int64_t{0}, nullptr, int64_t{0});
+    const auto n = al_nth(int64_t{1}, tg);
+    const auto tw = al_nth(int64_t{2}, tg);
+    if ((n < min_n) || (tw < min_w)) {
+      return xa_air_opt_l_fns_loop(fns, nullptr);
+    } else {
+      const auto buckets = xa_air_opt_par_lpt_buckets(al_nth(int64_t{0}, tg), xa_air_choose_nchunks(n, nullptr));
+      const auto m = xa_air_opt_par_merge_res(al_pmap(xa_air_opt_par_l_worker, xa_air_list_to_vec(buckets)));
+      if (al_truthy(al_head(m))) {
+        return xa_air_opt_par_strip_idx(al_tail(m), nullptr);
+      } else {
+        return fns;
+      }
+    }
+  }
+}
+
+/// Deterministic LPT parallel AIR-L per-function pass (sequential below 24 functions or 200 inst weight).
+[[nodiscard]] AlVal xa_air_opt_par_l_fns(auto fns) {
+  return xa_air_opt_par_l_fns_opts(fns, int64_t{24}, int64_t{200});
+}
+
+/// Zero-alloc check whether `blocks[b..nb-1]` has any `tailcall`/`tailcall.u` into `cand-map` (excluding `self`).
+// local
+[[nodiscard]] AlVal xa_air_opt_par_has_tc_site_p(auto blocks, int64_t b, int64_t nb, auto cand_map, auto self) {
+  if (b >= nb) {
+    return nullptr;
+  } else {
+    const auto term = xa_air_blk_term(al_vec_ref(blocks, b));
+    const auto cn = [&]() -> AlVal {
+      if ((!al_is_null(term)) &&
+        al_truthy([&]() -> AlVal {
+          const auto op = al_str(xa_air_term_op(term));
+          return (al_equal(op, "tailcall") || al_equal(op, "tailcall.u"));
+        }())) {
+        return xa_air_v_callee_name(xa_air_term_args(term));
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_is_str(cn) && (!(al_equal(cn, self))) && al_has(cand_map, cn)) {
+      return true;
+    } else {
+      return xa_air_opt_par_has_tc_site_p(blocks, al_fx_add(b, int64_t{1}), nb, cand_map, self);
+    }
+  }
+}
+
+/// Tailcall devirtualization across `fns` skipping functions with no eligible tailcall (zero alloc on misses).
+// local
+[[nodiscard]] AlVal xa_air_opt_par_tcd_fast_loop(auto fns, auto orig, auto cand_map, auto acc, auto chg) {
+  if (al_is_null(fns)) {
+    if (al_truthy(chg)) {
+      return al_reverse(acc);
+    } else {
+      return orig;
+    }
+  } else {
+    const auto fn = al_head(fns);
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto nfn = [&]() -> AlVal {
+      if (al_truthy(xa_air_opt_par_has_tc_site_p(
+        blks,
+        int64_t{0},
+        al_len(blks),
+        cand_map,
+        xa_air_fn_name(fn)
+      ))) {
+        return xa_air_opt_h_tc_devirt_fn(fn, cand_map);
+      } else {
+        return fn;
+      }
+    }();
+    return xa_air_opt_par_tcd_fast_loop(
+      al_tail(fns),
+      orig,
+      cand_map,
+      al_cons(nfn, acc),
+      al_or(chg, [&]() -> AlVal { return (!(al_eq(nfn, fn))); })
+    );
+  }
+}
+
+/// Fast sparse tailcall-devirt driver preserving list identity when unchanged.
+[[nodiscard]] AlVal xa_air_opt_par_tc_devirt_fns(auto fns, auto orig, auto cand_map) {
+  return xa_air_opt_par_tcd_fast_loop(fns, orig, cand_map, nullptr, nullptr);
+}
+
+/// Zero-alloc check whether `insts[i..n-1]` has any `call.clo` or `rt_b_funcall` site.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_has_kclo_insts_p(auto insts, int64_t i, int64_t n) {
+  if (i >= n) {
+    return nullptr;
+  } else {
+    const auto ins = al_vec_ref(insts, i);
+    const auto op = xa_air_inst_op(ins);
+    if (al_equal(op, "call.clo") ||
+      (al_equal(op, "call.rt") &&
+        al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_b_funcall"))) {
+      return true;
+    } else {
+      return xa_air_opt_par_has_kclo_insts_p(insts, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// Zero-alloc check whether `blocks[b..nb-1]` has any known-closure or guarded scalar-tail site.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_has_kclo_blks_p(auto blocks, int64_t b, int64_t nb) {
+  if (b >= nb) {
+    return nullptr;
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto insts = xa_air_blk_insts(blk);
+    const auto term = xa_air_blk_term(blk);
+    const auto top = al_if(al_is_null(term), [&]() { return ""; }, [&]() { return xa_air_term_op(term); });
+    if (al_equal(top, "tailcall.clo") ||
+      ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) &&
+        al_equal(xa_air_term_attrs(term), sexp(sexp("ret-guard", "any")))) ||
+      al_truthy(xa_air_opt_par_has_kclo_insts_p(insts, int64_t{0}, al_len(insts)))) {
+      return true;
+    } else {
+      return xa_air_opt_par_has_kclo_blks_p(blocks, al_fx_add(b, int64_t{1}), nb);
+    }
+  }
+}
+
+/// Known-closure specialization across `funcs` skipping functions with no closure or guarded-tail site.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_kclo_fast_loop(auto funcs, auto orig, auto targets, auto acc, auto chg) {
+  if (al_is_null(funcs)) {
+    if (al_truthy(chg)) {
+      return al_reverse(acc);
+    } else {
+      return orig;
+    }
+  } else {
+    const auto fn = al_head(funcs);
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto nfn = al_if(al_truthy(xa_air_opt_par_has_kclo_blks_p(blks, int64_t{0}, al_len(blks))), [&]() { return xa_air_opt_h_known_clo_fn(fn, targets); }, [&]() { return fn; });
+    return xa_air_opt_par_kclo_fast_loop(
+      al_tail(funcs),
+      orig,
+      targets,
+      al_cons(nfn, acc),
+      al_or(chg, [&]() -> AlVal { return (!(al_eq(nfn, fn))); })
+    );
+  }
+}
+
+/// Fast sparse known-closure driver preserving list identity when unchanged.
+[[nodiscard]] AlVal xa_air_opt_par_known_clo_fns(auto funcs, auto targets) {
+  return xa_air_opt_par_kclo_fast_loop(funcs, funcs, targets, nullptr, nullptr);
+}
+
+/// Fast-skip check whether any function has both `loop-opt` and at least one `h.clo.new` instruction.
+// local
+[[nodiscard]] AlVal xa_air_opt_par_any_sroa_clo_p(auto fns) {
+  if (al_is_null(fns)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto fn = al_head(fns);
+    return al_and(
+      xa_air_ipa_loop_opt_p(fn),
+      [&]() -> AlVal {
+        return xa_air_ipa_blks_clo_new_p(
+          xa_air_fn_blocks(fn),
+          int64_t{0},
+          al_len(xa_air_fn_blocks(fn))
+        );
+      }
+    );
+  }())) {
+    return true;
+  } else {
+    return xa_air_opt_par_any_sroa_clo_p(al_tail(fns));
+  }
+}
+
+/// Closure-devirtualization module driver that skips building `fn-map` when no `loop-opt` function allocates a closure.
+[[nodiscard]] AlVal xa_air_opt_par_sroa_clo_fns(auto fns, auto dk) {
+  if (!al_truthy(xa_air_opt_par_any_sroa_clo_p(fns))) {
+    return fns;
+  } else {
+    return xa_air_sroa_clo_fns_loop(
+      fns,
+      fns,
+      xa_air_sroa_fn_map(fns, AlMap{}),
+      al_if(al_is_null(dk), [&]() { return AlMap{}; }, [&]() { return dk; }),
+      nullptr,
+      nullptr
+    );
+  }
+}
+
+/// Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
+[[nodiscard]] AlVal xa_air_opt_par_det_check_str(auto src) {
+  const auto pr = xa_air_parse_str(src);
+  if (al_truthy(xa_air_err_p(pr))) {
+    return al_cat("ERR:parse:", al_str(al_tail(pr)));
+  } else {
+    const auto hmod = al_tail(pr);
+    const auto mname = xa_air_mod_name(hmod);
+    const auto mdata = xa_air_mod_data(hmod);
+    const auto mattrs = xa_air_mod_attrs(hmod);
+    const auto dk = xa_air_h2l_build_data_kinds(mdata, AlMap{});
+    const auto kinds = xa_air_opt_h_inline_build_data_kinds(mdata, AlMap{});
+    const auto lits = al_get(kinds, al_sym("literal-vecs"));
+    const auto hfns = xa_air_mod_funcs(hmod);
+    const auto hs_s = xa_air_print_mod(xa_air_mk_mod(mname, mdata, xa_air_opt_h_fns_loop(hfns, lits, dk, nullptr), mattrs));
+    const auto hp = xa_air_opt_par_h_fns_opts(hfns, lits, dk, int64_t{2}, int64_t{1});
+    const auto hp_s = xa_air_print_mod(xa_air_mk_mod(mname, mdata, hp, mattrs));
+    const auto hls_s = xa_air_print_mod(
+      xa_air_mk_mod(
+        mname,
+        mdata,
+        xa_air_opt_hl_fns_opts(hfns, dk, mdata, int64_t{999999}, int64_t{999999}),
+        mattrs
+      )
+    );
+    const auto hlp_s = xa_air_print_mod(
+      xa_air_mk_mod(
+        mname,
+        mdata,
+        xa_air_opt_hl_fns_opts(hfns, dk, mdata, int64_t{2}, int64_t{1}),
+        mattrs
+      )
+    );
+    const auto hlr = xa_air_h2l_mod(xa_air_mk_mod(mname, mdata, hp, mattrs));
+    if (!(al_equal(hs_s, hp_s))) {
+      return "ERR:airh-mismatch";
+    } else if (!(al_equal(hls_s, hlp_s))) {
+      return "ERR:hl-mismatch";
+    } else if (al_truthy(xa_air_err_p(hlr))) {
+      return al_cat("ERR:h2l:", al_str(al_tail(hlr)));
+    } else {
+      const auto lmod = al_tail(hlr);
+      const auto lfns = xa_air_mod_funcs(lmod);
+      const auto ls_s = xa_air_print_mod(
+        xa_air_mk_mod(
+          xa_air_mod_name(lmod),
+          xa_air_mod_data(lmod),
+          xa_air_opt_l_fns_loop(lfns, nullptr),
+          xa_air_mod_attrs(lmod)
+        )
+      );
+      const auto lp_s = xa_air_print_mod(
+        xa_air_mk_mod(
+          xa_air_mod_name(lmod),
+          xa_air_mod_data(lmod),
+          xa_air_opt_par_l_fns_opts(lfns, int64_t{2}, int64_t{1}),
+          xa_air_mod_attrs(lmod)
+        )
+      );
+      if (al_equal(ls_s, lp_s)) {
+        return "OK";
+      } else {
+        return "ERR:airl-mismatch";
+      }
+    }
   }
 }
 

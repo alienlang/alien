@@ -1687,6 +1687,7 @@ fun xalStA64VeneerAndGuards(): Any? {
                 val kA64 = xalCompilerCacheKey("aarch64-linux", "same")
                 val fakeFs = listOf(listOf(0L, "a.aln", 1L, 0L, xalHash16("x")))
                 val (cliA64, cliErr1) = xalParseCli(listOf("--target", "arm64-linux"), xalDefaultCliOpts())
+                val (cliA64b, cliErr1b) = xalParseCli(listOf("--target", "aarch64"), xalDefaultCliOpts())
                 when {
                     !(wFarBl == 2483027972L) -> {
                         return "a64 veneer bl mismatch: " + wFarBl.toString()
@@ -1717,6 +1718,9 @@ fun xalStA64VeneerAndGuards(): Any? {
                     }
                     (cliErr1 != null || !(cliA64[8] == "aarch64-linux")) -> {
                         return "alien-link --target arm64-linux normalization failed"
+                    }
+                    (cliErr1b != null || !(cliA64b[8] == "aarch64-linux")) -> {
+                        return "alien-link --target aarch64 normalization failed"
                     }
                     (xalErrOf(xalParseCli(listOf("--target", "riscv64-linux"), xalDefaultCliOpts()))) == null -> {
                         return "alien-link invalid --target was not rejected"
@@ -1861,6 +1865,8 @@ fun xalStA64FwdVeneerAndGuards(): Any? {
                     return "a64 ADR21 rd=31 (XZR/SP) was not rejected"
                 }
                 !(xalNormTarget("arm64-linux") == "aarch64-linux" &&
+                    xalNormTarget("aarch64") == "aarch64-linux" &&
+                    xalNormTarget("arm64") == "aarch64-linux" &&
                     xalNormTarget("x86-64-linux") == "x86_64-linux" &&
                     xalNormTarget("riscv64-linux") == null) -> {
                     return "xal-norm-target failed"

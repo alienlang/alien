@@ -383,11 +383,21 @@
   (def- emit-void-ins ((i i64) (n i64) (acc str)) -> str
     (if (fx>= i n) acc (emit-void-ins (fx+ i 1) n (cat acc "  (void)in_p" (str i) ";\n"))))
 
-  ;; Return `(hoist . body)` for step `si` when it is a non-crossfaded `SKFrame` step, else `(nil . body)`.
-  (def- c11-step-licm ((p sc/Program) (st ir/Step) (si i64)) -> (pair (list ir/Stmt) (list ir/Stmt))
+  ;; Collect all delay-line region names for `step-promote-kstate` exclusion.
+  (def- c11-delay-rns ((ds (list sc/DelaySpec)) (acc (list str))) -> (list str)
+    (if (null ds) acc (c11-delay-rns (cdr ds) (cons (sc/delayspec-region (car ds)) acc))))
+
+  ;; Return `(hoist . (ks-pre . (body . ks-post)))` for step `si` when it is a non-crossfaded `SKFrame` step.
+  (def- c11-step-plan ((p sc/Program) (st ir/Step) (si i64))
+      -> (pair (list ir/Stmt) (pair (list ir/Stmt) (pair (list ir/Stmt) (list ir/Stmt))))
     (if (and (equal (ir/step-kind st) (ir/SKFrame)) (null (sc/step-xf-bank p si)))
-      (opt/step-split-licm (sc/program-kernel p) st)
-      (cons nil (ir/step-body st))))
+      (let* ((k (sc/program-kernel p))
+             (sp (opt/step-split-licm k st))
+             (excl (opt/excl-kstate-rns k si (c11-delay-rns (sc/program-delays p) nil)))
+             (ks-cap (if (fx<= (len (car sp)) 48) 16 0))
+             (kp (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap)))
+        (cons (car sp) kp))
+      (cons nil (cons nil (cons (ir/step-body st) nil)))))
 
   ;; Emit struct fields `<c-ty> <c-var>;` for hoisted `SLet` statements.
   (def- emit-hoist-fields ((hs (list ir/Stmt)) (acc str)) -> str
@@ -396,14 +406,14 @@
         ((ir/SLet nm ty _) (emit-hoist-fields (cdr hs) (cat acc "  " (c-ty ty) " " (c-var nm) ";\n")))
         (_ (emit-hoist-fields (cdr hs) acc)))))
 
-  ;; Emit `_h-><var> = <var>;` assignments at end of `_adsp_i_hoist_<si>`.
+  ;; Emit `_h-><var> = <var>;` assignments at end of `_adsp_i_hoist_<si>` or step writeback.
   (def- emit-hoist-stores ((hs (list ir/Stmt)) (acc str)) -> str
     (if (null hs) acc
       (match (car hs)
         ((ir/SLet nm _ _) (emit-hoist-stores (cdr hs) (cat acc "  _h->" (c-var nm) " = " (c-var nm) ";\n")))
         (_ (emit-hoist-stores (cdr hs) acc)))))
 
-  ;; Emit `<c-ty> <var> = _h-><var>;` reloads at top of `_adsp_i_step_<si>`.
+  ;; Emit `<c-ty> <var> = _h-><var>;` reloads at top of `_adsp_i_step_<si>` or flush helper.
   (def- emit-hoist-loads ((hs (list ir/Stmt)) (acc str)) -> str
     (if (null hs) acc
       (match (car hs)
@@ -411,26 +421,32 @@
          (emit-hoist-loads (cdr hs) (cat acc "  " (c-ty ty) " " (c-var nm) " = _h->" (c-var nm) "; (void)" (c-var nm) ";\n")))
         (_ (emit-hoist-loads (cdr hs) acc)))))
 
-  ;; Emit one static step function `_adsp_i_step_<si><suf>` (plus optional segment-level LICM struct/helper).
+  ;; Emit one static step function `_adsp_i_step_<si><suf>` (plus optional segment-level LICM + KState promo).
   (def- emit-one-step ((p sc/Program) (st ir/Step) (si i64) (suf str)) -> str
     (let* ((is-f (equal (ir/step-kind st) (ir/SKFrame)))
            (ins (if is-f (ir/step-ins st) 0))
            (outs (if is-f (ir/step-outs st) 0))
-           (sp (if (equal suf "") (c11-step-licm p st si) (cons nil (ir/step-body st))))
-           (hs (car sp)) (bd (cdr sp))
+           (pl (if (equal suf "") (c11-step-plan p st si) (cons nil (cons nil (cons (ir/step-body st) nil)))))
+           (hs0 (car pl)) (kpre (car (cdr pl))) (bd (car (cdr (cdr pl)))) (kpost (cdr (cdr (cdr pl))))
+           (hs (append hs0 kpre))
            (has-h (not (null hs)))
+           (has-k (not (null kpost)))
            (hdef (if has-h
                    (cat "typedef struct {\n" (emit-hoist-fields hs "") "} _adsp_h_" (str si) ";\n"
                         "ADSP_FN void _adsp_i_hoist_" (str si) "(uint8_t *slab, _adsp_h_" (str si) " *_h) {\n"
-                        "  (void)slab;\n" (emit-stmts p si hs "  " "") (emit-hoist-stores hs "") "}\n\n")
+                        "  (void)slab;\n" (emit-stmts p si hs "  " "") (emit-hoist-stores hs "") "}\n\n"
+                        (if has-k
+                          (cat "ADSP_FN void _adsp_i_flush_" (str si) "(uint8_t *slab, const _adsp_h_" (str si) " *_h) {\n"
+                               "  (void)slab;\n" (emit-hoist-loads kpre "") (emit-stmts p si kpost "  " "") "}\n\n")
+                          ""))
                    ""))
-           (hparam (if has-h (cat ", const _adsp_h_" (str si) " *_h") ""))
+           (hparam (if has-h (cat (if has-k ", _adsp_h_" ", const _adsp_h_") (str si) " *_h") ""))
            (squal (if has-h "ADSP_FN void" "static void"))
            (sig (cat squal " _adsp_i_step_" (str si) suf "(uint8_t *slab" hparam
                      (emit-step-params 0 ins nil "") (emit-step-params 0 outs t "") ") {\n"))
            (dls (emit-delay-locals p (used-delays-stmts bd nil) "")))
       (cat hdef sig "  (void)slab;\n" (emit-void-ins 0 ins "") (emit-hoist-loads hs "") dls
-           (emit-stmts p si bd "  " "") "}\n\n")))
+           (emit-stmts p si bd "  " "") (if has-k (emit-hoist-stores kpre "") "") "}\n\n")))
 
   ;; Emit all step functions in order (plus `_xf` Instance B clones for crossfading banks).
   (def- emit-all-steps ((p sc/Program) (sts (list ir/Step)) (si i64) (acc str)) -> str
@@ -1008,13 +1024,23 @@
         (cat acc "        adsp_wr_f32(slab, " hoff "u + ((size_t)" (str (fx* c hw))
              "u + (size_t)_hp) * 4u, s" (str si) "_i" (str c) ");\n"))))
 
-  ;; Emit segment-start LICM struct initializations `_adsp_h_<si> _h_<si>; _adsp_i_hoist_<si>(slab, &_h_<si>);`.
+  ;; Emit segment-start LICM + promoted KState struct initializations.
   (def- emit-seg-hoists ((p sc/Program) (sts (list ir/Step)) (si i64) (acc str)) -> str
     (if (null sts) acc
-      (let ((hs (car (c11-step-licm p (car sts) si))))
+      (let* ((pl (c11-step-plan p (car sts) si))
+             (has-h (or (not (null (car pl))) (not (null (car (cdr pl)))))))
         (emit-seg-hoists p (cdr sts) (fx+ si 1)
-          (if (null hs) acc
+          (if (not has-h) acc
             (cat acc "    _adsp_h_" (str si) " _h_" (str si) "; _adsp_i_hoist_" (str si) "(slab, &_h_" (str si) ");\n"))))))
+
+  ;; Emit segment-end promoted KState flush stores AFTER the inner frame loop and BEFORE Phase 2.
+  (def- emit-seg-flushes ((p sc/Program) (sts (list ir/Step)) (si i64) (acc str)) -> str
+    (if (null sts) acc
+      (let* ((pl (c11-step-plan p (car sts) si))
+             (kpost (cdr (cdr (cdr pl)))))
+        (emit-seg-flushes p (cdr sts) (fx+ si 1)
+          (if (null kpost) acc
+            (cat acc "    _adsp_i_flush_" (str si) "(slab, &_h_" (str si) ");\n"))))))
 
   ;; Emit frame-step calls inside the inner segment loop (including dual-instance crossfade mix & history write).
   (def- emit-frame-calls ((p sc/Program) (sts (list ir/Step)) (sws (list (list sc/Wire))) (si i64) (acc str)) -> str
@@ -1051,7 +1077,9 @@
                       "        adsp_wr_i32(slab, " boff "u + 8u, (int32_t)(_pr + 1u));\n"
                       "      }\n"
                       hist-code)))
-             (let ((harg (if (null (car (c11-step-licm p st si))) "" (cat ", &_h_" (str si)))))
+             (let* ((pl (c11-step-plan p st si))
+                    (has-h (or (not (null (car pl))) (not (null (car (cdr pl))))))
+                    (harg (if has-h (cat ", &_h_" (str si)) "")))
                (emit-frame-calls p (cdr sts) (cdr sws) (fx+ si 1)
                  (cat acc (emit-out-decls si 0 (ir/step-outs st) "")
                       "      _adsp_i_step_" (str si) "(slab" harg (emit-wire-args (car sws) "")
@@ -1217,10 +1245,100 @@
                    "      if (_hpnd) { _adsp_i_start_xf_" id "(slab, " poff "u); }\n"
                    "    }\n")))))))
 
+  ;; True when `ows` are strictly direct 1-to-1 `WireOut 0 0 .. co-1`.
+  (def- c11-direct-out-wires-p ((ows (list sc/Wire)) (ch i64) (co i64)) -> bool
+    (cond
+      ((null ows) (fx= ch co))
+      (t (match (car ows)
+           ((sc/WireOut si pt) (and (fx= si 0) (fx= pt ch) (c11-direct-out-wires-p (cdr ows) (fx+ ch 1) co)))
+           (_ nil)))))
+
+  ;; Try matching single-step independent-group `SFor` interchange for `p`.
+  (def- c11-try-sfi ((p sc/Program)) -> (? (pair (list ir/Stmt) opt/SForInterPlan))
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (ci (ir/kernel-chans-in k))
+           (co (ir/kernel-chans-out k)))
+      (if (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
+               (null (sc/program-delays p)) (null (sc/program-banks p))
+               (equal (ir/step-kind (car sts)) (ir/SKFrame))
+               (c11-direct-out-wires-p (sc/program-out-wires p) 0 co))
+        (let* ((sp (opt/step-split-licm k (car sts)))
+               (pl (opt/step-match-sfor-interchange k co (car sp) (cdr sp))))
+          (if (null pl) nil (cons (car sp) pl)))
+        nil)))
+
+  ;; Emit C11 zero-seeding of `_adsp_io_out[0..co-1][fr]` to exact `+0.0f`.
+  (def- emit-c11-zero-outs ((ch i64) (co i64) (acc str)) -> str
+    (if (fx>= ch co) acc
+      (emit-c11-zero-outs (fx+ ch 1) co
+        (cat acc "      adsp_wr_f32(slab, (size_t)ADSP_OFF_IO_OUT + ((size_t)" (str ch)
+             "u * (size_t)ADSP_MAX_FRAMES + (size_t)fr) * 4u, 0.0f);\n"))))
+
+  ;; Emit C11 `float _d_k = 0.0f; float *out_pk = &_d_k;` locals for interchanged inner frame body.
+  (def- emit-c11-sfi-dlocals ((ch i64) (co i64) (acc str)) -> str
+    (if (fx>= ch co) acc
+      (emit-c11-sfi-dlocals (fx+ ch 1) co
+        (cat acc "        float _d_" (str ch) " = 0.0f; float *out_p" (str ch) " = &_d_" (str ch) ";\n"))))
+
+  ;; Emit C11 `_adsp_io_out[ch][fr] += _d_ch;` in exact left-to-right group order.
+  (def- emit-c11-sfi-accum ((ch i64) (co i64) (acc str)) -> str
+    (if (fx>= ch co) acc
+      (emit-c11-sfi-accum (fx+ ch 1) co
+        (cat acc "        size_t _oo_" (str ch) " = (size_t)ADSP_OFF_IO_OUT + ((size_t)" (str ch)
+             "u * (size_t)ADSP_MAX_FRAMES + (size_t)fr) * 4u;\n"
+             "        adsp_wr_f32(slab, _oo_" (str ch) ", adsp_rd_f32(slab, _oo_" (str ch) ") + _d_" (str ch) ");\n"))))
+
+  ;; Emit C11 accumulator loads `float <acc> = _adsp_io_out[ch][fr];` for finalization pass.
+  (def- emit-c11-sfi-load-accs ((accs (list (pair str i64))) (acc str)) -> str
+    (if (null accs) acc
+      (let ((nm (c-var (car (car accs)))) (ch (str (cdr (car accs)))))
+        (emit-c11-sfi-load-accs (cdr accs)
+          (cat acc "      float " nm " = adsp_rd_f32(slab, (size_t)ADSP_OFF_IO_OUT + ((size_t)" ch
+               "u * (size_t)ADSP_MAX_FRAMES + (size_t)fr) * 4u); (void)" nm ";\n")))))
+
+  ;; Emit C11 finalized `tail-outs` with canonicalized NaN written back to `_adsp_io_out[ch][fr]`.
+  (def- emit-c11-sfi-tails ((p sc/Program) (touts (list (pair i64 ir/Expr))) (acc str)) -> str
+    (if (null touts) acc
+      (let ((ch (str (car (car touts)))) (e (cdr (car touts))))
+        (emit-c11-sfi-tails p (cdr touts)
+          (cat acc "      adsp_wr_f32(slab, (size_t)ADSP_OFF_IO_OUT + ((size_t)" ch
+               "u * (size_t)ADSP_MAX_FRAMES + (size_t)fr) * 4u, adsp_canon32(" (emit-expr p 0 e) "));\n")))))
+
+  ;; Emit inline C11 interchanged segment block inside `_adsp_i_run_core` (0-ULP bit-exact).
+  (def- emit-c11-sfi-seg ((p sc/Program) (hoist (list ir/Stmt)) (plan opt/SForInterPlan)) -> str
+    (let* ((co (ir/kernel-chans-out (sc/program-kernel p)))
+           (vn (c-var (opt/sfi-vn plan)))
+           (n (str (opt/sfi-n plan))))
+      (cat
+        "    {\n"
+        (emit-stmts p 0 hoist "      " "")
+        "      for (uint32_t f_off = 0u; f_off < seg_len; f_off++) {\n"
+        "        uint32_t fr = seg_start + f_off;\n"
+        (emit-c11-zero-outs 0 co "")
+        "      }\n"
+        "      for (int32_t " vn " = 0; " vn " < " n "; " vn "++) {\n"
+        (emit-stmts p 0 (opt/sfi-vg-hoist plan) "        " "")
+        "        for (uint32_t f_off = 0u; f_off < seg_len; f_off++) {\n"
+        "          uint32_t fr = seg_start + f_off;\n"
+        (emit-c11-sfi-dlocals 0 co "")
+        (emit-stmts p 0 (opt/sfi-fr-body plan) "          " "")
+        (emit-c11-sfi-accum 0 co "")
+        "        }\n"
+        (emit-stmts p 0 (opt/sfi-vg-flush plan) "        " "")
+        "      }\n"
+        "      for (uint32_t f_off = 0u; f_off < seg_len; f_off++) {\n"
+        "        uint32_t fr = seg_start + f_off;\n"
+        (emit-c11-sfi-load-accs (opt/sfi-accs plan) "")
+        (emit-c11-sfi-tails p (opt/sfi-tail-outs plan) "")
+        "      }\n"
+        "    }\n")))
+
   ;; Emit `_adsp_i_run_core(slab, frames)` implementing drain, event apply, segmented loop, and Phase 2; returns
   ;; `next_pos` so each entry publishes `pos` only after its output epilogue finishes (section 5.4/5.5).
   (def- emit-run-core ((p sc/Program)) -> str
-    (let ((sts (ir/kernel-steps (sc/program-kernel p))))
+    (let ((sts (ir/kernel-steps (sc/program-kernel p)))
+          (sfi (c11-try-sfi p)))
       (cat
         "static uint32_t _adsp_i_run_core(uint8_t *slab, uint32_t frames) {\n"
         "  uint32_t pos = adsp_at_load_rlx(slab, 260u);\n"
@@ -1256,16 +1374,20 @@
         "    }\n"
         (emit-seg-min p sts 0 0 "")
         (emit-seg-min-xf p (sc/program-banks p) (bank-sched-base p) "")
-        (emit-seg-hoists p sts 0 "")
-        (emit-periodic-pre p sts 0 0 "")
-        "    for (uint32_t f_off = 0u; f_off < seg_len; f_off++) {\n"
-        "      uint32_t fr = seg_start + f_off; (void)fr;\n"
-        (emit-frame-calls p sts (sc/program-step-wires p) 0 "")
-        (emit-out-writes (sc/program-out-wires p) 0 "")
-        (emit-delay-adv p (sc/program-delays p) 0 "")
-        (emit-per-frame-periodic p sts (sc/program-step-wires p) 0 0 0 "")
-        "    }\n"
-        (emit-periodic-post p sts 0 0 "")
+        (if (not (null sfi))
+          (emit-c11-sfi-seg p (car sfi) (cdr sfi))
+          (cat
+            (emit-seg-hoists p sts 0 "")
+            (emit-periodic-pre p sts 0 0 "")
+            "    for (uint32_t f_off = 0u; f_off < seg_len; f_off++) {\n"
+            "      uint32_t fr = seg_start + f_off; (void)fr;\n"
+            (emit-frame-calls p sts (sc/program-step-wires p) 0 "")
+            (emit-out-writes (sc/program-out-wires p) 0 "")
+            (emit-delay-adv p (sc/program-delays p) 0 "")
+            (emit-per-frame-periodic p sts (sc/program-step-wires p) 0 0 0 "")
+            "    }\n"
+            (emit-seg-flushes p sts 0 "")
+            (emit-periodic-post p sts 0 0 "")))
         (emit-phase2-xf p (sc/program-banks p) (bank-sched-base p) "")
         (emit-phase2 p sts 0 0 0 "")
         "    seg_start += seg_len;\n"

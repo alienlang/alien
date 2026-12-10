@@ -4041,7 +4041,7 @@ pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
     if (cand_map.len() == 0) {
         funcs
     } else {
-        let devirt_fns = xa_air_opt_h_tc_devirt_fns_loop(funcs, funcs, cand_map, None, None);
+        let devirt_fns = xa_air_opt_par_tc_devirt_fns(funcs, funcs, cand_map);
         let cand_map2 = if al_eq(devirt_fns, funcs) {
             cand_map
         } else {
@@ -4057,11 +4057,7 @@ pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
             pass1
         } else {
             let cand_p1 = xa_air_opt_h_inline_update_cands(devirt_fns, pass1, data_kinds, rets_map, cand_map2);
-            let devirt2 = if (cand_p1.len() == 0) {
-                pass1
-            } else {
-                xa_air_opt_h_tc_devirt_fns_loop(pass1, pass1, cand_p1, None, None)
-            };
+            let devirt2 = (if (cand_p1.len() == 0) { pass1 } else { xa_air_opt_par_tc_devirt_fns(pass1, pass1, cand_p1) });
             let cand_map3 = if al_eq(devirt2, pass1) {
                 cand_p1
             } else {
@@ -4333,7 +4329,7 @@ pub fn xa_air_opt_h_known_clo_local(funcs: Val) -> Val {
     if (targets.len() == 0) {
         funcs
     } else {
-        xa_air_opt_h_known_clo_fns(funcs, targets, None)
+        xa_air_opt_par_known_clo_fns(funcs, targets)
     }
 }
 
@@ -4559,8 +4555,9 @@ pub fn xa_air_opt_h_mod_opts(hmod: Val, no_inline_p: Val) -> Val {
     } else {
         let kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), HashMap::new());
         let literals = kinds.get(sym("literal-vecs"));
+        let dk = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod), HashMap::new());
         let hmod1 = (if al_truthy(&(no_inline_p)) { hmod } else { xa_air_opt_h_inline_mod(hmod) });
-        let fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), HashMap::new()), None);
+        let fns1 = xa_air_opt_par_h_fns(xa_air_mod_funcs(hmod1), literals, dk);
         let hmod2 = if al_truthy(&(no_inline_p)) {
             hmod1
         } else {
@@ -4569,7 +4566,7 @@ pub fn xa_air_opt_h_mod_opts(hmod: Val, no_inline_p: Val) -> Val {
         let fns2 = if al_truthy(&(no_inline_p)) {
             fns1
         } else {
-            xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod2), HashMap::new()), None)
+            xa_air_opt_par_h_fns(xa_air_mod_funcs(hmod2), literals, dk)
         };
         let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod2), "privileged");
         let fns = xa_air_l_fix_effects_opts(fns2, priv_p);

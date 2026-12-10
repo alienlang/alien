@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1226,6 +1226,17 @@ fn xa_be_a64_bclo_filter(ks: Val, bclo_tbl: Val, acc: Val) -> Val {
     }
 }
 
+/// Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+// local
+fn xa_be_a64_add_bclo_flbls(bclo_refs: Val, bclo_tbl: Val, m: Val) -> Val {
+    if bclo_refs.is_none() {
+        m
+    } else {
+        let ent = xa_sb_get_val(head(bclo_refs), bclo_tbl);
+        xa_be_a64_add_bclo_flbls(tail(bclo_refs), bclo_tbl, (if pairp(ent) { xa_sb_put(head(ent), true, m) } else { m }))
+    }
+}
+
 /// Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0c: Val, uses_jit_p: Val, bclo_refs0: Val, rt_pr: Val, top_fn: Val, fn_lbl_map0: Val) -> Val {
     let bclo_tbl = xa_air_rt_bclo_table();
@@ -1246,18 +1257,30 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
     let ipr = xa_be_a64_init_program_ir(cmod1, top_fn, fn_lbl_map0);
     let modf = head(ipr);
     let init_ir = tail(ipr);
+    let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None);
     let rt_names_m = if ((!al_truthy(&(uses_jit_p))) && al_truthy(&(raw_p))) {
         xa_air_rt_rform_names_map(nth(1, rt_pr), HashMap::new())
     } else {
         None
     };
     let cli_main_p = (if (!al_truthy(&(uses_jit_p))) { xa_air_m4b_main_export_p(cmod0c) } else { None });
+    let rt_refs0 = if al_truthy(&(uses_jit_p)) {
+        None
+    } else {
+        {
+            let __th_1 = xa_be_a64_collect_chunks_rel_lbls(u_chunks, HashMap::new());
+            let __th_2 = xa_be_a64_collect_chunks_rel_lbls(top_chunks, __th_1);
+            let __th_3 = xa_be_a64_collect_chunks_rel_lbls(rt_chunks, __th_2);
+            let __th_4 = xa_obj_a64_collect_ref_lbls(init_ir, __th_3);
+            xa_be_a64_collect_udata_lbls(udata, __th_4)
+        }
+    };
+    let bclo_refs_f = (if al_truthy(&(uses_jit_p)) { map_keys(bclo_tbl) } else { (if al_truthy(&(raw_p)) { xa_be_a64_merge_bclos(bclo_refs0, xa_be_a64_merge_bclos(xa_be_a64_bclo_filter(map_keys(rt_refs0), bclo_tbl, None), xa_air_rt_bclo_refs_from_fn_lists(None, rt_mod_data, modf, bclo_tbl))) } else { xa_be_a64_merge_bclos(xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c)), xa_air_rt_collect_bclo_refs(None, modf)) }) });
     let rt_refs = if al_truthy(&(uses_jit_p)) {
         None
     } else {
-        xa_be_a64_collect_chunks_rel_lbls(rt_chunks, xa_be_a64_collect_chunks_rel_lbls(u_chunks, HashMap::new()))
+        xa_be_a64_add_bclo_flbls(bclo_refs_f, bclo_tbl, rt_refs0)
     };
-    let bclo_refs_f = (if al_truthy(&(uses_jit_p)) { map_keys(bclo_tbl) } else { (if al_truthy(&(raw_p)) { xa_be_a64_merge_bclos(bclo_refs0, xa_be_a64_merge_bclos(xa_be_a64_bclo_filter(map_keys(rt_refs), bclo_tbl, None), xa_air_rt_bclo_refs_from_fn_lists(None, rt_mod_data, modf, bclo_tbl))) } else { xa_be_a64_merge_bclos(xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c)), xa_air_rt_collect_bclo_refs(None, modf)) }) });
     let shani_p = if al_truthy(&(uses_jit_p)) {
         uses_jit_p
     } else {
@@ -1267,11 +1290,14 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
     let gc_p = if al_truthy(&(uses_jit_p)) {
         uses_jit_p
     } else {
-        if al_truthy(&(raw_p)) {
-            xa_sb_has_p("rt_gc_run", rt_names_m)
-        } else {
-            (!(xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_gc_run")).is_none())
-        }
+        al_or(
+            xa_sb_has_p("rt_gc_entry", rt_refs),
+            || if al_truthy(&(raw_p)) {
+                xa_sb_has_p("rt_gc_run", rt_names_m)
+            } else {
+                (!(xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_gc_run")).is_none())
+            }
+        )
     };
     let try_p = if al_truthy(&(uses_jit_p)) {
         uses_jit_p
@@ -1315,11 +1341,7 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
         )
     };
     let tramp_only = xa_be_a64_trampoline_ir_shaken_ext(cli_main_p, dd_p, gc_p, try_p, catch_p, clone_p, sblj_p, uses_jit_p, tguard_p, cvec_p, shani_p, crc32c_p);
-    let stub_refs = if al_truthy(&(uses_jit_p)) {
-        None
-    } else {
-        xa_obj_a64_collect_ref_lbls(init_ir, xa_obj_a64_collect_ref_lbls(tramp_only, rt_refs))
-    };
+    let stub_refs = (if al_truthy(&(uses_jit_p)) { None } else { xa_obj_a64_collect_ref_lbls(tramp_only, rt_refs) });
     let jit_stubs = (if al_truthy(&(uses_jit_p)) { None } else { (if al_truthy(&(raw_p)) { xa_be_a64_unused_jit_cli_stubs_live_m(rt_names_m, stub_refs) } else { xa_be_a64_unused_jit_cli_stubs_live(rt_mod, stub_refs) }) });
     let pfx_ir = xa_append_fast(tramp_only, jit_stubs);
     let pfx_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(pfx_ir, 0, xa_be_a64_stream_new(0, None)));
@@ -1339,11 +1361,10 @@ pub fn xa_be_a64_finish_elf_from_user_opts(u_chunks: Val, top_chunks: Val, cmod0
         None
     };
     let code_chunks = cons(pfx_chunk, xa_append_fast(rt_chunks, xa_append_fast(u_chunks, cons(init_chunk, top_chunks))));
-    let udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None);
     let live_lbls = if al_truthy(&(uses_jit_p)) {
         None
     } else {
-        xa_be_a64_collect_udata_lbls(udata, xa_be_a64_collect_chunks_rel_lbls(cons(pfx_chunk, cons(init_chunk, top_chunks)), rt_refs))
+        xa_be_a64_collect_chunks_rel_lbls(vec![pfx_chunk, init_chunk], rt_refs)
     };
     let rt_data = xa_be_a64_rt_data_shaken(bclo_refs_f, jit_syms, live_lbls);
     let jit_note_p = if al_truthy(&(uses_jit_p)) {

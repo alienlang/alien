@@ -33,7 +33,55 @@ import {
   errorCodeFromStatus,
 } from './admp_codec.mjs';
 import { OpfsAdapter } from './opfs_adapter.mjs';
-import { WasmBridge, profileLevelFromName } from './wasm_bridge.mjs';
+import { WasmBridge, WasmSealBridge, profileLevelFromName } from './wasm_bridge.mjs';
+
+function isSealedManifestSlotBytes(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength !== 65536) return false;
+  if (bytes[0] !== 0x41 || bytes[1] !== 0x44 || bytes[2] !== 0x4d || bytes[3] !== 0x4e) return false;
+  const ver = (bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24)) >>> 0;
+  if (ver !== 1) return false;
+  const flags = bytes[18] | (bytes[19] << 8);
+  return (flags & 1) !== 0;
+}
+
+function sealSegKindFromName(fname) {
+  if (fname === 'genesis.adms') return 1;
+  if (fname.startsWith('seg-')) return 2;
+  if (fname.startsWith('reg-')) return 3;
+  if (fname.startsWith('idx-')) return 4;
+  if (fname.startsWith('fts-')) return 5;
+  if (fname.startsWith('vec-')) return 6;
+  return 0;
+}
+
+function sealSegKindFromAdms(bytes, fallback = 0) {
+  if (
+    bytes instanceof Uint8Array &&
+    bytes.byteLength >= 9 &&
+    bytes[0] === 0x41 &&
+    bytes[1] === 0x44 &&
+    bytes[2] === 0x4d &&
+    bytes[3] === 0x53 &&
+    bytes[8] >= 1 &&
+    bytes[8] <= 6
+  ) {
+    return bytes[8];
+  }
+  return fallback;
+}
+
+function u32LE(buf, off) {
+  return (buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)) >>> 0;
+}
+
+function u64LE(buf, off) {
+  return BigInt(u32LE(buf, off)) | (BigInt(u32LE(buf, off + 4)) << 32n);
+}
+
+function parseLogSeqStr(fname) {
+  const m = /^log-([1-9][0-9]*)\.adml$/.exec(fname);
+  return m ? BigInt(m[1]) : 0n;
+}
 
 /** Verify OPFS FileSystemFileHandle.createSyncAccessHandle availability inside the Worker (§2). */
 export function checkWorkerSyncHandleSupport(env = globalThis) {
@@ -402,6 +450,109 @@ export class AlienDBWorkerHost {
     return bridge;
   }
 
+  async _resolveSealBridge(sealWasmBytes, sealWasmUrl) {
+    if (sealWasmBytes) {
+      const mod =
+        sealWasmBytes instanceof WebAssembly.Module
+          ? sealWasmBytes
+          : new WebAssembly.Module(sealWasmBytes);
+      /* Validate required exports by constructing bridge BEFORE caching module (Sol #24). */
+      const bridge = new WasmSealBridge(mod);
+      this._compiledModules.set('seal', mod);
+      return bridge;
+    }
+    if (sealWasmUrl) {
+      const key = `seal:${String(sealWasmUrl)}`;
+      const cached = this._compiledModules.get(key);
+      if (cached) {
+        return new WasmSealBridge(cached);
+      }
+      const resp = await fetch(String(sealWasmUrl));
+      if (!resp.ok) {
+        throw new AlienDBError('unsupported-profile', `failed to fetch profile_seal.wasm (${resp.status})`);
+      }
+      const mod = new WebAssembly.Module(await resp.arrayBuffer());
+      /* Validate required exports by constructing bridge BEFORE caching module (Sol #24). */
+      const bridge = new WasmSealBridge(mod);
+      this._compiledModules.set(key, mod);
+      return bridge;
+    }
+    const cached = this._compiledModules.get('seal');
+    if (cached) {
+      return new WasmSealBridge(cached);
+    }
+    throw new AlienDBError('unsupported-profile', 'seal profile wasm module not provided');
+  }
+
+  /* Production CSPRNG isolation: cryptographic salts ALWAYS come from crypto.getRandomValues,
+   * never from injectable options.randomBytes (Opus L5 / Sol #5). */
+  _randomNonZeroSalt24() {
+    if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function') {
+      throw new AlienDBError('unsupported-platform', 'crypto.getRandomValues is required for sealed databases');
+    }
+    for (let i = 0; i < 8; i++) {
+      const s = new Uint8Array(24);
+      globalThis.crypto.getRandomValues(s);
+      let acc = 0;
+      for (let j = 0; j < 24; j++) acc |= s[j];
+      if (acc !== 0) return s;
+    }
+    throw new AlienDBError('internal-error', 'failed to generate non-zero 24-byte salt');
+  }
+
+  _teardownSeal(db) {
+    if (!db) return;
+    if (db.activeLogSalt instanceof Uint8Array) db.activeLogSalt.fill(0);
+    if (Array.isArray(db.sealLogs)) {
+      for (const e of db.sealLogs) {
+        if (e?.salt instanceof Uint8Array) e.salt.fill(0);
+      }
+      db.sealLogs = [];
+    }
+    if (db.sealBridge) {
+      if (db.sealKr >= 1n) db.sealBridge.closeKeyring(db.sealKr);
+      db.sealKr = 0n;
+      db.sealBridge.dispose();
+      db.sealBridge = null;
+    }
+    db.sealed = false;
+  }
+
+  _sealFrameBytes(db, frameBytes, expectedLsn = null) {
+    if (frameBytes.byteLength < 24) {
+      throw new AlienDBError('protocol-error', 'unsealed ADML frame too short');
+    }
+    const plen = u32LE(frameBytes, 0);
+    const opcode = u32LE(frameBytes, 4);
+    const flsn = u64LE(frameBytes, 8);
+    if (plen + 24 !== frameBytes.byteLength) {
+      throw new AlienDBError('protocol-error', 'unsealed ADML frame length mismatch');
+    }
+    if (expectedLsn !== null && flsn !== BigInt(expectedLsn)) {
+      throw new AlienDBError('protocol-error', `unsealed ADML frame LSN ${flsn} != staged LSN ${expectedLsn}`);
+    }
+    const payload = frameBytes.subarray(20, 20 + plen);
+    return db.sealBridge.sealLogFrame(
+      db.sealKr,
+      db.activeLogSeq,
+      db.activeLogSalt,
+      db.activeLogOffset,
+      flsn,
+      opcode,
+      payload,
+    );
+  }
+
+  _recordSealLog(sealLogs, seq, salt, firstLsn, replayEndLsn) {
+    const idx = sealLogs.findIndex((e) => e.seq === seq);
+    if (idx >= 0) {
+      sealLogs[idx] = { seq, salt: salt.slice(), firstLsn, replayEndLsn };
+    } else {
+      sealLogs.push({ seq, salt: salt.slice(), firstLsn, replayEndLsn });
+      if (sealLogs.length > 16) sealLogs.shift();
+    }
+  }
+
   get persisted() {
     return this._persisted;
   }
@@ -535,7 +686,37 @@ export class AlienDBWorkerHost {
 
       // Step 1: Engine validates schema & generates initial files BEFORE touching storage!
       const res = bridge.exec(OP.CREATE, reqBody, { throwOnError: true });
-      const [genesisBytes, log1HeaderBytes, manifest0Bytes] = res.body;
+      let [genesisBytes, log1HeaderBytes, manifest0Bytes] = res.body;
+
+      if (options.seal) {
+        let sealBridge = null;
+        let kr = 0n;
+        let genSalt = null;
+        let log1Salt = null;
+        let manSalt = null;
+        try {
+          sealBridge = await this._resolveSealBridge(options.sealWasmBytes, options.sealWasmUrl);
+          kr = sealBridge.openKeyring(options.seal);
+          genSalt = this._randomNonZeroSalt24();
+          log1Salt = this._randomNonZeroSalt24();
+          manSalt = this._randomNonZeroSalt24();
+          const firstLsn = log1HeaderBytes.byteLength >= 36 ? u64LE(log1HeaderBytes, 24) : 1n;
+          const gkind = sealSegKindFromAdms(genesisBytes, 1);
+          genesisBytes = sealBridge.sealSegment(kr, gkind, 'genesis.adms', genSalt, genesisBytes, 65536);
+          log1HeaderBytes = sealBridge.sealLogHeader(kr, 1n, firstLsn, log1Salt);
+          manifest0Bytes = sealBridge.sealManifest(kr, manifest0Bytes, manSalt, [
+            { seq: 1n, salt: log1Salt },
+          ]);
+        } finally {
+          if (genSalt) genSalt.fill(0);
+          if (log1Salt) log1Salt.fill(0);
+          if (manSalt) manSalt.fill(0);
+          if (sealBridge) {
+            if (kr >= 1n) sealBridge.closeKeyring(kr);
+            sealBridge.dispose();
+          }
+        }
+      }
 
       // Steps 2..6: OPFS creation protocol S4.
       const { edId } = await this.adapter.createEdition(
@@ -544,7 +725,7 @@ export class AlienDBWorkerHost {
         { mode, cls, heapBudget },
       );
 
-      return { created: true, editionId: edId, persisted: this._persisted };
+      return { created: true, editionId: edId, manifestGeneration: 1n, persisted: this._persisted };
     } finally {
       if (bridge) bridge.dispose();
       rsv.release();
@@ -564,7 +745,9 @@ export class AlienDBWorkerHost {
 
   /** Run the full engine open sequence (open-select..open-end) on a fresh WasmBridge. */
   async _runEngineOpenPhases(bridge, openCtx, opts) {
-    const selRes = bridge.exec(OP.OPEN_SELECT, [openCtx.slot0Bytes, openCtx.slot1Bytes], {
+    const s0 = opts.selSlot0 ?? openCtx.slot0Bytes;
+    const s1 = opts.selSlot1 ?? openCtx.slot1Bytes;
+    const selRes = bridge.exec(OP.OPEN_SELECT, [s0, s1], {
       throwOnError: true,
     });
     const [hdr] = selRes.body;
@@ -607,6 +790,9 @@ export class AlienDBWorkerHost {
     let bridge = null;
     let session = null;
     let committed = false;
+    let sealBridge = null;
+    let sealKr = 0n;
+    let sealState = null;
 
     try {
       openCtx = await this.adapter.openPrepare(name);
@@ -625,11 +811,41 @@ export class AlienDBWorkerHost {
         );
       }
 
+      const anySlotSealed =
+        isSealedManifestSlotBytes(openCtx.slot0Bytes) || isSealedManifestSlotBytes(openCtx.slot1Bytes);
+      let selSlot0 = openCtx.slot0Bytes;
+      let selSlot1 = openCtx.slot1Bytes;
+      if (!options.seal) {
+        if (anySlotSealed) {
+          throw new AlienDBError(
+            'unsupported-profile',
+            'cannot open sealed ADME v1 database without seal key',
+          );
+        }
+      } else {
+        sealBridge = await this._resolveSealBridge(options.sealWasmBytes, options.sealWasmUrl);
+        sealKr = sealBridge.openKeyring(options.seal);
+        const minGen = options.seal.minGeneration ?? 0n;
+        const picked = sealBridge.selectAndOpenManifest(sealKr, minGen, openCtx.slot0Bytes, openCtx.slot1Bytes);
+        sealState = {
+          bridge: sealBridge,
+          kr: sealKr,
+          cutLsn: picked.cutLsn,
+          durableFrontier: picked.durableFrontier,
+          logs: picked.logs,
+          activeLogSeq: 0n,
+          activeLogSalt: new Uint8Array(24),
+          activeLogOffset: 100n,
+        };
+        selSlot0 = picked.selectedSlot === 0 ? picked.unsealedSlot : new Uint8Array(0);
+        selSlot1 = picked.selectedSlot === 1 ? picked.unsealedSlot : new Uint8Array(0);
+      }
+
       const mod = await this._resolveWasmModule(profile, wasmBytes, wasmUrl);
       bridge = this._createBridgeForProfile(mod, expectedProfileLevel);
 
       // Run open-select first to verify manifest against `.created` and perform Stage 2 admission BEFORE load!
-      const selRes = bridge.exec(OP.OPEN_SELECT, [openCtx.slot0Bytes, openCtx.slot1Bytes], {
+      const selRes = bridge.exec(OP.OPEN_SELECT, [selSlot0, selSlot1], {
         throwOnError: true,
       });
       const [hdr] = selRes.body;
@@ -659,6 +875,7 @@ export class AlienDBWorkerHost {
         freeBytes,
         gcHeadroom,
         incarnation,
+        sealState,
       });
 
       let [
@@ -675,6 +892,7 @@ export class AlienDBWorkerHost {
       let finalDegraded = Boolean(degraded);
       let activeLogName = `log-${openOut.activeLogSeq}.adml`;
       let finalLsn = openOut.finalLsn;
+      let finalManifestGen = openOut.selGen;
 
       if (!writable) {
         // Storage Design §5.2 step 5: non-mutating open of an unstable edition fails without writing.
@@ -708,11 +926,15 @@ export class AlienDBWorkerHost {
             freeBytes,
             gcHeadroom,
             incarnation: roIncarnation,
+            selSlot0,
+            selSlot1,
+            sealState,
           });
           incarnation = roIncarnation;
           finalReadOnly = true;
           finalDegraded = true;
           finalLsn = roOut.finalLsn;
+          finalManifestGen = roOut.selGen;
           activeLogName = `log-${roOut.activeLogSeq}.adml`;
           session = openCtx.createSession(durMode, durClass, heapBudget);
         } else {
@@ -722,11 +944,52 @@ export class AlienDBWorkerHost {
           const targetSlot = Number(targetSlotBg);
           const newGen = openOut.selGen + 1n;
 
+          let pendingSeq = 0n;
+          let pendingFirstLsn = 0n;
+          let pendingLogSalt = null;
           try {
-            await session.writeFile(newLogName, newLogHeader, { pin: true, truncate: true });
+            let logHdrToWrite = newLogHeader;
+            let manToWrite = manifestBytes;
+            if (sealState) {
+              const newSeq = parseLogSeqStr(newLogName);
+              const newFirstLsn = newLogHeader.byteLength >= 36 ? u64LE(newLogHeader, 24) : 1n;
+              const newLogSalt = this._randomNonZeroSalt24();
+              let newManSalt = null;
+              try {
+                newManSalt = this._randomNonZeroSalt24();
+                logHdrToWrite = sealState.bridge.sealLogHeader(sealState.kr, newSeq, newFirstLsn, newLogSalt);
+                const nextLogs = sealState.logs.map((e) => ({ ...e, salt: e.salt.slice() }));
+                this._recordSealLog(nextLogs, newSeq, newLogSalt, newFirstLsn, 0n);
+                try {
+                  manToWrite = sealState.bridge.sealManifest(sealState.kr, manifestBytes, newManSalt, nextLogs);
+                } finally {
+                  for (const e of nextLogs) e.salt.fill(0);
+                }
+                pendingSeq = newSeq;
+                pendingFirstLsn = newFirstLsn;
+                pendingLogSalt = newLogSalt.slice();
+              } finally {
+                newLogSalt.fill(0);
+                if (newManSalt) newManSalt.fill(0);
+              }
+            }
+            await session.writeFile(newLogName, logHdrToWrite, { pin: true, truncate: true });
             if (doFlush) await session.flushFile(newLogName);
-            await session.writeManifestSlot(targetSlot, manifestBytes, doFlush);
+            await session.writeManifestSlot(targetSlot, manToWrite, doFlush);
+            if (sealState && pendingLogSalt) {
+              this._recordSealLog(sealState.logs, pendingSeq, pendingLogSalt, pendingFirstLsn, 0n);
+              sealState.activeLogSeq = pendingSeq;
+              sealState.activeLogSalt = pendingLogSalt.slice();
+              sealState.activeLogOffset = 100n;
+              pendingLogSalt.fill(0);
+              pendingLogSalt = null;
+            }
+            finalManifestGen = newGen;
           } catch (err) {
+            if (pendingLogSalt) {
+              pendingLogSalt.fill(0);
+              pendingLogSalt = null;
+            }
             // Storage Design §5.2 step 6 / parent §6.8: open-end flush failure falls back to RO when !requireWritable.
             if (requireWritable) {
               throw err;
@@ -743,11 +1006,15 @@ export class AlienDBWorkerHost {
               freeBytes,
               gcHeadroom,
               incarnation: roIncarnation,
+              selSlot0,
+              selSlot1,
+              sealState,
             });
             incarnation = roIncarnation;
             finalReadOnly = true;
             finalDegraded = true;
             finalLsn = roOut.finalLsn;
+            finalManifestGen = roOut.selGen;
             activeLogName = `log-${roOut.activeLogSeq}.adml`;
             session = openCtx.createSession(durMode, durClass, heapBudget);
             barrierFallbackRo = true;
@@ -778,6 +1045,7 @@ export class AlienDBWorkerHost {
         heapBudget,
         readOnly: finalReadOnly,
         durabilityDegraded: finalDegraded,
+        manifestGeneration: finalManifestGen,
         persisted: this._persisted,
         bridge,
         session,
@@ -796,6 +1064,13 @@ export class AlienDBWorkerHost {
         closing: false,
         closePromise: null,
         closed: false,
+        sealed: Boolean(sealState),
+        sealBridge: sealState ? sealState.bridge : null,
+        sealKr: sealState ? sealState.kr : 0n,
+        sealLogs: sealState ? sealState.logs : [],
+        activeLogSeq: sealState ? sealState.activeLogSeq : parseLogSeqStr(activeLogName),
+        activeLogSalt: sealState ? sealState.activeLogSalt : new Uint8Array(0),
+        activeLogOffset: sealState ? sealState.activeLogOffset : 0n,
       };
       session.onLogFlushed = (flushedLogName) => {
         const led = dbRec.logLedger.get(flushedLogName);
@@ -813,10 +1088,19 @@ export class AlienDBWorkerHost {
         profile,
         readOnly: finalReadOnly,
         durabilityDegraded: finalDegraded,
+        manifestGeneration: finalManifestGen,
         persisted: this._persisted,
       };
     } finally {
       if (!committed) {
+        if (sealState) {
+          sealState.activeLogSalt.fill(0);
+          for (const e of sealState.logs) e.salt.fill(0);
+        }
+        if (sealBridge) {
+          if (sealKr >= 1n) sealBridge.closeKeyring(sealKr);
+          sealBridge.dispose();
+        }
         if (session) await session.close();
         else if (openCtx) await openCtx.release();
         if (bridge) bridge.dispose();
@@ -829,7 +1113,16 @@ export class AlienDBWorkerHost {
     bridge,
     openCtx,
     selBody,
-    { expectedSchemaVersion, requireWritable, adapterWritable, adapterClass, freeBytes, gcHeadroom, incarnation },
+    {
+      expectedSchemaVersion,
+      requireWritable,
+      adapterWritable,
+      adapterClass,
+      freeBytes,
+      gcHeadroom,
+      incarnation,
+      sealState = null,
+    },
   ) {
     const [hdr, _schemaFp, activeLogSeq, _structs, segs, logs] = selBody;
     const [, selGen, durModeBg, durClassBg, heapBudget] = hdr;
@@ -875,7 +1168,15 @@ export class AlienDBWorkerHost {
         if (rv.kind !== 'ok') {
           throw new AlienDBError('persist-failed', `cannot read suspect log ${sname}`);
         }
-        samples.push([seq, rv.bytes]);
+        let rawSuspect = rv.bytes;
+        if (sealState && rawSuspect.byteLength >= 100 && sealState.bridge.isSealedMagic(rawSuspect)) {
+          try {
+            rawSuspect = sealState.bridge.checkHigherUnlistedLog(sealState.kr, seq, rawSuspect);
+          } catch {
+            // Keep raw bytes so engine rejects corrupt/mismatched suspect if needed
+          }
+        }
+        samples.push([seq, rawSuspect]);
       }
       inspRes = bridge.exec(OP.INSPECT, [null, samples, 64n], { throwOnError: true });
       [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects, hasMoreObsolete] = inspRes.body;
@@ -890,9 +1191,19 @@ export class AlienDBWorkerHost {
           `failed loading segment ${segName}`,
         );
       }
-      bridge.exec(OP.LOAD, [0n, segName, rv.bytes, false], { throwOnError: true });
+      let segBytes = rv.bytes;
+      if (sealState) {
+        segBytes = sealState.bridge.openSegment(
+          sealState.kr,
+          sealSegKindFromName(segName),
+          segName,
+          segBytes,
+        );
+      }
+      bridge.exec(OP.LOAD, [0n, segName, segBytes, false], { throwOnError: true });
     }
-    for (const lg of logs) {
+    for (let li = 0; li < logs.length; li++) {
+      const lg = logs[li];
       const logName = lg[1];
       const rv = await this.adapter._readFileVal(openCtx.ed.edDir, logName);
       if (rv.kind !== 'ok') {
@@ -901,7 +1212,41 @@ export class AlienDBWorkerHost {
           `failed loading log ${logName}`,
         );
       }
-      bridge.exec(OP.LOAD, [1n, logName, rv.bytes, false], { throwOnError: true });
+      let logBytes = rv.bytes;
+      if (sealState) {
+        const lseq = parseLogSeqStr(logName);
+        const sidx = sealState.logs.findIndex((e) => e.seq === lseq);
+        if (sidx < 0) {
+          throw new AlienDBError('database-corrupt', `missing sealed log metadata for ${logName}`);
+        }
+        const entry = sealState.logs[sidx];
+        let reqLsn = sealState.durableFrontier;
+        let endLsn = -1n;
+        let endRec = false;
+        if (sidx + 1 < sealState.logs.length) {
+          const nextFirst = sealState.logs[sidx + 1].firstLsn;
+          const wantEnd = nextFirst > 0n ? nextFirst - 1n : 0n;
+          reqLsn = wantEnd;
+          endLsn = wantEnd;
+          endRec = entry.replayEndLsn === wantEnd && entry.replayEndLsn > 0n;
+        } else if (entry.replayEndLsn > 0n) {
+          endLsn = entry.replayEndLsn;
+          endRec = true;
+        }
+        logBytes = sealState.bridge.unsealLog(
+          sealState.kr,
+          lseq,
+          entry.salt,
+          entry.firstLsn,
+          sealState.cutLsn,
+          reqLsn,
+          endLsn,
+          endRec,
+          1000000,
+          logBytes,
+        );
+      }
+      bridge.exec(OP.LOAD, [1n, logName, logBytes, false], { throwOnError: true });
     }
     const loadFin = bridge.exec(OP.LOAD, [0n, '', new Uint8Array(0), true], { throwOnError: true });
     const [finalLsn] = loadFin.body;
@@ -925,7 +1270,11 @@ export class AlienDBWorkerHost {
   }
 
   _isTrapError(db, err) {
-    return (err instanceof AlienDBError && Boolean(err.details?.trapped)) || Boolean(db?.bridge?.trapped);
+    return (
+      (err instanceof AlienDBError && Boolean(err.details?.trapped)) ||
+      Boolean(db?.bridge?.trapped) ||
+      Boolean(db?.sealBridge?.trapped)
+    );
   }
 
   _isProtectedFile(fname, activeLogName) {
@@ -1122,8 +1471,9 @@ export class AlienDBWorkerHost {
         }
         db.subscriptions.clear();
       } finally {
-        // Step 4: close handles and drop Wasm instance.
+        // Step 4: close handles, wipe seal state, and drop Wasm instances.
         db.closed = true;
+        this._teardownSeal(db);
         if (db.session) db.session.closeHandles();
         if (db.bridge) {
           db.bridge.dispose();
@@ -1179,7 +1529,11 @@ export class AlienDBWorkerHost {
 
       // Append frame to active log in LSN order and update shell-owned LSN ledger!
       try {
-        await this.trackStorageOp(dbId, db.session.appendLog(logName, frameBytes));
+        const bytesToAppend = db.sealed ? this._sealFrameBytes(db, frameBytes, lsn) : frameBytes;
+        await this.trackStorageOp(dbId, db.session.appendLog(logName, bytesToAppend));
+        if (db.sealed) {
+          db.activeLogOffset += BigInt(bytesToAppend.byteLength);
+        }
         const ledger = db.logLedger.get(logName) ?? { appendedLsn: 0n, flushedLsn: 0n };
         if (lsn > ledger.appendedLsn) ledger.appendedLsn = lsn;
         db.logLedger.set(logName, ledger);
@@ -1337,7 +1691,11 @@ export class AlienDBWorkerHost {
   async _pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish, explicitFlush = false) {
     const logName = db.activeLogName;
     try {
-      await this.trackStorageOp(dbId, db.session.appendLog(logName, frameBytes));
+      const bytesToAppend = db.sealed ? this._sealFrameBytes(db, frameBytes, stageLsn) : frameBytes;
+      await this.trackStorageOp(dbId, db.session.appendLog(logName, bytesToAppend));
+      if (db.sealed) {
+        db.activeLogOffset += BigInt(bytesToAppend.byteLength);
+      }
       const ledger = db.logLedger.get(logName) ?? { appendedLsn: 0n, flushedLsn: 0n };
       if (stageLsn > ledger.appendedLsn) ledger.appendedLsn = stageLsn;
       db.logLedger.set(logName, ledger);
@@ -1436,18 +1794,55 @@ export class AlienDBWorkerHost {
         this._execEngine(db, OP.MAINTAIN, [1n, ckptId, freeBytes]);
 
       const hasRegSeg = typeof regSegName === 'string' && regSegName.length > 0;
+      let segToWrite = segBytes;
+      let regToWrite = regSegBytes;
+      let manToWrite = manifestBytes;
       try {
-        await this.trackStorageOp(dbId, db.session.writeFile(segName, segBytes, { truncate: true }));
+        if (db.sealed) {
+          let sSalt = null;
+          let rSalt = null;
+          let mSalt = null;
+          try {
+            sSalt = this._randomNonZeroSalt24();
+            segToWrite = db.sealBridge.sealSegment(
+              db.sealKr,
+              sealSegKindFromAdms(segBytes, sealSegKindFromName(segName)),
+              segName,
+              sSalt,
+              segBytes,
+              65536,
+            );
+            if (hasRegSeg) {
+              rSalt = this._randomNonZeroSalt24();
+              regToWrite = db.sealBridge.sealSegment(
+                db.sealKr,
+                sealSegKindFromAdms(regSegBytes, sealSegKindFromName(regSegName)),
+                regSegName,
+                rSalt,
+                regSegBytes,
+                65536,
+              );
+            }
+            mSalt = this._randomNonZeroSalt24();
+            manToWrite = db.sealBridge.sealManifest(db.sealKr, manifestBytes, mSalt, db.sealLogs);
+          } finally {
+            if (sSalt) sSalt.fill(0);
+            if (rSalt) rSalt.fill(0);
+            if (mSalt) mSalt.fill(0);
+          }
+        }
+        await this.trackStorageOp(dbId, db.session.writeFile(segName, segToWrite, { truncate: true }));
         if (doFlush) {
           await this.trackStorageOp(dbId, db.session.flushFile(segName));
         }
         if (hasRegSeg) {
-          await this.trackStorageOp(dbId, db.session.writeFile(regSegName, regSegBytes, { truncate: true }));
+          await this.trackStorageOp(dbId, db.session.writeFile(regSegName, regToWrite, { truncate: true }));
           if (doFlush) {
             await this.trackStorageOp(dbId, db.session.flushFile(regSegName));
           }
         }
       } catch (err) {
+        if (this._isTrapError(db, err)) throw err;
         await this._abandonCheckpoint(db, dbId, capIncarnation, segName, hasRegSeg ? regSegName : null);
         throw err;
       }
@@ -1468,7 +1863,7 @@ export class AlienDBWorkerHost {
       try {
         await this.trackStorageOp(
           dbId,
-          db.session.writeManifestSlot(Number(targetSlotBg), manifestBytes, doFlush),
+          db.session.writeManifestSlot(Number(targetSlotBg), manToWrite, doFlush),
         );
       } catch (err) {
         try {
@@ -1495,9 +1890,11 @@ export class AlienDBWorkerHost {
         }
       }
 
+      db.manifestGeneration = manifestGen;
       return {
         checkpointId: ckptId,
         manifestGen,
+        manifestGeneration: manifestGen,
         segmentName: segName,
         registerSegmentName: hasRegSeg ? regSegName : null,
         obsoleteFiles,
@@ -1542,6 +1939,9 @@ export class AlienDBWorkerHost {
     const bud = assertI61(budgetRoundTrips, 'budgetRoundTrips');
     return await this._enqueue(dbId, async (db) => {
       const capIncarnation = db.incarnation;
+      if (db.sealed && (!db.sealBridge || db.sealKr < 1n)) {
+        throw new AlienDBError('unsupported-profile', 'sealed sync requires active seal keyring');
+      }
       const [kind, wire, clockSkew, stageLsn, frameBytes, flushBeforePublish] = this._execEngine(
         db,
         OP.SYNC_PASS,
@@ -1550,9 +1950,18 @@ export class AlienDBWorkerHost {
       if (stageLsn > 0n && frameBytes && frameBytes.length > 0) {
         await this._pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish);
       }
+      let outWire = wire ?? null;
+      if (db.sealed && outWire && outWire.byteLength > 0) {
+        const salt = this._randomNonZeroSalt24();
+        try {
+          outWire = db.sealBridge.sealSync(db.sealKr, 1, salt, outWire);
+        } finally {
+          salt.fill(0);
+        }
+      }
       return {
         kind,
-        wire: wire ?? null,
+        wire: outWire,
         clockSkew: Boolean(clockSkew),
         stageLsn,
       };
@@ -1561,32 +1970,71 @@ export class AlienDBWorkerHost {
 
   async syncStep(dbId, req) {
     const role = assertI61(req.role, 'syncStep.role');
+    if (role !== 0n && role !== 1n) {
+      throw new AlienDBError('bad-argument', `syncStep.role must be 0 or 1 (got ${role})`);
+    }
     const ptMs = assertU60(req.physicalTimeMs ?? 0n, 'syncStep.physicalTimeMs');
     const maxRespRows = assertI61(req.maxRespRows ?? 256n, 'syncStep.maxRespRows');
     return await this._enqueue(dbId, async (db) => {
       const capIncarnation = db.incarnation;
       const freeBytes = await this.adapter.sampleFreeSpace(false);
+      let inWire = req.wire;
+      let outDir = null;
+      if (db.sealed) {
+        if (req.sealed === false) {
+          throw new AlienDBError('unsupported-profile', 'plaintext sync is forbidden on sealed databases');
+        }
+        if (!db.sealBridge || db.sealKr < 1n) {
+          throw new AlienDBError('unsupported-profile', 'sealed sync requires active seal keyring');
+        }
+        const inDir = req.inDirection ?? (role === 0n ? 1 : 2);
+        outDir = req.outDirection ?? (role === 0n ? 2 : 1);
+        if ((inDir !== 1 && inDir !== 2) || (outDir !== 1 && outDir !== 2)) {
+          throw new AlienDBError('unsupported-profile', 'invalid ADME v1 sync direction');
+        }
+        inWire = db.sealBridge.openSync(db.sealKr, inDir, req.wire);
+      } else if (req.sealed === true) {
+        throw new AlienDBError('unsupported-profile', 'sealed sync requested on unsealed database');
+      }
       const [elem0, elem1, clockSkew, stageLsn, frameBytes, flushBeforePublish] = this._execEngine(
         db,
         OP.SYNC_STEP,
-        [role, req.peerId, req.wire, ptMs, maxRespRows, freeBytes],
+        [role, req.peerId, inWire, ptMs, maxRespRows, freeBytes],
       );
       if (stageLsn > 0n && frameBytes && frameBytes.length > 0) {
         await this._pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish);
       }
       if (role === 0n) {
+        let respWire = elem0 ?? null;
+        if (db.sealed && respWire && respWire.byteLength > 0) {
+          const salt = this._randomNonZeroSalt24();
+          try {
+            respWire = db.sealBridge.sealSync(db.sealKr, outDir, salt, respWire);
+          } finally {
+            salt.fill(0);
+          }
+        }
         return {
           role: 0n,
-          responseWire: elem0 ?? null,
+          responseWire: respWire,
           changed: Boolean(elem1),
           clockSkew: Boolean(clockSkew),
           stageLsn,
         };
       }
+      let nextWire = elem1 ?? null;
+      if (db.sealed && nextWire && nextWire.byteLength > 0) {
+        const salt = this._randomNonZeroSalt24();
+        try {
+          nextWire = db.sealBridge.sealSync(db.sealKr, outDir, salt, nextWire);
+        } finally {
+          salt.fill(0);
+        }
+      }
       return {
         role: 1n,
         kind: elem0,
-        wire: elem1 ?? null,
+        wire: nextWire,
         clockSkew: Boolean(clockSkew),
         stageLsn,
       };
@@ -1597,6 +2045,29 @@ export class AlienDBWorkerHost {
     return await this._enqueue(dbId, async (db) => {
       const [remainingPasses] = this._execEngine(db, OP.SYNC_ABORT, [peerId]);
       return { remainingPasses };
+    });
+  }
+
+  async syncSeal(dbId, direction, rawAdmc) {
+    return await this._enqueue(dbId, async (db) => {
+      if (!db.sealed || !db.sealBridge || db.sealKr < 1n) {
+        throw new AlienDBError('unsupported-profile', 'database is not opened with ADME v1 seal');
+      }
+      const salt = this._randomNonZeroSalt24();
+      try {
+        return db.sealBridge.sealSync(db.sealKr, direction, salt, rawAdmc);
+      } finally {
+        salt.fill(0);
+      }
+    });
+  }
+
+  async syncOpen(dbId, expectedDir, sealedEnv) {
+    return await this._enqueue(dbId, async (db) => {
+      if (!db.sealed || !db.sealBridge || db.sealKr < 1n) {
+        throw new AlienDBError('unsupported-profile', 'database is not opened with ADME v1 seal');
+      }
+      return db.sealBridge.openSync(db.sealKr, expectedDir, sealedEnv);
     });
   }
 
@@ -1726,6 +2197,7 @@ export class AlienDBWorkerHost {
           try { sub.end('closed'); } catch { /* ignore */ }
         }
         d.subscriptions.clear();
+        this._teardownSeal(d);
         if (d.bridge) {
           d.bridge.dispose();
           d.bridge = null;
@@ -1851,6 +2323,10 @@ export class AlienDBWorkerHost {
           result = await this.syncStep(args.dbId, args.req);
         } else if (cmd === 'syncAbort') {
           result = await this.syncAbort(args.dbId, args.peerId);
+        } else if (cmd === 'syncSeal') {
+          result = await this.syncSeal(args.dbId, args.direction, args.rawAdmc);
+        } else if (cmd === 'syncOpen') {
+          result = await this.syncOpen(args.dbId, args.expectedDir, args.sealedEnv);
         } else if (cmd === 'stats') {
           result = await this.stats(args.dbId);
         } else if (cmd === 'poll') {

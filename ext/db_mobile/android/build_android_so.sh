@@ -9,6 +9,7 @@ REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)"
 
 PROFILE="core"
 ANDROID_API="26"
+WITH_SEAL=0
 OUT_SO="$REPO_ROOT/build/android/arm64-v8a/libaliendb_mobile.so"
 
 while [ "$#" -gt 0 ]; do
@@ -28,8 +29,12 @@ while [ "$#" -gt 0 ]; do
             OUT_SO="$2"
             shift 2
             ;;
+        --with-seal)
+            WITH_SEAL=1
+            shift
+            ;;
         -h|--help)
-            printf "Usage: %s [--profile local|core|search|full] [--api 26..35] [--out path/libaliendb_mobile.so]\n" "$0"
+            printf "Usage: %s [--profile local|core|search|full] [--with-seal] [--api 26..35] [--out path/libaliendb_mobile.so]\n" "$0"
             exit 0
             ;;
         *)
@@ -121,6 +126,28 @@ CFLAGS=(
     "-I$CORE_DIR"
 )
 
+EXTRA_OBJS=()
+if [ "$WITH_SEAL" -eq 1 ]; then
+    SEAL_ALN="$REPO_ROOT/lib/db_mobile/profile_seal_native.aln"
+    if [ ! -f "$SEAL_ALN" ]; then
+        printf "[FAIL] build_android_so: missing seal entry module %s\n" "$SEAL_ALN" >&2
+        exit 1
+    fi
+    "$ALIEN_BIN" \
+        --target aarch64-linux-android \
+        --android-api "$ANDROID_API" \
+        --strict-types \
+        --strict-c-abi \
+        -O2 \
+        --lib \
+        --c-prefix adm_seal_ \
+        --lib-dir "$REPO_ROOT/lib" \
+        --file "$SEAL_ALN" \
+        --out-obj "$WORK_DIR/adm_seal.o"
+    CFLAGS+=(-DADM_HAS_SEAL)
+    EXTRA_OBJS+=("$WORK_DIR/adm_seal.o")
+fi
+
 "$NDK_CLANG" "${CFLAGS[@]}" -c "$CORE_DIR/adm_crc32c.c" -o "$WORK_DIR/adm_crc32c.o"
 "$NDK_CLANG" "${CFLAGS[@]}" -c "$CORE_DIR/adm_store_posix.c" -o "$WORK_DIR/adm_store_posix.o"
 "$NDK_CLANG" "${CFLAGS[@]}" -c "$CORE_DIR/adm_core.c" -o "$WORK_DIR/adm_core.o"
@@ -153,6 +180,7 @@ trap 'rm -rf -- "$WORK_DIR" "$TMP_SO"' EXIT INT TERM
     -Wl,-z,now \
     -o "$TMP_SO" \
     "$WORK_DIR/adm_engine.o" \
+    "${EXTRA_OBJS[@]}" \
     "$WORK_DIR/adm_crc32c.o" \
     "$WORK_DIR/adm_store_posix.o" \
     "$WORK_DIR/adm_core.o" \
@@ -163,4 +191,4 @@ trap 'rm -rf -- "$WORK_DIR" "$TMP_SO"' EXIT INT TERM
 mv -- "$TMP_SO" "$OUT_SO"
 TMP_SO=""
 
-printf "[PASS] built %s (profile=%s, abi=arm64-v8a, api=%s, max-page-size=16384)\n" "$OUT_SO" "$PROFILE" "$ANDROID_API"
+printf "[PASS] built %s (profile=%s, seal=%d, abi=arm64-v8a, api=%s, max-page-size=16384)\n" "$OUT_SO" "$PROFILE" "$WITH_SEAL" "$ANDROID_API"

@@ -1,8 +1,5 @@
 // ext/game/web/alien_game_host.mjs -- Zero-dependency AlienGames Wasm32 Web Host Shell.
-// Implements the 12-export ag_* ABI, SlabRegistry, AGIN v1 / AGOV v1 / AGDL v1 / AGST v1 codecs,
-// Canvas2D Alien vector renderer, procedural WebAudio synth, lifecycle state machine
-// (boot tick-0 checkpoint, wrap-safe 60-tick checkpoints, bounded Fresh-Instance Recovery,
-// ref-counted wasmCache, opt-in bounded replay ring log), and live AGOV v1 parameter tuning.
+import { AlienCompositeRenderer } from './game_render_gl.mjs';
 
 export const AG_ABI_VERSION = 1;
 export const AG_ERR_INTERNAL = -1;
@@ -345,22 +342,30 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true);
       const r = Math.max(0.5, dv.getFloat32(off + 12, true));
       const fill = dv.getUint32(off + 16, true), stroke = dv.getUint32(off + 20, true);
+      const prevComp = ctx.globalCompositeOperation;
+      if (a & 1) ctx.globalCompositeOperation = 'lighter';
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
       if ((fill & 255) > 0) { ctx.fillStyle = rgbaCss(fill); ctx.fill(); }
       if ((stroke & 255) > 0) { ctx.strokeStyle = rgbaCss(stroke); ctx.lineWidth = 1.25; ctx.stroke(); }
+      if (a & 1) ctx.globalCompositeOperation = prevComp;
       off += 24;
     } else if (op === 4) {
       // LINE
+      const prevComp = ctx.globalCompositeOperation;
+      if (a & 1) ctx.globalCompositeOperation = 'lighter';
       ctx.beginPath();
       ctx.moveTo(dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true));
       ctx.lineTo(dv.getFloat32(off + 12, true), dv.getFloat32(off + 16, true));
       ctx.lineWidth = Math.max(0.5, dv.getFloat32(off + 20, true));
       ctx.strokeStyle = rgbaCss(dv.getUint32(off + 24, true));
       ctx.stroke();
+      if (a & 1) ctx.globalCompositeOperation = prevComp;
       off += 28;
     } else if (op === 5) {
       // TRI
+      const prevComp = ctx.globalCompositeOperation;
+      if (a & 1) ctx.globalCompositeOperation = 'lighter';
       ctx.beginPath();
       ctx.moveTo(dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true));
       ctx.lineTo(dv.getFloat32(off + 12, true), dv.getFloat32(off + 16, true));
@@ -368,6 +373,7 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       ctx.closePath();
       ctx.fillStyle = rgbaCss(dv.getUint32(off + 28, true));
       ctx.fill();
+      if (a & 1) ctx.globalCompositeOperation = prevComp;
       off += 32;
     } else if (op === 6) {
       // TEXT
@@ -470,8 +476,13 @@ export class AlienGameHost {
     this.mutatorGen = 0;
     this.fixedDtUs = 16667;
     this.seed = (opts.seed ?? 1337) >>> 0;
-    this.vw = opts.vw ?? 360;
-    this.vh = opts.vh ?? 640;
+    this.vw = opts.vw ?? opts.virtualW ?? 360;
+    this.vh = opts.vh ?? opts.virtualH ?? 640;
+    this.canvas = opts.canvas || null;
+    this.audio = new AlienAudio();
+    this.lastSfxCommit = { seq: -1 };
+    this.hapticsEnabled = opts.hapticsEnabled !== false;
+    this.renderer = this.canvas ? new AlienCompositeRenderer(this.canvas, { webgl2: opts.webgl2 !== false, bloom: opts.bloom !== false, bloomStrength: opts.bloomStrength }) : null;
 
     // Checkpoint, Probation & Fresh-Instance Recovery state (Sections 4.1, 5.1)
     this.checkpoint = null; // { bytes, tick, execCid, logCursor }
@@ -672,6 +683,29 @@ export class AlienGameHost {
     if (!this.contract) return;
     this.params.set(this.contract.defaults);
     this.paramsDirty = true;
+  }
+
+  resetParamsToDefault() {
+    this.resetParams();
+  }
+
+  render(frame, ghostFrame = null) {
+    if (!frame || !this.canvas) return;
+    if (this.renderer) {
+      const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) ? Math.min(2, window.devicePixelRatio) : 1;
+      const cw = Math.round((frame.vw || this.vw) * dpr);
+      const ch = Math.round((frame.vh || this.vh) * dpr);
+      this.renderer.syncSize(cw, ch);
+      this.renderer.render(frame, (ctx, f, au, hap, lsc) => {
+        ctx.save();
+        ctx.scale(cw / (f.vw || this.vw), ch / (f.vh || this.vh));
+        renderAgdlToCanvas2D(ctx, f, au, hap, lsc);
+        ctx.restore();
+      }, this.audio, this.hapticsEnabled, this.lastSfxCommit, ghostFrame);
+    } else if (typeof this.canvas.getContext === 'function') {
+      const ctx = this.canvas.getContext('2d');
+      if (ctx) renderAgdlToCanvas2D(ctx, frame, this.audio, this.hapticsEnabled, this.lastSfxCommit);
+    }
   }
 
   readTelemetry() {
@@ -1106,6 +1140,10 @@ export class AlienGameHost {
   }
 
   destroy() {
+    if (this.renderer) {
+      this.renderer.dispose();
+      this.renderer = null;
+    }
     if (this.slabs) this.slabs.freeAll();
     if (this.probation) {
       this._cacheRelease(this.probation.prevExecCid);

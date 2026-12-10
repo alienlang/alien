@@ -25,7 +25,9 @@
           LlamaJob make-llamajob llamajob-rope-freqs-off llamajob-rope-freqs-len llamajob-tasks
           llamajob-max-src-end
           llama-plan-tasks text-plan-tasks llama-validate-structure llama-prepare-stream
-          repack-task-bytes pack-gguf-llama pack-gguf-text)
+          repack-task-bytes pack-gguf-llama pack-gguf-text
+          PlanB make-planb planb-nb planb-nv planb-bsz planb-vs planb-ops pb-alloc-buf pb-add-view pb-op pb-ops
+          build-tensor-views list->tvec tvec-dt w-act-rb emit-q-mm derive-intervals map-view-bufs build-nonp-reqs)
 
   ;; One logical buffer request for greedy static-slab placement.
   ;; Persistent buffers have persistent=t and are live across all ops.
@@ -1602,4 +1604,106 @@
                  (c1 (fx+ qo (len qb)))
                  (a2 (if (fx= (len sb) 0) a1 (cons sb (cons (ad/zeros (fx- so c1)) a1))))
                  (c2 (if (fx= (len sb) 0) c1 (fx+ so (len sb)))))
-            (collect-repacked-weights (cdr ts) fetch rcos rsin c2 wsize a2)))))))
+            (collect-repacked-weights (cdr ts) fetch rcos rsin c2 wsize a2))))))
+
+  ;; ---- Plan builder accumulator shared by the speech and vision packers ----
+
+  ;; Build whole-tensor AmpkViews for every AmpkTensor in ts (tid 0..len-1).
+  (def build-tensor-views ((ts (list af/AmpkTensor)) (tid i64) (acc (list af/AmpkView))) -> (list af/AmpkView)
+    (if (null ts)
+      (reverse acc)
+      (let* ((t0 (car ts)) (dt (af/ampktensor-dtype t0)) (lay (af/ampktensor-layout t0))
+             (ds (af/ampktensor-dims t0)) (d0 (car ds))
+             (rows (if (null (cdr ds)) 1 (cadr ds)))
+             (rb (if (fx= lay 0) (fx* (fx/ d0 (ad/block-elems dt)) (ad/block-bytes dt)) 0)))
+        (build-tensor-views (cdr ts) (fx+ tid 1)
+                            (cons (af/make-ampkview (fxor tid 2147483648) 0 0 rb rb rows) acc)))))
+
+  ;; Return dtype of tensor tid inside a pvec of AmpkTensor.
+  (def tvec-dt ((tv (pvec af/AmpkTensor)) (tid i64)) -> i64
+    (af/ampktensor-dtype (pvec-ref tv tid)))
+
+  ;; Convert AmpkTensor list to pvec for O(1) lookup.
+  (def list->tvec ((ts (list af/AmpkTensor)) (acc (pvec af/AmpkTensor))) -> (pvec af/AmpkTensor)
+    (if (null ts) acc (list->tvec (cdr ts) (pvec-push acc (car ts)))))
+
+  ;; Activation row bytes for F32 (q8=nil) or A8_32 (q8=t) of width k.
+  (def w-act-rb ((k i64) (q8 bool)) -> i64
+    (if q8 (fx* (fx/ k 32) 36) (fx* 4 k)))
+
+  ;; Mutable-style pure plan builder state (shared by the speech and vision packers): next buffer id, next view id, buffer size map (bid -> total bytes),
+  ;; views (reversed), ops (reversed).
+  (struct PlanB (nb i64) (nv i64) (bsz (map i64 i64)) (vs (list af/AmpkView)) (ops (list af/AmpkOp)))
+
+  ;; Allocate a new non-persistent buffer + one view; returns (vid . (bid . updated PlanB)).
+  (def pb-alloc-buf ((pb PlanB) (mode i64) (rb i64) (rows i64) (total-bytes i64))
+    -> (pair i64 (pair i64 PlanB))
+    (let* ((bid (planb-nb pb)) (vid (planb-nv pb))
+           (v (af/make-ampkview bid mode 0 rb rb (if (fx= mode 0) rows 0)))
+           (pb1 (make-planb (fx+ bid 1) (fx+ vid 1) (put (planb-bsz pb) bid (ad/align-up total-bytes 64))
+                            (cons v (planb-vs pb)) (planb-ops pb))))
+      (cons vid (cons bid pb1))))
+
+  ;; Add one view targeting an existing buffer; returns (vid . updated PlanB).
+  (def pb-add-view ((pb PlanB) (v af/AmpkView)) -> (pair i64 PlanB)
+    (let ((vid (planb-nv pb)))
+      (cons vid (make-planb (planb-nb pb) (fx+ vid 1) (planb-bsz pb) (cons v (planb-vs pb)) (planb-ops pb)))))
+
+  ;; Append one AmpkOp to PlanB.
+  (def pb-op ((pb PlanB) (op af/AmpkOp)) -> PlanB
+    (make-planb (planb-nb pb) (planb-nv pb) (planb-bsz pb) (planb-vs pb) (cons op (planb-ops pb))))
+
+  ;; Append a list of AmpkOps to PlanB.
+  (def pb-ops ((pb PlanB) (ops (list af/AmpkOp))) -> PlanB
+    (if (null ops) pb (pb-ops (pb-op pb (car ops)) (cdr ops))))
+
+  ;; Emit optional QUANT_A8 + MATMUL (with optional bias tid-b >= 0); returns updated PlanB.
+  (def emit-q-mm ((pb PlanB) (tv (pvec af/AmpkTensor)) (tid-w i64) (tid-b i64) (v-in-f32 i64)
+                   (v-out i64) (k i64) (mode i64) (rows i64) (p-cap i64)) -> PlanB
+    (let* ((is-q8 (fx= (tvec-dt tv tid-w) 8))
+           (mm-fl (if (fx>= tid-b 0) 4 0)))
+      (if (not is-q8)
+        (pb-op pb (af/make-ampkop 6 mm-fl (if (fx>= tid-b 0) (list tid-w v-in-f32 v-out tid-b)
+                                            (list tid-w v-in-f32 v-out)) nil 0 0))
+        (let* ((rb-a8 (w-act-rb k t))
+               (tot (fx* (if (fx= mode 1) p-cap rows) rb-a8))
+               (aq (pb-alloc-buf pb mode rb-a8 rows tot))
+               (v-a8 (car aq)) (pb1 (cdr (cdr aq))))
+          (pb-ops pb1 (list (af/make-ampkop 5 1 (list v-in-f32 v-a8) (list k) 0 0)
+                            (af/make-ampkop 6 mm-fl (if (fx>= tid-b 0) (list tid-w v-a8 v-out tid-b)
+                                                      (list tid-w v-a8 v-out)) nil 0 0)))))))
+
+  ;; Derive per-buffer live intervals across a list of ops given view -> buffer map.
+  (def derive-intervals ((ops (list af/AmpkOp)) (vmap (map i64 i64)) (idx i64)
+                          (lom (map i64 i64)) (him (map i64 i64))) -> (pair (map i64 i64) (map i64 i64))
+    (if (null ops)
+      (cons lom him)
+      (let ((p (rec-vids (af/ampkop-views (car ops)) vmap idx lom him)))
+        (derive-intervals (cdr ops) vmap (fx+ idx 1) (car p) (cdr p)))))
+
+  ;; Update first/last op maps for views referenced by one op.
+  (def- rec-vids ((vids (list i64)) (vmap (map i64 i64)) (idx i64)
+                  (lom (map i64 i64)) (him (map i64 i64))) -> (pair (map i64 i64) (map i64 i64))
+    (if (null vids)
+      (cons lom him)
+      (let ((bid (get vmap (car vids))))
+        (if (null bid)
+          (rec-vids (cdr vids) vmap idx lom him)
+          (rec-vids (cdr vids) vmap idx
+                    (if (null (get lom bid)) (put lom bid idx) lom)
+                    (put him bid idx))))))
+
+  ;; Map each buffer view id -> target buffer id.
+  (def map-view-bufs ((vs (list af/AmpkView)) (i i64) (m (map i64 i64))) -> (map i64 i64)
+    (if (null vs)
+      m
+      (let ((tgt (af/ampkview-target (car vs))))
+        (map-view-bufs (cdr vs) (fx+ i 1) (if (fx< tgt 2147483648) (put m i tgt) m)))))
+
+  ;; Build non-persistent BufReqs for buffer IDs b .. nb - 1.
+  (def build-nonp-reqs ((b i64) (nb i64) (bsz (map i64 i64)) (lom (map i64 i64)) (him (map i64 i64))
+                         (acc (list BufReq))) -> (list BufReq)
+    (if (fx>= b nb)
+      (reverse acc)
+      (let ((sz (get-or bsz b 64)) (lo (get-or lom b 0)) (hi (get-or him b 0)))
+        (build-nonp-reqs (fx+ b 1) nb bsz lom him (cons (make-bufreq b nil sz 6 lo hi) acc))))))

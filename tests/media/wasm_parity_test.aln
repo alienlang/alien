@@ -164,7 +164,7 @@
                "(d0 (match (m/webp-lossless-decode e0) ((res/Ok d) (psha (bytes-from-tvec (img/image-bytes d) 0 16384))) ((res/Err e) (error e)))) "
                "(d6 (match (m/webp-lossless-decode e6) ((res/Ok d) (psha (bytes-from-tvec (img/image-bytes d) 0 16384))) ((res/Err e) (error e))))) "
                "(cat (str (we/fib-hash-bucket 4294967295)) \"|\" (psha e0) \"|\" (psha e4) \"|\" (psha e6) \"|\" d0 \"|\" d6 \"|\" ec))")
-          "3128865524ac35e0dbe5af0f9d72b45e157cbaef560a25ced2cffa104a2d427f")
+          "79d6d1606c9216be79665f4cb1a60db5ad4424837b7a57fb9dea8bd4f3e82c32")
     (list "deflate_w4_parity"
           (cat "(import result :as res)\n(import deflate :as z)\n" (probe-hex-dec-fn))
           (cat "(let* ((c0 (z/crc32 \"123456789\")) (c1 (z/crc32-update -1 \"\")) (c2 (z/crc32-update 4294967297 \"\")) "
@@ -370,7 +370,7 @@
                "(_ (if (fx< wb 30000000) (error \"soak-too-small\") 0)) "
                "(step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) (error e)) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 256)))))))) "
                "(cat (str wb) \":\" (step (step (step \"soak40m\"))))))))")
-          "3f0321221cace91787a1b09887f3550d7bbb9015be4560b50d5e9dae84a965e4")))
+          "560297030b6a3eba5a72e3e571a3be2a8909e1b759d70cae490e9d9ea534a28a")))
 
 ;; All 19 promoted Wasm32 parity probes.
 (def- promoted-probes () -> (list (list str)) !fs-ro
@@ -776,15 +776,24 @@
     "      console.error('preset nondeterminism:', p); process.exit(1);\n"
     "    }\n"
     "  }\n"
-    "  // 3) invalid arg (-1), stride/cap OOB (-2), Phase 1 composed budget (-3 before read/alloc)\n"
+    "  // 3) invalid arg (-1), wide 64-bit BigInt out-of-range (-1), stride/cap OOB (-2), Phase 1 composed budget (-3 before read/alloc)\n"
+    "  const bigPos = 1n << 62n, bigNeg = -(1n << 62n);\n"
     "  if (Number(ex.media_wasm_process_nv21_rgba(0, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
     "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 9n, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, bigPos, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, bigNeg, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, bigPos, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 0n, bigPos, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
     "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 2n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n)) !== -2) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, bigPos, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n)) !== -2) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, bigNeg, 4n, 4n)) !== -2) process.exit(1);\n"
     "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 63n, 4n, 4n)) !== -2) process.exit(1);\n"
     "  const rB = Number(ex.media_wasm_process_nv21_rgba(yPtr, 33554431n, uvPtr, 67108862n, 2n, 3n, 0n, 0n, dstPtr, 64n, 2n, 3n));\n"
     "  if (rB !== -3) { console.error('expected Phase 1 -3, got:', rB); process.exit(1); }\n"
-    "  // 4) media_wasm_last_error: null (-1), too small (-65536 - needed), valid read\n"
+    "  // 4) media_wasm_last_error: null (-1), out-of-range 64-bit diag_cap (-1), too small (-65536 - needed), valid read\n"
     "  if (Number(ex.media_wasm_last_error(0, 64n)) !== -1) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_last_error(errPtr, bigPos)) !== -1) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_last_error(errPtr, bigNeg)) !== -1) process.exit(1);\n"
     "  const rSmall = Number(ex.media_wasm_last_error(errPtr, 2n));\n"
     "  if (rSmall >= -65536) { console.error('expected -65536-needed, got:', rSmall); process.exit(1); }\n"
     "  const eInfo = readErr(errPtr, 256);\n"
