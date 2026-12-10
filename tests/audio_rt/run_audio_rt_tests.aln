@@ -39,7 +39,7 @@
   (list "c11_oracle_test.aln" "linux_rt_test.aln" "wasm_oracle_test.aln" "web_worklet_test.aln"
         "bench_parity_test.aln" "a64_enc_clang_test.aln" "a64_oracle_test.aln" "a64_c11_audit_test.aln"
         "native_shim_test.aln" "platform_cert_test.aln" "spectral_oracle_test.aln" "vad_parity_test.aln"
-        "ns_parity_test.aln" "voice2_parity_test.aln" "duplex_shim_test.aln"))
+        "ns_parity_test.aln" "voice2_parity_test.aln" "duplex_shim_test.aln" "fuzz_ir_test.aln"))
 
 ;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
 (def- suites () -> (list str) (append (pure-suites) (effect-suites)))
