@@ -33,7 +33,8 @@ const shellCommands = [
   "help", "status", "ps", "objects", "caps", "frames", "ipc", "audit", "ls", "cat", "write", "grant",
   "check-cap", "revoke-obj", "revoke-slot", "alloc", "ipc-send", "read-frame", "uam-demo", "crash",
   "mir-demo", "tick", "reset", "apps", "run app-cat", "run app-pipe", "run app-monitor",
-  "capstone-boot", "cap boot", "cap vtpm-boot", "cap vtpm-lab", "cap consent", "cap export",
+  "capstone-boot", "cap boot", "cap vtpm-boot", "cap vtpm-lab", "cap pq-lab", "cap pq-status", "cap pq-attack",
+  "cap consent", "cap export",
   "cap ks-mint", "cap ks-seal", "cap ks-commit", "cap ks-recover", "cap neg-rollback", "cap neg-unseal",
   "cap aosw-audit", "cap aosw-neg", "cap status",
 ];
@@ -413,6 +414,10 @@ export const demoPresets = Object.freeze({
     tab: "capstone",
     cmds: Object.freeze(["cap vtpm-boot", "cap ks-mint", "cap ks-commit export.log", "cap vtpm-lab", "cap status"]),
   }),
+  "pq-lab": Object.freeze({
+    tab: "capstone",
+    cmds: Object.freeze(["cap vtpm-boot", "cap pq-lab", "cap pq-status"]),
+  }),
   "aosw-audit": Object.freeze({
     tab: "capstone",
     cmds: Object.freeze(["cap vtpm-boot", "cap ks-recover", "cap ks-mint", "cap ks-commit export.log", "cap aosw-audit"]),
@@ -544,16 +549,91 @@ function vtpmLabCard(doc, st, onRunCmds) {
       labBtn("NEG-10a Downgrade", "downgrade")));
 }
 
+const PQ_ATTACK_SPEC = [
+  ["neg13-ed-flip", "NEG-13 Ed25519 Leg Tampered (sim)", "ERR_SIG", "Ed25519 Flip"],
+  ["neg13-pq-flip", "NEG-13 ML-DSA-65 3,309B 1-bit Flip (sim)", "ERR_PQ_SIG", "ML-DSA Flip"],
+  ["neg13-bad-ctx", "NEG-13 Wrong FIPS 204 ctx=AOSTS2 (sim)", "ERR_PQ_SIG", "Bad Context"],
+  ["neg13-wrong-role", "NEG-13 Platform-Role Key Only (sim)", "ERR_SIG", "Wrong Role"],
+  ["neg13-dup-vv", "NEG-13 Duplicate key_id (valid+valid)", "ERR_CORRUPT", "Dup V+V"],
+  ["neg13-dup-vi", "NEG-13 Duplicate key_id (valid+invalid)", "ERR_CORRUPT", "Dup V+I"],
+];
+
+function quickLabPills(doc, onRunCmds) {
+  const mk = (label, danger, cmds) => {
+    const b = el(doc, "button", danger ? "lab-pill-btn danger" : "lab-pill-btn", label);
+    b.type = "button";
+    if (typeof onRunCmds === "function" && typeof b.addEventListener === "function") {
+      b.addEventListener("click", () => onRunCmds(cmds));
+    }
+    return b;
+  };
+  return el(doc, "div", "lab-quick-pills",
+    mk("vTPM Lab", true, ["cap vtpm-boot", "cap ks-recover", "cap ks-mint", "cap ks-commit export.log", "cap vtpm-lab", "cap status"]),
+    mk("PQ Lab", true, ["cap vtpm-boot", "cap pq-lab", "cap pq-status"]),
+    mk("AOSW1", false, ["cap vtpm-boot", "cap ks-recover", "cap ks-mint", "cap ks-commit export.log", "cap aosw-audit"]));
+}
+
+function pqLabCard(doc, st, onRunCmds) {
+  const cs = st?.capstone && typeof st.capstone === "object" ? st.capstone : null;
+  const booted = cs?.booted === 1;
+  const pq = cs?.pq_lab && typeof cs.pq_lab === "object" ? cs.pq_lab : null;
+  const cases = pq?.cases && typeof pq.cases === "object" ? pq.cases : null;
+  const pcr13 = Number(pq?.pcr13_pq ?? 0);
+  const pqSvn = Number(pq?.svn ?? 0);
+  const validAdmit = cases?.["valid-hybrid"] === "admit";
+  let blockedCount = 0;
+  for (const [k, , wantCode] of PQ_ATTACK_SPEC) {
+    if (cases?.[k] === wantCode) blockedCount++;
+  }
+  const pqBtn = (label, cmd) => {
+    const b = el(doc, "button", "pq-lab-btn", label);
+    b.type = "button";
+    if (typeof onRunCmds === "function" && typeof b.addEventListener === "function") {
+      b.addEventListener("click", () => onRunCmds(booted ? [cmd] : ["cap vtpm-boot", cmd]));
+    }
+    return b;
+  };
+  const badgeCls = blockedCount === 6 && pcr13 === 1 ? "pill-ok" : "pill-info";
+  const idlePill = () => pill(doc, booted ? "pill-info" : "pill-warn", booted ? "READY" : "NEEDS BOOT");
+  const rows = [
+    el(doc, "div", "vtpm-lab-row pq-lab-row-ok",
+      el(doc, "span", "", "valid-hybrid (Ed25519 + ML-DSA-65 sim legs, ctx=AOSTS1)"),
+      validAdmit ? pill(doc, "pill-ok", `ADMIT · svn=${pqSvn}`) : idlePill()),
+    ...PQ_ATTACK_SPEC.map(([k, label, wantCode]) => {
+      const got = typeof cases?.[k] === "string" ? cases[k] : "";
+      return el(doc, "div", "vtpm-lab-row",
+        el(doc, "span", "", label),
+        got === wantCode ? pill(doc, "pill-ok", `BLOCKED · ${got}`) : idlePill());
+    }),
+  ];
+  return el(doc, "section", "pq-lab-card",
+    el(doc, "div", "vtpm-lab-head",
+      strong(doc, "C-PQ1 Hybrid NEG-13 Attack Lab (Sim Leg Verdicts)"),
+      pill(doc, badgeCls, `${blockedCount}/6 attacks blocked · PCR13 pq=${pcr13}`)),
+    el(doc, "div", "empty-note", "Deterministic §2.5 C-PQ1 state-machine leg-verdict simulation (live ML-DSA-65 crypto runs in make test-os-capstone-pq on KVM and make test-os-unified-a64 on qemu-aarch64)."),
+    el(doc, "div", "vtpm-lab-rows", ...rows),
+    el(doc, "div", "vtpm-lab-actions",
+      pqBtn("Run All 7 PQ Cases", "cap pq-lab"),
+      pqBtn("Valid Hybrid", "cap pq-attack valid-hybrid"),
+      ...PQ_ATTACK_SPEC.map(([k, , , btnLabel]) => pqBtn(btnLabel, `cap pq-attack ${k}`))));
+}
+
 function capstoneNodes(doc, st, onRunCmds) {
   const cs = st.capstone;
   if (!cs || typeof cs !== "object") {
     return [
+      quickLabPills(doc, onRunCmds),
       vtpmLabCard(doc, st, onRunCmds),
+      pqLabCard(doc, st, onRunCmds),
       title(doc, "Capstone V2 & V2.1 Vertical Slice"),
-      el(doc, "div", "empty-note", "Not booted yet. Tap an attack button above or type 'cap vtpm-boot'."),
+      el(doc, "div", "empty-note", "Not booted yet. Tap a lab pill above or type 'cap vtpm-boot'."),
     ];
   }
   const v21 = cs.v21 && typeof cs.v21 === "object" ? cs.v21 : null;
+  const pqCases = cs.pq_lab?.cases && typeof cs.pq_lab.cases === "object" ? cs.pq_lab.cases : null;
+  const pqActive = pqCases !== null && Object.values(pqCases).some((v) => typeof v === "string" && v !== "");
+  const labCards = pqActive ? [pqLabCard(doc, st, onRunCmds), vtpmLabCard(doc, st, onRunCmds)]
+    : [vtpmLabCard(doc, st, onRunCmds), pqLabCard(doc, st, onRunCmds)];
   const hs = values(cs.handles).sort((a, b) => txt(a?.id).localeCompare(txt(b?.id)));
   const exps = (Array.isArray(cs.exports) ? cs.exports : []).slice().reverse().map(txt);
   const dens = (Array.isArray(cs.denials) ? cs.denials : []).slice().reverse().map(txt);
@@ -568,7 +648,8 @@ function capstoneNodes(doc, st, onRunCmds) {
       ? pill(doc, "pill-warn", "NOT BOOTED")
       : pill(doc, "pill-bad", `FAIL (${audit.findings.length})`);
   return [
-    vtpmLabCard(doc, st, onRunCmds),
+    quickLabPills(doc, onRunCmds),
+    ...labCards,
     title(doc, "Whole-OS Proven Access (AOSW1 / AOSWS1 · Live State Audit)"),
     table(doc, ["Audit", "Containment", "Provenance", "Epoch (AOSWS1)", "WOS Denials"], [[
       auditPill,
