@@ -1241,6 +1241,22 @@
           (xa-air-m4b-data-bclos (cdr refs) tbl
             (xa-rt-data-bclo clbl flbl arity acc)))))))
 
+;; Emit a labeled 128-byte statically initialized default ExtBytesRegistry (abi_version=1, va_cap=512 MiB).
+(def- xa-air-m4b-data-eb-reg (acc)
+  (xa-asm acc
+    (align8)
+    (label "rt_ext_bytes_default_reg")
+    (ascii "TYBTXE2R")
+    (quad-data 549755813889)
+    (quad-data 0)
+    (quad-data 1)
+    (quad-data 1)
+    (quad-data 536870912)
+    (quad-data 0)
+    (zero-bytes 24)
+    (quad-data 1)
+    (zero-bytes 40)))
+
 ;; Emit a labeled zero-initialized byte block of size `n` in M4b `.data`.
 (def xa-air-m4b-data-z (lbl n acc)
   (xa-asm acc (label lbl) (zero-bytes n)))
@@ -1273,6 +1289,9 @@
     (xa-rt-data-q "rt_node_id" 0)
     (xa-rt-data-q "rt_next_local_id" 2)
     (xa-rt-data-q "rt_ffi_handle_next_gen" 0)
+    (xa-air-m4b-data-eb-reg)
+    (xa-rt-data-q "rt_ext_bytes_reg_ptr" 0)
+    (xa-rt-data-q "rt_ext_bytes_state" 0)
     (xa-rt-data-q "rt_actor_lock" 0)
     (xa-rt-data-q "rt_mon_fl_lock" 0)
     (xa-rt-data-q "rt_mon_freelist" 0)

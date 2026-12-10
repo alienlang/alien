@@ -1,0 +1,385 @@
+#!/usr/bin/env alien-run
+;;; Runtime Request R2 (ext-bytes) comprehensive multi-target verification suite.
+;;; Covers x86-64, AArch64 (qemu-aarch64), and Wasm32 (node): pure heap-backed API,
+;;; -O1 == -O2 == GC64K parity, alien-ir-verify, Wasm32 0 B bloat, wasm32 compile-time
+;;; ffi-ext-bytes-wrap rejection, and native C/C++ dual-header + C-ABI host lifecycle.
+
+;; Strip trailing CR/LF characters from command output.
+(def- r2-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
+      (r2-trim (sub s 0 (- n 1)))
+      s)))
+
+;; Run command and return stdout, or raise a descriptive error on non-zero exit.
+(def- r2-exec-ok ((label str) (argv (list str))) -> str !exec
+  (let* ((res (sys-exec argv ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (if (= rc 0)
+      out
+      (error (cat "r2_ext_bytes_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Run command and assert non-zero exit whose combined output contains `needle`.
+(def- r2-exec-fail-has ((label str) (argv (list str)) (needle str)) -> bool !exec
+  (let* ((res (sys-exec argv ""))
+         (rc (at res 0))
+         (comb (cat (at res 1) "\n" (at res 2))))
+    (if (= rc 0)
+      (error (cat "r2_ext_bytes_test: " label " unexpectedly succeeded: " comb))
+      (if (>= (string-find comb needle 0) 0)
+        t
+        (error (cat "r2_ext_bytes_test: " label " missing '" needle "' in: " comb))))))
+
+;; Discover an optional host binary via PATH (returns "" if absent).
+(def- r2-find-bin ((name str)) -> str !exec
+  (let ((r (sys-exec (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
+    (r2-trim (at r 1))))
+
+;; Pure (--caps none --strict-types) heap-backed ext-bytes program run across x86-64, AArch64, and Wasm32.
+(def- r2-pure-prog-src () -> str
+  (cat
+    ";; Pure --caps none --strict-types ext-bytes verification program.\n"
+    "(def eb-tail ((v ext-bytes) (k i64)) -> ext-bytes\n"
+    "  (if (<= k 0) v (eb-tail (ext-bytes-slice v 0 (ext-bytes-len v)) (- k 1))))\n\n"
+    "(def eb-gc-churn ((n i64) (acc str)) -> str\n"
+    "  (if (<= n 0) acc (eb-gc-churn (- n 1) (cat \"x\" (sub acc 0 (if (> (len acc) 8) 8 (len acc)))))))\n\n"
+    "(def main () -> i64\n"
+    "  (let* ((raw (cat \"ABCD\" (bytes-u32 305419896) (bytes-u64 1152921504606846976)\n"
+    "                   (bytes-u64 -1) \"hello-world!\"))\n"
+    "         (eb (ext-bytes-from-str raw))\n"
+    "         (ok-p (and (ext-bytes-p eb) (not (ext-bytes-p raw)) (not (stringp eb))))\n"
+    "         (n (ext-bytes-len eb))\n"
+    "         (b0 (ext-bytes-u8-at eb 0))\n"
+    "         (u16 (ext-bytes-u16-at eb 0))\n"
+    "         (u32 (ext-bytes-u32-at eb 4))\n"
+    "         (i64-big (ext-bytes-i64-at eb 8))\n"
+    "         (u64-big (ext-bytes-u64-at eb 16))\n"
+    "         (sl (ext-bytes-slice eb 24 12))\n"
+    "         (sl-empty-end (ext-bytes-slice eb n 0))\n"
+    "         (sl-full (ext-bytes-slice eb 0 n))\n"
+    "         (sl-nested (ext-bytes-slice sl 6 6))\n"
+    "         (s-mat (ext-bytes-to-str sl 0 5))\n"
+    "         (c1 (ext-bytes-crc32c 0 eb 0 n))\n"
+    "         (c2 (crc32c-str 0 raw 0 n))\n"
+    "         (eq1 (ext-bytes-eq eb sl-full))\n"
+    "         (eq2 (not (ext-bytes-eq eb sl)))\n"
+    "         (eq-id (equal eb eb))\n"
+    "         (eq-noid (not (equal eb sl-full)))\n"
+    "         (es1 (ext-bytes-eq-str-at eb 24 \"hello\"))\n"
+    "         (es2 (ext-bytes-eq-str-at eb n \"\"))\n"
+    "         (es3 (not (ext-bytes-eq-str-at eb (+ n 1) \"\")))\n"
+    "         (cmp0 (ext-bytes-cmp-str-range eb 24 5 \"hello\"))\n"
+    "         (cmp1 (ext-bytes-cmp-str-range eb 24 5 \"hellp\"))\n"
+    "         (cmp2 (ext-bytes-cmp-str-range eb 24 5 \"hella\"))\n"
+    "         (tg (eb-tail sl 5000))\n"
+    "         (arena-eb (with-arena (let ((s (cat \"arena-\" \"payload\"))) (ext-bytes-slice (ext-bytes-from-str s) 6 7))))\n"
+    "         (_gc (eb-gc-churn 4000 \"seed\"))\n"
+    "         (arena-ok (ext-bytes-eq-str-at arena-eb 0 \"payload\"))\n"
+    "         (fmt-s (str sl))\n"
+    "         (fmt-ok (equal fmt-s \"#<ext-bytes len=12>\")))\n"
+    "    (if (and ok-p (= n 36) (= b0 65) (= u16 16961) (= u32 305419896)\n"
+    "             (= i64-big 1152921504606846976) (= u64-big 18446744073709551615)\n"
+    "             (= (ext-bytes-len sl-empty-end) 0) (equal (ext-bytes-to-str sl-nested 0 6) \"world!\")\n"
+    "             (equal s-mat \"hello\") (= c1 c2) eq1 eq2 eq-id eq-noid es1 es2 es3\n"
+    "             (= cmp0 0) (= cmp1 -1) (= cmp2 1) (= (ext-bytes-len tg) 12) arena-ok fmt-ok)\n"
+    "      42\n"
+    "      1)))\n"))
+
+;; Trap-checking program for pure ext-bytes error paths (negative offsets, OOB, map-key hash trap).
+(def- r2-traps-prog-src () -> str
+  (cat
+    ";; Verify deterministic trap behavior on OOB, negative offset, and map-key hashing.\n"
+    "(def main () -> i64 !try\n"
+    "  (let* ((eb (ext-bytes-from-str \"abcdef\"))\n"
+    "         (t1 (xa-try (lambda () (ext-bytes-u8-at eb -1))))\n"
+    "         (t2 (xa-try (lambda () (ext-bytes-u8-at eb 6))))\n"
+    "         (t3 (xa-try (lambda () (ext-bytes-u32-at eb 3))))\n"
+    "         (t4 (xa-try (lambda () (ext-bytes-slice eb 4 3))))\n"
+    "         (t5 (xa-try (lambda () (ext-bytes-eq-str-at eb -1 \"\"))))\n"
+    "         (t6 (xa-try (lambda () (put (make-map) eb 1)))))\n"
+    "    (if (and (eq (at t1 0) 'err) (eq (at t2 0) 'err) (eq (at t3 0) 'err)\n"
+    "             (eq (at t4 0) 'err) (eq (at t5 0) 'err) (eq (at t6 0) 'err))\n"
+    "      99\n"
+    "      1)))\n"))
+
+;; Non-ext-bytes Wasm32 program exercising hashing, printing, GC, and guarded tail calls for 0 B bloat check.
+(def- r2-wasm-no-eb-src () -> str
+  (cat
+    "(def loop-s ((s str) (n i64)) -> str\n"
+    "  (if (<= n 0) s (loop-s s (- n 1))))\n\n"
+    "(def main () -> i64\n"
+    "  (let* ((m (put (put (make-map) \"a\" 10) \"b\" 32))\n"
+    "         (s (loop-s (str (get m \"a\")) 100)))\n"
+    "    (+ (len s) (get m \"b\"))))\n"))
+
+;; Alien --lib module exporting host-mapped ext-bytes wrap/read/prescan/callback helpers for C/C++ harness.
+(def- r2-host-lib-src () -> str
+  (cat
+    "(extern-c c-try-revoke \"c_try_revoke_during_call\" ((tok i64)) -> i32)\n\n"
+    "(def read-u32-pure ((v ext-bytes) (off i64)) -> i64\n"
+    "  (ext-bytes-u32-at v off))\n\n"
+    "(def r2-wrap-and-read ((tok i64) (off i64)) -> i64 !ffi\n"
+    "  (let ((eb (ffi-ext-bytes-wrap tok)))\n"
+    "    (+ (ext-bytes-u8-at eb off) (read-u32-pure eb 0))))\n\n"
+    "(def r2-wrap-crc ((tok i64)) -> i64 !ffi\n"
+    "  (let ((eb (ffi-ext-bytes-wrap tok)))\n"
+    "    (ext-bytes-crc32c 0 eb 0 (ext-bytes-len eb))))\n\n"
+    "(def r2-wrap-and-intern ((tok i64)) -> i64 !ffi\n"
+    "  (let* ((eb (ffi-ext-bytes-wrap tok))\n"
+    "         (s1 (string-to-symbol \"r2_intern_check_sym\"))\n"
+    "         (p1 (parse-lisp \"(a b c 123)\")))\n"
+    "    (if (and (symbolp s1) (pairp p1)) (ext-bytes-u8-at eb 0) -1)))\n\n"
+    "(def r2-revoke-in-frame ((tok i64)) -> i64 !ffi\n"
+    "  (let* ((eb (ffi-ext-bytes-wrap tok))\n"
+    "         (rc (c-try-revoke tok))\n"
+    "         (b0 (ext-bytes-u8-at eb 0)))\n"
+    "    (if (and (= rc -10) (= b0 65)) 1 0)))\n\n"
+    "(def r2-store-eb ((tok i64)) -> i64 !ffi\n"
+    "  (let ((eb (ffi-ext-bytes-wrap tok)))\n"
+    "    (ffi-handle-new eb)))\n\n"
+    "(def r2-read-stored ((h i64)) -> i64 (!ffi !try)\n"
+    "  (let* ((eb (ffi-handle-get h))\n"
+    "         (r (xa-try (lambda () (ext-bytes-u8-at eb 0)))))\n"
+    "    (if (eq (at r 0) 'ok) (at r 1) -999)))\n\n"
+    "(def r2-prescan-checks ((h i64)) -> i64 (!ffi !try !actors)\n"
+    "  (let* ((eb (ffi-handle-get h))\n"
+    "         (r1 (xa-try (lambda () (pmap (lambda (x) (if (ext-bytes-p eb) x 0)) (list 1 2)))))\n"
+    "         (r2 (xa-try (lambda () (pmap-vec (lambda (x) (if (ext-bytes-p eb) x 0)) (vec 1 2)))))\n"
+    "         (r3 (xa-try (lambda () (pfold (lambda (x) x) (lambda (a b) a) (list 1 eb) (list 1 2)))))\n"
+    "         (r4 (xa-try (lambda () (par-let ((a (if (ext-bytes-p eb) 1 0)) (b 2)) (+ a b)))))\n"
+    "         (r5 (xa-try (lambda () (future (if (ext-bytes-p eb) 1 0)))))\n"
+    "         (r6 (xa-try (lambda () (spawn (lambda () (if (ext-bytes-p eb) 1 0)) nil)))))\n"
+    "    (if (and (eq (at r1 0) 'err) (eq (at r2 0) 'err) (eq (at r3 0) 'err)\n"
+    "             (eq (at r4 0) 'err) (eq (at r5 0) 'err) (eq (at r6 0) 'err))\n"
+    "      77\n"
+    "      0)))\n"
+    "(def r2-free-h ((h i64)) -> i64 !ffi (ffi-handle-free h))\n"
+    "(export-c \"r2_wrap_and_read\" r2-wrap-and-read ((tok i64) (off i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r2_wrap_crc\" r2-wrap-crc ((tok i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r2_wrap_and_intern\" r2-wrap-and-intern ((tok i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r2_revoke_in_frame\" r2-revoke-in-frame ((tok i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r2_store_eb\" r2-store-eb ((tok i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r2_read_stored\" r2-read-stored ((h i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r2_prescan_checks\" r2-prescan-checks ((h i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r2_free_h\" r2-free-h ((h i64)) -> i64 :on-error -99)\n"))
+
+;; Minimal secondary library module for dual-prefix (db_ / DB_) C/C++ header and coexistence tests.
+(def- r2-sec-lib-src () -> str
+  (cat
+    "(def r2-sec-heap-len ((x i64)) -> i64\n"
+    "  (let ((eb (ext-bytes-from-str \"secondary-ok\")))\n"
+    "    (+ (ext-bytes-len eb) x)))\n"
+    "(export-c \"r2_sec_heap_len\" r2-sec-heap-len ((x i64)) -> i64 :on-error -1)\n"))
+
+;; C++17 dual-header compile-check source verifying case-distinct db_ and DB_ prefixes compile cleanly.
+(def- r2-dual-cpp-src () -> str
+  (cat
+    "#include \"r2_db.h\"\n"
+    "#include \"r2_DB.h\"\n"
+    "static_assert(sizeof(ExtBytesRegistry) == 128, \"ExtBytesRegistry must be 128 bytes\");\n"
+    "extern \"C\" int r2_cpp_dual_bind(ExtBytesRegistry *reg) {\n"
+    "  int r1 = db_alien_ext_bytes_bind_registry(reg);\n"
+    "  int r2 = DB_alien_ext_bytes_bind_registry(reg);\n"
+    "  return (r1 == 0 && r2 == 0) ? 0 : -1;\n"
+    "}\n"))
+
+;; C99 host harness testing registry_init, bind_registry, disable_host_reg, va_cap(0) grandfathering,
+;; linear res_id, overlap, align, pin/unpin, ffi_depth!=0 revoke, detach busy, pthread-exit VA refund,
+;; and sticky TC+73728 prescan after live_cnt==0.
+(def- r2-c-harness-src () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <stdint.h>\n"
+    "#include <string.h>\n"
+    "#include <sys/mman.h>\n"
+    "#include <unistd.h>\n"
+    "#include <pthread.h>\n"
+    "#include \"r2_db.h\"\n"
+    "#include \"r2_DB.h\"\n"
+    "extern int r2_cpp_dual_bind(ExtBytesRegistry *reg);\n"
+    "int32_t c_try_revoke_during_call(int64_t tok) { return db_alien_ext_bytes_revoke(tok); }\n"
+    "static void die(const char *m) { fprintf(stderr, \"FAIL: %s\\n\", m); exit(1); }\n"
+    "struct thr_arg { void *buf; size_t pg; int rc_overlap; int rc_wrong; };\n"
+    "static void *worker_overlap(void *p) {\n"
+    "  struct thr_arg *a = (struct thr_arg *)p;\n"
+    "  int64_t t = db_alien_ext_bytes_register((char*)a->buf + 16, 16, 99, EXT_BYTES_UNMAP_NONE, 0);\n"
+    "  a->rc_overlap = (t == EXT_BYTES_ERR_OVERLAP) ? 0 : 1;\n"
+    "  db_alien_lib_thread_detach();\n"
+    "  return NULL;\n"
+    "}\n"
+    "static void *worker_exit_refund(void *p) {\n"
+    "  size_t pg = *(size_t *)p;\n"
+    "  uint64_t rid = 0;\n"
+    "  if (db_alien_ext_bytes_va_reserve(pg, &rid) != 0) die(\"thr va_reserve\");\n"
+    "  void *m = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
+    "  if (m == MAP_FAILED) die(\"thr mmap\");\n"
+    "  if (db_alien_ext_bytes_register(m, pg, 7, EXT_BYTES_UNMAP_MUNMAP, rid) <= 0) die(\"thr register\");\n"
+    "  return NULL;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  size_t pg = (size_t)getpagesize();\n"
+    "  ExtBytesRegistry reg;\n"
+    "  memset(&reg, 0, sizeof(reg));\n"
+    "  if (db_alien_ext_bytes_bind_registry(&reg) != EXT_BYTES_ERR_INVAL) die(\"bind zeroed\");\n"
+    "  if (db_alien_ext_bytes_registry_init(&reg, 64, 1) != EXT_BYTES_ERR_INVAL) die(\"init bad size\");\n"
+    "  if (db_alien_ext_bytes_registry_init(&reg, sizeof(reg), 2) != EXT_BYTES_ERR_INVAL) die(\"init bad ver\");\n"
+    "  if (db_alien_ext_bytes_registry_init(&reg, sizeof(reg), 1) != 0) die(\"init ok\");\n"
+    "  if (db_alien_ext_bytes_registry_init(&reg, sizeof(reg), 1) != EXT_BYTES_ERR_BUSY) die(\"re-init busy\");\n"
+    "  if (r2_cpp_dual_bind(&reg) != 0) die(\"cpp dual bind\");\n"
+    "  if (db_alien_lib_init() != 0 || DB_alien_lib_init() != 0) die(\"lib_init\");\n"
+    "  if (r2_sec_heap_len(3) != 15) die(\"sec heap len\");\n"
+    "  void *m1 = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n"
+    "  if (m1 == MAP_FAILED) die(\"mmap m1\");\n"
+    "  memcpy(m1, \"ABCD1234\", 8);\n"
+    "  mprotect(m1, pg, PROT_READ);\n"
+    "  uint64_t r1 = 0, r2 = 0;\n"
+    "  if (db_alien_ext_bytes_va_reserve(8, &r1) != 0) die(\"va_reserve 1\");\n"
+    "  if (db_alien_ext_bytes_set_va_cap(0) != 0) die(\"set_va_cap 0\");\n"
+    "  if (db_alien_ext_bytes_va_reserve(8, &r2) != EXT_BYTES_ERR_VA_CAP) die(\"va_cap 0 reject\");\n"
+    "  if (db_alien_ext_bytes_register((char*)m1 + 1, 8, 1, EXT_BYTES_UNMAP_MUNMAP, r1) != EXT_BYTES_ERR_ALIGN) die(\"align\");\n"
+    "  int64_t tok = db_alien_ext_bytes_register(m1, 8, 1, EXT_BYTES_UNMAP_MUNMAP, r1);\n"
+    "  if (tok <= 0) die(\"grandfathered register\");\n"
+    "  if (db_alien_ext_bytes_va_release(r1) != EXT_BYTES_ERR_INVAL) die(\"double consume r1\");\n"
+    "  if (db_alien_ext_bytes_set_va_cap(536870912ULL) != 0) die(\"restore cap\");\n"
+    "  if (db_alien_ext_bytes_register((char*)m1 + 8, 8, 1, EXT_BYTES_UNMAP_NONE, 0) != EXT_BYTES_ERR_OVERLAP) die(\"same-tc overlap\");\n"
+    "  if (DB_alien_ext_bytes_register((char*)m1 + 8, 8, 1, EXT_BYTES_UNMAP_NONE, 0) != EXT_BYTES_ERR_OVERLAP) die(\"xlib overlap\");\n"
+    "  pthread_t th1;\n"
+    "  struct thr_arg ta = { m1, pg, 1, 0 };\n"
+    "  pthread_create(&th1, NULL, worker_overlap, &ta);\n"
+    "  pthread_join(th1, NULL);\n"
+    "  if (ta.rc_overlap != 0) die(\"2-tc overlap\");\n"
+    "  if (r2_wrap_and_read(tok, 0) != (65 + 0x44434241)) die(\"wrap_and_read\");\n"
+    "  if (r2_wrap_and_intern(tok) != 65) die(\"wrap_and_intern\");\n"
+    "  if (r2_revoke_in_frame(tok) != 1) die(\"revoke_in_frame\");\n"
+    "  int64_t h = r2_store_eb(tok);\n"
+    "  if (h <= 0) die(\"store_eb\");\n"
+    "  if (r2_read_stored(h) != 65) die(\"read_stored live\");\n"
+    "  if (db_alien_ext_bytes_revoke(tok) != EXT_BYTES_ERR_PINNED) die(\"revoke pinned\");\n"
+    "  if (db_alien_lib_thread_detach() != -1) die(\"detach busy\");\n"
+    "  if (db_alien_ext_bytes_unpin(tok) != 0) die(\"unpin\");\n"
+    "  if (db_alien_ext_bytes_unpin(tok) != EXT_BYTES_ERR_RANGE) die(\"unpin underflow\");\n"
+    "  if (db_alien_ext_bytes_revoke(tok) != 0) die(\"revoke ok\");\n"
+    "  if (r2_read_stored(h) != -999) die(\"read_stored revoked\");\n"
+    "  if (r2_prescan_checks(h) != 77) die(\"sticky prescan after live_cnt==0\");\n"
+    "  r2_free_h(h);\n"
+    "  if (db_alien_ext_bytes_set_va_cap(pg) != 0) die(\"set_va_cap pg\");\n"
+    "  for (int i = 0; i < 4; i++) {\n"
+    "    pthread_t th2;\n"
+    "    pthread_create(&th2, NULL, worker_exit_refund, &pg);\n"
+    "    pthread_join(th2, NULL);\n"
+    "  }\n"
+    "  uint64_t r3 = 0;\n"
+    "  if (db_alien_ext_bytes_va_reserve(pg, &r3) != 0) die(\"va_reserve after pthread refund\");\n"
+    "  if (db_alien_ext_bytes_va_quarantine_raw(r3, 0x100000ULL, 0x100000ULL + pg) != 0) die(\"quarantine_raw\");\n"
+    "  if (db_alien_ext_bytes_va_release(r3) != EXT_BYTES_ERR_INVAL) die(\"double consume q\");\n"
+    "  printf(\"HOST_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Run pure heap-backed tests on x86-64 (-O1, -O2, GC64K, alien-ir-verify), AArch64, and Wasm32.
+(def- r2-run-pure-multi-target ((work str)) -> bool (!fs !exec !io)
+  (let* ((psrc (cat work "/r2_pure.aln"))
+         (tsrc (cat work "/r2_traps.aln"))
+         (wsrc (cat work "/r2_wasm_no_eb.aln"))
+         (wbad (cat work "/r2_wasm_bad_ffi.aln")))
+    (write-file psrc (r2-pure-prog-src))
+    (write-file tsrc (r2-traps-prog-src))
+    (write-file wsrc (r2-wasm-no-eb-src))
+    (write-file wbad "(def main () -> i64 !ffi (let ((eb (ffi-ext-bytes-wrap 1))) (ext-bytes-len eb)))\n")
+    ;; 1. x86-64 -O1, -O2, GC64K, and --verify-ir
+    (let ((b1 (cat work "/r2_pure_o1"))
+          (b2 (cat work "/r2_pure_o2"))
+          (bt (cat work "/r2_traps")))
+      (r2-exec-ok "x64-O1-build" (list "./build/alien" "--file" psrc "--out-elf" b1 "--caps" "none" "--strict-types" "-O1" "--verify-ir"))
+      (r2-exec-ok "x64-O2-build" (list "./build/alien" "--file" psrc "--out-elf" b2 "--caps" "none" "--strict-types" "-O2" "--verify-ir"))
+      (r2-exec-ok "x64-traps-build" (list "./build/alien" "--file" tsrc "--out-elf" bt "-O2"))
+      (if (not (equal (r2-trim (r2-exec-ok "x64-O1-run" (list b1 "--call" "main"))) "42")) (error "x64 O1 != 42"))
+      (if (not (equal (r2-trim (r2-exec-ok "x64-O2-run" (list b2 "--call" "main"))) "42")) (error "x64 O2 != 42"))
+      (if (not (equal (r2-trim (r2-exec-ok "x64-GC64K-run" (list b2 "--gc-size" "65536" "--call" "main"))) "42")) (error "x64 GC64K != 42"))
+      (if (not (equal (r2-trim (r2-exec-ok "x64-traps-run" (list bt "--call" "main"))) "99")) (error "x64 traps != 99"))
+      (print "[PASS] x86-64 pure ext-bytes (-O1 == -O2 == GC64K + --verify-ir + traps)"))
+    ;; 2. AArch64 via qemu-aarch64
+    (let ((qemu (r2-find-bin "qemu-aarch64")))
+      (if (= (len qemu) 0)
+        (print "[SKIP] aarch64 pure ext-bytes: qemu-aarch64 not found")
+        (let ((ba (cat work "/r2_pure_a64")))
+          (r2-exec-ok "a64-build" (list "./build/alien" "--file" psrc "--out-elf" ba "--target" "aarch64-linux" "--caps" "none" "--strict-types" "-O2"))
+          (if (not (equal (r2-trim (r2-exec-ok "a64-run" (list qemu ba "--call" "main"))) "42")) (error "a64 != 42"))
+          (if (not (equal (r2-trim (r2-exec-ok "a64-GC64K" (list qemu ba "--gc-size" "65536" "--call" "main"))) "42")) (error "a64 GC64K != 42"))
+          (print "[PASS] aarch64 pure ext-bytes (qemu-aarch64 -O2 + GC64K)"))))
+    ;; 3. Wasm32 (node) + compile-time ffi-ext-bytes-wrap rejection + 0 B bloat check
+    (let ((node (r2-find-bin "node")))
+      (if (= (len node) 0)
+        (print "[SKIP] wasm32 pure ext-bytes: node not found")
+        (let ((wp (cat work "/r2_pure.wasm"))
+              (wpsrc (cat work "/r2_pure_wasm.aln"))
+              (wn (cat work "/r2_no_eb.wasm")))
+          (write-file wpsrc (cat (r2-pure-prog-src) "(export-c \"r2_pure_entry\" main () -> i64 :on-error -1)\n"))
+          (r2-exec-ok "wasm-pure-build" (list "./build/alien" "--file" wpsrc "--out-obj" wp "--target" "wasm32-wasi" "--lib" "--caps" "none" "--strict-types" "-O2"))
+          (r2-exec-fail-has "wasm-ffi-wrap-reject"
+            (list "./build/alien" "--file" wbad "--out-obj" (cat work "/r2_bad.wasm") "--target" "wasm32-wasi")
+            "ffi-ext-bytes-wrap is not supported on wasm32")
+          (r2-exec-ok "wasm-no-eb-build"
+            (list "./build/alien" "--file" wsrc "--out-obj" wn "--target" "wasm32-wasi" "--wasm-compact" "--wasm-strip" "-O2"))
+          (let ((wbytes (read-file wn)))
+            (if (or (>= (string-find wbytes "ext-bytes" 0) 0) (>= (string-find wbytes "not-hashable" 0) 0))
+              (error "wasm32 0 B bloat check failed: ext-bytes string leaked into non-ext-bytes wasm")))
+          (let ((out (r2-trim (r2-exec-ok "wasm-pure-run"
+                                (list node "-e"
+                                  (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                                       "const wasi=new WASI({version:'preview1'});"
+                                       "(async()=>{const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));"
+                                       "const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:wasi.wasiImport});"
+                                       "i.exports.alien_lib_init();"
+                                       "console.log(String(i.exports.r2_pure_entry()));})();")
+                                  wp)))))
+            (if (not (equal out "42")) (error (cat "wasm32 pure != 42, got: " out))))
+          (print "[PASS] wasm32 pure ext-bytes + ffi-ext-bytes-wrap compile-time reject + 0 B bloat"))))
+    t))
+
+;; Build dual-prefixed native --lib objects (db_ and DB_) and run the C99 + C++17 host lifecycle suite.
+(def- r2-run-host-cabi-suite ((work str)) -> bool (!fs !exec !io)
+  (let ((gcc (r2-find-bin "gcc"))
+        (gxx (r2-find-bin "g++")))
+    (if (or (= (len gcc) 0) (= (len gxx) 0))
+      (progn (print "[SKIP] native C/C++ host ext-bytes lifecycle suite: gcc/g++ not found") t)
+      (let* ((l1 (cat work "/r2_host_lib.aln"))
+             (l2 (cat work "/r2_sec_lib.aln"))
+             (o1 (cat work "/r2_db.o"))
+             (o2 (cat work "/r2_DB.o"))
+             (h1 (cat work "/r2_db.h"))
+             (h2 (cat work "/r2_DB.h"))
+             (cpp (cat work "/r2_dual.cpp"))
+             (ocpp (cat work "/r2_dual.o"))
+             (csrc (cat work "/r2_harness.c"))
+             (bin (cat work "/r2_harness")))
+        (write-file l1 (r2-host-lib-src))
+        (write-file l2 (r2-sec-lib-src))
+        (write-file cpp (r2-dual-cpp-src))
+        (write-file csrc (r2-c-harness-src))
+        (r2-exec-ok "lib-db-build"
+          (list "./build/alien" "--file" l1 "--out-obj" o1 "--target" "x86-64-linux" "--lib" "--lib-prefix" "db_" "--emit-header" h1 "-O2"))
+        (r2-exec-ok "lib-DB-build"
+          (list "./build/alien" "--file" l2 "--out-obj" o2 "--target" "x86-64-linux" "--lib" "--lib-prefix" "DB_" "--emit-header" h2 "-O2"))
+        (r2-exec-ok "cpp-dual-compile"
+          (list gxx "-std=c++17" "-Wall" "-Wextra" "-Werror" "-I" work "-c" cpp "-o" ocpp))
+        (r2-exec-ok "c-harness-link"
+          (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" "-I" work csrc ocpp o1 o2 "-lpthread" "-lm" "-o" bin))
+        (let ((out (r2-trim (r2-exec-ok "c-harness-run" (list bin)))))
+          (if (not (equal out "HOST_OK"))
+            (error (cat "c-harness unexpected output: " out))))
+        (print "[PASS] native x86-64 C/C++ dual-prefix host ext-bytes lifecycle + sticky prescan suite")
+        t))))
+
+;; Entry point for the R2 ext-bytes multi-target verification suite.
+(def xa-cli-main () -> i64 (!fs !exec !io)
+  (let ((work "/tmp/dbm-m3-49050/r2w1/test_run"))
+    (r2-exec-ok "mkdir-work" (list "mkdir" "-p" work))
+    (r2-run-pure-multi-target work)
+    (r2-run-host-cabi-suite work)
+    (print "PASS r2_ext_bytes_test")
+    0))
