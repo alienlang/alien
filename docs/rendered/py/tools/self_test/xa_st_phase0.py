@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 121 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 122 fns, 0 structs | 13 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1768,13 +1768,18 @@ def xat_phase0_size_lint_selfcheck():
 def xat_phase0_init_prefix_budget():
     return 1572864
 
+# True on host OS/arch combinations whose native ELF `_start` prints `ALLOC_BYTES=` under `--gc-stats`
+# and whose compiler emits global static-quote DAG images.
+def xat_phase0_init_prefix_host_p(sm):
+    return (al_equal(sm, "Linux x86_64\n") or al_equal(sm, "Linux aarch64\n"))
+
 # Phase 0 init-prefix gate: run the compiler's allocation-free `--gc-stats --call xa-qs-min-cells` and check its
 # ALLOC_BYTES against the budget. Returns the byte count, -1 where it does not apply (no compiler binary, or a host
-# other than Linux x86-64, whose compilers have no static quote images), or a failure string.
+# outside Linux x86_64 / Linux aarch64), or a failure string.
 # !caps: (!fs-ro !exec)
 def xat_phase0_init_prefix(comp):
     if ((not al_truthy(xat_stat_exists(comp))) or
-        (not al_equal(head(tail(sys_exec(["uname", "-sm"], ""))), "Linux x86_64\n"))):
+        (not al_truthy(xat_phase0_init_prefix_host_p(head(tail(sys_exec(["uname", "-sm"], ""))))))):
         return -1
     else:
         res = sys_exec([comp, "--gc-stats", "--call", "xa-qs-min-cells"], "")
@@ -2015,7 +2020,7 @@ def xat_run_phase0(cfg):
                     else:
                         print(
                             ("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + str(xat_list_len(xat_compiler_modules())) + "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " + (
-                                "init prefix skipped (Linux x86-64 compiler only), "
+                                "init prefix skipped (unsupported host), "
                                 if (ip < 0)
                                 else ("init prefix " + str(ip) + " B <= " + str(xat_phase0_init_prefix_budget()) + " B, ")
                             ) + (

@@ -4731,8 +4731,8 @@ export function xaBeA64CompileFnsPackedLoopNhr(funcs: unknown, fnLblMap: unknown
       return res;
     } else {
       const payload = tail(res);
-      const fnIr = nth(0n, payload);
       const cmod1 = nth(1n, payload);
+      const fnIr = xaBeA64QsGuardFnIr(nth(0n, payload), cmod1, cmod);
       const sst1 = xaBeA64StreamAddFnIr(fnIr, 0n, sst);
       return xaBeA64CompileFnsPackedLoopNhr(tail(funcs), fnLblMap, dataMap, cmod1, fastRaP, checkP, target, sst1, svM, nhr);
     }
@@ -5547,8 +5547,8 @@ export function xaBeA64ParFusedChunkLoop(hfuncs: unknown, dataKinds: unknown, fu
       throw new Error(tail(res));
     } else {
       const payload = tail(res);
-      const fnIr = nth(0n, payload);
       const newMod = nth(1n, payload);
+      const fnIr = xaBeA64QsGuardFnIr(nth(0n, payload), newMod, mod);
       const nsst = xaBeA64StreamAddFnIr(fnIr, 0n, sst);
       return xaBeA64ParFusedChunkLoop(tail(hfuncs), dataKinds, funs, topFn, prof, svM, fnLblMap, dataMap, bcloTbl, xaBeA64CmodResetCode(newMod), nsst, target, jit1, nbSeen, nbAcc, head(rr), tail(rr));
     }

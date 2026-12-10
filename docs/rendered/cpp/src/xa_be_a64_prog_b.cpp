@@ -1128,11 +1128,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Synthesize module init IR under `initlbl` (counted GC frame, symbol/bigint/quote init, optional sandbox guard);
-/// for XAO units, split `top-fn` invocation into `xa_top_<objid>` so the linker freezes all units' constants first.
-/// JIT units (`allowskip` nil) outside the sandbox call the rt_w2s_jit_init_freeze hook before their top-level forms.
-[[nodiscard]] AlVal xa_be_a64_init_program_ir_as(auto initlbl, auto allowskip, auto cmod, auto top_fn, auto fn_lbl_map) {
-  const auto qr = xa_be_a64_init_quotes_loop(al_reverse(xa_cmod_xcmquos(cmod)), int64_t{0}, cmod, nullptr);
+/// Synthesize module init IR under `initlbl` over emission-ordered eager quotes `rquos` (counted GC frame,
+/// symbol/bigint/quote init, optional sandbox guard, XAO top-split, or JIT/AOT constant freeze); callers pass
+/// all quotes via `xa-be-a64-init-program-ir-as` or eager-only quotes via `xa-be-a64-init-program-qs`.
+[[nodiscard]] AlVal xa_be_a64_init_program_core(auto initlbl, auto allowskip, auto cmod, auto rquos, auto top_fn, auto fn_lbl_map) {
+  const auto qr = xa_be_a64_init_quotes_loop(rquos, int64_t{0}, cmod, nullptr);
   const auto nq0 = al_nth(int64_t{0}, qr);
   const auto cmod1 = al_nth(int64_t{1}, qr);
   const auto quocode_rev = al_nth(int64_t{2}, qr);
@@ -1280,9 +1280,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return al_cons(al_nth(int64_t{2}, st4), al_reverse(al_nth(int64_t{0}, st4)));
 }
 
-/// Synthesize the standard `xa_init_program` initializer with sandbox-worker top-level skip enabled.
+/// Synthesize the standard `xa_init_program` initializer (offloading static pair quotes into the lazy global DAG).
 [[nodiscard]] AlVal xa_be_a64_init_program_ir(auto cmod, auto top_fn, auto fn_lbl_map) {
-  return xa_be_a64_init_program_ir_as("xa_init_program", true, cmod, top_fn, fn_lbl_map);
+  return xa_be_a64_init_program_qs_dispatch(cmod, top_fn, fn_lbl_map);
 }
 
 /// Demand-driven runtime call-graph shaker: keeps only rt-mod functions reachable from

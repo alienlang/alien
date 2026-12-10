@@ -670,7 +670,7 @@
           (xa-acr-a64-verify-user-ir fname ir-list jtbl-map preempt-p)
           (xa-acr-a64-compile-user-loop (cdr funcs) fn-lbl-map data-map
             (xa-be-a64-cmod-reset-code new-cmod) preempt-p target
-            (xa-be-a64-stream-add-fn-ir ir-list 0 sst)
+            (xa-be-a64-stream-add-fn-ir (xa-be-a64-qs-guard-fn-ir ir-list new-cmod cmod) 0 sst)
             (xa-acr-a64-max-frame mf ir-list) sv-m))))))
 
 ;; Parallel AArch64 ACR user codegen worker: compiles, post-RA verifies, tracks max frame, and packs one chunk.

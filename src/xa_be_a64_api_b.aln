@@ -2462,8 +2462,8 @@
       (if (xa-air-err-p res)
         res
         (let* ((payload (cdr res))
-               (fn-ir (nth 0 payload))
                (cmod1 (nth 1 payload))
+               (fn-ir (xa-be-a64-qs-guard-fn-ir (nth 0 payload) cmod1 cmod))
                (sst1 (xa-be-a64-stream-add-fn-ir fn-ir 0 sst)))
           (xa-be-a64-compile-fns-packed-loop-nhr (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sst1 sv-m
             nhr))))))
@@ -2866,8 +2866,8 @@
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
-               (fn-ir (nth 0 payload))
                (new-mod (nth 1 payload))
+               (fn-ir (xa-be-a64-qs-guard-fn-ir (nth 0 payload) new-mod mod))
                (nsst (xa-be-a64-stream-add-fn-ir fn-ir 0 sst)))
           (xa-be-a64-par-fused-chunk-loop (cdr hfuncs) data-kinds funs top-fn prof sv-m fn-lbl-map data-map bclo-tbl
             (xa-be-a64-cmod-reset-code new-mod) nsst target

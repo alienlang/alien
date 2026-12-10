@@ -957,7 +957,7 @@ fn xa_acr_a64_compile_user_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
                 None
             };
             xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p);
-            xa_acr_a64_compile_user_loop(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, target, xa_be_a64_stream_add_fn_ir(ir_list, 0, sst), xa_acr_a64_max_frame(mf, ir_list), sv_m)
+            xa_acr_a64_compile_user_loop(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, target, xa_be_a64_stream_add_fn_ir(xa_be_a64_qs_guard_fn_ir(ir_list, new_cmod, cmod), 0, sst), xa_acr_a64_max_frame(mf, ir_list), sv_m)
         }
     }
 }
