@@ -1,0 +1,142 @@
+;;; lib/game/soa.aln -- Zero-GC Structure-of-Arrays (SoA) simulation kernels engineered for
+;;; Alien -O2 Wasm32 SIMD128 SLP vectorization, hoisted FBIP writes, and zero-call hot loops.
+;;;
+;;; Pure (--caps none --strict-types), zero I/O, zero lib/os_* imports.
+
+(module game.soa
+  (import game.core :as gcore)
+  (export soa-seed-pair soa-chase-move! soa-chase-hits! soa-collide-step!
+          soa-integrate-axis! soa-checksum-pair)
+
+  ;; SIMD128 / AVX2 in-place Euler integration: pos[i] += dt * vel[i]
+  (def soa-integrate-axis! ((dt f64) (vel f64-vec) (pos !f64-vec)) -> !f64-vec
+    (f64-vec-axpy dt vel pos))
+
+  (def- seed-x-loop ((v !f64-vec) (i i64) (n i64) (rng i64) (w f64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let* ((r1 (gcore/ag-rng-next rng))
+             (r2 (gcore/ag-rng-next r1)))
+        (seed-x-loop (f64-vec-set v i (f64* (gcore/ag-rng-f64 r1) w)) (fx+ i 1) n r2 w))))
+
+  (def- seed-y-loop ((v !f64-vec) (i i64) (n i64) (rng i64) (h f64)) -> !f64-vec
+    (if (fx>= i n) v
+      (let* ((r1 (gcore/ag-rng-next rng))
+             (r2 (gcore/ag-rng-next r1)))
+        (seed-y-loop (f64-vec-set v i (f64* (gcore/ag-rng-f64 r2) h)) (fx+ i 1) n r2 h))))
+
+  (def soa-seed-pair ((n i64) (seed i64) (w f64) (h f64)) -> (tuple f64-vec f64-vec)
+    (tuple (seed-x-loop (f64-vec-make n 0.0) 0 n seed w)
+           (seed-y-loop (f64-vec-make n 0.0) 0 n seed h)))
+
+  ;; Pass 1 (G1): Branch-free SLP/SIMD128 vectorized chase update on unique !f64-vec pair.
+  ;; Zero branches inside loop + direct tail-call f64-vec-set triggers -O2 hoisted FBIP + v128!
+  (def- chase-move-loop ((ex !f64-vec) (ey !f64-vec) (px f64) (py f64) (step f64) (i i64) (n i64)) -> (tuple f64-vec f64-vec)
+    (if (fx>= i n)
+      (tuple ex ey)
+      (let* ((x0 (f64-vec-ref ex i))
+             (y0 (f64-vec-ref ey i))
+             (dx (f64- px x0))
+             (dy (f64- py y0))
+             (inv (f64/ step (f64sqrt (f64+ (f64+ (f64* dx dx) (f64* dy dy)) 1.0e-6)))))
+        (chase-move-loop (f64-vec-set ex i (f64+ x0 (f64* dx inv)))
+                         (f64-vec-set ey i (f64+ y0 (f64* dy inv)))
+                         px py step (fx+ i 1) n))))
+
+  ;; Pass 2 (G1): Pure read-only fast-reject hit scan; only writes on the rare (<0.5%) hits!
+  (def- find-next-hit ((ex f64-vec) (ey f64-vec) (px f64) (py f64) (hr2 f64) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (let* ((dx (f64- px (f64-vec-ref ex i)))
+             (dy (f64- py (f64-vec-ref ey i))))
+        (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) hr2)
+          i
+          (find-next-hit ex ey px py hr2 (fx+ i 1) n)))))
+
+  (def- respawn-hits-loop ((ex !f64-vec) (ey !f64-vec) (px f64) (py f64) (hr2 f64)
+                           (i i64) (n i64) (hits i64)) -> (tuple f64-vec f64-vec i64)
+    (let ((hi (find-next-hit ex ey px py hr2 i n)))
+      (if (fx< hi 0)
+        (tuple ex ey hits)
+        (let ((nx (if (f64< (f64-vec-ref ex hi) px) 20.0 1260.0)))
+          (respawn-hits-loop (f64-vec-set ex hi nx) ey px py hr2 (fx+ hi 1) n (fx+ hits 1))))))
+
+  (def soa-chase-move! ((ex !f64-vec) (ey !f64-vec) (px f64) (py f64) (spd f64) (dt f64) (n i64))
+      -> (tuple f64-vec f64-vec)
+    (chase-move-loop ex ey px py (f64* spd dt) 0 n))
+
+  (def soa-chase-hits! ((ex !f64-vec) (ey !f64-vec) (px f64) (py f64) (hit-r f64) (n i64))
+      -> (tuple f64-vec f64-vec i64)
+    (respawn-hits-loop ex ey px py (f64* hit-r hit-r) 0 n 0))
+
+  ;; G2A: 200-circle settling & pairwise separation!
+  ;; Step 1: Integrate positions & wall bounces (straight-line loop over unique !f64-vec x,y,vx,vy)
+  (def- c-int-loop ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
+                    (dt f64) (gdt f64) (rad f64) (maxx f64) (i i64) (n i64))
+      -> (tuple f64-vec f64-vec f64-vec f64-vec)
+    (if (fx>= i n)
+      (tuple cx cy vx vy)
+      (let* ((vx0 (f64* (f64-vec-ref vx i) 0.994))
+             (vy0 (f64* (f64+ (f64-vec-ref vy i) gdt) 0.994))
+             (x1 (f64+ (f64-vec-ref cx i) (f64* vx0 dt)))
+             (y1 (f64+ (f64-vec-ref cy i) (f64* vy0 dt)))
+             (fx (if (f64< x1 rad) rad (if (f64> x1 maxx) maxx x1)))
+             (fvx (if (or (f64< x1 rad) (f64> x1 maxx)) (f64* -0.45 vx0) vx0))
+             (fy (if (f64> y1 maxx) maxx y1))
+             (fvy (if (f64> y1 maxx) (f64* -0.45 vy0) vy0)))
+        (c-int-loop (f64-vec-set cx i fx) (f64-vec-set cy i fy)
+                    (f64-vec-set vx i fvx) (f64-vec-set vy i fvy)
+                    dt gdt rad maxx (fx+ i 1) n))))
+
+  ;; Step 2: Pure READ-ONLY leaf inner scan! Zero f64-vec-set inside the O(n^2) scan!
+  ;; Returns first colliding partner j >= start or -1 (99% of checks stay purely in registers!).
+  (def- find-next-pair ((cx f64-vec) (cy f64-vec) (xi f64) (yi f64) (r2 f64) (j i64) (n i64)) -> i64
+    (if (fx>= j n) -1
+      (let* ((dx (f64- (f64-vec-ref cx j) xi))
+             (dy (f64- (f64-vec-ref cy j) yi))
+             (d2 (f64+ (f64* dx dx) (f64* dy dy))))
+        (if (and (f64< d2 r2) (f64> d2 1.0e-8))
+          j
+          (find-next-pair cx cy xi yi r2 (fx+ j 1) n)))))
+
+  (def- resolve-i-pairs ((cx !f64-vec) (cy !f64-vec) (i i64) (j i64) (n i64)
+                         (xi f64) (yi f64) (r2 f64) (dmin f64) (ct i64)) -> (tuple f64-vec f64-vec i64)
+    (let ((hit (find-next-pair cx cy xi yi r2 j n)))
+      (if (fx< hit 0)
+        (tuple (f64-vec-set cx i xi) (f64-vec-set cy i yi) ct)
+        (let* ((xj (f64-vec-ref cx hit))
+               (yj (f64-vec-ref cy hit))
+               (dx (f64- xj xi))
+               (dy (f64- yj yi))
+               (dist (f64sqrt (f64+ (f64* dx dx) (f64* dy dy))))
+               (inv (f64/ (f64* 0.45 (f64- dmin dist)) dist))
+               (ox (f64* dx inv))
+               (oy (f64* dy inv)))
+          (resolve-i-pairs (f64-vec-set cx hit (f64+ xj ox))
+                           (f64-vec-set cy hit (f64+ yj oy))
+                           i (fx+ hit 1) n (f64- xi ox) (f64- yi oy) r2 dmin (fx+ ct 1))))))
+
+  (def- pairs-outer ((cx !f64-vec) (cy !f64-vec) (i i64) (n i64) (r2 f64) (dmin f64) (ct i64))
+      -> (tuple f64-vec f64-vec i64)
+    (if (fx>= i (fx- n 1))
+      (tuple cx cy ct)
+      (let* ((xi (f64-vec-ref cx i))
+             (yi (f64-vec-ref cy i))
+             (res (resolve-i-pairs cx cy i (fx+ i 1) n xi yi r2 dmin ct)))
+        ;; Note: resolve-i-pairs already updated cx/cy in place via FBIP!
+        (pairs-outer (f64-vec-set (at res 0) i (f64-vec-ref (at res 0) i))
+                     (f64-vec-set (at res 1) i (f64-vec-ref (at res 1) i))
+                     (fx+ i 1) n r2 dmin (at res 2)))))
+
+  (def soa-collide-step! ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
+                          (dt f64) (grav f64) (rad f64) (n i64))
+      -> (tuple f64-vec f64-vec f64-vec f64-vec i64)
+    (let* ((st1 (c-int-loop cx cy vx vy dt (f64* grav dt) rad (f64- 640.0 rad) 0 n))
+           (dmin (f64* 2.0 rad))
+           (r2 (f64* dmin dmin))
+           (cx0 (at st1 0)) (cy0 (at st1 1))
+           (st2 (pairs-outer (f64-vec-set cx0 0 (f64-vec-ref cx0 0))
+                             (f64-vec-set cy0 0 (f64-vec-ref cy0 0)) 0 n r2 dmin 0)))
+      (tuple (at st2 0) (at st2 1) (at st1 2) (at st1 3) (at st2 2))))
+
+  (def soa-checksum-pair ((xs f64-vec) (ys f64-vec)) -> f64
+    (f64+ (f64-vec-sum xs) (f64-vec-sum ys)))
+)
