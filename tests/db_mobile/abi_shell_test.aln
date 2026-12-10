@@ -45,7 +45,7 @@
     "  return out;\n"
     "}\n"
     "const reqStats = encAdmq(7, Buffer.from([0]));\n"
-    "const reqSyncGrp = encAdmq(50, Buffer.from([0]));\n"
+    "const reqSyncGrp = encAdmq(48, Buffer.from([0]));\n"
     "const reqPf = encAdmq(66, Buffer.from([0]));\n"
     "for (const [prof, wantLvl] of [['local', 0], ['core', 1], ['search', 2], ['full', 3]]) {\n"
     "  const bytes = fs.readFileSync(`${dir}/profile_${prof}.wasm`);\n"
@@ -148,7 +148,7 @@
     "}\n"
     "int main(void) {\n"
     "  if (alien_lib_init() != 0) { fprintf(stderr, \"init fail\\n\"); return 1; }\n"
-    "  if (adm_profile_level() != 1) { fprintf(stderr, \"bad lvl\\n\"); return 1; }\n"
+    "  if (adm_profile_level() != WANT_LEVEL) { fprintf(stderr, \"bad lvl\\n\"); return 1; }\n"
     "  HostCtx ctx; memset(&ctx, 0, sizeof(ctx));\n"
     "  pthread_mutex_init(&ctx.mu, NULL); pthread_cond_init(&ctx.cv_req, NULL); pthread_cond_init(&ctx.cv_rep, NULL);\n"
     "  pthread_t th; if (pthread_create(&th, NULL, db_thread, &ctx) != 0) return 1;\n"
@@ -209,33 +209,40 @@
               (progn (print (s/rstrip-nl (at rr 1))) 0)
               (progn (print-err (cat "[FAIL] wasm32 live ABI: " (cat (at rr 1) (at rr 2)))) 1))))))))
 
-;; Compile and run the live native serve-loop C11 stub test (returns 0 on PASS or SKIP, 1 on FAIL).
+;; Compile and run one native serve-loop profile (local=0 or core=1) against the C11 host stub.
+(def- run-native-profile-check ((root str) (wd str) (cc str) (prof str) (want-lvl i64)) -> i64
+    (!io !fs !fs-ro !exec !try)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (lib-dir (sh/path-join root "lib"))
+         (obj (sh/path-join wd (cat "profile_" prof "_native.o")))
+         (csrc (sh/path-join wd "host_stub.c"))
+         (exe (sh/path-join wd (cat "host_stub_" prof)))
+         (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
+                                 "--lib" "--lib-dir" lib-dir
+                                 "--file" (sh/path-join root (cat "lib/db_mobile/profile_" prof "_native.aln"))
+                                 "--out-obj" obj) "")))
+    (if (not (fx= (at rc1 0) 0))
+      (progn (print-err (cat "[FAIL] native profile_" prof "_native compile: " (at rc1 2))) 1)
+      (progn
+        (sh/write-atomic csrc (c-native-driver-src) nil)
+        (let ((rc2 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                      (cat "-DWANT_LEVEL=" (str want-lvl))
+                                      csrc obj "-pthread" "-lm" "-o" exe) "")))
+          (if (not (fx= (at rc2 0) 0))
+            (progn (print-err (cat "[FAIL] native stub link (" prof "): " (at rc2 2))) 1)
+            (let ((rr (sh/exec-cmd (list exe) "")))
+              (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] native serve-loop"))
+                (progn (print (cat (s/rstrip-nl (at rr 1)) " (" prof ")")) 0)
+                (progn (print-err (cat "[FAIL] native serve-loop run (" prof "): " (cat (at rr 1) (at rr 2)))) 1)))))))))
+
+;; Compile and run the live native serve-loop C11 stub tests for both local and core profiles.
 (def- run-native-abi-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((cc (sh/sys-which "cc"))
         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
     (if (or (null cc) (not (equal arch "x86_64")))
       (progn (print "[SKIP] abi_shell_test native serve-loop: cc or x86_64 host unavailable") 0)
-      (let* ((alien-bin (sh/path-join root "build/alien"))
-             (lib-dir (sh/path-join root "lib"))
-             (obj (sh/path-join wd "profile_core_native.o"))
-             (csrc (sh/path-join wd "host_stub.c"))
-             (exe (sh/path-join wd "host_stub"))
-             (rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O1"
-                                     "--lib" "--lib-dir" lib-dir
-                                     "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
-                                     "--out-obj" obj) "")))
-        (if (not (fx= (at rc1 0) 0))
-          (progn (print-err (cat "[FAIL] native profile_core_native compile: " (at rc1 2))) 1)
-          (progn
-            (sh/write-atomic csrc (c-native-driver-src) nil)
-            (let ((rc2 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                          csrc obj "-pthread" "-lm" "-o" exe) "")))
-              (if (not (fx= (at rc2 0) 0))
-                (progn (print-err (cat "[FAIL] native stub link: " (at rc2 2))) 1)
-                (let ((rr (sh/exec-cmd (list exe) "")))
-                  (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] native serve-loop"))
-                    (progn (print (s/rstrip-nl (at rr 1))) 0)
-                    (progn (print-err (cat "[FAIL] native serve-loop run: " (cat (at rr 1) (at rr 2)))) 1)))))))))))
+      (let ((r0 (run-native-profile-check root wd cc "local" 0)))
+        (if (fx= r0 0) (run-native-profile-check root wd cc "core" 1) r0)))))
 
 ;; CLI entrypoint: run both live Wasm32 and native serve-loop ABI tests and clean temp dir.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
