@@ -8,7 +8,7 @@ tests/ml_mobile/run_ml_mobile_tests.aln manifest,fmt,size
 tests/ml_mobile/mlm_test_common.aln kernels,builds,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_emu,metal_host,speech,vision,w7_kernels,fmt,size
 tests/ml_mobile/mlm_fixture_lib.aln format,plan,wasm,fmt,size
 tests/ml_mobile/mlm_plan_cases.aln plan,fmt,size
-tests/ml_mobile/test_kernels_bitexact.aln kernels,fmt,size
+tests/ml_mobile/test_kernels_bitexact.aln kernels,w7_kernels,fmt,size
 tests/ml_mobile/test_kernel_builds.aln builds,fmt,size
 tests/ml_mobile/kernels_harness.c kernels,size
 tests/ml_mobile/fenv_test.c builds,size
