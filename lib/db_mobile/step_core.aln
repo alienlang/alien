@@ -328,6 +328,8 @@
           (match admw-r
             ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
             ((res/Ok admw-b)
+             ;; Remote stamps replay with the live wall clock `pt` (never floored at the replica HLC) so replay
+             ;; reproduces the live quarantine decisions (section 9: quarantined stamps never advance the clock).
              (match (sp/adsm-encode pt admw-b crows (sy/syncreplica-schema-fp new-rep))
                ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
                ((res/Ok pay)
@@ -440,7 +442,7 @@
                   (mrows (sc/mv-as-int (vec-ref xs 4)))
                   (free-b (if (fx= (vec-len xs) 6) (sc/mv-as-int (vec-ref xs 5)) 67108864)))
               (cond
-                ((or (null role) (null peer) (null wire) (null pt) (null mrows) (null free-b) (fx< free-b 0))
+                ((or (null role) (null peer) (null wire) (null pt) (fx< pt 0) (null mrows) (null free-b) (fx< free-b 0))
                  (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid sync-step parameters"))
                 ((fx= role 0)
                  (match (syc/admc-decode-req wire)

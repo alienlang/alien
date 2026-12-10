@@ -121,7 +121,11 @@
             (n-sec-mac (cat base "\n__attribute__((section(\"__TEXT,__evil,regular,pure_instructions\"), used))"
                             " static void adsp_evil(void) { __asm__ volatile(\"svc #0\"); }\n"))
             (n-dc (cat base "\n__attribute__((visibility(\"hidden\"))) void adsp_bad_dc(void *p) {"
-                       " __asm__ volatile(\"dc zva, %0\" :: \"r\"(p)); }\n")))
+                       " __asm__ volatile(\"dc zva, %0\" :: \"r\"(p)); }\n"))
+            (n-pstate (cat base "\n__attribute__((used)) static void adsp_bad_pstate(void) {"
+                           " __asm__ volatile(\"msr daifset, #1\"); }\n"))
+            (n-eret (cat base "\n__attribute__((used)) static void adsp_bad_eret(void) {"
+                         " __asm__ volatile(\"eret\"); }\n")))
        (fx+ (check-c11-neg clang inc-dir tmp "neg_undef_elf" "aarch64-linux-android29" 0 nil n-undef p "undefined symbol")
             (fx+ (check-c11-neg clang inc-dir tmp "neg_undef_mac" "arm64-apple-macos14.0" (om/PLAT-MACOS) nil n-undef p "undefined symbol")
                  (fx+ (check-c11-neg clang inc-dir tmp "neg_svc_elf" "aarch64-linux-android29" 0 nil n-svc p "forbidden exception")
@@ -133,11 +137,13 @@
                                                (fx+ (check-c11-neg clang inc-dir tmp "neg_sec_elf" "aarch64-linux-android29" 0 nil n-sec-elf p ".text.evil")
                                                     (fx+ (check-c11-neg clang inc-dir tmp "neg_sec_mac" "arm64-apple-macos14.0" (om/PLAT-MACOS) nil n-sec-mac p "__TEXT,__evil")
                                                          (fx+ (check-c11-neg clang inc-dir tmp "neg_dc_elf" "aarch64-linux-android29" 0 nil n-dc p "SYS/SYSL")
-                                                              (fx+ (check-c11-neg clang inc-dir tmp "neg_uw_elf" "aarch64-linux-android29" 0
-                                                                                  (list "-funwind-tables" "-fasynchronous-unwind-tables") base p ".eh_frame")
-                                                                   (check-c11-neg clang inc-dir tmp "neg_vis_elf" "aarch64-linux-android29" 0
-                                                                                  (list "-fvisibility=default")
-                                                                                  (cat base "\nint adsp_bad_public(void) { return 1; }\n") p "unexpected external")))))))))))))))))
+                                                              (fx+ (check-c11-neg clang inc-dir tmp "neg_pstate_elf" "aarch64-linux-android29" 0 nil n-pstate p "system-register")
+                                                                   (fx+ (check-c11-neg clang inc-dir tmp "neg_eret_elf" "aarch64-linux-android29" 0 nil n-eret p "eret")
+                                                                        (fx+ (check-c11-neg clang inc-dir tmp "neg_uw_elf" "aarch64-linux-android29" 0
+                                                                                            (list "-funwind-tables" "-fasynchronous-unwind-tables") base p ".eh_frame")
+                                                                             (check-c11-neg clang inc-dir tmp "neg_vis_elf" "aarch64-linux-android29" 0
+                                                                                            (list "-fvisibility=default")
+                                                                                            (cat base "\nint adsp_bad_public(void) { return 1; }\n") p "unexpected external")))))))))))))))))))
 
 ;; Verify `examples/audio_rt/emit_kernel.aln biquad8 <dir> a64` produces 7 valid audited artifacts with matching SHA-256.
 (def- test-cli-a64-bundle ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)

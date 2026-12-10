@@ -380,12 +380,16 @@
          (if (valid-imm5-hsd (fxand (fxshr u 16) 31)) (AIVecPure rd) (AIUnknown u "vdup-elem invalid imm5")))
         ((fx= (fxand u 4292903936) 1845494784)
          (if (valid-imm5-hsd (fxand (fxshr u 16) 31)) (AIVecPure rd) (AIUnknown u "vins-elem invalid imm5")))
-        ;; NEON `umov`/`smov` -> GPR (`0x0E003C00` W umov, `0x4E003C00` X umov, `0x0E002C00` W smov)
+        ;; NEON `umov`/`smov` -> GPR (`0x0E003C00` W umov H/S, `0x4E003C00` X umov D, `0x0E002C00` W smov H)
         ((or (fx= m16 234896384) (fx= m16 1308638208) (fx= m16 234892288))
-         (let ((imm5 (fxand (fxshr u 16) 31)))
+         (let* ((imm5 (fxand (fxshr u 16) 31))
+                (imm5-ok (cond
+                           ((fx= m16 234896384) (or (fx= (fxand imm5 3) 2) (fx= (fxand imm5 7) 4)))
+                           ((fx= m16 1308638208) (fx= (fxand imm5 15) 8))
+                           (t (fx= (fxand imm5 3) 2)))))
            (cond
              ((fx= rd 18) (AIUnknown u "vumov/vsmov forbids x18"))
-             ((not (valid-imm5-hsd imm5)) (AIUnknown u "vumov/vsmov invalid imm5"))
+             ((not imm5-ok) (AIUnknown u "vumov/vsmov invalid imm5"))
              (t (AIFpToGpr (if (fx= m16 1308638208) 1 0) rd rn)))))
         (t nil))))
 
@@ -515,14 +519,14 @@
         ((not (null fe)) fe)
         ;; System-register `mrs`/`msr` (reg/imm) and `SYS`/`SYSL` (`dc`/`ic`/`at`/`tlbi`, 0xD5080000..0xD50FFFFF)
         ((and (or (fx= (fxand u 4291821568) 3574595584) ;; msr/mrs reg: 0xD5100000 / 0xD5300000
-                  (fx= (fxand u 4294443039) 3573563423) ;; msr pstate imm: 0xD500401F
+                  (fx= (fxand u 4294504479) 3573563423) ;; msr pstate imm: 0xFFF8F01F -> 0xD500401F
                   (fx= (fxand u 4292345856) 3574071296)) ;; SYS/SYSL (`dc`/`ic`/etc.): 0xFFD80000 -> 0xD5080000
               (not (allowed-fp-sysreg-p u)))
          "forbidden system-register or SYS/SYSL instruction outside FPCR/FPSR")
-        ;; Exception return `eret` (`0xD69F03E0` mask `0xFFFFFC1F`)
-        ((fx= (fxand u 4294966303) 3600745440) "forbidden eret instruction")
-        ;; Indirect call `blr` (`0xD63F0000`, mask `0xFFFFFC1F`; `br` jump-table branches from Clang C11 switches are permitted unless `rn == x18`)
-        ((fx= (fxand u 4294966303) 3594452992) "forbidden indirect call blr")
+        ;; Exception return `eret`/`eretaa`/`eretab` (`0xFFFFF3E0` -> `0xD69F03E0`)
+        ((fx= (fxand u 4294964192) 3600745440) "forbidden eret instruction")
+        ;; Indirect call `blr`/`blraa`/`blrab`/`blraaz`/`blrabz` (`0xFEFF0000` -> `0xD63F0000`)
+        ((fx= (fxand u 4278124544) 3594452992) "forbidden indirect call blr")
         ;; Load/store exclusive & compare-and-swap (`(u & 0x3F000000) == 0x08000000`) except `ldar`/`stlr`
         ((and (fx= (fxand u 1056964608) 134217728) (not (allowed-c11-acqrel-p u)))
          "forbidden exclusive/CAS atomic instruction")
