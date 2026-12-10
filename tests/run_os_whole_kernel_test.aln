@@ -1,0 +1,1005 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_whole_kernel_test.aln -- Track wos-1: the Whole-OS composed decision kernel
+;;;
+;;; Verifies docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 7 items 1, 2 and 6 and Appendix C at runtime:
+;;;   1. Module discipline of lib/os_whole_access.aln: <= 900 LOC, every definition <= 150 LOC with an adjacent
+;;;      `;;` docblock, imports exactly result plus the five kernels, the binding-aware operator allowlist over all
+;;;      20 roots, every WC-* constant and every def- helper (lexical resolution: no variable in call position and no
+;;;      binding shadowing a callable head; parallel let, sequential let*; scalar signatures; only the exact scalar
+;;;      kernel roots of Section 3.2; the typed adapters are never callable), scanner probes, WC-ROOT-COUNT = 20,
+;;;      lib/os_whole_ceilings.aln imports only result, and the advisory adapters (ONESHOT refusal, one timestamp,
+;;;      lease boundary, FsStore sink-16 refusal).
+;;;   2. The zero-edit set (Section 2.2: the explicit set plus the landed crypto-owned-path-p and alienfs-owned-path-p
+;;;      predicates of tests/run_os_fs_modularity_test.aln, evaluated from their parsed source) over separate
+;;;      NUL-delimited committed, staged, unstaged and untracked listings against --base-ref; any git failure is fatal.
+;;;   3. Every Appendix C witness verdict on the live kernels.
+;;;   6. Scalar parity of Root 2 with the W5b conjunction over the full Section 7 item 6 grid, plus the pointwise
+;;;      W1a/W1b denials (labeled scalar parity, not runtime coverage).
+;;;   7. Strict compilation (--caps none --strict-types) and the allocation-free AIR-L call graph of the 20 roots.
+;;; Usage: run_os_whole_kernel_test.aln [--require-lean] [--base-ref REF] | --print-witnesses (the Appendix C inventory)
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import os_access :as acc)
+(import os_net_access :as net)
+(import os_whole_access :as wc)
+(import os_fs_wire)
+(import os_fs_log)
+(import os_fs_store)
+(import os_fs_core)
+
+;; Assert ok; print [FAIL] with msg and return nil on failure, else passed.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_whole_kernel: " msg)) nil)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Module discipline (Section 7 item 1)
+;; ---------------------------------------------------------------------------
+
+;; Index of the first line at or after i that starts a new top-level module item (two-space indent, not a
+;; continuation), or n.
+(def- next-item ((lines (list str)) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((let ((l (at lines i)))
+       (or (s/starts-with l "  (") (s/starts-with l "  ;;") (equal (s/trim l) "") (s/starts-with l ")")))
+     i)
+    (t (next-item lines (fx+ i 1) n))))
+
+;; Check every `(def`/`(def-` item: <= 150 LOC and an adjacent `;;` docblock line directly above.
+(def- defs-loop ((lines (list str)) (i i64) (n i64) (count i64) (ok bool)) -> (pair i64 bool) !io
+  (if (fx>= i n)
+    (cons count ok)
+    (let ((l (at lines i)))
+      (if (or (s/starts-with l "  (def ") (s/starts-with l "  (def- "))
+        (let* ((j (next-item lines (fx+ i 1) n))
+               (len-ok (fx<= (fx- j i) 150))
+               (doc-ok (and (fx> i 0) (s/starts-with (at lines (fx- i 1)) "  ;;"))))
+          (defs-loop lines j n (fx+ count 1)
+                     (chk (and len-ok doc-ok) (cat "definition at line " (str (fx+ i 1)) " (" (s/trim l)
+                                                    ") is <= 150 LOC with an adjacent docblock") ok)))
+        (defs-loop lines (fx+ i 1) n count ok)))))
+
+;; The forms of the (module NAME ...) in src (nil when absent).
+(def- module-body ((forms any) (name str)) -> any
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'module) (equal (str (car (cdr (car forms)))) name))
+     (cdr (cdr (car forms))))
+    (t (module-body (cdr forms) name))))
+
+;; The module names imported by the module body items, in order.
+(def- body-imports ((items any) (acc (list str))) -> (list str)
+  (cond
+    ((null items) (reverse acc))
+    ((and (pairp (car items)) (eq (car (car items)) 'import))
+     (body-imports (cdr items) (cons (str (car (cdr (car items)))) acc)))
+    (t (body-imports (cdr items) acc))))
+
+;; Symbols to their names, in order.
+(def- syms->strs ((xs any) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (syms->strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Prepend pre to every string of xs onto acc.
+(def- prefix-all ((pre str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (prefix-all pre (cdr xs) (cons (cat pre (car xs)) acc))))
+
+;; The export list of a module body as strings.
+(def- body-exports ((items any)) -> (list str)
+  (cond
+    ((null items) nil)
+    ((and (pairp (car items)) (eq (car (car items)) 'export)) (syms->strs (cdr (car items)) nil))
+    (t (body-exports (cdr items)))))
+
+;; Parse a library module file and return its body items.
+(def- read-module ((root str) (rel str) (name str)) -> any (!fs-ro !try)
+  (module-body (parse-lisp (read-file (sh/path-join root rel))) name))
+
+;; The allowlisted operator heads of Section 2.1.
+(def- allowed-op-p ((h str)) -> bool
+  (not (null (member h (list "fx=" "fx<" "fx<=" "fx>" "fx>=" "fxand" "fxshr" "fx-" "and" "or" "not" "if" "cond")))))
+
+;; The exact scalar kernel roots the composed roots and their def- helpers may call (Section 3.2, plus the
+;; identifier-range root os-acc-valid-id-p of Section 3.1); every other kernel export is rejected.
+(def- kernel-allow () -> (list str)
+  (list "acc/os-acc-hwm-next" "acc/os-acc-lifecycle-ok" "acc/os-acc-entry-visible-core" "acc/os-acc-egress-allowed-core"
+        "acc/os-acc-flow-allowed-core" "acc/os-acc-valid-masks-p" "acc/os-acc-valid-id-p" "net/os-net-prov-ok"
+        "net/os-net-cap-live-nq-p" "net/os-net-flow-pair-ok" "net/os-net-ops-shape-p" "net/os-net-sinks-shape-p"
+        "net/os-net-cap-scheme-tls-p" "net/os-net-valid-ts-p" "ui/os-ui-lifecycle-ok" "ui/os-ui-commit-allowed-core"
+        "ui/os-ui-consent-complete-ok-core" "dev/os-dev-lifecycle-ok" "dev/os-dev-dma-map-allowed-core" "dev/os-flash-op-ok"
+        "ba/os-ba-valid-id-p" "ba/os-ba-valid-ctr-p" "ba/os-ba-launch-ok" "ba/os-ba-update-admit-core" "ba/os-ba-ks-use-ok"))
+
+;; True when a parameter list is a proper list of (name i64) pairs.
+(def- i64-params-p ((ps any)) -> bool
+  (or (null ps)
+      (and (pairp ps) (pairp (car ps)) (symbolp (car (car ps))) (pairp (cdr (car ps))) (symbolp (car (cdr (car ps))))
+           (equal (str (car (cdr (car ps)))) "i64") (null (cdr (cdr (car ps)))) (i64-params-p (cdr ps)))))
+
+;; True when def form f has only i64 parameters and returns i64 or bool (a scalar signature).
+(def- scalar-sig-p ((f any)) -> bool
+  (let ((arrow (car (cdr (cdr (cdr f))))) (ret (car (cdr (cdr (cdr (cdr f)))))))
+    (and (i64-params-p (car (cdr (cdr f)))) (symbolp arrow) (equal (str arrow) "->") (symbolp ret)
+         (or (equal (str ret) "i64") (equal (str ret) "bool")))))
+
+;; A name no binding may take: t, nil, a binding form, an allowlisted operator, or a callable head (so a call head
+;; can never be shadowed by a variable).
+(def- reserved-p ((nm str) (ctx any)) -> bool
+  (or (equal nm "t") (equal nm "nil") (equal nm "let") (equal nm "let*") (allowed-op-p nm) (member-p nm (at ctx 1))
+      (member-p nm (at ctx 2)) (equal nm (at ctx 3))))
+
+;; Scan context: (vec scope-names earlier-helpers kernel-allowlist self-name).
+(def- scan-expr ((e any) (ctx any)) -> bool
+  (cond
+    ((fixnump e) t)
+    ((symbolp e)
+     (let ((nm (str e)))
+       (or (equal nm "t") (equal nm "nil") (member-p nm (at ctx 0)))))
+    ((not (pairp e)) nil)
+    ((not (symbolp (car e))) nil)
+    (t (scan-call (str (car e)) (cdr e) ctx))))
+
+;; Every element of es passes scan-expr.
+(def- scan-all ((es any) (ctx any)) -> bool
+  (or (null es) (and (pairp es) (scan-expr (car es) ctx) (scan-all (cdr es) ctx))))
+
+;; One call form with head h and arguments args, resolved lexically: a local variable in call position is refused,
+;; then binding forms, allowlisted operators, earlier helpers and the exact kernel allowlist.
+(def- scan-call ((h str) (args any) (ctx any)) -> bool
+  (cond
+    ((member-p h (at ctx 0)) nil)
+    ((equal h "let") (and (pairp args) (scan-let (car args) (cdr args) ctx ctx nil)))
+    ((equal h "let*") (and (pairp args) (scan-let (car args) (cdr args) ctx ctx t)))
+    ((equal h "cond") (scan-cond args ctx))
+    ((allowed-op-p h) (scan-all args ctx))
+    ((member-p h (at ctx 1)) (scan-all args ctx))
+    ((member-p h (at ctx 2)) (scan-all args ctx))
+    (t nil)))
+
+;; let (seq nil: every bound expression in the outer scope) or let* (seq t: each sees the earlier names); every
+;; binding is a (name expr) pair whose name is not reserved, then the non-empty body sees every name.
+(def- scan-let ((binds any) (body any) (outer any) (ctx any) (seq bool)) -> bool
+  (cond
+    ((null binds) (and (pairp body) (scan-all body ctx)))
+    ((not (and (pairp binds) (pairp (car binds)) (symbolp (car (car binds))) (pairp (cdr (car binds)))
+               (null (cdr (cdr (car binds))))))
+     nil)
+    (t (let ((nm (str (car (car binds)))))
+         (and (not (reserved-p nm ctx)) (scan-expr (car (cdr (car binds))) (if seq ctx outer))
+              (scan-let (cdr binds) body outer (vec (cons nm (at ctx 0)) (at ctx 1) (at ctx 2) (at ctx 3)) seq))))))
+
+;; cond clauses: every clause is a non-empty list of allowlisted expressions.
+(def- scan-cond ((cls any) (ctx any)) -> bool
+  (or (null cls) (and (pairp cls) (pairp (car cls)) (scan-all (car cls) ctx) (scan-cond (cdr cls) ctx))))
+
+;; The parameter names of a def parameter list.
+(def- param-names ((ps any) (acc (list str))) -> (list str)
+  (if (null ps) acc (param-names (cdr ps) (cons (str (car (car ps))) acc))))
+
+;; The kernel allowlist, after checking that every entry is an exported def of its kernel with a scalar signature
+;; (nil when one is not, so the scan fails closed).
+(def- kernel-heads ((root str)) -> (list str) (!io !fs-ro !try)
+  (let* ((ks (list (list "acc" "lib/os_access.aln" "os_access") (list "net" "lib/os_net_access.aln" "os_net_access")
+                   (list "ui" "lib/os_ui_access.aln" "os_ui_access") (list "dev" "lib/os_dev_access.aln" "os_dev_access")
+                   (list "ba" "lib/os_boot_access.aln" "os_boot_access")))
+         (bad (kernel-sig-bad root ks (kernel-allow) nil)))
+    (if (chk (null bad) (cat "every allowlisted kernel root is an exported scalar def (" (string-join bad ",") ")") t)
+      (kernel-allow)
+      nil)))
+
+;; The allowlisted heads that are not an exported def with a scalar signature in their kernel.
+(def- kernel-sig-bad ((root str) (ks (list (list str))) (hs (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null hs)
+    acc
+    (let* ((parts (s/split-char (car hs) 47)) (k (kernel-of ks (car parts))) (items (read-module root (at k 1) (at k 2)))
+           (f (def-form items (car (cdr parts)))))
+      (kernel-sig-bad root ks (cdr hs)
+                      (if (and (not (null f)) (eq (car f) 'def) (scalar-sig-p f) (member-p (car (cdr parts)) (body-exports items)))
+                        acc (cons (car hs) acc))))))
+
+;; The (alias file module) row of alias a.
+(def- kernel-of ((ks (list (list str))) (a str)) -> (list str)
+  (if (equal (at (car ks) 0) a) (car ks) (kernel-of (cdr ks) a)))
+
+;; The def or def- form named nm among module items (nil when absent).
+(def- def-form ((items any) (nm str)) -> any
+  (cond
+    ((null items) nil)
+    ((and (pairp (car items)) (or (eq (car (car items)) 'def) (eq (car (car items)) 'def-)) (pairp (cdr (car items)))
+          (equal (str (car (cdr (car items)))) nm))
+     (car items))
+    (t (def-form (cdr items) nm))))
+
+;; Names of every def/def- item of the module body, in order.
+(def- body-def-names ((items any) (acc (list str))) -> (list str)
+  (cond
+    ((null items) (reverse acc))
+    ((and (pairp (car items)) (or (eq (car (car items)) 'def) (eq (car (car items)) 'def-)))
+     (body-def-names (cdr items) (cons (str (car (cdr (car items)))) acc)))
+    (t (body-def-names (cdr items) acc))))
+
+;; True when def form f obeys the allowlist: a scalar signature, unreserved parameter names, and an allowlisted body
+;; over the earlier helpers (so no recursion is possible) and the kernel allowlist kh.
+(def- def-scan-ok ((f any) (earlier (list str)) (kh (list str))) -> bool
+  (let* ((nm (str (car (cdr f)))) (ctx (vec nil earlier kh nm)) (ps (param-names (car (cdr (cdr f))) nil)))
+    (and (scalar-sig-p f) (not (any-reserved ps ctx)) (pairp (cdr (cdr (cdr (cdr (cdr f))))))
+         (scan-all (cdr (cdr (cdr (cdr (cdr f))))) (vec ps earlier kh nm)))))
+
+;; True when some name of xs is reserved.
+(def- any-reserved ((xs (list str)) (ctx any)) -> bool
+  (and (not (null xs)) (or (reserved-p (car xs) ctx) (any-reserved (cdr xs) ctx))))
+
+;; Scan every root, WC-* constant and def- helper (only the three typed adapters are exempt, and they never become
+;; callable); local calls must target an earlier scanned definition.
+(def- scan-defs ((items any) (earlier (list str)) (kh (list str)) (ok bool) (n i64)) -> (pair i64 bool) !io
+  (cond
+    ((null items) (cons n ok))
+    ((and (pairp (car items)) (or (eq (car (car items)) 'def) (eq (car (car items)) 'def-)))
+     (let* ((f (car items)) (nm (str (car (cdr f))))
+            (skip (member-p nm (list "os-wc-check-transfer" "os-wc-check-delegation" "os-wc-require"))))
+       (if skip
+         (scan-defs (cdr items) earlier kh ok n)
+         (scan-defs (cdr items) (cons nm earlier) kh (chk (def-scan-ok f earlier kh) (cat "operator allowlist holds in " nm) ok)
+                    (fx+ n 1)))))
+    (t (scan-defs (cdr items) earlier kh ok n))))
+
+;; Negative and positive probes of the scanner: (source accepted-p detail).
+(def- scan-probes () -> (list (list any))
+  (list (list "(def- p ((a i64)) -> bool (let ((x a) (y x)) (fx= y 1)))" nil "parallel let reading an earlier binding")
+        (list "(def- p ((a i64)) -> bool (let* ((x a) (y x)) (fx= y 1)))" t "sequential let* reading an earlier binding")
+        (list "(def- p ((a i64)) -> bool (let ((and a)) (and 1 2)))" nil "binding that shadows an operator")
+        (list "(def- p ((a i64)) -> bool (a 1))" nil "parameter in call position")
+        (list "(def- p ((fx= i64)) -> bool (fx= 1 1))" nil "parameter that shadows an operator")
+        (list "(def- p ((a i64)) -> bool (acc/os-acc-scope-ok a 1))" nil "kernel export outside the scalar allowlist")
+        (list "(def- p ((a i64)) -> bool (os-wc-check-transfer a))" nil "call of a typed adapter")
+        (list "(def- p ((a str)) -> bool (fx= 1 1))" nil "non-scalar parameter")
+        (list "(def- p ((a i64)) -> bool (net/os-net-prov-ok a 0 1 16))" t "allowlisted kernel root")
+        (list "(def- p ((a i64)) -> bool (p a))" nil "recursion")))
+
+;; Every scanner probe gives its expected verdict.
+(def- probes-ok ((ps (list (list any))) (kh (list str)) (ok bool)) -> bool (!io !try)
+  (if (null ps)
+    ok
+    (let* ((p (car ps)) (f (car (parse-lisp (at p 0)))) (v (def-scan-ok f nil kh)))
+      (probes-ok (cdr ps) kh (chk (eq v (at p 1)) (cat "scanner probe: " (at p 2) " is " (if (at p 1) "accepted" "refused")) ok)))))
+
+;; The 20 composed roots in Appendix A order.
+(def- root-names () -> (list str)
+  (list "os-wc-path-sink" "os-wc-flow-transfer-ok" "os-wc-render-ok" "os-wc-consent-mint-ok" "os-wc-consent-export-ok"
+        "os-wc-coherent-p" "os-wc-epoch-step-ok" "os-wc-epoch-revokes-p" "os-wc-launch-record-ok"
+        "os-wc-supervisor-p" "os-wc-held-gate-p" "os-wc-policy-update-ok" "os-wc-ks-priv-ok"
+        "os-wc-dma-map-ok" "os-wc-flash-write-ok" "os-wc-kind-bit" "os-wc-fs-within-p" "os-wc-net-within-p"
+        "os-wc-ui-within-p" "os-wc-dev-within-p"))
+
+;; True when every name of xs is in ys.
+(def- all-in ((xs (list str)) (ys (list str))) -> bool
+  (or (null xs) (and (not (null (member (car xs) ys))) (all-in (cdr xs) ys))))
+
+;; Item 1: LOC caps, docblocks, imports, operator scan, root inventory and the ceilings import boundary.
+(def- test-discipline ((root str)) -> bool (!io !fs-ro !try)
+  (let* ((src (read-file (sh/path-join root "lib/os_whole_access.aln")))
+         (lines (s/split-lines src))
+         (n (len lines))
+         (items (read-module root "lib/os_whole_access.aln" "os_whole_access"))
+         (ok (chk (fx<= n 900) (cat "lib/os_whole_access.aln is <= 900 LOC (" (str n) ")") t))
+         (dl (defs-loop lines 0 n 0 ok))
+         (ok (cdr dl))
+         (ok (chk (equal (body-imports items nil)
+                         (list "result" "os_access" "os_net_access" "os_ui_access" "os_dev_access" "os_boot_access"))
+                  "imports are exactly result plus the five kernels" ok))
+         (kh (kernel-heads root))
+         (sc (scan-defs items nil kh ok 0))
+         (ok (chk (and (not (null kh)) (fx= (car sc) (fx- (len (body-def-names items nil)) 3))) (cat "the operator scan covered every root, constant and helper ("
+                                                               (str (car sc)) ")")
+                  (cdr sc)))
+         (ok (probes-ok (scan-probes) kh ok))
+         (_ (if ok (print (cat "[OK] os_whole_kernel: operator scan over " (str (car sc)) " definitions and "
+                               (str (len (scan-probes))) " scanner probes")) nil))
+         (ex (body-exports items))
+         (roots (s/sort-strings (s/uniq-sorted (s/sort-strings (append nil (root-names))))))
+         (ok (chk (and (fx= (wc/WC-ROOT-COUNT) 20) (fx= (len (root-names)) 20) (fx= (len roots) 20)
+                       (all-in (root-names) ex) (all-in (root-names) (body-def-names items nil)))
+                  "WC-ROOT-COUNT = 20 and the 20 Appendix A roots are defined and exported" ok))
+         (ok (chk (fx= (count-prefix "os-wc-" ex 0) 23)
+                  "exports carry exactly the 20 roots and the three adapters" ok))
+         (cp (sh/path-join root "lib/os_whole_ceilings.aln"))
+         (ok (chk (and (sh/file-p cp)
+                       (equal (body-imports (read-module root "lib/os_whole_ceilings.aln" "os_whole_ceilings") nil)
+                              (list "result")))
+                  "lib/os_whole_ceilings.aln imports only result" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 1b. Advisory adapters (Section 4.9, Section 7 item 1)
+;; ---------------------------------------------------------------------------
+
+;; An unscoped Space cap of dom 3 on Space 2 with the given flags, sinks and lease.
+(def- space-cap ((flags i64) (sinks i64) (lease i64)) -> acc/CapRecord
+  (acc/make-caprecord 5 0 0 0 0 7 2 0 3 1 "" 3 1 1 1 63 4095 sinks 0 flags 1 "" lease t))
+
+;; The class-1 photo object 7 of Space 2 owned by dom 3.
+(def- photo () -> acc/AccObject
+  (acc/make-accobject 2 7 1 0 3 32 27 0 1 0 "" nil))
+
+;; dom 3 with an empty provenance.
+(def- dom3 () -> acc/DomainState
+  (acc/make-domainstate 3 "files" 1 nil 0 0 63 0))
+
+;; The pure adapter checks.
+(def- test-adapters () -> bool !io
+  (let* ((dur (space-cap 0 27 0))
+         (one (space-cap 1 27 0))
+         (c100 (acc/make-accctx 7 100 1 1))
+         (c101 (acc/make-accctx 7 101 1 1))
+         (lease (space-cap 0 27 100))
+         (ok t)
+         (ok (chk (wc/os-wc-check-transfer dur 1 c100 dur 1 c100 (dom3) (photo) 3)
+                  "durable read and egress caps admit path 3" ok))
+         (ok (chk (not (wc/os-wc-check-transfer one 1 c100 one 1 c100 (dom3) (photo) 3))
+                  "one ONESHOT Space cap passed as both caps is refused" ok))
+         (ok (chk (wc/os-wc-flow-transfer-ok 3 1 0 1 7 7 3 3 1 1 1 1 1 1 2 2 0 7 3 1 1 63 4095 27 1 1 1 0 3 32 27 1 100 0
+                                             0 0 0 63 1 1 7 3 1 1 1 1 1 27 0)
+                  "Root 2 alone admits the ONESHOT alias (the adapter is what refuses it)" ok))
+         (ok (chk (and (not (wc/os-wc-check-transfer one 1 c100 dur 1 c100 (dom3) (photo) 3))
+                       (not (wc/os-wc-check-transfer dur 1 c100 one 1 c100 (dom3) (photo) 3)))
+                  "a ONESHOT read cap or a ONESHOT egress cap is refused" ok))
+         (ok (chk (not (wc/os-wc-check-transfer dur 1 c100 dur 1 c101 (dom3) (photo) 3))
+                  "two different operation timestamps are refused" ok))
+         (ok (chk (and (wc/os-wc-check-transfer dur 1 c100 lease 1 c100 (dom3) (photo) 3)
+                       (not (wc/os-wc-check-transfer dur 1 c101 lease 1 c101 (dom3) (photo) 3)))
+                  "an egress lease of 100 admits at T = 100 and denies at T = 101" ok))
+         (ok (chk (wc/os-wc-check-delegation (acc/make-caprecord 9 2 5 1 1 7 2 7 3 1 "cid" 6 1 1 1 1 32 16 0 3 1 "" 0 t)
+                                             2 4 1 32 16 0 1 3)
+                  "the PHOTO-PICK child is within its envelope with required flags 3" ok))
+         (ok (chk (not (wc/os-wc-check-delegation (acc/make-caprecord 9 2 5 1 1 7 2 7 3 1 "cid" 6 1 1 1 1 32 16 0 2 1 "" 0 t)
+                                                  2 4 1 32 16 0 1 3))
+                  "a child without ONESHOT fails the required envelope flags" ok))
+         (ok (chk (and (res/ok-p (wc/os-wc-require t "x")) (res/err-p (wc/os-wc-require nil "x"))
+                       (s/starts-with (res/err-err (wc/os-wc-require nil "x")) "ERR_RIGHTS"))
+                  "os-wc-require maps nil to ERR_RIGHTS" ok)))
+    ok))
+
+;; The FsStore fixture: path 3 is advisory only; os-fs-check-egress refuses sink 16 on the same slot.
+(def- test-fsstore-egress () -> bool !io
+  (let* ((be (os-fs-make-ram-backend 4096 1 131072))
+         (rf (os-fs-format be (os-fs-make-sim-media 131072) 1 "0123456789abcdef" "wos-nonce"))
+         (st0 (os-fs-register-domain (os-fs-register-domain (res/ok-val rf) 1 "kernel" nil) 3 "files" nil))
+         (o-sp (os-fs-create-space st0 1 "work" 3 0 nil t 1048576 65536 100 4 12288 4096))
+         (rmc (os-fs-mint-root-cap (fsoutcome-store o-sp) 1))
+         (st (car (res/ok-val rmc)))
+         (slot (acc/caprecord-slot-id (cdr (res/ok-val rmc))))
+         (cap (get (fsstore-cap-table st) slot))
+         (dom (get (fsstore-domains st) 3))
+         (sp (get (fsstore-spaces st) (acc/caprecord-space-id cap)))
+         (ctx (acc/make-accctx (fsstore-boot-id st) 20 (spacestate-obj-epoch sp) 1))
+         (obj (acc/make-accobject (acc/caprecord-space-id cap) 7 1 0 3 32 27 0 1 0 "" nil))
+         (adm (wc/os-wc-check-transfer cap (acc/caprecord-slot-epoch cap) ctx cap (acc/caprecord-slot-epoch cap) ctx dom
+                                       obj 3)))
+    (chk (and adm (not (os-fs-check-egress st slot 3 20 16)))
+         "FsStore: the adapter admits path 3 on the slot while os-fs-check-egress refuses sink 16 (advisory only)" t)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Appendix C witnesses
+;; ---------------------------------------------------------------------------
+
+;; a with element i replaced by v.
+(def- lset ((a (list i64)) (i i64) (v i64)) -> (list i64)
+  (cond
+    ((null a) nil)
+    ((fx= i 0) (cons v (cdr a)))
+    (t (cons (car a) (lset (cdr a) (fx- i 1) v)))))
+
+;; a with each (index . value) of edits applied.
+(def- ledits ((a (list i64)) (edits (list (pair i64 i64)))) -> (list i64)
+  (if (null edits) a (ledits (lset a (car (car edits)) (cdr (car edits))) (cdr edits))))
+
+;; Root k (Appendix A number) applied to the argument list a; bool roots answer 1 or 0.
+(def- call-root ((k i64) (a (list i64))) -> i64
+  (cond
+    ((fx= k 1) (apply wc/os-wc-path-sink a))
+    ((fx= k 16) (apply wc/os-wc-kind-bit a))
+    (t (if (call-bool k a) 1 0))))
+
+;; Boolean root k applied to a.
+(def- call-bool ((k i64) (a (list i64))) -> bool
+  (cond
+    ((fx= k 2) (apply wc/os-wc-flow-transfer-ok a))
+    ((fx= k 3) (apply wc/os-wc-render-ok a))
+    ((fx= k 4) (apply wc/os-wc-consent-mint-ok a))
+    ((fx= k 5) (apply wc/os-wc-consent-export-ok a))
+    ((fx= k 6) (apply wc/os-wc-coherent-p a))
+    ((fx= k 7) (apply wc/os-wc-epoch-step-ok a))
+    ((fx= k 8) (apply wc/os-wc-epoch-revokes-p a))
+    ((fx= k 9) (apply wc/os-wc-launch-record-ok a))
+    ((fx= k 10) (apply wc/os-wc-supervisor-p a))
+    ((fx= k 11) (apply wc/os-wc-held-gate-p a))
+    ((fx= k 12) (apply wc/os-wc-policy-update-ok a))
+    ((fx= k 13) (apply wc/os-wc-ks-priv-ok a))
+    ((fx= k 14) (apply wc/os-wc-dma-map-ok a))
+    ((fx= k 15) (apply wc/os-wc-flash-write-ok a))
+    ((fx= k 17) (apply wc/os-wc-fs-within-p a))
+    ((fx= k 18) (apply wc/os-wc-net-within-p a))
+    ((fx= k 19) (apply wc/os-wc-ui-within-p a))
+    ((fx= k 20) (apply wc/os-wc-dev-within-p a))
+    (t nil)))
+
+;; Appendix C item 1 (Root 2, 49 arguments).
+(def- w-transfer () -> (list i64)
+  (list 3 1 0 1 7 7 3 3 1 1 1 1 1 1 2 2 0 7 1 1 1 63 4095 27 0 1 1 0 3 32 27 1 100 0 0 0 0 63 1 1 7 3 1 1 1 1 1 27 0))
+
+;; Appendix C item 3 (Root 2, owned class-2 object on the clipboard path).
+(def- w-clip () -> (list i64)
+  (ledits (w-transfer) (list (cons 0 2) (cons 23 31) (cons 25 2) (cons 26 2) (cons 30 31) (cons 47 31))))
+
+;; Appendix C item 7 (Root 3, 60 arguments).
+(def- w-render () -> (list i64)
+  (list 1 0 1 7 7 3 3 1 1 1 1 1 1 2 2 0 7 1 1 1 63 4095 3 0 3 3 0 3 32 3 1 100 0 0 0 0 63
+        1 0 1 5 5 3 1 1 1 1 1 1 1 0 1 3 2 1 4096 4096000 2 0 0))
+
+;; Appendix C item 9 (Root 4).
+(def- w-mint () -> (list i64)
+  (list 3 3 6 1 3 1 1 1 1 1 1 1 1 1 7 1 1 100 200 50 1000 1 0 0))
+
+;; Appendix C item 10 (Root 5, 56 arguments).
+(def- w-export () -> (list i64)
+  (list 1 0 1 1 1 6 6 1 1 1 1 1 1 2 2 7 7 3 1 1 1 16 32 3 1 1 0 0 1 0 27 3 32 27 1 100 60100
+        2 1 1 260 16777216 1 1 0 1 9 1 1 6 1 3 9 2 7 9))
+
+;; Appendix C item 12 (Root 6, 38 arguments).
+(def- w-coh () -> (list i64)
+  (list 7 6 3 7 7 3 9 6 3 5 1 9 5 1 7 6 3 2 1 7 2 1 7 6 3 4 1 7 4 1 0 0 0 0 0 7 1 1))
+
+;; The old live vector of Appendix C items 14 to 17.
+(def- l-old () -> (list i64)
+  (list 7 3 9 5 1 7 2 1 7 4 1 7 1 1))
+
+;; Appendix C item 23 launch row.
+(def- w-launch () -> (list i64)
+  (list 1 1 1 2 1 0 0 0 1 1 1 0 0 0 1 5 127 2 15))
+
+;; Appendix C item 22 dom 9 T1 Net grant (13 fields after the kind).
+(def- net9 () -> (list i64)
+  (list 1 16 2 32 0 0 9000 9000 1 0 65536 65536 0))
+
+;; (name root expected args) witness rows for Roots 2 to 5.
+(def- witnesses-a () -> (list (list any))
+  (list
+    (list "1 transfer NET class-1 photo" 2 1 (w-transfer))
+    (list "1x stale egress slot epoch" 2 0 (lset (w-transfer) 46 2))
+    (list "1y stale read slot epoch" 2 0 (lset (w-transfer) 13 2))
+    (list "2 transfer AI photo" 2 0 (lset (w-transfer) 0 4))
+    (list "W6c AI path on sinks 27 (read cap 27)" 2 0 (lset (w-transfer) 0 4))
+    (list "3 transfer CLIPBOARD owned class 2" 2 1 (w-clip))
+    (list "4 transfer LOOPBACK owned class 2" 2 1 (lset (w-clip) 0 5))
+    (list "4 transfer NET owned class 2 denied" 2 0 (lset (w-clip) 0 3))
+    (list "5 foreign-origin class-2 clipboard" 2 0 (lset (w-clip) 34 1))
+    (list "6 Root 2 on path 1" 2 0 (lset (w-transfer) 0 1))
+    (list "7 render owned class 3" 3 1 (w-render))
+    (list "8a render obj sinks 1" 3 0 (lset (w-render) 29 1))
+    (list "8b render cur sinks 1" 3 0 (lset (w-render) 36 1))
+    (list "8c render read-cap sinks 1" 3 0 (lset (w-render) 22 1))
+    (list "9 consent mint" 4 1 (w-mint))
+    (list "10 consent export photo 7" 5 1 (w-export))
+    (list "11a outcome-only obj 8" 5 0 (lset (w-export) 54 8))
+    (list "11b tk-state 0" 5 0 (lset (w-export) 47 0))
+    (list "11c tk-owner-dom 5" 5 0 (lset (w-export) 51 5))
+    (list "11d tk-child-ref 10" 5 0 (lset (w-export) 52 10))
+    (list "11e unselected photo 8" 5 0 (ledits (w-export) (list (cons 16 8) (cons 54 8))))
+    (list "11f stale tk-req-gen 2" 5 0 (lset (w-export) 50 2))
+    (list "11g oc-space 3" 5 0 (lset (w-export) 53 3))
+    (list "11h oc-minted-slot 10" 5 0 (lset (w-export) 55 10))
+    (list "11i obj-pol-ep 2" 5 0 (lset (w-export) 19 2))))
+
+;; Witness rows for Roots 6 to 9.
+(def- witnesses-b () -> (list (list any))
+  (let ((n15 (list 8 1 10 1 1 8 1 1 8 1 1 8 1 1))
+        (n15b (list 8 1 10 1 1 7 2 1 8 1 1 7 1 1)))
+    (list
+      (list "12 coherence subs 7" 6 1 (w-coh))
+      (list "13a live-boot advanced" 6 0 (lset (w-coh) 3 8))
+      (list "13b DEV snapshot boot on a clear bit" 6 0 (lset (w-coh) 30 7))
+      (list "13c FS live epoch advanced" 6 0 (lset (w-coh) 12 6))
+      (list "13d NET live epoch advanced" 6 0 (lset (w-coh) 20 3))
+      (list "13e UI live slot epoch advanced" 6 0 (lset (w-coh) 29 2))
+      (list "13f FS live slot epoch advanced" 6 0 (lset (w-coh) 13 2))
+      (list "13g launch-gen stale" 6 0 (lset (w-coh) 5 2))
+      (list "14 reflexive step" 7 1 (append (l-old) (l-old)))
+      (list "14 reflexive step does not revoke" 8 0 (cons 7 (append (l-old) (l-old))))
+      (list "15 reboot with counter reset" 7 1 (append (l-old) n15))
+      (list "15 reboot revokes subs 0" 8 1 (cons 0 (append (l-old) n15)))
+      (list "15b partial reboot" 7 1 (append (l-old) n15b))
+      (list "15c partial reboot revokes subs 0" 8 1 (cons 0 (append (l-old) n15b)))
+      (list "15d NET epoch reset without a NET boot advance" 7 0 (append (l-old) (lset n15b 6 1)))
+      (list "16 same boot, gen decreasing" 7 0 (append (l-old) (lset (l-old) 1 2)))
+      (list "17 FS epoch revokes subs 1" 8 1 (cons 1 (append (l-old) (lset (l-old) 3 6))))
+      (list "23 launch record" 9 1 (append (w-launch) (list 7 0 1)))
+      (list "23 launch record signer-ok 0" 9 0 (append (lset (w-launch) 2 0) (list 7 0 1)))
+      (list "23 launch record new-gen = prev-gen" 9 0 (append (w-launch) (list 7 1 1))))))
+
+;; Witness rows for Roots 10, 11 and 16 to 20.
+(def- witnesses-c () -> (list (list any))
+  (let ((fsc (list 2 1 4 32 27 0 1)) (env (list 2 4 1 32 16 0 1)) (uic (list 47 13 31 3))
+        (dmac (list 8 1 7 268435456 67108864 0)))
+    (list
+      (list "18 gate NET-DIAL dom 5" 11 1 (list 4 5 2504))
+      (list "18 gate UI-SECURE-LAYER dom 14" 11 1 (list 5 14 0))
+      (list "18 gate DEV-DMA dom 5" 11 0 (list 7 5 2504))
+      (list "18 gate BOOT-POLICY dom 5" 11 0 (list 1 5 2504))
+      (list "18 gate UI-SECURE-LAYER dom 3" 11 0 (list 5 3 64))
+      (list "supervisor dom 2" 10 1 (list 2))
+      (list "19 AlienPic boot grant" 17 1 (append (list 0 2 4 32 27 0 1) fsc))
+      (list "19 picker child outside the SPACE ceiling" 17 0 (append (list 2 2 1 32 16 0 1) fsc))
+      (list "19 picker child within the envelope" 17 1 (append (list 2 2 1 32 16 0 1) env))
+      (list "19 kind-only negative" 17 0 (append (list 1 2 1 32 16 0 1) env))
+      (list "19 another Space" 17 0 (append (list 2 3 1 32 16 0 1) env))
+      (list "W6c FS ops widened" 17 0 (append (list 0 2 5 32 27 0 1) fsc))
+      (list "20 SURFACE rights 13" 19 1 (append (list 1 13) uic))
+      (list "20 SURFACE with DERIVE-SUB" 19 0 (append (list 1 15) uic))
+      (list "20 MIC" 19 0 (append (list 4 1) uic))
+      (list "20 INPUT 31" 19 1 (append (list 2 31) uic))
+      (list "21 dom 40 DMA grant" 20 1 (append (list 3 1 7 268435456 67108864 0) dmac))
+      (list "21 window shifted by 4096" 20 0 (append (list 3 1 7 268439552 67108864 0) dmac))
+      (list "22 dom 9 T1 grant" 18 1 (append (cons 0 (net9)) (net9)))
+      (list "22 zones widened to 6" 18 0 (append (cons 0 (lset (net9) 2 6)) (net9)))
+      (list "22 cap-redir -1" 18 0 (append (cons 0 (lset (net9) 9 -1)) (net9)))
+      (list "22 cap-redir -1 against ceiling redir -1" 18 0 (append (cons 0 (lset (net9) 9 -1)) (lset (net9) 9 -1)))
+      (list "22 cap kind 2" 18 0 (append (cons 2 (net9)) (net9)))
+      (list "22 dom 6 T2 FLOW grant" 18 1 (append (list 0 2 16 4 1 1 0 443 443 2 0 16777216 65536 1)
+                                                  (list 2 16 4 1 1 0 443 443 2 0 16777216 65536 1)))
+      (list "22 dom 5 endpoint" 18 1 (append (list 0 1 16 4 1 1 3 443 443 16 0 4194304 33554432 0)
+                                             (list 1 16 4 1 1 3 443 443 16 0 4194304 33554432 0)))
+      (list "path ladder 3" 1 16 (list 3))
+      (list "path ladder 6" 1 0 (list 6))
+      (list "kind bit 4" 16 16 (list 4))
+      (list "kind bit 6" 16 0 (list 6)))))
+
+;; Evaluate every witness row.
+(def- witness-loop ((ws (list (list any))) (ok bool) (n i64)) -> (pair i64 bool) !io
+  (if (null ws)
+    (cons n ok)
+    (let* ((w (car ws)) (v (call-root (at w 1) (at w 3))))
+      (witness-loop (cdr ws) (chk (fx= v (at w 2)) (cat "Appendix C witness " (at w 0) " gives " (str (at w 2))
+                                                        " (got " (str v) ")") ok)
+                    (fx+ n 1)))))
+
+;; Print the deduplicated Appendix C inventory as "root expected arg..." lines (the shared inventory the Lean W6b,
+;; W6c and W6d statements are generated from and checked against by tests/run_os_whole_proof_test.aln).
+(def- print-witnesses ((ws (list (list any))) (seen (map str bool))) -> i64 !io
+  (if (null ws)
+    0
+    (let* ((w (car ws)) (ln (cat (str (at w 1)) " " (str (at w 2)) " " (string-join (lmap-str (at w 3)) " "))))
+      (progn (if (has seen ln) nil (print ln)) (print-witnesses (cdr ws) (put seen ln t))))))
+
+;; Decimal renderings of xs.
+(def- lmap-str ((xs (list i64))) -> (list str)
+  (if (null xs) nil (cons (str (car xs)) (lmap-str (cdr xs)))))
+
+;; Section 7 item 3 at runtime: every Appendix C witness verdict.
+(def- test-witnesses () -> bool !io
+  (let* ((r (witness-loop (append (witnesses-a) (append (witnesses-b) (witnesses-c))) t 0)))
+    (if (cdr r) (progn (print (cat "[OK] os_whole_kernel: " (str (car r)) " Appendix C witness verdicts")) t) nil)))
+
+;; ---------------------------------------------------------------------------
+;; 6. Scalar parity of Root 2 with W5b (Section 7 item 6)
+;; ---------------------------------------------------------------------------
+
+;; Root 2 over the grid point (read cap of caller 3 on Space 2, egress cap of caller 3).
+(def- grid-root ((path i64) (cls i64) (h i64) (f i64) (fo i64) (own i64) (cs i64) (os i64) (rs i64) (es i64)) -> bool
+  (wc/os-wc-flow-transfer-ok path 1 0 1 7 7 3 3 1 1 1 1 1 1 2 2 0 7 3 1 1 63 4095 rs 0 3 cls 0 own 32 os 1 100 0
+                             fo h f cs 1 1 7 3 1 1 1 1 1 es 0))
+
+;; The W5b conjunction at the same grid point, evaluated on the landed AlienFS kernel.
+(def- grid-oracle ((path i64) (cls i64) (h i64) (f i64) (fo i64) (own i64) (cs i64) (os i64) (rs i64) (es i64)) -> bool
+  (let ((p (acc/os-acc-hwm-next h f cs cls fo (fxand os rs) 3 own)))
+    (and (fx>= path 2) (fx<= path 5) (fx>= cls 0) (fx<= cls 3) (fx>= rs 0) (fx<= rs 63) (fx>= os 0) (fx<= os 63)
+         (acc/os-acc-entry-visible-core 1 0 1 7 7 3 3 1 1 1 1 1 1 2 2 0 7 3 1 1 63 1 4095 rs 0 3 cls 0 own 32 os 1 100 0)
+         (fx>= p 0) (fx< p 16384)
+         (acc/os-acc-egress-allowed-core 1 1 7 7 3 3 1 1 1 1 1 1 es (mod p 16) (mod (fx/ p 16) 16) (fx/ p 256)
+                                         (wc/os-wc-path-sink path) 100 0))))
+
+;; The W1a/W1b denials at the grid point hold.
+(def- grid-denials-ok ((path i64) (cls i64) (fo i64) (own i64) (v bool)) -> bool
+  (and (or (not (and (fx= cls 3) (fx>= path 2) (fx<= path 5))) (not v))
+       (or (not (and (fx= cls 2) (or (fx= path 3) (fx= path 4)))) (not v))
+       (or (not (and (fx= cls 2) (or (not (fx= own 3)) (fx= fo 1)) (or (fx= path 2) (fx= path 5)))) (not v))))
+
+;; The six grid masks.
+(def- masks () -> (list i64)
+  (list 0 1 3 27 31 63))
+
+;; Iterate the four mask coordinates at one scalar point; count mismatches.
+(def- grid-masks ((path i64) (cls i64) (h i64) (f i64) (fo i64) (own i64) (m4 (list (list i64))) (bad i64)
+                  (adm i64)) -> (pair i64 i64)
+  (if (null m4)
+    (cons bad adm)
+    (let* ((q (car m4))
+           (v (grid-root path cls h f fo own (at q 0) (at q 1) (at q 2) (at q 3)))
+           (o (grid-oracle path cls h f fo own (at q 0) (at q 1) (at q 2) (at q 3)))
+           (good (and (eq v o) (grid-denials-ok path cls fo own v))))
+      (grid-masks path cls h f fo own (cdr m4) (if good bad (fx+ bad 1)) (if v (fx+ adm 1) adm)))))
+
+;; All 4-tuples over the mask list, built by index (6^4 = 1296 tuples).
+(def- mask4-loop ((i i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx< i 0)
+    acc
+    (let ((ms (masks)))
+      (mask4-loop (fx- i 1) (cons (list (at ms (mod i 6)) (at ms (mod (fx/ i 6) 6)) (at ms (mod (fx/ i 36) 6))
+                                        (at ms (mod (fx/ i 216) 6)))
+                                  acc)))))
+
+;; All 4-tuples over the mask list.
+(def- mask4 () -> (list (list i64))
+  (mask4-loop 1295 nil))
+
+;; Iterate the scalar coordinates (path, cls, hwm, fhwm, foreign, owner) as one index.
+(def- grid-loop ((i i64) (n i64) (m4 (list (list i64))) (bad i64) (adm i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons bad adm)
+    (let* ((path (mod i 7)) (r1 (fx/ i 7)) (cls (mod r1 5)) (r2 (fx/ r1 5)) (h (mod r2 5)) (r3 (fx/ r2 5))
+           (f (mod r3 5)) (r4 (fx/ r3 5)) (fo (mod r4 2)) (own (if (fx= (fx/ r4 2) 0) 3 4))
+           (r (grid-masks path cls h f fo own m4 bad adm)))
+      (grid-loop (fx+ i 1) n m4 (car r) (cdr r)))))
+
+;; Section 7 item 6: Root 2 equals the W5b conjunction at every grid point, and W1a/W1b hold pointwise.
+(def- test-scalar-parity () -> bool !io
+  (let* ((r (grid-loop 0 3500 (mask4) 0 0)))
+    (if (and (fx= (car r) 0) (fx> (cdr r) 0))
+      (progn (print (cat "[OK] os_whole_kernel: scalar parity of Root 2 with W5b over 4536000 grid points ("
+                         (str (cdr r)) " admitted; scalar parity, not runtime coverage)"))
+             t)
+      (chk nil (cat "scalar parity: " (str (car r)) " mismatches, " (str (cdr r)) " admitted") t))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Zero-edit set (Section 2.2)
+;; ---------------------------------------------------------------------------
+
+;; True iff p lies in the explicit Section 2.2 zero-edit set (closure members are checked by the umbrella gate).
+(def- explicit-protected-p ((p str)) -> bool
+  (or (s/starts-with p "src/") (s/starts-with p ".github/workflows/")
+      (s/starts-with p "lib/crypto") (s/starts-with p "lib/os_access") (s/starts-with p "lib/os_fs_")
+      (member-p p (list "lib/os_net_access.aln" "lib/os_ui_access.aln" "lib/os_dev_access.aln" "lib/os_boot_access.aln"
+                        "lib/os_sys.aln"))
+      (s/starts-with p "examples/alien_os/embedded/")
+      (and (s/starts-with p "bench/verify/os/")
+           (not (member-p p (list "bench/verify/os/OsWholeSystemExtracted.lean" "bench/verify/os/OsWholeSystemSafety.lean"
+                                  "bench/verify/os/OsWholeSystemObligations.lean"
+                                  "bench/verify/os/AlienOsWholeSystemCert.lean"))))))
+
+;; The body of the landed (def- name ((p str)) -> bool BODY) predicate in forms (nil when absent or reshaped).
+(def- landed-pred ((forms any) (name str)) -> any
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'def-) (pairp (cdr (car forms)))
+          (equal (str (car (cdr (car forms)))) name))
+     (let ((f (car forms)))
+       (if (equal (str (car (car (car (cdr (cdr f)))))) "p") (car (cdr (cdr (cdr (cdr (cdr f)))))) nil)))
+    (t (landed-pred (cdr forms) name))))
+
+;; A predicate argument: the path for the symbol p, a string literal as itself, else nil (unsupported).
+(def- pred-arg ((e any) (p str)) -> (? str)
+  (cond ((stringp e) e) ((and (symbolp e) (equal (str e) "p")) p) (t nil)))
+
+;; Evaluate a landed path predicate body over p (or, and, not, equal, s/starts-with, s/contains): 1 true, 0 false,
+;; -1 when the body uses any other form (the caller fails closed).
+(def- pred-eval ((e any) (p str)) -> i64
+  (if (not (and (pairp e) (symbolp (car e))))
+    -1
+    (let ((h (str (car e)))
+          (as (cdr e)))
+      (cond
+        ((equal h "or") (pred-fold as p 0 0))
+        ((equal h "and") (pred-fold as p 1 1))
+        ((equal h "not") (let ((v (pred-eval (car as) p))) (if (fx< v 0) -1 (fx- 1 v))))
+        ((member-p h (list "equal" "s/starts-with" "s/contains"))
+         (let ((a (pred-arg (car as) p))
+               (b (pred-arg (car (cdr as)) p)))
+           (cond
+             ((or (null a) (null b) (not (null (cdr (cdr as))))) -1)
+             ((cond
+                ((equal h "equal") (equal a b))
+                ((equal h "s/contains") (s/contains a b))
+                (t (s/starts-with a b)))
+              1)
+             (t 0))))
+        (t -1)))))
+
+;; Fold or (unit 0) or and (unit 1) over every argument; any unsupported argument makes the fold -1.
+(def- pred-fold ((as any) (p str) (unit i64) (acc i64)) -> i64
+  (if (null as)
+    acc
+    (let ((v (pred-eval (car as) p)))
+      (if (fx< v 0) -1 (pred-fold (cdr as) p unit (if (fx= v unit) acc (fx- 1 unit)))))))
+
+;; The landed crypto-owned-path-p and alienfs-owned-path-p bodies of tests/run_os_fs_modularity_test.aln.
+(def- landed-preds ((root str)) -> (list any) (!fs-ro !try)
+  (let ((forms (parse-lisp (read-file (sh/path-join root "tests/run_os_fs_modularity_test.aln")))))
+    (list (landed-pred forms "crypto-owned-path-p") (landed-pred forms "alienfs-owned-path-p"))))
+
+;; 1 when p is in the zero-edit set (explicit set, or either landed ownership predicate), 0 when not, -1 when a landed
+;; predicate cannot be evaluated.
+(def- protected-path ((p str) (preds (list any))) -> i64
+  (let ((c (pred-eval (at preds 0) p)) (a (pred-eval (at preds 1) p)))
+    (cond ((or (fx< c 0) (fx< a 0)) -1) ((or (explicit-protected-p p) (fx= c 1) (fx= a 1)) 1) (t 0))))
+
+;; The number of strings of xs starting with pre.
+(def- count-prefix ((pre str) (xs (list str)) (n i64)) -> i64
+  (if (null xs) n (count-prefix pre (cdr xs) (if (s/starts-with (car xs) pre) (fx+ n 1) n))))
+
+;; The non-empty strings of xs, in order.
+(def- drop-empty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((equal (car xs) "") (drop-empty (cdr xs) acc)) (t (drop-empty (cdr xs) (cons (car xs) acc)))))
+
+;; The paths of xs in the zero-edit set (an unevaluable predicate marks the path "?<path>").
+(def- keep-protected ((xs (list str)) (preds (list any)) (acc (list str))) -> (list str)
+  (if (null xs)
+    acc
+    (let ((v (protected-path (car xs) preds)))
+      (keep-protected (cdr xs) preds (cond ((fx= v 1) (cons (car xs) acc)) ((fx< v 0) (cons (cat "?" (car xs)) acc)) (t acc))))))
+
+;; String membership.
+(def- member-p ((x str) (xs (list str))) -> bool
+  (not (null (member x xs))))
+
+;; NUL-separated tokens of s (empty tokens dropped).
+(def- nul-split ((s0 str)) -> (list str)
+  (drop-empty (s/split-char s0 0) nil))
+
+;; Paths named by `git status --porcelain=v1 -z` entries: "XY path", and for a rename or copy (R or C in either
+;; status column) the following source token verbatim, never sliced.
+(def- status-paths ((toks (list str)) (acc (list str))) -> (list str)
+  (if (null toks)
+    (reverse acc)
+    (let ((t0 (car toks)))
+      (if (fx<= (len t0) 3)
+        (status-paths (cdr toks) acc)
+        (let* ((x (byte t0 0)) (y (byte t0 1)) (rc (or (fx= x 82) (fx= y 82) (fx= x 67) (fx= y 67))))
+          (if (and rc (not (null (cdr toks))))
+            (status-paths (cdr (cdr toks)) (cons (car (cdr toks)) (cons (sub t0 3 (len t0)) acc)))
+            (status-paths (cdr toks) (cons (sub t0 3 (len t0)) acc))))))))
+
+;; Changed paths against base as (error . paths): committed (merge base..HEAD), staged, unstaged and untracked,
+;; each NUL-delimited with renames disabled, plus the porcelain status; error is "" or names the first failure (an
+;; unresolvable base or any failing git command). An empty path list with error "" means zero changed files.
+(def- git-changed ((root str) (base str)) -> (pair str (list str)) !exec
+  (let* ((rb (git-run root (list "rev-parse" "--verify" "--quiet" (cat base "^{commit}"))))
+         (mb (if (fx= (at rb 0) 0) (git-run root (list "merge-base" base "HEAD")) rb)))
+    (if (not (fx= (at mb 0) 0))
+      (cons (cat "base ref unresolvable: " base) nil)
+      (let* ((rs (list (git-run root (list "diff" "--no-renames" "-z" "--name-only" (s/trim (at mb 1)) "HEAD"))
+                       (git-run root (list "diff" "--cached" "--no-renames" "-z" "--name-only"))
+                       (git-run root (list "diff" "--no-renames" "-z" "--name-only"))
+                       (git-run root (list "ls-files" "-z" "--others" "--exclude-standard"))
+                       (git-run root (list "status" "--porcelain=v1" "-z" "--untracked-files=all"))))
+             (bad (git-failed rs (list "committed diff" "staged diff" "unstaged diff" "untracked listing" "status"))))
+        (if (not (equal bad ""))
+          (cons (cat "git " bad " failed") nil)
+          (cons "" (append (nul-split (at (at rs 0) 1)) (nul-split (at (at rs 1) 1)) (nul-split (at (at rs 2) 1))
+                           (nul-split (at (at rs 3) 1)) (status-paths (nul-split (at (at rs 4) 1)) nil))))))))
+
+;; Run git -C root with args; returns (exit stdout stderr).
+(def- git-run ((root str) (args (list str))) -> any !exec
+  (sh/exec-cmd (append (list "git" "-C" root) args) ""))
+
+;; The label of the first non-zero exit status ("" when every command succeeded).
+(def- git-failed ((rs (list any)) (ls (list str))) -> str
+  (cond ((null rs) "") ((not (fx= (at (car rs) 0) 0)) (car ls)) (t (git-failed (cdr rs) (cdr ls)))))
+
+;; The landed predicates classify known paths: lib/acr_tls.aln and lib/x509.aln are crypto-owned,
+;; tests/run_os_fs_modularity_test.aln is AlienFS-owned, and no path of this change set is either.
+(def- preds-self-check ((preds (list any))) -> bool !io
+  (chk (and (not (null (at preds 0))) (not (null (at preds 1))) (fx= (pred-eval (at preds 0) "lib/acr_tls.aln") 1)
+            (fx= (pred-eval (at preds 0) "lib/x509.aln") 1) (fx= (pred-eval (at preds 1) "tests/run_os_fs_modularity_test.aln") 1)
+            (fx= (protected-path "lib/os_whole_access.aln" preds) 0) (fx= (protected-path "tools/os_whole_audit.aln" preds) 0)
+            (fx= (protected-path "tests/run_os_whole_kernel_test.aln" preds) 0)
+            (fx= (protected-path "bench/verify/os/OsWholeSystemSafety.lean" preds) 0)
+            (fx= (protected-path "bench/verify/os/OsAccessSafety.lean" preds) 1)
+            (fx= (protected-path "lib/os_boot_access.aln" preds) 1))
+       "the landed crypto-owned-path-p and alienfs-owned-path-p classify their reference paths" t))
+
+;; Item 2: no path of the zero-edit set (explicit set plus the landed crypto and AlienFS ownership predicates)
+;; changed against the merge base with base-ref across committed, staged, unstaged and untracked inputs.
+;; Returns 1 ok, 0 skipped (base unresolvable without --require-lean), -1 fail.
+(def- test-zero-edit ((root str) (base str) (strict bool)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((preds (landed-preds root)) (pre (preds-self-check preds)) (gc (git-changed root base)))
+    (cond
+      ((not pre) -1)
+      ((s/starts-with (car gc) "base ref unresolvable")
+       (if strict
+         (progn (print-err (cat "[FAIL] os_whole_kernel: " (car gc))) -1)
+         (progn (print (cat "[SKIP] os_whole_kernel zero-edit: " (car gc))) 0)))
+      ((not (equal (car gc) "")) (progn (print-err (cat "[FAIL] os_whole_kernel: " (car gc))) -1))
+      (t (let ((bad (keep-protected (cdr gc) preds nil)))
+           (if (null bad)
+             (progn (print (cat "[OK] os_whole_kernel: zero-edit set unchanged against " base " (" (str (len (cdr gc)))
+                                " changed path entries audited)"))
+                    1)
+             (progn (print-err (cat "[FAIL] os_whole_kernel: zero-edit set touched: " (string-join bad ", "))) -1)))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Strict compilation and the allocation-free call graph (Section 8 item 5)
+;; ---------------------------------------------------------------------------
+
+;; Function name -> complete `(func NAME ...)` text of every `(func ...)` in an `(air-module ...)` dump.
+(def- air-funcs ((txt str)) -> (map str str) !try
+  (let* ((t0 (s/trim txt))
+         (body (if (and (s/starts-with t0 "(air-module") (s/ends-with t0 ")")) (sub t0 0 (fx- (len t0) 1)) "")))
+    (if (equal body "") (map) (air-funcs-loop (cdr (s/split-str body "\n  (func ")) (map)))))
+
+;; Parse the function name symbol from `(func NAME ...)` with parse-lisp so quoted names match `(sym NAME)` identically.
+(def- air-func-name ((src str)) -> str !try
+  (let ((tr (xa-try (lambda () (parse-lisp src)))))
+    (if (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (pairp (car (at tr 1))) (symbolp (car (car (at tr 1))))
+             (equal (str (car (car (at tr 1)))) "func") (pairp (cdr (car (at tr 1))))
+             (symbolp (car (cdr (car (at tr 1))))))
+      (str (car (cdr (car (at tr 1)))))
+      "")))
+
+;; Index each split `(func ...)` chunk by its parsed symbol name.
+(def- air-funcs-loop ((parts (list str)) (m (map str str))) -> (map str str) !try
+  (if (null parts)
+    m
+    (let* ((src (cat "(func " (car parts))) (nm (air-func-name src)))
+      (air-funcs-loop (cdr parts) (if (equal nm "") m (put m nm src))))))
+
+;; Direct scalar call opcodes whose `(sym NAME)` target is traversed in the call graph.
+(def- direct-call-p ((op str)) -> bool
+  (member-p op (list "call" "tailcall" "call.u" "tailcall.u")))
+
+;; Any other call, tailcall, or allocation opcode is forbidden in the scalar kernel closure.
+(def- forbidden-op-p ((op str)) -> bool
+  (or (s/starts-with op "call") (s/starts-with op "tailcall") (s/contains op "alloc")))
+
+;; Extract callee name from `(sym NAME)`, or "" if malformed.
+(def- sym-target ((arg any)) -> str
+  (if (and (pairp arg) (symbolp (car arg)) (equal (str (car arg)) "sym") (pairp (cdr arg))
+           (null (cdr (cdr arg))) (symbolp (car (cdr arg))))
+    (str (car (cdr arg)))
+    ""))
+
+;; Inspect one AIR-L instruction form: returns `(pair callees bad-ops)` accumulated onto `(callees . bad)`.
+(def- air-scan-instr ((ins any) (callees (list str)) (bad (list str))) -> (pair (list str) (list str))
+  (if (not (and (pairp ins) (symbolp (car ins))))
+    (cons callees bad)
+    (let* ((h (str (car ins)))
+           (expr (if (and (equal h "=") (pairp (cdr ins)) (pairp (cdr (cdr ins)))) (car (cdr (cdr ins))) ins)))
+      (if (not (and (pairp expr) (symbolp (car expr))))
+        (cons callees bad)
+        (let ((op (str (car expr))))
+          (cond
+            ((direct-call-p op)
+             (let ((tgt (if (pairp (cdr expr)) (sym-target (car (cdr expr))) "")))
+               (if (equal tgt "") (cons callees (cons (cat "non-direct " op) bad)) (cons (cons tgt callees) bad))))
+            ((forbidden-op-p op) (cons callees (cons op bad)))
+            (t (cons callees bad))))))))
+
+;; Walk all instructions in a block body.
+(def- air-scan-instrs ((xs any) (callees (list str)) (bad (list str))) -> (pair (list str) (list str))
+  (if (not (pairp xs))
+    (cons callees bad)
+    (let ((r (air-scan-instr (car xs) callees bad)))
+      (air-scan-instrs (cdr xs) (car r) (cdr r)))))
+
+;; Walk all `(block ...)` forms in a parsed `(func ...)` body.
+(def- air-scan-blocks ((fs any) (callees (list str)) (bad (list str))) -> (pair (list str) (list str))
+  (cond
+    ((not (pairp fs)) (cons callees bad))
+    ((and (pairp (car fs)) (symbolp (car (car fs))) (equal (str (car (car fs))) "block")
+          (pairp (cdr (car fs))) (pairp (cdr (cdr (car fs)))))
+     (let ((r (air-scan-instrs (cdr (cdr (cdr (car fs)))) callees bad)))
+       (air-scan-blocks (cdr fs) (car r) (cdr r))))
+    (t (air-scan-blocks (cdr fs) callees bad))))
+
+;; Parse one `(func ...)` text with parse-lisp and return `(pair callees bad-ops)`.
+(def- air-inspect-func ((src str)) -> (pair (list str) (list str)) !try
+  (let ((tr (xa-try (lambda () (parse-lisp src)))))
+    (if (not (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (null (cdr (at tr 1)))
+                  (pairp (car (at tr 1))) (symbolp (car (car (at tr 1))))
+                  (equal (str (car (car (at tr 1)))) "func")))
+      (cons nil (list "malformed AIR-L func"))
+      (air-scan-blocks (cdr (car (at tr 1))) nil nil))))
+
+;; Walk the parsed AIR-L call graph from the stack; returns `(pair visited-count problems)`.
+(def- air-walk ((fm (map str str)) (stack (list str)) (seen (map str bool)) (bad (list str))) -> (pair i64 (list str)) !try
+  (cond
+    ((null stack) (cons (len (map-keys seen)) bad))
+    ((has seen (car stack)) (air-walk fm (cdr stack) seen bad))
+    ((not (has fm (car stack))) (air-walk fm (cdr stack) (put seen (car stack) t) (cons (cat "unresolved " (car stack)) bad)))
+    (t (let* ((f (car stack)) (r (air-inspect-func (get fm f))))
+         (air-walk fm (append (car r) (cdr stack)) (put seen f t)
+                   (if (null (cdr r)) bad (cons (cat f ": " (string-join (cdr r) " ")) bad)))))))
+
+;; Build a minimal synthetic single-block AIR-L function for opcode-level walker probes.
+(def- synth-fn ((nm str) (ins str)) -> str
+  (cat "(func " nm " () -> (val) (block entry () " ins "))"))
+
+;; Opcode-level positive and negative probes for the parsed AIR-L indexer and walker.
+(def- air-probes-ok () -> bool (!io !try)
+  (let* ((qmod (cat "(air-module\n  " (synth-fn "r" "(tailcall.u (sym |helper with space|) x)")
+                    "\n  " (synth-fn "|helper with space|" "(ret (i 1))") "\n)"))
+         (wq (air-walk (air-funcs qmod) (list "r") (map) nil))
+         (ok (chk (and (fx= (car wq) 2) (null (cdr wq)))
+                  "AIR-L probe: air-funcs indexes quoted |helper with space| and tailcall.u traverses it" t))
+         (clean (put (put (put (map) "r" (synth-fn "r" "(= (x i64) (call.u (sym h))) (ret x)"))
+                          "h" (synth-fn "h" "(tailcall.u (sym g))"))
+                     "g" (synth-fn "g" "(ret (i 1))")))
+         (wc (air-walk clean (list "r") (map) nil))
+         (ok (chk (and (fx= (car wc) 3) (null (cdr wc))) "AIR-L probe: clean call.u -> tailcall.u chain passes" ok))
+         (negs (list (cons "call.u -> l.alloc.fill" (put (put (map) "r" (synth-fn "r" "(= (x i64) (call.u (sym h))) (ret x)"))
+                                                         "h" (synth-fn "h" "(= (p ptr) (l.alloc.fill (i 8) (i 0))) (ret p)")))
+                     (cons "tailcall.u -> tailcall.rt" (put (put (map) "r" (synth-fn "r" "(tailcall.u (sym h))"))
+                                                            "h" (synth-fn "h" "(tailcall.rt (sym rt_err))")))
+                     (cons "tailcall.clo" (put (map) "r" (synth-fn "r" "(tailcall.clo c x)")))
+                     (cons "call.indirect" (put (map) "r" (synth-fn "r" "(= (x val) (call.indirect f x)) (ret x)")))
+                     (cons "tailcall.indirect" (put (map) "r" (synth-fn "r" "(tailcall.indirect f x)")))
+                     (cons "l.alloc" (put (map) "r" (synth-fn "r" "(= (p ptr) (l.alloc (i 16))) (ret p)")))
+                     (cons "call.rt" (put (map) "r" (synth-fn "r" "(= (x val) (call.rt (sym rt_foo))) (ret x)")))
+                     (cons "call.clo" (put (map) "r" (synth-fn "r" "(= (x val) (call.clo c x)) (ret x)")))
+                     (cons "non-sym call target" (put (map) "r" (synth-fn "r" "(= (x val) (call f x)) (ret x)")))
+                     (cons "unresolved call.u" (put (map) "r" (synth-fn "r" "(= (x i64) (call.u (sym missing))) (ret x)"))))))
+    (air-neg-loop negs ok)))
+
+;; Every negative AIR-L probe must produce a non-empty problem list.
+(def- air-neg-loop ((ps (list (pair str (map str str)))) (ok bool)) -> bool (!io !try)
+  (if (null ps)
+    ok
+    (let ((w (air-walk (cdr (car ps)) (list "r") (map) nil)))
+      (air-neg-loop (cdr ps) (chk (not (null (cdr w))) (cat "AIR-L negative probe rejected: " (car (car ps))) ok)))))
+
+;; lib/os_whole_access.aln compiles under --caps none --strict-types, and the optimized AIR-L call graph of the 20
+;; roots (parsed with parse-lisp, traversing call/tailcall/call.u/tailcall.u) contains no allocation or non-direct
+;; call opcode, and every callee resolves.
+(def- test-no-alloc ((root str)) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "os_whole_kernel_air")))
+    (if (null tdir)
+      (chk nil "temporary directory for the AIR-L check" t)
+      (let* ((cmd (list (sh/path-join root "build/alien") "--caps" "none" "--strict-types" "-O2" "--no-macro-cache" "--lib-dir"
+                        (sh/path-join root "lib") "--file" (sh/path-join root "lib/os_whole_access.aln")))
+             (c1 (sh/exec-cmd (append cmd (list "--check-only")) ""))
+             (out (sh/path-join tdir "k.airl"))
+             (c2 (sh/exec-cmd (append cmd (list "--emit-air-l" "--out" out)) ""))
+             (txt (if (fx= (at c2 0) 0) (read-file out) ""))
+             (fm (air-funcs txt))
+             (w (air-walk fm (prefix-all "os_whole_access/" (root-names) nil) (map) nil))
+             (_ (sh/rm-rf tdir))
+             (ok (chk (fx= (at c1 0) 0) (cat "lib/os_whole_access.aln compiles under --caps none --strict-types: " (at c1 2)) t))
+             (ok (and (air-probes-ok) ok)))
+        (if (chk (and (fx= (at c2 0) 0) (fx>= (car w) 40) (null (cdr w)))
+                 (cat "the parsed AIR-L call graph of the 20 roots (" (str (car w)) " functions) is allocation-free: "
+                      (string-join (cdr w) "; "))
+                 ok)
+          (progn (print (cat "[OK] os_whole_kernel: strict compile; parsed AIR-L call graph of the 20 roots (" (str (car w))
+                             " functions, 11 opcode probes) has no allocation, runtime, closure or indirect call"))
+                 t)
+          nil)))))
+
+;; The --base-ref value (default origin/main).
+(def- base-ref ((args (list str))) -> str
+  (cond
+    ((null args) "origin/main")
+    ((and (equal (car args) "--base-ref") (not (null (cdr args)))) (car (cdr args)))
+    (t (base-ref (cdr args)))))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (if (member-p "--print-witnesses" (cdr (sys-argv)))
+    (print-witnesses (append (witnesses-a) (append (witnesses-b) (witnesses-c))) (map))
+    (main-gate (cdr (sys-argv)))))
+
+;; The gate itself.
+(def- main-gate ((args (list str))) -> i64 (!io !fs !exec !try)
+  (let* (
+         (strict (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (ok1 (test-discipline root))
+         (ok2 (test-adapters))
+         (ok3 (test-fsstore-egress))
+         (ok4 (test-witnesses))
+         (ok5 (test-scalar-parity))
+         (ok6 (test-no-alloc root))
+         (ze (test-zero-edit root (base-ref args) strict)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 (fx>= ze 0))
+      (progn (print "[PASS] run_os_whole_kernel_test: discipline, adapters, Appendix C, scalar parity and zero-edit OK") 0)
+      1)))

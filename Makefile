@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions bench-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions bench-alienfs verify-alienfs verify-aliennet test-aliennet verify-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -1352,6 +1352,23 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 	build/alien-run --lib-dir lib bench/alien_os/alienfs_bench.aln --check; \
 	build/alien-run --lib-dir lib tests/run_os_fs_modularity_test.aln $(ALIENFS_MODULARITY_BASE_ARGS)
 
+# Verify the AlienOS whole-OS composed Proven Access layer (bench/verify/os/{OsWholeSystemExtracted,
+# OsWholeSystemSafety,OsWholeSystemObligations,AlienOsWholeSystemCert}.lean: 0-drift re-extraction from
+# lib/os_whole_access.aln, byte-exact cert freshness, static gate, exact Lean 4.36.0, -DwarningAsError=true,
+# 100% #print axioms, mutation tests, scalar parity, AOSW1 negative manifests, T0/T1/T1-Enc 0 B modularity).
+# FAILS, exit 1, if lean is missing.
+verify-os-whole-access: build/alien-compiler build/alien build/alien-lean build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib tests/run_os_whole_access_test.aln --require-lean $(ALIENFS_MODULARITY_BASE_ARGS); \
+	build/alien-run --lib-dir lib tools/os_whole_audit.aln --canonical --check bench/verify/os/AlienOsWholeSystemCert.lean
+
+# Lean-free subset (--no-lean: Lean is never invoked): kernel discipline, auditor canonical passes, negative manifests,
+# scalar parity, modularity.
+test-os-whole-access: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib tests/run_os_whole_access_test.aln --no-lean $(ALIENFS_MODULARITY_BASE_ARGS)
+
 # Verify the AlienOS boot, package and keystore Lean 4 proofs (bench/verify/os/{OsBootAccessExtracted,
 # OsBootAccessSafety,OsBootAccessObligations,AlienOsBootCert}.lean: frozen companion inventory and 0-drift
 # re-extraction from lib/os_boot_access.aln, byte-exact cert emission from lib/os_boot_cert.aln, static gate,
@@ -1666,7 +1683,7 @@ check: all stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
 	@$(MAKE) --no-print-directory test-db-mobile
-	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-ml-mobile verify-alienfs
+	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-ml-mobile verify-alienfs verify-os-whole-access
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle
 fuzz: all
@@ -1743,7 +1760,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 # contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
 # file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
 # the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile
+verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-os-whole-access
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 

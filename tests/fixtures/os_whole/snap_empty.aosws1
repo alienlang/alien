@@ -1,0 +1,3 @@
+;; tests/fixtures/os_whole/snap_empty.aosws1 -- ERR_WOS_ARG: a version-1 snapshot with no entries.
+(aosws1
+  (version 1))

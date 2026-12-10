@@ -1,0 +1,1944 @@
+#!/usr/bin/env alien-run
+;;; tools/os_whole_audit.aln -- Whole-OS composed access: build-time zero-Lean AOSW1 auditor and certificate emitter
+;;;
+;;; Evaluates the 20 composed roots of lib/os_whole_access.aln over the canonical profile tables of the five tiers
+;;; (repository tables, not release-authenticated) or over an AOSW1 manifest (consistency mode), rejects every
+;;; violation fail-closed with a stable ERR_WOS_* code, and emits the deterministic Lean 4 certificate
+;;; bench/verify/os/AlienOsWholeSystemCert.lean. Never invokes Lean and never imports crypto (SHA-256 is the builtin).
+;;; Specification: docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 6 (pipeline, codes, AOSW1 grammar).
+;;; Usage: os_whole_audit.aln (--canonical [--tier T] | --manifest PATH) [--app NAME] [--emit-lean PATH]
+;;;        [--check PATH] [--snapshot PATH] [--canonical-bind-check NET-TIER FS-TIER]
+
+(import result :as res)
+(import str :as s)
+(import os_access :as acc)
+(import os_net_access :as net)
+(import os_ui_access :as ui)
+(import os_dev_access :as dev)
+(import os_boot_access :as ba)
+(import os_whole_access :as wc)
+(import os_whole_ceilings :as ceil)
+(import os_access_profiles :as aprof)
+(import os_access_cert :as acert)
+(import os_net_profiles :as nprof)
+(import os_net_url :as url)
+(import os_ui_profiles :as uprof)
+(import os_dev_profiles :as dprof)
+(import os_dev_cert :as dcert)
+
+;; ---------------------------------------------------------------------------
+;; 1. Manifest model
+;; ---------------------------------------------------------------------------
+
+;; One AlienNet row: the integer fields in grammar order, then the host pattern and flow path strings.
+(struct NetRow (v (list i64)) (host str) (path str))
+
+;; One trusted principal: its keystore cap rows (id classes ops) and keystore ceiling rows (ops).
+(struct Prin (dom i64) (caps (list (list i64))) (ceils (list (list i64))))
+
+;; One app: identity, optional ui-row (empty when absent), launch row, ceiling rows, cap rows and declared flows.
+(struct App (name str) (dom i64) (tc i64) (untr i64) (holder i64) (uirow (list i64)) (launch (list i64))
+  (fsceil (list (list i64))) (netceil (list NetRow)) (uiceil (list (list i64))) (devceil (list (list i64)))
+  (ksceil (list (list i64))) (fscap (list (list i64))) (netcap (list NetRow)) (uicap (list (list i64)))
+  (devcap (list (list i64))) (kscap (list (list i64))) (flows (list (list i64))))
+
+;; One manifest: header, bind digests (aosp1 aosn1 aosd1 aosh1; nil marks an absent table, so an explicit "" is a
+;; present but malformed digest), principals and apps.
+(struct Man (version i64) (mode i64) (tier i64) (boot i64) (svn i64) (arch i64) (binds (list (? str)))
+  (prins (list Prin)) (apps (list App)))
+
+;; One finding: dom, check index (1 ARG .. 10 CERT), row, code, app name and detail.
+(struct Finding (dom i64) (check i64) (row i64) (code str) (app str) (detail str))
+
+;; A finding for app a.
+(def- fnd ((a App) (check i64) (row i64) (code str) (detail str)) -> Finding
+  (make-finding (app-dom a) check row code (app-name a) detail))
+
+;; ---------------------------------------------------------------------------
+;; 2. Small list and range helpers
+;; ---------------------------------------------------------------------------
+
+;; x in [lo, hi].
+(def- in-p ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))
+
+;; Mask c is a subset of mask k.
+(def- sub-p ((c i64) (k i64)) -> bool (fx= (fxand c k) c))
+
+;; Positive id in [1, 2^52 - 1].
+(def- id-p ((x i64)) -> bool (ba/os-ba-valid-id-p x))
+
+;; Counter in [0, 2^52 - 1].
+(def- ctr-p ((x i64)) -> bool (ba/os-ba-valid-ctr-p x))
+
+;; u32 range.
+(def- u32-p ((x i64)) -> bool (in-p x 0 4294967295))
+
+;; Element i of an i64 list (0 when out of range).
+(def- wa-nth ((xs (list i64)) (i i64)) -> i64 (cond ((null xs) 0) ((fx= i 0) (car xs)) (t (wa-nth (cdr xs) (fx- i 1)))))
+
+;; Lexicographic order on i64 lists.
+(def- row-lt ((a (list i64)) (b (list i64))) -> bool (cond ((null a) (not (null b))) ((null b) nil)
+    ((fx< (car a) (car b)) t) ((fx> (car a) (car b)) nil) (t (row-lt (cdr a) (cdr b)))))
+
+;; Insert row r into the ascending list xs.
+(def- row-insert ((r (list i64)) (xs (list (list i64)))) -> (list (list i64))
+  (cond ((null xs) (list r)) ((row-lt r (car xs)) (cons r xs)) (t (cons (car xs) (row-insert r (cdr xs))))))
+
+;; Ascending sort of i64 rows (stable insertion sort; rows are few).
+(def- row-sort ((xs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+  (if (null xs) acc (row-sort (cdr xs) (row-insert (car xs) acc))))
+
+;; Byte-lexicographic string order.
+(def- str-lt ((a str) (b str)) -> bool (str-lt-loop a b 0))
+
+;; Byte comparison of a and b from index i.
+(def- str-lt-loop ((a str) (b str) (i i64)) -> bool (cond ((fx>= i (len a)) (fx< i (len b))) ((fx>= i (len b)) nil)
+    ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil) (t (str-lt-loop a b (fx+ i 1)))))
+
+;; NetRow order: integer fields, then host, then path.
+(def- net-lt ((a NetRow) (b NetRow)) -> bool (cond ((row-lt (netrow-v a) (netrow-v b)) t)
+    ((row-lt (netrow-v b) (netrow-v a)) nil)
+    ((not (equal (netrow-host a) (netrow-host b))) (str-lt (netrow-host a) (netrow-host b)))
+    (t (str-lt (netrow-path a) (netrow-path b)))))
+
+;; Insert a NetRow into an ascending list.
+(def- net-insert ((r NetRow) (xs (list NetRow))) -> (list NetRow)
+  (cond ((null xs) (list r)) ((net-lt r (car xs)) (cons r xs)) (t (cons (car xs) (net-insert r (cdr xs))))))
+
+;; Ascending sort of NetRows.
+(def- net-sort ((xs (list NetRow)) (acc (list NetRow))) -> (list NetRow)
+  (if (null xs) acc (net-sort (cdr xs) (net-insert (car xs) acc))))
+
+;; True when the ids (first fields) of rows are pairwise distinct.
+(def- ids-distinct ((rows (list (list i64))) (seen (map i64 bool))) -> bool
+  (cond ((null rows) t) ((has seen (car (car rows))) nil) (t (ids-distinct (cdr rows) (put seen (car (car rows)) t)))))
+
+;; The row of rows whose id (first field) is id, or nil.
+(def- row-by-id ((rows (list (list i64))) (id i64)) -> (? (list i64))
+  (cond ((null rows) nil) ((fx= (car (car rows)) id) (car rows)) (t (row-by-id (cdr rows) id))))
+
+;; True when p holds on every element of xs.
+(def- all-rows ((p (fn ((list i64)) bool)) (xs (list (list i64)))) -> bool
+  (or (null xs) (and (funcall p (car xs)) (all-rows p (cdr xs)))))
+
+;; True when p holds on some element of xs.
+(def- any-row ((p (fn ((list i64)) bool)) (xs (list (list i64)))) -> bool
+  (and (not (null xs)) (or (funcall p (car xs)) (any-row p (cdr xs)))))
+
+;; f over xs.
+(def- (lmap a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (funcall f (car xs)) (lmap f (cdr xs)))))
+
+;; An optionally signed decimal integer literal: a fixnum, or a +-prefixed digit symbol fitting in signed fix61.
+(def- lit-int ((v any)) -> any
+  (let ((x (if (symbolp v) (str v) ""))) (cond ((fixnump v) v)
+      ((and (fx>= (len x) 2) (equal (sub x 0 1) "+") (s/digits-p (sub x 1 (len x))))
+       (let ((d (strip-zeros (sub x 1 (len x)) 0)))
+         (if (or (fx<= (len d) 18) (and (fx= (len d) 19) (not (str-lt "1152921504606846975" d)))) (digits-val d 0 0) nil))) (t nil))))
+
+;; Strip leading ASCII '0's from a non-empty digit string, keeping "0" when all digits are zero.
+(def- strip-zeros ((d str) (i i64)) -> str
+  (cond ((fx>= (fx+ i 1) (len d)) (sub d i (len d))) ((fx= (byte d i) 48) (strip-zeros d (fx+ i 1))) (t (sub d i (len d)))))
+
+;; The decimal value of the digits of x from index i.
+(def- digits-val ((x str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len x)) acc (digits-val x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48)))))
+
+;; Every byte of x from i on is printable ASCII (32..126).
+(def- print-p ((x str) (i i64)) -> bool (or (fx>= i (len x)) (and (in-p (byte x i) 32 126) (print-p x (fx+ i 1)))))
+
+;; 64 lowercase hexadecimal characters.
+(def- hex64-p ((h str)) -> bool (and (fx= (len h) 64) (hex-loop h 0)))
+
+;; Every byte of h from i on is 0-9 or a-f.
+(def- hex-loop ((h str) (i i64)) -> bool (or (fx>= i (len h)) (let ((c (byte h i)))
+        (and (or (in-p c 48 57) (in-p c 97 102)) (hex-loop h (fx+ i 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. AOSW1 reader (parse-lisp; unknown or duplicate keys and non-literal values are ERR_WOS_ARG)
+;; ---------------------------------------------------------------------------
+
+;; Collect the keyed entries of items: single keys map to the entry's values, multi keys to a list of them.
+(def- entries ((items any) (single (list str)) (multi (list str)) (m (map str any))) -> (res/Result (map str any) str)
+  (cond ((null items) (res/Ok m)) ((not (and (pairp items) (pairp (car items)) (symbolp (car (car items)))))
+     (res/Err "malformed entry")) (t (let ((k (str (car (car items)))) (v (cdr (car items)))) (cond
+           ((not (null (member k single)))
+            (if (has m k) (res/Err (cat "duplicate key " k)) (entries (cdr items) single multi (put m k v))))
+           ((not (null (member k multi)))
+            (entries (cdr items) single multi (put m k (append (get-or m k nil) (list v)))))
+           (t (res/Err (cat "unknown key " k))))))))
+
+;; The single fixnum value of key k (an entry of exactly one integer literal).
+(def- kint ((m (map str any)) (k str)) -> (res/Result i64 str)
+  (let* ((v (get-or m k nil)) (n (if (and (pairp v) (null (cdr v))) (lit-int (car v)) nil)))
+    (if (null n) (res/Err (cat "key " k " needs one integer literal")) (res/Ok n))))
+
+;; The single string value of key k (a bare token is refused).
+(def- kstr ((m (map str any)) (k str)) -> (res/Result str str) (let ((v (get-or m k nil)))
+    (if (and (pairp v) (null (cdr v)) (stringp (car v))) (res/Ok (car v))
+      (res/Err (cat "key " k " needs one double-quoted string")))))
+
+;; The integer fields ks (all required) of one keyed row, in order.
+(def- kints ((m (map str any)) (ks (list str)) (acc (list i64))) -> (res/Result (list i64) str) (if (null ks)
+    (res/Ok (reverse acc)) (let ((r (kint m (car ks))))
+      (if (res/err-p r) (res/Err (res/err-err r)) (kints m (cdr ks) (cons (res/ok-val r) acc))))))
+
+;; Parse one row: a keyed entry list with exactly the integer keys iks and string keys sks.
+(def- parse-row ((items any) (iks (list str)) (sks (list str))) -> (res/Result (pair (list i64) (list str)) str)
+  (let ((e (entries items (append iks sks) nil (map)))) (if (res/err-p e) (res/Err (res/err-err e))
+      (let ((vs (kints (res/ok-val e) iks nil))) (cond ((res/err-p vs) (res/Err (res/err-err vs)))
+          ((null sks) (res/Ok (cons (res/ok-val vs) nil)))
+          (t (let ((h (kstr (res/ok-val e) (car sks))) (p (kstr (res/ok-val e) (car (cdr sks)))))
+               (if (or (res/err-p h) (res/err-p p)) (res/Err "net row host and path must be strings")
+                 (res/Ok (cons (res/ok-val vs) (list (res/ok-val h) (res/ok-val p))))))))))))
+
+;; Parse a list of integer rows.
+(def- parse-rows ((xs (list any)) (iks (list str)) (acc (list (list i64)))) -> (res/Result (list (list i64)) str)
+  (if (null xs) (res/Ok (reverse acc)) (let ((r (parse-row (car xs) iks nil)))
+      (if (res/err-p r) (res/Err (res/err-err r)) (parse-rows (cdr xs) iks (cons (car (res/ok-val r)) acc))))))
+
+;; Parse a list of net rows.
+(def- parse-net-rows ((xs (list any)) (iks (list str)) (acc (list NetRow))) -> (res/Result (list NetRow) str)
+  (if (null xs) (res/Ok (reverse acc)) (let ((r (parse-row (car xs) iks (list "host" "path")))) (if (res/err-p r)
+        (res/Err (res/err-err r)) (let ((v (res/ok-val r)))
+          (parse-net-rows (cdr xs) iks (cons (make-netrow (car v) (car (cdr v)) (car (cdr (cdr v)))) acc)))))))
+
+;; Field keys of every row kind (grammar order).
+(def- keys-of ((kind str)) -> (list str) (cond
+    ((equal kind "fs-ceil") (list "space" "kinds" "ops" "types" "sinks" "meta" "max-cls" "req-flags"))
+    ((equal kind "net-ceil") (list "ops" "sinks" "zones" "schemes" "tls" "meta" "pmin" "pmax" "conns" "redir" "req"
+                                   "resp" "flow"))
+    ((equal kind "ui-ceil") (list "kinds" "surf-rights" "in-mask" "cam-rights"))
+    ((equal kind "dev-ceil") (list "kinds" "class" "ops" "off" "len" "irqs")) ((equal kind "ks-ceil") (list "ops"))
+    ((equal kind "fs-cap") (list "id" "kind" "space" "ops" "types" "sinks" "meta" "max-cls" "flags"))
+    ((equal kind "net-cap") (list "id" "kind" "ops" "sinks" "zones" "schemes" "tls" "meta" "flags" "pmin" "pmax"
+                                  "conns" "redir" "req" "resp" "flow"))
+    ((equal kind "ui-cap") (list "id" "cap-kind" "rights" "surf-kind" "layer"))
+    ((equal kind "dev-cap") (list "id" "kind" "class" "ops" "off" "len" "irqs"))
+    ((equal kind "ks-cap") (list "id" "classes" "ops"))
+    ((equal kind "ui-row") (list "consent-mask" "owner-mask" "media-mask" "cam-sinks" "mic-sinks" "sub-mode"))
+    ((equal kind "launch") (list "digest-ok" "cid-ok" "signer-ok" "reg-state" "app-svn" "app-floor" "min-os-svn"
+                                 "entry-mask" "iso" "sip-verified" "quarantined" "scope" "lock-state" "tier-mask"
+                                 "install-classes")) (t nil)))
+
+;; Parse the multi-row section key k of map m as integer rows of kind.
+(def- sec-rows ((m (map str any)) (k str) (kind str)) -> (res/Result (list (list i64)) str)
+  (parse-rows (get-or m k nil) (keys-of kind) nil))
+
+;; Parse one (flow ...) entry into (path read egress surface sp id type cls sinks foreign owner sealed hwm fhwm cs expect).
+(def- parse-flow ((items any)) -> (res/Result (list i64) str)
+  (let ((e (entries items (list "path" "read-cap" "egress-cap" "surface-cap" "obj" "cur" "expect") nil (map))))
+    (if (res/err-p e) (res/Err (res/err-err e)) (let* ((m (res/ok-val e)) (p (kints m (list "path" "read-cap") nil))
+             (o (parse-row (get-or m "obj" nil) (list "space" "id" "type" "cls" "sinks" "foreign" "owner" "sealed") nil))
+             (c (parse-row (get-or m "cur" nil) (list "hwm" "fhwm" "sinks") nil)) (x (get-or m "expect" nil))
+             (eg (if (has m "egress-cap") (kint m "egress-cap") (res/Ok 0)))
+             (su (if (has m "surface-cap") (kint m "surface-cap") (res/Ok 0)))) (cond
+          ((or (res/err-p p) (res/err-p o) (res/err-p c) (res/err-p eg) (res/err-p su)) (res/Err "malformed flow"))
+          ((not (and (pairp x) (null (cdr x)) (symbolp (car x))
+                     (or (equal (str (car x)) "allow") (equal (str (car x)) "deny"))))
+           (res/Err "flow expect must be allow or deny"))
+          (t (res/Ok (append (res/ok-val p) (list (res/ok-val eg) (res/ok-val su))
+                             (car (res/ok-val o)) (car (res/ok-val c))
+                             (list (if (equal (str (car x)) "allow") 1 0))))))))))
+
+;; Parse every flow entry.
+(def- parse-flows ((xs (list any)) (acc (list (list i64)))) -> (res/Result (list (list i64)) str) (if (null xs)
+    (res/Ok (reverse acc)) (let ((r (parse-flow (car xs))))
+      (if (res/err-p r) (res/Err (res/err-err r)) (parse-flows (cdr xs) (cons (res/ok-val r) acc))))))
+
+;; The keyed map of an optional nested section (empty when absent).
+(def- section ((m (map str any)) (k str) (multi (list str))) -> (res/Result (map str any) str)
+  (if (has m k) (entries (get m k) nil multi (map)) (res/Ok (map))))
+
+;; Parse the ceil and caps sections of an app into one list of 10 row lists (fs net ui dev ks ceilings, then caps).
+(def- parse-app-rows ((m (map str any))) -> (res/Result (list any) str)
+  (let* ((ce (section m "ceil" (list "fs" "net" "ui" "dev" "ks")))
+         (ca (section m "caps" (list "fs" "net" "ui" "dev" "ks")))) (if (or (res/err-p ce) (res/err-p ca))
+      (res/Err "malformed ceil or caps section") (let* ((c (res/ok-val ce)) (p (res/ok-val ca))
+             (rs (list (sec-rows c "fs" "fs-ceil") (parse-net-rows (get-or c "net" nil) (keys-of "net-ceil") nil)
+                       (sec-rows c "ui" "ui-ceil") (sec-rows c "dev" "dev-ceil") (sec-rows c "ks" "ks-ceil")
+                       (sec-rows p "fs" "fs-cap") (parse-net-rows (get-or p "net" nil) (keys-of "net-cap") nil)
+                       (sec-rows p "ui" "ui-cap") (sec-rows p "dev" "dev-cap") (sec-rows p "ks" "ks-cap"))))
+        (first-err rs nil)))))
+
+;; Unwrap a list of results, or the first error.
+(def- first-err ((rs (list any)) (acc (list any))) -> (res/Result (list any) str) (cond
+    ((null rs) (res/Ok (reverse acc))) ((res/err-p (car rs)) (res/Err (res/err-err (car rs))))
+    (t (first-err (cdr rs) (cons (res/ok-val (car rs)) acc)))))
+
+;; Parse one (app ...) entry.
+(def- parse-app ((items any)) -> (res/Result App str)
+  (let ((e (entries items (list "name" "dom" "trust-class" "untrusted" "holder" "ui-row" "launch" "ceil" "caps" "flows")
+                    nil (map)))) (if (res/err-p e) (res/Err (res/err-err e)) (let* ((m (res/ok-val e))
+             (nm (kstr m "name")) (hd (kints m (list "dom" "trust-class" "untrusted" "holder") nil))
+             (ur (if (has m "ui-row") (parse-row (get m "ui-row") (keys-of "ui-row") nil) (res/Ok (cons nil nil))))
+             (ln (parse-row (get-or m "launch" nil) (keys-of "launch") nil)) (rows (parse-app-rows m))
+             (fl (if (has m "flows") (let ((fe (entries (get m "flows") nil (list "flow") (map))))
+                     (if (res/err-p fe) (res/Err (res/err-err fe)) (parse-flows (get-or (res/ok-val fe) "flow" nil) nil)))
+                   (res/Ok nil)))) (cond ((res/err-p nm) (res/Err (res/err-err nm)))
+          ((res/err-p hd) (res/Err (res/err-err hd))) ((res/err-p ur) (res/Err (res/err-err ur)))
+          ((res/err-p ln) (res/Err (cat "launch: " (res/err-err ln)))) ((res/err-p rows) (res/Err (res/err-err rows)))
+          ((res/err-p fl) (res/Err (res/err-err fl))) (t (let ((h (res/ok-val hd)) (r (res/ok-val rows)))
+               (res/Ok (make-app (res/ok-val nm) (at h 0) (at h 1) (at h 2) (at h 3) (car (res/ok-val ur))
+                                 (car (res/ok-val ln)) (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (at r 6)
+                                 (at r 7) (at r 8) (at r 9) (res/ok-val fl))))))))))
+
+;; Parse one (principal ...) entry.
+(def- parse-prin ((items any)) -> (res/Result Prin str) (let ((e (entries items (list "dom" "caps" "ceil") nil (map))))
+    (if (res/err-p e) (res/Err (res/err-err e)) (let* ((m (res/ok-val e)) (d (kint m "dom"))
+             (ca (section m "caps" (list "ks"))) (ce (section m "ceil" (list "ks"))))
+        (if (or (res/err-p d) (res/err-p ca) (res/err-p ce)) (res/Err "malformed principal")
+          (let ((cr (sec-rows (res/ok-val ca) "ks" "ks-cap")) (kr (sec-rows (res/ok-val ce) "ks" "ks-ceil")))
+            (if (or (res/err-p cr) (res/err-p kr)) (res/Err "malformed principal rows")
+              (res/Ok (make-prin (res/ok-val d) (res/ok-val cr) (res/ok-val kr))))))))))
+
+;; Parse every (principal ...) entry.
+(def- parse-prins ((xs (list any)) (acc (list Prin))) -> (res/Result (list Prin) str) (if (null xs)
+    (res/Ok (reverse acc)) (let ((r (parse-prin (car xs))))
+      (if (res/err-p r) (res/Err (res/err-err r)) (parse-prins (cdr xs) (cons (res/ok-val r) acc))))))
+
+;; Parse every (app ...) entry.
+(def- parse-apps ((xs (list any)) (acc (list App))) -> (res/Result (list App) str) (if (null xs) (res/Ok (reverse acc))
+    (let ((r (parse-app (car xs))))
+      (if (res/err-p r) (res/Err (res/err-err r)) (parse-apps (cdr xs) (cons (res/ok-val r) acc))))))
+
+;; The bind digests (aosp1 aosn1 aosd1 aosh1) of an optional (bind ...) entry; nil marks an absent table.
+(def- parse-binds ((m (map str any))) -> (res/Result (list (? str)) str)
+  (let ((bm (if (has m "bind") (entries (get m "bind") (list "aosp1" "aosn1" "aosd1" "aosh1") nil (map)) (res/Ok (map)))))
+    (if (res/err-p bm) (res/Err (res/err-err bm))
+      (bind-values (res/ok-val bm) (list "aosp1" "aosn1" "aosd1" "aosh1") nil))))
+
+;; Each bind key present must carry one string (possibly empty, which item 2 then rejects).
+(def- bind-values ((m (map str any)) (ks (list str)) (acc (list (? str)))) -> (res/Result (list (? str)) str) (cond
+    ((null ks) (res/Ok (reverse acc))) ((not (has m (car ks))) (bind-values m (cdr ks) (cons nil acc)))
+    (t (let ((v (kstr m (car ks))))
+         (if (res/err-p v) (res/Err (res/err-err v)) (bind-values m (cdr ks) (cons (res/ok-val v) acc)))))))
+
+;; Parse an AOSW1 manifest text.
+(def- parse-manifest ((text str)) -> (res/Result Man str) !try (let ((tr (xa-try (lambda () (parse-lisp text)))))
+    (if (not (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (pairp (car (at tr 1))) (null (cdr (at tr 1)))
+                  (symbolp (car (car (at tr 1)))) (equal (str (car (car (at tr 1)))) "aosw1")))
+      (res/Err "not one (aosw1 ...) form")
+      (let ((e (entries (cdr (car (at tr 1))) (list "version" "mode" "tier-code" "live" "bind")
+                        (list "principal" "app") (map))))
+        (if (res/err-p e) (res/Err (res/err-err e)) (parse-manifest-map (res/ok-val e)))))))
+
+;; Build the Man from the top-level keyed map.
+(def- parse-manifest-map ((m (map str any))) -> (res/Result Man str)
+  (let* ((hd (kints m (list "version" "tier-code") nil)) (md (get-or m "mode" nil))
+         (lv (parse-row (get-or m "live" nil) (list "boot" "os-svn" "arch-bit") nil)) (bd (parse-binds m))
+         (ps (parse-prins (get-or m "principal" nil) nil)) (as (parse-apps (get-or m "app" nil) nil))) (cond
+      ((res/err-p hd) (res/Err (res/err-err hd)))
+      ((not (and (pairp md) (null (cdr md)) (symbolp (car md)) (equal (str (car md)) "consistency")))
+       (res/Err "mode must be the bare symbol consistency")) ((res/err-p lv) (res/Err (res/err-err lv)))
+      ((res/err-p bd) (res/Err (res/err-err bd))) ((res/err-p ps) (res/Err (res/err-err ps)))
+      ((res/err-p as) (res/Err (res/err-err as))) (t (let ((h (res/ok-val hd)) (l (car (res/ok-val lv))))
+           (res/Ok (make-man (at h 0) 1 (at h 1) (at l 0) (at l 1) (at l 2) (res/ok-val bd) (res/ok-val ps)
+                             (res/ok-val as))))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Item 1: closed per-field ranges (ERR_WOS_ARG)
+;; ---------------------------------------------------------------------------
+
+;; Ranges of one FS ceiling row.
+(def- fs-ceil-ok ((r (list i64))) -> bool
+  (and (id-p (wa-nth r 0)) (in-p (wa-nth r 1) 1 7) (acc/os-acc-valid-masks-p (wa-nth r 2) (wa-nth r 3) (wa-nth r 4) (wa-nth r 5) 0 (wa-nth r 6) 0 0)
+       (in-p (wa-nth r 7) 0 7)))
+
+;; Ranges of the shared AlienNet fields (ops sinks zones schemes tls meta pmin pmax conns redir req resp flow) for kind k.
+(def- net-fields-ok ((k i64) (v (list i64))) -> bool
+  (and (net/os-net-ops-shape-p k (wa-nth v 0)) (net/os-net-sinks-shape-p (wa-nth v 1)) (in-p (wa-nth v 2) 1 7)
+       (net/os-net-cap-scheme-tls-p (wa-nth v 3) (wa-nth v 4)) (in-p (wa-nth v 5) 0 3) (in-p (wa-nth v 6) 1 65535)
+       (in-p (wa-nth v 7) 1 65535) (in-p (wa-nth v 8) 1 65535) (in-p (wa-nth v 9) 0 5) (net/os-net-valid-ts-p (wa-nth v 10))
+       (net/os-net-valid-ts-p (wa-nth v 11)) (in-p (wa-nth v 12) 0 2)))
+
+;; The 13 shared fields of a net cap row (dropping id, kind and flags).
+(def- net-cap-shared ((v (list i64))) -> (list i64)
+  (list (wa-nth v 2) (wa-nth v 3) (wa-nth v 4) (wa-nth v 5) (wa-nth v 6) (wa-nth v 7) (wa-nth v 9) (wa-nth v 10) (wa-nth v 11) (wa-nth v 12)
+        (wa-nth v 13) (wa-nth v 14) (wa-nth v 15)))
+
+;; Ranges of one net cap row.
+(def- net-cap-ok ((r NetRow)) -> bool (let ((v (netrow-v r)))
+    (and (id-p (wa-nth v 0)) (in-p (wa-nth v 1) 0 2) (in-p (wa-nth v 8) 0 7) (net-fields-ok (wa-nth v 1) (net-cap-shared v)))))
+
+;; Rights range of a Desktop cap kind (os-ui-caps-kind-rights-ok-p).
+(def- ui-rights-ok ((k i64) (r i64)) -> bool
+  (cond ((fx= k 1) (in-p r 0 15)) ((fx= k 2) (in-p r 0 31)) ((fx= k 3) (in-p r 0 3)) (t (in-p r 0 1))))
+
+;; Ranges of one UI cap row.
+(def- ui-cap-ok ((r (list i64))) -> bool
+  (and (id-p (wa-nth r 0)) (in-p (wa-nth r 1) 0 5) (ui-rights-ok (wa-nth r 1) (wa-nth r 2))
+       (if (fx= (wa-nth r 1) 1) (and (in-p (wa-nth r 3) 0 5) (in-p (wa-nth r 4) 0 4)) (and (fx= (wa-nth r 3) 0) (fx= (wa-nth r 4) 0)))))
+
+;; Ranges of the device window fields (class ops off len irqs) starting at index i.
+(def- dev-tail-ok ((r (list i64)) (i i64)) -> bool
+  (and (id-p (wa-nth r i)) (in-p (wa-nth r (fx+ i 1)) 0 63) (ctr-p (wa-nth r (fx+ i 2))) (ctr-p (wa-nth r (fx+ i 3)))
+       (in-p (wa-nth r (fx+ i 4)) 0 2048)))
+
+;; Ranges of one dev cap row.
+(def- dev-cap-ok ((r (list i64))) -> bool
+  (and (id-p (wa-nth r 0)) (member-i (wa-nth r 1) (list 0 2 3 4)) (dev-tail-ok r 2)))
+
+;; Integer membership.
+(def- member-i ((x i64) (xs (list i64))) -> bool (and (not (null xs)) (or (fx= x (car xs)) (member-i x (cdr xs)))))
+
+;; Ranges of one flow row; read and non-zero egress/surface references must name existing fs/ui caps (0 when unused).
+(def- flow-ok ((a App) (f (list i64))) -> bool (let ((path (wa-nth f 0)) (ec (wa-nth f 2)) (sc (wa-nth f 3)))
+    (and (in-p path 1 5) (not (null (row-by-id (app-fscap a) (wa-nth f 1))))
+         (if (fx= path 1)
+           (and (or (fx= ec 0) (not (null (row-by-id (app-fscap a) ec)))) (not (null (row-by-id (app-uicap a) sc))))
+           (and (not (null (row-by-id (app-fscap a) ec))) (or (fx= sc 0) (not (null (row-by-id (app-uicap a) sc))))))
+         (id-p (wa-nth f 4)) (id-p (wa-nth f 5)) (in-p (wa-nth f 6) 1 4095) (in-p (wa-nth f 7) 0 3) (in-p (wa-nth f 8) 0 63)
+         (in-p (wa-nth f 9) 0 1) (id-p (wa-nth f 10)) (fx= (wa-nth f 11) 0) (in-p (wa-nth f 12) 0 4) (in-p (wa-nth f 13) 0 4)
+         (in-p (wa-nth f 14) 0 63))))
+
+;; Ranges of the 15 launch fields (os-ba-launch-ok domains).
+(def- launch-ok ((l (list i64))) -> bool
+  (and (fx= (len l) 15) (in-p (wa-nth l 0) 0 1) (in-p (wa-nth l 1) 0 1) (in-p (wa-nth l 2) 0 1) (in-p (wa-nth l 3) 0 5)
+       (in-p (wa-nth l 4) 1 4294967295) (u32-p (wa-nth l 5)) (u32-p (wa-nth l 6)) (in-p (wa-nth l 7) 0 31) (in-p (wa-nth l 8) 0 2)
+       (in-p (wa-nth l 9) 0 1) (in-p (wa-nth l 10) 0 1) (in-p (wa-nth l 11) 0 1) (in-p (wa-nth l 12) 0 4) (in-p (wa-nth l 13) 0 127)
+       (in-p (wa-nth l 14) 0 15)))
+
+;; Ranges of a ui-row (empty when absent).
+(def- uirow-ok ((u (list i64))) -> bool (or (null u)
+      (and (in-p (wa-nth u 0) 0 31) (in-p (wa-nth u 1) 0 31) (in-p (wa-nth u 2) 0 7) (in-p (wa-nth u 3) 0 63) (in-p (wa-nth u 4) 0 63)
+           (in-p (wa-nth u 5) 0 1))))
+
+;; Every app scalar check of item 1 (one finding per failing section).
+(def- app-arg-findings ((m Man) (a App)) -> (list Finding) (let* ((desk (or (fx= (man-tier m) 5) (fx= (man-tier m) 6)))
+         (checks
+           (list (cons (and (id-p (app-dom a)) (in-p (app-tc a) 1 8) (in-p (app-untr a) 0 1) (in-p (app-holder a) 0 4))
+                       "identity fields out of range")
+                 (cons (and (print-p (app-name a) 0) (net-strs-ok (append (app-netceil a) (app-netcap a))))
+                       "string field outside printable ASCII") (cons (uirow-ok (app-uirow a)) "ui-row out of range")
+                 (cons (launch-ok (app-launch a)) "launch row out of range")
+                 (cons (all-rows fs-ceil-ok (app-fsceil a)) "fs ceiling out of range")
+                 (cons (net-rows-ok (app-netceil a) nil) "net ceiling out of range")
+                 (cons (all-rows (lambda (r) (and (in-p (wa-nth r 0) 0 63) (in-p (wa-nth r 1) 0 15)
+                                                                        (in-p (wa-nth r 2) 0 31) (in-p (wa-nth r 3) 0 3)))
+                                 (app-uiceil a)) "ui ceiling out of range")
+                 (cons (all-rows (lambda (r) (and (in-p (wa-nth r 0) 1 29) (fx= (fxand (wa-nth r 0) 2) 0)
+                                                                        (dev-tail-ok r 1)))
+                                 (app-devceil a)) "dev ceiling out of range")
+                 (cons (all-rows (lambda (r) (in-p (wa-nth r 0) 0 63)) (app-ksceil a)) "ks ceiling out of range")
+                 (cons (and (all-rows (lambda ((r (list i64))) -> bool
+                                        (and (id-p (wa-nth r 0)) (in-p (wa-nth r 1) 0 2) (id-p (wa-nth r 2))
+                                             (acc/os-acc-valid-masks-p (wa-nth r 3) (wa-nth r 4) (wa-nth r 5) (wa-nth r 6) (wa-nth r 8) (wa-nth r 7) 0 0)))
+                                      (app-fscap a)) (ids-distinct (app-fscap a) (map)))
+                       "fs cap out of range or duplicate id")
+                 (cons (and (net-rows-ok (app-netcap a) t) (ids-distinct (net-ids (app-netcap a) nil) (map)))
+                       "net cap out of range or duplicate id")
+                 (cons (and (all-rows ui-cap-ok (app-uicap a)) (ids-distinct (app-uicap a) (map))) "ui cap out of range or duplicate id")
+                 (cons (and (all-rows dev-cap-ok (app-devcap a)) (ids-distinct (app-devcap a) (map)))
+                       "dev cap out of range or duplicate id")
+                 (cons (and (all-rows (lambda (r) (and (id-p (wa-nth r 0)) (in-p (wa-nth r 1) 0 7) (in-p (wa-nth r 2) 0 63)))
+                                      (app-kscap a)) (ids-distinct (app-kscap a) (map)))
+                       "ks cap out of range or duplicate id")
+                 (cons (all-rows (lambda (f) (flow-ok a f)) (app-flows a)) "flow row out of range")
+                 (cons (or desk (and (null (app-uirow a)) (null (app-uiceil a)) (null (app-uicap a))))
+                       "Desktop rows on a non-Desktop tier")))) (bad-checks a checks nil)))
+
+;; One ARG finding per failing (ok . detail) check.
+(def- bad-checks ((a App) (cs (list (pair bool str))) (acc (list Finding))) -> (list Finding) (cond
+    ((null cs) (reverse acc)) ((car (car cs)) (bad-checks a (cdr cs) acc))
+    (t (bad-checks a (cdr cs) (cons (fnd a 1 0 "ERR_WOS_ARG" (cdr (car cs))) acc)))))
+
+;; Ranges of every net row (caps when cap-p, else ceilings).
+(def- net-rows-ok ((rs (list NetRow)) (cap-p bool)) -> bool (or (null rs)
+      (and (if cap-p (net-cap-ok (car rs)) (net-fields-ok 0 (netrow-v (car rs)))) (net-rows-ok (cdr rs) cap-p))))
+
+;; Every host and path string of rs is printable ASCII.
+(def- net-strs-ok ((rs (list NetRow))) -> bool
+  (or (null rs) (and (print-p (netrow-host (car rs)) 0) (print-p (netrow-path (car rs)) 0) (net-strs-ok (cdr rs)))))
+
+;; The id fields of net cap rows as one-element rows.
+(def- net-ids ((rs (list NetRow)) (acc (list (list i64)))) -> (list (list i64))
+  (if (null rs) acc (net-ids (cdr rs) (cons (list (car (netrow-v (car rs)))) acc))))
+
+;; Item 1 over the whole manifest.
+(def- arg-findings ((m Man)) -> (list Finding)
+  (let* ((hdr (and (fx= (man-version m) 1) (in-p (man-tier m) 0 6) (id-p (man-boot m)) (u32-p (man-svn m))
+                   (member-i (man-arch m) (list 1 2 4 8 16)))) (pf (prin-arg-findings (man-prins m) nil))
+         (af (apps-arg-findings m (man-apps m) nil))
+         (hf (if hdr nil (list (make-finding 0 1 0 "ERR_WOS_ARG" "-" "header field out of range"))))
+         (ef (if (null (man-apps m)) (list (make-finding 0 1 0 "ERR_WOS_ARG" "-" "empty manifest")) nil)))
+    (append hf ef pf af)))
+
+;; Item 1 over every app.
+(def- apps-arg-findings ((m Man) (as (list App)) (acc (list Finding))) -> (list Finding)
+  (if (null as) acc (apps-arg-findings m (cdr as) (append acc (app-arg-findings m (car as))))))
+
+;; Item 1 over every principal.
+(def- prin-arg-findings ((ps (list Prin)) (acc (list Finding))) -> (list Finding) (if (null ps) acc (let* ((p (car ps))
+           (ok (and (id-p (prin-dom p)) (ids-distinct (prin-caps p) (map))
+                    (all-rows (lambda (r) (and (id-p (wa-nth r 0)) (in-p (wa-nth r 1) 0 7) (in-p (wa-nth r 2) 0 63)))
+                              (prin-caps p)) (all-rows (lambda (r) (in-p (wa-nth r 0) 0 63)) (prin-ceils p)))))
+      (prin-arg-findings (cdr ps) (if ok acc (cons (make-finding (prin-dom p) 1 0 "ERR_WOS_ARG" "principal" "principal row out of range") acc))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Items 2 to 5: bind, domain identity, launch and untrusted confinement
+;; ---------------------------------------------------------------------------
+
+;; Item 2 in consistency mode: every present bind value is 64 lowercase hex characters.
+(def- bind-findings ((m Man)) -> (list Finding) (bind-loop (man-binds m) (list "aosp1" "aosn1" "aosd1" "aosh1") nil))
+
+;; One BIND finding per malformed present digest (an explicit "" included).
+(def- bind-loop ((bs (list (? str))) (ks (list str)) (acc (list Finding))) -> (list Finding) (cond
+    ((null bs) (reverse acc)) ((or (null (car bs)) (hex64-p (str (car bs)))) (bind-loop (cdr bs) (cdr ks) acc))
+    (t (bind-loop (cdr bs) (cdr ks) (cons (make-finding 0 2 0 "ERR_WOS_BIND" "-" (cat (car ks) " is not 64 lowercase hex")) acc)))))
+
+;; True for the trusted principal set {1, 2, 14, 16}.
+(def- principal-dom-p ((d i64)) -> bool (member-i d (list 1 2 14 16)))
+
+;; True for an HW-HAL registry driver or broker domain (33..46, not refused).
+(def- registry-dom-p ((d i64)) -> bool (and (in-p d 33 46) (not (dprof/os-dev-prof-dom-refused-p d))))
+
+;; The domain identity rule of item 3 for one app ("" when it holds).
+(def- dom-problem ((a App)) -> str (let* ((d (app-dom a)) (fsn (aprof/os-prof-dom-name d))) (cond
+      ((principal-dom-p d) "app entry claims a trusted principal dom")
+      ((not (member-i (app-holder a) (list 3 4))) "app claims a trusted UI holder identity (apps hold 3 or 4)")
+      ((dprof/os-dev-prof-dom-refused-p d) "refused or retired dom")
+      ((not (equal fsn "")) (if (equal fsn (app-name a)) "" (cat "registered dom named " fsn)))
+      ((registry-dom-p d) (if (equal (ceil/os-whole-dom-name d) (app-name a)) "" "HW-HAL registry name mismatch"))
+      ((in-p d 64 1048575) (if (uprof/os-ui-prof-name-valid-p (app-name a)) "" "invalid installed-app name"))
+      (t "unregistered dom"))))
+
+;; Item 3: duplicate doms, registered names, refused doms and the principal/app split.
+(def- dom-findings ((m Man)) -> (list Finding) (let* ((pf (prin-dom-loop (man-prins m) (map) nil)) (seen (car pf)))
+    (app-dom-loop (man-apps m) seen (cdr pf))))
+
+;; Principals must be trusted doms, each once.
+(def- prin-dom-loop ((ps (list Prin)) (seen (map i64 bool)) (acc (list Finding))) -> (pair (map i64 bool) (list Finding))
+  (if (null ps) (cons seen acc) (let* ((d (prin-dom (car ps)))
+           (bad (cond ((has seen d) "duplicate dom") ((not (principal-dom-p d)) "principal entry for a non-trusted dom")
+                      (t "")))) (prin-dom-loop (cdr ps) (put seen d t)
+                     (if (equal bad "") acc (cons (make-finding d 3 0 "ERR_WOS_DOM" "principal" bad) acc))))))
+
+;; Apps: identity rule and uniqueness across principals and apps.
+(def- app-dom-loop ((as (list App)) (seen (map i64 bool)) (acc (list Finding))) -> (list Finding) (if (null as)
+    (reverse acc) (let* ((a (car as)) (bad (if (has seen (app-dom a)) "duplicate dom" (dom-problem a))))
+      (app-dom-loop (cdr as) (put seen (app-dom a) t) (if (equal bad "") acc (cons (fnd a 3 0 "ERR_WOS_DOM" bad) acc))))))
+
+;; The 19 os-ba-launch-ok arguments of an app (15 declared fields plus os-svn, arch-bit, tier-code, trust-class).
+(def- launch-args ((m Man) (a App)) -> (list i64) (let ((l (app-launch a)))
+    (list (wa-nth l 0) (wa-nth l 1) (wa-nth l 2) (wa-nth l 3) (wa-nth l 4) (wa-nth l 5) (wa-nth l 6) (man-svn m) (man-arch m) (wa-nth l 7)
+          (wa-nth l 8) (wa-nth l 9) (wa-nth l 10) (wa-nth l 11) (wa-nth l 12) (man-tier m) (wa-nth l 13) (app-tc a) (wa-nth l 14))))
+
+;; Item 4: the launch row is admitted by Boot Root 14 and records a fresh incarnation (prev-gen 0, new-gen 1).
+(def- launch-findings ((m Man) (as (list App)) (acc (list Finding))) -> (list Finding) (if (null as) (reverse acc)
+    (let* ((a (car as)) (la (launch-args m a))
+           (ok (and (apply ba/os-ba-launch-ok la) (apply wc/os-wc-launch-record-ok (append la (list (man-boot m) 0 1))))))
+      (launch-findings m (cdr as) (if ok acc (cons (fnd a 4 0 "ERR_WOS_LAUNCH" "launch row rejected by os-ba-launch-ok") acc))))))
+
+;; Item 5 for one untrusted app: FS grants, SURFACE-only UI caps with rights 1, and the untrusted Net child shape.
+(def- untrusted-findings ((a App)) -> (list Finding) (if (fx= (app-untr a) 0) nil (append
+      (if (all-rows (lambda (r) (acc/os-acc-untrusted-grant-ok t (wa-nth r 3) (wa-nth r 5) (wa-nth r 6) (wa-nth r 8))) (app-fscap a))
+        nil (list (fnd a 5 0 "ERR_WOS_UNTRUSTED" "fs cap violates untrusted confinement")))
+      (if (all-rows (lambda (r) (and (fx= (wa-nth r 1) 1) (fx= (wa-nth r 2) 1))) (app-uicap a))
+        nil (list (fnd a 5 0 "ERR_WOS_UNTRUSTED" "ui cap other than SURFACE rights 1")))
+      (if (untr-net-ok (app-netcap a))
+        nil (list (fnd a 5 0 "ERR_WOS_UNTRUSTED" "net cap outside the untrusted child shape"))))))
+
+;; Every untrusted net cap has the untrusted child shape and an exact host pattern.
+(def- untr-net-ok ((rs (list NetRow))) -> bool (or (null rs) (let ((v (netrow-v (car rs))))
+        (and (fx= (fxand (wa-nth v 8) 4) 4) (fx= (wa-nth v 7) 0) (fx= (wa-nth v 2) 1) (fx= (wa-nth v 4) 4) (fx= (wa-nth v 3) 16)
+             (fx>= (wa-nth v 6) 1) (url/os-net-host-pattern-exact-p (netrow-host (car rs))) (untr-net-ok (cdr rs))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Held authority (Section 4.6) and items 6, 7: ceilings and containment
+;; ---------------------------------------------------------------------------
+
+;; Held bit of a device cap kind (0 MMIO, 2 IRQ, 3 DMA, 4 CLASS).
+(def- dev-kind-held ((k i64)) -> i64 (cond ((fx= k 0) 4096) ((fx= k 2) 8192) ((fx= k 3) 16384) ((fx= k 4) 32768) (t 0)))
+
+;; Held bits of a keystore op mask.
+(def- ks-held ((ops i64)) -> i64 (fxor (if (fx= (fxand ops 7) 0) 0 65536) (if (fx= (fxand ops 56) 0) 0 131072)))
+
+;; Held bits admitted by one FS ceiling kinds mask (1 -> 7, 2 -> 6, 4 -> 4).
+(def- fs-kinds-held ((k i64)) -> i64
+  (fxor (if (fx= (fxand k 1) 1) 7 0) (fxor (if (fx= (fxand k 2) 2) 6 0) (if (fx= (fxand k 4) 4) 4 0))))
+
+;; Held bits admitted by one device ceiling kinds mask (1, 4, 8, 16 -> 4096, 8192, 16384, 32768).
+(def- dev-kinds-held ((k i64)) -> i64 (fxor (fxor (if (fx= (fxand k 1) 1) 4096 0) (if (fx= (fxand k 4) 4) 8192 0))
+        (fxor (if (fx= (fxand k 8) 8) 16384 0) (if (fx= (fxand k 16) 16) 32768 0))))
+
+;; OR of f over rows.
+(def- or-rows ((f (fn ((list i64)) i64)) (rs (list (list i64))) (acc i64)) -> i64
+  (if (null rs) acc (or-rows f (cdr rs) (fxor acc (funcall f (car rs))))))
+
+;; held(app): the OR of every cap row's kind bit and every kind its ceiling rows admit.
+(def- held-of ((a App)) -> i64 (let* ((h1 (or-rows (lambda (r) (wc/os-wc-kind-bit (wa-nth r 1))) (app-fscap a) 0))
+         (h2 (or-rows (lambda (r) (fs-kinds-held (wa-nth r 1))) (app-fsceil a) h1)))
+    (->> (fxor h2 (if (null (app-netceil a)) 0 8)) (net-held (app-netcap a))
+      (or-rows (lambda (r) (fx* 64 (wc/os-wc-kind-bit (wa-nth r 1)))) (app-uicap a))
+      (or-rows (lambda (r) (fx* 64 (wa-nth r 0))) (app-uiceil a))
+      (or-rows (lambda (r) (dev-kind-held (wa-nth r 1))) (app-devcap a))
+      (or-rows (lambda (r) (dev-kinds-held (wa-nth r 0))) (app-devceil a))
+      (or-rows (lambda (r) (ks-held (wa-nth r 2))) (app-kscap a))
+      (or-rows (lambda (r) (ks-held (wa-nth r 0))) (app-ksceil a)))))
+
+;; OR in the held bits of net cap kinds (0 ENDPOINT 8, 1 LISTEN 16, 2 ADMIN 32).
+(def- net-held ((rs (list NetRow)) (acc i64)) -> i64 (if (null rs) acc (let ((k (wa-nth (netrow-v (car rs)) 1)))
+      (net-held (cdr rs) (fxor acc (cond ((fx= k 0) 8) ((fx= k 1) 16) ((fx= k 2) 32) (t 0)))))))
+
+;; The privileged bits of an app class: WC-HELD-PRIV, or for an HW-HAL registry domain NET-ADMIN | KS-PRIV.
+(def- priv-mask ((a App)) -> i64 (if (registry-dom-p (app-dom a)) 131104 192544))
+
+;; The canonical UI ceiling (kinds surf in cam) the Desktop mint allowlist derives from an app's ui-row.
+(def- derived-ui-ceil ((a App)) -> (list i64) (let ((u (app-uirow a)))
+    (if (or (null u) (not (fx= (app-holder a) 3)) (fx= (app-untr a) 1) (fx= (app-dom a) 17)) (list 0 0 0 0)
+      (let ((mm (if (fx= (app-dom a) 11) 0 (wa-nth u 2))))
+        (list (fxor 7 (fxor (if (fx= (fxand mm 1) 1) 8 0) (fxor (if (fx= (fxand mm 2) 2) 16 0) (if (fx= (fxand mm 4) 4) 32 0))))
+              (fxor 5 (fxor (if (fx= (wa-nth u 5) 1) 2 0) (if (fx= (fxand (wa-nth u 0) 2) 2) 8 0))) 31 3)))))
+
+;; True when a privileged cap kind bit (reported under item 7 only) is set by bit for app a.
+(def- priv-bit-p ((a App) (bit i64)) -> bool (not (fx= (fxand bit (priv-mask a)) 0)))
+
+;; Item 6 for one app: every non-privileged cap row lies within some ceiling row of its subsystem.
+(def- ceil-findings ((a App)) -> (list Finding)
+  (append (fs-ceil-findings a) (net-ceil-findings a (app-netcap a) nil) (ui-ceil-findings a) (dev-ceil-findings a)
+          (ks-ceil-findings a)))
+
+;; FS caps against FS ceilings (Root 17).
+(def- fs-ceil-findings ((a App)) -> (list Finding) (ceil-loop a (app-fscap a) "ERR_WOS_FS_CEIL"
+             (lambda (c) (any-row (lambda (k) (wc/os-wc-fs-within-p (wa-nth c 1) (wa-nth c 2) (wa-nth c 3) (wa-nth c 4) (wa-nth c 5) (wa-nth c 6)
+                                                                    (wa-nth c 7) (wa-nth k 0) (wa-nth k 1) (wa-nth k 2) (wa-nth k 3) (wa-nth k 4)
+                                                                    (wa-nth k 5) (wa-nth k 6))) (app-fsceil a)))
+             (lambda (c) (wc/os-wc-kind-bit (wa-nth c 1))) nil))
+
+;; One finding per cap row c of rs failing within-p (rows whose held bit is privileged are skipped).
+(def- ceil-loop ((a App) (rs (list (list i64))) (code str) (within (fn ((list i64)) bool)) (bitf (fn ((list i64)) i64))
+                 (acc (list Finding))) -> (list Finding) (cond ((null rs) (reverse acc))
+    ((or (priv-bit-p a (funcall bitf (car rs))) (funcall within (car rs))) (ceil-loop a (cdr rs) code within bitf acc))
+    (t (ceil-loop a (cdr rs) code within bitf (cons (fnd a 6 (car (car rs)) code "cap row outside every ceiling row") acc)))))
+
+;; Net caps against net ceilings: Root 18 plus exact host and path (ADMIN caps skipped, LISTEN reported here).
+(def- net-ceil-findings ((a App) (rs (list NetRow)) (acc (list Finding))) -> (list Finding) (cond
+    ((null rs) (reverse acc)) ((or (fx= (wa-nth (netrow-v (car rs)) 1) 2) (net-within-any (car rs) (app-netceil a)))
+     (net-ceil-findings a (cdr rs) acc))
+    (t (net-ceil-findings a (cdr rs) (cons (fnd a 6 (car (netrow-v (car rs))) "ERR_WOS_NET_CEIL" "net cap outside every ceiling row")
+                                            acc)))))
+
+;; Some ceiling row admits net cap c (scalar Root 18 and exact host and path strings).
+(def- net-within-any ((c NetRow) (ks (list NetRow))) -> bool (and (not (null ks))
+       (or (and (equal (netrow-host c) (netrow-host (car ks))) (equal (netrow-path c) (netrow-path (car ks)))
+                (apply wc/os-wc-net-within-p (append (list (wa-nth (netrow-v c) 1)) (net-cap-shared (netrow-v c))
+                                                     (netrow-v (car ks))))) (net-within-any c (cdr ks)))))
+
+;; UI caps: Root 19 against a declared UI ceiling and the SURFACE layer table; when the optional ui-row is present,
+;; every declared ceiling also lies within the ceiling the canonical formula derives from it.
+(def- ui-ceil-findings ((a App)) -> (list Finding) (let* ((dc (derived-ui-ceil a)) (wide (and (not (null (app-uirow a)))
+                    (any-row (lambda (k) (not (and (sub-p (wa-nth k 0) (wa-nth dc 0)) (sub-p (wa-nth k 1) (wa-nth dc 1))
+                                                   (sub-p (wa-nth k 2) (wa-nth dc 2)) (sub-p (wa-nth k 3) (wa-nth dc 3)))))
+                             (app-uiceil a)))) (caps (ceil-loop a (app-uicap a) "ERR_WOS_UI_CEIL"
+                          (lambda (c) (and (any-row (lambda (k) (wc/os-wc-ui-within-p (wa-nth c 1) (wa-nth c 2) (wa-nth k 0) (wa-nth k 1)
+                                                                                       (wa-nth k 2) (wa-nth k 3)))
+                                                    (app-uiceil a)) (or (not (fx= (wa-nth c 1) 1))
+                                               (ui/os-ui-layer-allowed-core (wa-nth c 3) (wa-nth c 4) (app-holder a) 0))))
+                          (lambda (c) 0) nil)))
+    (if wide (cons (fnd a 6 0 "ERR_WOS_UI_CEIL" "declared UI ceiling wider than the ui-row derivation") caps) caps)))
+
+;; Device caps against device ceilings (Root 20); only HW-HAL registry domains reach this check.
+(def- dev-ceil-findings ((a App)) -> (list Finding) (ceil-loop a (app-devcap a) "ERR_WOS_DEV_CEIL"
+             (lambda (c) (any-row (lambda (k) (wc/os-wc-dev-within-p (wa-nth c 1) (wa-nth c 2) (wa-nth c 3) (wa-nth c 4) (wa-nth c 5) (wa-nth c 6)
+                                                                     (wa-nth k 0) (wa-nth k 1) (wa-nth k 2) (wa-nth k 3) (wa-nth k 4) (wa-nth k 5)))
+                                  (app-devceil a))) (lambda (c) (dev-kind-held (wa-nth c 1))) nil))
+
+;; Keystore caps: ops a subset of some keystore ceiling row.
+(def- ks-ceil-findings ((a App)) -> (list Finding) (ceil-loop a (app-kscap a) "ERR_WOS_KS_CEIL"
+             (lambda (c) (any-row (lambda (k) (sub-p (wa-nth c 2) (wa-nth k 0))) (app-ksceil a)))
+             (lambda (c) (ks-held (wa-nth c 2))) nil))
+
+;; Principal keystore caps within the principal's keystore ceiling rows.
+(def- prin-ceil-findings ((ps (list Prin)) (acc (list Finding))) -> (list Finding) (if (null ps) (reverse acc)
+    (let ((p (car ps))) (prin-ceil-findings (cdr ps)
+        (if (all-rows (lambda (c) (any-row (lambda (k) (sub-p (wa-nth c 2) (wa-nth k 0))) (prin-ceils p))) (prin-caps p))
+          acc
+          (cons (make-finding (prin-dom p) 6 0 "ERR_WOS_KS_CEIL" "principal" "principal keystore cap outside its ceiling") acc))))))
+
+;; Item 7 for one app: no privileged held bit, separation of duties, and gate classes 1, 2, 3, 5 denied.
+(def- contain-findings ((a App)) -> (list Finding) (let* ((h (held-of a)) (d (app-dom a))
+         (priv (not (fx= (fxand h (priv-mask a)) 0)))
+         (sod (and (not (registry-dom-p d)) (not (fx= (fxand h 4088) 0)) (not (fx= (fxand h 61440) 0))))
+         (gate (or (wc/os-wc-held-gate-p 1 d h) (wc/os-wc-held-gate-p 2 d h) (wc/os-wc-held-gate-p 3 d h)
+                   (wc/os-wc-held-gate-p 5 d h))))
+    (append (if priv (list (fnd a 7 0 "ERR_WOS_CONTAIN" (cat "held " (str h) " carries privileged authority"))) nil)
+            (if sod (list (fnd a 7 0 "ERR_WOS_CONTAIN" "NET or UI authority combined with device authority")) nil)
+            (if gate (list (fnd a 7 0 "ERR_WOS_CONTAIN" "a privileged gate class admits the app")) nil))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Item 8: declared flows and the automatic sweep (Roots 2 and 3 with the Section 6.2 defaults)
+;; ---------------------------------------------------------------------------
+
+;; The 33 Root 2/3 read arguments for read cap r and object fields o (space id type cls sinks foreign owner sealed).
+(def- read-args ((m Man) (a App) (r (list i64)) (o (list i64))) -> (list i64)
+  (let* ((b (man-boot m)) (d (app-dom a)) (scoped (fx= (fxand (wa-nth r 8) 2) 2)))
+    (list 1 0 1 b b d d 1 1 1 1 1 1 (wa-nth r 2) (wa-nth o 0) (if scoped (wa-nth o 1) 0) (wa-nth o 1) (if scoped (wa-nth o 6) d) 1 1
+          (wa-nth r 3) (wa-nth r 4) (wa-nth r 5) (wa-nth r 8) (wa-nth r 7) (wa-nth o 3) (wa-nth o 7) (wa-nth o 6) (wa-nth o 2) (wa-nth o 4) 1 1 0)))
+
+;; Root 2 for path with read cap r, egress cap e, object o and current provenance (hwm fhwm sinks).
+(def- eval-transfer ((m Man) (a App) (path i64) (r (list i64)) (e (list i64)) (o (list i64)) (cur (list i64))) -> bool
+  (apply wc/os-wc-flow-transfer-ok
+         (append (list path) (read-args m a r o) (list (wa-nth o 5) (wa-nth cur 0) (wa-nth cur 1) (wa-nth cur 2))
+                 (list 1 1 (man-boot m) (app-dom a) 1 1 1 1 1 (wa-nth e 5) 0))))
+
+;; Root 3 with read cap r, surface cap u (id cap-kind rights surf-kind layer), object o and provenance cur.
+(def- eval-render ((m Man) (a App) (r (list i64)) (u (list i64)) (o (list i64)) (cur (list i64))) -> bool
+  (let ((ss (if (and (fx= (wa-nth u 1) 1) (fx= (fxand (wa-nth u 2) 2) 2)) 6 2))) (apply wc/os-wc-render-ok
+           (append (read-args m a r o) (list (wa-nth o 5) (wa-nth cur 0) (wa-nth cur 1) (wa-nth cur 2))
+                   (list 1 0 1 (man-boot m) (man-boot m) (app-dom a) 1 1 1 1 1 (wa-nth u 1) (wa-nth u 2) (wa-nth u 3) (wa-nth u 4)
+                         (app-holder a) 2 1 1 4096000 ss 0 0)))))
+
+;; The verdict of one declared flow row.
+(def- flow-verdict ((m Man) (a App) (f (list i64))) -> bool (let ((r (row-by-id (app-fscap a) (wa-nth f 1)))
+        (o (list (wa-nth f 4) (wa-nth f 5) (wa-nth f 6) (wa-nth f 7) (wa-nth f 8) (wa-nth f 9) (wa-nth f 10) (wa-nth f 11)))
+        (cur (list (wa-nth f 12) (wa-nth f 13) (wa-nth f 14)))) (if (fx= (wa-nth f 0) 1)
+      (eval-render m a r (row-by-id (app-uicap a) (wa-nth f 3)) o cur)
+      (eval-transfer m a (wa-nth f 0) r (row-by-id (app-fscap a) (wa-nth f 2)) o cur))))
+
+;; The lowest set bit of a type mask (1 when empty).
+(def- low-bit ((x i64) (b i64)) -> i64 (cond ((fx> b 2048) 1) ((fx= (fxand x b) b) b) (t (low-bit x (fx* b 2)))))
+
+;; Item 8 for one app: declared verdicts match, and the W1b sweep over class >= 2 caps of a NET-ENDPOINT holder.
+(def- flow-findings ((m Man) (a App)) -> (list Finding) (let* ((decl (flow-decl-loop m a (app-flows a) 1 nil))
+         (sweep (if (fx= (fxand (held-of a) 8) 8) (sweep-loop m a (app-fscap a) nil) nil))) (append decl sweep)))
+
+;; Declared flow rows.
+(def- flow-decl-loop ((m Man) (a App) (fs (list (list i64))) (i i64) (acc (list Finding))) -> (list Finding)
+  (if (null fs) (reverse acc) (let* ((f (car fs)) (v (flow-verdict m a f))) (flow-decl-loop m a (cdr fs) (fx+ i 1)
+                      (if (eq v (fx= (wa-nth f 15) 1)) acc
+                        (cons (fnd a 8 i "ERR_WOS_FLOW" (cat "declared flow verdict " (if v "allow" "deny") " differs")) acc))))))
+
+;; The sweep: each cap with max-cls >= 2 used as read and egress cap on paths 3 and 4 must deny.
+(def- sweep-loop ((m Man) (a App) (cs (list (list i64))) (acc (list Finding))) -> (list Finding) (if (null cs)
+    (reverse acc) (let* ((c (car cs))
+           (o (list (wa-nth c 2) 1 (low-bit (wa-nth c 4) 1) (wa-nth c 7) (wa-nth c 5) 0 (app-dom a) 0))
+           (bad (and (fx>= (wa-nth c 7) 2)
+                     (or (eval-transfer m a 3 c c o (list 0 0 63)) (eval-transfer m a 4 c c o (list 0 0 63))))))
+      (sweep-loop m a (cdr cs) (if bad (cons (fnd a 8 (car c) "ERR_WOS_FLOW" "class >= 2 cap admits paths 3 or 4") acc) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Item 9: AOSWS1 snapshot and step verdicts (Roots 6 and 7)
+;; ---------------------------------------------------------------------------
+
+;; Exactly n integer literals (optionally signed) and nothing after them.
+(def- ints-n ((xs any) (n i64)) -> bool
+  (if (fx= n 0) (null xs) (and (pairp xs) (not (null (lit-int (car xs)))) (ints-n (cdr xs) (fx- n 1)))))
+
+;; The first n elements of an any-list as i64s (callers validate with ints-n or ints-prefix first).
+(def- take-ints ((xs any) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) (reverse acc) (take-ints (cdr xs) (fx- n 1) (cons (lit-int (car xs)) acc))))
+
+;; At least n integer literals at the head of xs.
+(def- ints-prefix ((xs any) (n i64)) -> bool
+  (or (fx= n 0) (and (pairp xs) (not (null (lit-int (car xs)))) (ints-prefix (cdr xs) (fx- n 1)))))
+
+;; The tail of an any-list after n elements.
+(def- drop-n ((xs any) (n i64)) -> any (if (or (fx= n 0) (not (pairp xs))) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; The expect symbol of an entry: 1 pass, 0 deny, -1 malformed.
+(def- expect-of ((x any)) -> i64 (cond ((not (and (pairp x) (null (cdr x)) (symbolp (car x)))) -1)
+    ((equal (str (car x)) "pass") 1) ((equal (str (car x)) "deny") 0) (t -1)))
+
+;; One (snap ...) entry: -1 malformed, else 2 * expect + (1 when the os-wc-coherent-p verdict matches). The frozen
+;; block is validated (20 integers, then exactly launch-boot and launch-gen) before any field is read.
+(def- snap-check ((items any)) -> i64
+  (let ((e (entries items (list "subs" "frozen" "live" "caller-dom" "expect") nil (map)))) (if (res/err-p e) -1
+      (let* ((m (res/ok-val e)) (fr (get-or m "frozen" nil)) (lv (get-or m "live" nil)) (x (expect-of (get-or m "expect" nil)))
+             (sc (kints m (list "subs" "caller-dom") nil))
+             (lb (if (ints-prefix fr 20) (entries (drop-n fr 20) (list "launch-boot" "launch-gen") nil (map)) (res/Err "frozen")))
+             (lg (if (res/err-p lb) (res/Err "launch") (kints (res/ok-val lb) (list "launch-boot" "launch-gen") nil))))
+        (if (or (res/err-p sc) (fx< x 0) (not (ints-n lv 14)) (res/err-p lg)) -1
+          (let* ((f (take-ints fr 20 nil)) (l (take-ints lv 14 nil)) (s0 (res/ok-val sc)) (g (res/ok-val lg))
+                 (args (append (list (wa-nth s0 0) (wa-nth s0 1) (wa-nth l 1) (wa-nth l 0) (wa-nth g 0) (wa-nth g 1))
+                               (part-args f 0 l 2) (part-args f 5 l 5) (part-args f 10 l 8) (part-args f 15 l 11))))
+            (fx+ (fx* 2 x) (if (eq (apply wc/os-wc-coherent-p args) (fx= x 1)) 1 0))))))))
+
+;; Five frozen fields from index i then the subsystem's three live counters from index j of l.
+(def- part-args ((f (list i64)) (i i64) (l (list i64)) (j i64)) -> (list i64)
+  (list (wa-nth f i) (wa-nth f (fx+ i 1)) (wa-nth f (fx+ i 2)) (wa-nth f (fx+ i 3)) (wa-nth f (fx+ i 4))
+        (wa-nth l j) (wa-nth l (fx+ j 1)) (wa-nth l (fx+ j 2))))
+
+;; One (step ...) entry: -1 malformed, else 2 * expect + (1 when the os-wc-epoch-step-ok verdict matches).
+(def- step-check ((items any)) -> i64 (let ((e (entries items (list "old" "new" "expect") nil (map)))) (if (res/err-p e)
+      -1
+      (let* ((m (res/ok-val e)) (o (get-or m "old" nil)) (n (get-or m "new" nil)) (x (expect-of (get-or m "expect" nil))))
+        (if (or (fx< x 0) (not (ints-n o 14)) (not (ints-n n 14))) -1
+          (fx+ (fx* 2 x) (if (eq (apply wc/os-wc-epoch-step-ok (append (take-ints o 14 nil) (take-ints n 14 nil))) (fx= x 1)) 1 0)))))))
+
+;; A snapshot-level ERR_WOS_ARG finding.
+(def- snap-arg ((detail str)) -> Finding (make-finding 0 1 0 "ERR_WOS_ARG" "-" (cat "AOSWS1: " detail)))
+
+;; Item 9: an AOSWS1 text is exactly one (aosws1 ...) form with (version 1), at least one entry, well-formed snap
+;; and step entries, and both an expected pass and an expected deny (ERR_WOS_ARG otherwise); then every verdict
+;; must match its expectation (ERR_WOS_EPOCH).
+(def- epoch-findings ((text str)) -> (list Finding) !try (let* ((tr (xa-try (lambda () (parse-lisp text))))
+         (one (and (eq (at tr 0) 'ok) (pairp (at tr 1)) (pairp (car (at tr 1))) (null (cdr (at tr 1)))
+                   (symbolp (car (car (at tr 1)))) (equal (str (car (car (at tr 1)))) "aosws1")))
+         (e (if one (entries (cdr (car (at tr 1))) (list "version") (list "snap" "step") (map)) (res/Err "not one (aosws1 ...) form")))
+         (v (if (res/err-p e) (res/Err "x") (kint (res/ok-val e) "version")))) (cond
+      ((res/err-p e) (list (snap-arg (res/err-err e))))
+      ((or (res/err-p v) (not (fx= (res/ok-val v) 1))) (list (snap-arg "(version 1) is required")))
+      (t (let* ((m (res/ok-val e)) (sv (lmap snap-check (get-or m "snap" nil))) (tv (lmap step-check (get-or m "step" nil)))
+                (all (append sv tv))) (cond
+             ((not (null (member-i -1 all))) (list (snap-arg "malformed snap or step entry")))
+             ((not (and (any-i (lambda (c) (fx>= c 2)) all) (any-i (lambda (c) (fx< c 2)) all)))
+              (list (snap-arg "both an expected pass and an expected deny are required")))
+             (t (append (epoch-loop sv "snap" 1 nil) (epoch-loop tv "step" 1 nil)))))))))
+
+;; True when p holds on some element of xs.
+(def- any-i ((p (fn (i64) bool)) (xs (list i64))) -> bool
+  (and (not (null xs)) (or (funcall p (car xs)) (any-i p (cdr xs)))))
+
+;; One ERR_WOS_EPOCH finding per verdict that differs from its expectation.
+(def- epoch-loop ((cs (list i64)) (kind str) (i i64) (acc (list Finding))) -> (list Finding) (cond
+    ((null cs) (reverse acc)) ((fx= (fxand (car cs) 1) 1) (epoch-loop (cdr cs) kind (fx+ i 1) acc))
+    (t (epoch-loop (cdr cs) kind (fx+ i 1) (cons (make-finding 0 9 i "ERR_WOS_EPOCH" "-" (cat kind " verdict differs")) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; 9. Canonical mode: the repository tables of one tier (not release-authenticated)
+;; ---------------------------------------------------------------------------
+
+;; The AlienFS Spaces of a tier.
+(def- tier-spaces ((tier i64)) -> (list aprof/SpacePolicy)
+  (if (fx<= tier 2) (aprof/os-prof-alienpic-spaces-t1) (aprof/os-prof-alienpic-spaces-t3)))
+
+;; The canonical AlienNet policy of a tier (nil when the repository has none).
+(def- tier-net ((tier i64)) -> (? nprof/NetPolicy)
+  (cond ((fx= tier 1) (nprof/os-net-demo-policy-t1)) ((fx= tier 4) (nprof/os-net-demo-policy-t2h))
+        ((fx= tier 5) (nprof/os-net-demo-policy-t3w)) (t nil)))
+
+;; The canonical HW-HAL profile of a tier (nil when the repository has none).
+(def- tier-hal ((tier i64)) -> (? dprof/HalProfile)
+  (cond ((fx= tier 2) (dprof/os-dev-prof-demo-t1enc)) ((fx= tier 6) (dprof/os-dev-prof-demo-t3hw)) (t nil)))
+
+;; The HW-HAL trust map (Section 6.2): device-grant doms carry their grant's untrusted flag; every other dom a
+;; broker, watchdog or sensor row names carries its AOSP1 DomainState untrusted value (nil, all canonical doms).
+(def- hal-trust ((p dprof/HalProfile)) -> (map i64 bool)
+  (let* ((m0 (hal-trust-doms (append (map-doms-b (dprof/halprofile-brokers p) nil) (map-doms-w (dprof/halprofile-wdts p) nil)
+                                     (map-doms-s (dprof/halprofile-sensors p) nil)) (map))))
+    (hal-trust-grants (dprof/halprofile-grants p) m0)))
+
+;; Broker row doms (dom 0 is the dynamic-domain template, not a domain).
+(def- map-doms-b ((xs (list dprof/BrokerGrantSpec)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (map-doms-b (cdr xs) (let ((d (dprof/brokergrantspec-dom-id (car xs)))) (if (fx= d 0) acc (cons d acc))))))
+
+;; Watchdog row doms.
+(def- map-doms-w ((xs (list dprof/WdtClientSpec)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (map-doms-w (cdr xs) (cons (dprof/wdtclientspec-dom-id (car xs)) acc))))
+
+;; Sensor row doms.
+(def- map-doms-s ((xs (list dprof/SensorSpec)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (map-doms-s (cdr xs) (cons (dprof/sensorspec-dom-id (car xs)) acc))))
+
+;; Every dom of ds trusted (nil).
+(def- hal-trust-doms ((ds (list i64)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null ds) m (hal-trust-doms (cdr ds) (put m (car ds) nil))))
+
+;; Device-grant doms carry the grant's untrusted flag.
+(def- hal-trust-grants ((gs (list dprof/DevGrantSpec)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null gs) m (hal-trust-grants (cdr gs) (put m (dprof/devgrantspec-dom-id (car gs)) (dprof/devgrantspec-untrusted (car gs))))))
+
+;; AlienFS trust of every dom with AppGrantSpec rows (the Net V6 join and the FS mint input).
+(def- fs-trust ((gs (list aprof/AppGrantSpec)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null gs) m (fs-trust (cdr gs) (put m (aprof/appgrantspec-dom-id (car gs)) (aprof/appgrantspec-untrusted (car gs))))))
+
+;; Generation 1 for every AppGrantSpec dom (the FS mint input of a fresh boot).
+(def- fs-gens ((gs (list aprof/AppGrantSpec)) (m (map i64 i64))) -> (map i64 i64)
+  (if (null gs) m (fs-gens (cdr gs) (put m (aprof/appgrantspec-dom-id (car gs)) 1))))
+
+;; Object epoch 1 for every Space of the tier (the FS mint input of a fresh boot).
+(def- fs-eps ((ss (list aprof/SpacePolicy)) (m (map i64 i64))) -> (map i64 i64)
+  (if (null ss) m (fs-eps (cdr ss) (put m (aprof/spacepolicy-space-id (car ss)) 1))))
+
+;; The canonical AOSP1 bytes of a tier (the landed encoder's result).
+(def- aosp1-bytes ((tier i64)) -> (res/Result str str)
+  (acert/os-cert-aosp1-bytes (tier-spaces tier) (aprof/os-prof-alienpic-grants)))
+
+;; The canonical AOSP1 raw digest of a tier (only read after canonical-validate accepted the encoder).
+(def- aosp1-raw ((tier i64)) -> str (let ((b (aosp1-bytes tier))) (if (res/ok-p b) (sha256 (res/ok-val b)) "")))
+
+;; Item 2 in canonical mode: the Net policy of net-tier is bound to the AOSP1 digest computed for fs-tier.
+(def- canonical-bind-findings ((net-tier i64) (fs-tier i64)) -> (list Finding) (let ((p (tier-net net-tier)))
+    (if (null p) nil
+      (let ((v (nprof/os-net-policy-validate-with-aosp1 p (aosp1-raw fs-tier) (fs-trust (aprof/os-prof-alienpic-grants) (map)))))
+        (if (res/ok-p v) nil (list (make-finding 0 2 0 "ERR_WOS_BIND" "-" (res/err-err v))))))))
+
+;; Landed validators over the canonical tables of a tier (item 1 when one rejects).
+(def- canonical-validate ((tier i64)) -> (list Finding)
+  (let* ((fsv (aprof/os-prof-validate-profile (tier-spaces tier) (aprof/os-prof-alienpic-grants) nil))
+         (np (tier-net tier)) (hp (tier-hal tier)) (nv (if (null np) (res/Ok t) (nprof/os-net-policy-validate np)))
+         (uv (if (fx= tier 5) (uprof/os-ui-prof-validate (uprof/os-ui-prof-demo-params) (uprof/os-ui-prof-demo-rows)
+                                                         (uprof/os-ui-prof-demo-ceils) (uprof/os-ui-prof-demo-platform))
+               (res/Ok t))) (hv (if (null hp) (res/Ok t) (dprof/os-dev-prof-validate hp (hal-trust hp) t)))
+         (enc (list (aosp1-bytes tier) (if (null np) (res/Ok "") (nprof/os-net-policy-encode np))
+                    (if (fx= tier 5) (uprof/os-ui-aosd1-bytes (uprof/os-ui-prof-demo-params) (uprof/os-ui-prof-demo-rows)
+                                                             (uprof/os-ui-prof-demo-ceils) (uprof/os-ui-prof-demo-platform))
+                      (res/Ok ""))
+                    (if (null hp) (res/Ok "") (dcert/os-dev-cert-aosh1-bytes hp (hal-trust hp) t)) (canonical-fs-caps tier))))
+    (append (val-findings (list fsv nv uv hv) (list "AOSP1" "AOSN1" "AOSD1" "AOSH1") "")
+            (val-findings enc (list "AOSP1" "AOSN1" "AOSD1" "AOSH1" "FS boot mint") " materialization")
+            (if (ids-distinct (ceil/os-whole-launch-rows tier) (map)) nil
+              (list (make-finding 0 1 0 "ERR_WOS_ARG" "-" "duplicate launch row for a domain")))
+            (canonical-prin-rows tier))))
+
+;; One ERR_WOS_ARG finding per rejected result (a landed validator, encoder or mint), labeled by table.
+(def- val-findings ((rs (list any)) (ls (list str)) (what str)) -> (list Finding) (cond ((null rs) nil)
+    ((res/ok-p (car rs)) (val-findings (cdr rs) (cdr ls) what))
+    (t (cons (make-finding 0 1 0 "ERR_WOS_ARG" "-" (cat (car ls) what ": " (res/err-err (car rs)))) (val-findings (cdr rs) (cdr ls) what)))))
+
+;; Every cap, ceiling or launch row of the tier's app tables names an app: a row of a trusted principal there is
+;; rejected explicitly (ERR_WOS_DOM), never silently dropped (principals carry only their keystore rows).
+(def- canonical-prin-rows ((tier i64)) -> (list Finding)
+  (let* ((fc (canonical-fs-caps tier)) (ds (app-table-doms tier (if (res/ok-p fc) (res/ok-val fc) nil))) (ps (keep-prins ds nil)))
+    (if (null ps) nil (list (make-finding 0 3 0 "ERR_WOS_DOM" "-" (cat "trusted principal row in an app table (dom "
+                                                                     (string-join (lmap str ps) ",") ")"))))))
+
+;; The trusted principal doms of ds.
+(def- keep-prins ((ds (list i64)) (acc (list i64))) -> (list i64)
+  (cond ((null ds) acc) ((principal-dom-p (car ds)) (keep-prins (cdr ds) (cons (car ds) acc))) (t (keep-prins (cdr ds) acc))))
+
+;; Hex SHA-256 of a Result-wrapped blob (canonical-validate has already rejected every failing encoder).
+(def- hex-of ((b (res/Result str str))) -> str (if (res/ok-p b) (s/bytes-to-hex (sha256 (res/ok-val b))) ""))
+
+;; The four bind digests of a tier (nil for a table the tier does not have).
+(def- canonical-binds ((tier i64)) -> (list (? str)) (let ((np (tier-net tier)) (hp (tier-hal tier)))
+    (list (s/bytes-to-hex (aosp1-raw tier)) (if (null np) nil (hex-of (nprof/os-net-policy-encode np)))
+          (if (fx= tier 5) (hex-of (uprof/os-ui-aosd1-bytes (uprof/os-ui-prof-demo-params) (uprof/os-ui-prof-demo-rows)
+                                                           (uprof/os-ui-prof-demo-ceils) (uprof/os-ui-prof-demo-platform)))
+            nil) (if (null hp) nil (hex-of (dcert/os-dev-cert-aosh1-bytes hp (hal-trust hp) t))))))
+
+;; The rows of rs whose first field is d, with that field dropped.
+(def- rows-of ((rs (list (list i64))) (d i64) (acc (list (list i64)))) -> (list (list i64))
+  (cond ((null rs) (reverse acc)) ((fx= (car (car rs)) d) (rows-of (cdr rs) d (cons (cdr (car rs)) acc))) (t (rows-of (cdr rs) d acc))))
+
+;; The net ceiling rows of dom d.
+(def- net-ceils-of ((rs (list (pair (list i64) (pair str str)))) (d i64) (acc (list NetRow))) -> (list NetRow) (cond
+    ((null rs) (reverse acc)) ((fx= (car (car (car rs))) d)
+     (net-ceils-of (cdr rs) d (cons (make-netrow (cdr (car (car rs))) (car (cdr (car rs))) (cdr (cdr (car rs)))) acc)))
+    (t (net-ceils-of (cdr rs) d acc))))
+
+;; FS boot caps of a tier as (dom slot kind space ops types sinks meta max-cls flags) rows, minted with inputs derived
+;; from the tables (generation 1 and the grant's trust flag per grant dom, object epoch 1 per Space).
+(def- canonical-fs-caps ((tier i64)) -> (res/Result (list (list i64)) str) (let* ((gs (aprof/os-prof-alienpic-grants))
+         (r (aprof/os-prof-mint-boot-caps (tier-spaces tier) gs 1 1 (fs-gens gs (map)) (fs-trust gs (map)) (fs-eps (tier-spaces tier) (map)))))
+    (if (res/err-p r) (res/Err (res/err-err r)) (res/Ok (fs-cap-rows (res/ok-val r) nil)))))
+
+;; CapRecords to dom-prefixed FS cap rows.
+(def- fs-cap-rows ((cs (list acc/CapRecord)) (acc (list (list i64)))) -> (list (list i64)) (if (null cs) (reverse acc)
+    (let ((c (car cs)))
+      (fs-cap-rows (cdr cs) (cons (list (acc/caprecord-owner-dom c) (acc/caprecord-slot-id c) (acc/caprecord-cap-kind c)
+                                        (acc/caprecord-space-id c) (acc/caprecord-op-mask c) (acc/caprecord-type-mask c)
+                                        (acc/caprecord-sink-mask c) (acc/caprecord-meta-mask c) (acc/caprecord-max-cls c)
+                                        (acc/caprecord-flags c)) acc)))))
+
+;; Net grants of dom d as net cap rows (grant-id kind ops sinks zones schemes tls meta flags pmin pmax conns redir req
+;; resp flow, host, path).
+(def- net-caps-of ((gs (list nprof/NetGrantSpec)) (d i64) (acc (list NetRow))) -> (list NetRow) (cond
+    ((null gs) (reverse acc)) ((not (fx= (nprof/netgrantspec-dom-id (car gs)) d)) (net-caps-of (cdr gs) d acc))
+    (t (let ((g (car gs))) (net-caps-of (cdr gs) d
+                      (cons (make-netrow (list (nprof/netgrantspec-grant-id g) (nprof/netgrantspec-cap-kind g)
+                                               (nprof/netgrantspec-op-mask g) (nprof/netgrantspec-sink-mask g)
+                                               (nprof/netgrantspec-zone-mask g) (nprof/netgrantspec-scheme-mask g)
+                                               (nprof/netgrantspec-tls-mode g) (nprof/netgrantspec-meta-mask g)
+                                               (nprof/netgrantspec-flags g) (nprof/netgrantspec-port-min g)
+                                               (nprof/netgrantspec-port-max g) (nprof/netgrantspec-max-conns g)
+                                               (nprof/netgrantspec-max-redirects g) (nprof/netgrantspec-max-req-bytes g)
+                                               (nprof/netgrantspec-max-resp-bytes g) (nprof/netgrantspec-flow-method g))
+                                         (nprof/netgrantspec-host-pattern g) (nprof/netgrantspec-flow-path g)) acc))))))
+
+;; Device grants of dom d as dev cap rows (grant-id kind class ops off len irqs); a DMA window is its IOVA window.
+(def- dev-caps-of ((gs (list dprof/DevGrantSpec)) (d i64) (acc (list (list i64)))) -> (list (list i64)) (cond
+    ((null gs) (reverse acc)) ((not (fx= (dprof/devgrantspec-dom-id (car gs)) d)) (dev-caps-of (cdr gs) d acc))
+    (t (let* ((g (car gs)) (dma (fx= (dprof/devgrantspec-cap-kind g) 3))) (dev-caps-of (cdr gs) d
+                      (cons (list (dprof/devgrantspec-grant-id g) (dprof/devgrantspec-cap-kind g) (dprof/devgrantspec-dev-class g)
+                                  (dprof/devgrantspec-op-mask g)
+                                  (if dma (dprof/devgrantspec-iova-lo g) (dprof/devgrantspec-win-off g))
+                                  (if dma (fx- (dprof/devgrantspec-iova-hi g) (dprof/devgrantspec-iova-lo g))
+                                    (dprof/devgrantspec-win-len g)) (dprof/devgrantspec-irq-count g)) acc))))))
+
+;; The trust flags the tables record for dom d (UI row, device grants, FS grants), each as 0 or 1.
+(def- trust-flags ((ur (? uprof/UiDomRow)) (dgs (list dprof/DevGrantSpec)) (d i64)) -> (list i64)
+  (append (if (null ur) nil (list (uprof/uidomrow-untrusted ur))) (dev-trust dgs d nil) (fs-trust-of (aprof/os-prof-alienpic-grants) d nil)))
+
+;; The untrusted flag of every device grant of dom d.
+(def- dev-trust ((gs (list dprof/DevGrantSpec)) (d i64) (acc (list i64))) -> (list i64)
+  (cond ((null gs) acc) ((fx= (dprof/devgrantspec-dom-id (car gs)) d) (dev-trust (cdr gs) d (cons (if (dprof/devgrantspec-untrusted (car gs)) 1 0) acc)))
+        (t (dev-trust (cdr gs) d acc))))
+
+;; The untrusted flag of every FS grant of dom d.
+(def- fs-trust-of ((gs (list aprof/AppGrantSpec)) (d i64) (acc (list i64))) -> (list i64)
+  (cond ((null gs) acc) ((fx= (aprof/appgrantspec-dom-id (car gs)) d) (fs-trust-of (cdr gs) d (cons (if (aprof/appgrantspec-untrusted (car gs)) 1 0) acc)))
+        (t (fs-trust-of (cdr gs) d acc))))
+
+;; The demo UiDomRow of dom d on T3-Wasm, or nil.
+(def- ui-row-of ((tier i64) (d i64)) -> (? uprof/UiDomRow)
+  (if (fx= tier 5) (ui-row-loop (uprof/os-ui-prof-demo-rows) d) nil))
+
+;; Find the UiDomRow of dom d.
+(def- ui-row-loop ((rs (list uprof/UiDomRow)) (d i64)) -> (? uprof/UiDomRow)
+  (cond ((null rs) nil) ((fx= (uprof/uidomrow-dom-id (car rs)) d) (car rs)) (t (ui-row-loop (cdr rs) d))))
+
+;; The registered name of a canonical dom.
+(def- canonical-name ((d i64)) -> str
+  (let ((n (aprof/os-prof-dom-name d))) (if (equal n "") (ceil/os-whole-dom-name d) n)))
+
+;; Build the canonical App of dom d on a tier.
+(def- canonical-app ((tier i64) (d i64) (fscaps (list (list i64)))) -> App
+  (let* ((np (tier-net tier)) (hp (tier-hal tier)) (ur (ui-row-of tier d))
+         (ngs (if (null np) nil (nprof/netpolicy-grants np))) (dgs (if (null hp) nil (dprof/halprofile-grants hp)))
+         (uirow (if (null ur) nil (list (uprof/uidomrow-consent-mask ur) (uprof/uidomrow-owner-mask ur) (uprof/uidomrow-media-mask ur)
+                                        (uprof/uidomrow-cam-sinks ur) (uprof/uidomrow-mic-sinks ur) (uprof/uidomrow-sub-mode ur))))
+         (tf (trust-flags ur dgs d)) (untr (if (member-i 1 tf) 1 0))
+         (holder (if (null ur) 3 (uprof/uidomrow-holder ur))) (launch (rows-of (ceil/os-whole-launch-rows tier) d nil))
+         (a0 (make-app (canonical-name d) d (ceil/os-whole-trust-class d) (if (and (member-i 1 tf) (member-i 0 tf)) 2 untr) holder uirow
+                       (if (fx= (len launch) 1) (car launch) nil)
+                       (rows-of (ceil/os-whole-ceil-fs tier) d nil) (net-ceils-of (ceil/os-whole-ceil-net tier) d nil) nil
+                       (rows-of (ceil/os-whole-ceil-dev tier) d nil) (rows-of (ceil/os-whole-ceil-ks tier) d nil)
+                       (rows-of fscaps d nil) (net-caps-of ngs d nil) (rows-of (ceil/os-whole-ui-caps tier) d nil)
+                       (dev-caps-of dgs d nil) nil nil)) (dc (derived-ui-ceil a0)))
+    (if (fx= (car dc) 0) a0 (app-with-uiceil a0 (list dc)))))
+
+;; The doms of every cap, ceiling and launch row of a tier's app tables (FS boot caps, Net and device grants, UI
+;; boot caps, the FS, Net and device ceilings, launch rows).
+(def- app-table-doms ((tier i64) (fscaps (list (list i64)))) -> (list i64)
+  (let ((np (tier-net tier)) (hp (tier-hal tier)))
+    (append (first-fields fscaps nil) (first-fields (ceil/os-whole-launch-rows tier) nil) (first-fields (ceil/os-whole-ceil-fs tier) nil)
+            (first-fields (lmap car (ceil/os-whole-ceil-net tier)) nil) (first-fields (ceil/os-whole-ceil-dev tier) nil)
+            (first-fields (ceil/os-whole-ui-caps tier) nil) (if (null np) nil (net-grant-doms (nprof/netpolicy-grants np) nil))
+            (if (null hp) nil (dev-grant-doms (dprof/halprofile-grants hp) nil)))))
+
+;; Union of the app-table doms, the app keystore ceiling doms and the Desktop row doms of a tier (trusted principals
+;; excluded), ascending: every in-scope row is emitted with its app.
+(def- canonical-doms ((tier i64) (fscaps (list (list i64)))) -> (list i64)
+  (let ((ds (append (app-table-doms tier fscaps) (first-fields (ceil/os-whole-ceil-ks tier) nil)
+                    (if (fx= tier 5) (ui-row-doms (uprof/os-ui-prof-demo-rows) nil) nil))))
+    (s/sort-i64s (dedup (keep-apps ds nil) (map) nil))))
+
+;; First fields of rows.
+(def- first-fields ((rs (list (list i64))) (acc (list i64))) -> (list i64)
+  (if (null rs) acc (first-fields (cdr rs) (cons (car (car rs)) acc))))
+
+;; Net grant doms.
+(def- net-grant-doms ((gs (list nprof/NetGrantSpec)) (acc (list i64))) -> (list i64)
+  (if (null gs) acc (net-grant-doms (cdr gs) (cons (nprof/netgrantspec-dom-id (car gs)) acc))))
+
+;; Device grant doms.
+(def- dev-grant-doms ((gs (list dprof/DevGrantSpec)) (acc (list i64))) -> (list i64)
+  (if (null gs) acc (dev-grant-doms (cdr gs) (cons (dprof/devgrantspec-dom-id (car gs)) acc))))
+
+;; Desktop row doms.
+(def- ui-row-doms ((rs (list uprof/UiDomRow)) (acc (list i64))) -> (list i64)
+  (if (null rs) acc (ui-row-doms (cdr rs) (cons (uprof/uidomrow-dom-id (car rs)) acc))))
+
+;; Drop the trusted principals.
+(def- keep-apps ((ds (list i64)) (acc (list i64))) -> (list i64)
+  (cond ((null ds) acc) ((principal-dom-p (car ds)) (keep-apps (cdr ds) acc)) (t (keep-apps (cdr ds) (cons (car ds) acc)))))
+
+;; Distinct elements.
+(def- dedup ((ds (list i64)) (seen (map i64 bool)) (acc (list i64))) -> (list i64)
+  (cond ((null ds) acc) ((has seen (car ds)) (dedup (cdr ds) seen acc)) (t (dedup (cdr ds) (put seen (car ds) t) (cons (car ds) acc)))))
+
+;; The canonical trusted principals of a tier with their keystore ceilings (union of cap and ceiling doms).
+(def- canonical-prins ((tier i64)) -> (list Prin)
+  (let ((ds (append (first-fields (ceil/os-whole-principals tier) nil)
+                    (keep-prins (first-fields (ceil/os-whole-ceil-ks tier) nil) nil))))
+    (prin-build (s/sort-i64s (dedup ds (map) nil)) tier nil)))
+
+;; One Prin per principal dom.
+(def- prin-build ((ds (list i64)) (tier i64) (acc (list Prin))) -> (list Prin) (if (null ds) (reverse acc)
+    (prin-build (cdr ds) tier (cons (make-prin (car ds) (rows-of (ceil/os-whole-principals tier) (car ds) nil)
+                                               (rows-of (ceil/os-whole-ceil-ks tier) (car ds) nil)) acc))))
+
+;; The arch bit of a canonical tier (1 x86-64, 2 AArch64, 4 Wasm32).
+(def- tier-arch ((tier i64)) -> i64 (cond ((fx= tier 2) 2) ((fx= tier 5) 4) (t 1)))
+
+;; The canonical manifest of a tier (mode 0, boot 1, os-svn 1).
+(def- canonical-man ((tier i64)) -> Man
+  (let* ((fc (canonical-fs-caps tier)) (fscaps (if (res/ok-p fc) (res/ok-val fc) nil)))
+    (make-man 1 0 tier 1 1 (tier-arch tier) (canonical-binds tier) (canonical-prins tier)
+              (canonical-apps tier (canonical-doms tier fscaps) fscaps nil))))
+
+;; Canonical apps in dom order.
+(def- canonical-apps ((tier i64) (ds (list i64)) (fscaps (list (list i64))) (acc (list App))) -> (list App)
+  (if (null ds) (reverse acc) (canonical-apps tier (cdr ds) fscaps (cons (canonical-app tier (car ds) fscaps) acc))))
+
+;; ---------------------------------------------------------------------------
+;; 10. Canonical AOSW1 bytes and digest (little-endian, u32-length-prefixed strings)
+;; ---------------------------------------------------------------------------
+
+;; Push the low n bytes of v little-endian (two's complement through arithmetic shifts).
+(def- push-le ((sb !strbuf) (v i64) (n i64) (i i64)) -> !strbuf
+  (if (fx>= i n) sb (push-le (strbuf-push-byte! sb (fxand (fxshr v (fx* 8 i)) 255)) v n (fx+ i 1))))
+
+;; Push a u32-length-prefixed string.
+(def- push-str ((sb !strbuf) (x str)) -> !strbuf (strbuf-push-str! (push-le sb (len x) 4 0) x))
+
+;; Push every field of an i64 row as u64.
+(def- push-row ((sb !strbuf) (r (list i64))) -> !strbuf (if (null r) sb (push-row (push-le sb (car r) 8 0) (cdr r))))
+
+;; Push u32(n) and the rows.
+(def- push-rows ((sb !strbuf) (rs (list (list i64)))) -> !strbuf (push-rows-loop (push-le sb (len rs) 4 0) rs))
+
+;; Push each row.
+(def- push-rows-loop ((sb !strbuf) (rs (list (list i64)))) -> !strbuf
+  (if (null rs) sb (push-rows-loop (push-row sb (car rs)) (cdr rs))))
+
+;; Push u32(n) and net rows (fields, host, path).
+(def- push-net-rows ((sb !strbuf) (rs (list NetRow))) -> !strbuf (push-net-loop (push-le sb (len rs) 4 0) rs))
+
+;; Push each net row.
+(def- push-net-loop ((sb !strbuf) (rs (list NetRow))) -> !strbuf (if (null rs) sb
+    (push-net-loop (push-str (push-str (push-row sb (netrow-v (car rs))) (netrow-host (car rs))) (netrow-path (car rs)))
+                   (cdr rs))))
+
+;; Push the four bind entries: u8(present) then 32 raw bytes when present.
+(def- push-binds ((sb !strbuf) (bs (list (? str)))) -> !strbuf (cond ((null bs) sb)
+    ((null (car bs)) (push-binds (strbuf-push-byte! sb 0) (cdr bs))) (t (let ((raw (s/hex-to-bytes (str (car bs)))))
+         (push-binds (strbuf-push-str! (strbuf-push-byte! sb 1) (if (stringp raw) raw "")) (cdr bs))))))
+
+;; Push one principal.
+(def- push-prin ((sb !strbuf) (p Prin)) -> !strbuf
+  (push-rows (push-rows (push-le sb (prin-dom p) 8 0) (row-sort (prin-caps p) nil)) (row-sort (prin-ceils p) nil)))
+
+;; Push one app (header, ui-row, launch row, then the eleven sections in canonical order).
+(def- push-app ((sb !strbuf) (a App)) -> !strbuf (push-app-sections (push-app-head sb a) a))
+
+;; Push the app header: dom, name, trust class, untrusted, holder, held, the optional ui-row and the launch row.
+(def- push-app-head ((sb !strbuf) (a App)) -> !strbuf
+  (push-u32s (push-row (strbuf-push-byte! (push-le (push-le (push-le (push-le (push-str (push-le sb (app-dom a) 8 0) (app-name a))
+                                                                              (app-tc a) 1 0) (app-untr a) 1 0)
+                                                            (app-holder a) 1 0) (held-of a) 4 0)
+                                          (if (null (app-uirow a)) 0 1)) (app-uirow a)) (app-launch a)))
+
+;; Push the sections fs-ceil, net-ceil, ui-ceil, dev-ceil, ks-ceil, fs-cap, net-cap, ui-cap, dev-cap, ks-cap, flow.
+(def- push-app-sections ((sb !strbuf) (a App)) -> !strbuf
+  (push-rows (push-rows (push-rows (push-rows (push-net-rows (push-rows (push-rows (push-rows (push-rows (push-net-rows
+    (push-rows sb (row-sort (app-fsceil a) nil)) (net-sort (app-netceil a) nil)) (row-sort (app-uiceil a) nil))
+    (row-sort (app-devceil a) nil)) (row-sort (app-ksceil a) nil)) (row-sort (app-fscap a) nil)) (net-sort (app-netcap a) nil))
+    (row-sort (app-uicap a) nil)) (row-sort (app-devcap a) nil)) (row-sort (app-kscap a) nil)) (row-sort (app-flows a) nil)))
+
+;; Push each value as u32.
+(def- push-u32s ((sb !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs) sb (push-u32s (push-le sb (car xs) 4 0) (cdr xs))))
+
+;; Principals ascending by dom.
+(def- sort-prins ((ps (list Prin)) (acc (list Prin))) -> (list Prin)
+  (if (null ps) acc (sort-prins (cdr ps) (prin-insert (car ps) acc))))
+
+;; Insert a principal by dom.
+(def- prin-insert ((p Prin) (xs (list Prin))) -> (list Prin)
+  (cond ((null xs) (list p)) ((fx< (prin-dom p) (prin-dom (car xs))) (cons p xs)) (t (cons (car xs) (prin-insert p (cdr xs))))))
+
+;; Apps ascending by dom.
+(def- sort-apps ((as (list App)) (acc (list App))) -> (list App)
+  (if (null as) acc (sort-apps (cdr as) (app-insert (car as) acc))))
+
+;; Insert an app by dom.
+(def- app-insert ((a App) (xs (list App))) -> (list App)
+  (cond ((null xs) (list a)) ((fx< (app-dom a) (app-dom (car xs))) (cons a xs)) (t (cons (car xs) (app-insert a (cdr xs))))))
+
+;; Push every principal, then every app.
+(def- push-prins ((sb !strbuf) (ps (list Prin))) -> !strbuf
+  (if (null ps) sb (push-prins (push-prin sb (car ps)) (cdr ps))))
+
+;; Push every app.
+(def- push-apps ((sb !strbuf) (as (list App))) -> !strbuf (if (null as) sb (push-apps (push-app sb (car as)) (cdr as))))
+
+;; The canonical AOSW1 bytes of a manifest.
+(def- aosw1-bytes ((m Man)) -> str (let ((ps (sort-prins (man-prins m) nil)) (as (sort-apps (man-apps m) nil)))
+    (strbuf-to-str
+      (push-apps (push-le (push-prins (push-le (push-binds (push-le (push-le (push-le (push-le (push-le (push-le
+        (strbuf-push-byte! (strbuf-push-str! (strbuf-new 4096) "AOSW1") 0) (man-version m) 1 0) (man-mode m) 1 0) (man-tier m) 1 0)
+        (man-boot m) 8 0) (man-svn m) 4 0) (man-arch m) 1 0) (man-binds m)) (len ps) 4 0) ps) (len as) 4 0) as))))
+
+;; aosw1_digest = hex(sha256(bytes)).
+(def- aosw1-digest ((m Man)) -> str (s/bytes-to-hex (sha256 (aosw1-bytes m))))
+
+;; ---------------------------------------------------------------------------
+;; 11. Pipeline (routing rule: any item 1 failure stops after item 1)
+;; ---------------------------------------------------------------------------
+
+;; Every app finding of items 3 to 8.
+(def- app-findings ((m Man) (as (list App)) (acc (list Finding))) -> (list Finding) (if (null as) acc
+    (let ((a (car as)))
+      (app-findings m (cdr as) (append acc (untrusted-findings a) (ceil-findings a) (contain-findings a) (flow-findings m a))))))
+
+;; Run items 1 to 8 over a manifest (bind-extra carries the canonical item 2 findings); an entry failing item 3 is
+;; not an app, so items 4 to 8 skip it.
+(def- audit ((m Man) (bind-extra (list Finding))) -> (list Finding) (let ((f1 (arg-findings m))) (if (not (null f1)) f1
+      (let* ((fd (dom-findings m)) (as (keep-ok-apps (man-apps m) (finding-doms fd (map)) nil)))
+        (append (if (fx= (man-mode m) 1) (bind-findings m) bind-extra) fd (launch-findings m as nil)
+                (prin-ceil-findings (man-prins m) nil) (app-findings m as nil))))))
+
+;; The doms named by findings.
+(def- finding-doms ((fs (list Finding)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null fs) acc (finding-doms (cdr fs) (put acc (finding-dom (car fs)) t))))
+
+;; The apps whose dom has no identity finding.
+(def- keep-ok-apps ((as (list App)) (bad (map i64 bool)) (acc (list App))) -> (list App)
+  (cond ((null as) (reverse acc)) ((has bad (app-dom (car as))) (keep-ok-apps (cdr as) bad acc))
+        (t (keep-ok-apps (cdr as) bad (cons (car as) acc)))))
+
+;; Finding order (dom, check, row).
+(def- finding-lt ((a Finding) (b Finding)) -> bool
+  (row-lt (list (finding-dom a) (finding-check a) (finding-row a)) (list (finding-dom b) (finding-check b) (finding-row b))))
+
+;; Insert a finding in order.
+(def- finding-insert ((f Finding) (xs (list Finding))) -> (list Finding)
+  (cond ((null xs) (list f)) ((finding-lt f (car xs)) (cons f xs)) (t (cons (car xs) (finding-insert f (cdr xs))))))
+
+;; Sort findings.
+(def- sort-findings ((fs (list Finding)) (acc (list Finding))) -> (list Finding)
+  (if (null fs) acc (sort-findings (cdr fs) (finding-insert (car fs) acc))))
+
+;; The output line of one finding.
+(def- finding-line ((f Finding)) -> str
+  (cat "[FAIL] " (finding-code f) " app=" (finding-app f) " dom=" (str (finding-dom f)) " row=" (str (finding-row f)) " "
+       (finding-detail f)))
+
+;; Print the findings (restricted to app when non-empty; global findings always print).
+(def- print-findings ((fs (list Finding)) (app str)) -> i64 !io (if (null fs) 0 (let ((f (car fs)))
+      (progn (if (or (equal app "") (equal (finding-app f) app) (equal (finding-app f) "-")) (print (finding-line f)) nil)
+             (fx+ 1 (print-findings (cdr fs) app))))))
+
+;; ---------------------------------------------------------------------------
+;; 12. Certificate emission (deterministic Lean 4, ASCII, "\n" line endings)
+;; ---------------------------------------------------------------------------
+
+;; A Lean integer literal (negative values parenthesized).
+(def- lint ((x i64)) -> str (if (fx< x 0) (cat "(" (str x) ")") (str x)))
+
+;; A Lean string literal: item 1 admits only printable ASCII, and the two bytes Lean treats specially inside a
+;; literal, backslash and double quote, are escaped, so the literal denotes exactly the digested string.
+(def- lstr ((x str)) -> str (cat "\"" (s/replace-all (s/replace-all x "\\" "\\\\") "\"" "\\\"") "\""))
+
+;; A Lean identifier fragment: the lowercase letters and digits of x from index i only.
+(def- ident-of ((x str) (i i64)) -> str (cond ((fx>= i (len x)) "")
+    ((or (in-p (byte x i) 97 122) (in-p (byte x i) 48 57)) (cat (sub x i (fx+ i 1)) (ident-of x (fx+ i 1))))
+    (t (ident-of x (fx+ i 1)))))
+
+;; "{ k1 := v1, k2 := v2, ... }" over parallel key and value-text lists.
+(def- lrec ((ks (list str)) (vs (list str))) -> str (cat "{ " (string-join (lrec-fields ks vs nil) ", ") " }"))
+
+;; The "k := v" fields.
+(def- lrec-fields ((ks (list str)) (vs (list str)) (acc (list str))) -> (list str)
+  (if (or (null ks) (null vs)) (reverse acc) (lrec-fields (cdr ks) (cdr vs) (cons (cat (car ks) " := " (car vs)) acc))))
+
+;; Integer values as Lean literals.
+(def- lints ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (lints (cdr xs) (cons (lint (car xs)) acc))))
+
+;; A Lean list definition "def name : List ty := [ ... ]" of already rendered elements.
+(def- ldef-list ((name str) (ty str) (elems (list str))) -> str (if (null elems)
+    (cat "def " name " : List " ty " := []\n\n")
+    (cat "def " name " : List " ty " := [\n  " (string-join elems ",\n  ") "\n]\n\n")))
+
+;; Render dom-prefixed integer rows of every app with field names fs.
+(def- rows-elems ((as (list App)) (get (fn (App) (list (list i64)))) (fs (list str)) (acc (list str))) -> (list str)
+  (if (null as) acc
+    (rows-elems (cdr as) get fs (append acc (rows-elems-1 (app-dom (car as)) (row-sort (funcall get (car as)) nil) fs nil)))))
+
+;; Render the rows of one dom.
+(def- rows-elems-1 ((d i64) (rs (list (list i64))) (fs (list str)) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (rows-elems-1 d (cdr rs) fs (cons (lrec (cons "dom" fs) (lints (cons d (car rs)) nil)) acc))))
+
+;; Render net rows of every app (integer fields fs, then host and path).
+(def- net-elems ((as (list App)) (cap-p bool) (fs (list str)) (acc (list str))) -> (list str) (if (null as) acc
+    (net-elems (cdr as) cap-p fs (append acc (net-elems-1 (app-dom (car as))
+                                                         (net-sort (if cap-p (app-netcap (car as)) (app-netceil (car as))) nil)
+                                                         fs nil)))))
+
+;; Render the net rows of one dom.
+(def- net-elems-1 ((d i64) (rs (list NetRow)) (fs (list str)) (acc (list str))) -> (list str) (if (null rs)
+    (reverse acc) (net-elems-1 d (cdr rs) fs (cons (lrec (append (cons "dom" fs) (list "host" "path"))
+                                           (append (lints (cons d (netrow-v (car rs))) nil)
+                                                   (list (lstr (netrow-host (car rs))) (lstr (netrow-path (car rs))))))
+                                     acc))))
+
+;; The Lean structure declarations of the certificate.
+(def- cert-structs () -> str
+  (cat "structure WosAppRec where\n  dom_id : Int\n  name : String\n  trust_class : Int\n  untrusted : Int\n  holder : Int\n"
+       "  held : Int\n  tier_code : Int\n\n"
+       "structure WosUiRow where\n  dom_id : Int\n  consent_mask : Int\n  owner_mask : Int\n  media_mask : Int\n"
+       "  cam_sinks : Int\n  mic_sinks : Int\n  sub_mode : Int\n\n"
+       (lstruct "WosFsCeil" (cons "dom" (fs-ceil-fields))) (lstruct "WosFsCap" (cons "dom" (fs-cap-fields)))
+       (lstruct-net "WosNetCeil" (cons "dom" (net-ceil-fields))) (lstruct-net "WosNetCap" (cons "dom" (net-cap-fields)))
+       (lstruct "WosUiCeil" (cons "dom" (ui-ceil-fields))) (lstruct "WosUiCap" (cons "dom" (ui-cap-fields)))
+       (lstruct "WosDevCeil" (cons "dom" (dev-ceil-fields))) (lstruct "WosDevCap" (cons "dom" (dev-cap-fields)))
+       (lstruct "WosKsCeil" (list "dom" "ops")) (lstruct "WosKsCap" (list "dom" "rid" "classes" "ops"))
+       (lstruct "WosLaunch" (cons "dom" (launch-fields)))))
+
+;; An all-Int Lean structure.
+(def- lstruct ((name str) (fs (list str))) -> str
+  (cat "structure " name " where\n" (string-join (lstruct-fields fs nil) "") "\n"))
+
+;; "  f : Int\n" lines.
+(def- lstruct-fields ((fs (list str)) (acc (list str))) -> (list str)
+  (if (null fs) (reverse acc) (lstruct-fields (cdr fs) (cons (cat "  " (car fs) " : Int\n") acc))))
+
+;; An all-Int structure with trailing host and path strings.
+(def- lstruct-net ((name str) (fs (list str))) -> str
+  (cat "structure " name " where\n" (string-join (lstruct-fields fs nil) "") "  host : String\n  path : String\n\n"))
+
+;; Lean field names per row kind.
+(def- fs-ceil-fields () -> (list str) (list "space" "kinds" "ops" "types" "sinks" "meta_mask" "max_cls" "req_flags"))
+;; FS cap fields.
+(def- fs-cap-fields () -> (list str) (list "rid" "kind" "space" "ops" "types" "sinks" "meta_mask" "max_cls" "flags"))
+;; Net ceiling fields.
+(def- net-ceil-fields () -> (list str)
+  (list "ops" "sinks" "zones" "schemes" "tls" "meta_mask" "pmin" "pmax" "conns" "redir" "req" "resp" "flow"))
+;; Net cap fields.
+(def- net-cap-fields () -> (list str)
+  (list "rid" "kind" "ops" "sinks" "zones" "schemes" "tls" "meta_mask" "flags" "pmin" "pmax" "conns" "redir" "req" "resp" "flow"))
+;; UI ceiling fields.
+(def- ui-ceil-fields () -> (list str) (list "kinds" "surf_rights" "in_mask" "cam_rights"))
+;; UI cap fields.
+(def- ui-cap-fields () -> (list str) (list "rid" "cap_kind" "rights" "surf_kind" "layer"))
+;; Device ceiling fields.
+(def- dev-ceil-fields () -> (list str) (list "kinds" "cls" "ops" "off" "len" "irqs"))
+;; Device cap fields.
+(def- dev-cap-fields () -> (list str) (list "rid" "kind" "cls" "ops" "off" "len" "irqs"))
+;; Launch fields (15 declared, then os_svn arch_bit tier_code trust_class).
+(def- launch-fields () -> (list str)
+  (list "digest_ok" "cid_ok" "signer_ok" "reg_state" "app_svn" "app_floor" "min_os_svn" "entry_mask" "iso" "sip_verified"
+        "quarantined" "scope" "lock_state" "tier_mask" "install_classes" "os_svn" "arch_bit" "tier_code" "trust_class"))
+
+;; The app records of a manifest.
+(def- app-elems ((m Man) (as (list App)) (acc (list str))) -> (list str) (if (null as) (reverse acc) (let ((a (car as)))
+      (app-elems m (cdr as) (cons (lrec (list "dom_id" "name" "trust_class" "untrusted" "holder" "held" "tier_code")
+                                        (list (lint (app-dom a)) (lstr (app-name a)) (lint (app-tc a)) (lint (app-untr a))
+                                              (lint (app-holder a)) (lint (held-of a)) (lint (man-tier m)))) acc)))))
+
+;; The ui-row records of a manifest.
+(def- uirow-elems ((as (list App)) (acc (list str))) -> (list str) (cond ((null as) (reverse acc))
+    ((null (app-uirow (car as))) (uirow-elems (cdr as) acc))
+    (t (uirow-elems (cdr as) (cons (lrec (list "dom_id" "consent_mask" "owner_mask" "media_mask" "cam_sinks" "mic_sinks" "sub_mode")
+                                         (lints (cons (app-dom (car as)) (app-uirow (car as))) nil)) acc)))))
+
+;; The launch records (15 declared fields plus the header and trust class).
+(def- launch-elems ((m Man) (as (list App)) (acc (list str))) -> (list str) (if (null as) (reverse acc)
+    (let ((a (car as))) (launch-elems m (cdr as) (cons (lrec (cons "dom" (launch-fields))
+                                           (lints (cons (app-dom a) (append (app-launch a)
+                                                                            (list (man-svn m) (man-arch m) (man-tier m) (app-tc a))))
+                                                  nil)) acc)))))
+
+;; Principal keystore rows: caps then ceilings (rendered with the principal dom).
+(def- prin-ks-elems ((ps (list Prin)) (caps-p bool) (acc (list str))) -> (list str) (if (null ps) acc
+    (let ((p (car ps))) (prin-ks-elems (cdr ps) caps-p
+                     (append acc (rows-elems-1 (prin-dom p) (row-sort (if caps-p (prin-caps p) (prin-ceils p)) nil)
+                                               (if caps-p (list "rid" "classes" "ops") (list "ops")) nil))))))
+
+;; An Option String literal of a bind digest (none for an absent table).
+(def- lopt ((h (? str))) -> str (if (null h) "none" (cat "some " (lstr (str h)))))
+
+;; The data section of one tier sub-namespace.
+(def- cert-data ((m Man) (as (list App))) -> str (let ((ps (sort-prins (man-prins m) nil)) (bs (man-binds m)))
+    (cat "def aosw1_digest : String := " (lstr (aosw1-digest m)) "\n"
+         "def aosp1_digest : Option String := " (lopt (at bs 0)) "\n"
+         "def aosn1_digest : Option String := " (lopt (at bs 1)) "\n"
+         "def aosd1_digest : Option String := " (lopt (at bs 2)) "\n"
+         "def aosh1_digest : Option String := " (lopt (at bs 3)) "\n\n"
+         (ldef-list "apps" "WosAppRec" (app-elems m as nil)) (ldef-list "uiRows" "WosUiRow" (uirow-elems as nil))
+         (ldef-list "principalDoms" "Int" (lints (prin-doms ps nil) nil))
+         (ldef-list "fsCeils" "WosFsCeil" (rows-elems as app-fsceil (fs-ceil-fields) nil))
+         (ldef-list "fsCaps" "WosFsCap" (rows-elems as app-fscap (fs-cap-fields) nil))
+         (ldef-list "netCeils" "WosNetCeil" (net-elems as nil (net-ceil-fields) nil))
+         (ldef-list "netCaps" "WosNetCap" (net-elems as t (net-cap-fields) nil))
+         (ldef-list "uiCeils" "WosUiCeil" (rows-elems as app-uiceil (ui-ceil-fields) nil))
+         (ldef-list "uiCaps" "WosUiCap" (rows-elems as app-uicap (ui-cap-fields) nil))
+         (ldef-list "devCeils" "WosDevCeil" (rows-elems as app-devceil (dev-ceil-fields) nil))
+         (ldef-list "devCaps" "WosDevCap" (rows-elems as app-devcap (dev-cap-fields) nil))
+         (ldef-list "ksCeils" "WosKsCeil" (append (prin-ks-elems ps nil nil) (rows-elems as app-ksceil (list "ops") nil)))
+         (ldef-list "ksCaps" "WosKsCap" (append (prin-ks-elems ps t nil) (rows-elems as app-kscap (list "rid" "classes" "ops") nil)))
+         (ldef-list "launchRows" "WosLaunch" (launch-elems m as nil)))))
+
+;; Element i of a string list ("" when out of range).
+(def- nth-s ((xs (list str)) (i i64)) -> str (cond ((null xs) "") ((fx= i 0) (car xs)) (t (nth-s (cdr xs) (fx- i 1)))))
+
+;; Principal doms.
+(def- prin-doms ((ps (list Prin)) (acc (list i64))) -> (list i64)
+  (if (null ps) (reverse acc) (prin-doms (cdr ps) (cons (prin-dom (car ps)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; 13. Certificate theorems
+;; ---------------------------------------------------------------------------
+
+;; Lean binder names of the 49 Root 2 arguments.
+(def- t2-names () -> (list str)
+  (s/split-ws (cat "path r_active obj_erased r_anc_alive r_boot live_boot r_owner caller_dom r_gen caller_gen r_obj_ep "
+                   "live_obj_ep r_slot_ep live_r_slot_ep r_space target_space r_obj_id target_obj_id r_grantor r_pol_ep "
+                   "obj_pol_ep r_ops r_types r_sinks r_flags r_max_cls conf_cls sealed obj_owner obj_type obj_sinks scope_ok "
+                   "now_ms r_lease obj_foreign cur_hwm cur_fhwm cur_sinks e_active e_anc_alive e_boot e_owner e_gen e_obj_ep "
+                   "live_e_obj_ep e_slot_ep live_e_slot_ep e_sinks e_lease")))
+
+;; Lean binder names of the 30 HW-HAL DMA arguments after held.
+(def- dma-names () -> (list str)
+  (s/split-ws (cat "cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep "
+                   "cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_flags iova_lo iova_hi "
+                   "iova len perm frame_kind frame_owner frame_holder owner_hwm owner_sinks owner_frozen iommu_ok")))
+
+;; Lean binder names of the 36 flash arguments after held.
+(def- flash-names () -> (list str)
+  (s/split-ws (cat "cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_dev_ep live_dev_ep "
+                   "cap_slot_ep live_slot_ep now_ms lease_exp dev_quarantined cap_kind cap_ops cap_dev_id part_dev_id "
+                   "part_dom op off len erase_blk prog_unit ppage part_size part_off wp_lo wp_hi blank_cert reprog_ok "
+                   "erase_no_rev in_erase power_fail read_only")))
+
+;; Lean binder names of the 23 Boot Root 4 arguments.
+(def- policy-names () -> (list str)
+  (s/split-ws (cat "n_valid thr rotating n_cur thr_cur rel_kind want_kind rel_epoch eff_epoch rel_svn floor max_svn "
+                   "rel_class dev_class rel_tier dev_tier rel_min_s1 s1_ver rel_seq run_seq run_svn rel_schema run_schema")))
+
+;; Lean binder names of the 19 Boot Root 21 arguments.
+(def- ks-names () -> (list str)
+  (s/split-ws (cat "key_class lock_state afu auth_ok caller_dom key_owner cap_active anc_alive cap_boot live_boot cap_owner "
+                   "cap_gen caller_gen cap_slot_ep live_slot_ep cap_classes cap_ops req_op presence")))
+
+;; Hypothesis names h_<x>.
+(def- hyp-names ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (hyp-names (cdr xs) (cons (cat "h_" (car xs)) acc))))
+
+;; "inFix61 x -> " premises for the variables xs.
+(def- fix-premises ((xs (list str))) -> str (string-join (fix-prem-loop xs nil) ""))
+
+;; The premise strings.
+(def- fix-prem-loop ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (fix-prem-loop (cdr xs) (cons (cat "OsWholeSystemSafety.inFix61 " (car xs) " ->\n      ") acc))))
+
+;; Space-joined.
+(def- sp ((xs (list str))) -> str (string-join xs " "))
+
+;; xs with every occurrence of v replaced by the literal text lit (for a fixed argument), and the hypothesis proof.
+(def- subst-arg ((xs (list str)) (v str) (lit str)) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) v) (cons lit (subst-arg (cdr xs) v lit))) (t (cons (car xs) (subst-arg (cdr xs) v lit)))))
+
+;; The hypothesis arguments for xs where a fixed literal argument (not in vars) gets "(by unfold OsWholeSystemSafety.inFix61; decide)".
+(def- hyp-args ((xs (list str)) (vars (list str))) -> (list str) (cond ((null xs) nil)
+    ((not (null (member (car xs) vars))) (cons (cat "h_" (car xs)) (hyp-args (cdr xs) vars)))
+    (t (cons "(by unfold OsWholeSystemSafety.inFix61; decide)" (hyp-args (cdr xs) vars)))))
+
+;; The global theorems of one tier.
+(def- cert-global-thms ((m Man)) -> str (let ((bs (man-binds m)))
+    (cat "theorem wos_aosw1_digest_pinned : aosw1_digest = " (lstr (aosw1-digest m)) " := rfl\n\n"
+         "theorem wos_profile_digests_pinned :\n    aosp1_digest = " (lopt (at bs 0)) " /\\ aosn1_digest = " (lopt (at bs 1))
+         " /\\\n    aosd1_digest = " (lopt (at bs 2)) " /\\ aosh1_digest = " (lopt (at bs 3)) " :=\n  And.intro rfl (And.intro rfl (And.intro rfl rfl))\n\n"
+         "theorem wos_all_launch_rows_consistent :\n    (launchRows.all fun r => os_boot_access_os_ba_launch_ok_typed r.digest_ok r.cid_ok r.signer_ok\n"
+         "      r.reg_state r.app_svn r.app_floor r.min_os_svn r.os_svn r.arch_bit r.entry_mask r.iso r.sip_verified\n"
+         "      r.quarantined r.scope r.lock_state r.tier_code r.tier_mask r.trust_class r.install_classes) = true := by\n  decide\n\n"
+         "theorem wos_all_caps_within_ceilings :\n" "    (fsCaps.all fun c => fsCeils.any fun k => k.dom == c.dom &&\n"
+         "      os_whole_access_os_wc_fs_within_p_typed c.kind c.space c.ops c.types c.sinks c.meta_mask c.max_cls k.space\n"
+         "        k.kinds k.ops k.types k.sinks k.meta_mask k.max_cls) = true /\\\n"
+         "    (netCaps.all fun c => netCeils.any fun k => k.dom == c.dom && k.host == c.host &&\n"
+         "      k.path == c.path && os_whole_access_os_wc_net_within_p_typed c.kind c.ops c.sinks c.zones c.schemes c.tls\n"
+         "        c.meta_mask c.pmin c.pmax c.conns c.redir c.req c.resp c.flow k.ops k.sinks k.zones k.schemes k.tls\n"
+         "        k.meta_mask k.pmin k.pmax k.conns k.redir k.req k.resp k.flow) = true /\\\n"
+         "    (uiCaps.all fun c => uiCeils.any fun k => k.dom == c.dom &&\n"
+         "      os_whole_access_os_wc_ui_within_p_typed c.cap_kind c.rights k.kinds k.surf_rights k.in_mask k.cam_rights) = true /\\\n"
+         "    (devCaps.all fun c => devCeils.any fun k => k.dom == c.dom &&\n"
+         "      os_whole_access_os_wc_dev_within_p_typed c.kind c.cls c.ops c.off c.len c.irqs k.kinds k.cls k.ops k.off\n"
+         "        k.len k.irqs) = true /\\\n"
+         "    (ksCaps.all fun c => ksCeils.any fun k => k.dom == c.dom && aFxAndInt c.ops k.ops == c.ops) = true :=\n"
+         "  " (and-intro (rep-s "by decide" 5 nil)) "\n\n" "theorem wos_no_app_holds_priv_authority :\n"
+         "    (apps.all fun a => aFxAndInt a.held\n"
+         "      (if [33, 34, 35, 36, 37, 40, 41, 46].contains a.dom_id then 131104 else 192544) == 0) = true := by\n  decide\n\n"
+         "def heldOf (d : Int) : Int := orAll (\n"
+         "  (fsCaps.filter (fun c => c.dom == d)).map (fun c => os_whole_access_os_wc_kind_bit_typed c.kind) ++\n"
+         "  (fsCeils.filter (fun k => k.dom == d)).map (fun k => fsKindsHeld k.kinds) ++\n"
+         "  (if netCeils.any (fun k => k.dom == d) then [8] else []) ++\n"
+         "  (netCaps.filter (fun c => c.dom == d)).map (fun c => netKindHeld c.kind) ++\n"
+         "  (uiCaps.filter (fun c => c.dom == d)).map (fun c => 64 * os_whole_access_os_wc_kind_bit_typed c.cap_kind) ++\n"
+         "  (uiCeils.filter (fun k => k.dom == d)).map (fun k => 64 * k.kinds) ++\n"
+         "  (devCaps.filter (fun c => c.dom == d)).map (fun c => devKindHeld c.kind) ++\n"
+         "  (devCeils.filter (fun k => k.dom == d)).map (fun k => devKindsHeld k.kinds) ++\n"
+         "  (ksCaps.filter (fun c => c.dom == d)).map (fun c => ksHeld c.ops) ++\n"
+         "  (ksCeils.filter (fun k => k.dom == d)).map (fun k => ksHeld k.ops))\n\n"
+         "theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by\n  decide\n\n")))
+
+;; The held-authority projection functions shared by every tier (Section 6.2 held(app)).
+(def- cert-held-defs () -> str (cat "def orAll (xs : List Int) : Int := xs.foldl aFxOrInt 0\n\n"
+       "def fsKindsHeld (k : Int) : Int :=\n  aFxOrInt (if aFxAndInt k 1 == 1 then 7 else 0)\n"
+       "    (aFxOrInt (if aFxAndInt k 2 == 2 then 6 else 0) (if aFxAndInt k 4 == 4 then 4 else 0))\n\n"
+       "def netKindHeld (k : Int) : Int := if k == 0 then 8 else if k == 1 then 16 else if k == 2 then 32 else 0\n\n"
+       "def devKindHeld (k : Int) : Int :=\n  if k == 0 then 4096 else if k == 2 then 8192 else if k == 3 then 16384 else if k == 4 then 32768 else 0\n\n"
+       "def devKindsHeld (k : Int) : Int :=\n  aFxOrInt (aFxOrInt (if aFxAndInt k 1 == 1 then 4096 else 0) (if aFxAndInt k 4 == 4 then 8192 else 0))\n"
+       "    (aFxOrInt (if aFxAndInt k 8 == 8 then 16384 else 0) (if aFxAndInt k 16 == 16 then 32768 else 0))\n\n"
+       "def ksHeld (o : Int) : Int :=\n  aFxOrInt (if aFxAndInt o 7 == 0 then 0 else 65536) (if aFxAndInt o 56 == 0 then 0 else 131072)\n\n"))
+
+;; The theorem names of cert-global-thms.
+(def- global-thm-names () -> (list str)
+  (list "wos_aosw1_digest_pinned" "wos_profile_digests_pinned" "wos_all_launch_rows_consistent" "wos_all_caps_within_ceilings"
+        "wos_no_app_holds_priv_authority" "wos_held_matches_rows"))
+
+;; A universal Root 2 denial: for every argument (path fixed to fixed-path when non-empty), the premises imply false.
+(def- transfer-denial-thm ((name str) (fixed-path str) (pre str) (extra str) (proof str)) -> str (let* ((ns (t2-names))
+         (vars (if (equal fixed-path "") ns (cdr ns))) (call (if (equal fixed-path "") ns (cons fixed-path (cdr ns)))))
+    (cat "theorem " name " :\n    " pre "(forall (" (sp vars) " : Int),\n      " (fix-premises vars) extra
+         "os_whole_access_os_wc_flow_transfer_ok_typed " (sp call) " = false) := by\n  " proof)))
+
+;; The gate verdict conjunction "gate op dom held = v" for the listed classes.
+(def- gate-facts ((ops (list i64)) (d i64) (h i64) (v str) (acc (list str))) -> (list str) (if (null ops) (reverse acc)
+    (gate-facts (cdr ops) d h v (cons (cat "os_whole_access_os_wc_held_gate_p_typed " (str (car ops)) " " (str d) " " (str h) " = " v)
+                                      acc))))
+
+;; Right-nested And.intro of proof texts.
+(def- and-intro ((ps (list str))) -> str
+  (if (null (cdr ps)) (car ps) (cat "And.intro (" (car ps) ")\n    (" (and-intro (cdr ps)) ")")))
+
+;; The app of dom d, or nil.
+(def- app-of ((as (list App)) (d i64)) -> (? App)
+  (cond ((null as) nil) ((fx= (app-dom (car as)) d) (car as)) (t (app-of (cdr as) d))))
+
+;; A Root 2 helper call text: lemma name, call args, hypothesis args, then the trailing proof args.
+(def- t2-call ((lemma str) (call (list str)) (hyps (list str)) (tail str)) -> str
+  (t2-call-in lemma call hyps tail "    "))
+
+;; The same call text with continuation indentation ind.
+(def- t2-call-in ((lemma str) (call (list str)) (hyps (list str)) (tail str) (ind str)) -> str
+  (cat "exact OsWholeSystemSafety." lemma " " (sp call) "\n" ind (sp hyps) " " tail "\n"))
+
+;; AlienFiles (dom 3): its Space-1 VIEW cap has sinks 3, so no flow leaves the device; and the picker witness.
+(def- files-thms () -> str (let ((ns (t2-names))) (cat (transfer-denial-thm "wos_files_system_view_never_leaves" ""
+                              "(fsCaps.any fun c => c.dom == 3 && c.space == 1 && c.kind == 1 && c.sinks == 3) = true /\\\n    "
+                              "r_sinks = 3 -> 2 <= path -> path <= 5 ->\n      "
+                              (cat "refine And.intro (by decide) ?_\n  intro " (sp ns) "\n    " (sp (hyp-names ns nil)) " hr _ _\n  "
+                                   (t2-call "transfer_denied_of_rsinks" ns (hyp-names ns nil)
+                                            "3 (by decide) (by decide) (by decide) (by rw [hr]; decide)")))
+         "\ntheorem wos_files_picker_mint :\n    (uiRows.any fun r => r.dom_id == 3 && aFxAndInt r.owner_mask 1 == 1) = true /\\\n"
+         "    os_whole_access_os_wc_consent_mint_ok_typed 3 3 6 1 3 1 1 1 1 1 1 1 1 1 7 1 1 100 200 50 1000 1 0 0 = true :=\n"
+         "  " (and-intro (rep-s "by decide" 2 nil)) "\n\n")))
+
+;; AlienPic (dom 6, T3-Wasm): photos never reach the AI path without sink 32.
+(def- pic-ai-thm () -> str (let* ((ns (t2-names)) (vars (cdr ns)) (call (cons "4" vars)))
+    (cat (transfer-denial-thm "wos_alienpic_photos_never_to_ai" "4" ""
+                              "(aFxAndInt obj_sinks 32 = 0 \\/ aFxAndInt r_sinks 32 = 0) ->\n      "
+                              (cat "intro " (sp vars) "\n    " (sp (hyp-names vars nil)) " hx\n  "
+                                   (t2-call "transfer_denied_of_missing_sink" call (hyp-args call vars) "32 (by decide) hx")))
+         "\n")))
+
+;; One universal containment conjunct: forall vars, premises -> fn args = false, proved by lemma.
+(def- contain-part ((fname str) (pre-args (list str)) (vars (list str)) (call-tail (list str)) (lemma str) (extra str)) -> str
+  (let ((call (append pre-args call-tail)))
+    (cat "(forall (" (sp vars) " : Int),\n      " (fix-premises vars) "os_whole_access_os_wc_" fname "_typed " (sp call)
+         " = false)")))
+
+;; The proof text of one containment conjunct.
+(def- contain-proof ((pre-args (list str)) (vars (list str)) (call-tail (list str)) (lemma str) (extra str)) -> str
+  (let ((call (append pre-args call-tail)))
+    (cat "(fun " (sp vars) " " (sp (hyp-names vars nil)) " =>\n      OsWholeSystemSafety." lemma " " (sp call) "\n        "
+         (sp (hyp-args call vars)) " " extra ")")))
+
+;; AlienPic (dom 6): its held authority satisfies NoPriv, so the device, boot-policy and keystore roots deny it.
+(def- pic-contain-thm ((h i64)) -> str (let* ((hs (str h)) (dn (dma-names)) (fl (flash-names)) (po (policy-names))
+         (ks (ks-names)) (ksv (subst-arg ks "caller_dom" "")) (ksv (drop-empty-s ksv nil)) (ksc (subst-arg ks "caller_dom" "6")))
+    (cat "theorem wos_alienpic_contained :\n    (apps.any fun a => a.dom_id == 6 && a.held == " hs ") = true /\\\n    "
+         (contain-part "dma_map_ok" (list hs) dn dn "" "") " /\\\n    "
+         (contain-part "flash_write_ok" (list hs) fl fl "" "") " /\\\n    "
+         (contain-part "policy_update_ok" (list hs "6") po po "" "") " /\\\n    "
+         (contain-part "ks_priv_ok" (list hs) ksv ksc "" "") " /\\\n    "
+         (string-join (append (gate-facts (list 1 2 3 5 6 7 8) 6 h "false" nil) (gate-facts (list 9) 6 h "true" nil)) " /\\\n    ")
+         " :=\n  " (and-intro (append (list "by decide"
+                                  (contain-proof (list hs) dn dn "dma_denied_of_nopriv" "(by unfold OsWholeSystemSafety.NoPriv; decide)")
+                                  (contain-proof (list hs) fl fl "flash_denied_of_nopriv" "(by unfold OsWholeSystemSafety.NoPriv; decide)")
+                                  (contain-proof (list hs "6") po po "policy_denied_of_app" "(by unfold OsWholeSystemSafety.AppDom; decide)")
+                                  (contain-proof (list hs) ksv ksc "ks_denied_of_app" "(by unfold OsWholeSystemSafety.AppDom; decide)"))
+                            (rep-s "by decide" 8 nil))) "\n\n")))
+
+;; Drop "" entries of a string list.
+(def- drop-empty-s ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc)) ((equal (car xs) "") (drop-empty-s (cdr xs) acc)) (t (drop-empty-s (cdr xs) (cons (car xs) acc)))))
+
+;; A decided containment theorem: the app's held value and its gate verdicts.
+(def- gate-thm ((name str) (d i64) (h i64) (deny (list i64)) (allow (list i64))) -> str
+  (let ((facts (append (list (cat "(apps.any fun a => a.dom_id == " (str d) " && a.held == " (str h) ") = true"))
+                       (gate-facts deny d h "false" nil) (gate-facts allow d h "true" nil))))
+    (cat "theorem " name " :\n    " (string-join facts " /\\\n    ") " :=\n  " (and-intro (rep-s "by decide" (len facts) nil))
+         "\n\n")))
+
+;; n copies of x.
+(def- rep-s ((x str) (n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (rep-s x (fx- n 1) (cons x acc))))
+
+;; AlienBrowser (dom 5): containment and boot-table absence of an FS grant.
+(def- browser-thms ((h i64)) -> str (cat (gate-thm "wos_browser_contained" 5 h (list 1 2 3 5 6 7 8 9) (list 4))
+       "theorem wos_browser_no_boot_fs_grant : (fsCaps.all fun c => c.dom != 5) = true := by\n  decide\n\n"))
+
+;; Counter (dom 9, T1): its grant is within its ceiling and it holds no UI or device authority.
+(def- counter-thms () -> str
+  (cat "theorem wos_counter_t1_within_manifest :\n    (netCaps.any fun c => c.dom == 9) = true /\\\n"
+       "    (netCaps.all fun c => c.dom != 9 || netCeils.any fun k => k.dom == 9 && k.host == c.host && k.path == c.path &&\n"
+       "      os_whole_access_os_wc_net_within_p_typed c.kind c.ops c.sinks c.zones c.schemes c.tls c.meta_mask c.pmin c.pmax\n"
+       "        c.conns c.redir c.req c.resp c.flow k.ops k.sinks k.zones k.schemes k.tls k.meta_mask k.pmin k.pmax k.conns\n"
+       "        k.redir k.req k.resp k.flow) = true :=\n  And.intro (by decide) (by decide)\n\n"
+       "theorem wos_counter_no_ui_no_devices :\n    (apps.any fun a => a.dom_id == 9 && a.held == 8 && aFxAndInt a.held 65472 == 0) = true := by\n  decide\n\n"))
+
+;; AlienPic (dom 6, T2): the consented upload witness bound to the emitted FLOW grant row.
+(def- pic-upload-thm () -> str
+  (let ((pre "1 0 1 1 1 6 6 1 1 1 1 1 1 2 2 7 7 3 1 1 1 16 32 3 1 1 0 0 1 0 27 3 32 27 1 100 60100 2 1 1 260 16777216 1 1 0 1 9 1 1 6 1 3 9 2"))
+    (cat "theorem wos_alienpic_upload_bound_photo_only :\n"
+         "    (netCaps.any fun c => c.dom == 6 && c.ops == 2 && c.schemes == 1 && c.req == 16777216 && c.flow == 1 &&\n"
+         "      c.redir == 0) = true /\\\n" "    os_whole_access_os_wc_consent_export_ok_typed " pre " 7 9 = true /\\\n"
+         "    os_whole_access_os_wc_consent_export_ok_typed " pre " 8 9 = false /\\\n"
+         "    os_whole_access_os_wc_consent_export_ok_typed 1 0 1 1 1 6 6 1 1 1 1 1 1 2 2 7 8 3 1 1 1 16 32 3 1 1 0 0 1 0 27 3 32 27 1 100\n"
+         "      60100 2 1 1 260 16777216 1 1 0 1 9 1 1 6 1 3 9 2 8 9 = false :=\n  And.intro (by decide) (And.intro (by decide) (And.intro (by decide) (by decide)))\n\n")))
+
+;; The paired Root 3 witness of a microphone app (Appendix C item 7 with the app's dom and mic sinks).
+(def- mic-render-args ((a App)) -> (list i64) (let ((d (app-dom a)) (ms (wa-nth (app-uirow a) 4)))
+    (list 1 0 1 7 7 d d 1 1 1 1 1 1 2 2 0 7 d 1 1 63 4095 ms 0 3 3 0 d 32 ms 1 100 0 0 0 0 63
+          1 0 1 5 5 d 1 1 1 1 1 1 1 0 1 (app-holder a) 2 1 4096 4096000 2 0 0)))
+
+;; Count apps in ms whose normalized name fragment equals frag.
+(def- mic-frag-count ((ms (list App)) (frag str)) -> i64
+  (if (null ms) 0 (fx+ (if (equal (ident-of (app-name (car ms)) 0) frag) 1 0) (mic-frag-count (cdr ms) frag))))
+
+;; The theorem name of a microphone app (appends _d<dom> when another mic app shares the normalized fragment).
+(def- mic-thm-name ((a App) (all (list App))) -> str
+  (let ((frag (ident-of (app-name a) 0)))
+    (cat "wos_" frag (if (fx> (mic-frag-count all frag) 1) (cat "_d" (str (app-dom a))) "") "_audio_stays_local")))
+
+;; A microphone app (ui-row media bit 2): data within its mic-sinks never leaves the device; render witness. The
+;; mic_sinks value is read from whichever emitted WosUiRow carries the app's dom (any table size or position).
+(def- mic-thm ((a App) (all (list App))) -> str
+  (let* ((ns (t2-names)) (hn (hyp-names ns nil)) (d (str (app-dom a))) (ms (str (wa-nth (app-uirow a) 4))))
+    (transfer-denial-thm (mic-thm-name a all) ""
+      (cat "os_whole_access_os_wc_render_ok_typed " (sp (lints (mic-render-args a) nil)) " = true /\\\n    ")
+      (cat "forall r, List.Mem r uiRows -> r.dom_id = " d
+           " -> (aFxAndInt r_sinks r.mic_sinks = r_sinks \\/ aFxAndInt obj_sinks r.mic_sinks = obj_sinks) ->\n"
+           "      2 <= path -> path <= 5 ->\n      ")
+      (cat "refine And.intro (by decide) ?_\n  have hrow : forall r, List.Mem r uiRows -> r.dom_id = " d " -> r.mic_sinks = " ms
+           " := by decide\n  intro " (sp ns) "\n    " (sp hn) " r hr hd hs _ _\n  rw [hrow r hr hd] at hs\n"
+           "  cases hs with\n  | inl hs =>\n    " (t2-call-in "transfer_denied_of_rsinks" ns hn (cat ms " (by decide) (by decide) (by decide) hs") "      ")
+           "  | inr hs =>\n    " (t2-call-in "transfer_denied_of_osinks" ns hn (cat ms " (by decide) (by decide) (by decide) hs") "      ")))))
+
+;; ---------------------------------------------------------------------------
+;; 14. Certificate assembly and the runtime agreement of every decided fact
+;; ---------------------------------------------------------------------------
+
+;; The held value of dom d (-1 when absent).
+(def- held-dom ((as (list App)) (d i64)) -> i64 (let ((a (app-of as d))) (if (null a) -1 (held-of a))))
+
+;; Gate verdicts of classes ops for dom d with held h all equal v.
+(def- gates-are ((ops (list i64)) (d i64) (h i64) (v bool)) -> bool
+  (or (null ops) (and (eq (wc/os-wc-held-gate-p (car ops) d h) v) (gates-are (cdr ops) d h v))))
+
+;; AlienFiles' decided facts: the Space-1 VIEW cap with sinks 3, the PHOTO-PICK owner bit and the mint witness.
+(def- files-facts-ok ((a3 (? App))) -> bool (if (null a3) nil
+    (and (any-row (lambda (c) (and (fx= (wa-nth c 2) 1) (fx= (wa-nth c 1) 1) (fx= (wa-nth c 5) 3))) (app-fscap a3))
+         (fx= (fxand (wa-nth (app-uirow a3) 1) 1) 1)
+         (wc/os-wc-consent-mint-ok 3 3 6 1 3 1 1 1 1 1 1 1 1 1 7 1 1 100 200 50 1000 1 0 0))))
+
+;; AlienBrowser holds no FS boot cap.
+(def- browser-no-fs-p ((a5 (? App))) -> bool (if (null a5) nil (null (app-fscap a5))))
+
+;; AlienPic's FLOW grant row and the consented-upload witnesses.
+(def- upload-facts-ok ((a6 (? App))) -> bool (if (null a6) nil (and (net-row-p (app-netcap a6))
+         (wc/os-wc-consent-export-ok 1 0 1 1 1 6 6 1 1 1 1 1 1 2 2 7 7 3 1 1 1 16 32 3 1 1 0 0 1 0 27 3 32 27 1 100 60100 2 1 1
+                                     260 16777216 1 1 0 1 9 1 1 6 1 3 9 2 7 9)
+         (not (wc/os-wc-consent-export-ok 1 0 1 1 1 6 6 1 1 1 1 1 1 2 2 7 7 3 1 1 1 16 32 3 1 1 0 0 1 0 27 3 32 27 1 100 60100 2 1
+                                          1 260 16777216 1 1 0 1 9 1 1 6 1 3 9 2 8 9))
+         (not (wc/os-wc-consent-export-ok 1 0 1 1 1 6 6 1 1 1 1 1 1 2 2 7 8 3 1 1 1 16 32 3 1 1 0 0 1 0 27 3 32 27 1 100 60100 2 1
+                                          1 260 16777216 1 1 0 1 9 1 1 6 1 3 9 2 8 9)))))
+
+;; The decided facts of the canonical app theorems of a tier, evaluated on the live roots.
+(def- canonical-facts-ok ((m Man)) -> bool (let* ((as (man-apps m)) (tier (man-tier m))
+         (h5 (held-dom as 5)) (h6 (held-dom as 6)) (h11 (held-dom as 11))) (cond ((fx= tier 5)
+       (and (or (not (has-dom as 3)) (files-facts-ok (app-of as 3))) (or (not (has-dom as 6))
+                (and (fx= h6 3015) (fx= (fxand h6 192544) 0) (gates-are (list 1 2 3 5 6 7 8) 6 h6 nil) (gates-are (list 9) 6 h6 t)))
+            (or (not (has-dom as 5))
+                (and (fx= h5 2504) (gates-are (list 1 2 3 5 6 7 8 9) 5 h5 nil) (gates-are (list 4) 5 h5 t) (browser-no-fs-p (app-of as 5))))
+            (or (not (has-dom as 11)) (and (fx= h11 448) (gates-are (list 4 6 7 8) 11 h11 nil)))))
+      ((fx= tier 4) (or (not (has-dom as 6)) (upload-facts-ok (app-of as 6))))
+      ((fx= tier 1) (or (not (has-dom as 9)) (fx= (held-dom as 9) 8))) (t t))))
+
+;; Some net cap is the AlienPic FLOW grant shape (ops 2, scheme 1, 16 MiB requests, flow method 1, no redirects).
+(def- net-row-p ((rs (list NetRow))) -> bool (and (not (null rs)) (let ((v (netrow-v (car rs))))
+         (or (and (fx= (wa-nth v 2) 2) (fx= (wa-nth v 5) 1) (fx= (wa-nth v 13) 16777216) (fx= (wa-nth v 15) 1) (fx= (wa-nth v 12) 0))
+             (net-row-p (cdr rs))))))
+
+;; Microphone apps (ui-row media bit 2) of a manifest.
+(def- mic-apps ((as (list App)) (acc (list App))) -> (list App) (cond ((null as) (reverse acc))
+    ((and (not (null (app-uirow (car as)))) (fx= (fxand (wa-nth (app-uirow (car as)) 2) 2) 2)) (mic-apps (cdr as) (cons (car as) acc)))
+    (t (mic-apps (cdr as) acc))))
+
+;; Every microphone theorem is emittable: mic-sinks is local-only (& 60 == 0), its render witness holds, and its
+;; normalized name fragment is non-empty.
+(def- mic-facts-ok ((mics (list App))) -> bool (or (null mics)
+      (let ((ms (wa-nth (app-uirow (car mics)) 4)))
+        (and (in-p ms 0 63) (fx= (fxand ms 60) 0) (not (equal (ident-of (app-name (car mics)) 0) ""))
+             (apply wc/os-wc-render-ok (mic-render-args (car mics))) (mic-facts-ok (cdr mics))))))
+
+;; The app theorems of a tier (canonical) or of a consistency manifest, with their names.
+(def- app-thms ((m Man)) -> (pair str (list str)) (let* ((as (man-apps m)) (tier (man-tier m))) (cond
+      ((fx= (man-mode m) 1) (let ((mics (mic-apps as nil)))
+         (cons (string-join (mic-thm-texts mics mics nil) "") (mic-thm-names mics mics nil))))
+      (t (thm-join (list (if (and (fx= tier 5) (has-dom as 3))
+                               (cons (files-thms) (list "wos_files_system_view_never_leaves" "wos_files_picker_mint")) (cons "" nil))
+                             (if (and (fx= tier 5) (has-dom as 6))
+                               (cons (cat (pic-ai-thm) (pic-contain-thm (held-dom as 6)))
+                                     (list "wos_alienpic_photos_never_to_ai" "wos_alienpic_contained")) (cons "" nil))
+                             (if (and (fx= tier 5) (has-dom as 5))
+                               (cons (browser-thms (held-dom as 5)) (list "wos_browser_contained" "wos_browser_no_boot_fs_grant"))
+                               (cons "" nil)) (if (and (fx= tier 5) (has-dom as 11))
+                               (cons (gate-thm "wos_inspector_no_network_no_devices" 11 (held-dom as 11) (list 4 6 7 8) nil)
+                                     (list "wos_inspector_no_network_no_devices")) (cons "" nil))
+                             (if (and (fx= tier 4) (has-dom as 6)) (cons (pic-upload-thm) (list "wos_alienpic_upload_bound_photo_only")) (cons "" nil))
+                             (if (and (fx= tier 1) (has-dom as 9))
+                               (cons (counter-thms) (list "wos_counter_t1_within_manifest" "wos_counter_no_ui_no_devices")) (cons "" nil))))))))
+
+;; Concatenate (text . names) theorem groups.
+(def- thm-join ((gs (list (pair str (list str))))) -> (pair str (list str))
+  (if (null gs) (cons "" nil) (let ((r (thm-join (cdr gs)))) (cons (cat (car (car gs)) (car r)) (append (cdr (car gs)) (cdr r))))))
+
+;; True when the app list has dom d.
+(def- has-dom ((as (list App)) (d i64)) -> bool (not (null (app-of as d))))
+
+;; Microphone theorem texts.
+(def- mic-thm-texts ((ms (list App)) (all (list App)) (acc (list str))) -> (list str)
+  (if (null ms) (reverse acc) (mic-thm-texts (cdr ms) all (cons (cat (mic-thm (car ms) all) "\n") acc))))
+
+;; Microphone theorem names.
+(def- mic-thm-names ((ms (list App)) (all (list App)) (acc (list str))) -> (list str)
+  (if (null ms) (reverse acc) (mic-thm-names (cdr ms) all (cons (mic-thm-name (car ms) all) acc))))
+
+;; The sub-namespace of one manifest.
+(def- ns-of ((m Man)) -> str
+  (let ((n (ceil/os-whole-tier-name (man-tier m)))) (if (or (fx= (man-mode m) 1) (equal n "")) "Manifest" n)))
+
+;; One tier section and its qualified theorem names.
+(def- cert-section ((top str) (m Man) (app str)) -> (pair str (list str))
+  (let* ((as (filter-apps (sort-apps (man-apps m) nil) app nil))
+         (m2 (make-man (man-version m) (man-mode m) (man-tier m) (man-boot m) (man-svn m) (man-arch m) (man-binds m) (man-prins m) as))
+         (at (app-thms m2)) (ns (ns-of m)) (names (append (global-thm-names) (cdr at))))
+    (cons (cat "namespace " ns "\n\n" (cert-data m as) (cert-global-thms m) (car at) "end " ns "\n\n")
+          (qualify (cat top "." ns ".") names nil))))
+
+;; The apps named app (all apps when app is "").
+(def- filter-apps ((as (list App)) (app str) (acc (list App))) -> (list App) (cond ((null as) (reverse acc))
+    ((or (equal app "") (equal (app-name (car as)) app)) (filter-apps (cdr as) app (cons (car as) acc)))
+    (t (filter-apps (cdr as) app acc))))
+
+;; Prefix every name.
+(def- qualify ((pre str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (qualify pre (cdr xs) (cons (cat pre (car xs)) acc))))
+
+;; "#print axioms X\n" lines.
+(def- axiom-lines ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (axiom-lines (cdr xs) (cons (cat "#print axioms " (car xs) "\n") acc))))
+
+;; The certificate text over the manifests ms with top-level namespace top.
+(def- cert-text ((top str) (ms (list Man)) (app str) (canonical bool)) -> str
+  (let* ((secs (cert-sections top ms app nil nil))
+         (hdr (cat "/-\n  " top ": the Whole-OS composed access certificate, generated by tools/os_whole_audit.aln\n"
+                   "  (never hand-edited; docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 5.4).\n" (if canonical
+                     "  Mode: canonical (repository tables, not release-authenticated).\n"
+                     "  Mode: consistency report (the manifest rows are mutually consistent; no signer authorized them).\n")
+                   "  Launch theorems certify the consistency of declared admission inputs with os-ba-launch-ok, never\n"
+                   "  that a signature was verified. Init-only Lean 4, zero sorry, zero axiom, zero native_decide.\n-/\n\n"
+                   "import AlienPrelude\nimport OsWholeSystemExtracted\nimport OsWholeSystemSafety\nimport OsAccessExtracted\n"
+                   "import OsNetAccessExtracted\nimport OsUiAccessExtracted\nimport OsDevAccessExtracted\nimport OsBootAccessExtracted\n"
+                   "open AlienPrelude\n\n"
+                   "namespace " top "\n\nopen OsWholeSystemExtracted\n\nset_option linter.unusedVariables false\n"
+                   "set_option maxRecDepth 100000\n\n")))
+    (cat hdr (cert-structs) (cert-held-defs) (car secs) "end " top "\n\n" (string-join (axiom-lines (cdr secs) nil) ""))))
+
+;; Concatenate the sections of every manifest.
+(def- cert-sections ((top str) (ms (list Man)) (app str) (txt (list str)) (names (list str))) -> (pair str (list str))
+  (if (null ms) (cons (string-join (reverse txt) "") names) (let ((s0 (cert-section top (car ms) app)))
+      (cert-sections top (cdr ms) app (cons (car s0) txt) (append names (cdr s0))))))
+
+;; ---------------------------------------------------------------------------
+;; 15. CLI
+;; ---------------------------------------------------------------------------
+
+;; The arity of a known option (-1 for an unknown one).
+(def- opt-arity ((o str)) -> i64 (cond ((equal o "--canonical") 0)
+    ((member-s o (list "--tier" "--manifest" "--app" "--emit-lean" "--check" "--snapshot" "--hal-trust")) 1)
+    ((equal o "--canonical-bind-check") 2) (t -1)))
+
+;; String membership.
+(def- member-s ((x str) (xs (list str))) -> bool (not (null (member x xs))))
+
+;; Parse the arguments once into option -> operands; an unknown option, a duplicate, or a missing operand (absent, or
+;; itself an option) is an error string.
+(def- parse-opts ((args (list str)) (m (map str (list str)))) -> (res/Result (map str (list str)) str) (if (null args)
+    (res/Ok m) (let* ((o (car args)) (n (opt-arity o)) (vs (take-s (cdr args) n nil))) (cond
+        ((fx< n 0) (res/Err (cat "unknown argument " o))) ((has m o) (res/Err (cat "duplicate option " o)))
+        ((not (fx= (len vs) n)) (res/Err (cat "option " o " needs " (str n) " operand(s)")))
+        (t (parse-opts (drop-s (cdr args) n) (put m o vs)))))))
+
+;; Up to n leading elements of xs that are non-empty and not options.
+(def- take-s ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (or (fx= n 0) (null xs) (equal (car xs) "") (s/starts-with (car xs) "--")) (reverse acc) (take-s (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; xs without its first n elements.
+(def- drop-s ((xs (list str)) (n i64)) -> (list str) (if (or (fx= n 0) (null xs)) xs (drop-s (cdr xs) (fx- n 1))))
+
+;; The single operand of option o ("" when absent).
+(def- opt ((m (map str (list str))) (o str)) -> str (if (has m o) (car (get m o)) ""))
+
+;; The usage error of an option combination ("" when consistent): one mode (canonical, manifest, snapshot alone,
+;; bind check, trust map), --tier only with --canonical, --app/--emit-lean/--check only with an audit mode, and
+;; --emit-lean and --check not together.
+(def- combo-error ((m (map str (list str)))) -> str
+  (let* ((c (has m "--canonical")) (mf (has m "--manifest")) (sn (has m "--snapshot")) (bc (has m "--canonical-bind-check"))
+         (ht (has m "--hal-trust")) (audit (or c mf))) (cond
+      ((and c mf) "--canonical and --manifest are mutually exclusive")
+      ((and (or bc ht) (fx> (len (map-keys m)) 1)) "--canonical-bind-check and --hal-trust take no other option")
+      ((and (has m "--tier") (not c)) "--tier needs --canonical")
+      ((and (not audit) (or (has m "--app") (has m "--emit-lean") (has m "--check"))) "--app, --emit-lean and --check need --canonical or --manifest")
+      ((and (has m "--emit-lean") (has m "--check")) "--emit-lean and --check are mutually exclusive")
+      ((not (or audit sn bc ht)) "no mode selected") (t ""))))
+
+;; One [INFO] line per grantor-recipient pair on T0/T1/T1-Enc (delegation bounded by the grantor's ceiling).
+(def- delegation-info ((m Man)) -> i64 !io (if (fx> (man-tier m) 2) 0 (info-loop (man-apps m) (man-apps m))))
+
+;; Grantors (an FS cap with META-GRANT) against every other app.
+(def- info-loop ((gs (list App)) (as (list App))) -> i64 !io (if (null gs) 0
+    (progn (if (any-row (lambda (c) (fx= (fxand (wa-nth c 6) 1) 1)) (app-fscap (car gs))) (info-pairs (car gs) as) 0)
+           (info-loop (cdr gs) as))))
+
+;; Print the pairs of grantor g.
+(def- info-pairs ((g App) (as (list App))) -> i64 !io (cond ((null as) 0)
+    ((fx= (app-dom (car as)) (app-dom g)) (info-pairs g (cdr as)))
+    (t (progn (print (cat "[INFO] WOS_DELEGATION_BOUND_BY_GRANTOR grantor=" (str (app-dom g)) " recipient=" (str (app-dom (car as)))))
+              (info-pairs g (cdr as))))))
+
+;; Audit the canonical tables of one tier: findings (validators, materialization, bind join, items 1 to 8).
+(def- canonical-findings ((tier i64)) -> (list Finding) (let ((v (canonical-validate tier)))
+    (if (not (null v)) v (audit (canonical-man tier) (canonical-bind-findings tier tier)))))
+
+;; Run every canonical tier of ts; print findings and per-tier PASS lines; returns (failures . item-1 failures).
+(def- run-canonical ((ts (list i64)) (app str)) -> (pair i64 i64) !io (if (null ts) (cons 0 0)
+    (let* ((fs (sort-findings (canonical-findings (car ts)) nil)) (n (print-findings fs app)) (m (canonical-man (car ts))))
+      (progn (if (fx= n 0) (progn (delegation-info m)
+                 (print (cat "[PASS] canonical tier " (ceil/os-whole-tier-name (car ts)) " aosw1_digest=" (aosw1-digest m) " apps="
+                             (str (len (man-apps m)))))) 0)
+        (let ((r (run-canonical (cdr ts) app))) (cons (fx+ n (car r)) (fx+ (count-arg fs) (cdr r))))))))
+
+;; The number of ERR_WOS_ARG findings.
+(def- count-arg ((fs (list Finding))) -> i64
+  (if (null fs) 0 (fx+ (if (equal (finding-code (car fs)) "ERR_WOS_ARG") 1 0) (count-arg (cdr fs)))))
+
+;; All canonical facts hold (on the apps the selection keeps).
+(def- all-facts-ok ((ms (list Man)) (app str)) -> bool
+  (or (null ms) (and (canonical-facts-ok (filter-man (car ms) app)) (all-facts-ok (cdr ms) app))))
+
+;; The manifest with only the apps named app (all when app is "").
+(def- filter-man ((m Man) (app str)) -> Man
+  (make-man (man-version m) (man-mode m) (man-tier m) (man-boot m) (man-svn m) (man-arch m) (man-binds m) (man-prins m)
+            (filter-apps (sort-apps (man-apps m) nil) app nil)))
+
+;; The identifier stem of a certificate path (basename without .lean; "" unless it is [A-Za-z_][A-Za-z0-9_]* and not "_").
+(def- module-of ((path str)) -> str
+  (let* ((b (car (reverse (s/split-char path 47)))) (n (if (s/ends-with b ".lean") (sub b 0 (fx- (len b) 5)) b)))
+    (if (and (fx> (len n) 0) (not (equal n "_")) (not (in-p (byte n 0) 48 57)) (lean-id-p n 0)) n "")))
+
+;; Every byte of x from i is a letter, digit or underscore.
+(def- lean-id-p ((x str) (i i64)) -> bool (or (fx>= i (len x))
+      (let ((c (byte x i))) (and (or (in-p c 65 90) (in-p c 97 122) (in-p c 48 57) (fx= c 95)) (lean-id-p x (fx+ i 1))))))
+
+;; Emit (--emit-lean) or byte-compare (--check) the certificate; returns 0 ok, 1 ERR_WOS_CERT, 2 I/O.
+(def- emit-or-check ((text str) (check-p bool) (path str)) -> i64 (!io !fs !try) (if check-p
+    (let ((tr (xa-try (lambda () (read-file path))))) (cond
+        ((not (eq (at tr 0) 'ok)) (progn (print-err (cat "ERROR: cannot read " path)) 2))
+        ((equal (at tr 1) text) (progn (print (cat "[PASS] certificate " path " is byte-exact")) 0))
+        (t (progn (print "[FAIL] ERR_WOS_CERT app=- dom=0 row=0 certificate bytes differ from a fresh emission") 1))))
+    (let ((tr (xa-try (lambda () (write-file path text)))))
+      (if (eq (at tr 0) 'ok) (progn (print (cat "[OK] wrote " path)) 0) (progn (print-err (cat "ERROR: cannot write " path)) 2)))))
+
+;; The certificate namespace: always starts with AlienOsWholeSystemCert or WosCert_ so it can never collide with any
+;; Lean 4 keyword regardless of output basename; "" when the basename is not a valid ASCII identifier.
+(def- cert-module ((canonical bool) (has-app bool) (app str) (path str)) -> str (cond
+    (has-app (module-of (cat "AlienOsWholeSystemCert_" (s/replace-all app "-" "_"))))
+    (canonical "AlienOsWholeSystemCert")
+    (t (let ((n (module-of path)))
+         (cond ((equal n "") "") ((s/starts-with n "AlienOsWholeSystemCert") n) (t (cat "WosCert_" n)))))))
+
+;; The number of apps named app across ms (each manifest counted separately; 0 when app is "").
+(def- app-count ((ms (list Man)) (app str)) -> (pair i64 i64) (if (null ms) (cons 0 0)
+    (let ((n (len (filter-apps (man-apps (car ms)) app nil))) (r (app-count (cdr ms) app)))
+      (cons (fx+ n (car r)) (if (fx> n 1) (fx+ 1 (cdr r)) (cdr r))))))
+
+;; The usage error of an --app selection over ms ("" when it selects exactly one app per manifest it occurs in).
+(def- app-error ((ms (list Man)) (has-app bool) (app str)) -> str (let ((c (app-count ms app)))
+    (cond ((not has-app) "") ((fx= (car c) 0) (cat "--app " app " names no app")) ((fx> (cdr c) 0) (cat "--app " app " is ambiguous")) (t ""))))
+
+;; The emission step shared by both modes: dispatch by explicit option presence, refuse a disagreeing theorem, then emit or check.
+(def- emit-step ((ms (list Man)) (o (map str (list str))) (canonical bool) (facts bool)) -> i64 (!io !fs !try)
+  (let* ((has-e (has o "--emit-lean")) (has-c (has o "--check")) (has-a (has o "--app")) (app (if has-a (opt o "--app") ""))
+         (path (if has-c (opt o "--check") (opt o "--emit-lean"))) (mod (cert-module canonical has-a app path))) (cond
+      ((not (or has-e has-c)) 0)
+      ((equal mod "") (progn (print-err "ERROR: the certificate module name must be a non-keyword Lean identifier") 2))
+      ((not facts) (progn (print "[FAIL] ERR_WOS_CERT app=- dom=0 row=0 a theorem's runtime verdict disagrees with its statement") 1))
+      (t (emit-or-check (cert-text mod (if canonical ms (lmap (lambda ((m Man)) -> Man (filter-man m app)) ms)) app canonical) has-c path)))))
+
+;; Item 9 over the --snapshot file when one was requested (0 when none; 2 on an I/O error).
+(def- run-snapshot ((o (map str (list str)))) -> i64 (!io !fs-ro !try) (if (not (has o "--snapshot")) 0
+    (let* ((path (opt o "--snapshot")) (tr (xa-try (lambda () (read-file path))))) (if (not (eq (at tr 0) 'ok))
+        (progn (print-err (cat "ERROR: cannot read " path)) 2)
+        (let ((n (print-findings (sort-findings (epoch-findings (at tr 1)) nil) "")))
+          (if (fx= n 0) (progn (print (cat "[PASS] snapshot " path " verdicts match")) 0) 1))))))
+
+;; The canonical mode entry point: items 1 to 8 per tier, then item 9 (only when no tier failed item 1), then
+;; emission or the freshness check.
+(def- main-canonical ((m (map str (list str)))) -> i64 (!io !fs !try)
+  (let* ((has-t (has m "--tier")) (tr (if has-t (ceil/os-whole-tier-code (opt m "--tier")) (res/Ok 0)))
+         (ts (cond ((res/err-p tr) nil) ((not has-t) (ceil/os-whole-tiers)) (t (list (res/ok-val tr)))))
+         (has-a (has m "--app")) (app (if has-a (opt m "--app") "")) (ae (app-error (canonical-mans ts nil) has-a app)))
+    (cond ((res/err-p tr) (progn (print-err (res/err-err tr)) 2))
+          ((not (equal ae "")) (progn (print-err (cat "ERROR: " ae)) 2))
+          (t (let* ((ms (lmap (lambda ((x Man)) -> Man x) (keep-with-app (canonical-mans ts nil) app nil)))
+                    (r (run-canonical (lmap man-tier ms) app)) (sn (if (fx> (cdr r) 0) 0 (run-snapshot m))))
+               (cond ((fx= sn 2) 2) ((or (fx> (car r) 0) (fx> sn 0)) 1) (t (emit-step ms m t (all-facts-ok ms app)))))))))
+
+;; The manifests of ms that carry an app named app (all when app is "").
+(def- keep-with-app ((ms (list Man)) (app str) (acc (list Man))) -> (list Man) (cond ((null ms) (reverse acc))
+    ((or (equal app "") (not (null (filter-apps (man-apps (car ms)) app nil)))) (keep-with-app (cdr ms) app (cons (car ms) acc)))
+    (t (keep-with-app (cdr ms) app acc))))
+
+;; The canonical manifests of ts.
+(def- canonical-mans ((ts (list i64)) (acc (list Man))) -> (list Man)
+  (if (null ts) (reverse acc) (canonical-mans (cdr ts) (cons (canonical-man (car ts)) acc))))
+
+;; The manifest mode entry point (consistency report): items 1 to 8, item 9 only after item 1 passes, then emission.
+(def- main-manifest ((o (map str (list str)))) -> i64 (!io !fs !try)
+  (let* ((path (opt o "--manifest")) (tr (xa-try (lambda () (read-file path))))
+         (has-a (has o "--app")) (app (if has-a (opt o "--app") "")))
+    (if (not (eq (at tr 0) 'ok)) (progn (print-err (cat "ERROR: cannot read " path)) 2)
+      (let ((pm (parse-manifest (at tr 1)))) (if (res/err-p pm)
+          (progn (print (cat "[FAIL] ERR_WOS_ARG app=- dom=0 row=0 " (res/err-err pm))) 1)
+          (let* ((m (res/ok-val pm)) (f1 (arg-findings m)) (ae (if (null f1) (app-error (list m) has-a app) "")))
+            (if (not (equal ae "")) (progn (print-err (cat "ERROR: " ae)) 2)
+              (let* ((_ (if (null f1) (print (cat "[INFO] aosw1_digest=" (aosw1-digest m))) nil))
+                     (n (print-findings (sort-findings (audit m nil) nil) app))
+                     (sn (if (null f1) (run-snapshot o) 0))) (cond ((fx= sn 2) 2)
+                  ((or (fx> n 0) (fx> sn 0)) 1)
+                  (t (progn (print (cat "[PASS] consistency report " path " aosw1_digest=" (aosw1-digest m) " apps=" (str (len (man-apps m)))))
+                            (emit-step (list m) o nil (mic-facts-ok (mic-apps (filter-apps (man-apps m) app nil) nil))))))))))))))
+
+;; The canonical bind-check entry point (Net policy of one tier against the AOSP1 digest of another).
+(def- main-bind-check ((tiers (list str))) -> i64 !io
+  (let ((a (ceil/os-whole-tier-code (at tiers 0))) (b (ceil/os-whole-tier-code (at tiers 1))))
+    (if (or (res/err-p a) (res/err-p b)) (progn (print-err "ERROR: --canonical-bind-check needs two tier names") 2)
+      (let ((n (print-findings (canonical-bind-findings (res/ok-val a) (res/ok-val b)) "")))
+        (if (fx= n 0) (progn (print "[PASS] canonical bind join") 0) 1)))))
+
+;; The HW-HAL trust map of a canonical tier as "dom:t|nil" tokens in ascending dom order.
+(def- main-hal-trust ((tn str)) -> i64 !io
+  (let* ((tr (ceil/os-whole-tier-code tn)) (hp (if (res/ok-p tr) (tier-hal (res/ok-val tr)) nil))) (cond
+      ((res/err-p tr) (progn (print-err (res/err-err tr)) 2)) ((null hp) (progn (print "[INFO] no HW-HAL table") 0))
+      (t (let ((m (hal-trust hp))) (progn (print (string-join (trust-toks (s/sort-i64s (map-keys m)) m nil) " ")) 0))))))
+
+;; Render trust map entries.
+(def- trust-toks ((ks (list i64)) (m (map i64 bool)) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc) (trust-toks (cdr ks) m (cons (cat (str (car ks)) ":" (if (get m (car ks)) "t" "nil")) acc))))
+
+;; CLI entry point: exit 0 all checks pass, 1 a violation, 2 usage or I/O error.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let* ((po (parse-opts (cdr (sys-argv)) (map))) (ce (if (res/err-p po) (res/err-err po) (combo-error (res/ok-val po)))))
+    (if (not (equal ce ""))
+      (progn (print-err (cat "usage: os_whole_audit.aln (--canonical [--tier T] | --manifest PATH) [--app NAME] [--emit-lean PATH | "
+                             "--check PATH] [--snapshot PATH] | --snapshot PATH | --canonical-bind-check NET FS | --hal-trust T (" ce ")"))
+             2) (let ((o (res/ok-val po))) (cond
+          ((has o "--canonical-bind-check") (main-bind-check (get o "--canonical-bind-check")))
+          ((has o "--hal-trust") (main-hal-trust (opt o "--hal-trust"))) ((has o "--canonical") (main-canonical o))
+          ((has o "--manifest") (main-manifest o)) (t (run-snapshot o)))))))
